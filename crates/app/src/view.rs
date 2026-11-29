@@ -1,12 +1,13 @@
 //! The window: title bar with the account menu, the sidebar, and the main panel the pages draw in.
 
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Account, Action, Decision, Env, Key, Rule, Settings, Status, Studio, StudioTools, Workspace, after_removal,
+    Account, Action, Decision, Env, Key, Rule, Settings, Status, Store, Studio, StudioTools, Workspace, after_removal,
 };
 
 use crate::forms::{Overlay, SkillEditor};
@@ -92,12 +93,14 @@ pub enum Output {
 
 pub struct Hangar {
     pub account: Account,
+    /// Where the account is saved; every change to it saves (see `save`, `save_agent`).
+    pub store: Store,
     pub current: usize,
     pub page: Page,
     pub output: Output,
     pub settings: Settings,
     /// Where Settings' Back returns to.
-    back: Page,
+    pub back: Page,
     pub menu_open: bool,
     /// The agent page's More menu.
     pub agent_menu: bool,
@@ -108,6 +111,8 @@ pub struct Hangar {
     /// What is wrong with what the open form holds.
     pub form_error: Option<&'static str>,
     pub skill_editor: Option<SkillEditor>,
+    /// The open skill's pending write to its file, a short while after the last edit.
+    pub skill_write: Option<Task<()>>,
     /// Signed out: the window shows only a way to sign back in.
     signed_out: bool,
     /// The setup line the user just copied, so its button says so.
@@ -129,6 +134,8 @@ pub struct Hangar {
     pub focus: FocusHandle,
     /// Hangar's shortcuts, seen before any focused input (see `on_key`).
     _keys: Subscription,
+    /// Skills reload when the window comes back to the front, and save when it leaves.
+    _activation: Subscription,
 }
 
 const SIDEBAR: f32 = 242.;
@@ -145,6 +152,19 @@ pub fn eid(name: &'static str, index: usize) -> ElementId {
 impl Hangar {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
+        let store = Store::new(hangar_core::data_dir().unwrap_or_else(|| PathBuf::from("HangarData")));
+        let now = SystemTime::now();
+        let account = store.load_or_seed(now).unwrap_or_else(|error| {
+            eprintln!("Could not load the account, showing the demo unsaved: {error}");
+            hangar_core::demo::account(now, &std::env::temp_dir().join("HangarDemo"))
+        });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.reload_skills(cx);
+            } else {
+                this.flush_skill();
+            }
+        });
         theme::apply(settings.theme, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -155,7 +175,10 @@ impl Hangar {
             }
         });
         Hangar {
-            account: hangar_core::demo::account(SystemTime::now()),
+            account,
+            store,
+            skill_write: None,
+            _activation: activation,
             collapsed: Vec::new(),
             fresh: None,
             fresh_seq: 0,
@@ -227,11 +250,30 @@ impl Hangar {
     }
 
     pub fn switch_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.flush_skill();
         self.current = index;
         self.page = Page::Overview;
         self.fresh = None;
         self.menu_open = false;
+        self.workspace_mut().reload_skills();
         cx.notify();
+    }
+
+    /// Saves account.json, after a change to keys or workspaces.
+    pub fn save(&self) {
+        if let Err(error) = self.store.save(&self.account) {
+            eprintln!("Could not save the account: {error}");
+        }
+    }
+
+    /// Saves agent `index` of this workspace, after a change to it.
+    pub fn save_agent(&self, index: usize) {
+        let workspace = self.workspace();
+        if let Some(agent) = workspace.agents.get(index)
+            && let Err(error) = self.store.save_agent(workspace.id, agent)
+        {
+            eprintln!("Could not save agent {}: {error}", agent.id.0);
+        }
     }
 
     pub fn decide(&mut self, agent: usize, event: usize, decision: Decision, cx: &mut Context<Self>) {
@@ -239,6 +281,7 @@ impl Hangar {
             && a.decide(event, decision)
         {
             self.mark_fresh(agent, event);
+            self.save_agent(agent);
         }
         cx.notify();
     }
@@ -248,6 +291,7 @@ impl Hangar {
             a.end(SystemTime::now());
             let last = a.events.len() - 1;
             self.mark_fresh(agent, last);
+            self.save_agent(agent);
         }
         cx.notify();
     }
@@ -326,8 +370,9 @@ impl Hangar {
     }
 
     pub fn set_studio(&mut self, agent: usize, studio: Studio, cx: &mut Context<Self>) {
-        if let Some(agent) = self.workspace_mut().agents.get_mut(agent) {
-            agent.studio = studio;
+        if let Some(a) = self.workspace_mut().agents.get_mut(agent) {
+            a.studio = studio;
+            self.save_agent(agent);
         }
         cx.notify();
     }
@@ -335,12 +380,14 @@ impl Hangar {
     pub fn set_lanes(&mut self, place: usize, lanes: u8, cx: &mut Context<Self>) {
         if let Some(place) = self.workspace_mut().places.get_mut(place) {
             place.lanes = lanes;
+            self.save();
         }
         cx.notify();
     }
 
     pub fn set_rule(&mut self, env: Env, action: Action, rule: Rule, cx: &mut Context<Self>) {
         self.workspace_mut().rules.set(env, action, rule);
+        self.save();
         cx.notify();
     }
 
@@ -403,6 +450,7 @@ impl Hangar {
 
     pub fn set_studio_tools(&mut self, tools: StudioTools, cx: &mut Context<Self>) {
         self.workspace_mut().studio_tools = tools;
+        self.save();
         cx.notify();
     }
 

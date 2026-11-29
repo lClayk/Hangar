@@ -10,7 +10,7 @@ use hangar_core::{
     Skill, SkillKind, Status, Studio, StudioTools, Theme, ago, pick_key,
 };
 
-use crate::forms::Confirm;
+use crate::forms::{Confirm, FolderFor, folder_row};
 use crate::theme::*;
 use crate::ui::*;
 use crate::view::{Hangar, Output, Page, Section, eid};
@@ -462,7 +462,7 @@ fn output_panel(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
         .line_height(px(21.));
     for line in &agent.output {
         let color = match line.level {
-            Level::Info => c().text,
+            Level::Output | Level::Info => c().text,
             Level::Warning => c().yellow,
             Level::Error => c().red,
         };
@@ -729,7 +729,7 @@ fn places(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
 fn place_row(index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElement {
     let lanes = place.lanes;
     let (fewer, more) = (lanes.saturating_sub(1), (lanes + 1).min(Place::MAX_LANES));
-    let serving = place.sync != hangar_core::Sync::Off;
+    let serving = place.sync != hangar_core::SyncState::Off;
     card_row()
         .child(sync_dot(place.sync))
         .child(
@@ -920,7 +920,15 @@ fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                                     )
                                     .child(muted(key.owner.clone())),
                             )
-                            .child(muted(format!("Reaches {} · Secret set", view.reach(key))).text_size(TEXT_SM)),
+                            .child(muted(format!("Reaches {}", view.reach(key))).text_size(TEXT_SM))
+                            .when(!key.scopes.is_empty(), |d| {
+                                let scopes: Vec<String> = key
+                                    .scopes
+                                    .iter()
+                                    .map(|s| format!("{} {}", s.name, s.operations.join(", ")).trim().to_string())
+                                    .collect();
+                                d.child(muted(scopes.join(" · ")).text_size(TEXT_SM).truncate())
+                            }),
                     )
                     .child(muted(used))
                     .child(
@@ -1052,6 +1060,30 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
 
 fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
+    if workspace.folder.is_none() {
+        return div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(top_bar(icon("book", 16., c().muted), "Skills", None))
+            .child(
+                body("skills").child(
+                    column()
+                        .child(h1("Skills"))
+                        .child(
+                            muted("Skills live in the game's repo, in .hangar/skills. Set the game folder first.")
+                                .mt(px(4.)),
+                        )
+                        .child(
+                            div().mt(px(16.)).flex().child(
+                                pill("skills-game", "Set game folder", Pill::Outline, Some("folder"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::Game, cx))),
+                            ),
+                        ),
+                ),
+            )
+            .into_any_element();
+    }
     let mut general = Vec::new();
     let mut roles = Vec::new();
     for (index, skill) in workspace.skills.iter().enumerate() {
@@ -1079,6 +1111,7 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
             pill("add-skill", "Add skill", Pill::Outline, Some("plus")).on_click(cx.listener(|this, _, _, cx| {
                 let skills = &mut this.workspace_mut().skills;
                 skills.push(Skill {
+                    file: String::new(),
                     name: String::new(),
                     summary: String::new(),
                     kind: SkillKind::General,
@@ -1093,7 +1126,7 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                 column()
                     .child(h1("Skills"))
                     .child(
-                        muted("General skills go to every agent. Role skills go to agents working in that role.")
+                        muted("General skills go to every agent. Role skills go to agents working in that role. Each is a file in the game's .hangar/skills.")
                             .mt(px(4.)),
                     )
                     .child(h2("General"))
@@ -1145,7 +1178,7 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
                     )
                     .child(labeled("Summary", field(&editor.summary)))
                     .child(labeled("Instructions", text_area(&editor.body, 320.)))
-                    .child(muted("Changes save as you type.").text_size(TEXT_SM)),
+                    .child(muted("Saved to the game's repo as you type.").text_size(TEXT_SM)),
             ),
         )
         .into_any_element()
@@ -1185,11 +1218,19 @@ fn game(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                     .child(
                         muted("The live experience players use, and a test copy agents can work on freely.").mt(px(4.)),
                     )
-                    .child(div().mt(px(24.)).child(card([
-                        setting("Name", None, muted(workspace.name.clone())).into_any_element(),
-                        setting("Live universe", None, universe(Env::Live)).into_any_element(),
-                        setting("Test universe", None, universe(Env::Test)).into_any_element(),
-                    ])))
+                    .child(
+                        div().mt(px(24.)).child(card([
+                            setting("Name", None, muted(workspace.name.clone())).into_any_element(),
+                            setting("Live universe", None, universe(Env::Live)).into_any_element(),
+                            setting("Test universe", None, universe(Env::Test)).into_any_element(),
+                            setting(
+                                "Game folder",
+                                Some("The game's repo. Skills live in its .hangar/skills."),
+                                folder_row(workspace.folder.as_ref(), FolderFor::Game, "Not set", cx).max_w(px(420.)),
+                            )
+                            .into_any_element(),
+                        ])),
+                    )
                     .child(h2("Delete"))
                     .child(card([setting(
                         "Delete this workspace",
@@ -1423,7 +1464,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 setting("Version", None, muted(env!("CARGO_PKG_VERSION"))).into_any_element(),
                 setting(
                     "Data folder",
-                    Some("Settings and, later, workspaces live here."),
+                    Some("Settings, workspaces and agent history live here."),
                     div()
                         .flex()
                         .items_center()
@@ -1436,6 +1477,13 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                                 cx.open_with_system(&dir);
                             }
                         })),
+                )
+                .into_any_element(),
+                setting(
+                    "Demo data",
+                    Some("Replaces every workspace, key and agent with the demo."),
+                    pill("reset-demo", "Reset demo data", Pill::Outline, None)
+                        .on_click(cx.listener(|this, _, window, cx| this.confirm(Confirm::ResetDemo, window, cx))),
                 )
                 .into_any_element(),
             ]));

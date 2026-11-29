@@ -6,7 +6,7 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Status, Sync};
+use hangar_core::{Status, SyncState};
 
 use crate::theme::*;
 
@@ -153,11 +153,11 @@ pub fn radio(on: bool) -> Div {
 }
 
 /// A small dot for a place's sync state.
-pub fn sync_dot(sync: Sync) -> Div {
+pub fn sync_dot(sync: SyncState) -> Div {
     let color = match sync {
-        Sync::Off => c().faint,
-        Sync::Serving => c().yellow,
-        Sync::Connected => c().green,
+        SyncState::Off => c().faint,
+        SyncState::Serving => c().yellow,
+        SyncState::Connected => c().green,
     };
     div()
         .size(px(16.))
@@ -168,11 +168,11 @@ pub fn sync_dot(sync: Sync) -> Div {
         .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
 }
 
-pub fn sync_label(sync: Sync) -> &'static str {
+pub fn sync_label(sync: SyncState) -> &'static str {
     match sync {
-        Sync::Off => "Off",
-        Sync::Serving => "Serving, no Studio",
-        Sync::Connected => "Synced",
+        SyncState::Off => "Off",
+        SyncState::Serving => "Serving, no Studio",
+        SyncState::Connected => "Synced",
     }
 }
 
