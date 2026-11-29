@@ -8,12 +8,16 @@
 //! file per agent. Skills are markdown files in the game's repo (`skills.rs`). Key secrets are
 //! never in the model; the host keeps them in Windows Credential Manager under each `Key::id`.
 
+mod command;
 pub mod demo;
 mod settings;
 pub mod skills;
+mod snapshot;
 mod store;
 
+pub use command::{Applied, Command};
 pub use settings::{Choice, ExpiryWarning, IdleClose, Notify, Settings, Theme, Unanswered, data_dir};
+pub use snapshot::{LaneStudio, Snapshot};
 pub use store::Store;
 
 use std::collections::BTreeMap;
@@ -314,14 +318,6 @@ pub struct Place {
 
 impl Place {
     pub const MAX_LANES: u8 = 8;
-
-    /// Starts serving a place that is off, or stops one that serves.
-    pub fn toggle_sync(&mut self) {
-        self.sync = match self.sync {
-            SyncState::Off => SyncState::Serving,
-            SyncState::Serving | SyncState::Connected => SyncState::Off,
-        };
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -329,6 +325,8 @@ impl Place {
 pub enum SyncState {
     #[default]
     Off,
+    /// Rojo runs but does not answer yet.
+    Starting,
     /// Serving, but no Studio is connected.
     Serving,
     Connected,
@@ -513,6 +511,7 @@ impl Studio {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OutputLine {
     pub at: SystemTime,
     pub level: Level,
@@ -581,7 +580,37 @@ pub enum EventKind {
         result: String,
     },
     Approval(Approval),
+    /// A keyed Open Cloud call Hangar made for the agent once it was allowed; `error` when it
+    /// failed (no secret, refused by Roblox, rate limited). Never the result or the key.
+    Cloud {
+        action: Action,
+        env: Env,
+        target: String,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// A call to the outside Studio MCP, by its tool name.
+    StudioTool {
+        tool: String,
+    },
+    /// The user ended the session.
     Ended,
+    /// The agent ended the session itself, or its MCP client went away.
+    Finished {
+        finish: Finish,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+}
+
+/// How an agent's session ended without the user ending it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Finish {
+    Done,
+    Failed,
+    /// The MCP client closed HangarMCP, or it died, without ending.
+    Disconnected,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -607,7 +636,8 @@ pub enum ApprovalState {
     NoKey,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Decision {
     Allow,
     AllowForSession,
@@ -700,16 +730,31 @@ impl Agent {
         true
     }
 
-    /// Ends the session: anything still waiting is denied.
+    /// The user ends the session: anything still waiting is denied.
     pub fn end(&mut self, now: SystemTime) {
+        self.close(Phase::Ended, EventKind::Ended, now);
+    }
+
+    /// The agent ends the session, or its MCP client went away: done, failed, or ended for a
+    /// disconnect. Anything still waiting is denied.
+    pub fn finish(&mut self, finish: Finish, summary: Option<String>, now: SystemTime) {
+        let phase = match finish {
+            Finish::Done => Phase::Done,
+            Finish::Failed => Phase::Failed,
+            Finish::Disconnected => Phase::Ended,
+        };
+        self.close(phase, EventKind::Finished { finish, summary }, now);
+    }
+
+    fn close(&mut self, phase: Phase, event: EventKind, now: SystemTime) {
         let pending: Vec<usize> = self.pending().collect();
-        for event in pending {
-            self.decide(event, Decision::Deny);
+        for index in pending {
+            self.decide(index, Decision::Deny);
         }
-        self.phase = Phase::Ended;
+        self.phase = phase;
         self.studio = Studio::Closed;
         self.session_allows.clear();
-        self.events.push(Event { at: now, kind: EventKind::Ended });
+        self.events.push(Event { at: now, kind: event });
     }
 }
 

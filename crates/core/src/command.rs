@@ -1,0 +1,359 @@
+//! Every change the window makes, as one serde enum. The window applies a command to its own copy
+//! of the account at once, so the page follows the click, and sends it to the host. The host
+//! applies it to the real account, saves what `apply` says changed, and makes the side effects the
+//! window cannot: key secrets in Credential Manager, the places engine, revoking sessions. The
+//! host's next snapshot then replaces the window's copy.
+
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Account, Action, Agent, AgentId, Decision, Env, Key, Place, Rule, Settings, Studio, StudioTools, SyncState,
+    Workspace, WorkspaceId,
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum Command {
+    /// Adds the key, or replaces the one with its id (keeping when it was last used). A `secret`
+    /// is new: the host stores it in Credential Manager before the key is listed.
+    SaveKey {
+        key: Key,
+        secret: Option<String>,
+    },
+    RemoveKey {
+        key: String,
+    },
+    /// Edits a workspace, or adds one when `workspace` is None.
+    SaveWorkspace {
+        workspace: Option<WorkspaceId>,
+        name: String,
+        live: Option<u64>,
+        test: Option<u64>,
+        folder: Option<PathBuf>,
+    },
+    /// The last workspace stays.
+    RemoveWorkspace {
+        workspace: WorkspaceId,
+    },
+    SetFolder {
+        workspace: WorkspaceId,
+        folder: PathBuf,
+    },
+    SetRule {
+        workspace: WorkspaceId,
+        env: Env,
+        action: Action,
+        rule: Rule,
+    },
+    SetStudioTools {
+        workspace: WorkspaceId,
+        tools: StudioTools,
+    },
+    /// A place whose name the workspace already has is not added.
+    AddPlace {
+        workspace: WorkspaceId,
+        name: String,
+        place_id: u64,
+        folder: PathBuf,
+    },
+    RemovePlace {
+        workspace: WorkspaceId,
+        place: usize,
+    },
+    SetLanes {
+        workspace: WorkspaceId,
+        place: usize,
+        lanes: u8,
+    },
+    /// Starts or stops the place's Rojo server. The host's engine only; its state comes back in
+    /// snapshots.
+    Sync {
+        workspace: WorkspaceId,
+        place: usize,
+        on: bool,
+    },
+    /// A task for an agent to claim.
+    QueueTask {
+        workspace: WorkspaceId,
+        title: String,
+        goal: String,
+        place: String,
+        client: String,
+        skills: Vec<String>,
+    },
+    RenameAgent {
+        workspace: WorkspaceId,
+        agent: AgentId,
+        title: String,
+    },
+    /// Only an agent that is not working is removed.
+    RemoveAgent {
+        workspace: WorkspaceId,
+        agent: AgentId,
+    },
+    Decide {
+        workspace: WorkspaceId,
+        agent: AgentId,
+        event: usize,
+        decision: Decision,
+    },
+    /// Ends a working agent's session: the host revokes its tools and closes its Studio.
+    EndSession {
+        workspace: WorkspaceId,
+        agent: AgentId,
+    },
+    /// Shows, hides or closes a lane's Studio. The host's engine only.
+    Studio {
+        workspace: WorkspaceId,
+        place: String,
+        lane: u8,
+        studio: Studio,
+    },
+    /// The settings the host acts on changed; the window has saved them.
+    Settings(Settings),
+    /// Throws everything away for the demo. The host's store does it, so `apply` does nothing.
+    ResetDemo,
+}
+
+/// What `Command::apply` changed, so the host saves exactly that.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Applied {
+    /// Nothing in the account changed, or the command no longer applies.
+    Nothing,
+    /// account.json.
+    Account,
+    /// This agent's file, and account.json with it (a new agent takes an id).
+    Agent(WorkspaceId, AgentId),
+    /// These agents' files go; account.json changed too.
+    Removed(Vec<AgentId>),
+}
+
+impl Command {
+    /// Makes the command's change to `account`. Commands that name something gone do nothing.
+    pub fn apply(&self, account: &mut Account, now: SystemTime) -> Applied {
+        let workspace = |account: &mut Account, id: WorkspaceId| account.workspaces.iter().position(|w| w.id == id);
+        match self {
+            Command::SaveKey { key, .. } => {
+                match account.keys.iter_mut().find(|k| k.id == key.id) {
+                    Some(existing) => *existing = Key { last_used: existing.last_used, ..key.clone() },
+                    None => account.keys.push(key.clone()),
+                }
+                Applied::Account
+            }
+            Command::RemoveKey { key } => {
+                account.keys.retain(|k| &k.id != key);
+                Applied::Account
+            }
+            Command::SaveWorkspace { workspace: Some(id), name, live, test, folder } => {
+                let Some(w) = account.workspaces.iter_mut().find(|w| w.id == *id) else { return Applied::Nothing };
+                w.name = name.clone();
+                w.set_experience(Env::Live, *live);
+                w.set_experience(Env::Test, *test);
+                if w.folder != *folder {
+                    w.folder = folder.clone();
+                    w.reload_skills();
+                }
+                Applied::Account
+            }
+            Command::SaveWorkspace { workspace: None, name, live, test, folder } => {
+                let id = WorkspaceId(account.next_id());
+                let mut new = Workspace::new(id, name.clone(), *live, *test);
+                new.folder = folder.clone();
+                new.reload_skills();
+                account.workspaces.push(new);
+                Applied::Account
+            }
+            Command::RemoveWorkspace { workspace: id } => {
+                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
+                let agents = account.workspaces[index].agents.iter().map(|a| a.id).collect();
+                match account.remove_workspace(index, 0) {
+                    Some(_) => Applied::Removed(agents),
+                    None => Applied::Nothing,
+                }
+            }
+            Command::SetFolder { workspace: id, folder } => {
+                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
+                let w = &mut account.workspaces[index];
+                w.folder = Some(folder.clone());
+                w.reload_skills();
+                Applied::Account
+            }
+            Command::SetRule { workspace: id, env, action, rule } => {
+                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
+                account.workspaces[index].rules.set(*env, *action, *rule);
+                Applied::Account
+            }
+            Command::SetStudioTools { workspace: id, tools } => {
+                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
+                account.workspaces[index].studio_tools = *tools;
+                Applied::Account
+            }
+            Command::AddPlace { workspace: id, name, place_id, folder } => {
+                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
+                let places = &mut account.workspaces[index].places;
+                if places.iter().any(|p| &p.name == name) {
+                    return Applied::Nothing;
+                }
+                let place = Place {
+                    name: name.clone(),
+                    place_id: *place_id,
+                    folder: folder.clone(),
+                    sync: SyncState::Off,
+                    lanes: 0,
+                };
+                places.push(place);
+                Applied::Account
+            }
+            Command::RemovePlace { workspace: id, place } => {
+                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
+                let places = &mut account.workspaces[index].places;
+                if *place >= places.len() {
+                    return Applied::Nothing;
+                }
+                places.remove(*place);
+                Applied::Account
+            }
+            Command::SetLanes { workspace: id, place, lanes } => {
+                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
+                let Some(place) = account.workspaces[index].places.get_mut(*place) else { return Applied::Nothing };
+                place.lanes = (*lanes).min(Place::MAX_LANES);
+                Applied::Account
+            }
+            Command::QueueTask { workspace: id, title, goal, place, client, skills } => {
+                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
+                let agent = AgentId(account.next_id());
+                let task = Agent::queued(
+                    agent,
+                    title.clone(),
+                    goal.clone(),
+                    place.clone(),
+                    client.clone(),
+                    skills.clone(),
+                    now,
+                );
+                account.workspaces[index].agents.push(task);
+                Applied::Agent(*id, agent)
+            }
+            Command::RenameAgent { workspace: id, agent, title } => with_agent(account, *id, *agent, |a| {
+                a.title = title.clone();
+                true
+            }),
+            Command::RemoveAgent { workspace: id, agent } => {
+                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
+                let w = &mut account.workspaces[index];
+                let Some(position) = w.agents.iter().position(|a| a.id == *agent) else { return Applied::Nothing };
+                match w.remove_agent(position) {
+                    Some(removed) => Applied::Removed(vec![removed.id]),
+                    None => Applied::Nothing,
+                }
+            }
+            Command::Decide { workspace: id, agent, event, decision } => {
+                with_agent(account, *id, *agent, |a| a.decide(*event, *decision))
+            }
+            Command::EndSession { workspace: id, agent } => with_agent(account, *id, *agent, |a| {
+                let live = a.live();
+                if live {
+                    a.end(now);
+                }
+                live
+            }),
+            Command::Sync { .. } | Command::Studio { .. } | Command::Settings(_) | Command::ResetDemo => {
+                Applied::Nothing
+            }
+        }
+    }
+}
+
+/// Runs `change` on the agent; it answers whether it changed anything.
+fn with_agent(
+    account: &mut Account,
+    workspace: WorkspaceId,
+    agent: AgentId,
+    change: impl FnOnce(&mut Agent) -> bool,
+) -> Applied {
+    let found = account
+        .workspaces
+        .iter_mut()
+        .find(|w| w.id == workspace)
+        .and_then(|w| w.agents.iter_mut().find(|a| a.id == agent));
+    match found.map(change) {
+        Some(true) => Applied::Agent(workspace, agent),
+        _ => Applied::Nothing,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{ApprovalState, EventKind, Phase, Status, demo};
+
+    fn account() -> (Account, SystemTime) {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        (demo::account(now, &std::env::temp_dir().join("HangarCommandTest")), now)
+    }
+
+    #[test]
+    fn commands_name_things_by_id_and_say_what_to_save() {
+        let (mut account, now) = account();
+        let first = account.workspaces[0].id;
+        let queue = Command::QueueTask {
+            workspace: first,
+            title: "Fix the door".into(),
+            goal: String::new(),
+            place: "Lobby".into(),
+            client: "Codex".into(),
+            skills: vec![],
+        };
+        let Applied::Agent(_, task) = queue.apply(&mut account, now) else { panic!() };
+        let agents = &account.workspaces[0].agents;
+        assert_eq!((agents.last().unwrap().id, agents.last().unwrap().status()), (task, Status::Queued));
+
+        // A removed workspace's agents go with it, and a command naming it does nothing after.
+        let second = account.workspaces[1].id;
+        let remove = Command::RemoveWorkspace { workspace: first };
+        let ids: Vec<AgentId> = account.workspaces[0].agents.iter().map(|a| a.id).collect();
+        assert_eq!(remove.apply(&mut account, now), Applied::Removed(ids));
+        assert_eq!(account.workspaces[0].id, second);
+        let rule = Command::SetRule { workspace: first, env: Env::Live, action: Action::Publish, rule: Rule::Deny };
+        assert_eq!(rule.apply(&mut account, now), Applied::Nothing);
+        assert_eq!(Command::RemoveWorkspace { workspace: second }.apply(&mut account, now), Applied::Nothing);
+
+        let add = Command::AddPlace { workspace: second, name: "Main".into(), place_id: 1, folder: "C:/MyGame".into() };
+        assert_eq!(add.apply(&mut account, now), Applied::Nothing, "the workspace has a place named Main");
+    }
+
+    #[test]
+    fn deciding_and_ending_change_only_a_working_agent() {
+        let (mut account, now) = account();
+        let workspace = account.workspaces[0].id;
+        // The demo's shop agent waits on an approval to publish.
+        let (agent, event) = {
+            let (index, event) = account.workspaces[0].pending().next().unwrap();
+            (account.workspaces[0].agents[index].id, event)
+        };
+        let decide = Command::Decide { workspace, agent, event, decision: Decision::Allow };
+        assert_eq!(decide.apply(&mut account, now), Applied::Agent(workspace, agent));
+        assert_eq!(decide.apply(&mut account, now), Applied::Nothing, "an answered approval stays answered");
+
+        let end = Command::EndSession { workspace, agent };
+        assert_eq!(end.apply(&mut account, now), Applied::Agent(workspace, agent));
+        assert_eq!(end.apply(&mut account, now), Applied::Nothing, "an ended agent stays ended");
+        let ended = account.workspaces[0].agents.iter().find(|a| a.id == agent).unwrap();
+        assert_eq!(ended.phase, Phase::Ended);
+        let EventKind::Approval(approval) = &ended.events[event].kind else { panic!() };
+        assert_eq!(approval.state, ApprovalState::Allowed);
+    }
+
+    #[test]
+    fn commands_cross_the_pipe() {
+        let command = Command::Settings(Settings { show_new_studios: true, ..Settings::default() });
+        let back: Command = serde_json::from_str(&serde_json::to_string(&command).unwrap()).unwrap();
+        let Command::Settings(settings) = back else { panic!() };
+        assert!(settings.show_new_studios);
+    }
+}

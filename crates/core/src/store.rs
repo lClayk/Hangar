@@ -1,4 +1,5 @@
-//! Saving the model in Hangar's data folder (`data_dir`), for the window now and the host next.
+//! Saving the model in Hangar's data folder (`data_dir`). Only the host saves; the window sends it
+//! commands.
 //!
 //! - `account.json`: keys (metadata only, never secrets) and each workspace's name, experiences,
 //!   folder, rules, places and Studio tools. Replaced whole on every save, so a crash never leaves
@@ -18,7 +19,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Account, Agent, AgentId, Event, Workspace, WorkspaceId, data_dir, demo, skills};
+use crate::{Account, Agent, AgentId, Event, Workspace, WorkspaceId, demo, skills};
 
 /// A data folder holding a saved account.
 pub struct Store {
@@ -43,11 +44,6 @@ struct SavedHeader {
 impl Store {
     pub fn new(dir: PathBuf) -> Store {
         Store { dir }
-    }
-
-    /// Hangar's own data folder: `HANGAR_DATA_DIR`, or `%LOCALAPPDATA%\Hangar`.
-    pub fn open() -> Option<Store> {
-        data_dir().map(Store::new)
     }
 
     fn account_path(&self) -> PathBuf {
@@ -221,7 +217,7 @@ mod tests {
         let game = &mut account.workspaces[1];
         game.rules.set(Env::Test, Action::Publish, Rule::Deny);
         game.studio_tools = StudioTools::Community;
-        game.places[0].toggle_sync();
+        game.places[0].sync = crate::SyncState::Serving;
         store.save(&account).unwrap();
 
         let loaded = store.load().unwrap().unwrap();
