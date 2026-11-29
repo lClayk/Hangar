@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/app"]
+members = ["crates/*"]
 # Vendored crates patched in through [patch.crates-io] below (see patches/README.md); not ours to lint.
 exclude = ["patches"]
 resolver = "3"
