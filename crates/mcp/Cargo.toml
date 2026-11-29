@@ -1,0 +1,20 @@
+[package]
+name = "hangar-mcp"
+description = "HangarMCP: the stdio MCP server an agent session runs, talking only to the Hangar host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "HangarMCP"
+path = "src/main.rs"
+
+[dependencies]
+hangar-control = { path = "../control" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+hangar-control = { path = "../control", features = ["fake"] }
+tempfile = "3"

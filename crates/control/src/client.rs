@@ -1,0 +1,106 @@
+//! HangarMCP's side: blocking typed calls to the running host.
+
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::protocol::{Call, SessionId};
+use crate::{ControlError, control_path};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug)]
+pub enum ClientError {
+    /// No control.json, or nothing answers at its port: Hangar is closed.
+    NotRunning,
+    /// control.json is unreadable, or the host broke off or sent something that is not a reply.
+    Unreachable(String),
+    /// The host refused the call.
+    Refused(ControlError),
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClientError::NotRunning => {
+                f.write_str("Hangar is not running. Ask the user to open Hangar, then try again.")
+            }
+            ClientError::Unreachable(message) => write!(f, "Could not reach Hangar: {message}"),
+            ClientError::Refused(error) => f.write_str(&error.message),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+/// Calls the host recorded in a control.json. It is read on every call, so a host that restarted
+/// on a new port is found again.
+pub struct Client {
+    path: Option<PathBuf>,
+}
+
+impl Client {
+    /// The client for Hangar's own control.json ([`control_path`]).
+    pub fn locate() -> Client {
+        Client { path: control_path() }
+    }
+
+    pub fn new(path: PathBuf) -> Client {
+        Client { path: Some(path) }
+    }
+
+    /// Sends `call` for `session` (None only for `register`) and waits up to `C::TIMEOUT`.
+    pub fn call<C: Call>(&self, session: Option<SessionId>, call: &C) -> Result<C::Reply, ClientError> {
+        let path = self.path.as_ref().ok_or(ClientError::NotRunning)?;
+        let data = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(ClientError::NotRunning),
+            Err(error) => return Err(ClientError::Unreachable(error.to_string())),
+        };
+        let info: Value = serde_json::from_slice(&data).map_err(|error| ClientError::Unreachable(error.to_string()))?;
+        let port = info.get("port").and_then(Value::as_u64).and_then(|port| u16::try_from(port).ok());
+        let (Some(port), Some(token)) = (port, info.get("token").and_then(Value::as_str)) else {
+            return Err(ClientError::Unreachable("control.json has no port and token".into()));
+        };
+        let body = json!({ "op": C::OP, "session": session, "args": call }).to_string();
+        let (status, reply) = post(port, token, body.as_bytes(), C::TIMEOUT).map_err(|error| match error.kind() {
+            io::ErrorKind::ConnectionRefused => ClientError::NotRunning,
+            _ => ClientError::Unreachable(error.to_string()),
+        })?;
+        if (200..300).contains(&status) {
+            return serde_json::from_slice(&reply).map_err(|error| ClientError::Unreachable(error.to_string()));
+        }
+        let message = serde_json::from_slice::<Value>(&reply)
+            .ok()
+            .and_then(|reply| Some(reply.get("error")?.as_str()?.to_string()))
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        Err(ClientError::Refused(ControlError::new(message, status)))
+    }
+}
+
+/// One `POST /call` to 127.0.0.1:`port`; the server closes the connection after its reply.
+fn post(port: u16, token: &str, body: &[u8], timeout: Duration) -> io::Result<(u16, Vec<u8>)> {
+    let stream = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), CONNECT_TIMEOUT)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.set_nodelay(true)?;
+    let head = format!(
+        "POST /call HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut message = head.into_bytes();
+    message.extend_from_slice(body);
+    (&stream).write_all(&message)?;
+    let mut response = Vec::new();
+    (&stream).read_to_end(&mut response)?;
+
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "Not an HTTP reply");
+    let split = response.windows(4).position(|window| window == b"\r\n\r\n").ok_or_else(bad)?;
+    let head = String::from_utf8_lossy(&response[..split]);
+    let status = head.split(' ').nth(1).and_then(|code| code.parse().ok()).ok_or_else(bad)?;
+    Ok((status, response[split + 4..].to_vec()))
+}

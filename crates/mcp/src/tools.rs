@@ -1,0 +1,196 @@
+//! Hangar's own tools. Each one is one control call (cloud may add a wait); arguments are parsed
+//! straight into the call's protocol type, so schema property names match its fields.
+
+use hangar_control::{
+    ActionReply, ActionRequest, Call, ClaimTask, EndReason, GetSkill, LaneCall, ListPlaces, ListSkills, ListTasks,
+    Playtest, ReadOutput, RunLuau, StartTask, WaitApproval,
+};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+
+use crate::session::Session;
+
+/// A tool's arguments, as the agent sent them.
+pub type Args = Map<String, Value>;
+
+/// Tools that work in the session's Studio, left out when the game uses an outside Studio MCP.
+const STUDIO_TOOLS: [&str; 3] = ["run_luau", "playtest", "studio_output"];
+
+/// The tools/list entries, in the order agents see them.
+pub fn specs(outside_studio: bool) -> Vec<Value> {
+    let specs = json!([
+        {
+            "name": "task",
+            "description": "Your task. list: tasks the user queued. claim: take one. start: begin your own. \
+                The reply names the skills for its role.",
+            "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
+                "action": {"type": "string", "enum": ["list", "claim", "start"]},
+                "task": {"type": "integer", "description": "For claim: the task id"},
+                "title": {"type": "string", "description": "For start: a few words"},
+                "goal": {"type": "string", "description": "For start: what done looks like"},
+                "place": {"type": "string", "description": "For start: the place it is about"}}},
+        },
+        {
+            "name": "places",
+            "description": "The game's places: id, project folder, sync state and lanes in use.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+        },
+        {
+            "name": "lane",
+            "description": "Your own copy of a place. open gives you its folder, synced by Rojo into its own \
+                Studio; edit files there. close closes its Studio.",
+            "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
+                "action": {"type": "string", "enum": ["open", "close"]},
+                "place": {"type": "string", "description": "For open: place name"},
+                "hidden": {"type": "boolean", "description": "For open: Studio without a window. Omit for the \
+                    user's setting."}}},
+        },
+        {
+            "name": "run_luau",
+            "description": "Run Luau in your lane's Studio and get what it returns and prints.",
+            "inputSchema": {"type": "object", "required": ["code"], "additionalProperties": false, "properties": {
+                "code": {"type": "string"},
+                "context": {"type": "string", "enum": ["edit", "server"], "default": "edit",
+                    "description": "server: a running playtest's server"}}},
+        },
+        {
+            "name": "playtest",
+            "description": "Start or stop a playtest in your lane's Studio.",
+            "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
+                "action": {"type": "string", "enum": ["start", "stop"]},
+                "players": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1}}},
+        },
+        {
+            "name": "studio_output",
+            "description": "Your lane's Studio Output, oldest first. Pass after (the last seq you saw) for new \
+                lines only.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "after": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500}}},
+        },
+        {
+            "name": "cloud",
+            "description": "An Open Cloud action on the game's live or test experience. The game's rules allow, \
+                deny, or ask the user, so this may wait. params: read_datastore {datastore, key?, scope?}, \
+                write_datastore {datastore, key, value, scope?}, publish {place}, execute_luau {place, code}, \
+                upload_asset {file, name, type}, edit_product {product, name?, price?, description?}.",
+            "inputSchema": {"type": "object", "required": ["action", "env", "target"], "additionalProperties": false,
+                "properties": {
+                    "action": {"type": "string", "enum":
+                        ["read_datastore", "write_datastore", "publish", "execute_luau", "upload_asset", "edit_product"]},
+                    "env": {"type": "string", "enum": ["live", "test"]},
+                    "target": {"type": "string", "description": "What it touches, as the user sees it in the \
+                        approval: a DataStore and key, a place, an asset, a product"},
+                    "params": {"type": "object"}}},
+        },
+        {
+            "name": "wait",
+            "description": "Keep waiting for an approval cloud reported as waiting.",
+            "inputSchema": {"type": "object", "required": ["approval"], "additionalProperties": false,
+                "properties": {"approval": {"type": "integer"}}},
+        },
+        {
+            "name": "skill",
+            "description": "Read a skill by name. Without name: the skills for your task.",
+            "inputSchema": {"type": "object", "additionalProperties": false,
+                "properties": {"name": {"type": "string"}}},
+        },
+        {
+            "name": "end",
+            "description": "End your session when the task is done or you cannot finish it. Closes your lane's \
+                Studio and revokes these tools.",
+            "inputSchema": {"type": "object", "required": ["outcome"], "additionalProperties": false, "properties": {
+                "outcome": {"type": "string", "enum": ["done", "failed"]},
+                "summary": {"type": "string", "description": "What you did, or why it failed"}}},
+        },
+    ]);
+    let Value::Array(specs) = specs else { unreachable!() };
+    specs.into_iter().filter(|spec| !outside_studio || !STUDIO_TOOLS.iter().any(|tool| spec["name"] == *tool)).collect()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TaskAction {
+    List,
+    Claim,
+    Start,
+}
+
+#[derive(Deserialize)]
+struct TaskArgs {
+    action: TaskAction,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    Done,
+    Failed,
+}
+
+#[derive(Deserialize)]
+struct EndArgs {
+    outcome: Outcome,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+/// Runs one of Hangar's tools; the text is the agent's result.
+pub fn run(session: &Session, name: &str, args: &Args) -> Result<String, String> {
+    match name {
+        "task" => match parse::<TaskArgs>(args)?.action {
+            TaskAction::List => reply(session, &ListTasks),
+            TaskAction::Claim => reply(session, &parse::<ClaimTask>(args)?),
+            TaskAction::Start => reply(session, &parse::<StartTask>(args)?),
+        },
+        "places" => reply(session, &ListPlaces),
+        "lane" => reply(session, &parse::<LaneCall>(args)?),
+        "run_luau" => reply(session, &parse::<RunLuau>(args)?),
+        "playtest" => reply(session, &parse::<Playtest>(args)?),
+        "studio_output" => reply(session, &parse::<ReadOutput>(args)?),
+        "cloud" => match session.call(&parse::<ActionRequest>(args)?)? {
+            // Wait right away, so most approvals settle within this one call.
+            ActionReply::Pending { approval } => settled(session.call(&WaitApproval { approval })?),
+            reply => settled(reply),
+        },
+        "wait" => settled(session.call(&parse::<WaitApproval>(args)?)?),
+        "skill" => match args.contains_key("name") {
+            true => Ok(session.call(&parse::<GetSkill>(args)?)?.body),
+            false => reply(session, &ListSkills),
+        },
+        "end" => {
+            let args = parse::<EndArgs>(args)?;
+            let reason = match args.outcome {
+                Outcome::Done => EndReason::Done,
+                Outcome::Failed => EndReason::Failed,
+            };
+            // Register first, so the host hears of a session that ends before any other call.
+            session.id()?;
+            session.end(reason, args.summary)?;
+            Ok("Session ended.".into())
+        }
+        _ => Err(format!("Unknown tool {name}")),
+    }
+}
+
+fn parse<T: DeserializeOwned>(args: &Args) -> Result<T, String> {
+    serde_json::from_value(Value::Object(args.clone())).map_err(|error| format!("Invalid arguments: {error}"))
+}
+
+/// The call's reply as compact JSON.
+fn reply<C: Call>(session: &Session, call: &C) -> Result<String, String> {
+    let reply = session.call(call)?;
+    serde_json::to_string(&reply).map_err(|error| error.to_string())
+}
+
+/// A gated action's result; a refusal is a tool error, and still waiting says to call wait.
+fn settled(reply: ActionReply) -> Result<String, String> {
+    match reply {
+        ActionReply::Done { result } => Ok(result.to_string()),
+        ActionReply::Denied { reason } => Err(format!("Denied: {reason}")),
+        ActionReply::Pending { approval } => {
+            Ok(format!("Waiting for the user to approve. Call wait with approval {} to keep waiting.", approval.0))
+        }
+    }
+}
