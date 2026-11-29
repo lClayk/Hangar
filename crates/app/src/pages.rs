@@ -275,7 +275,8 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
         .flex_col()
         .child(div().absolute().left(px(6.5)).top(px(15.)).bottom(px(15.)).w(px(1.)).bg(rgb(c().border_2)));
     for (event_index, event) in agent.events.iter().enumerate() {
-        events = events.child(event_view(index, agent, event_index, event, None, now, cx));
+        events =
+            events.child(view.settle(index, event_index, event_view(index, agent, event_index, event, None, now, cx)));
     }
 
     let nav = |id: &'static str, name: &'static str, to: usize, hint: &'static str| {
@@ -290,7 +291,7 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
             .child(icon(name, 16., c().muted))
     };
     let top = top_bar(
-        status_glyph(status, 16.),
+        view.glyph(index, status, 16.),
         agent.title.clone(),
         Some(format!("{} in {}", agent.client, place_label(agent))),
     )
@@ -336,7 +337,7 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
         .flex_shrink_0()
         .pt(px(12.))
         .px(px(22.))
-        .child(prop("Status", [prop_value(status_glyph(status, 14.), status_label(status))]))
+        .child(prop("Status", [prop_value(view.glyph(index, status, 14.), status_label(status))]))
         .child(prop(
             "Place",
             [
@@ -630,7 +631,11 @@ fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElem
     let mut list = column();
     for (agent_index, event) in all {
         let agent = &workspace.agents[agent_index];
-        list = list.child(event_view(agent_index, agent, event, &agent.events[event], Some(&agent.title), now, cx));
+        list = list.child(view.settle(
+            agent_index,
+            event,
+            event_view(agent_index, agent, event, &agent.events[event], Some(&agent.title), now, cx),
+        ));
     }
     div()
         .flex()
@@ -969,12 +974,21 @@ fn choice<T: Choice>(
 }
 
 /// A switch for an on/off setting; clicking it saves the flipped value through `set`.
-fn toggle(id: &'static str, on: bool, set: fn(&mut Settings, bool), cx: &mut Context<Hangar>) -> impl IntoElement {
+fn toggle(
+    view: &Hangar,
+    id: &'static str,
+    on: bool,
+    set: fn(&mut Settings, bool),
+    cx: &mut Context<Hangar>,
+) -> impl IntoElement {
     div()
         .id(id)
         .cursor_pointer()
-        .on_click(cx.listener(move |this, _, _, cx| this.update_settings(|s| set(s, !on), cx)))
-        .child(switch(on))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.flipped = Some(id);
+            this.update_settings(|s| set(s, !on), cx)
+        }))
+        .child(switch(on, (view.flipped == Some(id)).then(|| eid("switch-slide", on as usize))))
 }
 
 fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyElement {
@@ -1026,7 +1040,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
             page = page.child(h2("Theme")).child(card(themes)).child(h2("Sidebar")).child(card([setting(
                 "Hide finished agents",
                 Some("Done and ended agents leave the sidebar. They stay in Overview and Activity."),
-                toggle("hide-finished", s.hide_finished, |s, on| s.hide_finished = on, cx),
+                toggle(view, "hide-finished", s.hide_finished, |s, on| s.hide_finished = on, cx),
             )
             .into_any_element()]));
         }
@@ -1037,7 +1051,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                     setting(
                         "Show new Studio windows",
                         Some("Each agent's Studio starts hidden unless this is on. You can show one any time."),
-                        toggle("show-studios", s.show_new_studios, |s, on| s.show_new_studios = on, cx),
+                        toggle(view, "show-studios", s.show_new_studios, |s, on| s.show_new_studios = on, cx),
                     )
                     .into_any_element(),
                     setting(
@@ -1075,25 +1089,25 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                     setting(
                         "An agent asks for approval",
                         None,
-                        toggle("notify-approvals", n.approvals, |s, on| s.notify.approvals = on, cx),
+                        toggle(view, "notify-approvals", n.approvals, |s, on| s.notify.approvals = on, cx),
                     )
                     .into_any_element(),
                     setting(
                         "An agent finishes",
                         None,
-                        toggle("notify-finished", n.finished, |s, on| s.notify.finished = on, cx),
+                        toggle(view, "notify-finished", n.finished, |s, on| s.notify.finished = on, cx),
                     )
                     .into_any_element(),
                     setting(
                         "An agent fails",
                         None,
-                        toggle("notify-failed", n.failed, |s, on| s.notify.failed = on, cx),
+                        toggle(view, "notify-failed", n.failed, |s, on| s.notify.failed = on, cx),
                     )
                     .into_any_element(),
                     setting(
                         "A key is about to expire",
                         None,
-                        toggle("notify-expiring", n.expiring, |s, on| s.notify.expiring = on, cx),
+                        toggle(view, "notify-expiring", n.expiring, |s, on| s.notify.expiring = on, cx),
                     )
                     .into_any_element(),
                 ]));
@@ -1103,13 +1117,13 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 setting(
                     "Share anonymous usage data",
                     Some("Which pages and features get used, to decide what to build. Never project names, code or keys."),
-                    toggle("usage-data", s.usage_data, |s, on| s.usage_data = on, cx),
+                    toggle(view, "usage-data", s.usage_data, |s, on| s.usage_data = on, cx),
                 )
                 .into_any_element(),
                 setting(
                     "Send crash reports",
                     Some("What Hangar was doing when it crashed."),
-                    toggle("crash-reports", s.crash_reports, |s, on| s.crash_reports = on, cx),
+                    toggle(view, "crash-reports", s.crash_reports, |s, on| s.crash_reports = on, cx),
                 )
                 .into_any_element(),
             ]));

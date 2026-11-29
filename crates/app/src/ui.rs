@@ -84,29 +84,33 @@ pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: boo
         .cursor_pointer()
         .text_color(rgb(if on { c().title } else { c().faint }))
         .when(on, |d| d.bg(rgb(c().input)))
-        .when(!on, |d| d.hover(|s| s.text_color(rgb(c().text))))
+        .when(!on, |d| d.hover(|s| s.text_color(rgb(c().text))).active(|s| s.bg(rgb(c().nav_on))))
         .child(label.into())
 }
 
-/// An on/off switch.
-pub fn switch(on: bool) -> Div {
+/// An on/off switch; when `slide` is set (the user just flipped it) the knob slides across.
+pub fn switch(on: bool, slide: Option<ElementId>) -> Div {
     let (width, knob, inset) = (30., 14., 3.);
-    div()
-        .relative()
-        .flex_shrink_0()
-        .w(px(width))
-        .h(px(knob + inset * 2.))
+    let (off_x, on_x) = (inset, width - knob - inset);
+    let dot = div()
+        .absolute()
+        .top(px(inset))
+        .left(px(if on { on_x } else { off_x }))
+        .size(px(knob))
         .rounded_full()
-        .bg(rgb(if on { c().title } else { c().border_2 }))
-        .child(
-            div()
-                .absolute()
-                .top(px(inset))
-                .left(px(if on { width - knob - inset } else { inset }))
-                .size(px(knob))
-                .rounded_full()
-                .bg(rgb(if on { c().frame } else { c().muted })),
-        )
+        .bg(rgb(if on { c().frame } else { c().muted }));
+    let track = div().relative().flex_shrink_0().w(px(width)).h(px(knob + inset * 2.)).rounded_full().bg(rgb(if on {
+        c().title
+    } else {
+        c().border_2
+    }));
+    match slide {
+        Some(id) => {
+            let (from, to) = if on { (off_x, on_x) } else { (on_x, off_x) };
+            track.child(dot.with_animation(id, ease(220), move |el, t| el.left(px(from + (to - from) * t))))
+        }
+        None => track.child(dot),
+    }
 }
 
 /// A settings row: the label and an optional hint on the left, the control on the right.
@@ -202,6 +206,7 @@ pub fn pill(
             None => d.border_1().border_color(rgb(c().border_2)),
         })
         .hover(move |s| s.bg(rgb(hover)))
+        .active(|s| s.opacity(0.75))
         .when_some(lead, |d, name| d.child(icon(name, 14., c().muted)))
         .child(label.into())
 }
@@ -219,6 +224,7 @@ pub fn round(id: impl Into<ElementId>, name: &'static str, outlined: bool) -> St
         .cursor_pointer()
         .when(outlined, |d| d.border_1().border_color(rgb(c().border_2)))
         .hover(|s| s.bg(rgb(c().input)))
+        .active(|s| s.bg(rgb(c().border_2)))
         .child(icon(name, 16., c().nav))
 }
 

@@ -92,8 +92,16 @@ pub struct Hangar {
     /// Where Settings' Back returns to.
     back: Page,
     menu_open: bool,
-    /// Counts page changes, so each new page fades in once.
-    transition: usize,
+    /// The approval or session end the user just caused, as (agent, event), so it settles in
+    /// with a short animation; cleared on navigation.
+    pub fresh: Option<(usize, usize)>,
+    fresh_seq: usize,
+    /// The settings switch the user just flipped, so its knob slides.
+    pub flipped: Option<&'static str>,
+    /// The sidebar row under the pointer, and the one it just left, for hover fades.
+    hover: Option<SharedString>,
+    hover_prev: Option<SharedString>,
+    hover_seq: usize,
     /// Counts groups unfolding, so their items fade in once.
     unfolds: usize,
     /// Sidebar groups the user folded away.
@@ -121,7 +129,12 @@ impl Hangar {
         Hangar {
             account: hangar_core::demo::account(SystemTime::now()),
             collapsed: Vec::new(),
-            transition: 0,
+            fresh: None,
+            fresh_seq: 0,
+            flipped: None,
+            hover: None,
+            hover_prev: None,
+            hover_seq: 0,
             unfolds: 0,
             current: 0,
             page: Page::Agent(0),
@@ -145,10 +158,9 @@ impl Hangar {
         if !matches!(self.page, Page::Settings(_)) {
             self.back = self.page;
         }
-        if self.page != page {
-            self.transition += 1;
-        }
         self.page = page;
+        self.fresh = None;
+        self.flipped = None;
         self.menu_open = false;
         cx.notify();
     }
@@ -156,24 +168,90 @@ impl Hangar {
     fn switch_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
         self.current = index;
         self.page = Page::Overview;
-        self.transition += 1;
+        self.fresh = None;
         self.menu_open = false;
         cx.notify();
     }
 
     pub fn decide(&mut self, agent: usize, event: usize, decision: Decision, cx: &mut Context<Self>) {
-        if let Some(agent) = self.workspace_mut().agents.get_mut(agent) {
-            agent.decide(event, decision);
+        if let Some(a) = self.workspace_mut().agents.get_mut(agent)
+            && a.decide(event, decision)
+        {
+            self.mark_fresh(agent, event);
         }
         cx.notify();
     }
 
     pub fn end_session(&mut self, agent: usize, cx: &mut Context<Self>) {
-        if let Some(agent) = self.workspace_mut().agents.get_mut(agent) {
-            agent.end(SystemTime::now());
-            agent.studio_hidden = true;
+        if let Some(a) = self.workspace_mut().agents.get_mut(agent) {
+            a.end(SystemTime::now());
+            a.studio_hidden = true;
+            let last = a.events.len() - 1;
+            self.mark_fresh(agent, last);
         }
         cx.notify();
+    }
+
+    fn mark_fresh(&mut self, agent: usize, event: usize) {
+        self.fresh = Some((agent, event));
+        self.fresh_seq += 1;
+    }
+
+    /// The agent's status glyph, fading in when the user just changed its status.
+    pub fn glyph(&self, agent: usize, status: Status, size: f32) -> AnyElement {
+        let glyph = status_glyph(status, size);
+        if self.fresh.is_some_and(|(a, _)| a == agent) {
+            glyph
+                .with_animation(eid("status-in", self.fresh_seq), ease(520), |el, t| el.opacity(0.1 + 0.9 * t))
+                .into_any_element()
+        } else {
+            glyph.into_any_element()
+        }
+    }
+
+    /// Fades an activity entry in and lifts it into place when the user just caused it.
+    pub fn settle(&self, agent: usize, event: usize, entry: AnyElement) -> AnyElement {
+        if self.fresh == Some((agent, event)) {
+            div()
+                .relative()
+                .child(entry)
+                .with_animation(eid("settle", self.fresh_seq), ease(360), |el, t| el.opacity(t).top(px(6. * (1. - t))))
+                .into_any_element()
+        } else {
+            entry
+        }
+    }
+
+    fn set_hover(&mut self, key: &SharedString, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            if self.hover.as_ref() == Some(key) {
+                return;
+            }
+            self.hover_prev = self.hover.replace(key.clone());
+        } else if self.hover.as_ref() == Some(key) {
+            self.hover_prev = self.hover.take();
+        } else {
+            return;
+        }
+        self.hover_seq += 1;
+        cx.notify();
+    }
+
+    /// Gives `row` a hover background that fades in fast and out a little slower.
+    fn hover_fade(&self, key: SharedString, row: Stateful<Div>, color: u32, cx: &mut Context<Self>) -> AnyElement {
+        let entered = self.hover.as_ref() == Some(&key);
+        let left = self.hover_prev.as_ref() == Some(&key);
+        let row = row.on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.set_hover(&key, *hovered, cx)));
+        let tint = move |t: f32| Hsla::from(rgb(color)).opacity(t);
+        if entered {
+            row.with_animation(eid("hover-in", self.hover_seq), ease(90), move |el, t| el.bg(tint(t)))
+                .into_any_element()
+        } else if left {
+            row.with_animation(eid("hover-out", self.hover_seq), ease(240), move |el, t| el.bg(tint(1. - t)))
+                .into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
 
     pub fn toggle_studio(&mut self, agent: usize, cx: &mut Context<Self>) {
@@ -344,7 +422,7 @@ impl Hangar {
         );
         for (index, section) in Section::ALL.into_iter().enumerate() {
             sidebar = sidebar.child(self.nav(
-                eid("nav-section", index),
+                format!("nav-section-{index}"),
                 icon(section.icon(), 16., c().nav).into_any_element(),
                 section.label(),
                 Page::Settings(section),
@@ -371,8 +449,8 @@ impl Hangar {
                 continue;
             }
             agents = agents.child(self.nav(
-                eid("nav-agent", index),
-                status_glyph(agent.status(), 16.).into_any_element(),
+                format!("nav-agent-{index}"),
+                self.glyph(index, agent.status(), 16.),
                 agent.title.clone(),
                 Page::Agent(index),
                 None,
@@ -404,6 +482,7 @@ impl Hangar {
                 None,
                 cx,
             ))
+            .child(self.nav("nav-keys", icon("key", 16., c().nav).into_any_element(), "Keys", Page::Keys, None, cx))
             .child(self.group(Group::Workspace, cx))
             .when(!self.collapsed.contains(&Group::Workspace), |d| {
                 d.child(div().flex().flex_col().children(self.workspace_nav(cx)).with_animation(
@@ -418,7 +497,7 @@ impl Hangar {
             })
     }
 
-    fn workspace_nav(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+    fn workspace_nav(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         vec![
             self.nav("nav-places", icon("cube", 16., c().nav).into_any_element(), "Places", Page::Places, None, cx),
             self.nav("nav-studio", icon("window", 16., c().nav).into_any_element(), "Studio", Page::Studio, None, cx),
@@ -429,16 +508,17 @@ impl Hangar {
 
     fn nav(
         &self,
-        id: impl Into<ElementId>,
+        key: impl Into<SharedString>,
         lead: AnyElement,
         label: impl Into<SharedString>,
         page: Page,
         badge: Option<usize>,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> AnyElement {
+        let key: SharedString = key.into();
         let on = self.page == page;
-        div()
-            .id(id)
+        let row = div()
+            .id(key.clone())
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -451,13 +531,14 @@ impl Hangar {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(if on { c().title } else { c().nav }))
             .when(on, |d| d.bg(rgb(c().nav_on)))
-            .when(!on, |d| d.hover(|s| s.bg(rgb(c().hover))))
+            .active(|s| s.bg(rgb(c().nav_on)))
             .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
             .child(lead)
             .child(div().flex_1().min_w_0().truncate().child(label.into()))
             .when_some(badge, |d, count| {
                 d.child(div().text_size(TEXT_SM).text_color(rgb(c().muted)).child(count.to_string()))
-            })
+            });
+        if on { row.into_any_element() } else { self.hover_fade(key, row, c().hover, cx) }
     }
 
     /// A click handler that closes the account menu; its items that have no page yet use it.
@@ -550,12 +631,6 @@ impl Hangar {
                     )
                     .child(rule())
                     .child(
-                        menu_item("menu-keys")
-                            .on_click(cx.listener(|this, _, _, cx| this.go(Page::Keys, cx)))
-                            .child(icon("key", 14., c().muted))
-                            .child("Keys"),
-                    )
-                    .child(
                         menu_item("menu-settings")
                             .on_click(cx.listener(|this, _, _, cx| this.go(Page::Settings(Section::Appearance), cx)))
                             .child(icon("gear", 14., c().muted))
@@ -628,18 +703,7 @@ impl Render for Hangar {
                         .border_color(rgb(c().border))
                         .bg(rgb(c().panel))
                         .overflow_hidden()
-                        .child(
-                            // Each new page fades and rises into place once.
-                            div()
-                                .relative()
-                                .size_full()
-                                .flex()
-                                .flex_col()
-                                .child(pages::render(self, now, cx))
-                                .with_animation(eid("page", self.transition), ease(200), |el, t| {
-                                    el.opacity(t).top(px(8. * (1. - t)))
-                                }),
-                        ),
+                        .child(pages::render(self, now, cx)),
                 ),
             )
             .when(self.menu_open, |d| d.child(self.render_account_menu(cx)))
@@ -696,6 +760,7 @@ fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {
         .cursor_pointer()
         .text_color(rgb(c().text))
         .hover(|s| s.bg(rgb(c().input)))
+        .active(|s| s.bg(rgb(c().border_2)))
 }
 
 fn rule() -> Div {
