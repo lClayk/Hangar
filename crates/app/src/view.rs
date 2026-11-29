@@ -1,16 +1,18 @@
 //! The window: title bar with the account menu, the sidebar, and the main panel the pages draw in.
 
-use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Account, Action, Decision, Env, Key, Rule, Settings, Status, Store, Studio, StudioTools, Workspace, after_removal,
+    Account, Action, Command, Decision, Env, Key, LaneStudio, Rule, Settings, Snapshot, Status, Studio, StudioTools,
+    Workspace, WorkspaceId, after_removal,
 };
 
 use crate::forms::{Overlay, SkillEditor};
+use crate::ipc::{Link, ToHost, ToWindow};
 use crate::pages;
 use crate::theme;
 use crate::theme::*;
@@ -92,9 +94,16 @@ pub enum Output {
 }
 
 pub struct Hangar {
+    /// The host's account as of its last snapshot, with this window's commands applied since.
     pub account: Account,
-    /// Where the account is saved; every change to it saves (see `save`, `save_agent`).
-    pub store: Store,
+    /// The way to the host, which owns and saves the account (see `run`).
+    pub link: Arc<Link>,
+    /// The lane Studios the host's engine runs.
+    pub studios: Vec<LaneStudio>,
+    /// The last thing that went wrong in the host.
+    pub notice: Option<String>,
+    /// Numbers key checks, so a late answer for an older secret is ignored.
+    pub key_check: u64,
     pub current: usize,
     pub page: Page,
     pub output: Output,
@@ -150,14 +159,12 @@ pub fn eid(name: &'static str, index: usize) -> ElementId {
 }
 
 impl Hangar {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(snapshot: Snapshot, link: Arc<Link>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
-        let store = Store::new(hangar_core::data_dir().unwrap_or_else(|| PathBuf::from("HangarData")));
-        let now = SystemTime::now();
-        let account = store.load_or_seed(now).unwrap_or_else(|error| {
-            eprintln!("Could not load the account, showing the demo unsaved: {error}");
-            hangar_core::demo::account(now, &std::env::temp_dir().join("HangarDemo"))
-        });
+        let mut account = snapshot.account;
+        for workspace in &mut account.workspaces {
+            workspace.reload_skills();
+        }
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.reload_skills(cx);
@@ -176,7 +183,10 @@ impl Hangar {
         });
         Hangar {
             account,
-            store,
+            link,
+            studios: snapshot.studios,
+            notice: snapshot.notice,
+            key_check: 0,
             skill_write: None,
             _activation: activation,
             collapsed: Vec::new(),
@@ -188,7 +198,7 @@ impl Hangar {
             hover_seq: 0,
             unfolds: 0,
             current: 0,
-            page: Page::Agent(0),
+            page: Page::Overview,
             output: Output::Open,
             menu_open: false,
             agent_menu: false,
@@ -259,39 +269,70 @@ impl Hangar {
         cx.notify();
     }
 
-    /// Saves account.json, after a change to keys or workspaces.
-    pub fn save(&self) {
-        if let Err(error) = self.store.save(&self.account) {
-            eprintln!("Could not save the account: {error}");
+    /// Makes a change: to this window's copy at once, so the page follows, and through the host,
+    /// which applies it to the real account, saves it, and sends back a snapshot.
+    pub fn run(&mut self, command: Command) {
+        command.apply(&mut self.account, SystemTime::now());
+        self.link.send(&ToHost::Command { command });
+    }
+
+    /// A message from the host.
+    pub fn on_message(&mut self, message: ToWindow, window: &mut Window, cx: &mut Context<Self>) {
+        match message {
+            ToWindow::State { snapshot } => match Snapshot::decode(snapshot) {
+                Ok(snapshot) => self.apply_snapshot(snapshot, cx),
+                Err(error) => eprintln!("Unreadable state from Hangar: {error}"),
+            },
+            ToWindow::KeyChecked { id, result } => self.key_checked(id, result, window, cx),
+            ToWindow::Show { inbox } => {
+                window.activate_window();
+                if let Some(index) = inbox.and_then(|id| self.account.workspaces.iter().position(|w| w.id == id)) {
+                    if index != self.current {
+                        self.switch_workspace(index, cx);
+                    }
+                    self.go(Page::Inbox, cx);
+                }
+            }
         }
     }
 
-    /// Saves agent `index` of this workspace, after a change to it.
-    pub fn save_agent(&self, index: usize) {
-        let workspace = self.workspace();
-        if let Some(agent) = workspace.agents.get(index)
-            && let Err(error) = self.store.save_agent(workspace.id, agent)
-        {
-            eprintln!("Could not save agent {}: {error}", agent.id.0);
+    /// Takes the host's state. The current workspace stays the same one; skills, which the host
+    /// leaves out, are kept, or read for a workspace that is new or has a new folder.
+    fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+        let current: Option<WorkspaceId> = self.account.workspaces.get(self.current).map(|w| w.id);
+        let mut account = snapshot.account;
+        for workspace in &mut account.workspaces {
+            match self.account.workspaces.iter_mut().find(|w| w.id == workspace.id && w.folder == workspace.folder) {
+                Some(old) => workspace.skills = std::mem::take(&mut old.skills),
+                None => workspace.reload_skills(),
+            }
         }
+        self.account = account;
+        self.studios = snapshot.studios;
+        self.notice = snapshot.notice;
+        let found = current.and_then(|id| self.account.workspaces.iter().position(|w| w.id == id));
+        self.current = found.unwrap_or(self.current).min(self.account.workspaces.len().saturating_sub(1));
+        cx.notify();
+    }
+
+    /// The current workspace's id, which commands name.
+    pub fn workspace_id(&self) -> WorkspaceId {
+        self.workspace().id
     }
 
     pub fn decide(&mut self, agent: usize, event: usize, decision: Decision, cx: &mut Context<Self>) {
-        if let Some(a) = self.workspace_mut().agents.get_mut(agent)
-            && a.decide(event, decision)
-        {
+        if let Some(id) = self.workspace().agents.get(agent).map(|a| a.id) {
+            self.run(Command::Decide { workspace: self.workspace_id(), agent: id, event, decision });
             self.mark_fresh(agent, event);
-            self.save_agent(agent);
         }
         cx.notify();
     }
 
     pub fn end_session(&mut self, agent: usize, cx: &mut Context<Self>) {
-        if let Some(a) = self.workspace_mut().agents.get_mut(agent) {
-            a.end(SystemTime::now());
-            let last = a.events.len() - 1;
+        if let Some(id) = self.workspace().agents.get(agent).map(|a| a.id) {
+            self.run(Command::EndSession { workspace: self.workspace_id(), agent: id });
+            let last = self.workspace().agents[agent].events.len() - 1;
             self.mark_fresh(agent, last);
-            self.save_agent(agent);
         }
         cx.notify();
     }
@@ -369,25 +410,20 @@ impl Hangar {
         }
     }
 
-    pub fn set_studio(&mut self, agent: usize, studio: Studio, cx: &mut Context<Self>) {
-        if let Some(a) = self.workspace_mut().agents.get_mut(agent) {
-            a.studio = studio;
-            self.save_agent(agent);
-        }
+    /// Shows, hides or closes the Studio of lane `lane` of `place` in this workspace. The host's
+    /// engine does it, and the change comes back in a snapshot.
+    pub fn set_studio(&mut self, place: String, lane: u8, studio: Studio, cx: &mut Context<Self>) {
+        self.run(Command::Studio { workspace: self.workspace_id(), place, lane, studio });
         cx.notify();
     }
 
     pub fn set_lanes(&mut self, place: usize, lanes: u8, cx: &mut Context<Self>) {
-        if let Some(place) = self.workspace_mut().places.get_mut(place) {
-            place.lanes = lanes;
-            self.save();
-        }
+        self.run(Command::SetLanes { workspace: self.workspace_id(), place, lanes });
         cx.notify();
     }
 
     pub fn set_rule(&mut self, env: Env, action: Action, rule: Rule, cx: &mut Context<Self>) {
-        self.workspace_mut().rules.set(env, action, rule);
-        self.save();
+        self.run(Command::SetRule { workspace: self.workspace_id(), env, action, rule });
         cx.notify();
     }
 
@@ -449,12 +485,12 @@ impl Hangar {
     }
 
     pub fn set_studio_tools(&mut self, tools: StudioTools, cx: &mut Context<Self>) {
-        self.workspace_mut().studio_tools = tools;
-        self.save();
+        self.run(Command::SetStudioTools { workspace: self.workspace_id(), tools });
         cx.notify();
     }
 
-    /// Changes settings and saves them for the next launch.
+    /// Changes settings, saves them for the next launch, and tells the host, which acts on some
+    /// (idle close, unanswered approvals, notifications, new Studios).
     pub fn update_settings(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
         let theme = self.settings.theme;
         change(&mut self.settings);
@@ -464,6 +500,7 @@ impl Hangar {
         if let Err(error) = self.settings.save() {
             eprintln!("Could not save settings: {error}");
         }
+        self.run(Command::Settings(self.settings.clone()));
         cx.notify();
     }
 

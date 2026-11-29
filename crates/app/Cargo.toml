@@ -1,6 +1,6 @@
 [package]
 name = "hangar"
-description = "Hangar's native window"
+description = "Hangar: the tray host that owns the account, keys, places and agent sessions, and its native window"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,4 +13,19 @@ path = "src/main.rs"
 [dependencies]
 hangar-core.workspace = true
 hangar-cloud = { path = "../cloud" }
+hangar-control = { path = "../control" }
+hangar-places = { path = "../places" }
 gpui-kit = "0.9"
+tray-icon = "0.26"
+async-channel = "2.5"
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

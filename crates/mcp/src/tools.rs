@@ -38,8 +38,8 @@ pub fn specs(outside_studio: bool) -> Vec<Value> {
         },
         {
             "name": "lane",
-            "description": "Your own copy of a place. open gives you its folder, synced by Rojo into its own \
-                Studio; edit files there. close closes its Studio.",
+            "description": "Your lane of a place: the place's folder in your own working copy, synced by Rojo \
+                into a Studio of its own. open gives you the folder; edit files there. close closes its Studio.",
             "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                 "action": {"type": "string", "enum": ["open", "close"]},
                 "place": {"type": "string", "description": "For open: place name"},

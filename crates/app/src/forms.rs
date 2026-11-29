@@ -10,9 +10,10 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_cloud::{ApiKey, KeyInfo, Reach, secrets};
-use hangar_core::{Agent, AgentId, Env, Key, Place, Scope, SkillKind, SyncState, Workspace, WorkspaceId, skills};
+use hangar_core::{Command, Env, Key, SkillKind, after_removal, skills};
 
+use crate::hub::KeyCheck;
+use crate::ipc::ToHost;
 use crate::theme::*;
 use crate::ui::*;
 use crate::view::{Hangar, Page, Section, TITLE_BAR, eid, menu_item, rule};
@@ -42,8 +43,10 @@ pub struct KeyForm {
     expires_was: String,
     expires_at: Option<SystemTime>,
     reach: Vec<u64>,
-    scopes: Vec<Scope>,
+    scopes: Vec<hangar_core::Scope>,
     check: Check,
+    /// The check whose answer the form waits for; 0 for none.
+    check_id: u64,
     /// The pending check; a new secret replaces it, which cancels it.
     check_task: Option<Task<()>>,
     _secret_changes: Subscription,
@@ -203,16 +206,24 @@ fn on_secret(
     let Some(Overlay::Key(form)) = &mut this.overlay else { return };
     if secret.len() < MIN_SECRET {
         form.check = Check::Idle;
+        form.check_id = 0;
         form.check_task = None;
         cx.notify();
         return;
     }
     form.check = Check::Checking;
+    // The host asks Roblox; its answer comes back as `key_checked`.
     form.check_task = Some(cx.spawn_in(window, async move |this, cx| {
         cx.background_executor().timer(SETTLE).await;
-        let key = ApiKey::new(secret);
-        let info = cx.background_executor().spawn(async move { hangar_cloud::Client::new().introspect(&key) }).await;
-        this.update_in(cx, |this, window, cx| this.introspected(info, window, cx)).ok();
+        this.update(cx, |this, _| {
+            this.key_check += 1;
+            let id = this.key_check;
+            if let Some(Overlay::Key(form)) = &mut this.overlay {
+                form.check_id = id;
+            }
+            this.link.send(&ToHost::CheckKey { id, secret });
+        })
+        .ok();
     }));
     cx.notify();
 }
@@ -269,6 +280,7 @@ impl Hangar {
             reach,
             scopes,
             check: Check::Idle,
+            check_id: 0,
             check_task: None,
             _secret_changes: secret_changes,
         };
@@ -379,32 +391,24 @@ impl Hangar {
                 }
                 let live = number(&form.live, "Universe IDs are numbers.", cx)?;
                 let test = number(&form.test, "Universe IDs are numbers.", cx)?;
+                let folder = form.folder.clone();
                 match form.index {
                     Some(index) if index < self.account.workspaces.len() => {
-                        if self.account.workspaces[index].folder != form.folder {
+                        let moved = self.account.workspaces[index].folder != form.folder;
+                        if moved {
                             self.flush_skill();
                         }
-                        let workspace = &mut self.account.workspaces[index];
-                        workspace.name = name;
-                        workspace.set_experience(Env::Live, live);
-                        workspace.set_experience(Env::Test, test);
-                        if workspace.folder != form.folder {
-                            workspace.folder = form.folder.clone();
-                            workspace.reload_skills();
-                            if index == self.current && matches!(self.page, Page::Skill(_)) {
-                                self.go(Page::Skills, cx);
-                            }
+                        let workspace = Some(self.account.workspaces[index].id);
+                        self.run(Command::SaveWorkspace { workspace, name, live, test, folder });
+                        if moved && index == self.current && matches!(self.page, Page::Skill(_)) {
+                            self.go(Page::Skills, cx);
                         }
                     }
                     _ => {
-                        let id = WorkspaceId(self.account.next_id());
-                        let mut workspace = Workspace::new(id, name, live, test);
-                        workspace.folder = form.folder.clone();
-                        self.account.workspaces.push(workspace);
+                        self.run(Command::SaveWorkspace { workspace: None, name, live, test, folder });
                         self.switch_workspace(self.account.workspaces.len() - 1, cx);
                     }
                 }
-                self.save();
                 Ok(())
             }
             Overlay::Place(form) => {
@@ -416,12 +420,10 @@ impl Hangar {
                     return Err("Enter the place ID.");
                 };
                 let Some(folder) = form.folder.clone() else { return Err("Pick the project folder.") };
-                let places = &mut self.workspace_mut().places;
-                if places.iter().any(|p| p.name == name) {
+                if self.workspace().places.iter().any(|p| p.name == name) {
                     return Err("A place with this name exists.");
                 }
-                places.push(Place { name, place_id, folder, sync: SyncState::Off, lanes: 0 });
-                self.save();
+                self.run(Command::AddPlace { workspace: self.workspace_id(), name, place_id, folder });
                 Ok(())
             }
             Overlay::Task(form) => {
@@ -436,14 +438,9 @@ impl Hangar {
                 };
                 let skills = workspace.skills_for(form.role.as_deref());
                 let place = place.name.clone();
-                let id = AgentId(self.account.next_id());
-                let agent =
-                    Agent::queued(id, title, goal, place, form.client.label().into(), skills, SystemTime::now());
-                let agents = &mut self.workspace_mut().agents;
-                agents.push(agent);
-                let index = agents.len() - 1;
-                self.save_agent(index);
-                self.save();
+                let client = form.client.label().into();
+                self.run(Command::QueueTask { workspace: self.workspace_id(), title, goal, place, client, skills });
+                let index = self.workspace().agents.len() - 1;
                 self.go(Page::Agent(index), cx);
                 self.mark_fresh(index, 0);
                 Ok(())
@@ -453,9 +450,8 @@ impl Hangar {
                 if title.is_empty() {
                     return Err("Give the agent a title.");
                 }
-                if let Some(a) = self.workspace_mut().agents.get_mut(*agent) {
-                    a.title = title;
-                    self.save_agent(*agent);
+                if let Some(id) = self.workspace().agents.get(*agent).map(|a| a.id) {
+                    self.run(Command::RenameAgent { workspace: self.workspace_id(), agent: id, title });
                 }
                 Ok(())
             }
@@ -474,19 +470,24 @@ impl Hangar {
     }
 
     /// Fills the key form from what Roblox says about the pasted secret, or says it could not.
-    fn introspected(
+    /// An answer for a secret the form no longer holds is ignored.
+    pub fn key_checked(
         &mut self,
-        info: Result<KeyInfo, hangar_cloud::Error>,
+        id: u64,
+        info: Result<KeyCheck, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let all: Vec<u64> =
             self.account.workspaces.iter().flat_map(|w| w.experiences.iter().map(|e| e.universe_id)).collect();
         let Some(Overlay::Key(form)) = &mut self.overlay else { return };
+        if form.check_id != id {
+            return;
+        }
         let info = match info {
             Ok(info) => info,
             Err(error) => {
-                form.check = Check::Failed(error.to_string());
+                form.check = Check::Failed(error);
                 cx.notify();
                 return;
             }
@@ -497,25 +498,20 @@ impl Hangar {
         if text(&form.name, cx).is_empty() && !info.name.is_empty() {
             set(&form.name, info.name.clone(), window, cx);
         }
-        if let Some(user) = info.authorized_user_id {
+        if let Some(user) = info.user {
             set(&form.owner, format!("User {user}"), window, cx);
         }
-        let expires_at = info.expires_at();
-        form.expires_was = expires_at.map(|at| days_until(at, SystemTime::now())).unwrap_or_default();
-        form.expires_at = expires_at;
+        form.expires_was = info.expires.map(|at| days_until(at, SystemTime::now())).unwrap_or_default();
+        form.expires_at = info.expires;
         set(&form.expires, form.expires_was.clone(), window, cx);
-        form.reach = match info.reach() {
-            Reach::All => all,
-            Reach::Universes(universes) => universes.into_iter().collect(),
-        };
-        form.scopes =
-            info.scopes.iter().map(|s| Scope { name: s.name.clone(), operations: s.operations.clone() }).collect();
+        form.reach = info.reach.unwrap_or(all);
+        form.scopes = info.scopes;
         form.check =
             if info.expired { Check::Failed("Roblox says this key has expired".into()) } else { Check::Checked };
         cx.notify();
     }
 
-    fn apply_key(&mut self, form: &KeyForm, cx: &App) -> Result<(), &'static str> {
+    fn apply_key(&mut self, form: &KeyForm, cx: &mut Context<Self>) -> Result<(), &'static str> {
         let name = text(&form.name, cx);
         let secret = text(&form.secret, cx);
         let owner = text(&form.owner, cx);
@@ -535,11 +531,6 @@ impl Hangar {
             },
         };
         let owner = if owner.is_empty() { "You".into() } else { owner };
-        // The secret goes to Credential Manager first, so a key is never listed without one.
-        if !secret.is_empty() {
-            secrets::store(&form.id, &ApiKey::new(secret))
-                .map_err(|_| "Could not save the key in Credential Manager.")?;
-        }
         let key = Key {
             id: form.id.clone(),
             name,
@@ -549,44 +540,32 @@ impl Hangar {
             expires,
             last_used: None,
         };
-        match form.index.and_then(|i| self.account.keys.get_mut(i)) {
-            Some(existing) => *existing = Key { last_used: existing.last_used, ..key },
-            None => self.account.keys.push(key),
-        }
-        self.save();
+        // The host stores the secret in Credential Manager before it lists the key.
+        self.run(Command::SaveKey { key, secret: (!secret.is_empty()).then_some(secret) });
         Ok(())
     }
 
     fn confirmed(&mut self, confirm: Confirm, cx: &mut Context<Self>) {
         match confirm {
             Confirm::RemoveKey(index) if index < self.account.keys.len() => {
-                let key = self.account.keys.remove(index);
-                if let Err(error) = secrets::delete(&key.id) {
-                    eprintln!("Could not remove the key from Credential Manager: {error}");
-                }
-                self.save();
+                let key = self.account.keys[index].id.clone();
+                self.run(Command::RemoveKey { key });
             }
             Confirm::DeleteWorkspace(index)
                 if index < self.account.workspaces.len() && self.account.workspaces.len() > 1 =>
             {
-                if let Err(error) = self.store.remove_workspace(&self.account.workspaces[index]) {
-                    eprintln!("Could not remove the workspace's agents: {error}");
-                }
-                if let Some(current) = self.account.remove_workspace(index, self.current) {
-                    self.skill_write = None;
-                    self.switch_workspace(current, cx);
-                }
-                self.save();
+                let next = after_removal(index, self.current).unwrap_or(index.min(self.account.workspaces.len() - 2));
+                self.run(Command::RemoveWorkspace { workspace: self.account.workspaces[index].id });
+                self.skill_write = None;
+                self.switch_workspace(next, cx);
             }
             Confirm::RemovePlace(index) if index < self.workspace().places.len() => {
-                self.workspace_mut().places.remove(index);
-                self.save();
+                self.run(Command::RemovePlace { workspace: self.workspace_id(), place: index });
             }
             Confirm::RemoveAgent(index) => {
-                if let Some(agent) = self.workspace_mut().remove_agent(index) {
-                    if let Err(error) = self.store.remove_agent(agent.id) {
-                        eprintln!("Could not remove agent {}: {error}", agent.id.0);
-                    }
+                let found = self.workspace().agents.get(index).filter(|a| a.removable()).map(|a| a.id);
+                if let Some(agent) = found {
+                    self.run(Command::RemoveAgent { workspace: self.workspace_id(), agent });
                     self.agent_removed(index);
                 }
             }
@@ -601,21 +580,12 @@ impl Hangar {
                 self.go(Page::Skills, cx);
             }
             Confirm::ResetDemo => {
-                for key in &self.account.keys {
-                    if let Err(error) = secrets::delete(&key.id) {
-                        eprintln!("Could not remove a key from Credential Manager: {error}");
-                    }
-                }
+                // The host throws everything away and sends the demo back.
+                self.run(Command::ResetDemo);
                 self.skill_write = None;
-                match self.store.reset(SystemTime::now()) {
-                    Ok(account) => {
-                        self.account = account;
-                        self.current = 0;
-                        self.back = Page::Overview;
-                        self.fresh = None;
-                    }
-                    Err(error) => eprintln!("Could not reset the demo data: {error}"),
-                }
+                self.current = 0;
+                self.back = Page::Overview;
+                self.fresh = None;
             }
             _ => {}
         }
@@ -791,13 +761,10 @@ impl Hangar {
     /// Sets this workspace's game folder and reads the skills in it.
     pub fn set_game_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.flush_skill();
-        let workspace = self.workspace_mut();
-        workspace.folder = Some(folder);
-        workspace.reload_skills();
+        self.run(Command::SetFolder { workspace: self.workspace_id(), folder });
         if matches!(self.page, Page::Skill(_)) {
             self.go(Page::Skills, cx);
         }
-        self.save();
         cx.notify();
     }
 

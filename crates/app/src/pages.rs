@@ -6,11 +6,12 @@ use std::time::SystemTime;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Action, Agent, Approval, ApprovalState, Choice, Decision, Env, Event, EventKind, Level, Place, Rule, Settings,
-    Skill, SkillKind, Status, Studio, StudioTools, Theme, ago, pick_key,
+    Action, Agent, Approval, ApprovalState, Choice, Command, Decision, Env, Event, EventKind, Finish, Level, Place,
+    Rule, Settings, Skill, SkillKind, Status, Studio, StudioTools, SyncState, Theme, ago, pick_key,
 };
 
 use crate::forms::{Confirm, FolderFor, folder_row};
+use crate::hub::verb;
 use crate::theme::*;
 use crate::ui::*;
 use crate::view::{Hangar, Output, Page, Section, eid};
@@ -75,18 +76,6 @@ fn rich(parts: &[(&str, bool)]) -> StyledText {
         }
     }
     StyledText::new(text).with_highlights(highlights)
-}
-
-/// What an approval asks to do, in a sentence: "publish Lobby".
-fn verb(action: Action) -> &'static str {
-    match action {
-        Action::ReadData => "read DataStore",
-        Action::WriteData => "write DataStore",
-        Action::Publish => "publish",
-        Action::ExecuteLuau => "run Luau in",
-        Action::Assets => "upload asset",
-        Action::Products => "edit product",
-    }
 }
 
 /// A skill's name, or a stand-in while it has none.
@@ -184,15 +173,7 @@ fn event_view(
                 (place.as_str(), true),
             ],
         ),
-        EventKind::Started => {
-            let studio =
-                if agent.studio == Studio::Shown { ", with its own Studio" } else { ", with its own hidden Studio" };
-            line(
-                "bot",
-                c().muted,
-                &[(agent.client.as_str(), true), (" started in ", false), (place.as_str(), true), (studio, false)],
-            )
-        }
+        EventKind::Started => line("bot", c().muted, &[(agent.client.as_str(), true), (" took the task", false)]),
         EventKind::ReadData { store, env } => {
             let env = env.label().to_lowercase();
             line(
@@ -273,8 +254,37 @@ fn event_view(
                 )
             }
         },
+        EventKind::Cloud { action, env, target, error } => {
+            let env = env.label().to_lowercase();
+            let mut parts = vec![(verb(*action), true), (" ", false), (target.as_str(), true), (" on ", false)];
+            parts.push((env.as_str(), true));
+            match error {
+                None => {
+                    parts.insert(0, ("Did ", false));
+                    line("check", c().green, &parts)
+                }
+                Some(error) => {
+                    parts.insert(0, ("Couldn't ", false));
+                    parts.extend([(": ", false), (error.as_str(), false)]);
+                    line("status-x", c().red, &parts)
+                }
+            }
+        }
+        EventKind::StudioTool { tool } => {
+            line("window", c().muted, &[("Used Studio tool ", false), (tool.as_str(), true)])
+        }
         EventKind::Ended => {
             line("stop", c().muted, &[("You ended the session. Its tools are revoked and its Studio closed", false)])
+        }
+        EventKind::Finished { finish, summary } => {
+            let summary = summary.as_deref().map(|s| format!(": {s}")).unwrap_or_default();
+            match finish {
+                Finish::Done => line("status-check", c().green, &[("Finished", true), (summary.as_str(), false)]),
+                Finish::Failed => line("status-x", c().red, &[("Failed", true), (summary.as_str(), false)]),
+                Finish::Disconnected => {
+                    line("stop", c().muted, &[(agent.client.as_str(), true), (" disconnected without ending", false)])
+                }
+            }
         }
     }
 }
@@ -355,16 +365,21 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
             ))
         })
         .when(live, |d| {
-            let studio = agent.studio;
-            d.child(
-                pill(
-                    "toggle-studio",
-                    if studio == Studio::Shown { "Hide Studio" } else { "Show Studio" },
-                    Pill::Outline,
-                    Some("window"),
+            let (studio, lane, place) = (agent.studio, agent.lane, agent.place.clone());
+            // Only a lane has a Studio of its own to show.
+            d.when(lane > 0, |d| {
+                d.child(
+                    pill(
+                        "toggle-studio",
+                        if studio == Studio::Shown { "Hide Studio" } else { "Show Studio" },
+                        Pill::Outline,
+                        Some("window"),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_studio(place.clone(), lane, studio.toggled(), cx)),
+                    ),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.set_studio(index, studio.toggled(), cx))),
-            )
+            })
             .child(
                 pill("end-session", "End session", Pill::Outline, Some("stop"))
                     .on_click(cx.listener(move |this, _, _, cx| this.end_session(index, cx))),
@@ -712,9 +727,10 @@ fn places(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                 column()
                     .child(h1("Places"))
                     .child(
-                        muted("Each place syncs from its files. Lanes are copies agents work in side by side.")
+                        muted("Each place syncs from its files. Each agent works in a lane: the place's folder in its own working copy.")
                             .mt(px(4.)),
                     )
+                    .children(notice(view))
                     .child(div().mt(px(24.)).child(if rows.is_empty() {
                         muted("No places yet. Add one to sync it from its project folder.")
                     } else {
@@ -729,7 +745,7 @@ fn places(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
 fn place_row(index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElement {
     let lanes = place.lanes;
     let (fewer, more) = (lanes.saturating_sub(1), (lanes + 1).min(Place::MAX_LANES));
-    let serving = place.sync != hangar_core::SyncState::Off;
+    let serving = place.sync != SyncState::Off;
     card_row()
         .child(sync_dot(place.sync))
         .child(
@@ -792,9 +808,7 @@ fn place_row(index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElemen
                     Some(if serving { "stop" } else { "play" }),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(place) = this.workspace_mut().places.get_mut(index) {
-                        place.toggle_sync();
-                    }
+                    this.run(Command::Sync { workspace: this.workspace_id(), place: index, on: !serving });
                     cx.notify();
                 })),
             ),
@@ -807,23 +821,38 @@ fn place_row(index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElemen
         .into_any_element()
 }
 
+/// The problem the host last ran into, such as a server that would not start.
+fn notice(view: &Hangar) -> Option<Div> {
+    view.notice.as_ref().map(|notice| div().mt(px(12.)).text_color(rgb(c().red)).child(notice.clone()))
+}
+
 fn studio(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
-    let windows: Vec<AnyElement> = workspace
-        .agents
+    // The engine's real Studios, one per lane, with the agents working in each.
+    let windows: Vec<AnyElement> = view
+        .studios
         .iter()
+        .filter(|s| s.workspace == workspace.id)
         .enumerate()
-        .filter(|(_, agent)| agent.live() && agent.studio != Studio::Closed)
-        .map(|(index, agent)| {
-            let studio = agent.studio;
+        .map(|(index, lane)| {
+            let studio = lane.studio;
+            let agents: Vec<&str> = workspace
+                .agents
+                .iter()
+                .filter(|a| a.live() && a.place == lane.place && a.lane == lane.lane)
+                .map(|a| a.title.as_str())
+                .collect();
+            let (place, number) = (lane.place.clone(), lane.lane);
+            let close = place.clone();
             card_row()
                 .child(icon("window", 16., c().muted))
-                .child(div().font_weight(FontWeight::MEDIUM).child(place_label(agent)))
+                .child(div().font_weight(FontWeight::MEDIUM).child(format!("{}, lane {}", lane.place, lane.lane)))
                 .child(muted(format!(
                     "{} · {}",
                     if studio == Studio::Hidden { "Hidden" } else { "Shown" },
-                    agent.title
+                    agents.join(", ")
                 )))
+                .child(mono(lane.folder.display().to_string()).min_w_0().truncate().text_color(rgb(c().faint)))
                 .child(div().flex_1())
                 .child(
                     pill(
@@ -832,12 +861,13 @@ fn studio(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                         Pill::Outline,
                         None,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_studio(index, studio.toggled(), cx))),
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_studio(place.clone(), number, studio.toggled(), cx)),
+                    ),
                 )
-                .child(
-                    pill(eid("studio-close", index), "Close", Pill::Outline, None)
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_studio(index, Studio::Closed, cx))),
-                )
+                .child(pill(eid("studio-close", index), "Close", Pill::Outline, None).on_click(
+                    cx.listener(move |this, _, _, cx| this.set_studio(close.clone(), number, Studio::Closed, cx)),
+                ))
                 .into_any_element()
         })
         .collect();
@@ -873,6 +903,7 @@ fn studio(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                 column()
                     .child(h1("Studio"))
                     .child(muted("Every agent gets its own Studio in its lane, hidden unless you show it.").mt(px(4.)))
+                    .children(notice(view))
                     .child(h2("Open windows"))
                     .child(if windows.is_empty() { muted("No Studio is open.") } else { card(windows) })
                     .child(h2("Studio tools for agents"))
@@ -1381,8 +1412,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 )
                 .into_any_element()]))
                 .child(h2("Connect an agent"))
-                .child(connect(view, cx))
-                .child(muted("The MCP server comes next.").mt(px(10.)).text_size(TEXT_SM));
+                .child(connect(view, cx));
         }
         Section::Keys => {
             page = page

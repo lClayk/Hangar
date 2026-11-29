@@ -1,0 +1,69 @@
+//! The window process talks to the host over its own stdin and stdout, one JSON message per line,
+//! as Rojo Manager's does: the pipes are the child's, so no name can collide with another app's,
+//! and the window exits when the host goes away. The host sends the state to draw whenever it
+//! changes; the window sends one `Command` per change the user makes.
+
+use std::io::Write;
+use std::sync::{Mutex, PoisonError};
+
+use hangar_core::{Command, WorkspaceId};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::hub::KeyCheck;
+
+/// Window to host.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "message", rename_all = "snake_case")]
+pub enum ToHost {
+    Command {
+        command: Command,
+    },
+    /// Ask Roblox about a pasted secret; the answer carries the same `id`.
+    CheckKey {
+        id: u64,
+        secret: String,
+    },
+    /// The window is closing: a show request from now on opens a new window instead of reaching
+    /// this one while its process winds down.
+    Closing,
+}
+
+/// Host to window.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "message", rename_all = "snake_case")]
+pub enum ToWindow {
+    /// The state to draw: a `hangar_core::Snapshot`.
+    State {
+        snapshot: Value,
+    },
+    KeyChecked {
+        id: u64,
+        result: Result<KeyCheck, String>,
+    },
+    /// Come to the front; with `inbox`, on that workspace's Inbox.
+    Show {
+        inbox: Option<WorkspaceId>,
+    },
+}
+
+pub fn line(message: &impl Serialize) -> String {
+    serde_json::to_string(message).expect("messages serialize")
+}
+
+/// The window's way to the host: its stdout.
+pub struct Link {
+    out: Mutex<std::io::Stdout>,
+}
+
+impl Link {
+    pub fn new() -> Link {
+        Link { out: Mutex::new(std::io::stdout()) }
+    }
+
+    pub fn send(&self, message: &ToHost) {
+        let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
+        // A host that is gone ends this process through stdin; nothing to do here.
+        let _ = writeln!(out, "{}", line(message)).and_then(|()| out.flush());
+    }
+}

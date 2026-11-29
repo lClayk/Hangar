@@ -156,7 +156,7 @@ pub fn radio(on: bool) -> Div {
 pub fn sync_dot(sync: SyncState) -> Div {
     let color = match sync {
         SyncState::Off => c().faint,
-        SyncState::Serving => c().yellow,
+        SyncState::Starting | SyncState::Serving => c().yellow,
         SyncState::Connected => c().green,
     };
     div()
@@ -171,6 +171,7 @@ pub fn sync_dot(sync: SyncState) -> Div {
 pub fn sync_label(sync: SyncState) -> &'static str {
     match sync {
         SyncState::Off => "Off",
+        SyncState::Starting => "Starting",
         SyncState::Serving => "Serving, no Studio",
         SyncState::Connected => "Synced",
     }

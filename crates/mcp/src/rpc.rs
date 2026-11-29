@@ -18,8 +18,8 @@ const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const INSTRUCTIONS: &str = "Hangar runs this Roblox game for the user: its places, Studio, Open Cloud access and \
 skills. You work on one task in one lane while the user watches and approves in Hangar.
 - First take a task: claim one the user queued (task action=claim), or start your own (task action=start).
-- lane open gives you your own copy of a place: a folder to edit, synced by Rojo into its own Studio, where the \
-Studio tools work.
+- lane open gives you your lane of a place: its folder in your working copy, synced by Rojo into a Studio of its \
+own, where the Studio tools work.
 - cloud reaches the game's live or test experience. Its rules may make an action wait for the user; while it \
 says waiting, call wait with its approval. Hangar holds the keys; never ask for one.
 - skill reads a skill by name. Read the ones that fit your task first.

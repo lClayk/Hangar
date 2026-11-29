@@ -348,8 +348,8 @@ pub struct PlaceInfo {
     pub lanes: u8,
 }
 
-/// Opens the session's lane on a place (a copy with its own Studio, synced from its own folder),
-/// or closes it. Replies with the lane, None once closed.
+/// Opens the session's lane on a place (the place's folder in the session's working copy, synced
+/// into a Studio of its own), or closes it. Replies with the lane, None once closed.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LaneCall {
