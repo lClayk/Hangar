@@ -1,0 +1,38 @@
+[package]
+name = "hangar-places"
+description = "Hangar's places engine: Rojo servers, lanes as git worktrees, hidden Studio windows, and the Studio bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Plain HTTP/1.1 server for the bridge port.
+tiny_http = "0.12"
+# Downloads the official Rojo plugin from GitHub through the system's own TLS (schannel).
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# For `#[implement]`, which the audio session callback in studio_sound.rs needs.
+windows-core = "0.62"

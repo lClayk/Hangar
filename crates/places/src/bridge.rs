@@ -1,0 +1,190 @@
+//! The bridge port: a tokenless HTTP server on 127.0.0.1:BRIDGE_PORT that Hangar's bridge plugin in
+//! Studio polls. Ported from Rojo Manager's auto-connect server, on its own port so both apps run
+//! side by side. Everything arriving here is untrusted: any local program can send it.
+//!
+//! - POST /bridge/<id>  a bridge's poll; held until a command for it, or BRIDGE_HOLD
+//! - POST /output       new lines of Studio's Output
+//! - GET  /keep-cursor  whether the playtest asking runs in a hidden Studio
+
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, TcpListener};
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
+use std::thread;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::engine::Engine;
+
+/// Fixed so the bridge can find it; Rojo Manager's is 34871.
+pub const BRIDGE_PORT: u16 = 34881;
+/// A poll can carry a command's result, such as the output of agent Luau.
+const MAX_BODY: usize = 1024 * 1024;
+/// Each open Studio holds one worker with its poll, and its playtest another.
+const WORKERS: usize = 16;
+
+/// The DataModel a bridge runs in: Edit mode, or a playtest's server. A playtest's client cannot
+/// make HTTP requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Context {
+    #[default]
+    Edit,
+    Server,
+}
+
+/// A line's MessageType, least severe first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Output,
+    Info,
+    Warning,
+    Error,
+}
+
+/// A bridge's poll: its DataModel, its place (an unpublished place by its file name), the server
+/// its Rojo is connected to (0 for none), Rojo's status, the result of the command the previous poll
+/// handed it, and seconds since something last happened in its Studio.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Poll {
+    pub place_id: u64,
+    #[serde(default)]
+    pub place_name: Option<String>,
+    #[serde(default)]
+    pub context: Context,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub rojo: Value,
+    #[serde(default)]
+    pub result: Option<CommandResult>,
+    #[serde(default)]
+    pub idle: Option<u64>,
+}
+
+/// A command's outcome: its return value, or the error message when not `ok`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct CommandResult {
+    pub id: u64,
+    pub ok: bool,
+    #[serde(default)]
+    pub value: Value,
+}
+
+/// New lines of Studio's Output, as a bridge in one DataModel sends them.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OutputBatch {
+    pub place_id: u64,
+    #[serde(default)]
+    pub place_name: Option<String>,
+    pub context: Context,
+    pub lines: Vec<ReportedLine>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ReportedLine {
+    pub text: String,
+    pub kind: Level,
+}
+
+/// The running bridge port; dropping it stops serving (requests in progress still finish).
+pub(crate) struct BridgePort {
+    server: Arc<tiny_http::Server>,
+}
+
+impl Drop for BridgePort {
+    /// Idle workers stop at once and busy ones after their request, without waiting here.
+    fn drop(&mut self) {
+        for _ in 0..WORKERS {
+            self.server.unblock();
+        }
+    }
+}
+
+/// Serve the bridges on 127.0.0.1:`port`. Fails when another program holds the port.
+pub(crate) fn serve(engine: Arc<Engine>, port: u16) -> io::Result<BridgePort> {
+    // std sets no SO_REUSEADDR on Windows, so binding a taken port fails here.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    let port = listener.local_addr()?.port();
+    let server = Arc::new(tiny_http::Server::from_listener(listener, None).map_err(io::Error::other)?);
+    for _ in 0..WORKERS {
+        let (server, engine) = (server.clone(), engine.clone());
+        thread::Builder::new().name("bridge".into()).spawn(move || {
+            while let Ok(mut request) = server.recv() {
+                // A panicking handler fails its request, not the worker.
+                let answered = panic::catch_unwind(AssertUnwindSafe(|| route(&engine, port, &mut request)));
+                let (status, body) = answered.unwrap_or_else(|_| (500, json!({ "error": "Internal error" })));
+                reply(request, status, &body);
+            }
+        })?;
+    }
+    Ok(BridgePort { server })
+}
+
+fn route(engine: &Arc<Engine>, port: u16, request: &mut tiny_http::Request) -> (u16, Value) {
+    // Browsers send an Origin; a web page must not reach Studio through here.
+    if header(request, "Origin").is_some() {
+        return (404, json!({}));
+    }
+    let post = *request.method() == tiny_http::Method::Post;
+    let url = request_path(request).trim_matches('/').to_string();
+    let (route, rest) = url.split_once('/').unwrap_or((url.as_str(), ""));
+    let id = rest.bytes().all(|b| b.is_ascii_digit()).then(|| rest.parse::<u64>().ok()).flatten();
+    let connection = request.remote_addr().map(|client| (client.port(), port));
+    match (post, route, id) {
+        (true, "bridge", Some(id)) => match parse::<Poll>(request) {
+            Ok(poll) => (200, engine.poll_bridge(id, poll, connection)),
+            Err(error) => (400, json!({ "error": error })),
+        },
+        (true, "output", None) if rest.is_empty() => match parse::<OutputBatch>(request) {
+            Ok(batch) => {
+                engine.report_output(batch, connection);
+                (200, json!({}))
+            }
+            Err(error) => (400, json!({ "error": error })),
+        },
+        (false, "keep-cursor", None) if rest.is_empty() => (200, json!({ "keep": engine.keep_cursor(connection) })),
+        _ => (404, json!({})),
+    }
+}
+
+/// The request's JSON body as `T`; at most MAX_BODY bytes.
+fn parse<T: serde::de::DeserializeOwned>(request: &mut tiny_http::Request) -> Result<T, String> {
+    let length = header(request, "Content-Length").and_then(|length| length.trim().parse::<usize>().ok());
+    let length = length.ok_or("Pass a Content-Length")?;
+    if length > MAX_BODY {
+        return Err("Request body is too large".into());
+    }
+    let mut data = Vec::new();
+    request.as_reader().take(length as u64).read_to_end(&mut data).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&data).map_err(|e| e.to_string())
+}
+
+/// Send the whole reply in one write; split writes stall on Nagle plus delayed ACKs.
+fn reply(request: tiny_http::Request, status: u16, body: &Value) {
+    let data = body.to_string();
+    let reason = tiny_http::StatusCode(status).default_reason_phrase();
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        data.len()
+    );
+    let mut writer = request.into_writer();
+    let _ = writer.write_all((head + &data).as_bytes()).and_then(|()| writer.flush());
+}
+
+/// The request's path; HTTP/1.1 servers must also accept the absolute form a client may send.
+fn request_path(request: &tiny_http::Request) -> &str {
+    let url = request.url();
+    match url.split_once("://") {
+        Some((_, rest)) if !url.starts_with('/') => rest.find('/').map_or("", |slash| &rest[slash..]),
+        _ => url,
+    }
+}
+
+fn header<'a>(request: &'a tiny_http::Request, name: &'static str) -> Option<&'a str> {
+    request.headers().iter().find(|header| header.field.equiv(name)).map(|header| header.value.as_str())
+}
