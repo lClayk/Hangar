@@ -14,8 +14,9 @@ pub fn icon(name: &'static str, size: f32, color: u32) -> Svg {
 /// Linear-style status circles: a ring while live, filled once finished.
 pub fn status_glyph(status: Status, size: f32) -> Div {
     let (color, filled, mark) = match status {
+        // Running is a ring half filled; Waiting is solid with an alert mark, so it stands out.
         Status::Running => (c().yellow, false, "status-half"),
-        Status::Waiting => (c().orange, false, "status-pause"),
+        Status::Waiting => (c().orange, true, "status-alert"),
         Status::Done => (c().violet, true, "status-check"),
         Status::Failed => (c().red, true, "status-x"),
         Status::Ended => (c().faint, true, "status-x"),
@@ -26,7 +27,7 @@ pub fn status_glyph(status: Status, size: f32) -> Div {
         .relative()
         .flex_shrink_0()
         .size(px(size))
-        .child(if filled { shape.bg(rgb(color)) } else { shape.border(px(1.5)).border_color(rgb(color)) })
+        .child(if filled { shape.bg(rgb(color)) } else { shape.border(px(1.75 * scale)).border_color(rgb(color)) })
         .child(icon(mark, size, if filled { c().panel } else { color }).absolute().top_0().left_0())
 }
 

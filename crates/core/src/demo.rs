@@ -1,4 +1,4 @@
-//! Made-up workspaces the window shows until Hangar runs real agents and places.
+//! A made-up account the window shows until Hangar runs real agents and places.
 
 use std::time::{Duration, SystemTime};
 
@@ -20,33 +20,41 @@ fn skill(name: &str, summary: &str, kind: SkillKind) -> Skill {
     Skill { name: name.into(), summary: summary.into(), kind }
 }
 
-pub fn workspaces(now: SystemTime) -> Vec<Workspace> {
-    vec![my_game(now), obby(now)]
+const MY_GAME_LIVE: u64 = 1_111_111;
+const MY_GAME_TEST: u64 = 2_222_222;
+const OBBY_LIVE: u64 = 3_333_333;
+const OBBY_TEST: u64 = 4_444_444;
+
+pub fn account(now: SystemTime) -> Account {
+    // One key reaches both games' live experiences and MyGame's test one; Obby Rush's test
+    // experience has no key yet.
+    let keys = vec![
+        Key {
+            name: "Main key".into(),
+            owner: "You".into(),
+            universes: vec![MY_GAME_LIVE, MY_GAME_TEST, OBBY_LIVE],
+            expires: Some(days(now, 12)),
+            last_used: Some(mins(now, 11)),
+        },
+        Key {
+            name: "Test automation".into(),
+            owner: "You".into(),
+            universes: vec![MY_GAME_TEST],
+            expires: Some(days(now, 74)),
+            last_used: Some(mins(now, 60 * 26)),
+        },
+    ];
+    let mut my_game = my_game(now);
+    my_game.request(0, &keys, Action::Publish, Env::Live, "Lobby", now);
+    Account { workspaces: vec![my_game, obby()], keys }
+}
+
+fn experiences(live: u64, test: u64) -> Vec<Experience> {
+    vec![Experience { universe_id: live, env: Env::Live }, Experience { universe_id: test, env: Env::Test }]
 }
 
 fn my_game(now: SystemTime) -> Workspace {
-    let live = Key {
-        name: "MyGame live".into(),
-        scope: "MyGame, live universe".into(),
-        expires: Some(days(now, 12)),
-        last_used: Some(mins(now, 11)),
-        rules: vec![
-            (Action::ReadData, Rule::Allow),
-            (Action::WriteData, Rule::Ask),
-            (Action::Publish, Rule::Ask),
-            (Action::ExecuteLuau, Rule::Ask),
-            (Action::Products, Rule::Deny),
-        ],
-    };
-    let test = Key {
-        name: "MyGame test".into(),
-        scope: "MyGame, test universe".into(),
-        expires: Some(days(now, 74)),
-        last_used: Some(mins(now, 60 * 26)),
-        rules: Action::ALL.iter().map(|&action| (action, Rule::Allow)).collect(),
-    };
-
-    let mut shop = Agent {
+    let shop = Agent {
         client: "Codex".into(),
         title: "Shop purchase fix".into(),
         goal: "New players get ProductNotFound when buying the starter pack. Find why and fix it, then test \
@@ -55,12 +63,11 @@ fn my_game(now: SystemTime) -> Workspace {
         place: "Lobby".into(),
         lane: 1,
         studio_hidden: true,
-        key: Some(live.name.clone()),
         skills: vec!["roblox-brain".into(), "UI".into(), "Data".into()],
         phase: Phase::Running,
         events: vec![
             Event { at: mins(now, 14), kind: EventKind::Started },
-            Event { at: mins(now, 11), kind: EventKind::ReadData { store: "PlayerData".into() } },
+            Event { at: mins(now, 11), kind: EventKind::ReadData { store: "PlayerData".into(), env: Env::Live } },
             Event {
                 at: mins(now, 4),
                 kind: EventKind::Changed {
@@ -83,7 +90,6 @@ fn my_game(now: SystemTime) -> Workspace {
             line(mins(now, 2), Level::Info, "Purchase granted: StarterPack"),
         ],
     };
-    shop.request(&live, Action::Publish, "Lobby", Rule::Deny, now);
 
     let lobby_ui = Agent {
         client: "Claude Code".into(),
@@ -92,7 +98,6 @@ fn my_game(now: SystemTime) -> Workspace {
         place: "Lobby".into(),
         lane: 2,
         studio_hidden: false,
-        key: None,
         skills: vec!["roblox-brain".into(), "UI".into()],
         phase: Phase::Running,
         events: vec![
@@ -113,12 +118,11 @@ fn my_game(now: SystemTime) -> Workspace {
         place: "Arena".into(),
         lane: 0,
         studio_hidden: true,
-        key: Some(test.name.clone()),
         skills: vec!["roblox-brain".into(), "Data".into()],
         phase: Phase::Done,
         events: vec![
             Event { at: mins(now, 95), kind: EventKind::Started },
-            Event { at: mins(now, 90), kind: EventKind::ReadData { store: "Inventory".into() } },
+            Event { at: mins(now, 90), kind: EventKind::ReadData { store: "Inventory".into(), env: Env::Test } },
             Event {
                 at: mins(now, 70),
                 kind: EventKind::Playtest { players: 1, result: "migration kept all 214 items".into() },
@@ -128,14 +132,18 @@ fn my_game(now: SystemTime) -> Workspace {
         output: vec![],
     };
 
+    let mut rules = Rules::default();
+    rules.set(Env::Live, Action::ReadData, Rule::Allow);
+    rules.set(Env::Live, Action::Products, Rule::Deny);
     Workspace {
         name: "MyGame".into(),
+        experiences: experiences(MY_GAME_LIVE, MY_GAME_TEST),
+        rules,
         places: vec![
             Place { name: "Lobby".into(), place_id: 123456, sync: Sync::Connected, lanes: 2 },
             Place { name: "Arena".into(), place_id: 234567, sync: Sync::Serving, lanes: 0 },
             Place { name: "Tutorial".into(), place_id: 345678, sync: Sync::Off, lanes: 0 },
         ],
-        keys: vec![live, test],
         skills: vec![
             skill("roblox-brain", "Roblox engine, Luau and Rojo basics every agent needs", SkillKind::General),
             skill("house-style", "This game's naming, folder layout and code conventions", SkillKind::General),
@@ -148,17 +156,12 @@ fn my_game(now: SystemTime) -> Workspace {
     }
 }
 
-fn obby(now: SystemTime) -> Workspace {
+fn obby() -> Workspace {
     Workspace {
         name: "Obby Rush".into(),
+        experiences: experiences(OBBY_LIVE, OBBY_TEST),
+        rules: Rules::default(),
         places: vec![Place { name: "Main".into(), place_id: 456789, sync: Sync::Off, lanes: 0 }],
-        keys: vec![Key {
-            name: "Obby live".into(),
-            scope: "Obby Rush, live universe".into(),
-            expires: Some(days(now, 3)),
-            last_used: None,
-            rules: vec![(Action::ReadData, Rule::Allow), (Action::Publish, Rule::Ask)],
-        }],
         skills: vec![skill(
             "roblox-brain",
             "Roblox engine, Luau and Rojo basics every agent needs",

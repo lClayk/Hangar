@@ -6,8 +6,6 @@ use std::{env, fs, io};
 
 use serde::{Deserialize, Serialize};
 
-use crate::Rule;
-
 /// A setting with a few named options, shown as a segmented control.
 pub trait Choice: Copy + PartialEq + 'static {
     const ALL: &'static [Self];
@@ -54,23 +52,9 @@ choice!(
 );
 
 choice!(
-    /// What a key does for an action it has no rule for.
-    Unruled { Deny => "Deny", Ask => "Ask" }
-);
-
-choice!(
     /// How early keys show as expiring.
     ExpiryWarning { TwoWeeks => "2 weeks", Week => "1 week", Month => "1 month" }
 );
-
-impl Unruled {
-    pub fn rule(self) -> Rule {
-        match self {
-            Unruled::Deny => Rule::Deny,
-            Unruled::Ask => Rule::Ask,
-        }
-    }
-}
 
 impl ExpiryWarning {
     pub fn days(self) -> u64 {
@@ -109,7 +93,6 @@ pub struct Settings {
     pub show_new_studios: bool,
     pub idle_close: IdleClose,
     pub unanswered: Unanswered,
-    pub unruled: Unruled,
     pub expiry_warning: ExpiryWarning,
     pub notify: Notify,
     /// Anonymous usage analytics. Off until the user opts in.

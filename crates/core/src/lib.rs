@@ -1,32 +1,136 @@
-//! Hangar's model: a workspace per game holds its places, Open Cloud keys, skills and the agents
-//! working on it. Agents never hold keys; every keyed action goes through `Agent::request`, which
-//! applies the key's rule for that action and the agent's session approvals.
+//! Hangar's model. The account holds Open Cloud keys, which are only credentials: one key can
+//! reach many experiences. Each workspace is one game and sets the rules for what agents may do
+//! to it, separately for its live and test experience. Agents never see keys: every keyed action
+//! goes through `Workspace::request`, which picks a key that reaches the experience and applies the
+//! game's rule and the agent's session approvals.
 
 pub mod demo;
 mod settings;
 
-pub use settings::{Choice, ExpiryWarning, IdleClose, Notify, Settings, Theme, Unanswered, Unruled, data_dir};
+pub use settings::{Choice, ExpiryWarning, IdleClose, Notify, Settings, Theme, Unanswered, data_dir};
 
 use std::time::{Duration, SystemTime};
+
+/// Everything the signed-in user has: keys shared across games, and a workspace per game.
+pub struct Account {
+    pub keys: Vec<Key>,
+    pub workspaces: Vec<Workspace>,
+}
 
 /// One game: everything Hangar manages for it.
 pub struct Workspace {
     pub name: String,
+    pub experiences: Vec<Experience>,
+    pub rules: Rules,
     pub places: Vec<Place>,
-    pub keys: Vec<Key>,
     pub skills: Vec<Skill>,
     pub agents: Vec<Agent>,
     pub studio_tools: StudioTools,
 }
 
+/// A Roblox experience (universe) of the game, either the live one players use or a test copy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Experience {
+    pub universe_id: u64,
+    pub env: Env,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Env {
+    Live,
+    Test,
+}
+
+impl Env {
+    pub const ALL: [Env; 2] = [Env::Live, Env::Test];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Env::Live => "Live",
+            Env::Test => "Test",
+        }
+    }
+}
+
 impl Workspace {
-    pub fn key(&self, name: &str) -> Option<&Key> {
-        self.keys.iter().find(|key| key.name == name)
+    pub fn experience(&self, env: Env) -> Option<Experience> {
+        self.experiences.iter().copied().find(|e| e.env == env)
+    }
+
+    /// Whether `key` reaches any of this game's experiences.
+    pub fn uses(&self, key: &Key) -> bool {
+        self.experiences.iter().any(|e| key.universes.contains(&e.universe_id))
     }
 
     /// Approvals waiting on the user, across agents, as (agent index, event index).
     pub fn pending(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.agents.iter().enumerate().flat_map(|(agent, a)| a.pending().map(move |event| (agent, event)))
+    }
+
+    /// Agent `agent` asks to do `action` to `target` in the `env` experience. Hangar picks a key
+    /// that reaches it; then session approvals and Allow rules pass, Deny rules refuse, and Ask
+    /// rules wait for `Agent::decide`.
+    pub fn request(
+        &mut self,
+        agent: usize,
+        keys: &[Key],
+        action: Action,
+        env: Env,
+        target: &str,
+        now: SystemTime,
+    ) -> Outcome {
+        let key = self.experience(env).and_then(|e| pick_key(keys, e.universe_id, now)).map(|k| k.name.clone());
+        let rule = self.rules.get(env, action);
+        let agent = &mut self.agents[agent];
+        let (state, outcome) = match key {
+            None => (ApprovalState::NoKey, Outcome::NoKey),
+            Some(_) if agent.session_allows.contains(&(action, env)) => {
+                (ApprovalState::ByRule(Rule::Allow), Outcome::Allowed)
+            }
+            Some(_) => match rule {
+                Rule::Allow => (ApprovalState::ByRule(Rule::Allow), Outcome::Allowed),
+                Rule::Deny => (ApprovalState::ByRule(Rule::Deny), Outcome::Denied),
+                Rule::Ask => (ApprovalState::Pending, Outcome::Asked(agent.events.len())),
+            },
+        };
+        let approval = Approval { action, env, target: target.into(), key: key.unwrap_or_default(), state };
+        agent.events.push(Event { at: now, kind: EventKind::Approval(approval) });
+        outcome
+    }
+}
+
+/// The first key that reaches the universe and has not expired.
+pub fn pick_key(keys: &[Key], universe_id: u64, now: SystemTime) -> Option<&Key> {
+    keys.iter().find(|key| key.universes.contains(&universe_id) && key.days_left(now) != Some(0))
+}
+
+/// A game's rule for every action, in each environment. New games ask before touching live and
+/// allow everything on test.
+#[derive(Clone, Debug)]
+pub struct Rules {
+    live: [Rule; Action::ALL.len()],
+    test: [Rule; Action::ALL.len()],
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Rules { live: [Rule::Ask; Action::ALL.len()], test: [Rule::Allow; Action::ALL.len()] }
+    }
+}
+
+impl Rules {
+    pub fn get(&self, env: Env, action: Action) -> Rule {
+        match env {
+            Env::Live => self.live[action as usize],
+            Env::Test => self.test[action as usize],
+        }
+    }
+
+    pub fn set(&mut self, env: Env, action: Action, rule: Rule) {
+        match env {
+            Env::Live => self.live[action as usize] = rule,
+            Env::Test => self.test[action as usize] = rule,
+        }
     }
 }
 
@@ -54,7 +158,7 @@ pub enum StudioTools {
     External(String),
 }
 
-/// What a key can be used for. Each key sets a rule per action.
+/// What agents do with Open Cloud. Each game sets a rule per action and environment.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     ReadData,
@@ -89,6 +193,8 @@ pub enum Rule {
 }
 
 impl Rule {
+    pub const ALL: [Rule; 3] = [Rule::Allow, Rule::Ask, Rule::Deny];
+
     pub fn label(self) -> &'static str {
         match self {
             Rule::Allow => "Allow",
@@ -98,28 +204,19 @@ impl Rule {
     }
 }
 
-/// An Open Cloud key, held by Hangar. Actions without a rule follow the user's `Unruled` setting.
+/// An Open Cloud key, held by Hangar: a credential that reaches some experiences. What it may be
+/// used for is decided by each game's rules, and what it can do at all by its scopes on Roblox.
 pub struct Key {
     pub name: String,
-    /// What the key reaches, as shown to the user ("MyGame, live").
-    pub scope: String,
+    /// Who the key belongs to on Roblox: "You", or a group.
+    pub owner: String,
+    /// The universes the key reaches.
+    pub universes: Vec<u64>,
     pub expires: Option<SystemTime>,
     pub last_used: Option<SystemTime>,
-    pub rules: Vec<(Action, Rule)>,
 }
 
 impl Key {
-    pub fn rule(&self, action: Action) -> Option<Rule> {
-        self.rules.iter().find(|(a, _)| *a == action).map(|(_, rule)| *rule)
-    }
-
-    pub fn set_rule(&mut self, action: Action, rule: Rule) {
-        match self.rules.iter_mut().find(|(a, _)| *a == action) {
-            Some(entry) => entry.1 = rule,
-            None => self.rules.push((action, rule)),
-        }
-    }
-
     /// Whole days left, or None for a key that does not expire. Zero once expired.
     pub fn days_left(&self, now: SystemTime) -> Option<u64> {
         self.expires.map(|at| at.duration_since(now).unwrap_or_default().as_secs() / 86_400)
@@ -149,12 +246,11 @@ pub struct Agent {
     pub place: String,
     pub lane: u8,
     pub studio_hidden: bool,
-    pub key: Option<String>,
     pub skills: Vec<String>,
     pub phase: Phase,
     pub events: Vec<Event>,
-    /// Actions the user allowed for the rest of this session.
-    pub session_allows: Vec<Action>,
+    /// Actions the user allowed for the rest of this session, per environment.
+    pub session_allows: Vec<(Action, Env)>,
     /// Studio's Output from the agent's lane, oldest first.
     pub output: Vec<OutputLine>,
 }
@@ -198,7 +294,7 @@ pub struct Event {
 
 pub enum EventKind {
     Started,
-    ReadData { store: String },
+    ReadData { store: String, env: Env },
     Changed { files: Vec<String>, added: u32, removed: u32 },
     Playtest { players: u8, result: String },
     Approval(Approval),
@@ -207,7 +303,9 @@ pub enum EventKind {
 
 pub struct Approval {
     pub action: Action,
+    pub env: Env,
     pub target: String,
+    /// The key Hangar picked, empty when none reaches the experience.
     pub key: String,
     pub state: ApprovalState,
 }
@@ -218,8 +316,10 @@ pub enum ApprovalState {
     Allowed,
     AllowedForSession,
     Denied,
-    /// Allowed or denied by the key's rule without asking.
+    /// Allowed or denied by the game's rule (or a session approval) without asking.
     ByRule(Rule),
+    /// No key reaches the experience, so nothing was asked.
+    NoKey,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -234,6 +334,7 @@ pub enum Decision {
 pub enum Outcome {
     Allowed,
     Denied,
+    NoKey,
     /// Waiting on the user; the event index to decide.
     Asked(usize),
 }
@@ -257,25 +358,6 @@ impl Agent {
         })
     }
 
-    /// The agent asks to use `key` for `action` on `target`. Session approvals and Allow rules
-    /// pass, Deny rules refuse, and Ask rules wait for `decide`. `unruled` stands in for an
-    /// action the key has no rule for.
-    pub fn request(&mut self, key: &Key, action: Action, target: &str, unruled: Rule, now: SystemTime) -> Outcome {
-        let rule =
-            if self.session_allows.contains(&action) { Rule::Allow } else { key.rule(action).unwrap_or(unruled) };
-        let state = match rule {
-            Rule::Ask => ApprovalState::Pending,
-            rule => ApprovalState::ByRule(rule),
-        };
-        let approval = Approval { action, target: target.into(), key: key.name.clone(), state };
-        self.events.push(Event { at: now, kind: EventKind::Approval(approval) });
-        match rule {
-            Rule::Allow => Outcome::Allowed,
-            Rule::Deny => Outcome::Denied,
-            Rule::Ask => Outcome::Asked(self.events.len() - 1),
-        }
-    }
-
     /// Answers the pending approval at `event`. Returns false if there is none there.
     pub fn decide(&mut self, event: usize, decision: Decision) -> bool {
         let Some(Event { kind: EventKind::Approval(approval), .. }) = self.events.get_mut(event) else {
@@ -289,8 +371,9 @@ impl Agent {
             Decision::AllowForSession => ApprovalState::AllowedForSession,
             Decision::Deny => ApprovalState::Denied,
         };
-        if decision == Decision::AllowForSession && !self.session_allows.contains(&approval.action) {
-            self.session_allows.push(approval.action);
+        let allow = (approval.action, approval.env);
+        if decision == Decision::AllowForSession && !self.session_allows.contains(&allow) {
+            self.session_allows.push(allow);
         }
         true
     }
@@ -323,59 +406,64 @@ pub fn ago(at: SystemTime, now: SystemTime) -> String {
 mod tests {
     use super::*;
 
-    fn agent() -> Agent {
-        Agent {
-            client: "Codex".into(),
-            title: "Task".into(),
-            goal: String::new(),
-            place: "Lobby".into(),
-            lane: 1,
-            studio_hidden: true,
-            key: Some("live".into()),
+    fn game(name: &str, live: u64, test: u64) -> Workspace {
+        Workspace {
+            name: name.into(),
+            experiences: vec![
+                Experience { universe_id: live, env: Env::Live },
+                Experience { universe_id: test, env: Env::Test },
+            ],
+            rules: Rules::default(),
+            places: vec![],
             skills: vec![],
-            phase: Phase::Running,
-            events: vec![],
-            session_allows: vec![],
-            output: vec![],
+            agents: vec![Agent {
+                client: "Codex".into(),
+                title: "Task".into(),
+                goal: String::new(),
+                place: "Lobby".into(),
+                lane: 1,
+                studio_hidden: true,
+                skills: vec![],
+                phase: Phase::Running,
+                events: vec![],
+                session_allows: vec![],
+                output: vec![],
+            }],
+            studio_tools: StudioTools::Hangar,
         }
     }
 
-    fn key() -> Key {
-        Key {
-            name: "live".into(),
-            scope: "MyGame".into(),
-            expires: None,
-            last_used: None,
-            rules: vec![(Action::ReadData, Rule::Allow), (Action::Publish, Rule::Ask)],
-        }
+    fn key(universes: &[u64]) -> Key {
+        Key { name: "Main".into(), owner: "You".into(), universes: universes.to_vec(), expires: None, last_used: None }
     }
 
     #[test]
-    fn rules_and_session_approvals_gate_requests() {
-        let (mut agent, key, now) = (agent(), key(), SystemTime::now());
-        assert_eq!(agent.request(&key, Action::ReadData, "PlayerData", Rule::Deny, now), Outcome::Allowed);
-        // An action without a rule follows the user's setting.
-        assert_eq!(agent.request(&key, Action::WriteData, "PlayerData", Rule::Deny, now), Outcome::Denied);
-        let Outcome::Asked(write) = agent.request(&key, Action::WriteData, "PlayerData", Rule::Ask, now) else {
-            panic!()
-        };
-        assert!(agent.decide(write, Decision::Deny));
+    fn the_game_rule_for_the_environment_decides() {
+        // One key reaches both games' live experiences but neither test one.
+        let (keys, now) = (vec![key(&[1, 3])], SystemTime::now());
+        let (mut first, mut second) = (game("First", 1, 2), game("Second", 3, 4));
+        first.rules.set(Env::Live, Action::ReadData, Rule::Allow);
+        second.rules.set(Env::Live, Action::ReadData, Rule::Deny);
+        assert_eq!(first.request(0, &keys, Action::ReadData, Env::Live, "PlayerData", now), Outcome::Allowed);
+        assert_eq!(second.request(0, &keys, Action::ReadData, Env::Live, "PlayerData", now), Outcome::Denied);
+        assert_eq!(first.request(0, &keys, Action::ReadData, Env::Test, "PlayerData", now), Outcome::NoKey);
 
-        let Outcome::Asked(event) = agent.request(&key, Action::Publish, "Lobby", Rule::Deny, now) else { panic!() };
-        assert_eq!(agent.status(), Status::Waiting);
-        assert!(agent.decide(event, Decision::AllowForSession));
-        assert!(!agent.decide(event, Decision::Deny), "an answered approval stays answered");
-        assert_eq!(agent.status(), Status::Running);
-        assert_eq!(agent.request(&key, Action::Publish, "Lobby", Rule::Deny, now), Outcome::Allowed);
+        let Outcome::Asked(event) = first.request(0, &keys, Action::Publish, Env::Live, "Lobby", now) else { panic!() };
+        assert_eq!(first.agents[0].status(), Status::Waiting);
+        assert!(first.agents[0].decide(event, Decision::AllowForSession));
+        assert!(!first.agents[0].decide(event, Decision::Deny), "an answered approval stays answered");
+        assert_eq!(first.agents[0].status(), Status::Running);
+        assert_eq!(first.request(0, &keys, Action::Publish, Env::Live, "Lobby", now), Outcome::Allowed);
     }
 
     #[test]
     fn ending_a_session_denies_what_waits() {
-        let (mut agent, key, now) = (agent(), key(), SystemTime::now());
-        let Outcome::Asked(event) = agent.request(&key, Action::Publish, "Lobby", Rule::Deny, now) else { panic!() };
-        agent.end(now);
-        assert_eq!(agent.status(), Status::Ended);
-        let EventKind::Approval(approval) = &agent.events[event].kind else { panic!() };
+        let (keys, now) = (vec![key(&[1])], SystemTime::now());
+        let mut game = game("First", 1, 2);
+        let Outcome::Asked(event) = game.request(0, &keys, Action::Publish, Env::Live, "Lobby", now) else { panic!() };
+        game.agents[0].end(now);
+        assert_eq!(game.agents[0].status(), Status::Ended);
+        let EventKind::Approval(approval) = &game.agents[0].events[event].kind else { panic!() };
         assert_eq!(approval.state, ApprovalState::Denied);
     }
 }

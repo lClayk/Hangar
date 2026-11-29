@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Action, Decision, Rule, Settings, Status, StudioTools, Workspace};
+use hangar_core::{Account, Action, Decision, Env, Key, Rule, Settings, Status, StudioTools, Workspace};
 
 use crate::pages;
 use crate::theme;
@@ -19,8 +19,10 @@ pub enum Page {
     Activity,
     Places,
     Studio,
-    Keys,
+    Rules,
     Skills,
+    /// The account's keys, shared by every workspace.
+    Keys,
     Settings(Section),
     Agent(usize),
 }
@@ -82,7 +84,7 @@ pub enum Output {
 }
 
 pub struct Hangar {
-    pub workspaces: Vec<Workspace>,
+    pub account: Account,
     pub current: usize,
     pub page: Page,
     pub output: Output,
@@ -90,6 +92,8 @@ pub struct Hangar {
     /// Where Settings' Back returns to.
     back: Page,
     menu_open: bool,
+    /// Sidebar groups the user folded away.
+    collapsed: Vec<Group>,
     focus: FocusHandle,
 }
 
@@ -111,7 +115,8 @@ impl Hangar {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Hangar {
-            workspaces: hangar_core::demo::workspaces(SystemTime::now()),
+            account: hangar_core::demo::account(SystemTime::now()),
+            collapsed: Vec::new(),
             current: 0,
             page: Page::Agent(0),
             output: Output::Open,
@@ -123,11 +128,11 @@ impl Hangar {
     }
 
     pub fn workspace(&self) -> &Workspace {
-        &self.workspaces[self.current]
+        &self.account.workspaces[self.current]
     }
 
     fn workspace_mut(&mut self) -> &mut Workspace {
-        &mut self.workspaces[self.current]
+        &mut self.account.workspaces[self.current]
     }
 
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -168,11 +173,65 @@ impl Hangar {
         cx.notify();
     }
 
-    pub fn set_rule(&mut self, key: usize, action: Action, rule: Rule, cx: &mut Context<Self>) {
-        if let Some(key) = self.workspace_mut().keys.get_mut(key) {
-            key.set_rule(action, rule);
+    pub fn set_rule(&mut self, env: Env, action: Action, rule: Rule, cx: &mut Context<Self>) {
+        self.workspace_mut().rules.set(env, action, rule);
+        cx.notify();
+    }
+
+    /// The experiences `key` reaches, by game: "MyGame live, Obby Rush live".
+    pub fn reach(&self, key: &Key) -> String {
+        let names: Vec<String> = self
+            .account
+            .workspaces
+            .iter()
+            .flat_map(|w| {
+                w.experiences
+                    .iter()
+                    .filter(|e| key.universes.contains(&e.universe_id))
+                    .map(move |e| format!("{} {}", w.name, e.env.label().to_lowercase()))
+            })
+            .collect();
+        if names.is_empty() { "None of your games".into() } else { names.join(", ") }
+    }
+
+    fn toggle_group(&mut self, group: Group, cx: &mut Context<Self>) {
+        match self.collapsed.iter().position(|g| *g == group) {
+            Some(index) => {
+                self.collapsed.remove(index);
+            }
+            None => self.collapsed.push(group),
         }
         cx.notify();
+    }
+
+    /// A sidebar group heading that folds its items away when clicked.
+    fn group(&self, group: Group, cx: &mut Context<Self>) -> Stateful<Div> {
+        let open = !self.collapsed.contains(&group);
+        div()
+            .id(match group {
+                Group::Workspace => "group-workspace",
+                Group::Agents => "group-agents",
+            })
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .mt(px(20.))
+            .mb(px(4.))
+            .px(px(8.))
+            .mx(px(-8.))
+            .h(px(22.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .text_size(TEXT_SM)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(c().muted))
+            .hover(|s| s.text_color(rgb(c().text)))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(group, cx)))
+            .child(match group {
+                Group::Workspace => "Workspace",
+                Group::Agents => "Agents",
+            })
+            .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., c().muted))
     }
 
     pub fn set_studio_tools(&mut self, tools: StudioTools, cx: &mut Context<Self>) {
@@ -334,34 +393,19 @@ impl Hangar {
                 None,
                 cx,
             ))
-            .child(group("Workspace"))
-            .child(self.nav(
-                "nav-places",
-                icon("cube", 16., c().nav).into_any_element(),
-                "Places",
-                Page::Places,
-                None,
-                cx,
-            ))
-            .child(self.nav(
-                "nav-studio",
-                icon("window", 16., c().nav).into_any_element(),
-                "Studio",
-                Page::Studio,
-                None,
-                cx,
-            ))
-            .child(self.nav("nav-keys", icon("key", 16., c().nav).into_any_element(), "Keys", Page::Keys, None, cx))
-            .child(self.nav(
-                "nav-skills",
-                icon("book", 16., c().nav).into_any_element(),
-                "Skills",
-                Page::Skills,
-                None,
-                cx,
-            ))
-            .child(group("Agents"))
-            .child(agents)
+            .child(self.group(Group::Workspace, cx))
+            .when(!self.collapsed.contains(&Group::Workspace), |d| d.children(self.workspace_nav(cx)))
+            .child(self.group(Group::Agents, cx))
+            .when(!self.collapsed.contains(&Group::Agents), |d| d.child(agents))
+    }
+
+    fn workspace_nav(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        vec![
+            self.nav("nav-places", icon("cube", 16., c().nav).into_any_element(), "Places", Page::Places, None, cx),
+            self.nav("nav-studio", icon("window", 16., c().nav).into_any_element(), "Studio", Page::Studio, None, cx),
+            self.nav("nav-rules", icon("shield", 16., c().nav).into_any_element(), "Rules", Page::Rules, None, cx),
+            self.nav("nav-skills", icon("book", 16., c().nav).into_any_element(), "Skills", Page::Skills, None, cx),
+        ]
     }
 
     fn nav(
@@ -407,7 +451,7 @@ impl Hangar {
 
     fn render_account_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut workspaces = div().flex().flex_col();
-        for (index, workspace) in self.workspaces.iter().enumerate() {
+        for (index, workspace) in self.account.workspaces.iter().enumerate() {
             let color = WORKSPACE_COLORS[index % WORKSPACE_COLORS.len()];
             workspaces = workspaces.child(
                 menu_item(eid("menu-workspace", index))
@@ -474,6 +518,12 @@ impl Hangar {
                             .child("New workspace"),
                     )
                     .child(rule())
+                    .child(
+                        menu_item("menu-keys")
+                            .on_click(cx.listener(|this, _, _, cx| this.go(Page::Keys, cx)))
+                            .child(icon("key", 14., c().muted))
+                            .child("Keys"),
+                    )
                     .child(
                         menu_item("menu-settings")
                             .on_click(cx.listener(|this, _, _, cx| this.go(Page::Settings(Section::Appearance), cx)))
@@ -581,19 +631,11 @@ fn sidebar_frame() -> Stateful<Div> {
         .overflow_y_scroll()
 }
 
-/// A muted sidebar group heading.
-fn group(label: &'static str) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(3.))
-        .mt(px(20.))
-        .mb(px(4.))
-        .text_size(TEXT_SM)
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(c().muted))
-        .child(label)
-        .child(icon("chevron-down", 12., c().muted))
+/// A foldable sidebar group.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Workspace,
+    Agents,
 }
 
 fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {

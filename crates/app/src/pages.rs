@@ -6,8 +6,8 @@ use std::time::SystemTime;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Action, Agent, Approval, ApprovalState, Choice, Decision, Event, EventKind, Level, Rule, Settings, SkillKind,
-    Status, StudioTools, Theme, ago,
+    Action, Agent, Approval, ApprovalState, Choice, Decision, Env, Event, EventKind, Level, Rule, Settings, SkillKind,
+    Status, StudioTools, Theme, ago, pick_key,
 };
 
 use crate::theme::*;
@@ -22,7 +22,8 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
         Page::Activity => activity(view, now, cx),
         Page::Places => places(view),
         Page::Studio => studio(view, cx),
-        Page::Keys => keys(view, now, cx),
+        Page::Keys => keys(view, now),
+        Page::Rules => rules(view, now, cx),
         Page::Skills => skills(view),
         Page::Settings(section) => settings(view, section, cx),
     }
@@ -121,6 +122,8 @@ fn approval_card(
         title.insert(0, (context, true));
         title.insert(1, (" · ", false));
     }
+    let env = approval.env.label().to_lowercase();
+    title.extend([(" on ", false), (env.as_str(), true)]);
     let when = format!("with {} · {}", approval.key, ago(at, now));
     card([
         card_row()
@@ -137,7 +140,7 @@ fn approval_card(
             )
             .child(pill(eid("deny", id), "Deny", Pill::Outline, None).on_click(decide(Decision::Deny)))
             .child(div().flex_1())
-            .child(muted(format!("{} with {} is set to Ask", approval.action.label(), approval.key)).text_size(TEXT_SM))
+            .child(muted(format!("{} on {env} is set to Ask", approval.action.label())).text_size(TEXT_SM))
             .into_any_element(),
     ])
     .my(px(10.))
@@ -155,7 +158,6 @@ fn event_view(
 ) -> AnyElement {
     let when = format!(" · {}", ago(event.at, now));
     let place = place_label(agent);
-    let key = agent.key.clone().unwrap_or_default();
     let prefix: Vec<(&str, bool)> = context.map(|c| vec![(c, true), (" · ", false)]).unwrap_or_default();
     let line = |name: &'static str, color: u32, parts: &[(&str, bool)]| {
         let mut all = prefix.clone();
@@ -172,11 +174,14 @@ fn event_view(
                 &[(agent.client.as_str(), true), (" started in ", false), (place.as_str(), true), (studio, false)],
             )
         }
-        EventKind::ReadData { store } => line(
-            "database",
-            c().muted,
-            &[("Read DataStore ", false), (store.as_str(), true), (" with ", false), (key.as_str(), true)],
-        ),
+        EventKind::ReadData { store, env } => {
+            let env = env.label().to_lowercase();
+            line(
+                "database",
+                c().muted,
+                &[("Read DataStore ", false), (store.as_str(), true), (" on ", false), (env.as_str(), true)],
+            )
+        }
         EventKind::Changed { files, added, removed } => {
             let count =
                 if files.len() == 1 { "Changed 1 file".to_string() } else { format!("Changed {} files", files.len()) };
@@ -211,13 +216,29 @@ fn event_view(
             ApprovalState::Pending => {
                 approval_card(agent_index, index, approval, event.at, context, now, cx).into_any_element()
             }
+            ApprovalState::NoKey => {
+                let env = approval.env.label().to_lowercase();
+                line(
+                    "key",
+                    c().red,
+                    &[
+                        ("Couldn't ", false),
+                        (verb(approval.action), true),
+                        (" ", false),
+                        (approval.target.as_str(), true),
+                        (": no key reaches ", false),
+                        (env.as_str(), true),
+                    ],
+                )
+            }
             state => {
+                let env = approval.env.label().to_lowercase();
                 let (word, color) = match state {
                     ApprovalState::Allowed | ApprovalState::ByRule(Rule::Allow) => ("Allowed ", c().green),
                     ApprovalState::AllowedForSession => ("Allowed for this session: ", c().green),
                     _ => ("Denied ", c().red),
                 };
-                let by = if matches!(state, ApprovalState::ByRule(_)) { " by its rule" } else { "" };
+                let by = if matches!(state, ApprovalState::ByRule(_)) { " by the game's rule" } else { "" };
                 line(
                     "shield",
                     color,
@@ -226,8 +247,8 @@ fn event_view(
                         (verb(approval.action), true),
                         (" ", false),
                         (approval.target.as_str(), true),
-                        (" with ", false),
-                        (approval.key.as_str(), false),
+                        (" on ", false),
+                        (env.as_str(), true),
                         (by, false),
                     ],
                 )
@@ -329,10 +350,6 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
                     (true, false) => "Shown",
                 },
             )],
-        ))
-        .child(prop(
-            "Key",
-            [prop_value(icon("key", 14., c().muted), agent.key.clone().unwrap_or_else(|| "None".into()))],
         ))
         .child(prop("Skills", [prop_value(icon("book", 14., c().muted), skills)]))
         .child(prop("Agent", [prop_value(icon("bot", 14., c().muted), agent.client.clone())]));
@@ -443,9 +460,9 @@ fn output_panel(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
                 .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child("Output"))
                 .child(tag(place_label(agent)))
                 .child(div().flex_1())
-                .child(button("output-min", "minus").on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_output(if minimized { Output::Open } else { Output::Minimized }, cx)
-                })))
+                .child(button("output-min", if minimized { "chevron-up" } else { "minus" }).on_click(cx.listener(
+                    move |this, _, _, cx| this.set_output(if minimized { Output::Open } else { Output::Minimized }, cx),
+                )))
                 .child(
                     button("output-close", "x")
                         .on_click(cx.listener(|this, _, _, cx| this.set_output(Output::Closed, cx))),
@@ -459,7 +476,7 @@ fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElem
     let summary = format!(
         "{} places · {} keys · {} agents",
         workspace.places.len(),
-        workspace.keys.len(),
+        view.account.keys.iter().filter(|k| workspace.uses(k)).count(),
         workspace.agents.len()
     );
 
@@ -504,15 +521,17 @@ fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElem
         .collect();
 
     let warn = view.settings.expiry_warning.days();
-    let expiring: Vec<AnyElement> = workspace
+    let expiring: Vec<AnyElement> = view
+        .account
         .keys
         .iter()
+        .filter(|key| workspace.uses(key))
         .filter_map(|key| key.days_left(now).filter(|days| *days < warn).map(|days| (key, days)))
         .map(|(key, days)| {
             card_row()
                 .child(icon("key", 16., if days <= 3 { c().red } else { c().orange }))
                 .child(div().font_weight(FontWeight::MEDIUM).child(key.name.clone()))
-                .child(muted(key.scope.clone()))
+                .child(muted(view.reach(key)))
                 .child(div().flex_1())
                 .child(muted(expiry(days)))
                 .into_any_element()
@@ -722,60 +741,146 @@ fn studio(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         .into_any_element()
 }
 
-fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
-    let workspace = view.workspace();
-    let mut list = column();
-    for (key_index, key) in workspace.keys.iter().enumerate() {
-        let days = key.days_left(now);
-        let expiry_color = match days {
-            Some(0..=3) => c().red,
-            Some(days) if days < view.settings.expiry_warning.days() => c().orange,
-            _ => c().muted,
-        };
-        let used = key.last_used.map_or("Never used".to_string(), |at| format!("Used {}", ago(at, now)));
-        let mut rows = vec![
+/// The account's keys: credentials that reach experiences across games.
+fn keys(view: &Hangar, now: SystemTime) -> AnyElement {
+    let warn = view.settings.expiry_warning.days();
+    let rows: Vec<AnyElement> = view
+        .account
+        .keys
+        .iter()
+        .map(|key| {
+            let days = key.days_left(now);
+            let expiry_color = match days {
+                Some(0..=3) => c().red,
+                Some(days) if days < warn => c().orange,
+                _ => c().muted,
+            };
+            let used = key.last_used.map_or("Never used".to_string(), |at| format!("Used {}", ago(at, now)));
             card_row()
-                .child(icon("key", 16., c().muted))
-                .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child(key.name.clone()))
-                .child(muted(key.scope.clone()))
-                .child(div().flex_1())
+                .items_start()
+                .child(div().pt(px(2.)).child(icon("key", 16., c().muted)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(c().title))
+                                        .child(key.name.clone()),
+                                )
+                                .child(muted(key.owner.clone())),
+                        )
+                        .child(muted(format!("Reaches {}", view.reach(key))).text_size(TEXT_SM)),
+                )
                 .child(muted(used))
-                .child(div().text_color(rgb(expiry_color)).child(days.map_or("No expiry".into(), expiry)))
-                .into_any_element(),
-        ];
-        for (action_index, action) in Action::ALL.into_iter().enumerate() {
-            let current = key.rule(action).unwrap_or(view.settings.unruled.rule());
-            let mut segments = segments();
-            for (rule_index, rule) in [Rule::Allow, Rule::Ask, Rule::Deny].into_iter().enumerate() {
-                let id = (key_index * 100 + action_index) * 10 + rule_index;
-                segments = segments.child(
-                    segment(eid("rule", id), rule.label(), rule == current)
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_rule(key_index, action, rule, cx))),
-                );
-            }
-            rows.push(
-                card_row()
-                    .py(px(7.))
-                    .min_h(px(40.))
-                    .child(div().w(px(16.)))
-                    .child(div().flex_1().child(action.label()))
-                    .child(segments)
-                    .into_any_element(),
-            );
-        }
-        list = list.child(card(rows).mb(px(16.)));
-    }
+                .child(
+                    div()
+                        .w(px(130.))
+                        .flex()
+                        .justify_end()
+                        .text_color(rgb(expiry_color))
+                        .child(days.map_or("No expiry".into(), expiry)),
+                )
+                .into_any_element()
+        })
+        .collect();
     div()
         .flex()
         .flex_col()
         .size_full()
-        .child(top_bar(icon("key", 16., c().muted), "Keys", None))
+        .child(top_bar(icon("key", 16., c().muted), "Keys", Some("Shared by all your games".into())))
         .child(
             body("keys").child(
                 column()
                     .child(h1("Keys"))
-                    .child(muted("Agents never see keys. Hangar uses them on their behalf and asks you when a rule says Ask.").mt(px(4.)))
-                    .child(div().mt(px(24.)).child(list)),
+                    .child(
+                        muted("Open Cloud keys are only credentials. One key can reach many games, and each game's Rules decide what agents may do with it. Agents never see a key.")
+                            .mt(px(4.)),
+                    )
+                    .child(div().mt(px(24.)).child(if rows.is_empty() { muted("No keys yet.") } else { card(rows) })),
+            ),
+        )
+        .into_any_element()
+}
+
+/// The game's rules: what agents may do to its live and test experience, and the key Hangar uses for each.
+fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+    let workspace = view.workspace();
+    let mut rows = vec![
+        card_row()
+            .py(px(8.))
+            .min_h(px(36.))
+            .text_size(TEXT_SM)
+            .text_color(rgb(c().muted))
+            .child(div().flex_1().child("Action"))
+            .children(Env::ALL.map(|env| div().w(px(176.)).flex().justify_center().child(env.label())))
+            .into_any_element(),
+    ];
+    for (action_index, action) in Action::ALL.into_iter().enumerate() {
+        let mut row = card_row().py(px(7.)).min_h(px(40.)).child(div().flex_1().child(action.label()));
+        for (env_index, env) in Env::ALL.into_iter().enumerate() {
+            let current = workspace.rules.get(env, action);
+            let mut track = segments();
+            for (rule_index, rule) in Rule::ALL.into_iter().enumerate() {
+                let id = (action_index * 10 + env_index) * 10 + rule_index;
+                track = track.child(
+                    segment(eid("rule", id), rule.label(), rule == current)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_rule(env, action, rule, cx))),
+                );
+            }
+            row = row.child(div().w(px(176.)).flex().justify_center().child(track));
+        }
+        rows.push(row.into_any_element());
+    }
+
+    let used: Vec<AnyElement> = Env::ALL
+        .into_iter()
+        .map(|env| {
+            let experience = workspace.experience(env);
+            let key = experience.and_then(|e| pick_key(&view.account.keys, e.universe_id, now));
+            card_row()
+                .child(div().w(px(60.)).font_weight(FontWeight::MEDIUM).child(env.label()))
+                .child(
+                    mono(experience.map_or("Not set".into(), |e| e.universe_id.to_string())).text_color(rgb(c().muted)),
+                )
+                .child(div().flex_1())
+                .child(match key {
+                    Some(key) => div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(icon("key", 14., c().muted))
+                        .child(key.name.clone()),
+                    None => div().text_color(rgb(c().red)).child("No key reaches it"),
+                })
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top_bar(icon("shield", 16., c().muted), "Rules", Some(workspace.name.clone())))
+        .child(
+            body("rules").child(
+                column()
+                    .child(h1("Rules"))
+                    .child(
+                        muted("What agents may do to this game. Ask puts an approval in your Inbox; you can allow once or for the session.")
+                            .mt(px(4.)),
+                    )
+                    .child(div().mt(px(24.)).child(card(rows)))
+                    .child(h2("Keys used"))
+                    .child(card(used)),
             ),
         )
         .into_any_element()
@@ -934,22 +1039,14 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
         }
         Section::Keys => {
             page = page
-                .child(muted("Agents never see keys. These apply to every key in every workspace.").mt(px(4.)))
-                .child(h2("Rules"))
-                .child(card([
-                    setting(
-                        "Actions without a rule",
-                        Some("What a key does for an action you haven't set a rule for."),
-                        choice("unruled", s.unruled, |s, v| s.unruled = v, cx),
-                    )
-                    .into_any_element(),
-                    setting(
-                        "Warn before a key expires",
-                        Some("Keys this close to expiring show in Overview."),
-                        choice("expiry", s.expiry_warning, |s, v| s.expiry_warning = v, cx),
-                    )
-                    .into_any_element(),
-                ]));
+                .child(muted("Rules for what agents may do live with each game, under Rules.").mt(px(4.)))
+                .child(h2("Expiry"))
+                .child(card([setting(
+                    "Warn before a key expires",
+                    Some("Keys this close to expiring show in Overview."),
+                    choice("expiry", s.expiry_warning, |s, v| s.expiry_warning = v, cx),
+                )
+                .into_any_element()]));
         }
         Section::Notifications => {
             let n = &s.notify;
