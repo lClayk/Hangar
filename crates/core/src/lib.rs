@@ -5,7 +5,7 @@
 pub mod demo;
 mod settings;
 
-pub use settings::{Settings, Theme};
+pub use settings::{Choice, ExpiryWarning, IdleClose, Notify, Settings, Theme, Unanswered, Unruled, data_dir};
 
 use std::time::{Duration, SystemTime};
 
@@ -96,18 +96,9 @@ impl Rule {
             Rule::Deny => "Deny",
         }
     }
-
-    /// The next rule when clicked through in the app.
-    pub fn next(self) -> Rule {
-        match self {
-            Rule::Allow => Rule::Ask,
-            Rule::Ask => Rule::Deny,
-            Rule::Deny => Rule::Allow,
-        }
-    }
 }
 
-/// An Open Cloud key, held by Hangar. Actions without a rule are denied.
+/// An Open Cloud key, held by Hangar. Actions without a rule follow the user's `Unruled` setting.
 pub struct Key {
     pub name: String,
     /// What the key reaches, as shown to the user ("MyGame, live").
@@ -118,8 +109,8 @@ pub struct Key {
 }
 
 impl Key {
-    pub fn rule(&self, action: Action) -> Rule {
-        self.rules.iter().find(|(a, _)| *a == action).map_or(Rule::Deny, |(_, rule)| *rule)
+    pub fn rule(&self, action: Action) -> Option<Rule> {
+        self.rules.iter().find(|(a, _)| *a == action).map(|(_, rule)| *rule)
     }
 
     pub fn set_rule(&mut self, action: Action, rule: Rule) {
@@ -267,9 +258,11 @@ impl Agent {
     }
 
     /// The agent asks to use `key` for `action` on `target`. Session approvals and Allow rules
-    /// pass, Deny rules refuse, and Ask rules wait for `decide`.
-    pub fn request(&mut self, key: &Key, action: Action, target: &str, now: SystemTime) -> Outcome {
-        let rule = if self.session_allows.contains(&action) { Rule::Allow } else { key.rule(action) };
+    /// pass, Deny rules refuse, and Ask rules wait for `decide`. `unruled` stands in for an
+    /// action the key has no rule for.
+    pub fn request(&mut self, key: &Key, action: Action, target: &str, unruled: Rule, now: SystemTime) -> Outcome {
+        let rule =
+            if self.session_allows.contains(&action) { Rule::Allow } else { key.rule(action).unwrap_or(unruled) };
         let state = match rule {
             Rule::Ask => ApprovalState::Pending,
             rule => ApprovalState::ByRule(rule),
@@ -360,22 +353,26 @@ mod tests {
     #[test]
     fn rules_and_session_approvals_gate_requests() {
         let (mut agent, key, now) = (agent(), key(), SystemTime::now());
-        assert_eq!(agent.request(&key, Action::ReadData, "PlayerData", now), Outcome::Allowed);
-        // No rule means the key cannot do it.
-        assert_eq!(agent.request(&key, Action::WriteData, "PlayerData", now), Outcome::Denied);
+        assert_eq!(agent.request(&key, Action::ReadData, "PlayerData", Rule::Deny, now), Outcome::Allowed);
+        // An action without a rule follows the user's setting.
+        assert_eq!(agent.request(&key, Action::WriteData, "PlayerData", Rule::Deny, now), Outcome::Denied);
+        let Outcome::Asked(write) = agent.request(&key, Action::WriteData, "PlayerData", Rule::Ask, now) else {
+            panic!()
+        };
+        assert!(agent.decide(write, Decision::Deny));
 
-        let Outcome::Asked(event) = agent.request(&key, Action::Publish, "Lobby", now) else { panic!() };
+        let Outcome::Asked(event) = agent.request(&key, Action::Publish, "Lobby", Rule::Deny, now) else { panic!() };
         assert_eq!(agent.status(), Status::Waiting);
         assert!(agent.decide(event, Decision::AllowForSession));
         assert!(!agent.decide(event, Decision::Deny), "an answered approval stays answered");
         assert_eq!(agent.status(), Status::Running);
-        assert_eq!(agent.request(&key, Action::Publish, "Lobby", now), Outcome::Allowed);
+        assert_eq!(agent.request(&key, Action::Publish, "Lobby", Rule::Deny, now), Outcome::Allowed);
     }
 
     #[test]
     fn ending_a_session_denies_what_waits() {
         let (mut agent, key, now) = (agent(), key(), SystemTime::now());
-        let Outcome::Asked(event) = agent.request(&key, Action::Publish, "Lobby", now) else { panic!() };
+        let Outcome::Asked(event) = agent.request(&key, Action::Publish, "Lobby", Rule::Deny, now) else { panic!() };
         agent.end(now);
         assert_eq!(agent.status(), Status::Ended);
         let EventKind::Approval(approval) = &agent.events[event].kind else { panic!() };

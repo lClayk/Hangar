@@ -6,24 +6,95 @@ use std::{env, fs, io};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Theme {
-    /// True black and white, with grays only between them.
-    #[default]
-    Obsidian,
-    /// Soft neutral grays.
-    Graphite,
+use crate::Rule;
+
+/// A setting with a few named options, shown as a segmented control.
+pub trait Choice: Copy + PartialEq + 'static {
+    const ALL: &'static [Self];
+    fn label(self) -> &'static str;
 }
 
-impl Theme {
-    pub const ALL: [Theme; 2] = [Theme::Obsidian, Theme::Graphite];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Theme::Obsidian => "Obsidian",
-            Theme::Graphite => "Graphite",
+/// Declares a settings enum with its options and labels; the first option is the default.
+macro_rules! choice {
+    ($(#[$doc:meta])* $name:ident { $first:ident => $first_label:literal $(, $variant:ident => $label:literal)* $(,)? }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            #[default]
+            $first,
+            $($variant,)*
         }
+
+        impl Choice for $name {
+            const ALL: &'static [Self] = &[$name::$first, $($name::$variant,)*];
+            fn label(self) -> &'static str {
+                match self {
+                    $name::$first => $first_label,
+                    $($name::$variant => $label,)*
+                }
+            }
+        }
+    };
+}
+
+choice!(
+    /// Obsidian is true black and white with grays between; Graphite is soft neutral grays.
+    Theme { Obsidian => "Obsidian", Graphite => "Graphite" }
+);
+
+choice!(
+    /// When Hangar closes a Studio no agent has used for a while.
+    IdleClose { Minutes10 => "10 min", Minutes30 => "30 min", Hour => "1 hour", Never => "Never" }
+);
+
+choice!(
+    /// What happens to an approval nobody answers.
+    Unanswered { Wait => "Keep waiting", Deny10 => "Deny after 10 min", Deny60 => "Deny after 1 hour" }
+);
+
+choice!(
+    /// What a key does for an action it has no rule for.
+    Unruled { Deny => "Deny", Ask => "Ask" }
+);
+
+choice!(
+    /// How early keys show as expiring.
+    ExpiryWarning { TwoWeeks => "2 weeks", Week => "1 week", Month => "1 month" }
+);
+
+impl Unruled {
+    pub fn rule(self) -> Rule {
+        match self {
+            Unruled::Deny => Rule::Deny,
+            Unruled::Ask => Rule::Ask,
+        }
+    }
+}
+
+impl ExpiryWarning {
+    pub fn days(self) -> u64 {
+        match self {
+            ExpiryWarning::Week => 7,
+            ExpiryWarning::TwoWeeks => 14,
+            ExpiryWarning::Month => 30,
+        }
+    }
+}
+
+/// Windows notifications, shown while Hangar is not in front.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notify {
+    pub approvals: bool,
+    pub finished: bool,
+    pub failed: bool,
+    pub expiring: bool,
+}
+
+impl Default for Notify {
+    fn default() -> Self {
+        Notify { approvals: true, finished: true, failed: true, expiring: true }
     }
 }
 
@@ -32,6 +103,18 @@ impl Theme {
 #[serde(default)]
 pub struct Settings {
     pub theme: Theme,
+    /// Leave done and ended agents out of the sidebar.
+    pub hide_finished: bool,
+    /// Show a new agent's Studio instead of keeping it hidden.
+    pub show_new_studios: bool,
+    pub idle_close: IdleClose,
+    pub unanswered: Unanswered,
+    pub unruled: Unruled,
+    pub expiry_warning: ExpiryWarning,
+    pub notify: Notify,
+    /// Anonymous usage analytics. Off until the user opts in.
+    pub usage_data: bool,
+    pub crash_reports: bool,
 }
 
 impl Settings {
@@ -54,13 +137,17 @@ impl Settings {
     }
 }
 
-fn file() -> Option<PathBuf> {
-    let dir = match env::var_os("HANGAR_DATA_DIR") {
-        Some(dir) => PathBuf::from(dir),
+/// Where Hangar keeps its data.
+pub fn data_dir() -> Option<PathBuf> {
+    match env::var_os("HANGAR_DATA_DIR") {
+        Some(dir) => Some(PathBuf::from(dir)),
         None if cfg!(target_os = "macos") => {
-            PathBuf::from(env::var_os("HOME")?).join("Library/Application Support/Hangar")
+            Some(PathBuf::from(env::var_os("HOME")?).join("Library/Application Support/Hangar"))
         }
-        None => PathBuf::from(env::var_os("LOCALAPPDATA")?).join("Hangar"),
-    };
-    Some(dir.join("settings.json"))
+        None => Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join("Hangar")),
+    }
+}
+
+fn file() -> Option<PathBuf> {
+    data_dir().map(|dir| dir.join("settings.json"))
 }

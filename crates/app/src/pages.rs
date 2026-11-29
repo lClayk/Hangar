@@ -6,13 +6,13 @@ use std::time::SystemTime;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Action, Agent, Approval, ApprovalState, Decision, Event, EventKind, Level, Rule, SkillKind, Status, StudioTools,
-    Theme, ago,
+    Action, Agent, Approval, ApprovalState, Choice, Decision, Event, EventKind, Level, Rule, Settings, SkillKind,
+    Status, StudioTools, Theme, ago,
 };
 
 use crate::theme::*;
 use crate::ui::*;
-use crate::view::{Hangar, Output, Page, eid};
+use crate::view::{Hangar, Output, Page, Section, eid};
 
 pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
     match view.page {
@@ -24,7 +24,7 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
         Page::Studio => studio(view, cx),
         Page::Keys => keys(view, now, cx),
         Page::Skills => skills(view),
-        Page::Settings => settings(view, cx),
+        Page::Settings(section) => settings(view, section, cx),
     }
 }
 
@@ -503,10 +503,11 @@ fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElem
         })
         .collect();
 
+    let warn = view.settings.expiry_warning.days();
     let expiring: Vec<AnyElement> = workspace
         .keys
         .iter()
-        .filter_map(|key| key.days_left(now).filter(|days| *days < 14).map(|days| (key, days)))
+        .filter_map(|key| key.days_left(now).filter(|days| *days < warn).map(|days| (key, days)))
         .map(|(key, days)| {
             card_row()
                 .child(icon("key", 16., if days <= 3 { c().red } else { c().orange }))
@@ -728,7 +729,7 @@ fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
         let days = key.days_left(now);
         let expiry_color = match days {
             Some(0..=3) => c().red,
-            Some(4..=13) => c().orange,
+            Some(days) if days < view.settings.expiry_warning.days() => c().orange,
             _ => c().muted,
         };
         let used = key.last_used.map_or("Never used".to_string(), |at| format!("Used {}", ago(at, now)));
@@ -743,35 +744,13 @@ fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                 .into_any_element(),
         ];
         for (action_index, action) in Action::ALL.into_iter().enumerate() {
-            let current = key.rule(action);
-            let mut segments = div()
-                .flex()
-                .p(px(2.))
-                .gap(px(2.))
-                .rounded(px(7.))
-                .bg(rgb(c().panel))
-                .border_1()
-                .border_color(rgb(c().border));
+            let current = key.rule(action).unwrap_or(view.settings.unruled.rule());
+            let mut segments = segments();
             for (rule_index, rule) in [Rule::Allow, Rule::Ask, Rule::Deny].into_iter().enumerate() {
-                let on = rule == current;
                 let id = (key_index * 100 + action_index) * 10 + rule_index;
                 segments = segments.child(
-                    div()
-                        .id(eid("rule", id))
-                        .w(px(52.))
-                        .h(px(22.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.))
-                        .text_size(TEXT_SM)
-                        .font_weight(FontWeight::MEDIUM)
-                        .cursor_pointer()
-                        .text_color(rgb(if on { c().title } else { c().faint }))
-                        .when(on, |d| d.bg(rgb(c().input)))
-                        .when(!on, |d| d.hover(|s| s.text_color(rgb(c().text))))
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_rule(key_index, action, rule, cx)))
-                        .child(rule.label()),
+                    segment(eid("rule", id), rule.label(), rule == current)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_rule(key_index, action, rule, cx))),
                 );
             }
             rows.push(
@@ -849,53 +828,216 @@ fn skills(view: &Hangar) -> AnyElement {
         .into_any_element()
 }
 
-fn settings(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
-    let rows: Vec<AnyElement> = Theme::ALL
-        .into_iter()
-        .map(|theme| {
-            let p = palette(theme);
-            let note = match theme {
-                Theme::Obsidian => "True black and white, with grays only between them.",
-                Theme::Graphite => "Soft neutral grays.",
-            };
-            // A tiny window in the theme's own colors: frame, panel, and a line of text.
-            let swatch = div()
-                .w(px(44.))
-                .h(px(28.))
-                .flex_shrink_0()
-                .p(px(4.))
-                .pl(px(10.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(rgb(c().border_2))
-                .bg(rgb(p.frame))
-                .child(
-                    div()
-                        .size_full()
-                        .rounded(px(3.))
-                        .border_1()
-                        .border_color(rgb(p.border_2))
-                        .bg(rgb(p.panel))
+/// A segmented control for a settings choice; picking an option saves it through `set`.
+fn choice<T: Choice>(
+    id: &'static str,
+    current: T,
+    set: fn(&mut Settings, T),
+    cx: &mut Context<Hangar>,
+) -> impl IntoElement {
+    let mut track = segments();
+    for (index, &option) in T::ALL.iter().enumerate() {
+        track = track.child(
+            segment(eid(id, index), option.label(), option == current)
+                .on_click(cx.listener(move |this, _, _, cx| this.update_settings(|s| set(s, option), cx))),
+        );
+    }
+    track
+}
+
+/// A switch for an on/off setting; clicking it saves the flipped value through `set`.
+fn toggle(id: &'static str, on: bool, set: fn(&mut Settings, bool), cx: &mut Context<Hangar>) -> impl IntoElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| this.update_settings(|s| set(s, !on), cx)))
+        .child(switch(on))
+}
+
+fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyElement {
+    let s = &view.settings;
+    let mut page = column().child(h1(section.label()));
+    match section {
+        Section::Appearance => {
+            let themes: Vec<AnyElement> = Theme::ALL
+                .iter()
+                .map(|&theme| {
+                    let p = palette(theme);
+                    let note = match theme {
+                        Theme::Obsidian => "True black and white, with grays only between them.",
+                        Theme::Graphite => "Soft neutral grays.",
+                    };
+                    // A tiny window in the theme's own colors: frame, panel, and a line of text.
+                    let swatch = div()
+                        .w(px(44.))
+                        .h(px(28.))
+                        .flex_shrink_0()
                         .p(px(4.))
-                        .child(div().w(px(14.)).h(px(2.)).rounded_full().bg(rgb(p.title))),
-                );
-            card_row()
-                .id(eid("theme", theme as usize))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(c().hover)))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_theme(theme, cx)))
-                .child(radio(view.settings.theme == theme))
-                .child(swatch)
-                .child(div().font_weight(FontWeight::MEDIUM).child(theme.label()))
-                .child(muted(note))
-                .into_any_element()
-        })
-        .collect();
+                        .pl(px(10.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(c().border_2))
+                        .bg(rgb(p.frame))
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded(px(3.))
+                                .border_1()
+                                .border_color(rgb(p.border_2))
+                                .bg(rgb(p.panel))
+                                .p(px(4.))
+                                .child(div().w(px(14.)).h(px(2.)).rounded_full().bg(rgb(p.title))),
+                        );
+                    card_row()
+                        .id(eid("theme", theme as usize))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(c().hover)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.update_settings(|s| s.theme = theme, cx)))
+                        .child(radio(s.theme == theme))
+                        .child(swatch)
+                        .child(div().font_weight(FontWeight::MEDIUM).child(theme.label()))
+                        .child(muted(note))
+                        .into_any_element()
+                })
+                .collect();
+            page = page.child(h2("Theme")).child(card(themes)).child(h2("Sidebar")).child(card([setting(
+                "Hide finished agents",
+                Some("Done and ended agents leave the sidebar. They stay in Overview and Activity."),
+                toggle("hide-finished", s.hide_finished, |s, on| s.hide_finished = on, cx),
+            )
+            .into_any_element()]));
+        }
+        Section::Agents => {
+            page = page
+                .child(h2("Studio"))
+                .child(card([
+                    setting(
+                        "Show new Studio windows",
+                        Some("Each agent's Studio starts hidden unless this is on. You can show one any time."),
+                        toggle("show-studios", s.show_new_studios, |s, on| s.show_new_studios = on, cx),
+                    )
+                    .into_any_element(),
+                    setting(
+                        "Close an idle Studio after",
+                        Some("Once no agent has used it for this long."),
+                        choice("idle-close", s.idle_close, |s, v| s.idle_close = v, cx),
+                    )
+                    .into_any_element(),
+                ]))
+                .child(h2("Approvals"))
+                .child(card([setting(
+                    "When nobody answers",
+                    Some("The agent waits while an approval is open."),
+                    choice("unanswered", s.unanswered, |s, v| s.unanswered = v, cx),
+                )
+                .into_any_element()]));
+        }
+        Section::Keys => {
+            page = page
+                .child(muted("Agents never see keys. These apply to every key in every workspace.").mt(px(4.)))
+                .child(h2("Rules"))
+                .child(card([
+                    setting(
+                        "Actions without a rule",
+                        Some("What a key does for an action you haven't set a rule for."),
+                        choice("unruled", s.unruled, |s, v| s.unruled = v, cx),
+                    )
+                    .into_any_element(),
+                    setting(
+                        "Warn before a key expires",
+                        Some("Keys this close to expiring show in Overview."),
+                        choice("expiry", s.expiry_warning, |s, v| s.expiry_warning = v, cx),
+                    )
+                    .into_any_element(),
+                ]));
+        }
+        Section::Notifications => {
+            let n = &s.notify;
+            page = page
+                .child(muted("Windows notifications, shown while Hangar is not in front.").mt(px(4.)))
+                .child(h2("Notify me when"))
+                .child(card([
+                    setting(
+                        "An agent asks for approval",
+                        None,
+                        toggle("notify-approvals", n.approvals, |s, on| s.notify.approvals = on, cx),
+                    )
+                    .into_any_element(),
+                    setting(
+                        "An agent finishes",
+                        None,
+                        toggle("notify-finished", n.finished, |s, on| s.notify.finished = on, cx),
+                    )
+                    .into_any_element(),
+                    setting(
+                        "An agent fails",
+                        None,
+                        toggle("notify-failed", n.failed, |s, on| s.notify.failed = on, cx),
+                    )
+                    .into_any_element(),
+                    setting(
+                        "A key is about to expire",
+                        None,
+                        toggle("notify-expiring", n.expiring, |s, on| s.notify.expiring = on, cx),
+                    )
+                    .into_any_element(),
+                ]));
+        }
+        Section::Privacy => {
+            page = page.child(h2("Data")).child(card([
+                setting(
+                    "Share anonymous usage data",
+                    Some("Which pages and features get used, to decide what to build. Never project names, code or keys."),
+                    toggle("usage-data", s.usage_data, |s, on| s.usage_data = on, cx),
+                )
+                .into_any_element(),
+                setting(
+                    "Send crash reports",
+                    Some("What Hangar was doing when it crashed."),
+                    toggle("crash-reports", s.crash_reports, |s, on| s.crash_reports = on, cx),
+                )
+                .into_any_element(),
+            ]));
+        }
+        Section::Account => {
+            page = page
+                .child(h2("Profile"))
+                .child(card([
+                    setting("Name", None, muted("Alex Rivera")).into_any_element(),
+                    setting("Email", None, muted("alex@example.com")).into_any_element(),
+                    setting("Plan", None, muted("Free")).into_any_element(),
+                ]))
+                .child(div().mt(px(16.)).flex().child(pill("sign-out", "Sign out", Pill::Outline, Some("sign-out"))));
+        }
+        Section::About => {
+            let data = hangar_core::data_dir().map_or("Unknown".to_string(), |dir| dir.display().to_string());
+            page = page.child(h2("Hangar")).child(card([
+                setting("Version", None, muted(env!("CARGO_PKG_VERSION"))).into_any_element(),
+                setting(
+                    "Data folder",
+                    Some("Settings and, later, workspaces live here."),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .min_w_0()
+                        .child(mono(data).min_w_0().truncate().text_color(rgb(c().muted)))
+                        .child(pill("open-data", "Open", Pill::Outline, None).on_click(|_, _, cx| {
+                            if let Some(dir) = hangar_core::data_dir() {
+                                let _ = std::fs::create_dir_all(&dir);
+                                cx.open_with_system(&dir);
+                            }
+                        })),
+                )
+                .into_any_element(),
+            ]));
+        }
+    }
     div()
         .flex()
         .flex_col()
         .size_full()
-        .child(top_bar(icon("gear", 16., c().muted), "Settings", None))
-        .child(body("settings").child(column().child(h1("Settings")).child(h2("Theme")).child(card(rows))))
+        .child(top_bar(icon(section.icon(), 16., c().muted), "Settings", Some(section.label().into())))
+        .child(body("settings").child(page))
         .into_any_element()
 }

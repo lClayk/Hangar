@@ -40,6 +40,79 @@ pub fn status_label(status: Status) -> &'static str {
     }
 }
 
+/// The track of a segmented control; fill it with `segment`s.
+pub fn segments() -> Div {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(7.))
+        .bg(rgb(c().panel))
+        .border_1()
+        .border_color(rgb(c().border))
+}
+
+/// One option of a segmented control, raised while it is the current one.
+pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .min_w(px(52.))
+        .h(px(22.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .text_size(TEXT_SM)
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .text_color(rgb(if on { c().title } else { c().faint }))
+        .when(on, |d| d.bg(rgb(c().input)))
+        .when(!on, |d| d.hover(|s| s.text_color(rgb(c().text))))
+        .child(label.into())
+}
+
+/// An on/off switch.
+pub fn switch(on: bool) -> Div {
+    let (width, knob, inset) = (30., 14., 3.);
+    div()
+        .relative()
+        .flex_shrink_0()
+        .w(px(width))
+        .h(px(knob + inset * 2.))
+        .rounded_full()
+        .bg(rgb(if on { c().title } else { c().border_2 }))
+        .child(
+            div()
+                .absolute()
+                .top(px(inset))
+                .left(px(if on { width - knob - inset } else { inset }))
+                .size(px(knob))
+                .rounded_full()
+                .bg(rgb(if on { c().frame } else { c().muted })),
+        )
+}
+
+/// A settings row: the label and an optional hint on the left, the control on the right.
+pub fn setting(label: impl Into<SharedString>, hint: Option<&str>, control: impl IntoElement) -> Div {
+    card_row()
+        .gap(px(16.))
+        .py(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(220.))
+                .child(div().text_color(rgb(c().text)).child(label.into()))
+                .when_some(hint, |d, hint| {
+                    d.child(div().mt(px(2.)).text_size(TEXT_SM).text_color(rgb(c().muted)).child(hint.to_string()))
+                }),
+        )
+        .child(control)
+}
+
 /// A radio circle for picking one of a few rows.
 pub fn radio(on: bool) -> Div {
     div()

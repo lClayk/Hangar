@@ -31,6 +31,6 @@ Before pushing: `cargo fmt --all --check`, `cargo clippy --workspace --all-targe
 
 ## Layout
 
-- `crates/core` - the model: workspaces, agents, places, keys, rules and approvals. `settings.rs` saves app settings (the theme) to `%LOCALAPPDATA%\Hangar\settings.json`, or `HANGAR_DATA_DIR`. `demo.rs` holds the demo workspaces.
+- `crates/core` - the model: workspaces, agents, places, keys, rules and approvals. `settings.rs` holds app settings (appearance, agents, keys, notifications, privacy), saved to `%LOCALAPPDATA%\Hangar\settings.json`, or `HANGAR_DATA_DIR`. `demo.rs` holds the demo workspaces.
 - `crates/app` - `Hangar.exe`, the GPUI window: `view.rs` (title bar, account menu, sidebar), `pages.rs` (each page), `ui.rs` (shared pieces), `theme.rs` (the Obsidian and Graphite palettes).
 - `patches/` - GPUI's Windows backend with an idle fix, shared with Rojo Manager.

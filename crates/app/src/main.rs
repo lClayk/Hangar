@@ -56,6 +56,11 @@ icons![
     "status-half",
     "status-check",
     "status-x",
+    "contrast",
+    "bell",
+    "lock",
+    "info",
+    "arrow-left",
 ];
 
 /// Hangar's icons first, then the component library's own (window controls).

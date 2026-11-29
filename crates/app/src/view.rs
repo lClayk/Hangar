@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Action, Decision, Rule, Settings, StudioTools, Theme, Workspace};
+use hangar_core::{Action, Decision, Rule, Settings, Status, StudioTools, Workspace};
 
 use crate::pages;
 use crate::theme;
@@ -21,8 +21,56 @@ pub enum Page {
     Studio,
     Keys,
     Skills,
-    Settings,
+    Settings(Section),
     Agent(usize),
+}
+
+/// A part of Settings, each with its own page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Appearance,
+    Agents,
+    Keys,
+    Notifications,
+    Privacy,
+    Account,
+    About,
+}
+
+impl Section {
+    pub const ALL: [Section; 7] = [
+        Section::Appearance,
+        Section::Agents,
+        Section::Keys,
+        Section::Notifications,
+        Section::Privacy,
+        Section::Account,
+        Section::About,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::Appearance => "Appearance",
+            Section::Agents => "Agents",
+            Section::Keys => "Keys",
+            Section::Notifications => "Notifications",
+            Section::Privacy => "Privacy",
+            Section::Account => "Account",
+            Section::About => "About",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Section::Appearance => "contrast",
+            Section::Agents => "bot",
+            Section::Keys => "key",
+            Section::Notifications => "bell",
+            Section::Privacy => "lock",
+            Section::Account => "user",
+            Section::About => "info",
+        }
+    }
 }
 
 /// The floating Studio Output panel on agent pages.
@@ -39,6 +87,8 @@ pub struct Hangar {
     pub page: Page,
     pub output: Output,
     pub settings: Settings,
+    /// Where Settings' Back returns to.
+    back: Page,
     menu_open: bool,
     focus: FocusHandle,
 }
@@ -66,6 +116,7 @@ impl Hangar {
             page: Page::Agent(0),
             output: Output::Open,
             menu_open: false,
+            back: Page::Overview,
             settings,
             focus,
         }
@@ -80,6 +131,9 @@ impl Hangar {
     }
 
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+        if !matches!(self.page, Page::Settings(_)) {
+            self.back = self.page;
+        }
         self.page = page;
         self.menu_open = false;
         cx.notify();
@@ -126,10 +180,13 @@ impl Hangar {
         cx.notify();
     }
 
-    /// Switches the theme and saves it for the next launch.
-    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
-        self.settings.theme = theme;
-        theme::apply(theme, cx);
+    /// Changes settings and saves them for the next launch.
+    pub fn update_settings(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
+        let theme = self.settings.theme;
+        change(&mut self.settings);
+        if self.settings.theme != theme {
+            theme::apply(self.settings.theme, cx);
+        }
         if let Err(error) = self.settings.save() {
             eprintln!("Could not save settings: {error}");
         }
@@ -194,11 +251,55 @@ impl Hangar {
         )
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// In Settings, the sidebar lists its sections under a way back to the app.
+    fn render_settings_sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let back = self.back;
+        let mut sidebar = sidebar_frame().child(
+            div()
+                .id("settings-back")
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(30.))
+                .px(px(8.))
+                .mx(px(-8.))
+                .mb(px(14.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_color(rgb(c().muted))
+                .hover(|s| s.bg(rgb(c().hover)).text_color(rgb(c().title)))
+                .on_click(cx.listener(move |this, _, _, cx| this.go(back, cx)))
+                .child(icon("arrow-left", 16., c().muted))
+                .child("Back to app"),
+        );
+        for (index, section) in Section::ALL.into_iter().enumerate() {
+            sidebar = sidebar.child(self.nav(
+                eid("nav-section", index),
+                icon(section.icon(), 16., c().nav).into_any_element(),
+                section.label(),
+                Page::Settings(section),
+                None,
+                cx,
+            ));
+        }
+        sidebar
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        if matches!(self.page, Page::Settings(_)) {
+            return self.render_settings_sidebar(cx);
+        }
         let workspace = self.workspace();
         let pending = workspace.pending().count();
         let mut agents = div().flex().flex_col();
+        let hide_finished = self.settings.hide_finished;
         for (index, agent) in workspace.agents.iter().enumerate() {
+            if hide_finished
+                && matches!(agent.status(), Status::Done | Status::Ended)
+                && self.page != Page::Agent(index)
+            {
+                continue;
+            }
             agents = agents.child(self.nav(
                 eid("nav-agent", index),
                 status_glyph(agent.status(), 16.).into_any_element(),
@@ -208,16 +309,7 @@ impl Hangar {
                 cx,
             ));
         }
-        div()
-            .id("sidebar")
-            .w(px(SIDEBAR))
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .pt(px(8.))
-            .pl(px(18.))
-            .pr(px(14.))
-            .overflow_y_scroll()
+        sidebar_frame()
             .child(self.nav(
                 "nav-overview",
                 icon("home", 16., c().nav).into_any_element(),
@@ -384,14 +476,14 @@ impl Hangar {
                     .child(rule())
                     .child(
                         menu_item("menu-settings")
-                            .on_click(cx.listener(|this, _, _, cx| this.go(Page::Settings, cx)))
+                            .on_click(cx.listener(|this, _, _, cx| this.go(Page::Settings(Section::Appearance), cx)))
                             .child(icon("gear", 14., c().muted))
                             .child(div().flex_1().child("Settings"))
                             .child(div().text_size(TEXT_SM).text_color(rgb(c().faint)).child("Ctrl ,")),
                     )
                     .child(
                         menu_item("menu-account")
-                            .on_click(Self::close_menu(cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.go(Page::Settings(Section::Account), cx)))
                             .child(icon("user", 14., c().muted))
                             .child("Account"),
                     )
@@ -423,8 +515,10 @@ impl Render for Hangar {
                 if keys.key == "escape" && this.menu_open {
                     this.menu_open = false;
                     cx.notify();
+                } else if keys.key == "escape" && matches!(this.page, Page::Settings(_)) {
+                    this.go(this.back, cx);
                 } else if keys.key == "," && (keys.modifiers.control || keys.modifiers.platform) {
-                    this.go(Page::Settings, cx);
+                    this.go(Page::Settings(Section::Appearance), cx);
                 }
             }))
             .relative()
@@ -471,6 +565,20 @@ fn avatar(name: &str, color: u32, size: f32) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(0xffffff))
         .child(letter)
+}
+
+/// The sidebar's scrolling column.
+fn sidebar_frame() -> Stateful<Div> {
+    div()
+        .id("sidebar")
+        .w(px(SIDEBAR))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .pt(px(8.))
+        .pl(px(18.))
+        .pr(px(14.))
+        .overflow_y_scroll()
 }
 
 /// A muted sidebar group heading.

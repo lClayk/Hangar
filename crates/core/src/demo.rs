@@ -83,7 +83,7 @@ fn my_game(now: SystemTime) -> Workspace {
             line(mins(now, 2), Level::Info, "Purchase granted: StarterPack"),
         ],
     };
-    shop.request(&live, Action::Publish, "Lobby", now);
+    shop.request(&live, Action::Publish, "Lobby", Rule::Deny, now);
 
     let lobby_ui = Agent {
         client: "Claude Code".into(),
