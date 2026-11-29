@@ -1,0 +1,17 @@
+# Local notes and secrets must never be published.
+AGENTS.md
+.agents/
+.codex/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
+*-preview.png
+
+# Builds.
+target/
+dist/
+.DS_Store
+Thumbs.db

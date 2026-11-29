@@ -1,0 +1,849 @@
+//! What the main panel shows for each page: a top bar, then the page body.
+
+use std::ops::Range;
+use std::time::SystemTime;
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use hangar_core::{
+    Action, Agent, Approval, ApprovalState, Decision, Event, EventKind, Level, Rule, SkillKind, Status, StudioTools,
+    ago,
+};
+
+use crate::theme::*;
+use crate::ui::*;
+use crate::view::{Hangar, Output, Page, eid};
+
+pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+    match view.page {
+        Page::Agent(index) if index < view.workspace().agents.len() => agent(view, index, now, cx),
+        Page::Agent(_) | Page::Overview => overview(view, now, cx),
+        Page::Inbox => inbox(view, now, cx),
+        Page::Activity => activity(view, now, cx),
+        Page::Places => places(view),
+        Page::Studio => studio(view, cx),
+        Page::Keys => keys(view, now, cx),
+        Page::Skills => skills(view),
+    }
+}
+
+/// The 46px bar across the panel's top: a lead icon, the title, a muted note, and actions.
+fn top_bar(lead: impl IntoElement, title: impl Into<SharedString>, note: Option<String>) -> Div {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(9.))
+        .h(px(46.))
+        .pl(px(22.))
+        .pr(px(14.))
+        .border_b_1()
+        .border_color(rgb(BORDER))
+        .child(lead)
+        .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(TITLE)).child(title.into()))
+        .when_some(note, |d, note| d.child(muted(note)))
+}
+
+/// A scrolling page body with a centered reading column.
+fn body(id: &'static str) -> Stateful<Div> {
+    div().id(id).flex_1().min_h_0().overflow_y_scroll().px(px(72.)).pt(px(28.)).pb(px(48.))
+}
+
+fn column() -> Div {
+    div().flex().flex_col().w_full().max_w(px(760.))
+}
+
+/// Text where the `true` parts stand out (brighter, medium weight) from the muted rest.
+fn rich(parts: &[(&str, bool)]) -> StyledText {
+    let mut text = String::new();
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    for (part, strong) in parts {
+        let start = text.len();
+        text.push_str(part);
+        if *strong {
+            let style = HighlightStyle {
+                color: Some(rgb(TEXT).into()),
+                font_weight: Some(FontWeight::MEDIUM),
+                ..Default::default()
+            };
+            highlights.push((start..text.len(), style));
+        }
+    }
+    StyledText::new(text).with_highlights(highlights)
+}
+
+/// What an approval asks to do, in a sentence: "publish Lobby".
+fn verb(action: Action) -> &'static str {
+    match action {
+        Action::ReadData => "read DataStore",
+        Action::WriteData => "write DataStore",
+        Action::Publish => "publish",
+        Action::ExecuteLuau => "run Luau in",
+        Action::Assets => "upload asset",
+        Action::Products => "edit product",
+    }
+}
+
+fn place_label(agent: &Agent) -> String {
+    if agent.lane == 0 { agent.place.clone() } else { format!("{}, lane {}", agent.place, agent.lane) }
+}
+
+/// A single-line activity entry: an icon and a sentence.
+fn event_line(name: &'static str, color: u32, text: StyledText) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .min_h(px(30.))
+        .text_color(rgb(MUTED))
+        .child(icon(name, 14., color))
+        .child(div().flex_1().min_w_0().child(text))
+}
+
+/// The card for an approval still waiting: what the agent wants, and Allow, Allow for session, Deny.
+fn approval_card(
+    agent_index: usize,
+    event: usize,
+    approval: &Approval,
+    at: SystemTime,
+    context: Option<&str>,
+    now: SystemTime,
+    cx: &mut Context<Hangar>,
+) -> Div {
+    let id = agent_index * 1000 + event;
+    let decide = |decision: Decision| {
+        cx.listener(move |this: &mut Hangar, _: &ClickEvent, _, cx| this.decide(agent_index, event, decision, cx))
+    };
+    let mut title =
+        vec![("Wants to ", false), (verb(approval.action), true), (" ", false), (approval.target.as_str(), true)];
+    if let Some(context) = context {
+        title.insert(0, (context, true));
+        title.insert(1, (" · ", false));
+    }
+    let when = format!("with {} · {}", approval.key, ago(at, now));
+    card([
+        card_row()
+            .text_color(rgb(MUTED))
+            .child(icon("shield", 16., ORANGE))
+            .child(div().flex_1().min_w_0().child(rich(&title)))
+            .child(div().text_size(TEXT_SM).child(when))
+            .into_any_element(),
+        card_row()
+            .child(pill(eid("allow", id), "Allow", Pill::Primary, None).on_click(decide(Decision::Allow)))
+            .child(
+                pill(eid("allow-session", id), "Allow for session", Pill::Outline, None)
+                    .on_click(decide(Decision::AllowForSession)),
+            )
+            .child(pill(eid("deny", id), "Deny", Pill::Outline, None).on_click(decide(Decision::Deny)))
+            .child(div().flex_1())
+            .child(muted(format!("{} with {} is set to Ask", approval.action.label(), approval.key)).text_size(TEXT_SM))
+            .into_any_element(),
+    ])
+    .my(px(10.))
+}
+
+/// One activity entry for an agent's event; `context` names the agent when shown across agents.
+fn event_view(
+    agent_index: usize,
+    agent: &Agent,
+    index: usize,
+    event: &Event,
+    context: Option<&str>,
+    now: SystemTime,
+    cx: &mut Context<Hangar>,
+) -> AnyElement {
+    let when = format!(" · {}", ago(event.at, now));
+    let place = place_label(agent);
+    let key = agent.key.clone().unwrap_or_default();
+    let prefix: Vec<(&str, bool)> = context.map(|c| vec![(c, true), (" · ", false)]).unwrap_or_default();
+    let line = |name: &'static str, color: u32, parts: &[(&str, bool)]| {
+        let mut all = prefix.clone();
+        all.extend_from_slice(parts);
+        all.push((when.as_str(), false));
+        event_line(name, color, rich(&all)).into_any_element()
+    };
+    match &event.kind {
+        EventKind::Started => {
+            let studio = if agent.studio_hidden { ", with its own hidden Studio" } else { ", with its own Studio" };
+            line(
+                "bot",
+                MUTED,
+                &[(agent.client.as_str(), true), (" started in ", false), (place.as_str(), true), (studio, false)],
+            )
+        }
+        EventKind::ReadData { store } => line(
+            "database",
+            MUTED,
+            &[("Read DataStore ", false), (store.as_str(), true), (" with ", false), (key.as_str(), true)],
+        ),
+        EventKind::Changed { files, added, removed } => {
+            let count =
+                if files.len() == 1 { "Changed 1 file".to_string() } else { format!("Changed {} files", files.len()) };
+            let mut paths = card_row().gap(px(12.)).text_color(rgb(MUTED));
+            for file in files {
+                paths = paths.child(mono(file.clone()));
+            }
+            card([
+                card_row()
+                    .child(icon("file", 16., MUTED))
+                    .when_some(context, |d, c| d.child(div().font_weight(FontWeight::MEDIUM).child(format!("{c} ·"))))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(count))
+                    .child(div().text_color(rgb(GREEN)).child(format!("+{added}")))
+                    .child(div().text_color(rgb(RED)).child(format!("-{removed}")))
+                    .child(div().flex_1())
+                    .child(muted(format!("synced, no errors · {}", ago(event.at, now))))
+                    .into_any_element(),
+                paths.into_any_element(),
+            ])
+            .my(px(10.))
+            .into_any_element()
+        }
+        EventKind::Playtest { players, result } => {
+            let players = if *players == 1 {
+                "Playtest with 1 player, ".to_string()
+            } else {
+                format!("Playtest with {players} players, ")
+            };
+            line("play", MUTED, &[(players.as_str(), false), (result.as_str(), true)])
+        }
+        EventKind::Approval(approval) => match approval.state {
+            ApprovalState::Pending => {
+                approval_card(agent_index, index, approval, event.at, context, now, cx).into_any_element()
+            }
+            state => {
+                let (word, color) = match state {
+                    ApprovalState::Allowed | ApprovalState::ByRule(Rule::Allow) => ("Allowed ", GREEN),
+                    ApprovalState::AllowedForSession => ("Allowed for this session: ", GREEN),
+                    _ => ("Denied ", RED),
+                };
+                let by = if matches!(state, ApprovalState::ByRule(_)) { " by its rule" } else { "" };
+                line(
+                    "shield",
+                    color,
+                    &[
+                        (word, false),
+                        (verb(approval.action), true),
+                        (" ", false),
+                        (approval.target.as_str(), true),
+                        (" with ", false),
+                        (approval.key.as_str(), false),
+                        (by, false),
+                    ],
+                )
+            }
+        },
+        EventKind::Ended => {
+            line("stop", MUTED, &[("You ended the session. Its tools are revoked and its Studio closed", false)])
+        }
+    }
+}
+
+fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+    let workspace = view.workspace();
+    let agent = &workspace.agents[index];
+    let status = agent.status();
+    let count = workspace.agents.len();
+    let live = matches!(status, Status::Running | Status::Waiting);
+    let place = workspace.places.iter().find(|p| p.name == agent.place);
+
+    let mut events = div().flex().flex_col();
+    for (event_index, event) in agent.events.iter().enumerate() {
+        events = events.child(event_view(index, agent, event_index, event, None, now, cx));
+    }
+
+    let nav = |id: &'static str, name: &'static str, to: usize| {
+        div()
+            .id(id)
+            .p(px(4.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(INPUT)))
+            .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(to), cx)))
+            .child(icon(name, 16., MUTED))
+    };
+    let top = top_bar(
+        status_glyph(status, 16.),
+        agent.title.clone(),
+        Some(format!("{} in {}", agent.client, place_label(agent))),
+    )
+    .child(div().flex_1())
+    .child(icon("dots", 16., MUTED))
+    .child(div().mx(px(6.)).text_color(rgb(MUTED)).child(format!("{} / {count}", index + 1)))
+    .child(nav("prev-agent", "arrow-up", (index + count - 1) % count))
+    .child(nav("next-agent", "arrow-down", (index + 1) % count));
+
+    let actions = div()
+        .flex()
+        .flex_shrink_0()
+        .justify_end()
+        .gap(px(8.))
+        .h(px(44.))
+        .items_center()
+        .px(px(14.))
+        .when(view.output == Output::Closed && !agent.output.is_empty(), |d| {
+            d.child(
+                pill("show-output", "Output", Pill::Outline, Some("terminal"))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_output(Output::Open, cx))),
+            )
+        })
+        .when(live, |d| {
+            d.child(
+                pill(
+                    "toggle-studio",
+                    if agent.studio_hidden { "Show Studio" } else { "Hide Studio" },
+                    Pill::Outline,
+                    Some("window"),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_studio(index, cx))),
+            )
+            .child(
+                pill("end-session", "End session", Pill::Outline, Some("stop"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.end_session(index, cx))),
+            )
+        });
+
+    let skills = if agent.skills.is_empty() { "None".to_string() } else { agent.skills.join(", ") };
+    let properties = div()
+        .w(px(250.))
+        .flex_shrink_0()
+        .pt(px(12.))
+        .px(px(22.))
+        .child(prop("Status", [prop_value(status_glyph(status, 14.), status_label(status))]))
+        .child(prop(
+            "Place",
+            [
+                Some(prop_value(icon("cube", 14., MUTED), place_label(agent))),
+                place.map(|p| prop_value(sync_dot(p.sync), sync_label(p.sync))),
+            ]
+            .into_iter()
+            .flatten(),
+        ))
+        .child(prop(
+            "Studio",
+            [prop_value(
+                icon("window", 14., MUTED),
+                match (live, agent.studio_hidden) {
+                    (false, _) => "Closed",
+                    (true, true) => "Hidden",
+                    (true, false) => "Shown",
+                },
+            )],
+        ))
+        .child(prop("Key", [prop_value(icon("key", 14., MUTED), agent.key.clone().unwrap_or_else(|| "None".into()))]))
+        .child(prop("Skills", [prop_value(icon("book", 14., MUTED), skills)]))
+        .child(prop("Agent", [prop_value(icon("bot", 14., MUTED), agent.client.clone())]));
+
+    let output = (view.output != Output::Closed && !agent.output.is_empty()).then(|| output_panel(view, agent, cx));
+
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top)
+        .child(actions)
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .id("agent-doc")
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .pl(px(72.))
+                        .pr(px(40.))
+                        .pt(px(14.))
+                        .pb(px(220.))
+                        .child(
+                            column()
+                                .max_w(px(620.))
+                                .child(h1(agent.title.clone()))
+                                .child(
+                                    div()
+                                        .mt(px(6.))
+                                        .text_size(px(14.))
+                                        .line_height(px(22.))
+                                        .text_color(rgb(TEXT))
+                                        .child(agent.goal.clone()),
+                                )
+                                .child(h2("Activity"))
+                                .child(events),
+                        ),
+                )
+                .child(properties),
+        )
+        .children(output)
+        .into_any_element()
+}
+
+/// Studio's Output for the agent's lane, floating at the bottom right of the panel.
+fn output_panel(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
+    let minimized = view.output == Output::Minimized;
+    let mut log = div()
+        .flex()
+        .flex_col()
+        .px(px(14.))
+        .pt(px(4.))
+        .pb(px(12.))
+        .font_family(MONO)
+        .text_size(TEXT_SM)
+        .line_height(px(21.));
+    for line in &agent.output {
+        let color = match line.level {
+            Level::Info => TEXT,
+            Level::Warning => YELLOW,
+            Level::Error => RED,
+        };
+        log = log.child(
+            div()
+                .flex()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(FAINT))
+                        .child(ago(line.at, SystemTime::now()).trim_end_matches(" ago").to_string()),
+                )
+                .child(div().min_w_0().truncate().text_color(rgb(color)).child(line.text.clone())),
+        );
+    }
+    let button = |id: &'static str, name: &'static str| {
+        div()
+            .id(id)
+            .p(px(3.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(INPUT)))
+            .child(icon(name, 14., MUTED))
+    };
+    div()
+        .absolute()
+        .right(px(12.))
+        .bottom(px(12.))
+        .w(px(420.))
+        .flex()
+        .flex_col()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(rgb(EDGE))
+        .bg(rgb(POP))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(14.))
+                .pt(px(10.))
+                .pb(px(if minimized { 10. } else { 6. }))
+                .child(icon("terminal", 16., MUTED))
+                .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(TITLE)).child("Output"))
+                .child(tag(place_label(agent)))
+                .child(div().flex_1())
+                .child(button("output-min", "minus").on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_output(if minimized { Output::Open } else { Output::Minimized }, cx)
+                })))
+                .child(
+                    button("output-close", "x")
+                        .on_click(cx.listener(|this, _, _, cx| this.set_output(Output::Closed, cx))),
+                ),
+        )
+        .when(!minimized, |d| d.child(log))
+}
+
+fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+    let workspace = view.workspace();
+    let summary = format!(
+        "{} places · {} keys · {} agents",
+        workspace.places.len(),
+        workspace.keys.len(),
+        workspace.agents.len()
+    );
+
+    let mut waiting = column();
+    let pending: Vec<(usize, usize)> = workspace.pending().collect();
+    for &(agent_index, event) in &pending {
+        let agent = &workspace.agents[agent_index];
+        if let EventKind::Approval(approval) = &agent.events[event].kind {
+            waiting = waiting.child(approval_card(
+                agent_index,
+                event,
+                approval,
+                agent.events[event].at,
+                Some(&agent.title),
+                now,
+                cx,
+            ));
+        }
+    }
+    if pending.is_empty() {
+        waiting = waiting.child(muted("Nothing is waiting on you."));
+    }
+
+    let agents: Vec<AnyElement> = workspace
+        .agents
+        .iter()
+        .enumerate()
+        .map(|(index, agent)| {
+            let last = agent.events.last().map(|e| ago(e.at, now)).unwrap_or_default();
+            card_row()
+                .id(eid("overview-agent", index))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(HOVER)))
+                .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(index), cx)))
+                .child(status_glyph(agent.status(), 16.))
+                .child(div().font_weight(FontWeight::MEDIUM).child(agent.title.clone()))
+                .child(muted(format!("{} in {}", agent.client, place_label(agent))))
+                .child(div().flex_1())
+                .child(muted(format!("{} · {last}", status_label(agent.status()))))
+                .into_any_element()
+        })
+        .collect();
+
+    let expiring: Vec<AnyElement> = workspace
+        .keys
+        .iter()
+        .filter_map(|key| key.days_left(now).filter(|days| *days < 14).map(|days| (key, days)))
+        .map(|(key, days)| {
+            card_row()
+                .child(icon("key", 16., if days <= 3 { RED } else { ORANGE }))
+                .child(div().font_weight(FontWeight::MEDIUM).child(key.name.clone()))
+                .child(muted(key.scope.clone()))
+                .child(div().flex_1())
+                .child(muted(expiry(days)))
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top_bar(icon("home", 16., MUTED), "Overview", None))
+        .child(
+            body("overview").child(
+                column()
+                    .child(h1(workspace.name.clone()))
+                    .child(muted(summary).mt(px(4.)))
+                    .child(h2("Needs you"))
+                    .child(waiting)
+                    .child(h2("Agents"))
+                    .child(if agents.is_empty() {
+                        muted("No agents yet. Point one at Hangar's MCP to start.")
+                    } else {
+                        card(agents)
+                    })
+                    .when(!expiring.is_empty(), |d| d.child(h2("Keys expiring soon")).child(card(expiring))),
+            ),
+        )
+        .into_any_element()
+}
+
+fn expiry(days: u64) -> String {
+    match days {
+        0 => "Expired".into(),
+        1 => "Expires in 1 day".into(),
+        days => format!("Expires in {days} days"),
+    }
+}
+
+fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+    let workspace = view.workspace();
+    let pending: Vec<(usize, usize)> = workspace.pending().collect();
+    let mut list = column();
+    for &(agent_index, event) in &pending {
+        let agent = &workspace.agents[agent_index];
+        if let EventKind::Approval(approval) = &agent.events[event].kind {
+            list = list.child(approval_card(
+                agent_index,
+                event,
+                approval,
+                agent.events[event].at,
+                Some(&agent.title),
+                now,
+                cx,
+            ));
+        }
+    }
+    if pending.is_empty() {
+        list = list.child(muted("You're all caught up. Approvals agents ask for show up here."));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top_bar(icon("inbox", 16., MUTED), "Inbox", Some(format!("{} waiting", pending.len()))))
+        .child(body("inbox").child(list))
+        .into_any_element()
+}
+
+fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+    let workspace = view.workspace();
+    let mut all: Vec<(usize, usize)> = workspace
+        .agents
+        .iter()
+        .enumerate()
+        .flat_map(|(agent, a)| (0..a.events.len()).map(move |event| (agent, event)))
+        .collect();
+    all.sort_by_key(|&(agent, event)| std::cmp::Reverse(workspace.agents[agent].events[event].at));
+    let mut list = column();
+    for (agent_index, event) in all {
+        let agent = &workspace.agents[agent_index];
+        list = list.child(event_view(agent_index, agent, event, &agent.events[event], Some(&agent.title), now, cx));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top_bar(icon("pulse", 16., MUTED), "Activity", Some("Everything agents did in this workspace".into())))
+        .child(body("activity").child(list))
+        .into_any_element()
+}
+
+fn places(view: &Hangar) -> AnyElement {
+    let workspace = view.workspace();
+    let rows: Vec<AnyElement> = workspace
+        .places
+        .iter()
+        .map(|place| {
+            let lanes = match place.lanes {
+                0 => String::new(),
+                1 => "1 lane".into(),
+                n => format!("{n} lanes"),
+            };
+            card_row()
+                .child(sync_dot(place.sync))
+                .child(div().font_weight(FontWeight::MEDIUM).child(place.name.clone()))
+                .child(mono(place.place_id.to_string()).text_color(rgb(MUTED)))
+                .child(div().flex_1())
+                .child(muted(lanes))
+                .child(div().w(px(150.)).flex().justify_end().child(muted(sync_label(place.sync))))
+                .into_any_element()
+        })
+        .collect();
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top_bar(icon("cube", 16., MUTED), "Places", None))
+        .child(
+            body("places").child(
+                column()
+                    .child(h1("Places"))
+                    .child(
+                        muted("Each place syncs from its files. Lanes are copies agents work in side by side.")
+                            .mt(px(4.)),
+                    )
+                    .child(div().mt(px(24.)).child(card(rows))),
+            ),
+        )
+        .into_any_element()
+}
+
+fn studio(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
+    let workspace = view.workspace();
+    let windows: Vec<AnyElement> = workspace
+        .agents
+        .iter()
+        .enumerate()
+        .filter(|(_, agent)| matches!(agent.status(), Status::Running | Status::Waiting))
+        .map(|(index, agent)| {
+            card_row()
+                .child(icon("window", 16., MUTED))
+                .child(div().font_weight(FontWeight::MEDIUM).child(place_label(agent)))
+                .child(muted(format!("{} · {}", if agent.studio_hidden { "Hidden" } else { "Shown" }, agent.client)))
+                .child(div().flex_1())
+                .child(
+                    pill(
+                        eid("studio-toggle", index),
+                        if agent.studio_hidden { "Show" } else { "Hide" },
+                        Pill::Outline,
+                        None,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_studio(index, cx))),
+                )
+                .into_any_element()
+        })
+        .collect();
+
+    let choice = |id: &'static str, title: &'static str, note: &'static str, tools: StudioTools, on: bool| {
+        card_row()
+            .id(id)
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(HOVER)))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_studio_tools(tools.clone(), cx)))
+            .child(
+                div()
+                    .size(px(16.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .border(px(1.5))
+                    .border_color(rgb(if on { TITLE } else { FAINT }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(on, |d| d.child(div().size(px(6.)).rounded_full().bg(rgb(TITLE)))),
+            )
+            .child(div().font_weight(FontWeight::MEDIUM).child(title))
+            .child(muted(note))
+            .into_any_element()
+    };
+    let external = StudioTools::External("Roblox Studio MCP".into());
+    let tools = &workspace.studio_tools;
+
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top_bar(icon("window", 16., MUTED), "Studio", None))
+        .child(
+            body("studio").child(
+                column()
+                    .child(h1("Studio"))
+                    .child(muted("Every agent gets its own Studio in its lane, hidden unless you show it.").mt(px(4.)))
+                    .child(h2("Open windows"))
+                    .child(if windows.is_empty() { muted("No Studio is open.") } else { card(windows) })
+                    .child(h2("Studio tools for agents"))
+                    .child(card([
+                        choice(
+                            "tools-hangar",
+                            "Hangar",
+                            "Built in. Grows to cover every Studio job.",
+                            StudioTools::Hangar,
+                            *tools == StudioTools::Hangar,
+                        ),
+                        choice(
+                            "tools-external",
+                            "Outside MCP",
+                            "Roblox's built-in Studio MCP or a community one, for jobs Hangar doesn't cover yet.",
+                            external,
+                            matches!(tools, StudioTools::External(_)),
+                        ),
+                    ])),
+            ),
+        )
+        .into_any_element()
+}
+
+fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+    let workspace = view.workspace();
+    let mut list = column();
+    for (key_index, key) in workspace.keys.iter().enumerate() {
+        let days = key.days_left(now);
+        let expiry_color = match days {
+            Some(0..=3) => RED,
+            Some(4..=13) => ORANGE,
+            _ => MUTED,
+        };
+        let used = key.last_used.map_or("Never used".to_string(), |at| format!("Used {}", ago(at, now)));
+        let mut rows = vec![
+            card_row()
+                .child(icon("key", 16., MUTED))
+                .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(TITLE)).child(key.name.clone()))
+                .child(muted(key.scope.clone()))
+                .child(div().flex_1())
+                .child(muted(used))
+                .child(div().text_color(rgb(expiry_color)).child(days.map_or("No expiry".into(), expiry)))
+                .into_any_element(),
+        ];
+        for (action_index, action) in Action::ALL.into_iter().enumerate() {
+            let current = key.rule(action);
+            let mut segments =
+                div().flex().p(px(2.)).gap(px(2.)).rounded(px(7.)).bg(rgb(PANEL)).border_1().border_color(rgb(BORDER));
+            for (rule_index, rule) in [Rule::Allow, Rule::Ask, Rule::Deny].into_iter().enumerate() {
+                let on = rule == current;
+                let id = (key_index * 100 + action_index) * 10 + rule_index;
+                segments = segments.child(
+                    div()
+                        .id(eid("rule", id))
+                        .w(px(52.))
+                        .h(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .text_size(TEXT_SM)
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .text_color(rgb(if on { TITLE } else { FAINT }))
+                        .when(on, |d| d.bg(rgb(INPUT)))
+                        .when(!on, |d| d.hover(|s| s.text_color(rgb(TEXT))))
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_rule(key_index, action, rule, cx)))
+                        .child(rule.label()),
+                );
+            }
+            rows.push(
+                card_row()
+                    .py(px(7.))
+                    .min_h(px(40.))
+                    .child(div().w(px(16.)))
+                    .child(div().flex_1().child(action.label()))
+                    .child(segments)
+                    .into_any_element(),
+            );
+        }
+        list = list.child(card(rows).mb(px(16.)));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top_bar(icon("key", 16., MUTED), "Keys", None))
+        .child(
+            body("keys").child(
+                column()
+                    .child(h1("Keys"))
+                    .child(muted("Agents never see keys. Hangar uses them on their behalf and asks you when a rule says Ask.").mt(px(4.)))
+                    .child(div().mt(px(24.)).child(list)),
+            ),
+        )
+        .into_any_element()
+}
+
+fn skills(view: &Hangar) -> AnyElement {
+    let workspace = view.workspace();
+    let row = |name: &str, summary: &str, role: Option<&str>| {
+        card_row()
+            .child(icon("book", 16., MUTED))
+            .child(div().font_weight(FontWeight::MEDIUM).child(name.to_string()))
+            .child(muted(summary.to_string()))
+            .child(div().flex_1())
+            .when_some(role, |d, role| d.child(tag(role.to_string())))
+            .into_any_element()
+    };
+    let general: Vec<AnyElement> = workspace
+        .skills
+        .iter()
+        .filter(|s| s.kind == SkillKind::General)
+        .map(|s| row(&s.name, &s.summary, None))
+        .collect();
+    let roles: Vec<AnyElement> = workspace
+        .skills
+        .iter()
+        .filter_map(|s| match &s.kind {
+            SkillKind::Role(role) => Some(row(&s.name, &s.summary, Some(role))),
+            SkillKind::General => None,
+        })
+        .collect();
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top_bar(icon("book", 16., MUTED), "Skills", None))
+        .child(
+            body("skills").child(
+                column()
+                    .child(h1("Skills"))
+                    .child(
+                        muted("General skills go to every agent. Role skills go to agents working in that role.")
+                            .mt(px(4.)),
+                    )
+                    .child(h2("General"))
+                    .child(if general.is_empty() { muted("No general skills.") } else { card(general) })
+                    .child(h2("Roles"))
+                    .child(if roles.is_empty() { muted("No role skills.") } else { card(roles) }),
+            ),
+        )
+        .into_any_element()
+}

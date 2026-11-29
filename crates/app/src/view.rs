@@ -1,0 +1,472 @@
+//! The window: title bar with the account menu, the sidebar, and the main panel the pages draw in.
+
+use std::time::SystemTime;
+
+use gpui_kit::component::TitleBar;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use hangar_core::{Action, Decision, Rule, StudioTools, Workspace};
+
+use crate::pages;
+use crate::theme::*;
+use crate::ui::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Overview,
+    Inbox,
+    Activity,
+    Places,
+    Studio,
+    Keys,
+    Skills,
+    Agent(usize),
+}
+
+/// The floating Studio Output panel on agent pages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    Open,
+    Minimized,
+    Closed,
+}
+
+pub struct Hangar {
+    pub workspaces: Vec<Workspace>,
+    pub current: usize,
+    pub page: Page,
+    pub output: Output,
+    menu_open: bool,
+    focus: FocusHandle,
+}
+
+const SIDEBAR: f32 = 242.;
+const TITLE_BAR: f32 = 40.;
+/// Space before the title bar's content, past the traffic lights on macOS.
+const TITLE_INSET: f32 = if cfg!(target_os = "macos") { 84. } else { 18. };
+const WORKSPACE_COLORS: [u32; 4] = [VIOLET, GREEN, ORANGE, 0x4ea7fc];
+
+/// A numbered element id, for rows built from lists.
+pub fn eid(name: &'static str, index: usize) -> ElementId {
+    ElementId::NamedInteger(name.into(), index as u64)
+}
+
+impl Hangar {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        Hangar {
+            workspaces: hangar_core::demo::workspaces(SystemTime::now()),
+            current: 0,
+            page: Page::Agent(0),
+            output: Output::Open,
+            menu_open: false,
+            focus,
+        }
+    }
+
+    pub fn workspace(&self) -> &Workspace {
+        &self.workspaces[self.current]
+    }
+
+    fn workspace_mut(&mut self) -> &mut Workspace {
+        &mut self.workspaces[self.current]
+    }
+
+    pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        self.menu_open = false;
+        cx.notify();
+    }
+
+    fn switch_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.current = index;
+        self.page = Page::Overview;
+        self.menu_open = false;
+        cx.notify();
+    }
+
+    pub fn decide(&mut self, agent: usize, event: usize, decision: Decision, cx: &mut Context<Self>) {
+        if let Some(agent) = self.workspace_mut().agents.get_mut(agent) {
+            agent.decide(event, decision);
+        }
+        cx.notify();
+    }
+
+    pub fn end_session(&mut self, agent: usize, cx: &mut Context<Self>) {
+        if let Some(agent) = self.workspace_mut().agents.get_mut(agent) {
+            agent.end(SystemTime::now());
+            agent.studio_hidden = true;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_studio(&mut self, agent: usize, cx: &mut Context<Self>) {
+        if let Some(agent) = self.workspace_mut().agents.get_mut(agent) {
+            agent.studio_hidden = !agent.studio_hidden;
+        }
+        cx.notify();
+    }
+
+    pub fn set_rule(&mut self, key: usize, action: Action, rule: Rule, cx: &mut Context<Self>) {
+        if let Some(key) = self.workspace_mut().keys.get_mut(key) {
+            key.set_rule(action, rule);
+        }
+        cx.notify();
+    }
+
+    pub fn set_studio_tools(&mut self, tools: StudioTools, cx: &mut Context<Self>) {
+        self.workspace_mut().studio_tools = tools;
+        cx.notify();
+    }
+
+    pub fn set_output(&mut self, output: Output, cx: &mut Context<Self>) {
+        self.output = output;
+        cx.notify();
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = self.workspace().name.clone();
+        let color = WORKSPACE_COLORS[self.current % WORKSPACE_COLORS.len()];
+        TitleBar::new().h(px(TITLE_BAR)).child(
+            div()
+                .flex()
+                .items_center()
+                .w(px(SIDEBAR))
+                .pl(px(TITLE_INSET))
+                .pr(px(14.))
+                .gap(px(6.))
+                .child(
+                    // Clicks here are the app's, not the title bar's window drag.
+                    div()
+                        .id("account")
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .h(px(30.))
+                        .px(px(6.))
+                        .ml(px(-6.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(HOVER)))
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu_open = !this.menu_open;
+                            cx.notify();
+                        }))
+                        .child(avatar(&name, color, 20.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(TITLE))
+                                .child(name),
+                        )
+                        .child(icon("chevron-down", 14., MUTED)),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(4.))
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(round("search", "search", false))
+                        .child(round("compose", "compose", true)),
+                ),
+        )
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace = self.workspace();
+        let pending = workspace.pending().count();
+        let mut agents = div().flex().flex_col();
+        for (index, agent) in workspace.agents.iter().enumerate() {
+            agents = agents.child(self.nav(
+                eid("nav-agent", index),
+                status_glyph(agent.status(), 16.).into_any_element(),
+                agent.title.clone(),
+                Page::Agent(index),
+                None,
+                cx,
+            ));
+        }
+        div()
+            .id("sidebar")
+            .w(px(SIDEBAR))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .pt(px(8.))
+            .pl(px(18.))
+            .pr(px(14.))
+            .overflow_y_scroll()
+            .child(self.nav(
+                "nav-overview",
+                icon("home", 16., NAV).into_any_element(),
+                "Overview",
+                Page::Overview,
+                None,
+                cx,
+            ))
+            .child(self.nav(
+                "nav-inbox",
+                icon("inbox", 16., NAV).into_any_element(),
+                "Inbox",
+                Page::Inbox,
+                (pending > 0).then_some(pending),
+                cx,
+            ))
+            .child(self.nav(
+                "nav-activity",
+                icon("pulse", 16., NAV).into_any_element(),
+                "Activity",
+                Page::Activity,
+                None,
+                cx,
+            ))
+            .child(group("Workspace"))
+            .child(self.nav("nav-places", icon("cube", 16., NAV).into_any_element(), "Places", Page::Places, None, cx))
+            .child(self.nav(
+                "nav-studio",
+                icon("window", 16., NAV).into_any_element(),
+                "Studio",
+                Page::Studio,
+                None,
+                cx,
+            ))
+            .child(self.nav("nav-keys", icon("key", 16., NAV).into_any_element(), "Keys", Page::Keys, None, cx))
+            .child(self.nav("nav-skills", icon("book", 16., NAV).into_any_element(), "Skills", Page::Skills, None, cx))
+            .child(group("Agents"))
+            .child(agents)
+    }
+
+    fn nav(
+        &self,
+        id: impl Into<ElementId>,
+        lead: AnyElement,
+        label: impl Into<SharedString>,
+        page: Page,
+        badge: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let on = self.page == page;
+        div()
+            .id(id)
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(10.))
+            .h(px(30.))
+            .px(px(8.))
+            .mx(px(-8.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(if on { TITLE } else { NAV }))
+            .when(on, |d| d.bg(rgb(NAV_ON)))
+            .when(!on, |d| d.hover(|s| s.bg(rgb(HOVER))))
+            .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
+            .child(lead)
+            .child(div().flex_1().min_w_0().truncate().child(label.into()))
+            .when_some(badge, |d, count| {
+                d.child(div().text_size(TEXT_SM).text_color(rgb(MUTED)).child(count.to_string()))
+            })
+    }
+
+    /// A click handler that closes the account menu; its items that have no page yet use it.
+    fn close_menu(cx: &mut Context<Self>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        cx.listener(|this, _, _, cx| {
+            this.menu_open = false;
+            cx.notify();
+        })
+    }
+
+    fn render_account_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut workspaces = div().flex().flex_col();
+        for (index, workspace) in self.workspaces.iter().enumerate() {
+            let color = WORKSPACE_COLORS[index % WORKSPACE_COLORS.len()];
+            workspaces = workspaces.child(
+                menu_item(eid("menu-workspace", index))
+                    .on_click(cx.listener(move |this, _, _, cx| this.switch_workspace(index, cx)))
+                    .child(avatar(&workspace.name, color, 16.).rounded(px(4.)))
+                    .child(div().flex_1().child(workspace.name.clone()))
+                    .when(index == self.current, |d| d.child(icon("check", 14., MUTED))),
+            );
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                // Clicking anywhere outside the menu closes it.
+                div().id("menu-scrim").absolute().inset_0().occlude().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.menu_open = false;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                div()
+                    .id("account-menu")
+                    .absolute()
+                    .top(px(TITLE_BAR))
+                    .left(px(TITLE_INSET - 6.))
+                    .w(px(250.))
+                    .p(px(4.))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(EDGE))
+                    .bg(rgb(POP))
+                    .shadow_lg()
+                    .occlude()
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .pt(px(8.))
+                            .pb(px(6.))
+                            .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(TITLE)).child("Alex Rivera"))
+                            .child(div().text_size(TEXT_SM).text_color(rgb(MUTED)).child("alex@example.com")),
+                    )
+                    .child(rule())
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .pt(px(6.))
+                            .pb(px(2.))
+                            .text_size(TEXT_SM)
+                            .text_color(rgb(MUTED))
+                            .child("Workspaces"),
+                    )
+                    .child(workspaces)
+                    .child(
+                        menu_item("menu-new")
+                            .on_click(Self::close_menu(cx))
+                            .child(icon("plus", 14., MUTED))
+                            .child("New workspace"),
+                    )
+                    .child(rule())
+                    .child(
+                        menu_item("menu-settings")
+                            .on_click(Self::close_menu(cx))
+                            .child(icon("gear", 14., MUTED))
+                            .child(div().flex_1().child("Settings"))
+                            .child(div().text_size(TEXT_SM).text_color(rgb(FAINT)).child("Ctrl ,")),
+                    )
+                    .child(
+                        menu_item("menu-account")
+                            .on_click(Self::close_menu(cx))
+                            .child(icon("user", 14., MUTED))
+                            .child("Account"),
+                    )
+                    .child(
+                        menu_item("menu-help")
+                            .on_click(Self::close_menu(cx))
+                            .child(icon("help", 14., MUTED))
+                            .child("Help and feedback"),
+                    )
+                    .child(rule())
+                    .child(
+                        menu_item("menu-sign-out")
+                            .on_click(Self::close_menu(cx))
+                            .child(icon("sign-out", 14., MUTED))
+                            .child("Sign out"),
+                    ),
+            )
+    }
+}
+
+impl Render for Hangar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = SystemTime::now();
+        div()
+            .id("root")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && this.menu_open {
+                    this.menu_open = false;
+                    cx.notify();
+                }
+            }))
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(FRAME))
+            .font_family(FONT)
+            .text_size(TEXT_BASE)
+            .text_color(rgb(TEXT))
+            .child(self.render_title_bar(cx))
+            .child(
+                div().flex().flex_1().min_h_0().pr(px(8.)).pb(px(8.)).child(self.render_sidebar(cx)).child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .bg(rgb(PANEL))
+                        .overflow_hidden()
+                        .child(pages::render(self, now, cx)),
+                ),
+            )
+            .when(self.menu_open, |d| d.child(self.render_account_menu(cx)))
+    }
+}
+
+/// A round letter mark for a person or workspace.
+fn avatar(name: &str, color: u32, size: f32) -> Div {
+    let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(rgb(color))
+        .text_size(px(size * 0.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(0xffffff))
+        .child(letter)
+}
+
+/// A muted sidebar group heading.
+fn group(label: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(3.))
+        .mt(px(20.))
+        .mb(px(4.))
+        .text_size(TEXT_SM)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(MUTED))
+        .child(label)
+        .child(icon("chevron-down", 12., MUTED))
+}
+
+fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(9.))
+        .h(px(30.))
+        .px(px(8.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .text_color(rgb(TEXT))
+        .hover(|s| s.bg(rgb(INPUT)))
+}
+
+fn rule() -> Div {
+    div().my(px(4.)).h(px(1.)).bg(rgb(BORDER_2))
+}

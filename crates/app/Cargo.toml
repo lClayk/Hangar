@@ -1,0 +1,15 @@
+[package]
+name = "hangar"
+description = "Hangar's native window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "Hangar"
+path = "src/main.rs"
+
+[dependencies]
+hangar-core.workspace = true
+gpui-kit = "0.9"

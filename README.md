@@ -1,0 +1,36 @@
+# Hangar
+
+Hangar is one full-screen place to run a Roblox game with coding agents. Each game gets a workspace with its places, Studio windows, Open Cloud keys and skills, and you watch and steer the agents working on it. It is not a chat app: agents run in your own tools (Codex, Claude Code and others) and connect to Hangar over MCP.
+
+Windows first, macOS later. Written in Rust with a native GPUI window.
+
+## What it does
+
+- **Agents.** Every agent session gets a page: its task, what it did (files changed and synced, DataStore reads, playtests), and anything waiting on you. End a session to revoke its tools and close its Studio and lane.
+- **Keys.** Hangar holds your Open Cloud keys, several per workspace, and agents never see them. Each key sets a rule per action (read or write DataStores, publish, run Luau, upload assets, edit products): Allow, Ask or Deny. Ask puts an approval in your Inbox; you can allow once or for the rest of that session.
+- **Places and Studio.** Places sync from files. Lanes are copies of a place that agents work in side by side, each with its own Studio, hidden unless you show it. Agents get Studio tools from Hangar, or from an outside Studio MCP for jobs Hangar doesn't cover yet.
+- **Skills.** General skills go to every agent; role skills (UI, Data, Building, ...) go to agents working in that role.
+
+## Status
+
+Early. The window and the model are in place and run on made-up demo workspaces. Next:
+
+1. Hangar's MCP server and a control API in the app, so real agents show up and ask for approvals.
+2. Places and Rojo sync, lanes, and hidden Studio windows (carried over from Rojo Manager).
+3. Open Cloud calls made with stored keys, an audit log, and expiry warnings.
+4. Accounts (Clerk) and opt-in analytics (PostHog).
+5. Settings, search and new workspaces.
+
+## Building
+
+```
+cargo run -p hangar
+```
+
+Before pushing: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
+
+## Layout
+
+- `crates/core` - the model: workspaces, agents, places, keys, rules and approvals. `demo.rs` holds the demo workspaces.
+- `crates/app` - `Hangar.exe`, the GPUI window: `view.rs` (title bar, account menu, sidebar), `pages.rs` (each page), `ui.rs` (shared pieces), `theme.rs` (palette).
+- `patches/` - GPUI's Windows backend with an idle fix, shared with Rojo Manager.
