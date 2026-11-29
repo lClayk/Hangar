@@ -1,0 +1,39 @@
+//! Open Cloud for Hangar's host: stored API keys and the calls made with them.
+//!
+//! Keys belong to the account and agents never see one. The host is the only user of this crate:
+//!
+//! 1. When the user pastes a key, wrap it in [`ApiKey::new`], call [`Client::introspect`] to fill in
+//!    its name, expiry and the experiences it reaches ([`KeyInfo::reach`]), then save it with
+//!    [`secrets::store`] under an id the host picks. Only the id and the introspected facts go in
+//!    Hangar's settings, never the secret.
+//! 2. When an agent asks for a keyed action, the host picks a key that reaches the experience and
+//!    applies the game's rule first. Once the action is allowed, it loads the key with
+//!    [`secrets::load`] and makes the call on one shared [`Client`] (DataStores, Luau, publishing,
+//!    assets, developer products). The agent gets the result, never the key.
+//! 3. Removing a key from Hangar calls [`secrets::delete`].
+//!
+//! Calls block, so the host runs them off the UI thread. They retry 429s (and 5xx on anything but
+//! POST) a few times, honouring `Retry-After`, and fail with a typed [`Error`]. [`ApiKey`] has a
+//! redacted Debug and no Display or Serialize, and no [`Error`] carries the key, so neither can end up
+//! in a log by accident.
+
+mod assets;
+mod client;
+mod datastores;
+mod keys;
+mod luau;
+mod places;
+mod products;
+pub mod secrets;
+
+pub use assets::{AssetType, Creator, NewAsset};
+pub use client::{Client, Error, Page, ROBLOX_API};
+pub use datastores::{Entry, Store};
+pub use keys::{KeyInfo, KeyScope, Reach, UniverseDatastore};
+pub use luau::{LuauFailure, LuauRun};
+pub use places::{PlaceFormat, VersionType};
+pub use products::{Product, ProductUpdate};
+pub use secrets::ApiKey;
+
+#[cfg(test)]
+mod tests;

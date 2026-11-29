@@ -1,0 +1,19 @@
+[package]
+name = "hangar-cloud"
+description = "Open Cloud calls Hangar makes with stored API keys, and the keys' storage in Windows Credential Manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+
+[dev-dependencies]
+tiny_http = "0.12"
