@@ -98,7 +98,7 @@ fn event_line(name: &'static str, color: u32, text: StyledText) -> Div {
         .gap(px(10.))
         .min_h(px(30.))
         .text_color(rgb(c().muted))
-        .child(icon(name, 14., color))
+        .child(div().py(px(3.)).bg(rgb(c().panel)).child(icon(name, 14., color)))
         .child(div().flex_1().min_w_0().child(text))
 }
 
@@ -268,14 +268,20 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
     let live = matches!(status, Status::Running | Status::Waiting);
     let place = workspace.places.iter().find(|p| p.name == agent.place);
 
-    let mut events = div().flex().flex_col();
+    // A thin rail joins the activity icons, Linear-style; icons and cards sit on top of it.
+    let mut events = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .child(div().absolute().left(px(6.5)).top(px(15.)).bottom(px(15.)).w(px(1.)).bg(rgb(c().border_2)));
     for (event_index, event) in agent.events.iter().enumerate() {
         events = events.child(event_view(index, agent, event_index, event, None, now, cx));
     }
 
-    let nav = |id: &'static str, name: &'static str, to: usize| {
+    let nav = |id: &'static str, name: &'static str, to: usize, hint: &'static str| {
         div()
             .id(id)
+            .tooltip(tip(hint))
             .p(px(4.))
             .rounded(px(5.))
             .cursor_pointer()
@@ -289,10 +295,10 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
         Some(format!("{} in {}", agent.client, place_label(agent))),
     )
     .child(div().flex_1())
-    .child(icon("dots", 16., c().muted))
+    .child(div().id("agent-more").child(icon("dots", 16., c().muted)).tooltip(tip("More")))
     .child(div().mx(px(6.)).text_color(rgb(c().muted)).child(format!("{} / {count}", index + 1)))
-    .child(nav("prev-agent", "arrow-up", (index + count - 1) % count))
-    .child(nav("next-agent", "arrow-down", (index + 1) % count));
+    .child(nav("prev-agent", "arrow-up", (index + count - 1) % count, "Previous agent"))
+    .child(nav("next-agent", "arrow-down", (index + 1) % count, "Next agent"));
 
     let actions = div()
         .flex()
@@ -395,7 +401,9 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
                 )
                 .child(properties),
         )
-        .children(output)
+        .children(output.map(|panel| {
+            panel.with_animation("output-in", ease(220), |el, t| el.opacity(t).bottom(px(12. - 10. * (1. - t))))
+        }))
         .into_any_element()
 }
 
@@ -430,12 +438,15 @@ fn output_panel(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
                 .child(div().min_w_0().truncate().text_color(rgb(color)).child(line.text.clone())),
         );
     }
-    let button = |id: &'static str, name: &'static str| {
-        div().id(id).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(rgb(c().input))).child(icon(
-            name,
-            14.,
-            c().muted,
-        ))
+    let button = |id: &'static str, name: &'static str, hint: &'static str| {
+        div()
+            .id(id)
+            .tooltip(tip(hint))
+            .p(px(3.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(c().input)))
+            .child(icon(name, 14., c().muted))
     };
     div()
         .absolute()
@@ -460,11 +471,18 @@ fn output_panel(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
                 .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child("Output"))
                 .child(tag(place_label(agent)))
                 .child(div().flex_1())
-                .child(button("output-min", if minimized { "chevron-up" } else { "minus" }).on_click(cx.listener(
-                    move |this, _, _, cx| this.set_output(if minimized { Output::Open } else { Output::Minimized }, cx),
-                )))
                 .child(
-                    button("output-close", "x")
+                    button(
+                        "output-min",
+                        if minimized { "chevron-up" } else { "minus" },
+                        if minimized { "Expand" } else { "Minimize" },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_output(if minimized { Output::Open } else { Output::Minimized }, cx)
+                    })),
+                )
+                .child(
+                    button("output-close", "x", "Close")
                         .on_click(cx.listener(|this, _, _, cx| this.set_output(Output::Closed, cx))),
                 ),
         )

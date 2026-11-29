@@ -92,6 +92,10 @@ pub struct Hangar {
     /// Where Settings' Back returns to.
     back: Page,
     menu_open: bool,
+    /// Counts page changes, so each new page fades in once.
+    transition: usize,
+    /// Counts groups unfolding, so their items fade in once.
+    unfolds: usize,
     /// Sidebar groups the user folded away.
     collapsed: Vec<Group>,
     focus: FocusHandle,
@@ -117,6 +121,8 @@ impl Hangar {
         Hangar {
             account: hangar_core::demo::account(SystemTime::now()),
             collapsed: Vec::new(),
+            transition: 0,
+            unfolds: 0,
             current: 0,
             page: Page::Agent(0),
             output: Output::Open,
@@ -139,6 +145,9 @@ impl Hangar {
         if !matches!(self.page, Page::Settings(_)) {
             self.back = self.page;
         }
+        if self.page != page {
+            self.transition += 1;
+        }
         self.page = page;
         self.menu_open = false;
         cx.notify();
@@ -147,6 +156,7 @@ impl Hangar {
     fn switch_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
         self.current = index;
         self.page = Page::Overview;
+        self.transition += 1;
         self.menu_open = false;
         cx.notify();
     }
@@ -198,6 +208,7 @@ impl Hangar {
         match self.collapsed.iter().position(|g| *g == group) {
             Some(index) => {
                 self.collapsed.remove(index);
+                self.unfolds += 1;
             }
             None => self.collapsed.push(group),
         }
@@ -287,7 +298,7 @@ impl Hangar {
                             this.menu_open = !this.menu_open;
                             cx.notify();
                         }))
-                        .child(avatar(&name, color, 20.))
+                        .child(avatar(&name, color, 20.).rounded(px(5.)))
                         .child(
                             div()
                                 .text_size(px(14.))
@@ -304,8 +315,8 @@ impl Hangar {
                         .gap(px(4.))
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(round("search", "search", false))
-                        .child(round("compose", "compose", true)),
+                        .child(round("search", "search", false).tooltip(tip("Search")))
+                        .child(round("compose", "compose", true).tooltip(tip("New agent task"))),
                 ),
         )
     }
@@ -394,9 +405,17 @@ impl Hangar {
                 cx,
             ))
             .child(self.group(Group::Workspace, cx))
-            .when(!self.collapsed.contains(&Group::Workspace), |d| d.children(self.workspace_nav(cx)))
+            .when(!self.collapsed.contains(&Group::Workspace), |d| {
+                d.child(div().flex().flex_col().children(self.workspace_nav(cx)).with_animation(
+                    eid("unfold-workspace", self.unfolds),
+                    ease(180),
+                    |el, t| el.opacity(t),
+                ))
+            })
             .child(self.group(Group::Agents, cx))
-            .when(!self.collapsed.contains(&Group::Agents), |d| d.child(agents))
+            .when(!self.collapsed.contains(&Group::Agents), |d| {
+                d.child(agents.with_animation(eid("unfold-agents", self.unfolds), ease(180), |el, t| el.opacity(t)))
+            })
     }
 
     fn workspace_nav(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
@@ -492,13 +511,25 @@ impl Hangar {
                     .occlude()
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
                             .px(px(8.))
                             .pt(px(8.))
                             .pb(px(6.))
+                            .child(avatar("Alex Rivera", 0x52525b, 28.))
                             .child(
-                                div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child("Alex Rivera"),
-                            )
-                            .child(div().text_size(TEXT_SM).text_color(rgb(c().muted)).child("alex@example.com")),
+                                div()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(c().title))
+                                            .child("Alex Rivera"),
+                                    )
+                                    .child(
+                                        div().text_size(TEXT_SM).text_color(rgb(c().muted)).child("alex@example.com"),
+                                    ),
+                            ),
                     )
                     .child(rule())
                     .child(
@@ -549,7 +580,11 @@ impl Hangar {
                             .on_click(Self::close_menu(cx))
                             .child(icon("sign-out", 14., c().muted))
                             .child("Sign out"),
-                    ),
+                    )
+                    // The menu drops in and fades, starting over each time it opens.
+                    .with_animation("account-menu-in", ease(160), |el, t| {
+                        el.opacity(t).top(px(TITLE_BAR - 6. * (1. - t)))
+                    }),
             )
     }
 }
@@ -593,7 +628,18 @@ impl Render for Hangar {
                         .border_color(rgb(c().border))
                         .bg(rgb(c().panel))
                         .overflow_hidden()
-                        .child(pages::render(self, now, cx)),
+                        .child(
+                            // Each new page fades and rises into place once.
+                            div()
+                                .relative()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .child(pages::render(self, now, cx))
+                                .with_animation(eid("page", self.transition), ease(200), |el, t| {
+                                    el.opacity(t).top(px(8. * (1. - t)))
+                                }),
+                        ),
                 ),
             )
             .when(self.menu_open, |d| d.child(self.render_account_menu(cx)))

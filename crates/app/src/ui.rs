@@ -1,10 +1,24 @@
 //! Small shared pieces: icons, status glyphs, pill buttons, cards and property rows.
 
+use std::time::Duration;
+
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{Status, Sync};
 
 use crate::theme::*;
+
+/// A short eased-out transition, as Linear uses for things appearing. It plays once when its
+/// element first renders under a new id, then nothing repaints.
+pub fn ease(ms: u64) -> Animation {
+    Animation::new(Duration::from_millis(ms)).with_easing(ease_out_quint())
+}
+
+/// A tooltip builder for `.tooltip(...)`.
+pub fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |window, cx| Tooltip::new(text).build(window, cx)
+}
 
 /// An icon from assets/icons, drawn in `color`.
 pub fn icon(name: &'static str, size: f32, color: u32) -> Svg {
