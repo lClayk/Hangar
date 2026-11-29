@@ -34,15 +34,8 @@ pub enum Context {
     Server,
 }
 
-/// A line's MessageType, least severe first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Level {
-    Output,
-    Info,
-    Warning,
-    Error,
-}
+/// A line's MessageType, least severe first; the bridge sends it lowercase, as core names it.
+pub use hangar_core::Level;
 
 /// A bridge's poll: its DataModel, its place (an unpublished place by its file name), the server
 /// its Rojo is connected to (0 for none), Rojo's status, the result of the command the previous poll

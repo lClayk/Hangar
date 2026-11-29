@@ -120,10 +120,11 @@ impl Settings {
     }
 }
 
-/// Where Hangar keeps its data.
+/// Where Hangar keeps its data. A relative `HANGAR_DATA_DIR` is made absolute, so it stays put
+/// when the working directory changes.
 pub fn data_dir() -> Option<PathBuf> {
-    match env::var_os("HANGAR_DATA_DIR") {
-        Some(dir) => Some(PathBuf::from(dir)),
+    match env::var_os("HANGAR_DATA_DIR").filter(|dir| !dir.is_empty()) {
+        Some(dir) => Some(std::path::absolute(&dir).unwrap_or_else(|_| PathBuf::from(dir))),
         None if cfg!(target_os = "macos") => {
             Some(PathBuf::from(env::var_os("HOME")?).join("Library/Application Support/Hangar"))
         }

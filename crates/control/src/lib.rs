@@ -17,21 +17,11 @@ pub mod protocol;
 mod server;
 
 pub use client::{Client, ClientError};
+pub use hangar_core::data_dir;
 pub use protocol::*;
 pub use server::{ControlServer, MAX_BODY, Notifier, WAIT};
 
 use std::path::PathBuf;
-
-/// Where Hangar keeps its data: `HANGAR_DATA_DIR`, or `%LOCALAPPDATA%\Hangar`.
-pub fn data_dir() -> Option<PathBuf> {
-    match std::env::var_os("HANGAR_DATA_DIR").filter(|dir| !dir.is_empty()) {
-        Some(dir) => Some(PathBuf::from(dir)),
-        None if cfg!(target_os = "macos") => {
-            Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/Hangar"))
-        }
-        None => Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Hangar")),
-    }
-}
 
 /// The running host's `control.json`.
 pub fn control_path() -> Option<PathBuf> {

@@ -3,23 +3,55 @@
 //! to it, separately for its live and test experience. Agents never see keys: every keyed action
 //! goes through `Workspace::request`, which picks a key that reaches the experience and applies the
 //! game's rule and the agent's session approvals.
+//!
+//! The model is saved by [`Store`] (`store.rs`): account.json for keys and workspaces, one jsonl
+//! file per agent. Skills are markdown files in the game's repo (`skills.rs`). Key secrets are
+//! never in the model; the host keeps them in Windows Credential Manager under each `Key::id`.
 
 pub mod demo;
 mod settings;
+pub mod skills;
+mod store;
 
 pub use settings::{Choice, ExpiryWarning, IdleClose, Notify, Settings, Theme, Unanswered, data_dir};
+pub use store::Store;
 
-use std::fmt;
+use std::collections::BTreeMap;
+use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
+
 /// Everything the signed-in user has: keys shared across games, and a workspace per game.
+#[derive(Serialize, Deserialize)]
 pub struct Account {
     pub keys: Vec<Key>,
     pub workspaces: Vec<Workspace>,
+    /// The next workspace or agent id to hand out (see `Account::next_id`).
+    #[serde(default)]
+    pub next_id: u64,
 }
 
+/// A workspace's stable id: its name can change, and agents' files name it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WorkspaceId(pub u64);
+
+/// An agent's stable id, across renames, removals and restarts. Its file is `sessions/<id>.jsonl`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgentId(pub u64);
+
 impl Account {
+    /// A new workspace or agent id, never handed out before in this account. Ids grow, so agents
+    /// sort by age.
+    pub fn next_id(&mut self) -> u64 {
+        let ids = self.workspaces.iter().flat_map(|w| std::iter::once(w.id.0).chain(w.agents.iter().map(|a| a.id.0)));
+        self.next_id = self.next_id.max(ids.max().map_or(1, |id| id + 1));
+        self.next_id += 1;
+        self.next_id - 1
+    }
     /// Removes workspace `index` and returns where `current` points now. The last workspace stays:
     /// returns None and changes nothing.
     pub fn remove_workspace(&mut self, index: usize, current: usize) -> Option<usize> {
@@ -41,25 +73,38 @@ pub fn after_removal(removed: usize, index: usize) -> Option<usize> {
     }
 }
 
-/// One game: everything Hangar manages for it.
+/// One game: everything Hangar manages for it. account.json holds all but skills (files in the
+/// game's repo) and agents (their own files).
+#[derive(Serialize, Deserialize)]
 pub struct Workspace {
+    pub id: WorkspaceId,
     pub name: String,
     pub experiences: Vec<Experience>,
+    /// The game's repo root. Places' project folders are usually inside it, skills live in its
+    /// `.hangar/skills`, and agent sessions working in it belong to this workspace.
+    #[serde(default)]
+    pub folder: Option<PathBuf>,
+    #[serde(default)]
     pub rules: Rules,
+    #[serde(default)]
     pub places: Vec<Place>,
+    #[serde(skip)]
     pub skills: Vec<Skill>,
+    #[serde(skip)]
     pub agents: Vec<Agent>,
+    #[serde(default)]
     pub studio_tools: StudioTools,
 }
 
 /// A Roblox experience (universe) of the game, either the live one players use or a test copy.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Experience {
     pub universe_id: u64,
     pub env: Env,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Env {
     Live,
     Test,
@@ -78,10 +123,12 @@ impl Env {
 
 impl Workspace {
     /// A new game with default rules and nothing in it yet.
-    pub fn new(name: String, live: Option<u64>, test: Option<u64>) -> Workspace {
+    pub fn new(id: WorkspaceId, name: String, live: Option<u64>, test: Option<u64>) -> Workspace {
         let mut workspace = Workspace {
+            id,
             name,
             experiences: Vec::new(),
+            folder: None,
             rules: Rules::default(),
             places: Vec::new(),
             skills: Vec::new(),
@@ -106,13 +153,17 @@ impl Workspace {
         }
     }
 
-    /// Removes agent `index` if it is not working (see `Agent::removable`).
-    pub fn remove_agent(&mut self, index: usize) -> bool {
+    /// Removes agent `index` if it is not working (see `Agent::removable`), and returns it.
+    pub fn remove_agent(&mut self, index: usize) -> Option<Agent> {
         if !self.agents.get(index).is_some_and(Agent::removable) {
-            return false;
+            return None;
         }
-        self.agents.remove(index);
-        true
+        Some(self.agents.remove(index))
+    }
+
+    /// Reads the skills from the game folder's `.hangar/skills`; none without a folder.
+    pub fn reload_skills(&mut self) {
+        self.skills = self.folder.as_deref().map(skills::load).unwrap_or_default();
     }
 
     /// The skills an agent in `role` gets: every general skill, and the role's own.
@@ -189,8 +240,9 @@ pub fn pick_key(keys: &[Key], universe_id: u64, now: SystemTime) -> Option<&Key>
 }
 
 /// A game's rule for every action, in each environment. New games ask before touching live and
-/// allow everything on test.
-#[derive(Clone, Debug)]
+/// allow everything on test. Saved by action name, so reordering actions keeps the rules.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "SavedRules", into = "SavedRules")]
 pub struct Rules {
     live: [Rule; Action::ALL.len()],
     test: [Rule; Action::ALL.len()],
@@ -218,13 +270,44 @@ impl Rules {
     }
 }
 
+/// Rules as saved: a rule per action name. Actions missing from the file keep their default.
+#[derive(Serialize, Deserialize)]
+struct SavedRules {
+    #[serde(default)]
+    live: BTreeMap<Action, Rule>,
+    #[serde(default)]
+    test: BTreeMap<Action, Rule>,
+}
+
+impl From<SavedRules> for Rules {
+    fn from(saved: SavedRules) -> Rules {
+        let mut rules = Rules::default();
+        for (env, map) in [(Env::Live, saved.live), (Env::Test, saved.test)] {
+            for (action, rule) in map {
+                rules.set(env, action, rule);
+            }
+        }
+        rules
+    }
+}
+
+impl From<Rules> for SavedRules {
+    fn from(rules: Rules) -> SavedRules {
+        let map = |env| Action::ALL.into_iter().map(|action| (action, rules.get(env, action))).collect();
+        SavedRules { live: map(Env::Live), test: map(Env::Test) }
+    }
+}
+
 /// A Roblox place the workspace syncs from files.
+#[derive(Serialize, Deserialize)]
 pub struct Place {
     pub name: String,
     pub place_id: u64,
     /// The project folder the place syncs from.
     pub folder: PathBuf,
-    pub sync: Sync,
+    /// Runtime state from the places engine, never saved: every place starts off.
+    #[serde(skip)]
+    pub sync: SyncState,
     /// Extra copies of the place agents work in side by side, each with its own Studio.
     pub lanes: u8,
 }
@@ -235,14 +318,16 @@ impl Place {
     /// Starts serving a place that is off, or stops one that serves.
     pub fn toggle_sync(&mut self) {
         self.sync = match self.sync {
-            Sync::Off => Sync::Serving,
-            Sync::Serving | Sync::Connected => Sync::Off,
+            SyncState::Off => SyncState::Serving,
+            SyncState::Serving | SyncState::Connected => SyncState::Off,
         };
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Sync {
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncState {
+    #[default]
     Off,
     /// Serving, but no Studio is connected.
     Serving,
@@ -250,8 +335,10 @@ pub enum Sync {
 }
 
 /// Which MCP gives agents their Studio tools. Hangar's own replaces outside ones as it covers them.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StudioTools {
+    #[default]
     Hangar,
     /// The Studio MCP built into Roblox Studio.
     StudioMcp,
@@ -271,14 +358,21 @@ impl StudioTools {
     }
 }
 
-/// What agents do with Open Cloud. Each game sets a rule per action and environment.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// What agents do with Open Cloud. Each game sets a rule per action and environment. The serde
+/// names are what agents send over MCP.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub enum Action {
+    #[serde(rename = "read_datastore")]
     ReadData,
+    #[serde(rename = "write_datastore")]
     WriteData,
+    #[serde(rename = "publish")]
     Publish,
+    #[serde(rename = "execute_luau")]
     ExecuteLuau,
+    #[serde(rename = "upload_asset")]
     Assets,
+    #[serde(rename = "edit_product")]
     Products,
 }
 
@@ -298,7 +392,8 @@ impl Action {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Rule {
     Allow,
     Ask,
@@ -319,37 +414,33 @@ impl Rule {
 
 /// An Open Cloud key, held by Hangar: a credential that reaches some experiences. What it may be
 /// used for is decided by each game's rules, and what it can do at all by its scopes on Roblox.
+/// Only metadata: the secret is in Credential Manager under `id`, never here.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Key {
+    /// Random (see `random_id`), since every data folder shares one Credential Manager.
+    pub id: String,
     pub name: String,
-    pub secret: Secret,
-    /// Who the key belongs to on Roblox: "You", or a group.
+    /// Who the key belongs to on Roblox: "You", a user, or a group.
     pub owner: String,
     /// The universes the key reaches.
     pub universes: Vec<u64>,
+    /// What Roblox lets the key do, from introspection; empty when not known.
+    #[serde(default)]
+    pub scopes: Vec<Scope>,
     pub expires: Option<SystemTime>,
     pub last_used: Option<SystemTime>,
 }
 
-/// A key's secret. It never prints (Debug is redacted, there is no Display), is never
-/// serialized, and is never shown in the window or given to an agent.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Secret(String);
-
-impl Secret {
-    pub fn new(secret: String) -> Secret {
-        Secret(secret)
-    }
-
-    /// The secret itself, only for the Open Cloud request that uses it.
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
+/// One of a key's scopes on Roblox, such as `universe-datastores.objects` with `read`, `update`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Scope {
+    pub name: String,
+    pub operations: Vec<String>,
 }
 
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(redacted)")
-    }
+/// 16 random hex digits, from the OS-seeded hasher keys std already has.
+pub fn random_id() -> String {
+    format!("{:016x}", std::collections::hash_map::RandomState::new().build_hasher().finish())
 }
 
 impl Key {
@@ -359,7 +450,11 @@ impl Key {
     }
 }
 
+/// A skill, read from `<game folder>/.hangar/skills/<file>.md` (see `skills.rs`).
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Skill {
+    /// The file's name without `.md`; empty until first saved.
+    pub file: String,
     pub name: String,
     pub summary: String,
     pub kind: SkillKind,
@@ -375,8 +470,11 @@ pub enum SkillKind {
     Role(String),
 }
 
-/// An agent session: one MCP client working on one task in one lane.
+/// An agent session: one MCP client working on one task in one lane. Saved as the header line of
+/// its jsonl file; its events follow, one per line.
+#[derive(Serialize, Deserialize)]
 pub struct Agent {
+    pub id: AgentId,
     /// The MCP client, such as Codex or Claude Code.
     pub client: String,
     pub title: String,
@@ -386,15 +484,19 @@ pub struct Agent {
     pub studio: Studio,
     pub skills: Vec<String>,
     pub phase: Phase,
+    #[serde(skip)]
     pub events: Vec<Event>,
     /// Actions the user allowed for the rest of this session, per environment.
+    #[serde(default)]
     pub session_allows: Vec<(Action, Env)>,
-    /// Studio's Output from the agent's lane, oldest first.
+    /// Studio's Output from the agent's lane, oldest first. Runtime only, never saved.
+    #[serde(skip)]
     pub output: Vec<OutputLine>,
 }
 
 /// The agent's own Studio window.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Studio {
     Shown,
     Hidden,
@@ -417,15 +519,20 @@ pub struct OutputLine {
     pub text: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// A Studio Output line's MessageType, least severe first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Level {
+    /// A plain print.
+    Output,
     Info,
     Warning,
     Error,
 }
 
 /// Where the session is, apart from approvals, which make it Waiting (see `Agent::status`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Phase {
     /// The user made the task; no agent has connected to take it yet.
     Queued,
@@ -446,11 +553,16 @@ pub enum Status {
     Ended,
 }
 
+/// One entry of an agent's activity, and one line of its jsonl file.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Event {
     pub at: SystemTime,
+    #[serde(flatten)]
     pub kind: EventKind,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
     /// The user made the task.
     Queued,
@@ -472,6 +584,7 @@ pub enum EventKind {
     Ended,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Approval {
     pub action: Action,
     pub env: Env,
@@ -481,7 +594,8 @@ pub struct Approval {
     pub state: ApprovalState,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ApprovalState {
     Pending,
     Allowed,
@@ -513,6 +627,7 @@ pub enum Outcome {
 impl Agent {
     /// A task the user made, waiting for an agent to connect and take it.
     pub fn queued(
+        id: AgentId,
         title: String,
         goal: String,
         place: String,
@@ -521,6 +636,7 @@ impl Agent {
         now: SystemTime,
     ) -> Agent {
         Agent {
+            id,
             client,
             title,
             goal,
@@ -615,7 +731,9 @@ mod tests {
 
     fn game(name: &str, live: u64, test: u64) -> Workspace {
         Workspace {
+            id: WorkspaceId(live),
             name: name.into(),
+            folder: None,
             experiences: vec![
                 Experience { universe_id: live, env: Env::Live },
                 Experience { universe_id: test, env: Env::Test },
@@ -624,6 +742,7 @@ mod tests {
             places: vec![],
             skills: vec![],
             agents: vec![Agent {
+                id: AgentId(1),
                 client: "Codex".into(),
                 title: "Task".into(),
                 goal: String::new(),
@@ -642,10 +761,11 @@ mod tests {
 
     fn key(universes: &[u64]) -> Key {
         Key {
+            id: "fake".into(),
             name: "Main".into(),
-            secret: Secret::new("fake-secret".into()),
             owner: "You".into(),
             universes: universes.to_vec(),
+            scopes: vec![],
             expires: None,
             last_used: None,
         }
@@ -685,12 +805,13 @@ mod tests {
     fn only_agents_not_working_are_removed() {
         let now = SystemTime::now();
         let mut game = game("First", 1, 2);
-        game.agents.push(Agent::queued("Next".into(), String::new(), "Lobby".into(), "Codex".into(), vec![], now));
+        let next = Agent::queued(AgentId(2), "Next".into(), String::new(), "Lobby".into(), "Codex".into(), vec![], now);
+        game.agents.push(next);
         assert_eq!(game.agents[1].status(), Status::Queued);
-        assert!(!game.remove_agent(0), "a running agent stays");
-        assert!(game.remove_agent(1));
+        assert!(game.remove_agent(0).is_none(), "a running agent stays");
+        assert!(game.remove_agent(1).is_some());
         game.agents[0].end(now);
-        assert!(game.remove_agent(0));
+        assert!(game.remove_agent(0).is_some());
         assert!(game.agents.is_empty());
     }
 
@@ -700,7 +821,8 @@ mod tests {
         assert_eq!(after_removal(1, 1), None);
         assert_eq!(after_removal(1, 2), Some(1));
 
-        let mut account = Account { keys: vec![], workspaces: vec![game("A", 1, 2), game("B", 3, 4), game("C", 5, 6)] };
+        let workspaces = vec![game("A", 1, 2), game("B", 3, 4), game("C", 5, 6)];
+        let mut account = Account { keys: vec![], workspaces, next_id: 0 };
         assert_eq!(account.remove_workspace(0, 2), Some(1), "the current workspace keeps pointing at C");
         assert_eq!(account.remove_workspace(1, 1), Some(0), "removing the current one falls back to a neighbor");
         assert_eq!(account.remove_workspace(0, 0), None, "the last workspace stays");
@@ -708,7 +830,12 @@ mod tests {
     }
 
     #[test]
-    fn secrets_never_print() {
-        assert_eq!(format!("{:?}", Secret::new("fake-secret".into())), "Secret(redacted)");
+    fn ids_are_never_handed_out_twice() {
+        let mut account = Account { keys: vec![], workspaces: vec![game("A", 7, 8)], next_id: 0 };
+        // Past every id in use (workspace 7, agent 1), then counting up.
+        assert_eq!(account.next_id(), 8);
+        assert_eq!(account.next_id(), 9);
+        account.workspaces.clear();
+        assert_eq!(account.next_id(), 10, "a removed workspace's id is not reused");
     }
 }

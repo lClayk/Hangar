@@ -74,7 +74,7 @@ fn quiet(pid: u32) -> bool {
 
 /// The marker file that is there while the last Studio mute set was a hidden Studio's.
 fn marker() -> PathBuf {
-    DATA_DIR.get().cloned().unwrap_or_else(crate::data_dir).join("studio-muted")
+    DATA_DIR.get().cloned().or_else(crate::data_dir).unwrap_or_default().join("studio-muted")
 }
 
 /// Record the last mute set on a Studio session.

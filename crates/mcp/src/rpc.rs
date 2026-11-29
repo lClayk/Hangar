@@ -209,7 +209,7 @@ mod tests {
         let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "codex", "version": "0.9"}}});
         let write = json!({"action": "write_datastore", "env": "live", "target": "PlayerData/1",
-            "params": {"datastore": "PlayerData", "key": "1", "value": 5}});
+            "params": {"datastore": "PlayerData", "entry": "1", "value": 5}});
         let replies = exchange(
             fake.clone(),
             &[

@@ -1,6 +1,7 @@
-//! A made-up account the window shows until Hangar runs real agents and places.
+//! A made-up account, seeded on the first launch (see `Store::seed`) and by About's Reset demo
+//! data. Its games' folders sit in the data folder's `demo`, so their skills are real files.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use crate::*;
@@ -18,12 +19,12 @@ fn line(at: SystemTime, level: Level, text: &str) -> OutputLine {
 }
 
 fn skill(name: &str, summary: &str, kind: SkillKind) -> Skill {
-    Skill { name: name.into(), summary: summary.into(), kind, body: format!("{summary}.") }
+    Skill { file: String::new(), name: name.into(), summary: summary.into(), kind, body: format!("{summary}.\n") }
 }
 
-/// A place synced from a made-up project folder.
-fn place(name: &str, place_id: u64, sync: Sync, lanes: u8) -> Place {
-    Place { name: name.into(), place_id, folder: PathBuf::from(format!(r"C:\Games\{name}")), sync, lanes }
+/// A place whose project folder is inside the game's folder.
+fn place(game: &Path, name: &str, place_id: u64, sync: SyncState, lanes: u8) -> Place {
+    Place { name: name.into(), place_id, folder: game.join(name), sync, lanes }
 }
 
 const MY_GAME_LIVE: u64 = 1_111_111;
@@ -31,38 +32,49 @@ const MY_GAME_TEST: u64 = 2_222_222;
 const OBBY_LIVE: u64 = 3_333_333;
 const OBBY_TEST: u64 = 4_444_444;
 
-pub fn account(now: SystemTime) -> Account {
+fn scope(name: &str, operations: &[&str]) -> Scope {
+    Scope { name: name.into(), operations: operations.iter().map(|op| op.to_string()).collect() }
+}
+
+/// The demo account, its games' folders under `folders`. The demo keys have no secrets.
+pub fn account(now: SystemTime, folders: &Path) -> Account {
     // One key reaches both games' live experiences and MyGame's test one; Obby Rush's test
     // experience has no key yet.
     let keys = vec![
         Key {
+            id: random_id(),
             name: "Main key".into(),
-            secret: Secret::new("fake-main-key".into()),
             owner: "You".into(),
             universes: vec![MY_GAME_LIVE, MY_GAME_TEST, OBBY_LIVE],
+            scopes: vec![
+                scope("universe-datastores.objects", &["read", "update"]),
+                scope("universe-places", &["write"]),
+            ],
             expires: Some(days(now, 12)),
             last_used: Some(mins(now, 11)),
         },
         Key {
+            id: random_id(),
             name: "Test automation".into(),
-            secret: Secret::new("fake-test-key".into()),
             owner: "You".into(),
             universes: vec![MY_GAME_TEST],
+            scopes: vec![scope("universe.place.luau-execution-session", &["write"])],
             expires: Some(days(now, 74)),
             last_used: Some(mins(now, 60 * 26)),
         },
     ];
-    let mut my_game = my_game(now);
+    let mut my_game = my_game(now, &folders.join("MyGame"));
     my_game.request(0, &keys, Action::Publish, Env::Live, "Lobby", now);
-    Account { workspaces: vec![my_game, obby()], keys }
+    Account { workspaces: vec![my_game, obby(&folders.join("Obby Rush"))], keys, next_id: 6 }
 }
 
 fn experiences(live: u64, test: u64) -> Vec<Experience> {
     vec![Experience { universe_id: live, env: Env::Live }, Experience { universe_id: test, env: Env::Test }]
 }
 
-fn my_game(now: SystemTime) -> Workspace {
+fn my_game(now: SystemTime, folder: &Path) -> Workspace {
     let shop = Agent {
+        id: AgentId(3),
         client: "Codex".into(),
         title: "Shop purchase fix".into(),
         goal: "New players get ProductNotFound when buying the starter pack. Find why and fix it, then test \
@@ -88,8 +100,8 @@ fn my_game(now: SystemTime) -> Workspace {
         ],
         session_allows: vec![],
         output: vec![
-            line(mins(now, 3), Level::Info, "Shop loaded 12 products"),
-            line(mins(now, 3), Level::Info, "Player1 joined"),
+            line(mins(now, 3), Level::Output, "Shop loaded 12 products"),
+            line(mins(now, 3), Level::Output, "Player1 joined"),
             line(
                 mins(now, 3),
                 Level::Warning,
@@ -100,6 +112,7 @@ fn my_game(now: SystemTime) -> Workspace {
     };
 
     let lobby_ui = Agent {
+        id: AgentId(4),
         client: "Claude Code".into(),
         title: "Lobby UI pass".into(),
         goal: "Tighten the lobby HUD spacing on phones and make the play button the clear first action.".into(),
@@ -120,6 +133,7 @@ fn my_game(now: SystemTime) -> Workspace {
     };
 
     let migration = Agent {
+        id: AgentId(5),
         client: "Codex".into(),
         title: "Data migration test".into(),
         goal: "Run the v3 inventory migration against the test universe and report any players it would break.".into(),
@@ -144,13 +158,15 @@ fn my_game(now: SystemTime) -> Workspace {
     rules.set(Env::Live, Action::ReadData, Rule::Allow);
     rules.set(Env::Live, Action::Products, Rule::Deny);
     Workspace {
+        id: WorkspaceId(1),
         name: "MyGame".into(),
         experiences: experiences(MY_GAME_LIVE, MY_GAME_TEST),
+        folder: Some(folder.into()),
         rules,
         places: vec![
-            place("Lobby", 123456, Sync::Connected, 2),
-            place("Arena", 234567, Sync::Serving, 0),
-            place("Tutorial", 345678, Sync::Off, 0),
+            place(folder, "Lobby", 123456, SyncState::Off, 2),
+            place(folder, "Arena", 234567, SyncState::Off, 0),
+            place(folder, "Tutorial", 345678, SyncState::Off, 0),
         ],
         skills: vec![
             skill("roblox-brain", "Roblox engine, Luau and Rojo basics every agent needs", SkillKind::General),
@@ -164,12 +180,14 @@ fn my_game(now: SystemTime) -> Workspace {
     }
 }
 
-fn obby() -> Workspace {
+fn obby(folder: &Path) -> Workspace {
     Workspace {
+        id: WorkspaceId(2),
         name: "Obby Rush".into(),
         experiences: experiences(OBBY_LIVE, OBBY_TEST),
+        folder: Some(folder.into()),
         rules: Rules::default(),
-        places: vec![place("Main", 456789, Sync::Off, 0)],
+        places: vec![place(folder, "Main", 456789, SyncState::Off, 0)],
         skills: vec![skill(
             "roblox-brain",
             "Roblox engine, Luau and Rojo basics every agent needs",

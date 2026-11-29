@@ -2696,6 +2696,7 @@ name = "hangar"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "hangar-cloud",
  "hangar-core",
 ]
 
@@ -2716,6 +2717,7 @@ name = "hangar-control"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.3",
+ "hangar-core",
  "serde",
  "serde_json",
  "tempfile",
@@ -2728,6 +2730,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2744,6 +2747,7 @@ dependencies = [
 name = "hangar-places"
 version = "0.1.0"
 dependencies = [
+ "hangar-core",
  "serde",
  "serde_json",
  "tempfile",

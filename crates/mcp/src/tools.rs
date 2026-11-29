@@ -72,10 +72,14 @@ pub fn specs(outside_studio: bool) -> Vec<Value> {
         {
             "name": "cloud",
             "description": "An Open Cloud action on the game's live or test experience. The game's rules allow, \
-                deny, or ask the user, so this may wait. params: read_datastore {datastore, key?, scope?}, \
-                write_datastore {datastore, key, value, scope?}, publish {place}, execute_luau {place, code}, \
-                upload_asset {file, name, type}, edit_product {product, name?, price?, description?}.",
-            "inputSchema": {"type": "object", "required": ["action", "env", "target"], "additionalProperties": false,
+                deny, or ask the user, so this may wait. params by action: \
+                read_datastore {datastore?, entry?, scope?, prefix?, page_token?} (no datastore lists the stores, \
+                no entry lists a store's entries); write_datastore {datastore, entry, value, scope?, users?, \
+                attributes?}; publish {place, version?: saved|published}; execute_luau {place, code, version?, \
+                timeout_secs?}; upload_asset {file, name, type: image|decal|audio|model|mesh|animation|video, \
+                description?, group?}; edit_product {product, name?, description?, price?, for_sale?}.",
+            "inputSchema": {"type": "object", "required": ["action", "env", "target", "params"],
+                "additionalProperties": false,
                 "properties": {
                     "action": {"type": "string", "enum":
                         ["read_datastore", "write_datastore", "publish", "execute_luau", "upload_asset", "edit_product"]},

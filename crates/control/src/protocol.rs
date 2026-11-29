@@ -7,9 +7,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub use hangar_core::{Action, Env, Level, Studio, SyncState};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::ControlError;
 
@@ -42,8 +43,8 @@ pub struct ClientInfo {
     pub version: String,
 }
 
-/// Opens a session. The host matches `cwd`, the agent's working directory, to a workspace by its
-/// places' project folders, and refuses with a message the agent can act on when none matches.
+/// Opens a session. The host matches `cwd`, the agent's working directory, to the workspace whose
+/// game folder holds it, and refuses with a message the agent can act on when none matches.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Register {
     pub client: ClientInfo,
@@ -119,34 +120,129 @@ pub struct Task {
     pub skills: Vec<SkillSummary>,
 }
 
-/// A keyed Open Cloud action. Each game sets a rule (Allow, Ask, Deny) per action and environment.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Action {
-    ReadDatastore,
-    WriteDatastore,
-    Publish,
-    ExecuteLuau,
-    UploadAsset,
-    EditProduct,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Env {
-    Live,
-    Test,
-}
-
-/// Asks to run a gated action. `target` is what the agent says it touches; the host should show
-/// what `params` actually touch, since agents are untrusted.
+/// Asks to run a gated action: `{"action", "env", "target", "params"}` on the wire. `target` is
+/// what the agent says it touches; the host should show what `call` actually touches, since agents
+/// are untrusted.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct ActionRequest {
-    pub action: Action,
     pub env: Env,
     pub target: String,
-    #[serde(default)]
-    pub params: Map<String, Value>,
+    #[serde(flatten)]
+    pub call: CloudCall,
+}
+
+/// A keyed Open Cloud action with its params, one variant per `Action`, shaped after the
+/// hangar-cloud call the host makes for it. The host resolves names (places) and picks the key;
+/// the universe is the experience of `ActionRequest::env`.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", content = "params", rename_all = "snake_case")]
+pub enum CloudCall {
+    /// No `datastore`: the experience's data stores (`list_data_stores`). No `entry`: the store's
+    /// entry keys (`list_entries`; scope `-` lists every scope). Both: one entry (`get_entry`).
+    ReadDatastore {
+        #[serde(default)]
+        datastore: Option<String>,
+        #[serde(default)]
+        entry: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
+        /// For lists: only names starting with this.
+        #[serde(default)]
+        prefix: Option<String>,
+        /// For lists: the next page, from the previous reply.
+        #[serde(default)]
+        page_token: Option<String>,
+    },
+    /// Writes one entry, creating it if missing (`set_entry`). `users` and `attributes` replace
+    /// the entry's own, as Roblox has no partial update.
+    WriteDatastore {
+        datastore: String,
+        entry: String,
+        value: Value,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        users: Vec<u64>,
+        #[serde(default)]
+        attributes: Option<Value>,
+    },
+    /// Builds the place from its project folder and uploads it as a new version (`publish_place`).
+    Publish {
+        place: String,
+        #[serde(default)]
+        version: VersionType,
+    },
+    /// Runs Luau in the place on Roblox's servers and waits for it (`run_luau`).
+    ExecuteLuau {
+        place: String,
+        code: String,
+        /// A place version; the latest when absent.
+        #[serde(default)]
+        version: Option<u64>,
+        /// The script's own limit; Roblox's default (5 min) when absent.
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
+    /// Uploads a file as a new asset (`upload_asset`); the format comes from its extension.
+    UploadAsset {
+        file: PathBuf,
+        name: String,
+        #[serde(default)]
+        description: String,
+        #[serde(rename = "type")]
+        asset_type: AssetType,
+        /// Owned by this group; by the key's user when absent.
+        #[serde(default)]
+        group: Option<u64>,
+    },
+    /// Changes the given fields of a developer product (`update_product`).
+    EditProduct {
+        product: u64,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        price: Option<u64>,
+        #[serde(default)]
+        for_sale: Option<bool>,
+    },
+}
+
+impl CloudCall {
+    /// The action the game's rules gate this call by.
+    pub fn action(&self) -> Action {
+        match self {
+            CloudCall::ReadDatastore { .. } => Action::ReadData,
+            CloudCall::WriteDatastore { .. } => Action::WriteData,
+            CloudCall::Publish { .. } => Action::Publish,
+            CloudCall::ExecuteLuau { .. } => Action::ExecuteLuau,
+            CloudCall::UploadAsset { .. } => Action::Assets,
+            CloudCall::EditProduct { .. } => Action::Products,
+        }
+    }
+}
+
+/// `saved` keeps the new version unpublished; `published` also makes it live.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionType {
+    Saved,
+    #[default]
+    Published,
+}
+
+/// The asset types Open Cloud takes uploads for. hangar-cloud has its own, named as Roblox wants.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetType {
+    Animation,
+    Audio,
+    Decal,
+    Image,
+    Mesh,
+    Model,
+    Video,
 }
 
 /// Where a gated action stands.
@@ -237,14 +333,6 @@ pub struct OutputLine {
     pub text: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Level {
-    Info,
-    Warning,
-    Error,
-}
-
 /// The game's places.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ListPlaces;
@@ -258,15 +346,6 @@ pub struct PlaceInfo {
     pub sync: SyncState,
     /// Lanes in use.
     pub lanes: u8,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SyncState {
-    Off,
-    /// Serving, but no Studio is connected.
-    Serving,
-    Connected,
 }
 
 /// Opens the session's lane on a place (a copy with its own Studio, synced from its own folder),
@@ -290,14 +369,6 @@ pub struct Lane {
     /// Where the agent edits files; Rojo syncs them into the lane's Studio.
     pub folder: PathBuf,
     pub studio: Studio,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Studio {
-    Shown,
-    Hidden,
-    Closed,
 }
 
 /// The skills index for the session: general skills, plus its role's once it has a task.
@@ -428,4 +499,45 @@ pub(crate) fn run<C: DeserializeOwned, R: Serialize>(
     let call =
         serde_json::from_value(args).map_err(|error| ControlError::bad(format!("Invalid arguments: {error}")))?;
     serde_json::to_value(handle(call)?).map_err(|error| ControlError::new(error.to_string(), 500))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn calls_keep_their_wire_shape_with_core_types() {
+        let wire = json!({"action": "write_datastore", "env": "live", "target": "PlayerData/1",
+            "params": {"datastore": "PlayerData", "entry": "1", "value": {"coins": 5}}});
+        let request: ActionRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(request.env, Env::Live);
+        assert_eq!(request.call.action(), Action::WriteData);
+        let CloudCall::WriteDatastore { entry, users, .. } = &request.call else { panic!() };
+        assert_eq!((entry.as_str(), users.len()), ("1", 0));
+        let mut back = serde_json::to_value(&request).unwrap();
+        back["params"].as_object_mut().unwrap().retain(|_, value| !value.is_null() && value != &json!([]));
+        assert_eq!(back, wire);
+
+        let publish = json!({"action": "publish", "env": "test", "target": "Lobby", "params": {"place": "Lobby"}});
+        let CloudCall::Publish { version, .. } = serde_json::from_value::<ActionRequest>(publish).unwrap().call else {
+            panic!()
+        };
+        assert_eq!(version, VersionType::Published);
+        let unknown = json!({"action": "delete_universe", "env": "live", "target": "x", "params": {}});
+        assert!(serde_json::from_value::<ActionRequest>(unknown).is_err());
+
+        let place = PlaceInfo {
+            name: "Lobby".into(),
+            place_id: 1,
+            folder: "C:/MyGame".into(),
+            sync: SyncState::Serving,
+            lanes: 0,
+        };
+        assert_eq!(serde_json::to_value(place).unwrap()["sync"], "serving");
+        let line = OutputLine { seq: 1, level: Level::Output, text: "hi".into() };
+        assert_eq!(serde_json::to_value(line).unwrap()["level"], "output");
+        assert_eq!(serde_json::to_value(Studio::Hidden).unwrap(), "hidden");
+    }
 }

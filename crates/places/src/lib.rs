@@ -14,7 +14,7 @@
 //! # API
 //!
 //! ```text
-//! let engine = Engine::new(hangar_places::data_dir(), |event| { /* Event::Changed / Log / Output / Notice */ });
+//! let engine = Engine::new(hangar_places::data_dir().unwrap(), |event| { /* Event::Changed / Log / Output / Notice */ });
 //! engine.listen()?;                                    // serve the bridges on BRIDGE_PORT (34881)
 //! engine.set_mute_hidden(true);                         // on by default
 //!
@@ -70,22 +70,10 @@ mod studio_process;
 #[cfg(windows)]
 mod studio_sound;
 
-use std::path::PathBuf;
-
-pub use bridge::{BRIDGE_PORT, Context, Level};
+pub use bridge::{BRIDGE_PORT, Context};
 pub use engine::{
     Engine, Event, FIRST_PORT, LogLine, MAX_IDLE_CLOSE, OutputLine, OutputPage, Playtest, ServerState, Status,
     StudioPlace, StudioState, TargetId,
 };
+pub use hangar_core::{Level, data_dir};
 pub use lanes::DiffStats;
-
-/// Hangar's data folder: `HANGAR_DATA_DIR` when set, else %LOCALAPPDATA%\Hangar.
-pub fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("HANGAR_DATA_DIR").filter(|dir| !dir.is_empty()) {
-        let dir = PathBuf::from(dir);
-        return std::path::absolute(&dir).unwrap_or(dir);
-    }
-    let home = std::env::home_dir().unwrap_or_default();
-    let local = std::env::var_os("LOCALAPPDATA").map_or_else(|| home.join("AppData").join("Local"), PathBuf::from);
-    local.join("Hangar")
-}
