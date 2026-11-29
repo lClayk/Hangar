@@ -25,6 +25,8 @@ pub struct LaneStudio {
     pub lane: u8,
     pub folder: PathBuf,
     pub studio: Studio,
+    /// The lane's own Rojo server.
+    pub sync: SyncState,
 }
 
 #[derive(Serialize)]
@@ -126,6 +128,7 @@ mod tests {
             lane: 1,
             folder: "C:/MyGame/Lobby".into(),
             studio: Studio::Hidden,
+            sync: SyncState::Connected,
         };
         let value = Snapshot::encode(&account, std::slice::from_ref(&studio), Some("Rojo is not installed"));
         // Through text, as the pipe carries it.

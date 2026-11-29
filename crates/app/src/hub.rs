@@ -216,19 +216,14 @@ impl Hub {
         for workspace in &mut state.account.workspaces {
             let id = workspace.id;
             for place in &mut workspace.places {
-                let server = self.engine.status(&TargetId::place(&place_key(id, &place.name))).map(|s| s.server);
-                place.sync = match server {
-                    None | Some(ServerState::Off) => SyncState::Off,
-                    Some(ServerState::Starting) => SyncState::Starting,
-                    Some(ServerState::Serving) => SyncState::Serving,
-                    Some(ServerState::Connected) => SyncState::Connected,
-                };
+                place.sync = sync_state(self.engine.status(&TargetId::place(&place_key(id, &place.name))));
             }
         }
         let mut studios: Vec<LaneStudio> = Vec::new();
         for session in state.sessions.values().filter(|s| !s.ended) {
             let Some(lane) = &session.lane else { continue };
-            let open = self.engine.status(&lane.target).map(|s| studio(s.studio)).filter(|s| *s != Studio::Closed);
+            let status = self.engine.status(&lane.target);
+            let open = status.as_ref().map(|s| studio(s.studio)).filter(|s| *s != Studio::Closed);
             let known = studios
                 .iter()
                 .any(|s| s.workspace == session.workspace && s.place == lane.place && s.lane == lane.number);
@@ -239,6 +234,7 @@ impl Hub {
                     lane: lane.number,
                     folder: lane.folder.clone(),
                     studio,
+                    sync: sync_state(status),
                 });
             }
         }
@@ -456,7 +452,8 @@ impl Hub {
         (self.changed)();
     }
 
-    /// Closes the Studios of lanes no live session uses any more, off this thread.
+    /// Removes the lanes no live session uses any more, off this thread: closes their Studios and
+    /// stops their servers. Their files stay.
     fn close_lanes(&self, lanes: Vec<TargetId>) {
         let unused: Vec<TargetId> = {
             let state = self.lock();
@@ -472,8 +469,8 @@ impl Hub {
         std::thread::spawn(move || {
             let Some(hub) = hub else { return };
             for lane in unused {
-                if hub.engine.status(&lane).is_some_and(|s| s.studio != StudioState::Closed) {
-                    let _ = hub.engine.close_studio(&lane);
+                if let Some(name) = &lane.lane {
+                    let _ = hub.engine.remove_lane(&lane.place, name);
                 }
             }
         });
@@ -945,17 +942,11 @@ impl Handler for Hub {
                     .filter_map(|s| s.lane.as_ref().filter(|l| l.place == place.name).map(|l| l.number))
                     .collect();
                 lanes.dedup();
-                let server = self.engine.status(&TargetId::place(&place_key(w.id, &place.name))).map(|s| s.server);
                 PlaceInfo {
                     name: place.name.clone(),
                     place_id: place.place_id,
                     folder: place.folder.clone(),
-                    sync: match server {
-                        None | Some(ServerState::Off) => SyncState::Off,
-                        Some(ServerState::Starting) => SyncState::Starting,
-                        Some(ServerState::Serving) => SyncState::Serving,
-                        Some(ServerState::Connected) => SyncState::Connected,
-                    },
+                    sync: sync_state(self.engine.status(&TargetId::place(&place_key(w.id, &place.name)))),
                     lanes: lanes.len() as u8,
                 }
             })
@@ -1086,6 +1077,16 @@ fn find(account: &Account, workspace: WorkspaceId, agent: AgentId) -> Option<(us
     let w = account.workspaces.iter().position(|w| w.id == workspace)?;
     let a = account.workspaces[w].agents.iter().position(|a| a.id == agent)?;
     Some((w, a))
+}
+
+/// What the window shows of a target's Rojo server.
+fn sync_state(status: Option<hangar_places::Status>) -> SyncState {
+    match status.map(|s| s.server) {
+        None | Some(ServerState::Off) => SyncState::Off,
+        Some(ServerState::Starting) => SyncState::Starting,
+        Some(ServerState::Serving) => SyncState::Serving,
+        Some(ServerState::Connected) => SyncState::Connected,
+    }
 }
 
 /// Ends the sessions `which` picks; answers their lanes, whose Studios may close.

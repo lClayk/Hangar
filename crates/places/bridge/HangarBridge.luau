@@ -3,8 +3,19 @@
 -- Hangar bridge for the Rojo Studio plugin (https://github.com/rojo-rbx/rojo), ported from the
 -- Rojo Manager bridge.
 --
--- patch_rojo_plugin.luau adds this module to the official Rojo plugin on the user's machine.
--- In Edit mode it polls Hangar on a fixed local port without pause. Each poll reports the place,
+-- patch_rojo_plugin.luau adds this module to the official Rojo plugin on the user's machine, and
+-- makes the plugin call Bridge.start instead of mounting Rojo itself.
+--
+-- The bridge is dormant until activated, so Studios Hangar did not open are left alone: no Rojo,
+-- no requests, no loops, only a Hangar toolbar button. Clicking it activates the bridge in that
+-- Studio until it closes (Studio will not let Rojo make its toolbar button twice, so Rojo cannot be
+-- unmounted and mounted again). A place file Hangar built for a Studio it opens holds
+-- a one-time token (an attribute on ServerStorage); the plugin removes it on load and activates once
+-- Hangar confirms it. An active Studio remembers so on CoreGui, which is never saved, so a reloaded
+-- plugin (an updated bridge) activates again. A playtest's server is active when its Edit Studio
+-- was: ServerStorage's HangarActive attribute comes along into the playtest.
+--
+-- Once active, Rojo mounts. In Edit mode the bridge polls Hangar on a fixed local port without pause. Each poll reports the place,
 -- the server Rojo is connected to, Rojo's status, the playtest it runs, and how long this Studio has
 -- been idle. An unpublished place (PlaceId 0) is named by its file name, which Studio gives game.Name
 -- when it opens the file (see placeName). Hangar holds the poll until it has a command for this
@@ -28,8 +39,9 @@ local LogService = game:GetService("LogService")
 local RunService = game:GetService("RunService")
 local StudioTestService = game:GetService("StudioTestService")
 
-local VERSION = 1
+local VERSION = 2
 local POLL_URL = "http://localhost:34881/bridge/"
+local ACTIVATE_URL = "http://localhost:34881/activate"
 local OUTPUT_URL = "http://localhost:34881/output"
 local KEEP_CURSOR_URL = "http://localhost:34881/keep-cursor"
 -- Set on each Player in a hidden Studio's playtest; the client then keeps a ScreenGui of this name.
@@ -66,6 +78,11 @@ local STOP_DELAY = 0.5
 -- built ("Lobby-1a2b3c4d.rbxl") is kept in this attribute on ServerStorage, which goes into the
 -- playtest server along with its attributes.
 local PLACE_ATTRIBUTE = "HangarPlace"
+-- On ServerStorage: the one-time token in a place file Hangar built, and whether this Studio's
+-- bridge is active, which tells a playtest's server to start its own. ACTIVE_ATTRIBUTE also goes
+-- on CoreGui (see Bridge.start).
+local TOKEN_ATTRIBUTE = "HangarToken"
+local ACTIVE_ATTRIBUTE = "HangarActive"
 
 -- Remember a Hangar place file's name while game.Name still is it, right after Studio opens the
 -- file. Places the user opened themselves are left untouched.
@@ -281,7 +298,7 @@ local serverActions = {
 	-- End this playtest, after the answer is on its way.
 	stop = function()
 		task.delay(STOP_DELAY, function()
-			StudioTestService:EndTest(nil)
+			StudioTestService:EndTest({})
 		end)
 		return { stopping = true }
 	end,
@@ -546,21 +563,84 @@ local function freeMouseWhileFlagged()
 	update()
 end
 
+-- Take the one-time token out of a place file Hangar built, so it is never saved or published.
+local function takeToken(): string?
+	local storage = game:GetService("ServerStorage")
+	local token = storage:GetAttribute(TOKEN_ATTRIBUTE)
+	if token == nil then
+		return nil
+	end
+	storage:SetAttribute(TOKEN_ATTRIBUTE, nil)
+	return if type(token) == "string" then token else nil
+end
+
+-- Whether Hangar confirms it opened this Studio with `token`. Hangar accepts each token once.
+local function confirmed(token: string): boolean
+	local ok, response = pcall(HttpService.RequestAsync, HttpService, {
+		Url = ACTIVATE_URL,
+		Method = "POST",
+		Headers = { ["Content-Type"] = "application/json" },
+		Body = HttpService:JSONEncode({ token = token }),
+	})
+	if not ok or not response.Success then
+		return false
+	end
+	local decoded, reply = pcall(HttpService.JSONDecode, HttpService, response.Body)
+	return decoded and type(reply) == "table" and reply.ok == true
+end
+
 local Bridge = {}
 
--- Called from App:init. The Edit-mode plugin and a playtest's server poll and forward Output; in a
--- hidden Studio, a playtest also keeps the user's cursor where it is.
+-- Called by the plugin's main script instead of mounting Rojo. `mount` mounts Rojo's app, which
+-- attaches the bridge, and returns a function that unmounts it.
+function Bridge.start(plugin: Plugin, mount: () -> () -> ())
+	local storage = game:GetService("ServerStorage")
+	if not RunService:IsEdit() then
+		if RunService:IsServer() then
+			if storage:GetAttribute(ACTIVE_ATTRIBUTE) == true then
+				plugin.Unloading:Connect(mount())
+			end
+		else
+			-- Only listens for the flag an active playtest's server sets; no requests.
+			task.spawn(freeMouseWhileFlagged)
+		end
+		return
+	end
+	local token = takeToken()
+	local coreGui = game:GetService("CoreGui")
+	local remembered = coreGui:GetAttribute(ACTIVE_ATTRIBUTE) == true
+	-- Left by an active Studio whose place was saved; this one is not active yet.
+	if not remembered and storage:GetAttribute(ACTIVE_ATTRIBUTE) ~= nil then
+		storage:SetAttribute(ACTIVE_ATTRIBUTE, nil)
+	end
+	local button = plugin:CreateToolbar("Hangar"):CreateButton("Hangar", "Connect this Studio to Hangar", "")
+	button.ClickableWhenViewportHidden = true
+	local active = false
+	local function activate()
+		button:SetActive(true)
+		if active then
+			return
+		end
+		active = true
+		coreGui:SetAttribute(ACTIVE_ATTRIBUTE, true)
+		storage:SetAttribute(ACTIVE_ATTRIBUTE, true)
+		plugin.Unloading:Connect(mount())
+	end
+	button.Click:Connect(activate)
+	if remembered or (token and confirmed(token)) then
+		activate()
+	end
+end
+
+-- Called from App:init, so only in an active bridge. The Edit-mode plugin and a playtest's server
+-- poll and forward Output; in a hidden Studio, a playtest also keeps the user's cursor where it is.
 function Bridge.attach(app)
 	local token = {}
 	if not RunService:IsEdit() then
-		if RunService:IsServer() then
-			task.spawn(keepCursorWhileHidden)
-			forwardOutput(app, "server")
-			attached[app] = token
-			task.defer(poll, app, token, "server")
-		else
-			task.spawn(freeMouseWhileFlagged)
-		end
+		task.spawn(keepCursorWhileHidden)
+		forwardOutput(app, "server")
+		attached[app] = token
+		task.defer(poll, app, token, "server")
 		return
 	end
 	keepPlaceName()

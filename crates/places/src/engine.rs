@@ -277,6 +277,8 @@ struct State {
     watched: HashSet<u32>,
     /// Studios opened before Hangar last restarted, until their target is added again.
     restored: HashMap<TargetId, Opened>,
+    /// One-time tokens in the place files of Studios Hangar opens, by when they were issued.
+    tokens: HashMap<String, Instant>,
     output_seq: u64,
     server_seq: u64,
     bridge_port: Option<BridgePort>,
@@ -405,6 +407,17 @@ fn project_file(folder: &Path) -> Result<String, String> {
         true => Ok("default.project.json".into()),
         false => files.into_iter().next().ok_or_else(|| format!("{} has no Rojo project file", folder.display())),
     }
+}
+
+/// 128 random bits as hex, from the OS-seeded keys std's hash maps use.
+fn new_token() -> String {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    let half = || {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u128(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos());
+        hasher.finish()
+    };
+    format!("{:016x}{:016x}", half(), half())
 }
 
 /// The Creator Hub's Edit in Studio link.
@@ -786,6 +799,9 @@ impl Engine {
                 if !path.is_file() {
                     self.build_place(id, &folder, &project_file, &path)?;
                 }
+                // The bridge activates only in Studios Hangar opened: it finds this token on load.
+                let token = self.issue_token();
+                install::stamp_token(&path, &token).map_err(|e| format!("Could not prepare {id}'s place: {e}"))?;
                 // A lock left by a Studio closed by force keeps Studio from opening the file. A
                 // running Studio holds its lock open, so only a stale one goes.
                 let _ = std::fs::remove_file(format!("{}.lock", path.display()));
@@ -809,15 +825,32 @@ impl Engine {
                 }
                 self.changed(id);
             }
+            let fix = match place {
+                StudioPlace::Published { .. } => "Click Hangar in its toolbar to connect it",
+                StudioPlace::Local { .. } => "Install the bridge, then try again",
+            };
             return Err(format!(
-                "Studio opened for {id}, but Hangar's bridge did not report from it within 3 minutes. Install the \
-                 bridge, then restart Studio."
+                "Studio opened for {id}, but Hangar's bridge did not report from it within 3 minutes. {fix}."
             ));
         }
         self.wait_until(CONNECT_TIMEOUT, || {
             self.status(id).is_some_and(|status| status.server == ServerState::Connected || status.confirming)
         });
         self.status(id).ok_or_else(|| missing(id))
+    }
+
+    /// A new one-time token for a Studio about to open, good until it has had time to load.
+    fn issue_token(&self) -> String {
+        let token = new_token();
+        let mut state = self.lock();
+        state.tokens.retain(|_, issued| issued.elapsed() < REPORT_TIMEOUT);
+        state.tokens.insert(token.clone(), Instant::now());
+        token
+    }
+
+    /// Whether a bridge's token is one Hangar issued for a Studio it opened. Each is accepted once.
+    pub(crate) fn activate(&self, token: &str) -> bool {
+        self.lock().tokens.remove(token).is_some_and(|issued| issued.elapsed() < REPORT_TIMEOUT)
     }
 
     /// Build the target's place file with `rojo build`.
@@ -1029,14 +1062,17 @@ impl Engine {
         self.command(id, "playtest", json!({ "mode": mode }), COMMAND_TIMEOUT).map(|_| ())
     }
 
-    /// End the playtest running in the target's Studio, through the bridge in its server.
+    /// End the playtest running in the target's Studio, through the bridge in its server. Returns
+    /// once its Studio reports the playtest over.
     pub fn stop_playtest(&self, id: &TargetId) -> Result<(), String> {
         let server = {
             let state = self.lock();
             state.bridge(id, Context::Server, &self.link).map(|(bridge, _)| bridge)
         };
         let server = server.ok_or_else(|| format!("No playtest is running in {id}'s Studio"))?;
-        self.link.run(server, "stop", json!({}), COMMAND_TIMEOUT).map(|_| ())
+        self.link.run(server, "stop", json!({}), COMMAND_TIMEOUT)?;
+        let stopped = self.wait_until(COMMAND_TIMEOUT, || self.status(id).is_some_and(|s| s.playtest.is_none()));
+        stopped.then_some(()).ok_or_else(|| format!("The playtest in {id}'s Studio did not stop"))
     }
 
     /// Accept or abort the first sync Rojo waits on in the target's Studio.
@@ -1366,5 +1402,19 @@ mod tests {
         engine.set_idle_close(&id, Some(30)).unwrap();
         assert_eq!(engine.status(&id).unwrap().idle_close, Some(30));
         assert_eq!(engine.lock().targets[&id].project_file, "game.project.json");
+    }
+
+    #[test]
+    fn a_token_activates_one_studio_once_until_it_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(dir.path().join("data"), |_| {});
+        let (token, other) = (engine.issue_token(), engine.issue_token());
+        assert_ne!(token, other);
+        assert!(!engine.activate("not-issued"));
+        assert!(engine.activate(&token));
+        assert!(!engine.activate(&token));
+        let issued = Instant::now().checked_sub(REPORT_TIMEOUT).unwrap();
+        engine.lock().tokens.insert(other.clone(), issued);
+        assert!(!engine.activate(&other));
     }
 }

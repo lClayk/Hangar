@@ -2,6 +2,7 @@
 //! Studio polls. Ported from Rojo Manager's auto-connect server, on its own port so both apps run
 //! side by side. Everything arriving here is untrusted: any local program can send it.
 //!
+//! - POST /activate     whether a token from a place file is one Hangar issued (once each)
 //! - POST /bridge/<id>  a bridge's poll; held until a command for it, or BRIDGE_HOLD
 //! - POST /output       new lines of Studio's Output
 //! - GET  /keep-cursor  whether the playtest asking runs in a hidden Studio
@@ -56,6 +57,12 @@ pub(crate) struct Poll {
     pub result: Option<CommandResult>,
     #[serde(default)]
     pub idle: Option<u64>,
+}
+
+/// A bridge asking to activate with the token it found in its place file.
+#[derive(Debug, Deserialize)]
+struct Activate {
+    token: String,
 }
 
 /// A command's outcome: its return value, or the error message when not `ok`.
@@ -131,6 +138,10 @@ fn route(engine: &Arc<Engine>, port: u16, request: &mut tiny_http::Request) -> (
     match (post, route, id) {
         (true, "bridge", Some(id)) => match parse::<Poll>(request) {
             Ok(poll) => (200, engine.poll_bridge(id, poll, connection)),
+            Err(error) => (400, json!({ "error": error })),
+        },
+        (true, "activate", None) if rest.is_empty() => match parse::<Activate>(request) {
+            Ok(activate) => (200, json!({ "ok": engine.activate(&activate.token) })),
             Err(error) => (400, json!({ "error": error })),
         },
         (true, "output", None) if rest.is_empty() => match parse::<OutputBatch>(request) {

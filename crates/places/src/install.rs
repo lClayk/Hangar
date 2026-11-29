@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 /// The bridge plugin's file in Studio's Plugins folder. Rojo Manager's is RojoManagerRojo.rbxm.
 pub const BRIDGE_PLUGIN: &str = "HangarBridge.rbxm";
 /// The `VERSION` in bridge/HangarBridge.luau; raise both together.
-pub const BRIDGE_VERSION: u32 = 1;
+pub const BRIDGE_VERSION: u32 = 2;
 const BRIDGE_SCRIPT: &str = include_str!("../bridge/HangarBridge.luau");
 const PATCH_SCRIPT: &str = include_str!("../bridge/patch_rojo_plugin.luau");
+const STAMP_SCRIPT: &str = include_str!("../bridge/stamp_token.luau");
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// The largest plugin download accepted.
 const MAX_DOWNLOAD: u64 = 64 * 1024 * 1024;
@@ -114,6 +115,17 @@ pub fn install_bridge(plugins: &Path, data_dir: &Path) -> Result<String, String>
     let _ = std::fs::create_dir_all(data_dir);
     let _ = std::fs::write(data_dir.join("bridge.json"), serde_json::to_vec(&built).map_err(|e| e.to_string())?);
     Ok(format!("Installed Rojo {version} with Hangar's bridge. Restart Studio to load it."))
+}
+
+/// Write the one-time token the bridge activates with into the place file at `place`, with Lune.
+pub(crate) fn stamp_token(place: &Path, token: &str) -> Result<(), String> {
+    let lune =
+        find_tool("lune").ok_or("Lune is not installed. Install it with Rokit: rokit add --global lune-org/lune")?;
+    let temporary = tempfile::Builder::new().prefix("hangar-token-").tempdir().map_err(|e| e.to_string())?;
+    let script = temporary.path().join("stamp_token.luau");
+    std::fs::write(&script, STAMP_SCRIPT).map_err(|e| e.to_string())?;
+    let args = [OsStr::new("run"), script.as_os_str(), place.as_os_str(), OsStr::new(token)];
+    run(&lune, &args, temporary.path()).map(drop)
 }
 
 /// Save `url` to `destination` over HTTPS, trusting the Windows certificate store.

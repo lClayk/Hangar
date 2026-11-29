@@ -295,7 +295,14 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
     let status = agent.status();
     let count = workspace.agents.len();
     let live = agent.live();
-    let place = workspace.places.iter().find(|p| p.name == agent.place);
+    // A lane syncs from its own Rojo server, not the place's.
+    let sync = match agent.lane {
+        0 => workspace.places.iter().find(|p| p.name == agent.place).map(|p| p.sync),
+        lane => {
+            Some(view.studios.iter().find(|s| s.workspace == workspace.id && s.place == agent.place && s.lane == lane))
+                .map(|studio| studio.map_or(SyncState::Off, |s| s.sync))
+        }
+    };
 
     // A thin rail joins the activity icons, Linear-style; icons and cards sit on top of it.
     let mut events = div()
@@ -397,7 +404,7 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
             "Place",
             [
                 Some(prop_value(icon("cube", 14., c().muted), place_label(agent))),
-                place.map(|p| prop_value(sync_dot(p.sync), sync_label(p.sync))),
+                sync.map(|sync| prop_value(sync_dot(sync), sync_label(sync))),
             ]
             .into_iter()
             .flatten(),
