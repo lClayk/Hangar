@@ -209,10 +209,13 @@ mod tests {
         assert_eq!(proxy.tool("roblox_studio_echo"), Some("echo"));
         assert_eq!(proxy.tool("roblox_studio_other"), None);
         assert_eq!(proxy.tool("echo"), None);
+        // The echo is compared parsed: key order depends on serde_json's preserve_order, which a
+        // workspace build turns on through other crates.
+        let echoed =
+            |result: Value| serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap();
         let result = proxy.call("echo", json!({"x": 1})).unwrap();
-        let text = r#"{"arguments":{"x":1},"name":"echo"}"#;
-        assert_eq!(result, json!({"content": [{"type": "text", "text": text}]}));
+        assert_eq!(echoed(result), json!({"name": "echo", "arguments": {"x": 1}}));
         // The skipped request and notification leave the next call's reply matched to it.
-        assert_eq!(proxy.call("echo", json!({})).unwrap()["content"][0]["text"], r#"{"arguments":{},"name":"echo"}"#);
+        assert_eq!(echoed(proxy.call("echo", json!({})).unwrap()), json!({"name": "echo", "arguments": {}}));
     }
 }

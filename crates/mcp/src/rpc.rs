@@ -240,7 +240,9 @@ mod tests {
 
         assert!(text(&replies["3"]).contains(r#""title":"Fix the shop""#));
         assert_eq!(text(&replies["4"]), r#""saved""#); // asked, then waited on within the same call
-        assert_eq!(text(&replies["5"]), r#"{"arguments":{"x":1},"name":"echo"}"#);
+        // Parsed, since key order depends on serde_json's preserve_order (on in workspace builds).
+        let echoed: Value = serde_json::from_str(text(&replies["5"])).unwrap();
+        assert_eq!(echoed, json!({"name": "echo", "arguments": {"x": 1}}));
         assert_eq!(text(&replies["6"]), "Use tabs.");
         assert_eq!(replies["7"]["result"]["isError"], true);
         assert_eq!(text(&replies["7"]), "Unknown tool delete_everything");
