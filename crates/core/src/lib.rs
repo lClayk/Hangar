@@ -312,12 +312,6 @@ pub struct Place {
     /// Runtime state from the places engine, never saved: every place starts off.
     #[serde(skip)]
     pub sync: SyncState,
-    /// Extra copies of the place agents work in side by side, each with its own Studio.
-    pub lanes: u8,
-}
-
-impl Place {
-    pub const MAX_LANES: u8 = 8;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

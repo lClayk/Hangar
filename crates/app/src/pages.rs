@@ -741,10 +741,8 @@ fn places(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         .into_any_element()
 }
 
-/// A place: its sync state and folder, then lanes, the sync switch and remove.
+/// A place: its sync state and folder, then the sync switch and remove.
 fn place_row(index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElement {
-    let lanes = place.lanes;
-    let (fewer, more) = (lanes.saturating_sub(1), (lanes + 1).min(Place::MAX_LANES));
     let serving = place.sync != SyncState::Off;
     card_row()
         .child(sync_dot(place.sync))
@@ -772,31 +770,6 @@ fn place_row(index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElemen
                         .text_color(rgb(c().muted))
                         .child(sync_label(place.sync))
                         .child(mono(place.folder.display().to_string()).min_w_0().truncate()),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .child(
-                    icon_button(eid("lanes-less", index), "minus", "Fewer lanes")
-                        .when(lanes == 0, |d| d.opacity(0.4))
-                        .when(lanes > 0, |d| {
-                            d.on_click(cx.listener(move |this, _, _, cx| this.set_lanes(index, fewer, cx)))
-                        }),
-                )
-                .child(div().w(px(52.)).flex().justify_center().text_color(rgb(c().muted)).child(if lanes == 1 {
-                    "1 lane".to_string()
-                } else {
-                    format!("{lanes} lanes")
-                }))
-                .child(
-                    icon_button(eid("lanes-more", index), "plus", "More lanes")
-                        .when(lanes == Place::MAX_LANES, |d| d.opacity(0.4))
-                        .when(lanes < Place::MAX_LANES, |d| {
-                            d.on_click(cx.listener(move |this, _, _, cx| this.set_lanes(index, more, cx)))
-                        }),
                 ),
         )
         .child(

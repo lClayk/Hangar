@@ -63,11 +63,6 @@ pub enum Command {
         workspace: WorkspaceId,
         place: usize,
     },
-    SetLanes {
-        workspace: WorkspaceId,
-        place: usize,
-        lanes: u8,
-    },
     /// Starts or stops the place's Rojo server. The host's engine only; its state comes back in
     /// snapshots.
     Sync {
@@ -197,13 +192,8 @@ impl Command {
                 if places.iter().any(|p| &p.name == name) {
                     return Applied::Nothing;
                 }
-                let place = Place {
-                    name: name.clone(),
-                    place_id: *place_id,
-                    folder: folder.clone(),
-                    sync: SyncState::Off,
-                    lanes: 0,
-                };
+                let place =
+                    Place { name: name.clone(), place_id: *place_id, folder: folder.clone(), sync: SyncState::Off };
                 places.push(place);
                 Applied::Account
             }
@@ -214,12 +204,6 @@ impl Command {
                     return Applied::Nothing;
                 }
                 places.remove(*place);
-                Applied::Account
-            }
-            Command::SetLanes { workspace: id, place, lanes } => {
-                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
-                let Some(place) = account.workspaces[index].places.get_mut(*place) else { return Applied::Nothing };
-                place.lanes = (*lanes).min(Place::MAX_LANES);
                 Applied::Account
             }
             Command::QueueTask { workspace: id, title, goal, place, client, skills } => {

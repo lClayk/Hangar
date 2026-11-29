@@ -417,11 +417,6 @@ impl Hangar {
         cx.notify();
     }
 
-    pub fn set_lanes(&mut self, place: usize, lanes: u8, cx: &mut Context<Self>) {
-        self.run(Command::SetLanes { workspace: self.workspace_id(), place, lanes });
-        cx.notify();
-    }
-
     pub fn set_rule(&mut self, env: Env, action: Action, rule: Rule, cx: &mut Context<Self>) {
         self.run(Command::SetRule { workspace: self.workspace_id(), env, action, rule });
         cx.notify();
