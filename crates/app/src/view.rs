@@ -7,8 +7,8 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Account, Action, Command, Decision, Env, Key, LaneStudio, Rule, Settings, Snapshot, Status, Studio, StudioTools,
-    Workspace, WorkspaceId, after_removal,
+    Account, Action, BridgeStatus, Command, Decision, Env, Key, LaneStudio, Rule, Settings, Snapshot, Status, Studio,
+    StudioTools, Workspace, WorkspaceId, after_removal,
 };
 
 use crate::forms::{Overlay, SkillEditor};
@@ -102,6 +102,8 @@ pub struct Hangar {
     pub studios: Vec<LaneStudio>,
     /// The last thing that went wrong in the host.
     pub notice: Option<String>,
+    /// Hangar's Studio bridge plugin, for Settings.
+    pub bridge: BridgeStatus,
     /// Numbers key checks, so a late answer for an older secret is ignored.
     pub key_check: u64,
     pub current: usize,
@@ -186,6 +188,7 @@ impl Hangar {
             link,
             studios: snapshot.studios,
             notice: snapshot.notice,
+            bridge: snapshot.bridge,
             key_check: 0,
             skill_write: None,
             _activation: activation,
@@ -310,6 +313,7 @@ impl Hangar {
         self.account = account;
         self.studios = snapshot.studios;
         self.notice = snapshot.notice;
+        self.bridge = snapshot.bridge;
         let found = current.and_then(|id| self.account.workspaces.iter().position(|w| w.id == id));
         self.current = found.unwrap_or(self.current).min(self.account.workspaces.len().saturating_sub(1));
         cx.notify();

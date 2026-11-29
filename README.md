@@ -9,7 +9,7 @@ Windows first, macOS later. Written in Rust with a native GPUI window.
 - **Agents.** Every agent session gets a page: its task, what it did (files changed and synced, DataStore reads, playtests), and anything waiting on you. End a session to revoke its tools and close its Studio and lane.
 - **Keys and rules.** Hangar holds your Open Cloud keys for the whole account; one key can reach many games, and agents never see one. Secrets live in Windows Credential Manager. Paste a key and Hangar asks Roblox for its name, owner, expiry, scopes and the experiences it reaches. Each game sets its own rules per action (read or write DataStores, publish, run Luau, upload assets, edit products), separately for its live and test experience: Allow, Ask or Deny. When an agent acts, Hangar picks a key that reaches the experience and follows the game's rule. Ask puts an approval in your Inbox; you can allow once or for the rest of that session.
 - **Places and Studio.** Places sync from files: Start sync on the Places page runs Rojo for a place. An agent's lane is the place's folder in its own working copy (the folder it runs in), with its own Rojo server and Studio, hidden unless you show it. Agents in the same folder share a lane. Hangar shows each lane's changed files from git. Agents get Studio tools from Hangar, or from an outside Studio MCP for jobs Hangar doesn't cover yet.
-- **The Studio bridge.** Hangar's Studio plugin, `HangarBridge.rbxm`, is the official Rojo plugin with Hangar's bridge added on your machine. It stays dormant in Studios Hangar did not open: no Rojo, no requests, only a Hangar button in the Plugins tab. Click it to connect that Studio to Hangar until it closes. Studios Hangar opens for lanes connect on their own: their place file carries a one-time token the plugin removes on load and Hangar confirms.
+- **The Studio bridge.** Hangar's Studio plugin, `HangarBridge.rbxm`, is the official Rojo plugin with Hangar's bridge added on your machine. It stays dormant in Studios Hangar did not open: no Rojo, no requests, only a Hangar button in the Plugins tab. Click it to connect that Studio to Hangar until it closes. Studios Hangar opens for lanes connect on their own: their place file carries a one-time token the plugin removes on load and Hangar confirms. Install or update it under Settings > Agents, which shows the installed version against the one Hangar carries; it needs Rojo and Lune (Rokit installs both), and open Studios load it on their next start. Through it agents run Luau in Edit mode or in a playtest's server, and start playtests: solo, or a local server with 2 to 8 clients. Output from Studio, the server and each client (marked with its player's name) reaches the agent and the window.
 - **Skills.** General skills go to every agent; role skills (UI, Data, Building, ...) go to agents working in that role. They live in the game's repo as `.hangar/skills/*.md` (a small front matter with `name`, `summary` and an optional `role`, then the instructions), so they are versioned with the game. Set the game's folder on its Game page.
 
 ## Status
@@ -18,9 +18,8 @@ Early. The first launch seeds a made-up demo account (About > Reset demo data br
 
 Agents connect with `HangarMCP.exe` (Settings > Agents has the line for each client). A session belongs to the game whose folder holds the agent's working directory, so set the game's folder on its Game page first. Next:
 
-1. Installing the Studio bridge from Settings.
-2. Accounts (Clerk) and opt-in analytics (PostHog).
-3. More settings.
+1. Accounts (Clerk) and opt-in analytics (PostHog).
+2. More settings.
 
 ## Building
 
@@ -37,6 +36,7 @@ Before pushing: `cargo fmt --all --check`, `cargo clippy --workspace --all-targe
 Everything lives in `%LOCALAPPDATA%\Hangar`, or `HANGAR_DATA_DIR` when set:
 
 - `settings.json` - app settings.
+- `bridge.json` - the Rojo and bridge versions the installed Studio plugin was built from.
 - `account.json` - keys (never their secrets) and workspaces: name, experiences, game folder, rules, places, Studio tools.
 - `sessions/<id>.jsonl` - one file per agent: a header line, then one line per event. It is the agent's activity history and audit log.
 - `demo/` - the demo games' folders, with their skills.

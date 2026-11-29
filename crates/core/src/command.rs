@@ -111,6 +111,9 @@ pub enum Command {
     Settings(Settings),
     /// Throws everything away for the demo. The host's store does it, so `apply` does nothing.
     ResetDemo,
+    /// Builds and installs Hangar's Studio bridge plugin. The host only; how it went comes back in
+    /// snapshots.
+    InstallBridge,
 }
 
 /// What `Command::apply` changed, so the host saves exactly that.
@@ -244,9 +247,11 @@ impl Command {
                 }
                 live
             }),
-            Command::Sync { .. } | Command::Studio { .. } | Command::Settings(_) | Command::ResetDemo => {
-                Applied::Nothing
-            }
+            Command::Sync { .. }
+            | Command::Studio { .. }
+            | Command::Settings(_)
+            | Command::ResetDemo
+            | Command::InstallBridge => Applied::Nothing,
         }
     }
 }

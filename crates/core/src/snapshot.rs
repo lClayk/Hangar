@@ -14,6 +14,33 @@ pub struct Snapshot {
     pub studios: Vec<LaneStudio>,
     /// The last thing that went wrong in the host, such as a server that would not start.
     pub notice: Option<String>,
+    pub bridge: BridgeStatus,
+}
+
+/// Hangar's Studio bridge plugin, as Settings shows it. The host reads it when it starts a window
+/// and after each install.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct BridgeStatus {
+    /// The plugin file is in Studio's Plugins folder.
+    pub installed: bool,
+    /// The installed bridge's version and the Rojo version it was built from, when Hangar recorded
+    /// them.
+    pub version: Option<u32>,
+    pub rojo: Option<String>,
+    /// The bridge version this Hangar carries.
+    pub bundled: u32,
+    /// What the install needs and cannot find ("Rojo", "Lune").
+    pub missing: Vec<String>,
+    pub installing: bool,
+    /// How the last install went: what it did, or why it failed.
+    pub last: Option<Result<String, String>>,
+}
+
+impl BridgeStatus {
+    /// Installed, and known to be the version this Hangar carries.
+    pub fn current(&self) -> bool {
+        self.installed && self.version == Some(self.bundled)
+    }
 }
 
 /// A Studio the engine runs for a lane: the agents working in `folder` on `place`, numbered
@@ -35,6 +62,7 @@ struct Out<'a> {
     live: Vec<LiveOut<'a>>,
     studios: &'a [LaneStudio],
     notice: Option<&'a str>,
+    bridge: &'a BridgeStatus,
 }
 
 #[derive(Serialize)]
@@ -57,6 +85,7 @@ struct In {
     live: Vec<LiveIn>,
     studios: Vec<LaneStudio>,
     notice: Option<String>,
+    bridge: BridgeStatus,
 }
 
 #[derive(Deserialize)]
@@ -75,7 +104,12 @@ struct AgentIn {
 
 impl Snapshot {
     /// The snapshot as JSON, for the pipe.
-    pub fn encode(account: &Account, studios: &[LaneStudio], notice: Option<&str>) -> serde_json::Value {
+    pub fn encode(
+        account: &Account,
+        studios: &[LaneStudio],
+        notice: Option<&str>,
+        bridge: &BridgeStatus,
+    ) -> serde_json::Value {
         let live = account
             .workspaces
             .iter()
@@ -88,11 +122,11 @@ impl Snapshot {
                 sync: w.places.iter().map(|p| p.sync).collect(),
             })
             .collect();
-        serde_json::to_value(Out { account, live, studios, notice }).expect("snapshots serialize")
+        serde_json::to_value(Out { account, live, studios, notice, bridge }).expect("snapshots serialize")
     }
 
     pub fn decode(value: serde_json::Value) -> serde_json::Result<Snapshot> {
-        let In { mut account, live, studios, notice } = serde_json::from_value(value)?;
+        let In { mut account, live, studios, notice, bridge } = serde_json::from_value(value)?;
         for (workspace, live) in account.workspaces.iter_mut().zip(live) {
             workspace.agents = live
                 .agents
@@ -107,7 +141,7 @@ impl Snapshot {
                 place.sync = sync;
             }
         }
-        Ok(Snapshot { account, studios, notice })
+        Ok(Snapshot { account, studios, notice, bridge })
     }
 }
 
@@ -130,7 +164,8 @@ mod tests {
             studio: Studio::Hidden,
             sync: SyncState::Connected,
         };
-        let value = Snapshot::encode(&account, std::slice::from_ref(&studio), Some("Rojo is not installed"));
+        let bridge = BridgeStatus { installed: true, version: Some(2), bundled: 3, ..BridgeStatus::default() };
+        let value = Snapshot::encode(&account, std::slice::from_ref(&studio), Some("Rojo is not installed"), &bridge);
         // Through text, as the pipe carries it.
         let back = Snapshot::decode(serde_json::from_str(&value.to_string()).unwrap()).unwrap();
         let (sent, got) = (&account.workspaces[0], &back.account.workspaces[0]);
@@ -140,5 +175,6 @@ mod tests {
         assert_eq!(got.agents[0].output.len(), sent.agents[0].output.len());
         assert_eq!(got.pending().count(), 1, "the demo's approval still waits");
         assert_eq!((back.studios, back.notice.as_deref()), (vec![studio], Some("Rojo is not installed")));
+        assert_eq!(back.bridge, bridge);
     }
 }

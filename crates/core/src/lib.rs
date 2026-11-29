@@ -17,7 +17,7 @@ mod store;
 
 pub use command::{Applied, Command};
 pub use settings::{Choice, ExpiryWarning, IdleClose, Notify, Settings, Theme, Unanswered, data_dir};
-pub use snapshot::{LaneStudio, Snapshot};
+pub use snapshot::{BridgeStatus, LaneStudio, Snapshot};
 pub use store::Store;
 
 use std::collections::BTreeMap;

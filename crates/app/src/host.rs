@@ -166,6 +166,8 @@ impl Host {
                 }
             }
         });
+        // Rojo, Lune or the plugin may have changed since the last window.
+        self.hub.refresh_bridge();
         let _ = tx.send(ipc::line(&ToWindow::State { snapshot: self.hub.snapshot() }));
         let (hub, replies) = (Arc::clone(&self.hub), tx.clone());
         std::thread::spawn(move || {

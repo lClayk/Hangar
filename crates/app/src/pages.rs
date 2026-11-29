@@ -1314,6 +1314,50 @@ fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     card(rows)
 }
 
+/// The Studio bridge card: what is installed against what this Hangar carries, Install or Update,
+/// what keeps an install from running, and how the last one went.
+fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
+    let b = &view.bridge;
+    let rojo = b.rojo.as_ref().map(|rojo| format!(" with Rojo {rojo}")).unwrap_or_default();
+    let state = match b.version.filter(|_| b.installed) {
+        _ if !b.installed => "Not installed. Studio cannot reach Hangar without it.".to_string(),
+        None => format!("Installed, version unknown. This Hangar carries version {}.", b.bundled),
+        Some(version) if version == b.bundled => format!("Version {version}{rojo}, up to date."),
+        Some(version) => format!("Version {version}{rojo}. This Hangar carries version {}.", b.bundled),
+    };
+    let label = match () {
+        _ if b.installing => "Installing",
+        _ if !b.installed => "Install",
+        _ if b.current() => "Reinstall",
+        _ => "Update",
+    };
+    let button = pill("install-bridge", label, if b.current() { Pill::Outline } else { Pill::Primary }, None);
+    let button = match b.installing || !b.missing.is_empty() {
+        true => disabled(button),
+        false => button.on_click(cx.listener(|this, _, _, cx| {
+            this.bridge.installing = true;
+            this.bridge.last = None;
+            this.run(Command::InstallBridge);
+            cx.notify();
+        })),
+    };
+    let note = |glyph: &'static str, color: u32, text: String| {
+        card_row().child(icon(glyph, 14., color)).child(muted(text).text_size(TEXT_SM)).into_any_element()
+    };
+    let mut rows = vec![setting("Studio plugin", Some(&state), button).into_any_element()];
+    for tool in &b.missing {
+        let repo = if tool == "Rojo" { "rojo-rbx/rojo" } else { "lune-org/lune" };
+        let text = format!("Installing needs {tool}. Install it with Rokit: rokit add --global {repo}");
+        rows.push(note("status-alert", c().orange, text));
+    }
+    match &b.last {
+        Some(Ok(done)) => rows.push(note("status-check", c().green, done.clone())),
+        Some(Err(error)) => rows.push(note("status-x", c().red, error.clone())),
+        None => {}
+    }
+    card(rows)
+}
+
 fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyElement {
     let s = &view.settings;
     let mut page = column().child(h1(section.label()));
@@ -1384,6 +1428,8 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                     )
                     .into_any_element(),
                 ]))
+                .child(h2("Studio bridge"))
+                .child(bridge(view, cx))
                 .child(h2("Approvals"))
                 .child(card([setting(
                     "When nobody answers",

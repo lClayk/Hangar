@@ -21,11 +21,11 @@ use hangar_control::{
     RunLuau, SessionId, Skill as SkillReply, SkillSummary, StartTask, StudioMcp, Task, TaskId, VersionType,
 };
 use hangar_core::{
-    Account, Agent, AgentId, Applied, ApprovalState, Command, Decision, Env, Event, EventKind, Finish, IdleClose,
-    LaneStudio, Level, OutputLine, Phase, Settings, Snapshot, Store, Studio, StudioTools, SyncState, Unanswered,
-    WorkspaceId, pick_key, skills,
+    Account, Agent, AgentId, Applied, ApprovalState, BridgeStatus, Command, Decision, Env, Event, EventKind, Finish,
+    IdleClose, LaneStudio, Level, OutputLine, Phase, Settings, Snapshot, Store, Studio, StudioTools, SyncState,
+    Unanswered, WorkspaceId, pick_key, skills,
 };
-use hangar_places::{Engine, Event as EngineEvent, ServerState, StudioState, TargetId, lanes};
+use hangar_places::{Engine, Event as EngineEvent, ServerState, StudioState, TargetId, install, lanes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -33,11 +33,16 @@ use serde_json::{Value, json};
 const OUTPUT_KEPT: usize = 500;
 /// The first bridge version that runs multiplayer playtests.
 const MULTIPLAYER_BRIDGE: u32 = 3;
+/// What an agent or the window hears when a Studio cannot reach Hangar for want of the bridge.
+const NO_BRIDGE: &str =
+    "Hangar's Studio bridge is not installed, so Studio cannot reach Hangar. Install it in Settings > Agents.";
 
 pub struct Hub {
     state: Mutex<State>,
     store: Store,
     engine: Arc<Engine>,
+    /// The data folder the engine and the bridge install keep their files in.
+    data: PathBuf,
     notifier: Notifier,
     cloud: hangar_cloud::Client,
     /// Tells the host the state changed; it sends the window a snapshot.
@@ -54,6 +59,7 @@ struct State {
     next_approval: u64,
     /// The last thing that went wrong, shown on the Places and Studio pages.
     notice: Option<String>,
+    bridge: BridgeStatus,
 }
 
 /// One HangarMCP process: an agent's MCP client working in `cwd`.
@@ -126,7 +132,8 @@ impl Hub {
     ) -> Arc<Hub> {
         Arc::new_cyclic(|me: &Weak<Hub>| {
             let events = me.clone();
-            let engine = Engine::new(engine_dir, move |event| {
+            let bridge = bridge_status(&engine_dir);
+            let engine = Engine::new(engine_dir.clone(), move |event| {
                 if let Some(hub) = events.upgrade() {
                     hub.on_engine(event);
                 }
@@ -138,11 +145,13 @@ impl Hub {
                 approvals: HashMap::new(),
                 next_approval: 0,
                 notice: None,
+                bridge,
             };
             Hub {
                 state: Mutex::new(state),
                 store,
                 engine,
+                data: engine_dir,
                 notifier: Notifier::default(),
                 cloud: hangar_cloud::Client::new(),
                 changed: Box::new(changed),
@@ -240,7 +249,41 @@ impl Hub {
                 });
             }
         }
-        Snapshot::encode(&state.account, &studios, state.notice.as_deref())
+        Snapshot::encode(&state.account, &studios, state.notice.as_deref(), &state.bridge)
+    }
+
+    /// Reads the bridge plugin and the tools its install needs again, such as when a window opens.
+    pub fn refresh_bridge(&self) {
+        let fresh = bridge_status(&self.data);
+        let mut state = self.lock();
+        state.bridge = BridgeStatus { installing: state.bridge.installing, last: state.bridge.last.take(), ..fresh };
+    }
+
+    /// Builds and installs the bridge plugin off this thread; Settings follows it in snapshots.
+    fn install_bridge(&self) {
+        {
+            let mut state = self.lock();
+            if state.bridge.installing {
+                return;
+            }
+            state.bridge.installing = true;
+            state.bridge.last = None;
+        }
+        (self.changed)();
+        let hub = self.me.upgrade();
+        std::thread::spawn(move || {
+            let Some(hub) = hub else { return };
+            let result = install::install_bridge(&install::plugins_dir(), &hub.data);
+            let fresh = bridge_status(&hub.data);
+            hub.lock().bridge = BridgeStatus { last: Some(result), ..fresh };
+            (hub.changed)();
+        });
+    }
+
+    /// Why a Studio Hangar opens could not reach it, when the bridge plugin is missing.
+    fn bridge_missing() -> Option<&'static str> {
+        let installed = install::plugins_dir().join(install::BRIDGE_PLUGIN).is_file();
+        (!installed).then_some(NO_BRIDGE)
     }
 
     /// Approvals waiting on the user, across workspaces.
@@ -301,6 +344,7 @@ impl Hub {
                 }
             }
             Command::ResetDemo => return self.reset(now),
+            Command::InstallBridge => return self.install_bridge(),
             Command::Settings(settings) => return self.set_settings(settings.clone()),
             Command::Sync { workspace, place, on } => {
                 let (hub, workspace, place, on) = (self.me.upgrade(), *workspace, *place, *on);
@@ -423,7 +467,10 @@ impl Hub {
         let open = self.engine.status(&target).is_some_and(|s| s.studio != StudioState::Closed);
         let result = match studio {
             Studio::Closed => self.engine.close_studio(&target),
-            Studio::Shown if !open => self.engine.open_studio(&target, false).map(|_| ()),
+            Studio::Shown if !open => match Self::bridge_missing() {
+                Some(missing) => Err(missing.to_string()),
+                None => self.engine.open_studio(&target, false).map(|_| ()),
+            },
             Studio::Shown => self.engine.set_hidden(&target, false),
             Studio::Hidden => self.engine.set_hidden(&target, true),
         };
@@ -1036,6 +1083,10 @@ impl Handler for Hub {
         };
         let (place_name, lane_name) = (lane.target.place.clone(), lane.target.lane.clone().unwrap_or_default());
         self.engine.add_lane(&place_name, &lane_name, &lane.folder).map_err(refused)?;
+        if let Some(missing) = Self::bridge_missing() {
+            self.notice(format!("{}: {missing}", lane.place));
+            return Err(refused(missing));
+        }
         let _ = self.engine.set_idle_close(&lane.target, minutes);
         (self.changed)();
         let status = self.engine.open_studio(&lane.target, hidden).map_err(refused)?;
@@ -1105,6 +1156,23 @@ fn find(account: &Account, workspace: WorkspaceId, agent: AgentId) -> Option<(us
     let w = account.workspaces.iter().position(|w| w.id == workspace)?;
     let a = account.workspaces[w].agents.iter().position(|a| a.id == agent)?;
     Some((w, a))
+}
+
+/// The bridge plugin in Studio's Plugins folder and the tools its install needs, as Settings shows
+/// them. A few file checks.
+fn bridge_status(data: &Path) -> BridgeStatus {
+    let plugins = install::plugins_dir();
+    let built = install::installed_bridge(&plugins, data);
+    let missing = [("rojo", "Rojo"), ("lune", "Lune")].into_iter().filter(|(exe, _)| install::find_tool(exe).is_none());
+    BridgeStatus {
+        installed: plugins.join(install::BRIDGE_PLUGIN).is_file(),
+        version: built.as_ref().map(|b| b.bridge),
+        rojo: built.map(|b| b.rojo),
+        bundled: install::BRIDGE_VERSION,
+        missing: missing.map(|(_, name)| name.to_string()).collect(),
+        installing: false,
+        last: None,
+    }
 }
 
 /// What the window shows of a target's Rojo server.
