@@ -78,7 +78,7 @@ pub fn specs(outside_studio: bool) -> Vec<Value> {
                 no entry lists a store's entries); write_datastore {datastore, entry, value, scope?, users?, \
                 attributes?}; publish {place, version?: saved|published}; execute_luau {place, code, version?, \
                 timeout_secs?}; upload_asset {file, name, type: image|decal|audio|model|mesh|animation|video, \
-                description?, group?}; edit_product {product, name?, description?, price?, for_sale?}.",
+                description?, group? (else the key's own user)}; edit_product {product, name?, description?, price?, for_sale?}.",
             "inputSchema": {"type": "object", "required": ["action", "env", "target", "params"],
                 "additionalProperties": false,
                 "properties": {

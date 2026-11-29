@@ -37,6 +37,8 @@ pub struct KeyForm {
     name: Entity<InputState>,
     secret: Entity<InputState>,
     owner: Entity<InputState>,
+    /// The key's Roblox user, from the last check or the saved key.
+    user: Option<u64>,
     /// Days until the key expires, empty for never.
     expires: Entity<InputState>,
     /// What `expires` was last set to, so an untouched field keeps the exact expiry, `expires_at`.
@@ -257,9 +259,9 @@ impl Hangar {
         let expires_was =
             key.and_then(|k| k.days_left(SystemTime::now())).map(|days| days.to_string()).unwrap_or_default();
         let id = key.map_or_else(hangar_core::random_id, |k| k.id.clone());
-        let (name, owner, reach, scopes, expires_at) = key
-            .map_or((String::new(), "You".into(), Vec::new(), Vec::new(), None), |k| {
-                (k.name.clone(), k.owner.clone(), k.universes.clone(), k.scopes.clone(), k.expires)
+        let (name, owner, user, reach, scopes, expires_at) = key
+            .map_or((String::new(), "You".into(), None, Vec::new(), Vec::new(), None), |k| {
+                (k.name.clone(), k.owner.clone(), k.user, k.universes.clone(), k.scopes.clone(), k.expires)
             });
         let hint = if index.is_some() {
             "Secret set. Paste a new one to replace it"
@@ -274,6 +276,7 @@ impl Hangar {
             name: input("Main key", name, window, cx),
             secret,
             owner: input("You, a user, or a group", owner, window, cx),
+            user,
             expires: input("Never", expires_was.clone(), window, cx),
             expires_was,
             expires_at,
@@ -501,6 +504,7 @@ impl Hangar {
         if let Some(user) = info.user {
             set(&form.owner, format!("User {user}"), window, cx);
         }
+        form.user = info.user;
         form.expires_was = info.expires.map(|at| days_until(at, SystemTime::now())).unwrap_or_default();
         form.expires_at = info.expires;
         set(&form.expires, form.expires_was.clone(), window, cx);
@@ -535,6 +539,7 @@ impl Hangar {
             id: form.id.clone(),
             name,
             owner,
+            user: form.user,
             universes: form.reach.clone(),
             scopes: form.scopes.clone(),
             expires,

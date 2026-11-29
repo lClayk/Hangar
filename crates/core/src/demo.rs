@@ -45,6 +45,7 @@ pub fn account(now: SystemTime, folders: &Path) -> Account {
             id: random_id(),
             name: "Main key".into(),
             owner: "You".into(),
+            user: None,
             universes: vec![MY_GAME_LIVE, MY_GAME_TEST, OBBY_LIVE],
             scopes: vec![
                 scope("universe-datastores.objects", &["read", "update"]),
@@ -57,6 +58,7 @@ pub fn account(now: SystemTime, folders: &Path) -> Account {
             id: random_id(),
             name: "Test automation".into(),
             owner: "You".into(),
+            user: None,
             universes: vec![MY_GAME_TEST],
             scopes: vec![scope("universe.place.luau-execution-session", &["write"])],
             expires: Some(days(now, 74)),

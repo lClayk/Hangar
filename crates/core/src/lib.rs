@@ -414,6 +414,10 @@ pub struct Key {
     pub name: String,
     /// Who the key belongs to on Roblox: "You", a user, or a group.
     pub owner: String,
+    /// The Roblox user whose key it is, from introspection. Uploads without a group go to them.
+    /// Keys saved before it was kept have none.
+    #[serde(default)]
+    pub user: Option<u64>,
     /// The universes the key reaches.
     pub universes: Vec<u64>,
     /// What Roblox lets the key do, from introspection; empty when not known.
@@ -803,6 +807,7 @@ mod tests {
             id: "fake".into(),
             name: "Main".into(),
             owner: "You".into(),
+            user: None,
             universes: universes.to_vec(),
             scopes: vec![],
             expires: None,

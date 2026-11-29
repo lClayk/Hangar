@@ -628,7 +628,8 @@ impl Hub {
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);
             w.and_then(|w| {
                 let universe = w.experience(env)?.universe_id;
-                let key = pick_key(&state.account.keys, universe, SystemTime::now())?.id.clone();
+                let key = pick_key(&state.account.keys, universe, SystemTime::now())?;
+                let key = (key.id.clone(), key.user);
                 let place =
                     |name: &str| w.places.iter().find(|p| p.name == name).map(|p| (p.place_id, p.folder.clone()));
                 let place = match call {
@@ -640,12 +641,12 @@ impl Hub {
             })
         };
         let result = match &found {
-            Some((key, universe, place)) => execute(&self.cloud, key, *universe, place.clone(), call),
+            Some(((key, user), universe, place)) => execute(&self.cloud, key, *user, *universe, place.clone(), call),
             None => Err("No key reaches the experience any more.".into()),
         };
         let mut state = self.lock();
         if result.is_ok()
-            && let Some((key, _, _)) = &found
+            && let Some(((key, _), _, _)) = &found
             && let Some(key) = state.account.keys.iter_mut().find(|k| &k.id == key)
         {
             key.last_used = Some(SystemTime::now());
@@ -1277,11 +1278,12 @@ pub fn verb(action: hangar_core::Action) -> &'static str {
     }
 }
 
-/// Makes the Open Cloud call with the key stored under `key`. `place` is the place a publish or Luau
-/// call names, as (place id, project folder). Blocks.
+/// Makes the Open Cloud call with the key stored under `key`, whose Roblox user is `user`. `place`
+/// is the place a publish or Luau call names, as (place id, project folder). Blocks.
 fn execute(
     cloud: &hangar_cloud::Client,
     key: &str,
+    user: Option<u64>,
     universe: u64,
     place: Option<(u64, PathBuf)>,
     call: &CloudCall,
@@ -1349,10 +1351,7 @@ fn execute(
             let data = std::fs::read(file).map_err(|error| format!("Could not read {}: {error}", file.display()))?;
             let extension = file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             let content_type = content_type(&extension).ok_or_else(|| format!("Roblox takes no .{extension} files"))?;
-            let creator = match group {
-                Some(group) => hangar_cloud::Creator::Group(*group),
-                None => return Err("Pass group: the group that will own the asset.".into()),
-            };
+            let creator = asset_creator(*group, user)?;
             let asset_type = match asset_type {
                 AssetType::Animation => hangar_cloud::AssetType::Animation,
                 AssetType::Audio => hangar_cloud::AssetType::Audio,
@@ -1377,6 +1376,15 @@ fn execute(
             cloud.update_product(&secret, universe, *product, &update).map_err(fail)?;
             Ok(json!({"updated": product}))
         }
+    }
+}
+
+/// Who owns an uploaded asset: the group asked for, else the key's own user.
+fn asset_creator(group: Option<u64>, user: Option<u64>) -> Result<hangar_cloud::Creator, String> {
+    match (group, user) {
+        (Some(group), _) => Ok(hangar_cloud::Creator::Group(group)),
+        (None, Some(user)) => Ok(hangar_cloud::Creator::User(user)),
+        (None, None) => Err("Pass group, or paste this key again under Keys so Hangar learns its user.".into()),
     }
 }
 
@@ -1528,6 +1536,18 @@ mod tests {
         let refused = hub.request(session, read("live")).unwrap_err();
         assert_eq!(refused.status, 410);
         assert!(hub.proxy_call(session, ProxyCall { tool: "run_code".into(), arguments: json!({}) }).is_err());
+    }
+
+    #[test]
+    fn uploads_go_to_the_group_asked_for_else_the_keys_user() {
+        use hangar_cloud::Creator;
+        assert_eq!(asset_creator(Some(7), Some(123456)), Ok(Creator::Group(7)));
+        assert_eq!(asset_creator(None, Some(123456)), Ok(Creator::User(123456)));
+        assert!(asset_creator(None, None).is_err());
+        // Keys saved before the user was kept load without one.
+        let old = json!({"id": "a", "name": "Main", "owner": "User 123456", "universes": [1], "expires": null,
+            "last_used": null});
+        assert_eq!(serde_json::from_value::<hangar_core::Key>(old).unwrap().user, None);
     }
 
     #[test]
