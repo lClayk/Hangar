@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::bridge::{self, BridgePort, Context, Level, OutputBatch, Poll};
-use crate::lanes::{self, DiffStats};
 use crate::link::Link;
 use crate::procs::{self, Job};
 use crate::{install, studio_process};
@@ -147,7 +146,7 @@ pub enum Playtest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
-    /// The Rojo project folder: the place's own, or the lane's inside its worktree.
+    /// The Rojo project folder: the place's own, or the lane's inside the session's working copy.
     pub folder: PathBuf,
     pub place: StudioPlace,
     /// The server's port, kept once picked.
@@ -234,8 +233,6 @@ struct Target {
     folder: PathBuf,
     project_file: String,
     place: StudioPlace,
-    /// A lane's worktree.
-    worktree: Option<PathBuf>,
     port: Option<u16>,
     server: Option<Server>,
     logs: VecDeque<LogLine>,
@@ -434,7 +431,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// An engine keeping its files (worktrees, place files, studios.json) in `data_dir`. Nothing runs
+    /// An engine keeping its files (place files, studios.json) in `data_dir`. Nothing runs
     /// until asked; call `listen` to serve the bridges.
     pub fn new(data_dir: PathBuf, emit: impl Fn(Event) + Send + Sync + 'static) -> Arc<Engine> {
         #[cfg(windows)]
@@ -561,69 +558,36 @@ impl Engine {
     }
 
     /// Stop the place's server, close the Studio Hangar opened for it, and forget it. Its folder
-    /// stays. Remove its lanes first.
+    /// stays.
     pub fn remove_place(&self, place: &str) -> Result<(), String> {
-        let id = TargetId::place(place);
-        let lanes = self.lock().targets.keys().filter(|t| t.place == place && t.lane.is_some()).count();
-        if lanes > 0 {
-            return Err(format!("{place} has {lanes} lane(s). Remove them first."));
-        }
-        self.forget(&id)
+        self.forget(&TargetId::place(place))
     }
 
-    /// Make a lane of `place`: a git worktree of the place's repository on branch `hangar/<lane>`, in
-    /// Hangar's data folder, with a place file of its own. A lane already there is reused, so calling
-    /// this again after a restart brings it back. `serve` or `open_studio` start it.
-    pub fn create_lane(&self, place: &str, lane: &str) -> Result<TargetId, String> {
-        lanes::check_name(lane)?;
+    /// Add a lane of `place`: a target syncing from `folder`, the place's project folder inside an
+    /// agent session's working copy, with a place file of its own so it gets a Studio of its own. A
+    /// lane already added is kept. `serve` or `open_studio` start it.
+    pub fn add_lane(&self, place: &str, lane: &str, folder: &Path) -> Result<TargetId, String> {
         let id = TargetId::lane(place, lane);
-        let (parent_folder, parent_file) = {
-            let state = self.lock();
-            if state.targets.contains_key(&id) {
-                return Ok(id);
-            }
-            let parent = state.targets.get(&TargetId::place(place)).ok_or_else(|| missing(&TargetId::place(place)))?;
-            (parent.folder.clone(), parent.project_file.clone())
-        };
-        let group = format!("{}-{}", file_stem(place), short_hash(&parent_folder.to_string_lossy().to_lowercase()));
-        let worktree = self.data_dir.join("lanes").join(group).join(lane);
-        let folder = lanes::add(&parent_folder, &worktree, lane)?;
-        let project_file = match folder.join(&parent_file).is_file() {
-            true => parent_file,
-            false => project_file(&folder)?,
-        };
-        let studio_place = StudioPlace::Local { file: local_file(&format!("{place}-{lane}"), &folder) };
+        if self.lock().targets.contains_key(&id) {
+            return Ok(id);
+        }
+        let project_file = project_file(folder)?;
+        let studio_place = StudioPlace::Local { file: local_file(&format!("{place}-{lane}"), folder) };
         {
             let mut state = self.lock();
             let opened = state.restored.remove(&id);
-            let mut target = Target::new(folder, project_file, studio_place, opened);
-            target.worktree = Some(worktree);
-            state.targets.insert(id.clone(), target);
+            state
+                .targets
+                .entry(id.clone())
+                .or_insert_with(|| Target::new(folder.into(), project_file, studio_place, opened));
         }
         self.changed(&id);
         Ok(id)
     }
 
-    /// Stop the lane's server, close the Studio Hangar opened for it, and remove its worktree; its
-    /// branch stays. Without `force`, a lane with uncommitted changes stays (stopped) and this errors.
-    pub fn remove_lane(&self, place: &str, lane: &str, force: bool) -> Result<(), String> {
-        let id = TargetId::lane(place, lane);
-        let worktree = self.lock().target(&id)?.worktree.clone().ok_or_else(|| missing(&id))?;
-        self.close_studio(&id).or_else(|error| if self.studio_open(&id) { Err(error) } else { Ok(()) })?;
-        self.stop(&id);
-        lanes::remove(&worktree, force)?;
-        self.forget(&id)
-    }
-
-    /// How much the lane changed since it branched off its place's repository.
-    pub fn lane_diff(&self, place: &str, lane: &str) -> Result<DiffStats, String> {
-        let (project, worktree) = {
-            let mut state = self.lock();
-            let worktree = state.target(&TargetId::lane(place, lane))?.worktree.clone();
-            let project = state.target(&TargetId::place(place))?.folder.clone();
-            (project, worktree.ok_or_else(|| missing(&TargetId::lane(place, lane)))?)
-        };
-        lanes::diff_stats(&project, &worktree)
+    /// Stop the lane's server, close the Studio Hangar opened for it, and forget it. Its folder stays.
+    pub fn remove_lane(&self, place: &str, lane: &str) -> Result<(), String> {
+        self.forget(&TargetId::lane(place, lane))
     }
 
     /// Close the target's Studio and stop its server, then drop it with its place file.
@@ -1286,7 +1250,6 @@ impl Target {
             folder,
             project_file,
             place,
-            worktree: None,
             port: None,
             server: None,
             logs: VecDeque::new(),
@@ -1358,7 +1321,6 @@ mod tests {
         }
         let engine = Engine::new(dir.path().join("data"), |_| {});
         let lobby = engine.add_place("Lobby", &place, Some((123456, 654321))).unwrap();
-        // A lane registered by hand; create_lane's worktree is tested in lanes.rs.
         let lane = TargetId::lane("Lobby", "fix-door");
         let file = local_file("Lobby-fix-door", &lane_folder);
         engine.lock().targets.insert(

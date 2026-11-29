@@ -1,14 +1,15 @@
 //! Hangar's places engine, ported from Rojo Manager and cut down to Hangar's model: Rojo servers for
-//! places and lanes, lanes as git worktrees, the Studio windows Hangar opens for them (shown or
-//! hidden, muted while hidden, closed when idle), and Hangar's bridge plugin in Studio, which runs
-//! Luau, starts and stops playtests, and streams Studio's Output. No UI.
+//! places and lanes, the Studio windows Hangar opens for them (shown or hidden, muted while hidden,
+//! closed when idle), and Hangar's bridge plugin in Studio, which runs Luau, starts and stops
+//! playtests, and streams Studio's Output. No UI.
 //!
 //! # Model
 //!
 //! A *target* ([`TargetId`]) is a place, or a lane of one. Each target has a Rojo project folder,
 //! at most one Rojo server on a port of its own, and at most one Studio. A place opens its published
-//! place in Studio, or a place file built from its folder when it has none; a lane always opens a
-//! place file built from its worktree, so each lane gets a Studio of its own. A Studio belongs to the
+//! place in Studio, or a place file built from its folder when it has none. A lane is the place's
+//! project folder inside an agent session's own working copy (see `lanes`); it always opens a place
+//! file built from that folder, so each lane gets a Studio of its own. A Studio belongs to the
 //! target whose place its bridge reports.
 //!
 //! # API
@@ -20,10 +21,10 @@
 //!
 //! // Targets
 //! engine.add_place("Lobby", folder, Some((place_id, universe_id)))?;  // or None: build a place file
-//! engine.create_lane("Lobby", "fix-door")?;            // worktree on branch hangar/fix-door; reused if there
-//! engine.lane_diff("Lobby", "fix-door")?;              // DiffStats { files, added, removed }
-//! engine.remove_lane("Lobby", "fix-door", force)?;     // stops it, removes the worktree, keeps the branch
-//! engine.remove_place("Lobby")?;                       // after its lanes
+//! engine.add_lane("Lobby", "a1b2c3d4", lane_folder)?;  // the place's folder in a session's working copy
+//! engine.remove_lane("Lobby", "a1b2c3d4")?;            // stops it and closes its Studio; files stay
+//! engine.remove_place("Lobby")?;
+//! lanes::diff_stats(working_copy)?;                    // DiffStats { files, added, removed } against HEAD
 //! engine.targets(); engine.status(&id); engine.logs(&id);
 //!
 //! // Rojo servers (blocking: call off the UI thread)

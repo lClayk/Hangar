@@ -1,6 +1,6 @@
 [package]
 name = "hangar-places"
-description = "Hangar's places engine: Rojo servers, lanes as git worktrees, hidden Studio windows, and the Studio bridge"
+description = "Hangar's places engine: Rojo servers for places and lanes, hidden Studio windows, and the Studio bridge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
