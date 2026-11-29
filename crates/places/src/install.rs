@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// The bridge plugin's file in Studio's Plugins folder. Rojo Manager's is RojoManagerRojo.rbxm.
 pub const BRIDGE_PLUGIN: &str = "HangarBridge.rbxm";
 /// The `VERSION` in bridge/HangarBridge.luau; raise both together.
-pub const BRIDGE_VERSION: u32 = 2;
+pub const BRIDGE_VERSION: u32 = 3;
 const BRIDGE_SCRIPT: &str = include_str!("../bridge/HangarBridge.luau");
 const PATCH_SCRIPT: &str = include_str!("../bridge/patch_rojo_plugin.luau");
 const STAMP_SCRIPT: &str = include_str!("../bridge/stamp_token.luau");
@@ -27,11 +27,19 @@ pub struct BridgeBuild {
     pub rojo: String,
     /// The bridge module's VERSION.
     pub bridge: u32,
+    /// The plugin file's size, so a record left from another Plugins folder or a replaced plugin is
+    /// not trusted. Old records have none.
+    #[serde(default)]
+    pub size: u64,
 }
 
-/// Studio's local plugins folder: %LOCALAPPDATA%\Roblox\Plugins. Only for the host to pass to
-/// `install_bridge`; tests never use it.
-pub fn default_plugins_dir() -> PathBuf {
+/// Studio's local plugins folder: %LOCALAPPDATA%\Roblox\Plugins, or HANGAR_PLUGINS_DIR when set
+/// (to try an install somewhere else). Only for the host to pass to `install_bridge`; tests never
+/// use it.
+pub fn plugins_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("HANGAR_PLUGINS_DIR").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
+    }
     let home = std::env::home_dir().unwrap_or_default();
     let local = std::env::var_os("LOCALAPPDATA").map_or_else(|| home.join("AppData").join("Local"), PathBuf::from);
     local.join("Roblox").join("Plugins")
@@ -81,12 +89,11 @@ fn run(program: &Path, args: &[&OsStr], cwd: &Path) -> Result<String, String> {
     Err(format!("{} failed: {detail}", program.display()))
 }
 
-/// The installed bridge's build, if Hangar installed one in `plugins`.
+/// The installed bridge's build, if Hangar installed the plugin now in `plugins`.
 pub fn installed_bridge(plugins: &Path, data_dir: &Path) -> Option<BridgeBuild> {
-    if !plugins.join(BRIDGE_PLUGIN).is_file() {
-        return None;
-    }
-    std::fs::read(data_dir.join("bridge.json")).ok().and_then(|data| serde_json::from_slice(&data).ok())
+    let size = std::fs::metadata(plugins.join(BRIDGE_PLUGIN)).ok()?.len();
+    let data = std::fs::read(data_dir.join("bridge.json")).ok()?;
+    serde_json::from_slice::<BridgeBuild>(&data).ok().filter(|built| built.size == size)
 }
 
 /// Download the official Rojo plugin matching the installed Rojo, add Hangar's bridge with Lune, and
@@ -109,22 +116,25 @@ pub fn install_bridge(plugins: &Path, data_dir: &Path) -> Result<String, String>
     let args = [OsStr::new("run"), script.as_os_str(), original.as_os_str(), bridge.as_os_str(), patched.as_os_str()];
     run(&lune, &args, folder)?;
     std::fs::create_dir_all(plugins).map_err(|e| format!("Could not make {}: {e}", plugins.display()))?;
-    std::fs::copy(&patched, plugins.join(BRIDGE_PLUGIN)).map_err(|e| format!("Could not install the plugin: {e}"))?;
+    let size = std::fs::copy(&patched, plugins.join(BRIDGE_PLUGIN))
+        .map_err(|e| format!("Could not install the plugin: {e}"))?;
     // Only used to tell when the bridge needs rebuilding; the plugin works without it.
-    let built = BridgeBuild { rojo: version.clone(), bridge: BRIDGE_VERSION };
+    let built = BridgeBuild { rojo: version.clone(), bridge: BRIDGE_VERSION, size };
     let _ = std::fs::create_dir_all(data_dir);
     let _ = std::fs::write(data_dir.join("bridge.json"), serde_json::to_vec(&built).map_err(|e| e.to_string())?);
-    Ok(format!("Installed Rojo {version} with Hangar's bridge. Restart Studio to load it."))
+    Ok(format!("Installed with Rojo {version}. Open Studios load it on their next start."))
 }
 
-/// Write the one-time token the bridge activates with into the place file at `place`, with Lune.
-pub(crate) fn stamp_token(place: &Path, token: &str) -> Result<(), String> {
+/// Write the one-time token the bridge activates with into the place file at `place`, with the
+/// bridge port that confirms it, with Lune.
+pub(crate) fn stamp_token(place: &Path, token: &str, port: u16) -> Result<(), String> {
     let lune =
         find_tool("lune").ok_or("Lune is not installed. Install it with Rokit: rokit add --global lune-org/lune")?;
     let temporary = tempfile::Builder::new().prefix("hangar-token-").tempdir().map_err(|e| e.to_string())?;
     let script = temporary.path().join("stamp_token.luau");
     std::fs::write(&script, STAMP_SCRIPT).map_err(|e| e.to_string())?;
-    let args = [OsStr::new("run"), script.as_os_str(), place.as_os_str(), OsStr::new(token)];
+    let port = port.to_string();
+    let args = [OsStr::new("run"), script.as_os_str(), place.as_os_str(), OsStr::new(token), OsStr::new(&port)];
     run(&lune, &args, temporary.path()).map(drop)
 }
 
@@ -157,6 +167,21 @@ mod tests {
     fn bridge_version_matches_the_bridge_module() {
         let line = BRIDGE_SCRIPT.lines().find_map(|line| line.strip_prefix("local VERSION = ")).unwrap();
         assert_eq!(line.trim().parse::<u32>().unwrap(), BRIDGE_VERSION);
+    }
+
+    #[test]
+    fn a_bridge_record_counts_only_for_the_plugin_it_was_written_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (plugins, data) = (dir.path().join("plugins"), dir.path().join("data"));
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let built = BridgeBuild { rojo: "7.4.4".into(), bridge: BRIDGE_VERSION, size: 4 };
+        std::fs::write(data.join("bridge.json"), serde_json::to_vec(&built).unwrap()).unwrap();
+        assert_eq!(installed_bridge(&plugins, &data), None, "no plugin");
+        std::fs::write(plugins.join(BRIDGE_PLUGIN), b"four").unwrap();
+        assert_eq!(installed_bridge(&plugins, &data), Some(built));
+        std::fs::write(plugins.join(BRIDGE_PLUGIN), b"another plugin").unwrap();
+        assert_eq!(installed_bridge(&plugins, &data), None, "replaced since");
     }
 
     #[test]

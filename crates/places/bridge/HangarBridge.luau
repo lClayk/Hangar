@@ -26,8 +26,10 @@
 -- actions below; its result goes back with the next poll. Commands only come from Hangar.
 --
 -- In Edit mode and in a playtest's server it also sends Studio's Output to Hangar in small batches
--- as lines appear. A playtest's server polls too, so Hangar can end the playtest. A playtest's
--- client cannot make HTTP requests.
+-- as lines appear. A playtest's server polls too, so Hangar can end the playtest and run Luau there.
+-- A playtest's client cannot make HTTP requests, so it sends its Output through a RemoteEvent the
+-- server makes, and the server passes it on. Playtests are solo (Play, Run) or multiplayer (a local
+-- server and N clients, each a Studio process of its own), all through StudioTestService.
 --
 -- In a Studio Hangar hides, Studio moves the user's cursor to the hidden game view when a
 -- playtest's client starts with mouse lock on. So the playtest's server asks Hangar whether its
@@ -39,11 +41,14 @@ local LogService = game:GetService("LogService")
 local RunService = game:GetService("RunService")
 local StudioTestService = game:GetService("StudioTestService")
 
-local VERSION = 2
-local POLL_URL = "http://localhost:34881/bridge/"
-local ACTIVATE_URL = "http://localhost:34881/activate"
-local OUTPUT_URL = "http://localhost:34881/output"
-local KEEP_CURSOR_URL = "http://localhost:34881/keep-cursor"
+local VERSION = 3
+-- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
+-- so a second Hangar can run beside the installed one).
+local DEFAULT_PORT_HANGAR = 34881
+local hangarPort = DEFAULT_PORT_HANGAR
+local function url(path: string): string
+	return `http://localhost:{hangarPort}/{path}`
+end
 -- Set on each Player in a hidden Studio's playtest; the client then keeps a ScreenGui of this name.
 local KEEP_CURSOR_ATTRIBUTE = "HangarKeepCursor"
 -- How often a hidden playtest's server asks whether its Studio has been shown.
@@ -53,6 +58,10 @@ local OUTPUT_DELAY = 0.5
 local MAX_OUTPUT_LINES = 500
 -- Characters sent per line; Hangar keeps no more.
 local MAX_OUTPUT_TEXT = 2000
+-- The RemoteEvent in ReplicatedStorage a playtest's server makes for its clients' Output.
+local OUTPUT_REMOTE = "HangarOutput"
+-- The most clients a multiplayer playtest takes, as Studio allows.
+local MAX_PLAYERS = 8
 local OUTPUT_KINDS = {
 	[Enum.MessageType.MessageOutput] = "output",
 	[Enum.MessageType.MessageInfo] = "info",
@@ -83,6 +92,14 @@ local PLACE_ATTRIBUTE = "HangarPlace"
 -- on CoreGui (see Bridge.start).
 local TOKEN_ATTRIBUTE = "HangarToken"
 local ACTIVE_ATTRIBUTE = "HangarActive"
+-- On ServerStorage beside the token, and on CoreGui and ServerStorage while active: Hangar's port.
+local PORT_ATTRIBUTE = "HangarPort"
+
+-- A port from an attribute, if it is one.
+local function portIn(instance: Instance): number?
+	local port = instance:GetAttribute(PORT_ATTRIBUTE)
+	return if type(port) == "number" and port % 1 == 0 and port > 0 and port < 65536 then port else nil
+end
 
 -- Remember a Hangar place file's name while game.Name still is it, right after Studio opens the
 -- file. Places the user opened themselves are left untouched.
@@ -109,8 +126,10 @@ local function markActive()
 	lastActivity = os.clock()
 end
 
--- The playtest this Studio runs, "play" or "run", while StudioTestService runs it.
+-- The playtest this Studio runs, "play", "run" or "multi", and its clients, while StudioTestService
+-- runs it.
 local playing: string? = nil
+local players = 0
 -- Auto-connect sessions whose sync prompt is still to be accepted.
 local accepting = 0
 
@@ -151,6 +170,7 @@ local function status(app)
 		-- Rojo keeps the last error message after reconnecting; only report a current one.
 		error = if state.appStatus == "Error" then state.errorMessage else nil,
 		playtest = playing,
+		players = if playing then players else nil,
 	}
 end
 
@@ -199,12 +219,54 @@ local function encodable(value: any): any
 	return if typeof(value) == "Instance" then value:GetFullName() else tostring(value)
 end
 
+-- An error from code run as the HangarLuau ModuleScript, with the code's own line numbers: the
+-- module's first line wraps the code.
+local function codeLines(message: string): string
+	return (
+		string.gsub(message, "HangarLuau:(%d+):", function(line)
+			return `execute_luau:{tonumber(line) - 1}:`
+		end)
+	)
+end
+
+-- Compile agent code. Edit mode has loadstring; a playtest's server does not, so there the code
+-- becomes a ModuleScript the plugin writes and requires. A compile error there reaches only the
+-- Output, a moment later, so it is looked for there for a few frames.
+local function compile(code: string): (...any) -> ...any
+	local available, chunk, compileError = pcall(loadstring, code, "=execute_luau")
+	if available then
+		if not chunk then
+			error(compileError, 0)
+		end
+		return chunk
+	end
+	local module = Instance.new("ModuleScript")
+	module.Name = "HangarLuau"
+	module.Source = `return function(...)\n{code}\nend`
+	local loaded, result = pcall(require, module)
+	module:Destroy()
+	if loaded and type(result) == "function" then
+		return result
+	end
+	for _ = 1, 10 do
+		local history = LogService:GetLogHistory()
+		for index = #history, math.max(1, #history - 20), -1 do
+			local entry = history[index]
+			if
+				entry.messageType == Enum.MessageType.MessageError
+				and string.find(entry.message, "HangarLuau:", 1, true)
+			then
+				error(codeLines(entry.message), 0)
+			end
+		end
+		task.wait()
+	end
+	error(tostring(result), 0)
+end
+
 -- Run args.code with plugin permissions. Returns what it printed and returned.
 local function luau(_app, args)
-	local chunk, compileError = loadstring(args.code, "=execute_luau")
-	if not chunk then
-		error(compileError, 0)
-	end
+	local chunk = compile(args.code)
 	local output = {}
 	local function capture(prefix: string)
 		return function(...)
@@ -219,7 +281,7 @@ local function luau(_app, args)
 	local results = table.pack(pcall(chunk))
 	if not results[1] then
 		local printed = if #output > 0 then "\nOutput:\n" .. table.concat(output, "\n") else ""
-		error(tostring(results[2]) .. printed, 0)
+		error(codeLines(tostring(results[2])) .. printed, 0)
 	end
 	local returned = {}
 	for index = 2, results.n do
@@ -263,26 +325,33 @@ local actions = {
 		return answer(app, "Abort")
 	end,
 	luau = luau,
-	-- Start a solo playtest: args.mode "play" (with a player) or "run" (the server only). Returns
-	-- once it is underway; the playtest's own bridge ends it.
+	-- Start a playtest: args.mode "play" (solo, with a player), "run" (the server only) or "multi"
+	-- (a server and args.players clients). Returns once it is underway; the playtest's own bridge
+	-- ends it.
 	playtest = function(_app, args)
-		if args.mode ~= "play" and args.mode ~= "run" then
-			error("mode must be play or run", 0)
+		if args.mode ~= "play" and args.mode ~= "run" and args.mode ~= "multi" then
+			error("mode must be play, run or multi", 0)
+		end
+		local count = if args.mode == "multi" then args.players elseif args.mode == "run" then 0 else 1
+		if type(count) ~= "number" or count % 1 ~= 0 or count < 0 or count > MAX_PLAYERS then
+			error(`players must be a whole number from 1 to {MAX_PLAYERS}`, 0)
 		end
 		if playing then
 			error(`A playtest is already running ({playing})`, 0)
 		end
-		playing = args.mode
+		playing, players = args.mode, count
 		markActive()
 		task.spawn(function()
 			local ok, problem = pcall(function()
 				if args.mode == "play" then
 					StudioTestService:ExecutePlayModeAsync({})
-				else
+				elseif args.mode == "run" then
 					StudioTestService:ExecuteRunModeAsync({})
+				else
+					StudioTestService:ExecuteMultiplayerTestAsync(count, {})
 				end
 			end)
-			playing = nil
+			playing, players = nil, 0
 			markActive()
 			if not ok then
 				warn(`Hangar could not run the playtest: {problem}`)
@@ -366,7 +435,7 @@ local function poll(app, token: {}, context: string)
 			json = HttpService:JSONEncode(report)
 		end
 		local ok, response = pcall(HttpService.RequestAsync, HttpService, {
-			Url = `{POLL_URL}{id}`,
+			Url = url(`bridge/{id}`),
 			Method = "POST",
 			Headers = { ["Content-Type"] = "application/json" },
 			Body = json,
@@ -433,58 +502,126 @@ local function skipRemindersWhileSyncing(app)
 	end
 end
 
--- Send this DataModel's Output to Hangar: what it logged before the plugin loaded, then each new
--- line, batched for OUTPUT_DELAY. Nothing is sent while the Output is quiet.
-local function forwardOutput(app, context: string)
+-- At most MAX_OUTPUT_TEXT characters of `text`, cut at a character boundary: half a UTF-8 character
+-- would make the whole batch fail to encode.
+local function clip(text: string): string
+	local cut = utf8.offset(text, MAX_OUTPUT_TEXT + 1)
+	return if cut then string.sub(text, 1, cut - 1) else text
+end
+
+-- Collect this DataModel's Output: what it logged before the plugin loaded, then each new line,
+-- handed to `deliver` in batches every OUTPUT_DELAY. Nothing is sent while the Output is quiet.
+local function collectOutput(label: string, deliver: ({ any }) -> ()): RBXScriptConnection
 	local pending = {}
 	local scheduled = false
 	local function send()
 		scheduled = false
 		local lines = pending
 		pending = {}
-		local ok, json = pcall(HttpService.JSONEncode, HttpService, {
-			placeId = game.PlaceId,
-			placeName = placeName(),
-			context = context,
-			lines = lines,
-		})
-		if ok then
-			pcall(HttpService.RequestAsync, HttpService, {
-				Url = OUTPUT_URL,
-				Method = "POST",
-				Headers = { ["Content-Type"] = "application/json" },
-				Body = json,
-			})
-		end
+		deliver(lines)
 	end
 	local function add(text: string, messageType: Enum.MessageType)
 		if #pending >= MAX_OUTPUT_LINES then
 			table.remove(pending, 1)
 		end
-		-- Cut at a character boundary: half a UTF-8 character would make the whole batch fail to encode.
-		local cut = utf8.offset(text, MAX_OUTPUT_TEXT + 1)
-		if cut then
-			text = string.sub(text, 1, cut - 1)
-		end
-		table.insert(pending, { text = text, kind = OUTPUT_KINDS[messageType] or "output" })
+		table.insert(pending, { text = clip(text), kind = OUTPUT_KINDS[messageType] or "output" })
 		if not scheduled then
 			scheduled = true
 			task.delay(OUTPUT_DELAY, send)
 		end
 	end
-	add(`{context} started`, Enum.MessageType.MessageInfo)
+	add(`{label} started`, Enum.MessageType.MessageInfo)
 	-- Only as much history as fits beside that first line.
 	local history = LogService:GetLogHistory()
 	for index = math.max(1, #history - MAX_OUTPUT_LINES + 2), #history do
 		add(history[index].message, history[index].messageType)
 	end
-	outputs[app] = LogService.MessageOut:Connect(add)
+	return LogService.MessageOut:Connect(add)
+end
+
+-- Send lines of Output from `context` ("edit", "server" or "client") to Hangar.
+local function postOutput(context: string, lines: { any })
+	local ok, json = pcall(HttpService.JSONEncode, HttpService, {
+		placeId = game.PlaceId,
+		placeName = placeName(),
+		context = context,
+		lines = lines,
+	})
+	if ok then
+		pcall(HttpService.RequestAsync, HttpService, {
+			Url = url("output"),
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = json,
+		})
+	end
+end
+
+-- Send this DataModel's Output to Hangar.
+local function forwardOutput(app, context: string)
+	outputs[app] = collectOutput(context, function(lines)
+		postOutput(context, lines)
+	end)
+end
+
+-- In a playtest's server: take its clients' Output through a RemoteEvent and pass it on, each
+-- line checked and marked with its player's name. Anything in the game can fire it, so it is
+-- treated as untrusted.
+local function relayClientOutput()
+	local kinds = {}
+	for _, kind in OUTPUT_KINDS do
+		kinds[kind] = true
+	end
+	local remote = Instance.new("RemoteEvent")
+	remote.Name = OUTPUT_REMOTE
+	remote.Archivable = false
+	remote.OnServerEvent:Connect(function(player: Player, lines: any)
+		if type(lines) ~= "table" then
+			return
+		end
+		local checked = {}
+		for _, line in ipairs(lines) do
+			if #checked >= MAX_OUTPUT_LINES then
+				break
+			end
+			if type(line) == "table" and type(line.text) == "string" and kinds[line.kind] then
+				table.insert(checked, { text = clip(`[{player.Name}] {line.text}`), kind = line.kind })
+			end
+		end
+		if #checked > 0 then
+			postOutput("client", checked)
+		end
+	end)
+	remote.Parent = game:GetService("ReplicatedStorage")
+end
+
+-- In a playtest's client: once an active playtest's server offers its RemoteEvent, send this
+-- client's Output through it. Waits on ReplicatedStorage without polling.
+local function forwardClientOutput()
+	local storage = game:GetService("ReplicatedStorage")
+	local added: RBXScriptConnection? = nil
+	local function found(child: Instance)
+		if added == nil or child.Name ~= OUTPUT_REMOTE or not child:IsA("RemoteEvent") then
+			return
+		end
+		added:Disconnect()
+		added = nil
+		local remote = child :: RemoteEvent
+		collectOutput("client", function(lines)
+			remote:FireServer(lines)
+		end)
+	end
+	added = storage.ChildAdded:Connect(found)
+	local existing = storage:FindFirstChild(OUTPUT_REMOTE)
+	if existing then
+		found(existing)
+	end
 end
 
 -- Whether Hangar says to keep the user's cursor: this Studio's window is hidden. nil when it does
 -- not answer.
 local function keepCursor(): boolean?
-	local ok, response = pcall(HttpService.RequestAsync, HttpService, { Url = KEEP_CURSOR_URL, Method = "GET" })
+	local ok, response = pcall(HttpService.RequestAsync, HttpService, { Url = url("keep-cursor"), Method = "GET" })
 	if not ok or not response.Success then
 		return nil
 	end
@@ -577,7 +714,7 @@ end
 -- Whether Hangar confirms it opened this Studio with `token`. Hangar accepts each token once.
 local function confirmed(token: string): boolean
 	local ok, response = pcall(HttpService.RequestAsync, HttpService, {
-		Url = ACTIVATE_URL,
+		Url = url("activate"),
 		Method = "POST",
 		Headers = { ["Content-Type"] = "application/json" },
 		Body = HttpService:JSONEncode({ token = token }),
@@ -598,14 +735,18 @@ function Bridge.start(plugin: Plugin, mount: () -> () -> ())
 	if not RunService:IsEdit() then
 		if RunService:IsServer() then
 			if storage:GetAttribute(ACTIVE_ATTRIBUTE) == true then
+				hangarPort = portIn(storage) or DEFAULT_PORT_HANGAR
+				relayClientOutput()
 				plugin.Unloading:Connect(mount())
 			end
 		else
-			-- Only listens for the flag an active playtest's server sets; no requests.
+			-- Only listens for what an active playtest's server offers; no requests.
 			task.spawn(freeMouseWhileFlagged)
+			task.spawn(forwardClientOutput)
 		end
 		return
 	end
+	local stamped = portIn(storage)
 	local token = takeToken()
 	local coreGui = game:GetService("CoreGui")
 	local remembered = coreGui:GetAttribute(ACTIVE_ATTRIBUTE) == true
@@ -613,6 +754,13 @@ function Bridge.start(plugin: Plugin, mount: () -> () -> ())
 	if not remembered and storage:GetAttribute(ACTIVE_ATTRIBUTE) ~= nil then
 		storage:SetAttribute(ACTIVE_ATTRIBUTE, nil)
 	end
+	if storage:GetAttribute(PORT_ATTRIBUTE) ~= nil then
+		storage:SetAttribute(PORT_ATTRIBUTE, nil)
+	end
+	hangarPort = if remembered
+		then portIn(coreGui) or DEFAULT_PORT_HANGAR
+		elseif token and stamped then stamped
+		else DEFAULT_PORT_HANGAR
 	local button = plugin:CreateToolbar("Hangar"):CreateButton("Hangar", "Connect this Studio to Hangar", "")
 	button.ClickableWhenViewportHidden = true
 	local active = false
@@ -624,11 +772,17 @@ function Bridge.start(plugin: Plugin, mount: () -> () -> ())
 		active = true
 		coreGui:SetAttribute(ACTIVE_ATTRIBUTE, true)
 		storage:SetAttribute(ACTIVE_ATTRIBUTE, true)
+		-- So a reloaded plugin and a playtest's server reach the same Hangar.
+		local custom = if hangarPort ~= DEFAULT_PORT_HANGAR then hangarPort else nil
+		coreGui:SetAttribute(PORT_ATTRIBUTE, custom)
+		storage:SetAttribute(PORT_ATTRIBUTE, custom)
 		plugin.Unloading:Connect(mount())
 	end
 	button.Click:Connect(activate)
 	if remembered or (token and confirmed(token)) then
 		activate()
+	else
+		hangarPort = DEFAULT_PORT_HANGAR -- the Hangar button reaches the installed Hangar
 	end
 end
 

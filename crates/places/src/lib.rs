@@ -39,14 +39,16 @@
 //! engine.answer_sync(&id, accept)?;                    // when Status::confirming
 //!
 //! // Studio tools, through the bridge (blocking)
-//! engine.run_luau(&id, code)?;                         // -> {"success", "returnValue", "output"}
-//! engine.start_playtest(&id, Playtest::Play)?;         // or Playtest::Run
+//! engine.run_luau(&id, code, Context::Edit)?;          // or Context::Server: a playtest's server
+//!                                                      // -> {"success", "returnValue", "output"}
+//! engine.start_playtest(&id, Playtest::Play)?;         // Run, or Multiplayer(players): a local
+//!                                                      // server and clients, Studios of their own
 //! engine.stop_playtest(&id)?;
 //! engine.output(&id, since, Level::Warning, 100)?;     // OutputPage { lines, next }; also Event::Output
 //!
 //! // The bridge plugin: dormant until its Hangar button is clicked, or until Hangar confirms the
 //! // one-time token open_studio writes into a place file it built (POST /activate on the bridge port).
-//! install::install_bridge(&install::default_plugins_dir(), &data_dir)?;
+//! install::install_bridge(&install::plugins_dir(), &data_dir)?;
 //! install::installed_bridge(&plugins_dir, &data_dir);  // Some(BridgeBuild) once installed
 //!
 //! engine.shutdown();                                   // stops every server; Studios stay open

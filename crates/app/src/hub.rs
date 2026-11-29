@@ -31,6 +31,8 @@ use serde_json::{Value, json};
 
 /// Output lines kept per agent for the window's Output panel.
 const OUTPUT_KEPT: usize = 500;
+/// The first bridge version that runs multiplayer playtests.
+const MULTIPLAYER_BRIDGE: u32 = 3;
 
 pub struct Hub {
     state: Mutex<State>,
@@ -872,11 +874,16 @@ impl Handler for Hub {
 
     fn run_luau(&self, session: SessionId, call: RunLuau) -> Result<LuauResult, ControlError> {
         self.refresh_diff(session);
-        if call.context == LuauContext::Server {
-            return Err(refused("Luau in a playtest's server is not supported yet. Use context edit."));
-        }
         let target = self.lane_target(session)?;
-        Ok(match self.engine.run_luau(&target, &call.code) {
+        let context = match call.context {
+            LuauContext::Edit => hangar_places::Context::Edit,
+            LuauContext::Server => hangar_places::Context::Server,
+        };
+        let playing = self.engine.status(&target).is_some_and(|s| s.playtest.is_some());
+        if context == hangar_places::Context::Server && !playing {
+            return Err(refused("No playtest is running. Start one with playtest, then run Luau in its server."));
+        }
+        Ok(match self.engine.run_luau(&target, &call.code, context) {
             Ok(reply) => {
                 let printed = reply.get("output").and_then(Value::as_array).cloned().unwrap_or_default();
                 let output = printed
@@ -898,22 +905,42 @@ impl Handler for Hub {
     fn playtest(&self, session: SessionId, call: Playtest) -> Result<PlaytestStatus, ControlError> {
         self.refresh_diff(session);
         let target = self.lane_target(session)?;
-        let (running, result) = match call {
-            Playtest::Start { players } if players != 1 => {
-                return Err(refused("Only solo playtests for now: players 1."));
+        let (running, players, result) = match call {
+            // One player is a solo playtest in the lane's Studio; more start a local server and that
+            // many clients, each a Studio of its own.
+            Playtest::Start { players } => {
+                let mode = match players {
+                    1 => hangar_places::Playtest::Play,
+                    2..=8 => hangar_places::Playtest::Multiplayer(players),
+                    _ => return Err(refused("players takes 1 to 8.")),
+                };
+                let loaded = self.engine.status(&target).and_then(|s| s.bridge);
+                if players > 1 && loaded.is_some_and(|version| version < MULTIPLAYER_BRIDGE) {
+                    return Err(refused(
+                        "This Studio runs an older Hangar bridge without multiplayer playtests. Update it in \
+                         Settings > Agents, then close the lane and open it again.",
+                    ));
+                }
+                (true, players, self.engine.start_playtest(&target, mode))
             }
-            Playtest::Start { .. } => (true, self.engine.start_playtest(&target, hangar_places::Playtest::Play)),
-            Playtest::Stop => (false, self.engine.stop_playtest(&target)),
+            Playtest::Stop => {
+                let players = match self.engine.status(&target).and_then(|s| s.playtest) {
+                    Some(hangar_places::Playtest::Multiplayer(players)) => players,
+                    Some(hangar_places::Playtest::Run) => 0,
+                    _ => 1,
+                };
+                (false, players, self.engine.stop_playtest(&target))
+            }
         };
         result.map_err(refused)?;
         let mut state = self.lock();
         if let Ok((workspace, agent)) = Self::working(&state, session) {
             let result = if running { "started" } else { "stopped" }.to_string();
-            self.push_event(&mut state, workspace, agent, EventKind::Playtest { players: 1, result });
+            self.push_event(&mut state, workspace, agent, EventKind::Playtest { players, result });
         }
         drop(state);
         (self.changed)();
-        Ok(PlaytestStatus { running, players: 1 })
+        Ok(PlaytestStatus { running, players })
     }
 
     fn output(&self, session: SessionId, call: ReadOutput) -> Result<Output, ControlError> {

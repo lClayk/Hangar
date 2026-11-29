@@ -18,21 +18,29 @@ use serde_json::{Value, json};
 
 use crate::engine::Engine;
 
-/// Fixed so the bridge can find it; Rojo Manager's is 34871.
+/// Fixed so the bridge can find it; Rojo Manager's is 34871. HANGAR_BRIDGE_PORT moves it, for a
+/// second Hangar beside the installed one: Studios it opens find it through their place file, and
+/// the Hangar button still reaches this one.
 pub const BRIDGE_PORT: u16 = 34881;
+
+/// The port to serve the bridges on: HANGAR_BRIDGE_PORT, or BRIDGE_PORT.
+pub(crate) fn port() -> u16 {
+    std::env::var("HANGAR_BRIDGE_PORT").ok().and_then(|port| port.parse().ok()).unwrap_or(BRIDGE_PORT)
+}
 /// A poll can carry a command's result, such as the output of agent Luau.
 const MAX_BODY: usize = 1024 * 1024;
 /// Each open Studio holds one worker with its poll, and its playtest another.
 const WORKERS: usize = 16;
 
-/// The DataModel a bridge runs in: Edit mode, or a playtest's server. A playtest's client cannot
-/// make HTTP requests.
+/// The DataModel a bridge runs in: Edit mode, a playtest's server, or a playtest's client. A client
+/// cannot make HTTP requests: it never polls, and its Output arrives through its server.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Context {
     #[default]
     Edit,
     Server,
+    Client,
 }
 
 /// A line's MessageType, least severe first; the bridge sends it lowercase, as core names it.

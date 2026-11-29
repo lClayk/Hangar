@@ -53,11 +53,13 @@ pub fn specs(outside_studio: bool) -> Vec<Value> {
             "inputSchema": {"type": "object", "required": ["code"], "additionalProperties": false, "properties": {
                 "code": {"type": "string"},
                 "context": {"type": "string", "enum": ["edit", "server"], "default": "edit",
-                    "description": "server: a running playtest's server"}}},
+                    "description": "server: the server of a playtest you started"}}},
         },
         {
             "name": "playtest",
-            "description": "Start or stop a playtest in your lane's Studio.",
+            "description": "Start or stop a playtest in your lane's Studio. players 1 is a solo playtest; 2 to 8 \
+                start a local server and that many clients. Their Output shows in studio_output, client lines \
+                marked with the player's name.",
             "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                 "action": {"type": "string", "enum": ["start", "stop"]},
                 "players": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1}}},

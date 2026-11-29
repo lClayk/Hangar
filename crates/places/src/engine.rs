@@ -36,6 +36,8 @@ const BRIDGE_HOLD: Duration = Duration::from_secs(5);
 const LUAU_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long other bridge commands may take.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a new playtest's server has to report; a multiplayer one starts a Studio of its own.
+const PLAYTEST_TIMEOUT: Duration = Duration::from_secs(75);
 /// How long a new server has to start listening.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a new Studio has to load and its bridge to report.
@@ -140,6 +142,8 @@ pub enum Playtest {
     Play,
     /// The server only, no player (Run).
     Run,
+    /// A local server and this many clients, each a Studio process of its own (1 to 8).
+    Multiplayer(u8),
 }
 
 /// Everything about one target the window and agents show.
@@ -158,6 +162,8 @@ pub struct Status {
     pub playtest: Option<Playtest>,
     /// Minutes of nothing happening in its Studio after which Hangar closes it.
     pub idle_close: Option<u32>,
+    /// The version of the bridge loaded in its Studio, once it reports.
+    pub bridge: Option<u32>,
 }
 
 /// One line of a target's Rojo output, numbered within the target.
@@ -332,15 +338,38 @@ impl State {
             playtest: match rojo("playtest").as_deref() {
                 Some("play") => Some(Playtest::Play),
                 Some("run") => Some(Playtest::Run),
+                Some("multi") => {
+                    let players = edit.and_then(|b| b.rojo.get("players")?.as_u64()).unwrap_or(0);
+                    Some(Playtest::Multiplayer(players.min(u64::from(u8::MAX)) as u8))
+                }
                 _ => None,
             },
             idle_close: target.idle_close,
+            bridge: edit.and_then(|b| b.rojo.get("bridge")?.as_u64()).and_then(|v| u32::try_from(v).ok()),
         })
     }
 
     fn target(&mut self, id: &TargetId) -> Result<&mut Target, String> {
         self.targets.get_mut(id).ok_or_else(|| missing(id))
     }
+
+    /// The target of the Edit-mode bridge in one of `owners`, the Studio processes a playtest's
+    /// DataModel may belong to (see `owners`).
+    fn target_of(&self, owners: &[u32]) -> Option<TargetId> {
+        let edit =
+            self.bridges.values().find(|b| b.context == Context::Edit && b.pid.is_some_and(|p| owners.contains(&p)));
+        edit.and_then(|b| b.target.clone())
+    }
+}
+
+/// The Studio processes whose Edit-mode bridge a DataModel in `pid` belongs to: its own (a solo
+/// playtest runs in its Studio's process), and for a multiplayer playtest's server or client, the
+/// Studio that started it. Looked up outside the engine's lock.
+fn owners(pid: Option<u32>) -> Vec<u32> {
+    let Some(pid) = pid else { return Vec::new() };
+    let mut owners = vec![pid, studio_process::root(pid)];
+    owners.extend(procs::parent_process(pid));
+    owners
 }
 
 /// A bridge polled recently, or is running a command it was handed.
@@ -467,9 +496,9 @@ impl Engine {
         })
     }
 
-    /// Serve the bridges on BRIDGE_PORT. Fails when another program holds it.
+    /// Serve the bridges on BRIDGE_PORT, or HANGAR_BRIDGE_PORT. Fails when another program holds it.
     pub fn listen(self: &Arc<Self>) -> std::io::Result<()> {
-        let port = bridge::serve(Arc::clone(self), bridge::BRIDGE_PORT)?;
+        let port = bridge::serve(Arc::clone(self), bridge::port())?;
         self.lock().bridge_port = Some(port);
         Ok(())
     }
@@ -801,7 +830,8 @@ impl Engine {
                 }
                 // The bridge activates only in Studios Hangar opened: it finds this token on load.
                 let token = self.issue_token();
-                install::stamp_token(&path, &token).map_err(|e| format!("Could not prepare {id}'s place: {e}"))?;
+                install::stamp_token(&path, &token, bridge::port())
+                    .map_err(|e| format!("Could not prepare {id}'s place: {e}"))?;
                 // A lock left by a Studio closed by force keeps Studio from opening the file. A
                 // running Studio holds its lock open, so only a stale one goes.
                 let _ = std::fs::remove_file(format!("{}.lock", path.display()));
@@ -1047,30 +1077,46 @@ impl Engine {
         self.link.run(bridge, action, args, timeout)
     }
 
-    /// Run Luau in the target's Studio in Edit mode, with plugin permissions. Answers
-    /// {"success", "returnValue", "output"}: what it returned and printed.
-    pub fn run_luau(&self, id: &TargetId, code: &str) -> Result<Value, String> {
-        self.command(id, "luau", json!({ "code": code }), LUAU_TIMEOUT)
+    /// The bridge in the server of the playtest running in the target's Studio.
+    fn server_bridge(&self, id: &TargetId) -> Result<u64, String> {
+        let state = self.lock();
+        let found = state.bridge(id, Context::Server, &self.link).map(|(bridge, _)| bridge);
+        found.ok_or_else(|| format!("No playtest is running in {id}'s Studio"))
     }
 
-    /// Start a solo playtest in the target's Studio. Returns once it is underway.
+    /// Run Luau in the target's Studio with plugin permissions: in Edit mode, or in a running
+    /// playtest's server. Answers {"success", "returnValue", "output"}: what it returned and printed.
+    pub fn run_luau(&self, id: &TargetId, code: &str, context: Context) -> Result<Value, String> {
+        let args = json!({ "code": code });
+        match context {
+            Context::Edit => self.command(id, "luau", args, LUAU_TIMEOUT),
+            Context::Server => self.link.run(self.server_bridge(id)?, "luau", args, LUAU_TIMEOUT),
+            Context::Client => Err("Luau runs in Edit mode or in a playtest's server, not in a client".into()),
+        }
+    }
+
+    /// Start a playtest in the target's Studio. Returns once its server's bridge reports, so Luau
+    /// can run there.
     pub fn start_playtest(&self, id: &TargetId, mode: Playtest) -> Result<(), String> {
-        let mode = match mode {
-            Playtest::Play => "play",
-            Playtest::Run => "run",
+        let args = match mode {
+            Playtest::Play => json!({ "mode": "play" }),
+            Playtest::Run => json!({ "mode": "run" }),
+            Playtest::Multiplayer(players) => json!({ "mode": "multi", "players": players }),
         };
-        self.command(id, "playtest", json!({ "mode": mode }), COMMAND_TIMEOUT).map(|_| ())
+        self.command(id, "playtest", args, COMMAND_TIMEOUT)?;
+        let started = self.wait_until(PLAYTEST_TIMEOUT, || self.server_bridge(id).is_ok());
+        started.then_some(()).ok_or_else(|| {
+            format!("The playtest in {id}'s Studio started, but its server did not report within 75 seconds")
+        })
     }
 
     /// End the playtest running in the target's Studio, through the bridge in its server. Returns
     /// once its Studio reports the playtest over.
     pub fn stop_playtest(&self, id: &TargetId) -> Result<(), String> {
-        let server = {
-            let state = self.lock();
-            state.bridge(id, Context::Server, &self.link).map(|(bridge, _)| bridge)
-        };
-        let server = server.ok_or_else(|| format!("No playtest is running in {id}'s Studio"))?;
+        let server = self.server_bridge(id)?;
         self.link.run(server, "stop", json!({}), COMMAND_TIMEOUT)?;
+        // It is ending; a playtest started next must not find it while it still counts as live.
+        self.lock().bridges.remove(&server);
         let stopped = self.wait_until(COMMAND_TIMEOUT, || self.status(id).is_some_and(|s| s.playtest.is_none()));
         stopped.then_some(()).ok_or_else(|| format!("The playtest in {id}'s Studio did not stop"))
     }
@@ -1136,6 +1182,7 @@ impl Engine {
             studio_process::watch(pid); // again after a restart of Hangar
         }
         let foreground = pid.is_some_and(studio_process::foreground);
+        let owners = if poll.context == Context::Edit { Vec::new() } else { owners(pid) };
         let place_name = poll.place_name.filter(|name| poll.place_id == 0 && name.len() <= MAX_PLACE_NAME);
         let now = Instant::now();
         let (changed, offer, idle) = {
@@ -1151,13 +1198,9 @@ impl Engine {
             });
             let target = match poll.context {
                 Context::Edit => state.resolve(poll.place_id, place_name.as_deref(), pid),
-                // A solo playtest's server runs in its Studio's own process.
-                Context::Server => pid
-                    .and_then(|pid| {
-                        let edit = state.bridges.values().find(|b| b.context == Context::Edit && b.pid == Some(pid));
-                        edit.and_then(|b| b.target.clone())
-                    })
-                    .or_else(|| state.resolve(poll.place_id, place_name.as_deref(), pid)),
+                Context::Server | Context::Client => {
+                    state.target_of(&owners).or_else(|| state.resolve(poll.place_id, place_name.as_deref(), pid))
+                }
             };
             let before = state.bridges.get(&id);
             let reported = poll.idle.and_then(|idle| now.checked_sub(Duration::from_secs(idle)));
@@ -1230,14 +1273,12 @@ impl Engine {
     /// Keep a batch of Studio's Output under the target whose Studio printed it.
     pub(crate) fn report_output(&self, batch: OutputBatch, connection: Option<(u16, u16)>) {
         let pid = Self::connection_studio(connection);
+        let owners = owners(pid);
         let lines = {
             let mut guard = self.lock();
             let state = &mut *guard;
             let name = batch.place_name.filter(|name| batch.place_id == 0 && name.len() <= MAX_PLACE_NAME);
-            let by_process = pid.and_then(|pid| {
-                let edit = state.bridges.values().find(|b| b.context == Context::Edit && b.pid == Some(pid));
-                edit.and_then(|b| b.target.clone())
-            });
+            let by_process = state.target_of(&owners);
             let Some(id) = by_process.or_else(|| state.resolve(batch.place_id, name.as_deref(), pid)) else { return };
             // A Studio that prints is in use, such as one running a playtest.
             let now = Instant::now();
@@ -1389,6 +1430,12 @@ mod tests {
         assert_eq!(errors.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["oops"]);
         assert!(engine.output(&lane, page.next, Level::Output, 10).unwrap().lines.is_empty());
         assert_eq!(engine.output(&lobby, 0, Level::Output, 10).unwrap().lines.len(), 1);
+
+        // A multiplayer playtest and the bridge version show in the lane's status.
+        let rojo = json!({ "status": "Connected", "bridge": 3, "playtest": "multi", "players": 3 });
+        engine.report_bridge(1, Poll { rojo, ..poll(0, Some(&file), Context::Edit, 0) }, None);
+        let lane_status = engine.status(&lane).unwrap();
+        assert_eq!((lane_status.playtest, lane_status.bridge), (Some(Playtest::Multiplayer(3)), Some(3)));
     }
 
     #[test]
