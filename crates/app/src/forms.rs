@@ -1,0 +1,997 @@
+//! What floats over the window: forms that add or edit, a confirm before anything destructive,
+//! the command palette and the agent page's More menu. One overlay is open at a time
+//! (`Hangar::overlay`); Escape closes it and Enter submits (see `Hangar::on_key`), and a form's
+//! problem shows inline. The skill page's fields live here too, saving as the user types.
+
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use hangar_core::{Agent, Env, Key, Place, Secret, SkillKind, Sync, Workspace};
+
+use crate::theme::*;
+use crate::ui::*;
+use crate::view::{Hangar, Page, Section, TITLE_BAR, eid, menu_item, rule};
+
+pub enum Overlay {
+    Key(KeyForm),
+    Workspace(WorkspaceForm),
+    Place(PlaceForm),
+    Task(TaskForm),
+    Rename { agent: usize, title: Entity<InputState> },
+    Confirm(Confirm),
+    Palette(Palette),
+}
+
+/// Adds a key, or edits key `index`. Left empty on edit, the secret field keeps the old secret.
+pub struct KeyForm {
+    index: Option<usize>,
+    name: Entity<InputState>,
+    secret: Entity<InputState>,
+    owner: Entity<InputState>,
+    /// Days until the key expires, empty for never.
+    expires: Entity<InputState>,
+    /// What `expires` started as, so an untouched field keeps the exact expiry.
+    expires_was: String,
+    reach: Vec<u64>,
+}
+
+/// Adds a workspace, or edits workspace `index`.
+pub struct WorkspaceForm {
+    index: Option<usize>,
+    name: Entity<InputState>,
+    live: Entity<InputState>,
+    test: Entity<InputState>,
+}
+
+pub struct PlaceForm {
+    name: Entity<InputState>,
+    place_id: Entity<InputState>,
+    folder: Option<PathBuf>,
+}
+
+/// A new agent task: it waits, queued, until an agent connects and takes it.
+pub struct TaskForm {
+    title: Entity<InputState>,
+    goal: Entity<TextareaState>,
+    /// Index into the workspace's places.
+    place: usize,
+    role: Option<String>,
+    client: Client,
+}
+
+/// The MCP clients a task can be meant for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Client {
+    Codex,
+    ClaudeCode,
+    Other,
+}
+
+impl Client {
+    const ALL: [Client; 3] = [Client::Codex, Client::ClaudeCode, Client::Other];
+
+    fn label(self) -> &'static str {
+        match self {
+            Client::Codex => "Codex",
+            Client::ClaudeCode => "Claude Code",
+            Client::Other => "Other",
+        }
+    }
+}
+
+/// A destructive action waiting for the user to confirm it.
+#[derive(Clone, Copy)]
+pub enum Confirm {
+    RemoveKey(usize),
+    DeleteWorkspace(usize),
+    RemovePlace(usize),
+    RemoveAgent(usize),
+    DeleteSkill(usize),
+}
+
+pub struct Palette {
+    query: Entity<InputState>,
+    selected: usize,
+    _changes: Subscription,
+}
+
+/// Where a palette hit goes.
+#[derive(Clone, Copy)]
+enum Target {
+    Page(Page),
+    Workspace(usize),
+}
+
+struct Hit {
+    label: String,
+    kind: &'static str,
+    icon: &'static str,
+    target: Target,
+}
+
+/// The open skill page's fields; every edit saves into the skill.
+pub struct SkillEditor {
+    index: usize,
+    pub name: Entity<InputState>,
+    pub summary: Entity<InputState>,
+    pub role: Entity<InputState>,
+    pub body: Entity<TextareaState>,
+    _changes: Vec<Subscription>,
+}
+
+const PALETTE_HITS: usize = 12;
+
+fn input(
+    placeholder: &'static str,
+    value: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut Context<Hangar>,
+) -> Entity<InputState> {
+    let value = value.into();
+    cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(value))
+}
+
+/// A field's text, trimmed.
+fn text(state: &Entity<InputState>, cx: &App) -> String {
+    state.read(cx).value().trim().to_string()
+}
+
+/// An optional number field: empty is None, anything but a whole number is `problem`.
+fn number(state: &Entity<InputState>, problem: &'static str, cx: &App) -> Result<Option<u64>, &'static str> {
+    match text(state, cx) {
+        value if value.is_empty() => Ok(None),
+        value => value.parse().map(Some).map_err(|_| problem),
+    }
+}
+
+fn on_change<E>(this: &mut Hangar, _: Entity<E>, event: &InputEvent, cx: &mut Context<Hangar>) {
+    if matches!(event, InputEvent::Change) {
+        this.save_skill(cx);
+    }
+}
+
+impl Hangar {
+    /// Opens `overlay` and focuses `focus` (its first field), or the window for a confirm.
+    fn show(&mut self, overlay: Overlay, focus: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = Some(overlay);
+        self.overlay_seq += 1;
+        self.form_error = None;
+        self.menu_open = false;
+        self.agent_menu = false;
+        window.focus(&focus.unwrap_or_else(|| self.focus.clone()), cx);
+        cx.notify();
+    }
+
+    pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = None;
+        self.form_error = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub fn open_key(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let key = index.and_then(|i| self.account.keys.get(i));
+        let expires_was =
+            key.and_then(|k| k.days_left(SystemTime::now())).map(|days| days.to_string()).unwrap_or_default();
+        let (name, owner, reach) = key.map_or((String::new(), "You".into(), Vec::new()), |k| {
+            (k.name.clone(), k.owner.clone(), k.universes.clone())
+        });
+        let hint = if index.is_some() {
+            "Secret set. Paste a new one to replace it"
+        } else {
+            "Paste the key from Creator Hub"
+        };
+        let form = KeyForm {
+            index,
+            name: input("Main key", name, window, cx),
+            secret: cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(hint)),
+            owner: input("You, or a group", owner, window, cx),
+            expires: input("Never", expires_was.clone(), window, cx),
+            expires_was,
+            reach,
+        };
+        let focus = form.name.focus_handle(cx);
+        self.show(Overlay::Key(form), Some(focus), window, cx);
+    }
+
+    pub fn open_workspace(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = index.and_then(|i| self.account.workspaces.get(i));
+        let name = workspace.map(|w| w.name.clone()).unwrap_or_default();
+        let id = |env| workspace.and_then(|w| w.experience(env)).map(|e| e.universe_id.to_string()).unwrap_or_default();
+        let (live, test) = (id(Env::Live), id(Env::Test));
+        let form = WorkspaceForm {
+            index,
+            name: input("MyGame", name, window, cx),
+            live: input("Optional", live, window, cx),
+            test: input("Optional", test, window, cx),
+        };
+        let focus = form.name.focus_handle(cx);
+        self.show(Overlay::Workspace(form), Some(focus), window, cx);
+    }
+
+    pub fn open_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let form =
+            PlaceForm { name: input("Lobby", "", window, cx), place_id: input("123456", "", window, cx), folder: None };
+        let focus = form.name.focus_handle(cx);
+        self.show(Overlay::Place(form), Some(focus), window, cx);
+    }
+
+    pub fn open_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let goal = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder("What should the agent do, and how will it know it's done?")
+        });
+        let form = TaskForm {
+            title: input("Fix the shop purchase", "", window, cx),
+            goal,
+            place: 0,
+            role: None,
+            client: Client::Codex,
+        };
+        let focus = form.title.focus_handle(cx);
+        self.show(Overlay::Task(form), Some(focus), window, cx);
+    }
+
+    pub fn open_rename(&mut self, agent: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.workspace().agents.get(agent).map(|a| a.title.clone()).unwrap_or_default();
+        let title = input("Title", current, window, cx);
+        let focus = title.focus_handle(cx);
+        self.show(Overlay::Rename { agent, title }, Some(focus), window, cx);
+    }
+
+    pub fn confirm(&mut self, confirm: Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(Overlay::Confirm(confirm), None, window, cx);
+    }
+
+    pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = input("Search pages, agents, keys, skills and places", "", window, cx);
+        let changes = cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                if let Some(Overlay::Palette(palette)) = &mut this.overlay {
+                    palette.selected = 0;
+                }
+                cx.notify();
+            }
+        });
+        let focus = query.focus_handle(cx);
+        self.show(Overlay::Palette(Palette { query, selected: 0, _changes: changes }), Some(focus), window, cx);
+    }
+
+    /// Moves the palette's selection by `step`, wrapping around.
+    pub fn palette_step(&mut self, step: isize, cx: &mut Context<Self>) {
+        let Some(Overlay::Palette(palette)) = &self.overlay else { return };
+        let count = self.hits(&text(&palette.query, cx)).len();
+        if let Some(Overlay::Palette(palette)) = &mut self.overlay
+            && count > 0
+        {
+            palette.selected = (palette.selected as isize + step).rem_euclid(count as isize) as usize;
+            cx.notify();
+        }
+    }
+
+    /// Whether the focused field takes Enter as a new line.
+    pub fn typing_lines(&self, window: &Window, cx: &App) -> bool {
+        matches!(&self.overlay, Some(Overlay::Task(form)) if form.goal.focus_handle(cx).is_focused(window))
+    }
+
+    /// Submits the open overlay: it closes once its change is made, or stays open with the problem.
+    pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(overlay) = self.overlay.take() else { return };
+        match self.apply(&overlay, cx) {
+            Ok(()) => self.close_overlay(window, cx),
+            Err(problem) => {
+                self.overlay = Some(overlay);
+                self.form_error = Some(problem);
+                cx.notify();
+            }
+        }
+    }
+
+    fn apply(&mut self, overlay: &Overlay, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        match overlay {
+            Overlay::Key(form) => self.apply_key(form, cx),
+            Overlay::Workspace(form) => {
+                let name = text(&form.name, cx);
+                if name.is_empty() {
+                    return Err("Give the workspace a name.");
+                }
+                let live = number(&form.live, "Universe IDs are numbers.", cx)?;
+                let test = number(&form.test, "Universe IDs are numbers.", cx)?;
+                match form.index.and_then(|i| self.account.workspaces.get_mut(i)) {
+                    Some(workspace) => {
+                        workspace.name = name;
+                        workspace.set_experience(Env::Live, live);
+                        workspace.set_experience(Env::Test, test);
+                    }
+                    None => {
+                        self.account.workspaces.push(Workspace::new(name, live, test));
+                        self.switch_workspace(self.account.workspaces.len() - 1, cx);
+                    }
+                }
+                Ok(())
+            }
+            Overlay::Place(form) => {
+                let name = text(&form.name, cx);
+                if name.is_empty() {
+                    return Err("Give the place a name.");
+                }
+                let Some(place_id) = number(&form.place_id, "The place ID is a number.", cx)? else {
+                    return Err("Enter the place ID.");
+                };
+                let Some(folder) = form.folder.clone() else { return Err("Pick the project folder.") };
+                let places = &mut self.workspace_mut().places;
+                if places.iter().any(|p| p.name == name) {
+                    return Err("A place with this name exists.");
+                }
+                places.push(Place { name, place_id, folder, sync: Sync::Off, lanes: 0 });
+                Ok(())
+            }
+            Overlay::Task(form) => {
+                let title = text(&form.title, cx);
+                if title.is_empty() {
+                    return Err("Give the task a title.");
+                }
+                let goal = form.goal.read(cx).value().trim().to_string();
+                let workspace = self.workspace();
+                let Some(place) = workspace.places.get(form.place) else {
+                    return Err("Add a place to this workspace first.");
+                };
+                let skills = workspace.skills_for(form.role.as_deref());
+                let agent = Agent::queued(
+                    title,
+                    goal,
+                    place.name.clone(),
+                    form.client.label().into(),
+                    skills,
+                    SystemTime::now(),
+                );
+                let agents = &mut self.workspace_mut().agents;
+                agents.push(agent);
+                let index = agents.len() - 1;
+                self.go(Page::Agent(index), cx);
+                self.mark_fresh(index, 0);
+                Ok(())
+            }
+            Overlay::Rename { agent, title } => {
+                let title = text(title, cx);
+                if title.is_empty() {
+                    return Err("Give the agent a title.");
+                }
+                if let Some(agent) = self.workspace_mut().agents.get_mut(*agent) {
+                    agent.title = title;
+                }
+                Ok(())
+            }
+            Overlay::Confirm(confirm) => {
+                self.confirmed(*confirm, cx);
+                Ok(())
+            }
+            Overlay::Palette(palette) => {
+                let hits = self.hits(&text(&palette.query, cx));
+                if let Some(hit) = hits.get(palette.selected) {
+                    self.go_to(hit.target, cx);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_key(&mut self, form: &KeyForm, cx: &App) -> Result<(), &'static str> {
+        let name = text(&form.name, cx);
+        let secret = text(&form.secret, cx);
+        let owner = text(&form.owner, cx);
+        let days = text(&form.expires, cx);
+        if name.is_empty() {
+            return Err("Give the key a name.");
+        }
+        if form.index.is_none() && secret.is_empty() {
+            return Err("Paste the key's secret.");
+        }
+        // None keeps the expiry as it is; Some(None) is a key that never expires.
+        let expires = match days.as_str() {
+            days if form.index.is_some() && days == form.expires_was => None,
+            "" => Some(None),
+            days => match days.parse::<u64>() {
+                Ok(days) if days > 0 => Some(Some(SystemTime::now() + Duration::from_secs(days * 86_400))),
+                _ => return Err("Expiry is a number of days, or empty for never."),
+            },
+        };
+        let owner = if owner.is_empty() { "You".into() } else { owner };
+        match form.index.and_then(|i| self.account.keys.get_mut(i)) {
+            Some(key) => {
+                key.name = name;
+                key.owner = owner;
+                key.universes = form.reach.clone();
+                if !secret.is_empty() {
+                    key.secret = Secret::new(secret);
+                }
+                if let Some(expires) = expires {
+                    key.expires = expires;
+                }
+            }
+            None => self.account.keys.push(Key {
+                name,
+                secret: Secret::new(secret),
+                owner,
+                universes: form.reach.clone(),
+                expires: expires.flatten(),
+                last_used: None,
+            }),
+        }
+        Ok(())
+    }
+
+    fn confirmed(&mut self, confirm: Confirm, cx: &mut Context<Self>) {
+        match confirm {
+            Confirm::RemoveKey(index) if index < self.account.keys.len() => {
+                self.account.keys.remove(index);
+            }
+            Confirm::DeleteWorkspace(index) => {
+                if let Some(current) = self.account.remove_workspace(index, self.current) {
+                    self.switch_workspace(current, cx);
+                }
+            }
+            Confirm::RemovePlace(index) if index < self.workspace().places.len() => {
+                self.workspace_mut().places.remove(index);
+            }
+            Confirm::RemoveAgent(index) => {
+                if self.workspace_mut().remove_agent(index) {
+                    self.agent_removed(index);
+                }
+            }
+            Confirm::DeleteSkill(index) if index < self.workspace().skills.len() => {
+                self.workspace_mut().skills.remove(index);
+                self.go(Page::Skills, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn go_to(&mut self, target: Target, cx: &mut Context<Self>) {
+        match target {
+            Target::Page(page) => self.go(page, cx),
+            Target::Workspace(index) => self.switch_workspace(index, cx),
+        }
+    }
+
+    /// What the palette finds for `query`: pages, then this workspace's agents, skills and
+    /// places, then keys, workspaces and settings sections.
+    fn hits(&self, query: &str) -> Vec<Hit> {
+        let workspace = self.workspace();
+        let hit = |label: String, kind, icon, target| Hit { label, kind, icon, target };
+        let pages = [
+            ("Overview", "home", Page::Overview),
+            ("Inbox", "inbox", Page::Inbox),
+            ("Activity", "pulse", Page::Activity),
+            ("Keys", "key", Page::Keys),
+            ("Game", "gamepad", Page::Game),
+            ("Places", "cube", Page::Places),
+            ("Studio", "window", Page::Studio),
+            ("Rules", "shield", Page::Rules),
+            ("Skills", "book", Page::Skills),
+        ];
+        let mut all: Vec<Hit> =
+            pages.into_iter().map(|(label, icon, page)| hit(label.into(), "Page", icon, Target::Page(page))).collect();
+        all.extend(
+            workspace
+                .agents
+                .iter()
+                .enumerate()
+                .map(|(i, a)| hit(a.title.clone(), "Agent", "bot", Target::Page(Page::Agent(i)))),
+        );
+        all.extend(
+            workspace
+                .skills
+                .iter()
+                .enumerate()
+                .map(|(i, s)| hit(s.name.clone(), "Skill", "book", Target::Page(Page::Skill(i)))),
+        );
+        all.extend(workspace.places.iter().map(|p| hit(p.name.clone(), "Place", "cube", Target::Page(Page::Places))));
+        all.extend(self.account.keys.iter().map(|k| hit(k.name.clone(), "Key", "key", Target::Page(Page::Keys))));
+        all.extend(
+            self.account
+                .workspaces
+                .iter()
+                .enumerate()
+                .map(|(i, w)| hit(w.name.clone(), "Workspace", "gamepad", Target::Workspace(i))),
+        );
+        all.extend(Section::ALL.map(|s| hit(s.label().into(), "Settings", s.icon(), Target::Page(Page::Settings(s)))));
+        let query = query.to_lowercase();
+        all.retain(|h| h.label.to_lowercase().contains(&query));
+        all.truncate(PALETTE_HITS);
+        all
+    }
+
+    /// Builds the skill page's fields when it opens, and drops them once it closes.
+    pub fn sync_skill_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = match self.page {
+            Page::Skill(index) if index < self.workspace().skills.len() => index,
+            _ => {
+                self.skill_editor = None;
+                return;
+            }
+        };
+        if self.skill_editor.as_ref().is_some_and(|editor| editor.index == index) {
+            return;
+        }
+        let skill = &self.workspace().skills[index];
+        let (name, summary, body) = (skill.name.clone(), skill.summary.clone(), skill.body.clone());
+        let role = match &skill.kind {
+            SkillKind::Role(role) => role.clone(),
+            SkillKind::General => String::new(),
+        };
+        let name = input("Skill name", name, window, cx);
+        let summary = input("One line on what it covers", summary, window, cx);
+        let role = input("UI, Data, Building, ...", role, window, cx);
+        let body =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("The instructions agents get").default_value(body));
+        let changes = vec![
+            cx.subscribe(&name, on_change),
+            cx.subscribe(&summary, on_change),
+            cx.subscribe(&role, on_change),
+            cx.subscribe(&body, on_change),
+        ];
+        self.skill_editor = Some(SkillEditor { index, name, summary, role, body, _changes: changes });
+    }
+
+    /// Copies the skill page's fields into the skill.
+    fn save_skill(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &self.skill_editor else { return };
+        let index = editor.index;
+        let name = text(&editor.name, cx);
+        let summary = text(&editor.summary, cx);
+        let role = text(&editor.role, cx);
+        let body = editor.body.read(cx).value().to_string();
+        if let Some(skill) = self.workspace_mut().skills.get_mut(index) {
+            skill.name = name;
+            skill.summary = summary;
+            skill.body = body;
+            if let SkillKind::Role(current) = &mut skill.kind {
+                *current = role;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Makes skill `index` general, or a role skill for the role in its field.
+    pub fn set_skill_kind(&mut self, index: usize, general: bool, cx: &mut Context<Self>) {
+        let role = self.skill_editor.as_ref().map(|e| text(&e.role, cx)).unwrap_or_default();
+        if let Some(skill) = self.workspace_mut().skills.get_mut(index) {
+            skill.kind = if general { SkillKind::General } else { SkillKind::Role(role) };
+        }
+        cx.notify();
+    }
+
+    /// A floating panel over a scrim; clicking the scrim closes it. It drops in each time it opens.
+    fn floating(&self, width: f32, panel: Div, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(110.))
+            .child(
+                div()
+                    .id("scrim")
+                    .absolute()
+                    .inset_0()
+                    .bg(Hsla::from(rgb(c().frame)).opacity(0.6))
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.close_overlay(window, cx)),
+                    ),
+            )
+            .child(
+                panel
+                    .id("floating")
+                    .relative()
+                    .w(px(width))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(c().edge))
+                    .bg(rgb(c().pop))
+                    .shadow_lg()
+                    .occlude()
+                    .with_animation(eid("floating-in", self.overlay_seq), ease(160), |el, t| {
+                        el.opacity(t).top(px(-6. * (1. - t)))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// A dialog: a title, the body, any problem with what was entered, then Cancel and `submit`.
+    fn dialog(
+        &self,
+        title: impl Into<SharedString>,
+        body: impl IntoElement,
+        submit: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let panel = div()
+            .child(
+                div()
+                    .px(px(20.))
+                    .pt(px(18.))
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(c().title))
+                    .child(title.into()),
+            )
+            .child(div().flex().flex_col().gap(px(14.)).px(px(20.)).pt(px(14.)).pb(px(18.)).child(body))
+            .when_some(self.form_error, |d, problem| {
+                d.child(div().px(px(20.)).pb(px(14.)).text_size(TEXT_SM).text_color(rgb(c().red)).child(problem))
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .px(px(20.))
+                    .py(px(12.))
+                    .border_t_1()
+                    .border_color(rgb(c().border_2))
+                    .child(
+                        pill("dialog-cancel", "Cancel", Pill::Outline, None)
+                            .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
+                    )
+                    .child(
+                        pill("dialog-submit", submit, Pill::Primary, None)
+                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                    ),
+            );
+        self.floating(460., panel, cx)
+    }
+
+    pub fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let overlay = self.overlay.as_ref()?;
+        Some(match overlay {
+            Overlay::Key(form) => {
+                let (title, submit) = if form.index.is_some() { ("Edit key", "Save") } else { ("Add key", "Add key") };
+                self.dialog(title, self.key_body(form, cx), submit, cx)
+            }
+            Overlay::Workspace(form) => {
+                let (title, submit) =
+                    if form.index.is_some() { ("Edit game", "Save") } else { ("New workspace", "Create") };
+                let body = div().flex().flex_col().gap(px(14.)).child(labeled("Name", field(&form.name))).child(
+                    div()
+                        .flex()
+                        .gap(px(12.))
+                        .child(labeled("Live universe ID", field(&form.live)).flex_1())
+                        .child(labeled("Test universe ID", field(&form.test)).flex_1()),
+                );
+                self.dialog(title, body, submit, cx)
+            }
+            Overlay::Place(form) => {
+                let folder = form.folder.as_ref().map(|f| f.display().to_string());
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .child(labeled("Name", field(&form.name)).flex_1())
+                            .child(labeled("Place ID", field(&form.place_id)).w(px(150.))),
+                    )
+                    .child(labeled(
+                        "Project folder",
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(match folder {
+                                Some(folder) => mono(folder).flex_1().min_w_0().truncate(),
+                                None => muted("None picked").flex_1(),
+                            })
+                            .child(
+                                pill("pick-folder", "Choose", Pill::Outline, Some("folder"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))),
+                            ),
+                    ));
+                self.dialog("Add place", body, "Add place", cx)
+            }
+            Overlay::Task(form) => self.dialog("New agent task", self.task_body(form, cx), "Create task", cx),
+            Overlay::Rename { title, .. } => self.dialog("Rename", labeled("Title", field(title)), "Save", cx),
+            Overlay::Confirm(confirm) => {
+                let (title, message, submit) = self.confirm_text(*confirm);
+                self.dialog(title, muted(message).line_height(px(20.)), submit, cx)
+            }
+            Overlay::Palette(palette) => self.palette(palette, cx),
+        })
+    }
+
+    fn key_body(&self, form: &KeyForm, cx: &mut Context<Self>) -> Div {
+        let mut reach = Vec::new();
+        for (index, workspace) in self.account.workspaces.iter().enumerate() {
+            for experience in &workspace.experiences {
+                let universe = experience.universe_id;
+                let on = form.reach.contains(&universe);
+                let id = index * 2 + usize::from(experience.env == Env::Test);
+                reach.push(
+                    card_row()
+                        .id(eid("reach", id))
+                        .py(px(8.))
+                        .min_h(px(36.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(c().hover)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(Overlay::Key(form)) = &mut this.overlay {
+                                match form.reach.iter().position(|u| *u == universe) {
+                                    Some(at) => _ = form.reach.remove(at),
+                                    None => form.reach.push(universe),
+                                }
+                                cx.notify();
+                            }
+                        }))
+                        .child(check(on))
+                        .child(format!("{} {}", workspace.name, experience.env.label().to_lowercase()))
+                        .child(div().flex_1())
+                        .child(mono(universe.to_string()).text_color(rgb(c().muted)))
+                        .into_any_element(),
+                );
+            }
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(labeled("Name", field(&form.name)))
+            .child(labeled("Secret", field(&form.secret)))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .child(labeled("Owner", field(&form.owner)).flex_1())
+                    .child(labeled("Expires in days", field(&form.expires)).w(px(150.))),
+            )
+            .child(labeled(
+                "Reaches",
+                if reach.is_empty() {
+                    muted("No experiences yet. Add universe IDs to a game first.")
+                } else {
+                    card(reach)
+                },
+            ))
+    }
+
+    fn task_body(&self, form: &TaskForm, cx: &mut Context<Self>) -> Div {
+        let workspace = self.workspace();
+        let mut places = segments().flex_wrap();
+        for (index, place) in workspace.places.iter().enumerate() {
+            places = places.child(segment(eid("task-place", index), place.name.clone(), form.place == index).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(Overlay::Task(form)) = &mut this.overlay {
+                        form.place = index;
+                        cx.notify();
+                    }
+                }),
+            ));
+        }
+        let mut roles = segments().flex_wrap();
+        let options = std::iter::once(None).chain(workspace.roles().into_iter().map(Some));
+        for (index, role) in options.enumerate() {
+            let on = form.role == role;
+            let label = role.clone().unwrap_or_else(|| "None".into());
+            roles = roles.child(segment(eid("task-role", index), label, on).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    if let Some(Overlay::Task(form)) = &mut this.overlay {
+                        form.role = role.clone();
+                        cx.notify();
+                    }
+                },
+            )));
+        }
+        let mut clients = segments();
+        for (index, client) in Client::ALL.into_iter().enumerate() {
+            clients =
+                clients.child(segment(eid("task-client", index), client.label(), form.client == client).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(Overlay::Task(form)) = &mut this.overlay {
+                            form.client = client;
+                            cx.notify();
+                        }
+                    }),
+                ));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(labeled("Title", field(&form.title)))
+            .child(labeled("Goal", text_area(&form.goal, 110.)))
+            .child(labeled(
+                "Place",
+                if workspace.places.is_empty() {
+                    muted("No places yet.").into_any_element()
+                } else {
+                    div().flex().child(places).into_any_element()
+                },
+            ))
+            .child(labeled("Role", div().flex().child(roles)))
+            .child(labeled("Client", div().flex().child(clients)))
+    }
+
+    fn confirm_text(&self, confirm: Confirm) -> (&'static str, String, &'static str) {
+        let workspace = self.workspace();
+        let name = |name: Option<&String>| name.cloned().unwrap_or_default();
+        match confirm {
+            Confirm::RemoveKey(i) => (
+                "Remove key",
+                format!(
+                    "{} leaves Hangar. Games it reached need another key for keyed actions.",
+                    name(self.account.keys.get(i).map(|k| &k.name))
+                ),
+                "Remove",
+            ),
+            Confirm::DeleteWorkspace(i) => (
+                "Delete workspace",
+                format!(
+                    "{} leaves Hangar with its places, rules, skills and agents. Nothing changes on Roblox.",
+                    name(self.account.workspaces.get(i).map(|w| &w.name))
+                ),
+                "Delete",
+            ),
+            Confirm::RemovePlace(i) => (
+                "Remove place",
+                format!(
+                    "{} stops syncing and leaves this workspace. Its files stay where they are.",
+                    name(workspace.places.get(i).map(|p| &p.name))
+                ),
+                "Remove",
+            ),
+            Confirm::RemoveAgent(i) => (
+                "Remove agent",
+                format!("{} and its activity leave this workspace.", name(workspace.agents.get(i).map(|a| &a.title))),
+                "Remove",
+            ),
+            Confirm::DeleteSkill(i) => (
+                "Delete skill",
+                format!("Agents stop getting {}.", name(workspace.skills.get(i).map(|s| &s.name))),
+                "Delete",
+            ),
+        }
+    }
+
+    /// Asks Windows for the new place's project folder.
+    fn pick_folder(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Use folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = picked.await
+                && let Some(folder) = paths.pop()
+            {
+                this.update(cx, |this, cx| {
+                    if let Some(Overlay::Place(form)) = &mut this.overlay {
+                        form.folder = Some(folder);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn palette(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let hits = self.hits(&text(&palette.query, cx));
+        let mut list = div().flex().flex_col().p(px(4.));
+        if hits.is_empty() {
+            list = list.child(muted("No matches").px(px(10.)).py(px(8.)));
+        }
+        for (index, hit) in hits.into_iter().enumerate() {
+            let target = hit.target;
+            list = list.child(
+                div()
+                    .id(eid("hit", index))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(34.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(index == palette.selected, |d| d.bg(rgb(c().input)))
+                    .hover(|s| s.bg(rgb(c().input)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.go_to(target, cx);
+                        this.close_overlay(window, cx);
+                    }))
+                    .child(icon(hit.icon, 16., c().muted))
+                    .child(div().flex_1().min_w_0().truncate().text_color(rgb(c().text)).child(hit.label))
+                    .child(div().text_size(TEXT_SM).text_color(rgb(c().faint)).child(hit.kind)),
+            );
+        }
+        let panel = div()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(14.))
+                    .h(px(48.))
+                    .border_b_1()
+                    .border_color(rgb(c().border_2))
+                    .child(icon("search", 16., c().muted))
+                    .child(Input::new(&palette.query).appearance(false).text_size(px(14.))),
+            )
+            .child(list);
+        self.floating(560., panel, cx)
+    }
+
+    /// The agent page's More menu, under its dots button.
+    pub fn render_agent_menu(&self, agent: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let removable = self.workspace().agents.get(agent)?.removable();
+        let close = cx.listener(|this, _, _, cx| {
+            this.agent_menu = false;
+            cx.notify();
+        });
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    div().id("agent-menu-scrim").absolute().inset_0().occlude().on_mouse_down(MouseButton::Left, close),
+                )
+                .child(
+                    div()
+                        .id("agent-menu")
+                        .absolute()
+                        .top(px(TITLE_BAR + 40.))
+                        .right(px(138.))
+                        .w(px(190.))
+                        .p(px(4.))
+                        .flex()
+                        .flex_col()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(c().edge))
+                        .bg(rgb(c().pop))
+                        .shadow_lg()
+                        .occlude()
+                        .child(
+                            menu_item("agent-rename")
+                                .on_click(cx.listener(move |this, _, window, cx| this.open_rename(agent, window, cx)))
+                                .child(icon("pencil", 14., c().muted))
+                                .child("Rename"),
+                        )
+                        .child(
+                            menu_item("agent-copy-goal")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(a) = this.workspace().agents.get(agent) {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(a.goal.clone()));
+                                    }
+                                    this.agent_menu = false;
+                                    cx.notify();
+                                }))
+                                .child(icon("copy", 14., c().muted))
+                                .child("Copy goal"),
+                        )
+                        .when(removable, |d| {
+                            d.child(rule()).child(
+                                menu_item("agent-remove")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.confirm(Confirm::RemoveAgent(agent), window, cx)
+                                    }))
+                                    .child(icon("trash", 14., c().muted))
+                                    .child("Remove"),
+                            )
+                        })
+                        .with_animation(eid("agent-menu-in", self.overlay_seq), ease(160), |el, t| {
+                            el.opacity(t).top(px(TITLE_BAR + 40. - 6. * (1. - t)))
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+}

@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -28,6 +29,10 @@ pub fn icon(name: &'static str, size: f32, color: u32) -> Svg {
 /// Linear-style status circles: a ring while live, filled once finished.
 pub fn status_glyph(status: Status, size: f32) -> Div {
     let (color, filled, mark) = match status {
+        // Queued is an empty dashed ring: the task exists, no agent has it yet.
+        Status::Queued => {
+            return div().flex_shrink_0().size(px(size)).child(icon("status-queued", size, c().faint));
+        }
         // Running is a ring half filled; Waiting is solid with an alert mark, so it stands out.
         Status::Running => (c().yellow, false, "status-half"),
         Status::Waiting => (c().orange, true, "status-alert"),
@@ -47,6 +52,7 @@ pub fn status_glyph(status: Status, size: f32) -> Div {
 
 pub fn status_label(status: Status) -> &'static str {
     match status {
+        Status::Queued => "Waiting for an agent",
         Status::Running => "Running",
         Status::Waiting => "Waiting on you",
         Status::Done => "Done",
@@ -209,6 +215,59 @@ pub fn pill(
         .active(|s| s.opacity(0.75))
         .when_some(lead, |d, name| d.child(icon(name, 14., c().muted)))
         .child(label.into())
+}
+
+/// A pill that can't be clicked, dimmed; give it a tooltip saying why.
+pub fn disabled(pill: Stateful<Div>) -> Stateful<Div> {
+    pill.opacity(0.4).cursor_default()
+}
+
+/// A small square icon button for row actions, with a tooltip.
+pub fn icon_button(id: impl Into<ElementId>, name: &'static str, hint: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .p(px(5.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(c().input)))
+        .active(|s| s.bg(rgb(c().border_2)))
+        .tooltip(tip(hint))
+        .child(icon(name, 14., c().muted))
+}
+
+/// A checkbox square for picking several rows.
+pub fn check(on: bool) -> Div {
+    div()
+        .size(px(16.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .border(px(1.5))
+        .border_color(rgb(if on { c().title } else { c().faint }))
+        .when(on, |d| d.bg(rgb(c().title)).child(icon("check", 12., c().frame)))
+}
+
+/// A single-line text field in the palette: a thin border that lightens on focus.
+pub fn field(state: &Entity<InputState>) -> Input {
+    Input::new(state).bg(rgb(c().card)).text_size(TEXT_BASE).rounded(px(6.))
+}
+
+/// A multi-line text field, `height` tall.
+pub fn text_area(state: &Entity<TextareaState>, height: f32) -> Textarea {
+    Textarea::new(state).h(px(height)).bg(rgb(c().card)).text_size(TEXT_BASE).rounded(px(6.))
+}
+
+/// A muted label over a form control.
+pub fn labeled(label: &'static str, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(div().text_size(TEXT_SM).text_color(rgb(c().muted)).child(label))
+        .child(control)
 }
 
 /// A round icon button, optionally outlined (the compose button).

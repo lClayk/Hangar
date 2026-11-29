@@ -9,12 +9,36 @@ mod settings;
 
 pub use settings::{Choice, ExpiryWarning, IdleClose, Notify, Settings, Theme, Unanswered, data_dir};
 
+use std::fmt;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 /// Everything the signed-in user has: keys shared across games, and a workspace per game.
 pub struct Account {
     pub keys: Vec<Key>,
     pub workspaces: Vec<Workspace>,
+}
+
+impl Account {
+    /// Removes workspace `index` and returns where `current` points now. The last workspace stays:
+    /// returns None and changes nothing.
+    pub fn remove_workspace(&mut self, index: usize, current: usize) -> Option<usize> {
+        if self.workspaces.len() < 2 || index >= self.workspaces.len() {
+            return None;
+        }
+        self.workspaces.remove(index);
+        Some(after_removal(index, current).unwrap_or(index.min(self.workspaces.len() - 1)))
+    }
+}
+
+/// Where an index into a list points after the item at `removed` is taken out: None for the
+/// removed item itself, one less for items after it.
+pub fn after_removal(removed: usize, index: usize) -> Option<usize> {
+    match index.cmp(&removed) {
+        std::cmp::Ordering::Less => Some(index),
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Greater => Some(index - 1),
+    }
 }
 
 /// One game: everything Hangar manages for it.
@@ -53,8 +77,68 @@ impl Env {
 }
 
 impl Workspace {
+    /// A new game with default rules and nothing in it yet.
+    pub fn new(name: String, live: Option<u64>, test: Option<u64>) -> Workspace {
+        let mut workspace = Workspace {
+            name,
+            experiences: Vec::new(),
+            rules: Rules::default(),
+            places: Vec::new(),
+            skills: Vec::new(),
+            agents: Vec::new(),
+            studio_tools: StudioTools::Hangar,
+        };
+        workspace.set_experience(Env::Live, live);
+        workspace.set_experience(Env::Test, test);
+        workspace
+    }
+
     pub fn experience(&self, env: Env) -> Option<Experience> {
         self.experiences.iter().copied().find(|e| e.env == env)
+    }
+
+    /// Sets or clears the universe of the `env` experience.
+    pub fn set_experience(&mut self, env: Env, universe_id: Option<u64>) {
+        self.experiences.retain(|e| e.env != env);
+        if let Some(universe_id) = universe_id {
+            self.experiences.push(Experience { universe_id, env });
+            self.experiences.sort_by_key(|e| e.env != Env::Live);
+        }
+    }
+
+    /// Removes agent `index` if it is not working (see `Agent::removable`).
+    pub fn remove_agent(&mut self, index: usize) -> bool {
+        if !self.agents.get(index).is_some_and(Agent::removable) {
+            return false;
+        }
+        self.agents.remove(index);
+        true
+    }
+
+    /// The skills an agent in `role` gets: every general skill, and the role's own.
+    pub fn skills_for(&self, role: Option<&str>) -> Vec<String> {
+        self.skills
+            .iter()
+            .filter(|s| match &s.kind {
+                SkillKind::General => true,
+                SkillKind::Role(r) => Some(r.as_str()) == role,
+            })
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
+    /// The roles the game's role skills name, in order, each once.
+    pub fn roles(&self) -> Vec<String> {
+        let mut roles: Vec<String> = Vec::new();
+        for skill in &self.skills {
+            if let SkillKind::Role(role) = &skill.kind
+                && !role.is_empty()
+                && !roles.contains(role)
+            {
+                roles.push(role.clone());
+            }
+        }
+        roles
     }
 
     /// Whether `key` reaches any of this game's experiences.
@@ -138,9 +222,23 @@ impl Rules {
 pub struct Place {
     pub name: String,
     pub place_id: u64,
+    /// The project folder the place syncs from.
+    pub folder: PathBuf,
     pub sync: Sync,
     /// Extra copies of the place agents work in side by side, each with its own Studio.
     pub lanes: u8,
+}
+
+impl Place {
+    pub const MAX_LANES: u8 = 8;
+
+    /// Starts serving a place that is off, or stops one that serves.
+    pub fn toggle_sync(&mut self) {
+        self.sync = match self.sync {
+            Sync::Off => Sync::Serving,
+            Sync::Serving | Sync::Connected => Sync::Off,
+        };
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -152,10 +250,25 @@ pub enum Sync {
 }
 
 /// Which MCP gives agents their Studio tools. Hangar's own replaces outside ones as it covers them.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StudioTools {
     Hangar,
-    External(String),
+    /// The Studio MCP built into Roblox Studio.
+    StudioMcp,
+    /// The community robloxstudio-mcp.
+    Community,
+}
+
+impl StudioTools {
+    pub const ALL: [StudioTools; 3] = [StudioTools::Hangar, StudioTools::StudioMcp, StudioTools::Community];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StudioTools::Hangar => "Hangar",
+            StudioTools::StudioMcp => "Roblox Studio MCP",
+            StudioTools::Community => "robloxstudio-mcp",
+        }
+    }
 }
 
 /// What agents do with Open Cloud. Each game sets a rule per action and environment.
@@ -208,12 +321,35 @@ impl Rule {
 /// used for is decided by each game's rules, and what it can do at all by its scopes on Roblox.
 pub struct Key {
     pub name: String,
+    pub secret: Secret,
     /// Who the key belongs to on Roblox: "You", or a group.
     pub owner: String,
     /// The universes the key reaches.
     pub universes: Vec<u64>,
     pub expires: Option<SystemTime>,
     pub last_used: Option<SystemTime>,
+}
+
+/// A key's secret. It never prints (Debug is redacted, there is no Display), is never
+/// serialized, and is never shown in the window or given to an agent.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(secret: String) -> Secret {
+        Secret(secret)
+    }
+
+    /// The secret itself, only for the Open Cloud request that uses it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(redacted)")
+    }
 }
 
 impl Key {
@@ -227,6 +363,8 @@ pub struct Skill {
     pub name: String,
     pub summary: String,
     pub kind: SkillKind,
+    /// The instructions agents get.
+    pub body: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -245,7 +383,7 @@ pub struct Agent {
     pub goal: String,
     pub place: String,
     pub lane: u8,
-    pub studio_hidden: bool,
+    pub studio: Studio,
     pub skills: Vec<String>,
     pub phase: Phase,
     pub events: Vec<Event>,
@@ -253,6 +391,24 @@ pub struct Agent {
     pub session_allows: Vec<(Action, Env)>,
     /// Studio's Output from the agent's lane, oldest first.
     pub output: Vec<OutputLine>,
+}
+
+/// The agent's own Studio window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Studio {
+    Shown,
+    Hidden,
+    Closed,
+}
+
+impl Studio {
+    /// Show or hide; a closed Studio opens shown.
+    pub fn toggled(self) -> Studio {
+        match self {
+            Studio::Shown => Studio::Hidden,
+            Studio::Hidden | Studio::Closed => Studio::Shown,
+        }
+    }
 }
 
 pub struct OutputLine {
@@ -271,6 +427,8 @@ pub enum Level {
 /// Where the session is, apart from approvals, which make it Waiting (see `Agent::status`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
+    /// The user made the task; no agent has connected to take it yet.
+    Queued,
     Running,
     Done,
     Failed,
@@ -280,6 +438,7 @@ pub enum Phase {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
+    Queued,
     Running,
     Waiting,
     Done,
@@ -293,10 +452,22 @@ pub struct Event {
 }
 
 pub enum EventKind {
+    /// The user made the task.
+    Queued,
     Started,
-    ReadData { store: String, env: Env },
-    Changed { files: Vec<String>, added: u32, removed: u32 },
-    Playtest { players: u8, result: String },
+    ReadData {
+        store: String,
+        env: Env,
+    },
+    Changed {
+        files: Vec<String>,
+        added: u32,
+        removed: u32,
+    },
+    Playtest {
+        players: u8,
+        result: String,
+    },
     Approval(Approval),
     Ended,
 }
@@ -340,8 +511,43 @@ pub enum Outcome {
 }
 
 impl Agent {
+    /// A task the user made, waiting for an agent to connect and take it.
+    pub fn queued(
+        title: String,
+        goal: String,
+        place: String,
+        client: String,
+        skills: Vec<String>,
+        now: SystemTime,
+    ) -> Agent {
+        Agent {
+            client,
+            title,
+            goal,
+            place,
+            lane: 0,
+            studio: Studio::Closed,
+            skills,
+            phase: Phase::Queued,
+            events: vec![Event { at: now, kind: EventKind::Queued }],
+            session_allows: Vec::new(),
+            output: Vec::new(),
+        }
+    }
+
+    /// Whether an agent is working: running, or waiting on an approval.
+    pub fn live(&self) -> bool {
+        self.phase == Phase::Running
+    }
+
+    /// Only agents not working can be removed: queued, done, failed or ended.
+    pub fn removable(&self) -> bool {
+        !self.live()
+    }
+
     pub fn status(&self) -> Status {
         match self.phase {
+            Phase::Queued => Status::Queued,
             Phase::Running if self.pending().next().is_some() => Status::Waiting,
             Phase::Running => Status::Running,
             Phase::Done => Status::Done,
@@ -385,6 +591,7 @@ impl Agent {
             self.decide(event, Decision::Deny);
         }
         self.phase = Phase::Ended;
+        self.studio = Studio::Closed;
         self.session_allows.clear();
         self.events.push(Event { at: now, kind: EventKind::Ended });
     }
@@ -422,7 +629,7 @@ mod tests {
                 goal: String::new(),
                 place: "Lobby".into(),
                 lane: 1,
-                studio_hidden: true,
+                studio: Studio::Hidden,
                 skills: vec![],
                 phase: Phase::Running,
                 events: vec![],
@@ -434,7 +641,14 @@ mod tests {
     }
 
     fn key(universes: &[u64]) -> Key {
-        Key { name: "Main".into(), owner: "You".into(), universes: universes.to_vec(), expires: None, last_used: None }
+        Key {
+            name: "Main".into(),
+            secret: Secret::new("fake-secret".into()),
+            owner: "You".into(),
+            universes: universes.to_vec(),
+            expires: None,
+            last_used: None,
+        }
     }
 
     #[test]
@@ -465,5 +679,36 @@ mod tests {
         assert_eq!(game.agents[0].status(), Status::Ended);
         let EventKind::Approval(approval) = &game.agents[0].events[event].kind else { panic!() };
         assert_eq!(approval.state, ApprovalState::Denied);
+    }
+
+    #[test]
+    fn only_agents_not_working_are_removed() {
+        let now = SystemTime::now();
+        let mut game = game("First", 1, 2);
+        game.agents.push(Agent::queued("Next".into(), String::new(), "Lobby".into(), "Codex".into(), vec![], now));
+        assert_eq!(game.agents[1].status(), Status::Queued);
+        assert!(!game.remove_agent(0), "a running agent stays");
+        assert!(game.remove_agent(1));
+        game.agents[0].end(now);
+        assert!(game.remove_agent(0));
+        assert!(game.agents.is_empty());
+    }
+
+    #[test]
+    fn indexes_follow_a_removal() {
+        assert_eq!(after_removal(1, 0), Some(0));
+        assert_eq!(after_removal(1, 1), None);
+        assert_eq!(after_removal(1, 2), Some(1));
+
+        let mut account = Account { keys: vec![], workspaces: vec![game("A", 1, 2), game("B", 3, 4), game("C", 5, 6)] };
+        assert_eq!(account.remove_workspace(0, 2), Some(1), "the current workspace keeps pointing at C");
+        assert_eq!(account.remove_workspace(1, 1), Some(0), "removing the current one falls back to a neighbor");
+        assert_eq!(account.remove_workspace(0, 0), None, "the last workspace stays");
+        assert_eq!(account.workspaces[0].name, "B");
+    }
+
+    #[test]
+    fn secrets_never_print() {
+        assert_eq!(format!("{:?}", Secret::new("fake-secret".into())), "Secret(redacted)");
     }
 }

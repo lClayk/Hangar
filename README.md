@@ -13,13 +13,13 @@ Windows first, macOS later. Written in Rust with a native GPUI window.
 
 ## Status
 
-Early. The window and the model are in place and run on made-up demo workspaces. Next:
+Early. The window and the model are in place and run on made-up demo workspaces. Everything in the window works against them in memory: keys, workspaces, places, skills and agent tasks can be added, edited and removed, and Ctrl K searches all of it. Nothing but settings is saved yet. Next:
 
 1. Hangar's MCP server and a control API in the app, so real agents show up and ask for approvals.
 2. Places and Rojo sync, lanes, and hidden Studio windows (carried over from Rojo Manager).
 3. Open Cloud calls made with stored keys, an audit log, and expiry warnings.
 4. Accounts (Clerk) and opt-in analytics (PostHog).
-5. More settings, search and new workspaces.
+5. More settings.
 
 ## Building
 
@@ -32,5 +32,5 @@ Before pushing: `cargo fmt --all --check`, `cargo clippy --workspace --all-targe
 ## Layout
 
 - `crates/core` - the model: the account's keys, workspaces with their experiences and rules, agents and approvals. `settings.rs` holds app settings (appearance, agents, keys, notifications, privacy), saved to `%LOCALAPPDATA%\Hangar\settings.json`, or `HANGAR_DATA_DIR`. `demo.rs` holds the demo workspaces.
-- `crates/app` - `Hangar.exe`, the GPUI window: `view.rs` (title bar, account menu, sidebar), `pages.rs` (each page), `ui.rs` (shared pieces), `theme.rs` (the Obsidian and Graphite palettes).
+- `crates/app` - `Hangar.exe`, the GPUI window: `view.rs` (title bar, account menu, sidebar, shortcuts), `pages.rs` (each page), `forms.rs` (dialogs, the command palette, menus), `ui.rs` (shared pieces), `theme.rs` (the Obsidian and Graphite palettes).
 - `patches/` - GPUI's Windows backend with an idle fix, shared with Rojo Manager.

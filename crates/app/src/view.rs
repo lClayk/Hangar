@@ -5,8 +5,11 @@ use std::time::SystemTime;
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Account, Action, Decision, Env, Key, Rule, Settings, Status, StudioTools, Workspace};
+use hangar_core::{
+    Account, Action, Decision, Env, Key, Rule, Settings, Status, Studio, StudioTools, Workspace, after_removal,
+};
 
+use crate::forms::{Overlay, SkillEditor};
 use crate::pages;
 use crate::theme;
 use crate::theme::*;
@@ -21,6 +24,10 @@ pub enum Page {
     Studio,
     Rules,
     Skills,
+    /// One skill, edited in place.
+    Skill(usize),
+    /// The workspace's game: its name and experiences.
+    Game,
     /// The account's keys, shared by every workspace.
     Keys,
     Settings(Section),
@@ -91,7 +98,20 @@ pub struct Hangar {
     pub settings: Settings,
     /// Where Settings' Back returns to.
     back: Page,
-    menu_open: bool,
+    pub menu_open: bool,
+    /// The agent page's More menu.
+    pub agent_menu: bool,
+    /// The dialog or palette floating over the window.
+    pub overlay: Option<Overlay>,
+    /// Counts overlays and menus opening, so each drops in once.
+    pub overlay_seq: usize,
+    /// What is wrong with what the open form holds.
+    pub form_error: Option<&'static str>,
+    pub skill_editor: Option<SkillEditor>,
+    /// Signed out: the window shows only a way to sign back in.
+    signed_out: bool,
+    /// The setup line the user just copied, so its button says so.
+    pub copied: Option<&'static str>,
     /// The approval or session end the user just caused, as (agent, event), so it settles in
     /// with a short animation; cleared on navigation.
     pub fresh: Option<(usize, usize)>,
@@ -106,11 +126,13 @@ pub struct Hangar {
     unfolds: usize,
     /// Sidebar groups the user folded away.
     collapsed: Vec<Group>,
-    focus: FocusHandle,
+    pub focus: FocusHandle,
+    /// Hangar's shortcuts, seen before any focused input (see `on_key`).
+    _keys: Subscription,
 }
 
 const SIDEBAR: f32 = 242.;
-const TITLE_BAR: f32 = 40.;
+pub const TITLE_BAR: f32 = 40.;
 /// Space before the title bar's content, past the traffic lights on macOS.
 const TITLE_INSET: f32 = if cfg!(target_os = "macos") { 84. } else { 18. };
 const WORKSPACE_COLORS: [u32; 4] = [0x5e6ad2, 0x4cb782, 0xf2994a, 0x4ea7fc];
@@ -126,6 +148,12 @@ impl Hangar {
         theme::apply(settings.theme, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let this = cx.weak_entity();
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |this, cx| this.on_key(&event.keystroke, window, cx));
+            }
+        });
         Hangar {
             account: hangar_core::demo::account(SystemTime::now()),
             collapsed: Vec::new(),
@@ -140,17 +168,48 @@ impl Hangar {
             page: Page::Agent(0),
             output: Output::Open,
             menu_open: false,
+            agent_menu: false,
+            overlay: None,
+            overlay_seq: 0,
+            form_error: None,
+            skill_editor: None,
+            signed_out: false,
+            copied: None,
             back: Page::Overview,
             settings,
             focus,
+            _keys: keys,
         }
+    }
+
+    /// Hangar's keys. They are seen before the focused input, since inputs keep Enter and the
+    /// arrows to themselves; a key handled here goes no further.
+    fn on_key(&mut self, keys: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        let ctrl = keys.modifiers.control || keys.modifiers.platform;
+        let palette = matches!(self.overlay, Some(Overlay::Palette(_)));
+        match keys.key.as_str() {
+            "escape" if self.overlay.is_some() => self.close_overlay(window, cx),
+            "escape" if self.agent_menu || self.menu_open => {
+                self.agent_menu = false;
+                self.menu_open = false;
+                cx.notify();
+            }
+            "escape" if matches!(self.page, Page::Settings(_)) => self.go(self.back, cx),
+            "enter" if self.overlay.is_some() && (ctrl || !self.typing_lines(window, cx)) => self.submit(window, cx),
+            "up" if palette => self.palette_step(-1, cx),
+            "down" if palette => self.palette_step(1, cx),
+            "k" if ctrl && !self.signed_out => self.open_palette(window, cx),
+            "," if ctrl && !self.signed_out => self.go(Page::Settings(Section::Appearance), cx),
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 
     pub fn workspace(&self) -> &Workspace {
         &self.account.workspaces[self.current]
     }
 
-    fn workspace_mut(&mut self) -> &mut Workspace {
+    pub fn workspace_mut(&mut self) -> &mut Workspace {
         &mut self.account.workspaces[self.current]
     }
 
@@ -161,11 +220,13 @@ impl Hangar {
         self.page = page;
         self.fresh = None;
         self.flipped = None;
+        self.copied = None;
         self.menu_open = false;
+        self.agent_menu = false;
         cx.notify();
     }
 
-    fn switch_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub fn switch_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
         self.current = index;
         self.page = Page::Overview;
         self.fresh = None;
@@ -185,14 +246,24 @@ impl Hangar {
     pub fn end_session(&mut self, agent: usize, cx: &mut Context<Self>) {
         if let Some(a) = self.workspace_mut().agents.get_mut(agent) {
             a.end(SystemTime::now());
-            a.studio_hidden = true;
             let last = a.events.len() - 1;
             self.mark_fresh(agent, last);
         }
         cx.notify();
     }
 
-    fn mark_fresh(&mut self, agent: usize, event: usize) {
+    /// Points pages and `fresh` past agent `removed`, which was just taken out.
+    pub fn agent_removed(&mut self, removed: usize) {
+        let fix = |page: Page| match page {
+            Page::Agent(index) => after_removal(removed, index).map_or(Page::Overview, Page::Agent),
+            page => page,
+        };
+        self.page = fix(self.page);
+        self.back = fix(self.back);
+        self.fresh = self.fresh.and_then(|(agent, event)| after_removal(removed, agent).map(|agent| (agent, event)));
+    }
+
+    pub fn mark_fresh(&mut self, agent: usize, event: usize) {
         self.fresh = Some((agent, event));
         self.fresh_seq += 1;
     }
@@ -254,9 +325,16 @@ impl Hangar {
         }
     }
 
-    pub fn toggle_studio(&mut self, agent: usize, cx: &mut Context<Self>) {
+    pub fn set_studio(&mut self, agent: usize, studio: Studio, cx: &mut Context<Self>) {
         if let Some(agent) = self.workspace_mut().agents.get_mut(agent) {
-            agent.studio_hidden = !agent.studio_hidden;
+            agent.studio = studio;
+        }
+        cx.notify();
+    }
+
+    pub fn set_lanes(&mut self, place: usize, lanes: u8, cx: &mut Context<Self>) {
+        if let Some(place) = self.workspace_mut().places.get_mut(place) {
+            place.lanes = lanes;
         }
         cx.notify();
     }
@@ -393,8 +471,16 @@ impl Hangar {
                         .gap(px(4.))
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(round("search", "search", false).tooltip(tip("Search")))
-                        .child(round("compose", "compose", true).tooltip(tip("New agent task"))),
+                        .child(
+                            round("search", "search", false)
+                                .tooltip(tip("Search  Ctrl K"))
+                                .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
+                        )
+                        .child(
+                            round("compose", "compose", true)
+                                .tooltip(tip("New agent task"))
+                                .on_click(cx.listener(|this, _, window, cx| this.open_task(window, cx))),
+                        ),
                 ),
         )
     }
@@ -441,6 +527,10 @@ impl Hangar {
         let pending = workspace.pending().count();
         let mut agents = div().flex().flex_col();
         let hide_finished = self.settings.hide_finished;
+        if workspace.agents.is_empty() {
+            agents =
+                agents.child(div().h(px(30.)).flex().items_center().text_color(rgb(c().faint)).child("No agents yet"));
+        }
         for (index, agent) in workspace.agents.iter().enumerate() {
             if hide_finished
                 && matches!(agent.status(), Status::Done | Status::Ended)
@@ -499,6 +589,7 @@ impl Hangar {
 
     fn workspace_nav(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         vec![
+            self.nav("nav-game", icon("gamepad", 16., c().nav).into_any_element(), "Game", Page::Game, None, cx),
             self.nav("nav-places", icon("cube", 16., c().nav).into_any_element(), "Places", Page::Places, None, cx),
             self.nav("nav-studio", icon("window", 16., c().nav).into_any_element(), "Studio", Page::Studio, None, cx),
             self.nav("nav-rules", icon("shield", 16., c().nav).into_any_element(), "Rules", Page::Rules, None, cx),
@@ -516,7 +607,7 @@ impl Hangar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key: SharedString = key.into();
-        let on = self.page == page;
+        let on = self.page == page || (page == Page::Skills && matches!(self.page, Page::Skill(_)));
         let row = div()
             .id(key.clone())
             .flex()
@@ -541,12 +632,10 @@ impl Hangar {
         if on { row.into_any_element() } else { self.hover_fade(key, row, c().hover, cx) }
     }
 
-    /// A click handler that closes the account menu; its items that have no page yet use it.
-    fn close_menu(cx: &mut Context<Self>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-        cx.listener(|this, _, _, cx| {
-            this.menu_open = false;
-            cx.notify();
-        })
+    pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.signed_out = true;
+        self.menu_open = false;
+        cx.notify();
     }
 
     fn render_account_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -625,7 +714,7 @@ impl Hangar {
                     .child(workspaces)
                     .child(
                         menu_item("menu-new")
-                            .on_click(Self::close_menu(cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_workspace(None, window, cx)))
                             .child(icon("plus", 14., c().muted))
                             .child("New workspace"),
                     )
@@ -645,14 +734,18 @@ impl Hangar {
                     )
                     .child(
                         menu_item("menu-help")
-                            .on_click(Self::close_menu(cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.menu_open = false;
+                                cx.open_url("https://github.com/lClayk/Hangar/issues");
+                                cx.notify();
+                            }))
                             .child(icon("help", 14., c().muted))
                             .child("Help and feedback"),
                     )
                     .child(rule())
                     .child(
                         menu_item("menu-sign-out")
-                            .on_click(Self::close_menu(cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx)))
                             .child(icon("sign-out", 14., c().muted))
                             .child("Sign out"),
                     )
@@ -665,22 +758,19 @@ impl Hangar {
 }
 
 impl Render for Hangar {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.signed_out {
+            return self.render_signed_out(cx).into_any_element();
+        }
+        self.sync_skill_editor(window, cx);
         let now = SystemTime::now();
+        let agent_menu = match self.page {
+            Page::Agent(agent) if self.agent_menu => self.render_agent_menu(agent, cx),
+            _ => None,
+        };
         div()
             .id("root")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                let keys = &event.keystroke;
-                if keys.key == "escape" && this.menu_open {
-                    this.menu_open = false;
-                    cx.notify();
-                } else if keys.key == "escape" && matches!(this.page, Page::Settings(_)) {
-                    this.go(this.back, cx);
-                } else if keys.key == "," && (keys.modifiers.control || keys.modifiers.platform) {
-                    this.go(Page::Settings(Section::Appearance), cx);
-                }
-            }))
             .relative()
             .flex()
             .flex_col()
@@ -707,6 +797,44 @@ impl Render for Hangar {
                 ),
             )
             .when(self.menu_open, |d| d.child(self.render_account_menu(cx)))
+            .children(agent_menu)
+            .children(self.render_overlay(cx))
+            .into_any_element()
+    }
+}
+
+impl Hangar {
+    /// Signed out, the window holds only a way back in. Accounts (Clerk) replace this later.
+    fn render_signed_out(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("root")
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(c().frame))
+            .font_family(FONT)
+            .text_size(TEXT_BASE)
+            .text_color(rgb(c().text))
+            .child(TitleBar::new().h(px(TITLE_BAR)))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .pb(px(TITLE_BAR))
+                    .child(h1("Hangar"))
+                    .child(muted("You're signed out."))
+                    .child(div().mt(px(8.)).child(pill("sign-in", "Sign in", Pill::Primary, None).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.signed_out = false;
+                            cx.notify();
+                        }),
+                    ))),
+            )
     }
 }
 
@@ -748,7 +876,7 @@ enum Group {
     Agents,
 }
 
-fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {
+pub fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -763,6 +891,6 @@ fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {
         .active(|s| s.bg(rgb(c().border_2)))
 }
 
-fn rule() -> Div {
+pub fn rule() -> Div {
     div().my(px(4.)).h(px(1.)).bg(rgb(c().border_2))
 }

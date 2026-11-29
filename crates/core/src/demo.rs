@@ -1,5 +1,6 @@
 //! A made-up account the window shows until Hangar runs real agents and places.
 
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use crate::*;
@@ -17,7 +18,12 @@ fn line(at: SystemTime, level: Level, text: &str) -> OutputLine {
 }
 
 fn skill(name: &str, summary: &str, kind: SkillKind) -> Skill {
-    Skill { name: name.into(), summary: summary.into(), kind }
+    Skill { name: name.into(), summary: summary.into(), kind, body: format!("{summary}.") }
+}
+
+/// A place synced from a made-up project folder.
+fn place(name: &str, place_id: u64, sync: Sync, lanes: u8) -> Place {
+    Place { name: name.into(), place_id, folder: PathBuf::from(format!(r"C:\Games\{name}")), sync, lanes }
 }
 
 const MY_GAME_LIVE: u64 = 1_111_111;
@@ -31,6 +37,7 @@ pub fn account(now: SystemTime) -> Account {
     let keys = vec![
         Key {
             name: "Main key".into(),
+            secret: Secret::new("fake-main-key".into()),
             owner: "You".into(),
             universes: vec![MY_GAME_LIVE, MY_GAME_TEST, OBBY_LIVE],
             expires: Some(days(now, 12)),
@@ -38,6 +45,7 @@ pub fn account(now: SystemTime) -> Account {
         },
         Key {
             name: "Test automation".into(),
+            secret: Secret::new("fake-test-key".into()),
             owner: "You".into(),
             universes: vec![MY_GAME_TEST],
             expires: Some(days(now, 74)),
@@ -62,7 +70,7 @@ fn my_game(now: SystemTime) -> Workspace {
             .into(),
         place: "Lobby".into(),
         lane: 1,
-        studio_hidden: true,
+        studio: Studio::Hidden,
         skills: vec!["roblox-brain".into(), "UI".into(), "Data".into()],
         phase: Phase::Running,
         events: vec![
@@ -97,7 +105,7 @@ fn my_game(now: SystemTime) -> Workspace {
         goal: "Tighten the lobby HUD spacing on phones and make the play button the clear first action.".into(),
         place: "Lobby".into(),
         lane: 2,
-        studio_hidden: false,
+        studio: Studio::Shown,
         skills: vec!["roblox-brain".into(), "UI".into()],
         phase: Phase::Running,
         events: vec![
@@ -117,7 +125,7 @@ fn my_game(now: SystemTime) -> Workspace {
         goal: "Run the v3 inventory migration against the test universe and report any players it would break.".into(),
         place: "Arena".into(),
         lane: 0,
-        studio_hidden: true,
+        studio: Studio::Hidden,
         skills: vec!["roblox-brain".into(), "Data".into()],
         phase: Phase::Done,
         events: vec![
@@ -140,9 +148,9 @@ fn my_game(now: SystemTime) -> Workspace {
         experiences: experiences(MY_GAME_LIVE, MY_GAME_TEST),
         rules,
         places: vec![
-            Place { name: "Lobby".into(), place_id: 123456, sync: Sync::Connected, lanes: 2 },
-            Place { name: "Arena".into(), place_id: 234567, sync: Sync::Serving, lanes: 0 },
-            Place { name: "Tutorial".into(), place_id: 345678, sync: Sync::Off, lanes: 0 },
+            place("Lobby", 123456, Sync::Connected, 2),
+            place("Arena", 234567, Sync::Serving, 0),
+            place("Tutorial", 345678, Sync::Off, 0),
         ],
         skills: vec![
             skill("roblox-brain", "Roblox engine, Luau and Rojo basics every agent needs", SkillKind::General),
@@ -161,13 +169,13 @@ fn obby() -> Workspace {
         name: "Obby Rush".into(),
         experiences: experiences(OBBY_LIVE, OBBY_TEST),
         rules: Rules::default(),
-        places: vec![Place { name: "Main".into(), place_id: 456789, sync: Sync::Off, lanes: 0 }],
+        places: vec![place("Main", 456789, Sync::Off, 0)],
         skills: vec![skill(
             "roblox-brain",
             "Roblox engine, Luau and Rojo basics every agent needs",
             SkillKind::General,
         )],
         agents: vec![],
-        studio_tools: StudioTools::External("Roblox Studio MCP".into()),
+        studio_tools: StudioTools::StudioMcp,
     }
 }

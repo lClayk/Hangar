@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 
+use gpui_kit::component::input::CursorBlink;
 use gpui_kit::component::{Theme as ComponentTheme, ThemeMode};
 use gpui_kit::{App, Hsla, Pixels, px, rgb, rgba};
 use hangar_core::Theme;
@@ -118,9 +119,17 @@ pub fn apply(theme: Theme, cx: &mut App) {
     component.radius = px(6.);
     component.shadow = false;
     let hsla = |color: u32| -> Hsla { rgb(color).into() };
+    // Inputs draw their text in `foreground` and placeholders in `muted_foreground`; a thin
+    // border that lightens a shade on focus, never a glow ring.
+    component.focus_ring = false;
+    component.cursor_blink = CursorBlink::steady();
     let colors = &mut component.colors;
     colors.background = hsla(p.frame);
-    colors.foreground = hsla(p.muted);
+    colors.foreground = hsla(p.text);
+    colors.muted_foreground = hsla(p.faint);
+    colors.input = hsla(p.border_2);
+    colors.ring = hsla(p.edge);
+    colors.caret = hsla(p.title);
     colors.border = hsla(p.border);
     colors.title_bar = hsla(p.frame);
     colors.title_bar_border = hsla(p.frame);

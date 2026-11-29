@@ -1,6 +1,7 @@
 //! Hangar: one full-screen place to run a Roblox game's agents, places, Studio and Open Cloud keys.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod forms;
 mod pages;
 mod theme;
 mod ui;
@@ -63,6 +64,12 @@ icons![
     "lock",
     "info",
     "arrow-left",
+    "pencil",
+    "trash",
+    "folder",
+    "copy",
+    "gamepad",
+    "status-queued",
 ];
 
 /// Hangar's icons first, then the component library's own (window controls).
