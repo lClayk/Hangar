@@ -77,7 +77,6 @@ impl AssetSource for Assets {
 fn main() {
     gpui_kit::application().with_assets(Assets).run(|cx| {
         gpui_kit::init(cx);
-        theme::apply(cx);
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions { title: Some("Hangar".into()), ..TitleBar::title_bar_options() }),
             window_bounds: Some(WindowBounds::Maximized(Bounds::centered(None, size(px(1400.), px(860.)), cx))),

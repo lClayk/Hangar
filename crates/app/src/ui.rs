@@ -14,11 +14,11 @@ pub fn icon(name: &'static str, size: f32, color: u32) -> Svg {
 /// Linear-style status circles: a ring while live, filled once finished.
 pub fn status_glyph(status: Status, size: f32) -> Div {
     let (color, filled, mark) = match status {
-        Status::Running => (YELLOW, false, "status-half"),
-        Status::Waiting => (ORANGE, false, "status-pause"),
-        Status::Done => (VIOLET, true, "status-check"),
-        Status::Failed => (RED, true, "status-x"),
-        Status::Ended => (FAINT, true, "status-x"),
+        Status::Running => (c().yellow, false, "status-half"),
+        Status::Waiting => (c().orange, false, "status-pause"),
+        Status::Done => (c().violet, true, "status-check"),
+        Status::Failed => (c().red, true, "status-x"),
+        Status::Ended => (c().faint, true, "status-x"),
     };
     let scale = size / 16.;
     let shape = div().absolute().top(px(1.25 * scale)).left(px(1.25 * scale)).size(px(13.5 * scale)).rounded_full();
@@ -27,7 +27,7 @@ pub fn status_glyph(status: Status, size: f32) -> Div {
         .flex_shrink_0()
         .size(px(size))
         .child(if filled { shape.bg(rgb(color)) } else { shape.border(px(1.5)).border_color(rgb(color)) })
-        .child(icon(mark, size, if filled { PANEL } else { color }).absolute().top_0().left_0())
+        .child(icon(mark, size, if filled { c().panel } else { color }).absolute().top_0().left_0())
 }
 
 pub fn status_label(status: Status) -> &'static str {
@@ -40,12 +40,26 @@ pub fn status_label(status: Status) -> &'static str {
     }
 }
 
+/// A radio circle for picking one of a few rows.
+pub fn radio(on: bool) -> Div {
+    div()
+        .size(px(16.))
+        .flex_shrink_0()
+        .rounded_full()
+        .border(px(1.5))
+        .border_color(rgb(if on { c().title } else { c().faint }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(on, |d| d.child(div().size(px(6.)).rounded_full().bg(rgb(c().title))))
+}
+
 /// A small dot for a place's sync state.
 pub fn sync_dot(sync: Sync) -> Div {
     let color = match sync {
-        Sync::Off => FAINT,
-        Sync::Serving => YELLOW,
-        Sync::Connected => GREEN,
+        Sync::Off => c().faint,
+        Sync::Serving => c().yellow,
+        Sync::Connected => c().green,
     };
     div()
         .size(px(16.))
@@ -79,8 +93,8 @@ pub fn pill(
     lead: Option<&'static str>,
 ) -> Stateful<Div> {
     let (bg, hover, fg) = match kind {
-        Pill::Outline => (None, INPUT, TEXT),
-        Pill::Primary => (Some(TITLE), 0xffffff, FRAME),
+        Pill::Outline => (None, c().input, c().text),
+        Pill::Primary => (Some(c().title), c().text, c().frame),
     };
     div()
         .id(id)
@@ -97,10 +111,10 @@ pub fn pill(
         .cursor_pointer()
         .map(|d| match bg {
             Some(bg) => d.bg(rgb(bg)),
-            None => d.border_1().border_color(rgb(BORDER_2)),
+            None => d.border_1().border_color(rgb(c().border_2)),
         })
         .hover(move |s| s.bg(rgb(hover)))
-        .when_some(lead, |d, name| d.child(icon(name, 14., MUTED)))
+        .when_some(lead, |d, name| d.child(icon(name, 14., c().muted)))
         .child(label.into())
 }
 
@@ -115,16 +129,16 @@ pub fn round(id: impl Into<ElementId>, name: &'static str, outlined: bool) -> St
         .justify_center()
         .rounded_full()
         .cursor_pointer()
-        .when(outlined, |d| d.border_1().border_color(rgb(BORDER_2)))
-        .hover(|s| s.bg(rgb(INPUT)))
-        .child(icon(name, 16., NAV))
+        .when(outlined, |d| d.border_1().border_color(rgb(c().border_2)))
+        .hover(|s| s.bg(rgb(c().input)))
+        .child(icon(name, 16., c().nav))
 }
 
 /// A bordered card one shade lighter than the panel; rows are split by hairlines.
 pub fn card(rows: impl IntoIterator<Item = AnyElement>) -> Div {
-    let mut card = div().flex().flex_col().rounded(px(8.)).border_1().border_color(rgb(BORDER)).bg(rgb(CARD));
+    let mut card = div().flex().flex_col().rounded(px(8.)).border_1().border_color(rgb(c().border)).bg(rgb(c().card));
     for (index, row) in rows.into_iter().enumerate() {
-        card = card.child(div().when(index > 0, |d| d.border_t_1().border_color(rgb(BORDER))).child(row));
+        card = card.child(div().when(index > 0, |d| d.border_t_1().border_color(rgb(c().border))).child(row));
     }
     card
 }
@@ -136,7 +150,7 @@ pub fn card_row() -> Div {
 
 /// A page heading in the panel.
 pub fn h1(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(TITLE)).child(text.into())
+    div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(c().title)).child(text.into())
 }
 
 /// A section heading in the panel.
@@ -146,7 +160,7 @@ pub fn h2(text: impl Into<SharedString>) -> Div {
         .mb(px(12.))
         .text_size(px(15.))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(TITLE))
+        .text_color(rgb(c().title))
         .child(text.into())
 }
 
@@ -157,7 +171,7 @@ pub fn prop(label: &'static str, values: impl IntoIterator<Item = AnyElement>) -
         .flex_col()
         .gap(px(8.))
         .mb(px(22.))
-        .child(div().text_size(TEXT_SM).text_color(rgb(MUTED)).child(label))
+        .child(div().text_size(TEXT_SM).text_color(rgb(c().muted)).child(label))
         .children(values)
 }
 
@@ -168,14 +182,14 @@ pub fn prop_value(lead: impl IntoElement, text: impl Into<SharedString>) -> AnyE
         .items_center()
         .gap(px(8.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(TEXT))
+        .text_color(rgb(c().text))
         .child(lead)
         .child(text.into())
         .into_any_element()
 }
 
 pub fn muted(text: impl Into<SharedString>) -> Div {
-    div().text_color(rgb(MUTED)).child(text.into())
+    div().text_color(rgb(c().muted)).child(text.into())
 }
 
 /// Monospace text, such as file paths.
@@ -189,8 +203,8 @@ pub fn tag(text: impl Into<SharedString>) -> Div {
         .px(px(5.))
         .rounded(px(4.))
         .border_1()
-        .border_color(rgb(BORDER_2))
+        .border_color(rgb(c().border_2))
         .text_size(px(11.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(c().muted))
         .child(text.into())
 }

@@ -19,7 +19,7 @@ Early. The window and the model are in place and run on made-up demo workspaces.
 2. Places and Rojo sync, lanes, and hidden Studio windows (carried over from Rojo Manager).
 3. Open Cloud calls made with stored keys, an audit log, and expiry warnings.
 4. Accounts (Clerk) and opt-in analytics (PostHog).
-5. Settings, search and new workspaces.
+5. More settings, search and new workspaces.
 
 ## Building
 
@@ -31,6 +31,6 @@ Before pushing: `cargo fmt --all --check`, `cargo clippy --workspace --all-targe
 
 ## Layout
 
-- `crates/core` - the model: workspaces, agents, places, keys, rules and approvals. `demo.rs` holds the demo workspaces.
-- `crates/app` - `Hangar.exe`, the GPUI window: `view.rs` (title bar, account menu, sidebar), `pages.rs` (each page), `ui.rs` (shared pieces), `theme.rs` (palette).
+- `crates/core` - the model: workspaces, agents, places, keys, rules and approvals. `settings.rs` saves app settings (the theme) to `%LOCALAPPDATA%\Hangar\settings.json`, or `HANGAR_DATA_DIR`. `demo.rs` holds the demo workspaces.
+- `crates/app` - `Hangar.exe`, the GPUI window: `view.rs` (title bar, account menu, sidebar), `pages.rs` (each page), `ui.rs` (shared pieces), `theme.rs` (the Obsidian and Graphite palettes).
 - `patches/` - GPUI's Windows backend with an idle fix, shared with Rojo Manager.

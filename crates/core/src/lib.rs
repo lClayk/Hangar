@@ -3,6 +3,9 @@
 //! applies the key's rule for that action and the agent's session approvals.
 
 pub mod demo;
+mod settings;
+
+pub use settings::{Settings, Theme};
 
 use std::time::{Duration, SystemTime};
 

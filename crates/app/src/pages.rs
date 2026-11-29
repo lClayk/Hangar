@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
     Action, Agent, Approval, ApprovalState, Decision, Event, EventKind, Level, Rule, SkillKind, Status, StudioTools,
-    ago,
+    Theme, ago,
 };
 
 use crate::theme::*;
@@ -24,6 +24,7 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
         Page::Studio => studio(view, cx),
         Page::Keys => keys(view, now, cx),
         Page::Skills => skills(view),
+        Page::Settings => settings(view, cx),
     }
 }
 
@@ -38,9 +39,9 @@ fn top_bar(lead: impl IntoElement, title: impl Into<SharedString>, note: Option<
         .pl(px(22.))
         .pr(px(14.))
         .border_b_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(c().border))
         .child(lead)
-        .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(TITLE)).child(title.into()))
+        .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child(title.into()))
         .when_some(note, |d, note| d.child(muted(note)))
 }
 
@@ -62,7 +63,7 @@ fn rich(parts: &[(&str, bool)]) -> StyledText {
         text.push_str(part);
         if *strong {
             let style = HighlightStyle {
-                color: Some(rgb(TEXT).into()),
+                color: Some(rgb(c().text).into()),
                 font_weight: Some(FontWeight::MEDIUM),
                 ..Default::default()
             };
@@ -95,7 +96,7 @@ fn event_line(name: &'static str, color: u32, text: StyledText) -> Div {
         .items_center()
         .gap(px(10.))
         .min_h(px(30.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(c().muted))
         .child(icon(name, 14., color))
         .child(div().flex_1().min_w_0().child(text))
 }
@@ -123,8 +124,8 @@ fn approval_card(
     let when = format!("with {} · {}", approval.key, ago(at, now));
     card([
         card_row()
-            .text_color(rgb(MUTED))
-            .child(icon("shield", 16., ORANGE))
+            .text_color(rgb(c().muted))
+            .child(icon("shield", 16., c().orange))
             .child(div().flex_1().min_w_0().child(rich(&title)))
             .child(div().text_size(TEXT_SM).child(when))
             .into_any_element(),
@@ -167,29 +168,29 @@ fn event_view(
             let studio = if agent.studio_hidden { ", with its own hidden Studio" } else { ", with its own Studio" };
             line(
                 "bot",
-                MUTED,
+                c().muted,
                 &[(agent.client.as_str(), true), (" started in ", false), (place.as_str(), true), (studio, false)],
             )
         }
         EventKind::ReadData { store } => line(
             "database",
-            MUTED,
+            c().muted,
             &[("Read DataStore ", false), (store.as_str(), true), (" with ", false), (key.as_str(), true)],
         ),
         EventKind::Changed { files, added, removed } => {
             let count =
                 if files.len() == 1 { "Changed 1 file".to_string() } else { format!("Changed {} files", files.len()) };
-            let mut paths = card_row().gap(px(12.)).text_color(rgb(MUTED));
+            let mut paths = card_row().gap(px(12.)).text_color(rgb(c().muted));
             for file in files {
                 paths = paths.child(mono(file.clone()));
             }
             card([
                 card_row()
-                    .child(icon("file", 16., MUTED))
+                    .child(icon("file", 16., c().muted))
                     .when_some(context, |d, c| d.child(div().font_weight(FontWeight::MEDIUM).child(format!("{c} ·"))))
                     .child(div().font_weight(FontWeight::MEDIUM).child(count))
-                    .child(div().text_color(rgb(GREEN)).child(format!("+{added}")))
-                    .child(div().text_color(rgb(RED)).child(format!("-{removed}")))
+                    .child(div().text_color(rgb(c().green)).child(format!("+{added}")))
+                    .child(div().text_color(rgb(c().red)).child(format!("-{removed}")))
                     .child(div().flex_1())
                     .child(muted(format!("synced, no errors · {}", ago(event.at, now))))
                     .into_any_element(),
@@ -204,7 +205,7 @@ fn event_view(
             } else {
                 format!("Playtest with {players} players, ")
             };
-            line("play", MUTED, &[(players.as_str(), false), (result.as_str(), true)])
+            line("play", c().muted, &[(players.as_str(), false), (result.as_str(), true)])
         }
         EventKind::Approval(approval) => match approval.state {
             ApprovalState::Pending => {
@@ -212,9 +213,9 @@ fn event_view(
             }
             state => {
                 let (word, color) = match state {
-                    ApprovalState::Allowed | ApprovalState::ByRule(Rule::Allow) => ("Allowed ", GREEN),
-                    ApprovalState::AllowedForSession => ("Allowed for this session: ", GREEN),
-                    _ => ("Denied ", RED),
+                    ApprovalState::Allowed | ApprovalState::ByRule(Rule::Allow) => ("Allowed ", c().green),
+                    ApprovalState::AllowedForSession => ("Allowed for this session: ", c().green),
+                    _ => ("Denied ", c().red),
                 };
                 let by = if matches!(state, ApprovalState::ByRule(_)) { " by its rule" } else { "" };
                 line(
@@ -233,7 +234,7 @@ fn event_view(
             }
         },
         EventKind::Ended => {
-            line("stop", MUTED, &[("You ended the session. Its tools are revoked and its Studio closed", false)])
+            line("stop", c().muted, &[("You ended the session. Its tools are revoked and its Studio closed", false)])
         }
     }
 }
@@ -257,9 +258,9 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
             .p(px(4.))
             .rounded(px(5.))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(INPUT)))
+            .hover(|s| s.bg(rgb(c().input)))
             .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(to), cx)))
-            .child(icon(name, 16., MUTED))
+            .child(icon(name, 16., c().muted))
     };
     let top = top_bar(
         status_glyph(status, 16.),
@@ -267,8 +268,8 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
         Some(format!("{} in {}", agent.client, place_label(agent))),
     )
     .child(div().flex_1())
-    .child(icon("dots", 16., MUTED))
-    .child(div().mx(px(6.)).text_color(rgb(MUTED)).child(format!("{} / {count}", index + 1)))
+    .child(icon("dots", 16., c().muted))
+    .child(div().mx(px(6.)).text_color(rgb(c().muted)).child(format!("{} / {count}", index + 1)))
     .child(nav("prev-agent", "arrow-up", (index + count - 1) % count))
     .child(nav("next-agent", "arrow-down", (index + 1) % count));
 
@@ -312,7 +313,7 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
         .child(prop(
             "Place",
             [
-                Some(prop_value(icon("cube", 14., MUTED), place_label(agent))),
+                Some(prop_value(icon("cube", 14., c().muted), place_label(agent))),
                 place.map(|p| prop_value(sync_dot(p.sync), sync_label(p.sync))),
             ]
             .into_iter()
@@ -321,7 +322,7 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
         .child(prop(
             "Studio",
             [prop_value(
-                icon("window", 14., MUTED),
+                icon("window", 14., c().muted),
                 match (live, agent.studio_hidden) {
                     (false, _) => "Closed",
                     (true, true) => "Hidden",
@@ -329,9 +330,12 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
                 },
             )],
         ))
-        .child(prop("Key", [prop_value(icon("key", 14., MUTED), agent.key.clone().unwrap_or_else(|| "None".into()))]))
-        .child(prop("Skills", [prop_value(icon("book", 14., MUTED), skills)]))
-        .child(prop("Agent", [prop_value(icon("bot", 14., MUTED), agent.client.clone())]));
+        .child(prop(
+            "Key",
+            [prop_value(icon("key", 14., c().muted), agent.key.clone().unwrap_or_else(|| "None".into()))],
+        ))
+        .child(prop("Skills", [prop_value(icon("book", 14., c().muted), skills)]))
+        .child(prop("Agent", [prop_value(icon("bot", 14., c().muted), agent.client.clone())]));
 
     let output = (view.output != Output::Closed && !agent.output.is_empty()).then(|| output_panel(view, agent, cx));
 
@@ -365,7 +369,7 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
                                         .mt(px(6.))
                                         .text_size(px(14.))
                                         .line_height(px(22.))
-                                        .text_color(rgb(TEXT))
+                                        .text_color(rgb(c().text))
                                         .child(agent.goal.clone()),
                                 )
                                 .child(h2("Activity"))
@@ -392,9 +396,9 @@ fn output_panel(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
         .line_height(px(21.));
     for line in &agent.output {
         let color = match line.level {
-            Level::Info => TEXT,
-            Level::Warning => YELLOW,
-            Level::Error => RED,
+            Level::Info => c().text,
+            Level::Warning => c().yellow,
+            Level::Error => c().red,
         };
         log = log.child(
             div()
@@ -403,20 +407,18 @@ fn output_panel(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_color(rgb(FAINT))
+                        .text_color(rgb(c().faint))
                         .child(ago(line.at, SystemTime::now()).trim_end_matches(" ago").to_string()),
                 )
                 .child(div().min_w_0().truncate().text_color(rgb(color)).child(line.text.clone())),
         );
     }
     let button = |id: &'static str, name: &'static str| {
-        div()
-            .id(id)
-            .p(px(3.))
-            .rounded(px(4.))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(INPUT)))
-            .child(icon(name, 14., MUTED))
+        div().id(id).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(rgb(c().input))).child(icon(
+            name,
+            14.,
+            c().muted,
+        ))
     };
     div()
         .absolute()
@@ -427,8 +429,8 @@ fn output_panel(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
         .flex_col()
         .rounded(px(10.))
         .border_1()
-        .border_color(rgb(EDGE))
-        .bg(rgb(POP))
+        .border_color(rgb(c().edge))
+        .bg(rgb(c().pop))
         .child(
             div()
                 .flex()
@@ -437,8 +439,8 @@ fn output_panel(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
                 .px(px(14.))
                 .pt(px(10.))
                 .pb(px(if minimized { 10. } else { 6. }))
-                .child(icon("terminal", 16., MUTED))
-                .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(TITLE)).child("Output"))
+                .child(icon("terminal", 16., c().muted))
+                .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child("Output"))
                 .child(tag(place_label(agent)))
                 .child(div().flex_1())
                 .child(button("output-min", "minus").on_click(cx.listener(move |this, _, _, cx| {
@@ -490,7 +492,7 @@ fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElem
             card_row()
                 .id(eid("overview-agent", index))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(HOVER)))
+                .hover(|s| s.bg(rgb(c().hover)))
                 .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(index), cx)))
                 .child(status_glyph(agent.status(), 16.))
                 .child(div().font_weight(FontWeight::MEDIUM).child(agent.title.clone()))
@@ -507,7 +509,7 @@ fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElem
         .filter_map(|key| key.days_left(now).filter(|days| *days < 14).map(|days| (key, days)))
         .map(|(key, days)| {
             card_row()
-                .child(icon("key", 16., if days <= 3 { RED } else { ORANGE }))
+                .child(icon("key", 16., if days <= 3 { c().red } else { c().orange }))
                 .child(div().font_weight(FontWeight::MEDIUM).child(key.name.clone()))
                 .child(muted(key.scope.clone()))
                 .child(div().flex_1())
@@ -520,7 +522,7 @@ fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElem
         .flex()
         .flex_col()
         .size_full()
-        .child(top_bar(icon("home", 16., MUTED), "Overview", None))
+        .child(top_bar(icon("home", 16., c().muted), "Overview", None))
         .child(
             body("overview").child(
                 column()
@@ -573,7 +575,7 @@ fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
         .flex()
         .flex_col()
         .size_full()
-        .child(top_bar(icon("inbox", 16., MUTED), "Inbox", Some(format!("{} waiting", pending.len()))))
+        .child(top_bar(icon("inbox", 16., c().muted), "Inbox", Some(format!("{} waiting", pending.len()))))
         .child(body("inbox").child(list))
         .into_any_element()
 }
@@ -596,7 +598,11 @@ fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElem
         .flex()
         .flex_col()
         .size_full()
-        .child(top_bar(icon("pulse", 16., MUTED), "Activity", Some("Everything agents did in this workspace".into())))
+        .child(top_bar(
+            icon("pulse", 16., c().muted),
+            "Activity",
+            Some("Everything agents did in this workspace".into()),
+        ))
         .child(body("activity").child(list))
         .into_any_element()
 }
@@ -615,7 +621,7 @@ fn places(view: &Hangar) -> AnyElement {
             card_row()
                 .child(sync_dot(place.sync))
                 .child(div().font_weight(FontWeight::MEDIUM).child(place.name.clone()))
-                .child(mono(place.place_id.to_string()).text_color(rgb(MUTED)))
+                .child(mono(place.place_id.to_string()).text_color(rgb(c().muted)))
                 .child(div().flex_1())
                 .child(muted(lanes))
                 .child(div().w(px(150.)).flex().justify_end().child(muted(sync_label(place.sync))))
@@ -626,7 +632,7 @@ fn places(view: &Hangar) -> AnyElement {
         .flex()
         .flex_col()
         .size_full()
-        .child(top_bar(icon("cube", 16., MUTED), "Places", None))
+        .child(top_bar(icon("cube", 16., c().muted), "Places", None))
         .child(
             body("places").child(
                 column()
@@ -650,7 +656,7 @@ fn studio(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         .filter(|(_, agent)| matches!(agent.status(), Status::Running | Status::Waiting))
         .map(|(index, agent)| {
             card_row()
-                .child(icon("window", 16., MUTED))
+                .child(icon("window", 16., c().muted))
                 .child(div().font_weight(FontWeight::MEDIUM).child(place_label(agent)))
                 .child(muted(format!("{} · {}", if agent.studio_hidden { "Hidden" } else { "Shown" }, agent.client)))
                 .child(div().flex_1())
@@ -671,20 +677,9 @@ fn studio(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         card_row()
             .id(id)
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(HOVER)))
+            .hover(|s| s.bg(rgb(c().hover)))
             .on_click(cx.listener(move |this, _, _, cx| this.set_studio_tools(tools.clone(), cx)))
-            .child(
-                div()
-                    .size(px(16.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .border(px(1.5))
-                    .border_color(rgb(if on { TITLE } else { FAINT }))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(on, |d| d.child(div().size(px(6.)).rounded_full().bg(rgb(TITLE)))),
-            )
+            .child(radio(on))
             .child(div().font_weight(FontWeight::MEDIUM).child(title))
             .child(muted(note))
             .into_any_element()
@@ -696,7 +691,7 @@ fn studio(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         .flex()
         .flex_col()
         .size_full()
-        .child(top_bar(icon("window", 16., MUTED), "Studio", None))
+        .child(top_bar(icon("window", 16., c().muted), "Studio", None))
         .child(
             body("studio").child(
                 column()
@@ -732,15 +727,15 @@ fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
     for (key_index, key) in workspace.keys.iter().enumerate() {
         let days = key.days_left(now);
         let expiry_color = match days {
-            Some(0..=3) => RED,
-            Some(4..=13) => ORANGE,
-            _ => MUTED,
+            Some(0..=3) => c().red,
+            Some(4..=13) => c().orange,
+            _ => c().muted,
         };
         let used = key.last_used.map_or("Never used".to_string(), |at| format!("Used {}", ago(at, now)));
         let mut rows = vec![
             card_row()
-                .child(icon("key", 16., MUTED))
-                .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(TITLE)).child(key.name.clone()))
+                .child(icon("key", 16., c().muted))
+                .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child(key.name.clone()))
                 .child(muted(key.scope.clone()))
                 .child(div().flex_1())
                 .child(muted(used))
@@ -749,8 +744,14 @@ fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
         ];
         for (action_index, action) in Action::ALL.into_iter().enumerate() {
             let current = key.rule(action);
-            let mut segments =
-                div().flex().p(px(2.)).gap(px(2.)).rounded(px(7.)).bg(rgb(PANEL)).border_1().border_color(rgb(BORDER));
+            let mut segments = div()
+                .flex()
+                .p(px(2.))
+                .gap(px(2.))
+                .rounded(px(7.))
+                .bg(rgb(c().panel))
+                .border_1()
+                .border_color(rgb(c().border));
             for (rule_index, rule) in [Rule::Allow, Rule::Ask, Rule::Deny].into_iter().enumerate() {
                 let on = rule == current;
                 let id = (key_index * 100 + action_index) * 10 + rule_index;
@@ -766,9 +767,9 @@ fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                         .text_size(TEXT_SM)
                         .font_weight(FontWeight::MEDIUM)
                         .cursor_pointer()
-                        .text_color(rgb(if on { TITLE } else { FAINT }))
-                        .when(on, |d| d.bg(rgb(INPUT)))
-                        .when(!on, |d| d.hover(|s| s.text_color(rgb(TEXT))))
+                        .text_color(rgb(if on { c().title } else { c().faint }))
+                        .when(on, |d| d.bg(rgb(c().input)))
+                        .when(!on, |d| d.hover(|s| s.text_color(rgb(c().text))))
                         .on_click(cx.listener(move |this, _, _, cx| this.set_rule(key_index, action, rule, cx)))
                         .child(rule.label()),
                 );
@@ -789,7 +790,7 @@ fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
         .flex()
         .flex_col()
         .size_full()
-        .child(top_bar(icon("key", 16., MUTED), "Keys", None))
+        .child(top_bar(icon("key", 16., c().muted), "Keys", None))
         .child(
             body("keys").child(
                 column()
@@ -805,7 +806,7 @@ fn skills(view: &Hangar) -> AnyElement {
     let workspace = view.workspace();
     let row = |name: &str, summary: &str, role: Option<&str>| {
         card_row()
-            .child(icon("book", 16., MUTED))
+            .child(icon("book", 16., c().muted))
             .child(div().font_weight(FontWeight::MEDIUM).child(name.to_string()))
             .child(muted(summary.to_string()))
             .child(div().flex_1())
@@ -830,7 +831,7 @@ fn skills(view: &Hangar) -> AnyElement {
         .flex()
         .flex_col()
         .size_full()
-        .child(top_bar(icon("book", 16., MUTED), "Skills", None))
+        .child(top_bar(icon("book", 16., c().muted), "Skills", None))
         .child(
             body("skills").child(
                 column()
@@ -845,5 +846,56 @@ fn skills(view: &Hangar) -> AnyElement {
                     .child(if roles.is_empty() { muted("No role skills.") } else { card(roles) }),
             ),
         )
+        .into_any_element()
+}
+
+fn settings(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
+    let rows: Vec<AnyElement> = Theme::ALL
+        .into_iter()
+        .map(|theme| {
+            let p = palette(theme);
+            let note = match theme {
+                Theme::Obsidian => "True black and white, with grays only between them.",
+                Theme::Graphite => "Soft neutral grays.",
+            };
+            // A tiny window in the theme's own colors: frame, panel, and a line of text.
+            let swatch = div()
+                .w(px(44.))
+                .h(px(28.))
+                .flex_shrink_0()
+                .p(px(4.))
+                .pl(px(10.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(c().border_2))
+                .bg(rgb(p.frame))
+                .child(
+                    div()
+                        .size_full()
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(rgb(p.border_2))
+                        .bg(rgb(p.panel))
+                        .p(px(4.))
+                        .child(div().w(px(14.)).h(px(2.)).rounded_full().bg(rgb(p.title))),
+                );
+            card_row()
+                .id(eid("theme", theme as usize))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(c().hover)))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_theme(theme, cx)))
+                .child(radio(view.settings.theme == theme))
+                .child(swatch)
+                .child(div().font_weight(FontWeight::MEDIUM).child(theme.label()))
+                .child(muted(note))
+                .into_any_element()
+        })
+        .collect();
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top_bar(icon("gear", 16., c().muted), "Settings", None))
+        .child(body("settings").child(column().child(h1("Settings")).child(h2("Theme")).child(card(rows))))
         .into_any_element()
 }

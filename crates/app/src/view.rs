@@ -5,9 +5,10 @@ use std::time::SystemTime;
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Action, Decision, Rule, StudioTools, Workspace};
+use hangar_core::{Action, Decision, Rule, Settings, StudioTools, Theme, Workspace};
 
 use crate::pages;
+use crate::theme;
 use crate::theme::*;
 use crate::ui::*;
 
@@ -20,6 +21,7 @@ pub enum Page {
     Studio,
     Keys,
     Skills,
+    Settings,
     Agent(usize),
 }
 
@@ -36,6 +38,7 @@ pub struct Hangar {
     pub current: usize,
     pub page: Page,
     pub output: Output,
+    pub settings: Settings,
     menu_open: bool,
     focus: FocusHandle,
 }
@@ -44,7 +47,7 @@ const SIDEBAR: f32 = 242.;
 const TITLE_BAR: f32 = 40.;
 /// Space before the title bar's content, past the traffic lights on macOS.
 const TITLE_INSET: f32 = if cfg!(target_os = "macos") { 84. } else { 18. };
-const WORKSPACE_COLORS: [u32; 4] = [VIOLET, GREEN, ORANGE, 0x4ea7fc];
+const WORKSPACE_COLORS: [u32; 4] = [0x5e6ad2, 0x4cb782, 0xf2994a, 0x4ea7fc];
 
 /// A numbered element id, for rows built from lists.
 pub fn eid(name: &'static str, index: usize) -> ElementId {
@@ -53,6 +56,8 @@ pub fn eid(name: &'static str, index: usize) -> ElementId {
 
 impl Hangar {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = Settings::load();
+        theme::apply(settings.theme, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Hangar {
@@ -61,6 +66,7 @@ impl Hangar {
             page: Page::Agent(0),
             output: Output::Open,
             menu_open: false,
+            settings,
             focus,
         }
     }
@@ -120,6 +126,16 @@ impl Hangar {
         cx.notify();
     }
 
+    /// Switches the theme and saves it for the next launch.
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.settings.theme = theme;
+        theme::apply(theme, cx);
+        if let Err(error) = self.settings.save() {
+            eprintln!("Could not save settings: {error}");
+        }
+        cx.notify();
+    }
+
     pub fn set_output(&mut self, output: Output, cx: &mut Context<Self>) {
         self.output = output;
         cx.notify();
@@ -148,7 +164,7 @@ impl Hangar {
                         .ml(px(-6.))
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(HOVER)))
+                        .hover(|s| s.bg(rgb(c().hover)))
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -160,10 +176,10 @@ impl Hangar {
                             div()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TITLE))
+                                .text_color(rgb(c().title))
                                 .child(name),
                         )
-                        .child(icon("chevron-down", 14., MUTED)),
+                        .child(icon("chevron-down", 14., c().muted)),
                 )
                 .child(div().flex_1())
                 .child(
@@ -204,7 +220,7 @@ impl Hangar {
             .overflow_y_scroll()
             .child(self.nav(
                 "nav-overview",
-                icon("home", 16., NAV).into_any_element(),
+                icon("home", 16., c().nav).into_any_element(),
                 "Overview",
                 Page::Overview,
                 None,
@@ -212,7 +228,7 @@ impl Hangar {
             ))
             .child(self.nav(
                 "nav-inbox",
-                icon("inbox", 16., NAV).into_any_element(),
+                icon("inbox", 16., c().nav).into_any_element(),
                 "Inbox",
                 Page::Inbox,
                 (pending > 0).then_some(pending),
@@ -220,24 +236,38 @@ impl Hangar {
             ))
             .child(self.nav(
                 "nav-activity",
-                icon("pulse", 16., NAV).into_any_element(),
+                icon("pulse", 16., c().nav).into_any_element(),
                 "Activity",
                 Page::Activity,
                 None,
                 cx,
             ))
             .child(group("Workspace"))
-            .child(self.nav("nav-places", icon("cube", 16., NAV).into_any_element(), "Places", Page::Places, None, cx))
+            .child(self.nav(
+                "nav-places",
+                icon("cube", 16., c().nav).into_any_element(),
+                "Places",
+                Page::Places,
+                None,
+                cx,
+            ))
             .child(self.nav(
                 "nav-studio",
-                icon("window", 16., NAV).into_any_element(),
+                icon("window", 16., c().nav).into_any_element(),
                 "Studio",
                 Page::Studio,
                 None,
                 cx,
             ))
-            .child(self.nav("nav-keys", icon("key", 16., NAV).into_any_element(), "Keys", Page::Keys, None, cx))
-            .child(self.nav("nav-skills", icon("book", 16., NAV).into_any_element(), "Skills", Page::Skills, None, cx))
+            .child(self.nav("nav-keys", icon("key", 16., c().nav).into_any_element(), "Keys", Page::Keys, None, cx))
+            .child(self.nav(
+                "nav-skills",
+                icon("book", 16., c().nav).into_any_element(),
+                "Skills",
+                Page::Skills,
+                None,
+                cx,
+            ))
             .child(group("Agents"))
             .child(agents)
     }
@@ -264,14 +294,14 @@ impl Hangar {
             .rounded(px(6.))
             .cursor_pointer()
             .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(if on { TITLE } else { NAV }))
-            .when(on, |d| d.bg(rgb(NAV_ON)))
-            .when(!on, |d| d.hover(|s| s.bg(rgb(HOVER))))
+            .text_color(rgb(if on { c().title } else { c().nav }))
+            .when(on, |d| d.bg(rgb(c().nav_on)))
+            .when(!on, |d| d.hover(|s| s.bg(rgb(c().hover))))
             .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
             .child(lead)
             .child(div().flex_1().min_w_0().truncate().child(label.into()))
             .when_some(badge, |d, count| {
-                d.child(div().text_size(TEXT_SM).text_color(rgb(MUTED)).child(count.to_string()))
+                d.child(div().text_size(TEXT_SM).text_color(rgb(c().muted)).child(count.to_string()))
             })
     }
 
@@ -292,7 +322,7 @@ impl Hangar {
                     .on_click(cx.listener(move |this, _, _, cx| this.switch_workspace(index, cx)))
                     .child(avatar(&workspace.name, color, 16.).rounded(px(4.)))
                     .child(div().flex_1().child(workspace.name.clone()))
-                    .when(index == self.current, |d| d.child(icon("check", 14., MUTED))),
+                    .when(index == self.current, |d| d.child(icon("check", 14., c().muted))),
             );
         }
         div()
@@ -320,8 +350,8 @@ impl Hangar {
                     .flex_col()
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(rgb(EDGE))
-                    .bg(rgb(POP))
+                    .border_color(rgb(c().edge))
+                    .bg(rgb(c().pop))
                     .shadow_lg()
                     .occlude()
                     .child(
@@ -329,8 +359,10 @@ impl Hangar {
                             .px(px(8.))
                             .pt(px(8.))
                             .pb(px(6.))
-                            .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(TITLE)).child("Alex Rivera"))
-                            .child(div().text_size(TEXT_SM).text_color(rgb(MUTED)).child("alex@example.com")),
+                            .child(
+                                div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child("Alex Rivera"),
+                            )
+                            .child(div().text_size(TEXT_SM).text_color(rgb(c().muted)).child("alex@example.com")),
                     )
                     .child(rule())
                     .child(
@@ -339,41 +371,41 @@ impl Hangar {
                             .pt(px(6.))
                             .pb(px(2.))
                             .text_size(TEXT_SM)
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(c().muted))
                             .child("Workspaces"),
                     )
                     .child(workspaces)
                     .child(
                         menu_item("menu-new")
                             .on_click(Self::close_menu(cx))
-                            .child(icon("plus", 14., MUTED))
+                            .child(icon("plus", 14., c().muted))
                             .child("New workspace"),
                     )
                     .child(rule())
                     .child(
                         menu_item("menu-settings")
-                            .on_click(Self::close_menu(cx))
-                            .child(icon("gear", 14., MUTED))
+                            .on_click(cx.listener(|this, _, _, cx| this.go(Page::Settings, cx)))
+                            .child(icon("gear", 14., c().muted))
                             .child(div().flex_1().child("Settings"))
-                            .child(div().text_size(TEXT_SM).text_color(rgb(FAINT)).child("Ctrl ,")),
+                            .child(div().text_size(TEXT_SM).text_color(rgb(c().faint)).child("Ctrl ,")),
                     )
                     .child(
                         menu_item("menu-account")
                             .on_click(Self::close_menu(cx))
-                            .child(icon("user", 14., MUTED))
+                            .child(icon("user", 14., c().muted))
                             .child("Account"),
                     )
                     .child(
                         menu_item("menu-help")
                             .on_click(Self::close_menu(cx))
-                            .child(icon("help", 14., MUTED))
+                            .child(icon("help", 14., c().muted))
                             .child("Help and feedback"),
                     )
                     .child(rule())
                     .child(
                         menu_item("menu-sign-out")
                             .on_click(Self::close_menu(cx))
-                            .child(icon("sign-out", 14., MUTED))
+                            .child(icon("sign-out", 14., c().muted))
                             .child("Sign out"),
                     ),
             )
@@ -387,19 +419,22 @@ impl Render for Hangar {
             .id("root")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && this.menu_open {
+                let keys = &event.keystroke;
+                if keys.key == "escape" && this.menu_open {
                     this.menu_open = false;
                     cx.notify();
+                } else if keys.key == "," && (keys.modifiers.control || keys.modifiers.platform) {
+                    this.go(Page::Settings, cx);
                 }
             }))
             .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(FRAME))
+            .bg(rgb(c().frame))
             .font_family(FONT)
             .text_size(TEXT_BASE)
-            .text_color(rgb(TEXT))
+            .text_color(rgb(c().text))
             .child(self.render_title_bar(cx))
             .child(
                 div().flex().flex_1().min_h_0().pr(px(8.)).pb(px(8.)).child(self.render_sidebar(cx)).child(
@@ -411,8 +446,8 @@ impl Render for Hangar {
                         .min_w_0()
                         .rounded(px(10.))
                         .border_1()
-                        .border_color(rgb(BORDER))
-                        .bg(rgb(PANEL))
+                        .border_color(rgb(c().border))
+                        .bg(rgb(c().panel))
                         .overflow_hidden()
                         .child(pages::render(self, now, cx)),
                 ),
@@ -448,9 +483,9 @@ fn group(label: &'static str) -> Div {
         .mb(px(4.))
         .text_size(TEXT_SM)
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(MUTED))
+        .text_color(rgb(c().muted))
         .child(label)
-        .child(icon("chevron-down", 12., MUTED))
+        .child(icon("chevron-down", 12., c().muted))
 }
 
 fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {
@@ -463,10 +498,10 @@ fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {
         .px(px(8.))
         .rounded(px(5.))
         .cursor_pointer()
-        .text_color(rgb(TEXT))
-        .hover(|s| s.bg(rgb(INPUT)))
+        .text_color(rgb(c().text))
+        .hover(|s| s.bg(rgb(c().input)))
 }
 
 fn rule() -> Div {
-    div().my(px(4.)).h(px(1.)).bg(rgb(BORDER_2))
+    div().my(px(4.)).h(px(1.)).bg(rgb(c().border_2))
 }
