@@ -178,7 +178,7 @@ fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
     } else {
         card(rows)
     };
-    let top = top_bar(icon("key", 16., c().muted), "Keys", Some("Shared by all your games".into()))
+    let top = top_bar(icon("key", 16., c().muted), "Keys", None)
         .child(info(
             "keys-info",
             "Open Cloud keys are only credentials. One key can reach many games, and each game's Rules decide what agents may do with it. Agents never see a key.",
