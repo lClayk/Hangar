@@ -270,14 +270,12 @@ pub fn finished(status: Status) -> bool {
 }
 
 /// The agents' indexes as Overview and the sidebar list them: Waiting, Running, Queued, then
-/// finished, each group most recently active first.
+/// finished, each group newest task first. Activity never reorders a group, so a working agent's
+/// row stays put under the pointer; only a status change moves it.
 pub fn by_attention(agents: &[Agent]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..agents.len()).collect();
-    let last = |a: &Agent| a.events.last().map(|e| e.at);
-    order.sort_by(|&a, &b| {
-        let (a, b) = (&agents[a], &agents[b]);
-        rank(a.status()).cmp(&rank(b.status())).then_with(|| last(b).cmp(&last(a)))
-    });
+    // Agents are kept in the order their tasks were made.
+    order.sort_by(|&a, &b| rank(agents[a].status()).cmp(&rank(agents[b].status())).then(b.cmp(&a)));
     order
 }
 
@@ -383,7 +381,7 @@ pub fn approval_card(
     let env = approval.env.label().to_lowercase();
     let wants = line_of(agent, &agent.events[event]);
     let fold = approval.detail.as_ref().map(|_| {
-        pill(eid("approval-detail", key), if shown { "Hide" } else { "Show" }, Pill::Outline, None)
+        button_sm(eid("approval-detail", key), if shown { "Hide" } else { "Show" }, Tone::Ghost)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_detail(id, event, cx)))
     });
     let detail = approval.detail.clone().filter(|_| shown).map(|detail| {
@@ -402,7 +400,7 @@ pub fn approval_card(
     card(
         [card_row()
             .text_color(rgb(c().muted))
-            .child(icon("shield", 16., c().orange))
+            .child(icon("shield", 14., c().orange))
             .child(
                 div()
                     .flex()
@@ -427,16 +425,17 @@ pub fn approval_card(
         .into_iter()
         .chain(detail)
         .chain([card_row()
+            .gap(px(8.))
             .child(
-                hint(pill(eid("allow", key), "Allow", Pill::Primary, None), "Ctrl Shift A")
+                hint(button(eid("allow", key), "Allow", Tone::Primary, None), "Ctrl Shift A")
                     .on_click(decide(Decision::Allow)),
             )
             .child(
-                pill(eid("allow-session", key), "Allow for session", Pill::Outline, None)
+                button(eid("allow-session", key), "Allow for session", Tone::Secondary, None)
                     .on_click(decide(Decision::AllowForSession)),
             )
             .child(
-                hint(pill(eid("deny", key), "Deny", Pill::Danger, None), "Ctrl Shift D")
+                hint(button(eid("deny", key), "Deny", Tone::Danger, None), "Ctrl Shift D")
                     .on_click(decide(Decision::Deny)),
             )
             .child(div().flex_1())
@@ -520,12 +519,12 @@ fn expiring_rows(view: &Hangar, keys: &[usize], now: SystemTime, cx: &mut Contex
         let key = &view.account.keys[index];
         let days = key.days_left(now).unwrap_or_default();
         card_row()
-            .child(icon("key", 16., if days <= 3 { c().red } else { c().orange }))
+            .child(icon("key", 14., if days <= 3 { c().red } else { c().orange }))
             .child(row_title(key.name.clone()))
             .child(meta(view.reach(key)).flex_1().min_w_0().truncate())
             .child(meta(expiry(key, days, now)))
             .child(
-                pill(eid("renew-key", index), "Renew", Pill::Outline, None)
+                button(eid("renew-key", index), "Renew", Tone::Secondary, None)
                     .on_click(cx.listener(move |this, _, window, cx| this.open_key(Some(index), window, cx))),
             )
             .into_any_element()
@@ -536,7 +535,7 @@ fn expiring_rows(view: &Hangar, keys: &[usize], now: SystemTime, cx: &mut Contex
 /// "1 waiting · 2 running · 1 done", each with its status glyph.
 fn status_counts(workspace: &Workspace) -> Div {
     let order = [Status::Waiting, Status::Running, Status::Queued, Status::Done, Status::Failed, Status::Ended];
-    let mut row = div().flex().flex_wrap().gap(px(14.));
+    let mut row = div().flex().flex_wrap().gap(px(16.));
     for status in order {
         let count = workspace.agents.iter().filter(|a| a.status() == status).count();
         if count == 0 {
@@ -606,8 +605,9 @@ fn checklist(view: &Hangar, steps: [(Step, bool); 5], cx: &mut Context<Hangar>) 
             Step::Bridge => {
                 let label =
                     if view.bridge.installed { "Update the Studio bridge" } else { "Install the Studio bridge" };
-                let kind = if view.bridge.installing { Pill::Off } else { Pill::Outline };
-                let button = pill("setup-bridge", if view.bridge.installed { "Update" } else { "Install" }, kind, None);
+                let kind = if view.bridge.installing { Tone::Off } else { Tone::Secondary };
+                let button =
+                    button("setup-bridge", if view.bridge.installed { "Update" } else { "Install" }, kind, None);
                 let button = if view.bridge.installing {
                     button
                 } else {
@@ -623,42 +623,49 @@ fn checklist(view: &Hangar, steps: [(Step, bool); 5], cx: &mut Context<Hangar>) 
             Step::Folder => (
                 "Set the game folder".into(),
                 Some(
-                    pill("setup-folder", "Set folder", Pill::Outline, Some("folder"))
+                    button("setup-folder", "Set folder", Tone::Secondary, Some("folder"))
                         .on_click(cx.listener(|this, _, window, cx| this.pick_folder(FolderFor::Game, window, cx))),
                 ),
             ),
             Step::Places => (
                 "Add a place".into(),
                 Some(
-                    pill("setup-place", "Add place", Pill::Outline, Some("plus"))
+                    button("setup-place", "Add place", Tone::Secondary, Some("plus"))
                         .on_click(cx.listener(|this, _, window, cx| this.open_place(None, window, cx))),
                 ),
             ),
             Step::Keys if w.experiences.is_empty() => (
                 "Set the live and test universes".into(),
                 Some(
-                    pill("setup-universes", "Open Game", Pill::Outline, None)
+                    button("setup-universes", "Open Game", Tone::Secondary, None)
                         .on_click(cx.listener(|this, _, _, cx| this.go(Page::Game, cx))),
                 ),
             ),
             Step::Keys => (
                 format!("A key reaches {}", if w.experiences.len() > 1 { "live and test" } else { "the game" }),
                 Some(
-                    pill("setup-key", "Add key", Pill::Outline, Some("plus"))
+                    button("setup-key", "Add key", Tone::Secondary, Some("plus"))
                         .on_click(cx.listener(|this, _, window, cx| this.open_key(None, window, cx))),
                 ),
             ),
             Step::Agent => (
                 "Connect an agent".into(),
                 Some(
-                    pill("setup-agent", "Connect", Pill::Outline, None)
+                    button("setup-agent", "Connect", Tone::Secondary, None)
                         .on_click(cx.listener(|this, _, _, cx| this.go(Page::Settings(Section::Agents), cx))),
                 ),
             ),
         };
-        card_row()
+        list_row(eid("setup-step", step as usize))
+            .h(px(40.))
             .child(if done { icon("status-check", 16., c().green) } else { icon("status-queued", 16., c().faint) })
-            .child(div().flex_1().text_color(rgb(if done { c().muted } else { c().text })).child(label))
+            .child(
+                div()
+                    .flex_1()
+                    .when(!done, |d| d.font_weight(FontWeight::MEDIUM))
+                    .text_color(rgb(if done { c().muted } else { c().text }))
+                    .child(label),
+            )
             .when(!done, |d| d.children(action))
             .into_any_element()
     });
@@ -669,7 +676,7 @@ fn checklist(view: &Hangar, steps: [(Step, bool); 5], cx: &mut Context<Hangar>) 
                 this.update_settings(|s| s.setup_hidden.push(id), cx);
             })),
         ))
-        .child(card(rows))
+        .child(list_card(rows))
 }
 
 /// Each setup step as a small chip: a check when done, an orange dot when not. Clicking a chip
@@ -686,13 +693,15 @@ fn chips(steps: [(Step, bool); 5], cx: &mut Context<Hangar>) -> Div {
                 .gap(px(5.))
                 .h(px(22.))
                 .px(px(7.))
-                .rounded(px(5.))
+                .rounded(px(4.))
                 .border_1()
-                .border_color(rgb(c().border_2))
+                .border_color(rgba(c().lift_edge))
+                .bg(rgba(c().lift))
                 .text_size(TEXT_SM)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(c().muted))
                 .when(left, |d| {
-                    d.cursor_pointer().hover(|s| s.bg(rgb(c().card_hover))).on_click(cx.listener(|this, _, _, cx| {
+                    d.cursor_pointer().hover(|s| s.bg(rgba(c().lift_hover))).on_click(cx.listener(|this, _, _, cx| {
                         let id = this.workspace_id();
                         this.update_settings(|s| s.setup_hidden.retain(|w| *w != id), cx);
                     }))
@@ -713,10 +722,7 @@ fn agent_row(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
     let agent = &view.workspace().agents[index];
     let last = agent.events.last();
     let summary = last.map(|e| plain(&line_of(agent, e).parts)).unwrap_or_default();
-    card_row()
-        .id(eid("overview-agent", index))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(c().card_hover)))
+    link_row(eid("overview-agent", index))
         .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(index), cx)))
         .on_mouse_down(
             MouseButton::Right,
@@ -727,7 +733,7 @@ fn agent_row(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
         .child(view.glyph(index, agent.status(), 16.))
         .child(row_title(agent.title.clone()).max_w(px(240.)).truncate())
         .child(meta(summary).flex_1().min_w_0().truncate())
-        .child(div().w(px(64.)).flex().justify_end().children(last.map(|e| time(ago(e.at, now)))))
+        .child(div().w(px(72.)).flex().justify_end().children(last.map(|e| time(ago(e.at, now)))))
         .into_any_element()
 }
 
@@ -736,17 +742,15 @@ fn agent_row(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
 fn glance(view: &Hangar, steps: Option<[(Step, bool); 5]>, now: SystemTime, cx: &mut Context<Hangar>) -> Div {
     let w = view.workspace();
     let row = |id: ElementId| {
-        div()
-            .id(id)
+        hover_fill(div().id(id), c().lift, c().lift_press)
             .flex()
             .items_center()
             .gap(px(8.))
-            .h(px(30.))
+            .h(px(28.))
             .px(px(8.))
             .mx(px(-8.))
             .rounded(px(6.))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(c().card_hover)))
     };
     let experiences = hangar_core::Env::ALL.into_iter().enumerate().map(|(index, env)| {
         let experience = w.experience(env);
@@ -796,7 +800,7 @@ fn glance(view: &Hangar, steps: Option<[(Step, bool); 5]>, now: SystemTime, cx: 
     });
     let (experiences, places, keys): (Vec<_>, Vec<_>, Vec<_>) =
         (experiences.collect(), places.collect(), keys.collect());
-    let heading = |text: &'static str| meta(text).mt(px(22.)).mb(px(4.));
+    let heading = |text: &'static str| meta(text).font_weight(FontWeight::MEDIUM).mt(px(24.)).mb(px(4.));
     div()
         .flex()
         .flex_col()
@@ -829,12 +833,7 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
         // With nothing going, the finished ones are all there is to show.
         let open = view.show_finished || active.is_empty();
         rows.push(
-            card_row()
-                .id("overview-finished")
-                .min_h(px(36.))
-                .py(px(8.))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(c().card_hover)))
+            link_row("overview-finished")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.show_finished = !this.show_finished;
                     cx.notify();
@@ -854,7 +853,7 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
         .flex_1()
         .min_w_0()
         .max_w(px(620.))
-        .child(status_counts(workspace).min_h(px(20.)))
+        .child(status_counts(workspace).min_h(px(20.)).mb(px(4.)))
         .when(show_list, |d| d.child(checklist(view, steps, cx)))
         .when(needs > 0, |d| {
             d.child(h2_count("Needs you", needs)).children(waiting).children(expiring_rows(view, &keys, now, cx))
@@ -864,12 +863,12 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
             empty(
                 "No agents yet.",
                 Some(
-                    pill("overview-connect", "Connect an agent", Pill::Primary, None)
+                    button("overview-connect", "Connect an agent", Tone::Primary, None)
                         .on_click(cx.listener(|this, _, _, cx| this.go(Page::Settings(Section::Agents), cx))),
                 ),
             )
         } else {
-            card(rows)
+            list_card(rows)
         });
     // The chips stand in for the checklist while it is put away or done.
     let side = glance(view, (!show_list).then_some(steps), now, cx);
@@ -883,7 +882,7 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
             .max_w(px(620. + 32. + 280.))
             .mx_auto()
             .child(main)
-            .child(side.w(px(280.)).flex_shrink_0().pt(px(48.)))
+            .child(side.w(px(280.)).flex_shrink_0().pt(px(52.)))
     } else {
         column().child(main).child(side.mt(px(28.)))
     };
@@ -942,7 +941,7 @@ pub fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEle
         list = list.child(empty(
             "Nothing waits on you. Approvals come from rules set to Ask.",
             Some(
-                pill("inbox-rules", "Open Rules", Pill::Outline, Some("shield"))
+                button("inbox-rules", "Open Rules", Tone::Secondary, Some("shield"))
                     .on_click(cx.listener(|this, _, _, cx| this.go(Page::Rules, cx))),
             ),
         ));
@@ -959,6 +958,7 @@ pub fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEle
                 .mt(px(24.))
                 .h(px(28.))
                 .cursor_pointer()
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(c().faint))
                 .hover(|s| s.text_color(rgb(c().text)))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -981,7 +981,17 @@ pub fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEle
         .child(
             top_bar(icon("inbox", 16., c().muted), "Inbox", Some(format!("{} waiting", items.len())))
                 .child(div().flex_1())
-                .when(items.len() > 1, |d| d.child(meta("J K to move").text_color(rgb(c().faint)).mr(px(10.))))
+                .when(items.len() > 1, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .mr(px(12.))
+                            .child(keycaps("J K"))
+                            .child(meta("to move").text_color(rgb(c().faint))),
+                    )
+                })
                 .child(scope),
         )
         .child(body("inbox").child(list))
@@ -1083,13 +1093,16 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
         .flex_wrap()
         .items_center()
         .gap(px(8.))
-        .px(px(22.))
-        .py(px(9.))
+        .min_h(px(48.))
+        .px(px(20.))
+        .py(px(10.))
         .border_b_1()
         .border_color(rgb(c().border))
         .child(kinds)
         .child(
-            pill("activity-agent", agent_name, Pill::Outline, Some("bot"))
+            button("activity-agent", agent_name, Tone::Secondary, Some("bot"))
+                .pr(px(8.))
+                .child(icon("chevron-down", 14., c().muted))
                 .when(filter.agent.is_some(), |d| d.border_color(rgb(c().edge)))
                 .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
                     this.open_menu(MenuKind::ActivityAgent, e.position(), Anchor::TopLeft, cx)
@@ -1100,11 +1113,14 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
                 .id("activity-errors")
                 .flex()
                 .items_center()
-                .gap(px(7.))
+                .gap(px(8.))
                 .h(px(28.))
-                .px(px(6.))
+                .px(px(8.))
+                .rounded(px(6.))
                 .cursor_pointer()
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(if filter.errors { c().text } else { c().muted }))
+                .hover(|s| s.text_color(rgb(c().text)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.activity.errors = !this.activity.errors;
                     cx.notify();
@@ -1152,7 +1168,7 @@ mod tests {
     use std::path::Path;
     use std::time::SystemTime;
 
-    use hangar_core::{Event, EventKind, Status, demo};
+    use hangar_core::{Event, EventKind, Finish, Status, demo};
 
     // Not `super::*`: GPUI's own `test` attribute would come with it.
     use super::{by_attention, entries};
@@ -1165,6 +1181,22 @@ mod tests {
         let statuses: Vec<Status> = by_attention(agents).into_iter().map(|i| agents[i].status()).collect();
         // The shop agent waits on an approval, the UI pass runs, the migration is done.
         assert_eq!(statuses, [Status::Waiting, Status::Running, Status::Done]);
+    }
+
+    #[test]
+    fn activity_never_reorders_agents_within_a_group() {
+        let now = SystemTime::now();
+        let mut account = demo::account(now, Path::new("games"));
+        let agents = &mut account.workspaces[0].agents;
+        // The running agent finishes, so two agents are done.
+        let running = agents.iter().position(|a| a.status() == Status::Running).unwrap();
+        agents[running].finish(Finish::Done, None, now);
+        let before = by_attention(agents);
+        // The done agent listed last does something new; it stays where it was.
+        let last = *before.last().unwrap();
+        let later = now + std::time::Duration::from_secs(1);
+        agents[last].events.push(Event { at: later, kind: EventKind::Playtest { players: 1, result: "ok".into() } });
+        assert_eq!(by_attention(agents), before);
     }
 
     #[test]

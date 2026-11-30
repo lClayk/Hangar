@@ -108,6 +108,7 @@ pub struct Hangar {
     pub settings: Settings,
     /// The window's width at the last render, for layouts that change with it.
     pub width: Pixels,
+    pub height: Pixels,
     /// Overview lists finished agents too, under their fold.
     pub show_finished: bool,
     /// The Inbox lists every game's approvals, not only this game's.
@@ -166,10 +167,6 @@ pub struct Hangar {
     toast: Option<Toast>,
     toast_timer: Option<Task<()>>,
     toast_seq: usize,
-    /// The sidebar row under the pointer, and the one it just left, for hover fades.
-    hover: Option<SharedString>,
-    hover_prev: Option<SharedString>,
-    hover_seq: usize,
     /// Counts groups folding or unfolding, so their items fade in and the chevron turns once.
     unfolds: usize,
     /// The group the user last folded or unfolded.
@@ -255,13 +252,11 @@ impl Hangar {
             toast_timer: None,
             toast_seq: 0,
             last_fold: None,
-            hover: None,
-            hover_prev: None,
-            hover_seq: 0,
             unfolds: 0,
             current: 0,
             page: Page::Overview,
             width: px(0.),
+            height: px(0.),
             show_finished: false,
             inbox_all: false,
             inbox_focus: 0,
@@ -546,6 +541,9 @@ impl Hangar {
             Page::Agent(index) => self.workspace().agents.get(index).map_or(0, |a| a.output.len()),
             _ => 0,
         };
+        // Someone scrolled up to read an older line keeps their place.
+        let (offset, max) = (self.output_scroll.offset(), self.output_scroll.max_offset());
+        let at_bottom = -offset.y >= max.y - px(4.);
         self.account = account;
         self.studios = snapshot.studios;
         self.open = snapshot.open;
@@ -553,8 +551,9 @@ impl Hangar {
         self.bridge = snapshot.bridge;
         let found = current.and_then(|id| self.account.workspaces.iter().position(|w| w.id == id));
         self.current = found.unwrap_or(self.current).min(self.account.workspaces.len().saturating_sub(1));
-        // The Output drawer keeps to the newest line.
+        // The Output drawer keeps to the newest line while it is scrolled to the bottom.
         if let Page::Agent(index) = self.page
+            && at_bottom
             && self.workspace().agents.get(index).is_some_and(|a| a.output.len() != output_before)
         {
             self.output_scroll.scroll_to_bottom();
@@ -689,38 +688,6 @@ impl Hangar {
         }
     }
 
-    fn set_hover(&mut self, key: &SharedString, hovered: bool, cx: &mut Context<Self>) {
-        if hovered {
-            if self.hover.as_ref() == Some(key) {
-                return;
-            }
-            self.hover_prev = self.hover.replace(key.clone());
-        } else if self.hover.as_ref() == Some(key) {
-            self.hover_prev = self.hover.take();
-        } else {
-            return;
-        }
-        self.hover_seq += 1;
-        cx.notify();
-    }
-
-    /// Gives `row` a hover background that fades in fast and out a little slower.
-    fn hover_fade(&self, key: SharedString, row: Stateful<Div>, color: u32, cx: &mut Context<Self>) -> AnyElement {
-        let entered = self.hover.as_ref() == Some(&key);
-        let left = self.hover_prev.as_ref() == Some(&key);
-        let row = row.on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.set_hover(&key, *hovered, cx)));
-        let tint = move |t: f32| Hsla::from(rgb(color)).opacity(t);
-        if entered {
-            row.with_animation(eid("hover-in", self.hover_seq), ease(90), move |el, t| el.bg(tint(t)))
-                .into_any_element()
-        } else if left {
-            row.with_animation(eid("hover-out", self.hover_seq), ease(240), move |el, t| el.bg(tint(1. - t)))
-                .into_any_element()
-        } else {
-            row.into_any_element()
-        }
-    }
-
     /// Shows, hides or closes the Studio of lane `lane` of `place` in this workspace. The host's
     /// engine does it, and the change comes back in a snapshot.
     /// Installs or updates the bridge plugin; Settings and Places follow it in snapshots.
@@ -777,13 +744,13 @@ impl Hangar {
             })
             .flex()
             .items_center()
-            .gap(px(3.))
+            .gap(px(4.))
             .mt(px(20.))
-            .mb(px(4.))
+            .mb(px(2.))
             .px(px(8.))
             .mx(px(-8.))
-            .h(px(22.))
-            .rounded(px(5.))
+            .h(px(24.))
+            .rounded(px(6.))
             .cursor_pointer()
             .text_size(TEXT_SM)
             .font_weight(FontWeight::MEDIUM)
@@ -847,12 +814,11 @@ impl Hangar {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .h(px(30.))
+                        .h(px(28.))
                         .px(px(6.))
                         .ml(px(-6.))
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(c().hover)))
                         .when(self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Account), |d| {
                             d.bg(rgb(c().nav_on))
                         })
@@ -880,29 +846,23 @@ impl Hangar {
                                     )
                                 }),
                         )
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(c().title))
-                                .child(name),
-                        )
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(c().title)).child(name))
                         .child(icon("chevron-down", 14., c().muted)),
                 )
                 .child(div().flex_1())
                 .child(
                     div()
                         .flex()
-                        .gap(px(4.))
+                        .gap(px(2.))
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
-                            round("search", "search")
+                            tool_button("search", "search")
                                 .tooltip(tip_keys("Search", "Ctrl K"))
                                 .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
                         )
                         .child(
-                            round("compose", "compose")
+                            tool_button("compose", "compose")
                                 .tooltip(tip_keys("New agent task", "C"))
                                 .on_click(cx.listener(|this, _, window, cx| this.open_task(window, cx))),
                         ),
@@ -918,15 +878,16 @@ impl Hangar {
                 .id("settings-back")
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .h(px(30.))
+                .gap(px(10.))
+                .h(px(28.))
                 .px(px(8.))
                 .mx(px(-8.))
-                .mb(px(14.))
+                .mb(px(12.))
                 .rounded(px(6.))
                 .cursor_pointer()
-                .text_color(rgb(c().muted))
-                .hover(|s| s.bg(rgb(c().hover)).text_color(rgb(c().title)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(c().nav))
+                .hover(|s| s.text_color(rgb(c().title)))
                 .on_click(cx.listener(move |this, _, _, cx| this.go(back, cx)))
                 .child(icon("arrow-left", 16., c().muted))
                 .child("Back to app"),
@@ -960,7 +921,7 @@ impl Hangar {
         let mut agents = div().flex().flex_col();
         if workspace.agents.is_empty() {
             agents =
-                agents.child(div().h(px(30.)).flex().items_center().text_color(rgb(c().faint)).child("No agents yet"));
+                agents.child(div().h(px(28.)).flex().items_center().text_color(rgb(c().faint)).child("No agents yet"));
         }
         for index in self.visible_agents() {
             let agent = &workspace.agents[index];
@@ -1070,15 +1031,13 @@ impl Hangar {
             .flex_shrink_0()
             .items_center()
             .gap(px(10.))
-            .h(px(30.))
+            .h(px(28.))
             .px(px(8.))
             .mx(px(-8.))
             .rounded(px(6.))
             .cursor_pointer()
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(if on { c().title } else { c().nav }))
-            .when(on, |d| d.bg(rgb(c().nav_on)))
-            .active(|s| s.bg(rgb(c().nav_on)))
             .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
             .when_some(chord_key(page), |d, (name, keys)| d.tooltip(tip_keys(name, keys)))
             .when_some(menu, |d, menu| {
@@ -1109,7 +1068,12 @@ impl Hangar {
                     None => badge.into_any_element(),
                 })
             });
-        if on { row.into_any_element() } else { self.hover_fade(key, row, c().hover, cx) }
+        // The open page's row is filled a step; the others fade a fill in under the pointer.
+        if on {
+            row.bg(rgb(c().nav_on)).into_any_element()
+        } else {
+            hover_fill(row, c().lift, c().lift_press).into_any_element()
+        }
     }
 
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
@@ -1126,8 +1090,9 @@ impl Render for Hangar {
         }
         self.sync_skill_editor(window, cx);
         self.width = window.viewport_size().width;
+        self.height = window.viewport_size().height;
         let now = SystemTime::now();
-        div()
+        let root = div()
             .id("root")
             .track_focus(&self.focus)
             .relative()
@@ -1159,7 +1124,9 @@ impl Render for Hangar {
             .children(self.render_menu(cx))
             .children(self.render_overlay(cx))
             .children(self.toast.as_ref().map(|t| toast(t.text.clone(), t.seq, t.leaving)))
-            .into_any_element()
+            .into_any_element();
+        end_frame(window);
+        root
     }
 }
 
@@ -1188,7 +1155,7 @@ impl Hangar {
                     .pb(px(TITLE_BAR))
                     .child(h1("Hangar"))
                     .child(muted("You're signed out."))
-                    .child(div().mt(px(8.)).child(pill("sign-in", "Sign in", Pill::Primary, None).on_click(
+                    .child(div().mt(px(8.)).child(button("sign-in", "Sign in", Tone::Primary, None).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.signed_out = false;
                             cx.notify();

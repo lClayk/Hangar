@@ -46,20 +46,23 @@ pub fn diff_stats(folder: &Path) -> Result<DiffStats, String> {
 }
 
 /// The working copy's diff of `file` (a path as `diff_stats` lists it) against HEAD, as git prints
-/// it; a new untracked file reads as all added.
-pub fn file_diff(folder: &Path, file: &str) -> Result<String, String> {
+/// it; a new untracked file reads as all added. None when the folder is not in a git repository,
+/// so there is no history to compare with.
+pub fn file_diff(folder: &Path, file: &str) -> Result<Option<String>, String> {
     if Path::new(file).components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
         return Err(format!("{file} is not a path inside the working copy."));
     }
     // Outside a repository, git diff compares files instead and says something confusing.
-    git(folder, &["rev-parse", "--git-dir"]).map_err(|_| format!("{} is not a git repository.", folder.display()))?;
+    if git(folder, &["rev-parse", "--git-dir"]).is_err() {
+        return Ok(None);
+    }
     let diff = git(folder, &["diff", "HEAD", "--", file])?;
     if !diff.is_empty() || git(folder, &["ls-files", "--others", "--exclude-standard", "--", file])?.is_empty() {
-        return Ok(diff);
+        return Ok(Some(diff));
     }
     let text = std::fs::read_to_string(folder.join(file)).map_err(|e| format!("Could not read {file}: {e}"))?;
     let lines: Vec<String> = text.lines().map(|line| format!("+{line}")).collect();
-    Ok(format!("@@ new file @@\n{}", lines.join("\n")))
+    Ok(Some(format!("@@ new file @@\n{}", lines.join("\n"))))
 }
 
 fn line_count(data: &[u8]) -> u32 {
@@ -110,5 +113,9 @@ mod tests {
         let files = vec!["src/a.luau".to_string(), "src/new.luau".into()];
         assert_eq!(diff_stats(repo).unwrap(), DiffStats { files, added: 2, removed: 1 });
         assert!(diff_stats(&dir.path().join("missing")).is_err());
+
+        assert!(file_diff(repo, "src/a.luau").unwrap().is_some_and(|diff| diff.contains("+local a = 2")));
+        let plain = tempfile::tempdir().unwrap();
+        assert_eq!(file_diff(plain.path(), "a.luau"), Ok(None), "no git history to compare with");
     }
 }

@@ -11,7 +11,6 @@ use hangar_core::{
     SyncStatus,
 };
 
-use crate::agent::small;
 use crate::forms::Confirm;
 use crate::menu::MenuKind;
 use crate::overview::link;
@@ -65,7 +64,7 @@ pub fn render(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         .child(
             div()
                 .id("places-info")
-                .p(px(3.))
+                .p(px(4.))
                 .tooltip(tip(
                     "Each place syncs from its project folder. Each agent works in a lane: the place's folder \
                      in its own working copy, with a Studio of its own.",
@@ -75,18 +74,18 @@ pub fn render(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         .child(div().flex_1())
         .when(hidden, |d| {
             d.child(
-                pill("close-hidden", "Close hidden", Pill::Outline, None)
+                button("close-hidden", "Close hidden", Tone::Secondary, None)
                     .tooltip(tip("Close every hidden lane Studio"))
                     .on_click(cx.listener(|this, _, _, cx| this.close_hidden(cx))),
             )
         })
         .child(
-            pill("import-place", "Import place", Pill::Outline, Some("arrow-down"))
+            button("import-place", "Import place", Tone::Secondary, Some("arrow-down"))
                 .tooltip(tip("Make a project from a place open in Studio"))
                 .on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx))),
         )
         .child(
-            pill("add-place", "Add place", Pill::Outline, Some("plus"))
+            button("add-place", "Add place", Tone::Secondary, Some("plus"))
                 .on_click(cx.listener(|this, _, window, cx| this.open_place(None, window, cx))),
         );
 
@@ -100,7 +99,7 @@ pub fn render(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
             list.child(empty(
                 "No places yet. A place syncs a Roblox place from its project folder.",
                 Some(
-                    pill("empty-add-place", "Add place", Pill::Primary, Some("plus"))
+                    button("empty-add-place", "Add place", Tone::Primary, Some("plus"))
                         .on_click(cx.listener(|this, _, window, cx| this.open_place(None, window, cx))),
                 ),
             ))
@@ -125,10 +124,10 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
     let protects = hangar && workspace.protects(place);
 
     let switch_button = (place.mode != SyncMode::None).then(|| {
-        pill(
+        button(
             eid("sync", index),
             if serving { "Stop" } else { "Start" },
-            Pill::Outline,
+            Tone::Secondary,
             Some(if serving { "stop" } else { "play" }),
         )
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -204,18 +203,22 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
     card(rows).into_any_element()
 }
 
-/// A small outlined tag with an icon, for a state that matters: protected, synced by someone else.
+/// A tag led by an icon, for a state that matters: protected, synced by someone else.
 fn badge(glyph: &'static str, text: impl Into<SharedString>) -> Div {
     div()
         .flex()
+        .flex_shrink_0()
         .items_center()
         .gap(px(4.))
-        .px(px(6.))
         .h(px(20.))
+        .pl(px(5.))
+        .pr(px(6.))
         .rounded(px(4.))
         .border_1()
-        .border_color(rgb(c().border_2))
+        .border_color(rgba(c().lift_edge))
+        .bg(rgba(c().lift))
         .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(c().muted))
         .child(icon(glyph, 12., c().muted))
         .child(text.into())
@@ -253,7 +256,7 @@ fn problem(sync: &SyncStatus) -> Option<String> {
 /// A one-line note in a card: an icon in its color, then the text.
 fn note(glyph: &'static str, color: u32, text: impl Into<SharedString>) -> Div {
     card_row()
-        .min_h(px(36.))
+        .min_h(px(40.))
         .py(px(8.))
         .child(icon(glyph, 14., color))
         .child(meta(text).flex_1().min_w_0().text_color(rgb(color)))
@@ -262,7 +265,7 @@ fn note(glyph: &'static str, color: u32, text: impl Into<SharedString>) -> Div {
 /// Two-way sync is on, but a Studio's bridge is too old to send its edits back.
 fn one_way(view: &Hangar, id: ElementId, cx: &mut Context<Hangar>) -> Div {
     let installing = view.bridge.installing;
-    let button = small(id, if installing { "Installing" } else { "Update bridge" });
+    let button = button_sm(id, if installing { "Installing" } else { "Update bridge" }, Tone::Secondary);
     let button =
         if installing { button } else { button.on_click(cx.listener(|this, _, _, cx| this.install_bridge(cx))) };
     note(
@@ -292,13 +295,13 @@ fn switches(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hangar>
                 cx.notify();
             }))
             .child(switch(on, slide))
-            .child(meta(label).text_color(rgb(c().text)))
+            .child(meta(label).font_weight(FontWeight::MEDIUM).text_color(rgb(c().text)))
     };
     let journal = place.sync.journal.clone();
     card_row()
-        .min_h(px(40.))
+        .min_h(px(44.))
         .py(px(8.))
-        .gap(px(22.))
+        .gap(px(24.))
         .child(flag(PlaceFlag::TwoWay, "Two-way", "Edits made in Studio are written to the files", cx))
         .child(flag(
             PlaceFlag::Protected,
@@ -336,7 +339,7 @@ fn divergences(
     let scope = lane.unwrap_or(0) as usize * 10_000;
     let resolve = |id: ElementId, label: &'static str, keys: Vec<String>, keep: Keep, cx: &mut Context<Hangar>| {
         let place = place.to_string();
-        small(id, label).on_click(cx.listener(move |this, _, _, cx| {
+        button_sm(id, label, Tone::Secondary).on_click(cx.listener(move |this, _, _, cx| {
             let workspace = this.workspace_id();
             this.run(Command::Resolve { workspace, place: place.clone(), lane, keys: keys.clone(), keep });
             cx.notify();
@@ -441,48 +444,52 @@ fn lane_rows(view: &Hangar, lane: &LaneStudio, mode: &SyncMode, cx: &mut Context
         1 => "Playtest · 1 player".to_string(),
         n => format!("Playtest · {n} players"),
     });
-    let row =
-        card_row()
-            .min_h(px(36.))
-            .py(px(6.))
-            .pl(px(42.))
-            .child(icon("window", 14., c().muted))
-            .child(row_title(format!("Lane {}", lane.lane)).flex_shrink_0())
-            .children(agents.into_iter().map(|(index, title)| {
-                link(eid("lane-agent", key + index), title)
-                    .min_w_0()
-                    .truncate()
-                    .flex_shrink(1.)
-                    .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(index), cx)))
-            }))
-            .child(tag(if studio == Studio::Hidden { "Hidden" } else { "Shown" }))
-            .child(view.sync_dot(&lane.place, lane.lane, lane.sync.state))
-            .child(
-                sync_link(eid("lane-sync", key), &lane.sync, mode, place.clone(), number, cx)
-                    .text_size(TEXT_SM)
-                    .flex_shrink(1.),
-            )
-            .children(playtest.map(tag))
-            .child(div().flex_1())
-            .children(lane.sync.journal.clone().map(|journal| {
-                link(eid("lane-journal", key), "Journal")
-                    .text_size(TEXT_SM)
-                    .tooltip(tip("Copies of the files two-way sync overwrote or deleted in this lane"))
-                    .on_click(move |_, _, cx| {
-                        let _ = std::fs::create_dir_all(&journal);
-                        cx.open_with_system(&journal);
-                    })
-            }))
-            .child(
-                icon_button(eid("lane-folder", key), "folder", "Open folder")
-                    .on_click(move |_, _, cx| cx.open_with_system(&folder)),
-            )
-            .child(small(eid("lane-toggle", key), if studio == Studio::Hidden { "Show" } else { "Hide" }).on_click(
-                cx.listener(move |this, _, _, cx| this.set_studio(place.clone(), number, studio.toggled(), cx)),
-            ))
-            .child(small(eid("lane-close", key), "Close").on_click(
+    let row = card_row()
+        .min_h(px(36.))
+        .py(px(6.))
+        .pl(px(42.))
+        .child(icon("window", 14., c().muted))
+        .child(row_title(format!("Lane {}", lane.lane)).flex_shrink_0())
+        .children(agents.into_iter().map(|(index, title)| {
+            link(eid("lane-agent", key + index), title)
+                .min_w_0()
+                .truncate()
+                .flex_shrink(1.)
+                .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(index), cx)))
+        }))
+        .child(tag(if studio == Studio::Hidden { "Hidden" } else { "Shown" }))
+        .child(view.sync_dot(&lane.place, lane.lane, lane.sync.state))
+        .child(
+            sync_link(eid("lane-sync", key), &lane.sync, mode, place.clone(), number, cx)
+                .text_size(TEXT_SM)
+                .flex_shrink(1.),
+        )
+        .children(playtest.map(tag))
+        .child(div().flex_1())
+        .children(lane.sync.journal.clone().map(|journal| {
+            link(eid("lane-journal", key), "Journal")
+                .text_size(TEXT_SM)
+                .tooltip(tip("Copies of the files two-way sync overwrote or deleted in this lane"))
+                .on_click(move |_, _, cx| {
+                    let _ = std::fs::create_dir_all(&journal);
+                    cx.open_with_system(&journal);
+                })
+        }))
+        .child(
+            icon_button(eid("lane-folder", key), "folder", "Open folder")
+                .on_click(move |_, _, cx| cx.open_with_system(&folder)),
+        )
+        .child(
+            button_sm(eid("lane-toggle", key), if studio == Studio::Hidden { "Show" } else { "Hide" }, Tone::Secondary)
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.set_studio(place.clone(), number, studio.toggled(), cx)),
+                ),
+        )
+        .child(
+            button_sm(eid("lane-close", key), "Close", Tone::Secondary).on_click(
                 cx.listener(move |this, _, _, cx| this.set_studio(close.clone(), number, Studio::Closed, cx)),
-            ));
+            ),
+        );
     let mut rows = vec![row.into_any_element()];
     if let Some(problem) = problem(&lane.sync) {
         rows.push(note("status-x", c().red, problem).pl(px(42.)).into_any_element());
@@ -506,16 +513,13 @@ fn place_ids(place: &Place) -> String {
 /// Which MCP gives agents their Studio tools.
 fn tools(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let current = view.workspace().studio_tools;
-    card(StudioTools::ALL.into_iter().enumerate().map(|(index, tools)| {
+    list_card(StudioTools::ALL.into_iter().enumerate().map(|(index, tools)| {
         let note = match tools {
             StudioTools::Hangar => "Built in. Grows to cover every Studio job.",
             StudioTools::StudioMcp => "Studio's built-in MCP, for jobs Hangar doesn't cover yet.",
             StudioTools::Community => "The community Studio MCP.",
         };
-        card_row()
-            .id(eid("tools", index))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(c().card_hover)))
+        link_row(eid("tools", index))
             .on_click(cx.listener(move |this, _, _, cx| this.set_studio_tools(tools, cx)))
             .child(radio(current == tools))
             .child(row_title(tools.label()))
@@ -543,7 +547,7 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
         0 => format!("{} sync", sheet.place),
         lane => format!("{}, lane {lane} sync", sheet.place),
     };
-    let section = |label: String| meta(label).px(px(20.)).pt(px(14.)).pb(px(6.));
+    let section = |label: String| meta(label).font_weight(FontWeight::MEDIUM).px(px(20.)).pt(px(16.)).pb(px(6.));
     let studios: Vec<AnyElement> = sync
         .studios
         .iter()
@@ -568,18 +572,20 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .px(px(20.))
-                .pt(px(16.))
+                .pl(px(20.))
+                .pr(px(12.))
+                .pt(px(14.))
                 .child(sync_dot(sync.state))
                 .child(
                     div()
                         .flex_1()
                         .text_size(px(15.))
+                        .line_height(px(20.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(c().title))
                         .child(title),
                 )
-                .child(time("Esc"))
+                .child(kbd("Esc"))
                 .child(
                     icon_button("sync-close", "x", "Close")
                         .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),

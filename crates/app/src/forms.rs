@@ -4,6 +4,7 @@
 //! problem shows in its footer. The skill page's fields live here too, written to the skill's file
 //! a moment after the last edit.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -12,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{AgentId, Command, Env, Key, PlaceIds, Secret, SkillKind, SyncMode, after_removal, discover, skills};
 
-use crate::agent::{DiffSheet, diff_sheet};
+use crate::agent::{DiffSheet, FileDiff, diff_sheet};
 use crate::hub::KeyCheck;
 use crate::ipc::ToHost;
 use crate::places::{SyncSheet, short_path, sync_sheet};
@@ -203,7 +204,7 @@ pub struct SkillEditor {
 
 const PALETTE_HITS: usize = 12;
 /// Palette rows are this tall; the list shows nine before it scrolls.
-const HIT: f32 = 34.;
+const HIT: f32 = 36.;
 /// Shorter than any Open Cloud key, so typing the first characters never asks Roblox.
 const MIN_SECRET: usize = 20;
 /// How long after the last edit a skill is written, or a typed secret checked.
@@ -465,35 +466,41 @@ impl Hangar {
         cx: &mut Context<Self>,
     ) {
         let Some(agent) = self.workspace().agents.get(index).map(|a| a.id) else { return };
-        let sheet = DiffSheet { agent, files, selected, request: 0, diff: None, path: None };
+        let sheet = DiffSheet { agent, files, selected, request: 0, loaded: HashMap::new(), shown: selected };
         self.show(Overlay::Diff(sheet), None, window, cx);
         self.select_diff(selected, cx);
     }
 
-    /// Shows file `index` in the open diff sheet, asking the host for its diff.
+    /// Shows file `index` in the open diff sheet, asking the host for its diff. A file read before
+    /// shows at once; otherwise the sheet keeps the last diff until the answer comes.
     pub fn select_diff(&mut self, index: usize, cx: &mut Context<Self>) {
         self.diff_seq += 1;
         let (id, workspace) = (self.diff_seq, self.workspace_id());
         let Some(Overlay::Diff(sheet)) = &mut self.overlay else { return };
         let Some(file) = sheet.files.get(index).cloned() else { return };
-        (sheet.selected, sheet.request, sheet.diff, sheet.path) = (index, id, None, None);
+        (sheet.selected, sheet.request) = (index, id);
+        if sheet.loaded.contains_key(&index) {
+            sheet.shown = index;
+        }
         let agent = sheet.agent;
         self.link.send(&ToHost::Diff { id, workspace, agent, file });
         cx.notify();
     }
 
-    /// The host's answer to diff request `id`; one for a file no longer shown is dropped.
+    /// The host's answer to diff request `id`: a diff, None outside a git repository, or an
+    /// error. One for a file no longer picked is dropped.
     pub fn diff_answer(
         &mut self,
         id: u64,
-        result: Result<String, String>,
+        result: Result<Option<String>, String>,
         path: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
         if let Some(Overlay::Diff(sheet)) = &mut self.overlay
             && sheet.request == id
         {
-            (sheet.diff, sheet.path) = (Some(result), path);
+            sheet.loaded.insert(sheet.selected, (FileDiff::from_answer(result), path));
+            sheet.shown = sheet.selected;
             cx.notify();
         }
     }
@@ -1124,17 +1131,13 @@ impl Hangar {
                     .with_animation(eid("scrim-in", self.overlay_seq), ease(120), move |el, t| el.bg(scrim.opacity(t))),
             )
             .child(
-                panel
+                floating_surface(panel)
                     .id("floating")
                     .relative()
                     .w(px(width))
                     .flex()
                     .flex_col()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(rgb(c().edge))
-                    .bg(rgb(c().pop))
-                    .shadow_lg()
+                    .overflow_hidden()
                     .occlude()
                     .with_animation(eid("floating-in", self.overlay_seq), ease(160), |el, t| {
                         el.opacity(t).top(px(-6. * (1. - t)))
@@ -1150,29 +1153,28 @@ impl Hangar {
         title: impl Into<SharedString>,
         body: impl IntoElement,
         submit: &'static str,
-        kind: Pill,
+        kind: Tone,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let panel = div()
             .child(
                 div()
                     .px(px(20.))
-                    .pt(px(18.))
+                    .pt(px(20.))
                     .text_size(px(15.))
+                    .line_height(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(c().title))
                     .child(title.into()),
             )
-            .child(div().flex().flex_col().gap(px(14.)).px(px(20.)).pt(px(14.)).pb(px(18.)).child(body))
+            .child(div().flex().flex_col().gap(px(16.)).px(px(20.)).pt(px(16.)).pb(px(20.)).child(body))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .px(px(20.))
-                    .py(px(12.))
-                    .border_t_1()
-                    .border_color(rgb(c().border_2))
+                    .pb(px(20.))
                     .child(div().flex_1().min_w_0().children(self.form_error.map(|problem| {
                         div().truncate().text_size(TEXT_SM).text_color(rgb(c().red)).child(problem).with_animation(
                             eid("form-error", self.form_error_seq),
@@ -1181,15 +1183,15 @@ impl Hangar {
                         )
                     })))
                     .child(
-                        tab_stop(pill("dialog-cancel", "Cancel", Pill::Outline, None))
+                        tab_stop(button("dialog-cancel", "Cancel", Tone::Secondary, None))
                             .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
                     )
                     .child(
-                        tab_stop(pill("dialog-submit", submit, kind, None))
+                        tab_stop(button("dialog-submit", submit, kind, None))
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                     ),
             );
-        self.floating(460., panel, cx)
+        self.floating(520., panel, cx)
     }
 
     pub fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1197,14 +1199,14 @@ impl Hangar {
         Some(match overlay {
             Overlay::Key(form) => {
                 let (title, submit) = if form.index.is_some() { ("Edit key", "Save") } else { ("Add key", "Add key") };
-                self.dialog(title, self.key_body(form, cx), submit, Pill::Primary, cx)
+                self.dialog(title, self.key_body(form, cx), submit, Tone::Primary, cx)
             }
             Overlay::Workspace(form) => {
                 let (title, submit) = if form.index.is_some() { ("Edit game", "Save") } else { ("New game", "Create") };
                 let body = div()
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
+                    .gap(px(16.))
                     .child(labeled("Name", field(&form.name)))
                     .child(
                         div()
@@ -1218,7 +1220,7 @@ impl Hangar {
                         folder_row(form.folder.as_ref(), FolderFor::WorkspaceForm, "None picked", cx),
                     ))
                     .when(!form.found.is_empty(), |body| body.child(labeled("Places found", found_places(form, cx))));
-                self.dialog(title, body, submit, Pill::Primary, cx)
+                self.dialog(title, body, submit, Tone::Primary, cx)
             }
             Overlay::Place(form) => {
                 let current =
@@ -1236,13 +1238,15 @@ impl Hangar {
                 });
                 let modes = segmented("place-mode", items, current, self.slid("place-mode"));
                 let name = match form.index {
-                    Some(_) => labeled("Name", div().h(px(30.)).flex().items_center().child(text(&form.name, cx))),
+                    Some(_) => {
+                        labeled("Name", div().h(px(32.)).flex().items_center().child(row_title(text(&form.name, cx))))
+                    }
                     None => labeled("Name", field(&form.name)),
                 };
                 let body = div()
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
+                    .gap(px(16.))
                     .child(name)
                     .child(
                         div()
@@ -1266,26 +1270,30 @@ impl Hangar {
                     });
                 let (title, submit) =
                     if form.index.is_some() { ("Edit place", "Save") } else { ("Add place", "Add place") };
-                self.dialog(title, body, submit, Pill::Primary, cx)
+                self.dialog(title, body, submit, Tone::Primary, cx)
             }
             Overlay::Task(form) => {
                 let (title, submit) =
                     if form.edit.is_some() { ("Edit task", "Save") } else { ("New agent task", "Create task") };
-                self.dialog(title, self.task_body(form, cx), submit, Pill::Primary, cx)
+                self.dialog(title, self.task_body(form, cx), submit, Tone::Primary, cx)
             }
             Overlay::Rename { title, .. } => {
-                self.dialog("Rename", labeled("Title", field(title)), "Save", Pill::Primary, cx)
+                self.dialog("Rename", labeled("Title", field(title)), "Save", Tone::Primary, cx)
             }
             // Every confirm is for something destructive.
             Overlay::Confirm(confirm) => {
                 let (title, message, submit) = self.confirm_text(*confirm);
-                self.dialog(title, muted(message).line_height(px(20.)), submit, Pill::Danger, cx)
+                self.dialog(title, muted(message).line_height(px(20.)), submit, Tone::Danger, cx)
             }
             Overlay::Palette(palette) => self.palette(palette, cx),
-            Overlay::Diff(sheet) => self.floating(820., diff_sheet(sheet, cx), cx),
+            Overlay::Diff(sheet) => {
+                // The diff body keeps one height for every file: what fits under the sheet's top.
+                let height = (f32::from(self.height) - 110. - 56. - 36. - 48.).clamp(200., 560.);
+                self.floating(820., diff_sheet(sheet, height, cx), cx)
+            }
             Overlay::Sync(sheet) => self.floating(640., sync_sheet(self, sheet, cx), cx),
             Overlay::Import(form) => {
-                self.dialog("Import place", self.import_body(form, cx), "Import", Pill::Primary, cx)
+                self.dialog("Import place", self.import_body(form, cx), "Import", Tone::Primary, cx)
             }
             Overlay::Shortcuts => self.floating(440., shortcuts_sheet(), cx),
         })
@@ -1299,12 +1307,7 @@ impl Hangar {
                 let on = form.reach.contains(&universe);
                 let id = index * 2 + usize::from(experience.env == Env::Test);
                 reach.push(
-                    card_row()
-                        .id(eid("reach", id))
-                        .py(px(8.))
-                        .min_h(px(36.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(c().card_hover)))
+                    link_row(eid("reach", id))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(Overlay::Key(form)) = &mut this.overlay {
                                 match form.reach.iter().position(|u| *u == universe) {
@@ -1325,7 +1328,7 @@ impl Hangar {
         div()
             .flex()
             .flex_col()
-            .gap(px(14.))
+            .gap(px(16.))
             .child(labeled("Name", field(&form.name)))
             .child(labeled("Secret", field(&form.secret).suffix(check_icon(&form.check, form.check_seq))).when_some(
                 match &form.check {
@@ -1349,7 +1352,7 @@ impl Hangar {
                 if reach.is_empty() {
                     muted("No experiences yet. Add universe IDs to a game first.")
                 } else {
-                    card(reach)
+                    list_card(reach)
                 },
             ))
     }
@@ -1396,7 +1399,7 @@ impl Hangar {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(12.))
             .child(beside("Title", field(&form.title)))
             .child(beside("Goal", text_area(&form.goal, px(110.))))
             .child(beside(
@@ -1480,16 +1483,8 @@ impl Hangar {
                     (0, None) => "Place file".to_string(),
                     (place, None) => format!("Place {place}"),
                 };
-                div()
-                    .id(eid("import-studio", i))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .h(px(32.))
-                    .px(px(10.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(c().card_hover)))
+                link_row(eid("import-studio", i))
+                    .mx(px(-12.))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let Some(Overlay::Import(form)) = &mut this.overlay else { return };
                         form.studio = Some(id);
@@ -1516,7 +1511,7 @@ impl Hangar {
         div()
             .flex()
             .flex_col()
-            .gap(px(14.))
+            .gap(px(16.))
             .child(labeled("Studio", studios))
             .child(labeled("Name", field(&form.name)))
             .child(labeled(
@@ -1581,7 +1576,7 @@ impl Hangar {
         let hits = self.hits(&text(&palette.query, cx));
         // One highlight behind the rows, sliding 120 ms between them; the list's first child.
         let at = |row: usize| 4. + HIT * row as f32;
-        let highlight = div().absolute().left(px(4.)).right(px(4.)).h(px(HIT)).rounded(px(6.)).bg(rgb(c().input));
+        let highlight = div().absolute().left(px(4.)).right(px(4.)).h(px(HIT)).rounded(px(6.)).bg(rgba(c().lift_hover));
         let highlight = match palette.from {
             Some((from, seq)) => {
                 let (from, to) = (at(from), at(palette.selected));
@@ -1616,7 +1611,7 @@ impl Hangar {
                     .items_center()
                     .gap(px(10.))
                     .h(px(HIT))
-                    .px(px(10.))
+                    .px(px(12.))
                     .rounded(px(6.))
                     .cursor_pointer()
                     // The pointer moves the one highlight, so hover and keys never light two rows.
@@ -1631,7 +1626,7 @@ impl Hangar {
                         this.go_to(target, window, cx);
                     }))
                     .child(icon(hit.icon, 16., c().muted))
-                    .child(div().flex_1().min_w_0().truncate().text_color(rgb(c().text)).child(hit.label))
+                    .child(row_title(hit.label).flex_1().min_w_0().truncate())
                     .child(time(hit.kind)),
             );
         }
@@ -1640,13 +1635,14 @@ impl Hangar {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .px(px(14.))
-                    .h(px(48.))
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .h(px(52.))
                     .border_b_1()
                     .border_color(rgb(c().border_2))
                     .child(icon("search", 16., c().muted))
-                    .child(Input::new(&palette.query).appearance(false).text_size(px(14.))),
+                    .child(Input::new(&palette.query).appearance(false).text_size(px(15.)))
+                    .child(kbd("Esc")),
             )
             .child(list);
         self.floating(560., panel, cx)
@@ -1659,7 +1655,7 @@ fn beside(label: &'static str, control: impl IntoElement) -> Div {
         .flex()
         .items_start()
         .gap(px(12.))
-        .child(meta(label).w(px(56.)).flex_shrink_0().pt(px(6.)))
+        .child(meta(label).font_weight(FontWeight::MEDIUM).w(px(56.)).flex_shrink_0().pt(px(8.)))
         .child(div().flex_1().min_w_0().child(control))
 }
 
@@ -1693,7 +1689,7 @@ pub fn folder_row(folder: Option<&PathBuf>, target: FolderFor, empty: &'static s
             None => muted(empty).flex_1(),
         })
         .child(
-            tab_stop(pill(id, "Choose", Pill::Outline, Some("folder")))
+            tab_stop(button(id, "Choose", Tone::Secondary, Some("folder")))
                 .on_click(cx.listener(move |this, _, window, cx| this.pick_folder(target, window, cx))),
         )
 }
@@ -1714,16 +1710,8 @@ fn found_places(form: &WorkspaceForm, cx: &mut Context<Hangar>) -> Div {
             .or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_default();
         let mode = found.mode.as_ref().map(|(mode, _)| mode.label()).unwrap_or(SyncMode::Hangar.label());
-        div()
-            .id(eid("found-place", i))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .h(px(30.))
-            .px(px(8.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(c().card_hover)))
+        link_row(eid("found-place", i))
+            .mx(px(-12.))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(Overlay::Workspace(form)) = &mut this.overlay
                     && let Some(found) = form.found.get_mut(i)
@@ -1739,28 +1727,36 @@ fn found_places(form: &WorkspaceForm, cx: &mut Context<Hangar>) -> Div {
     }))
 }
 
-/// The `?` cheat sheet: every shortcut, its keys in faint.
+/// The `?` cheat sheet: every shortcut, its keys as keycaps.
 fn shortcuts_sheet() -> Div {
-    let rows = crate::view::shortcuts().into_iter().map(|(keys, label)| {
+    let rows = crate::view::shortcuts().into_iter().map(|(combo, label)| {
         div()
             .flex()
             .items_center()
-            .h(px(28.))
+            .h(px(32.))
             .px(px(20.))
             .child(div().flex_1().text_color(rgb(c().text)).child(label))
-            .child(time(keys))
+            .child(keycaps(combo))
     });
     div()
         .pb(px(12.))
         .child(
             div()
+                .flex()
+                .items_center()
                 .px(px(20.))
-                .pt(px(18.))
-                .pb(px(10.))
-                .text_size(px(15.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(c().title))
-                .child("Shortcuts"),
+                .pt(px(20.))
+                .pb(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(15.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(c().title))
+                        .child("Shortcuts"),
+                )
+                .child(kbd("Esc")),
         )
         .children(rows)
 }

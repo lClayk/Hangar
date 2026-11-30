@@ -355,24 +355,27 @@ impl Hangar {
     /// The open menu over a scrim that closes it, or nothing.
     pub fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
-        let mut panel = div()
+        let mut panel = floating_surface(div())
             .id("menu")
             .relative()
             .w(px(menu.kind.width()))
             .p(px(4.))
             .flex()
             .flex_col()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(c().edge))
-            .bg(rgb(c().pop))
-            .shadow_lg()
+            .rounded(px(10.))
             .occlude();
         let mut index = 0;
         for row in self.menu_rows(menu.kind) {
             panel = match row {
                 Row::Rule => panel.child(rule()),
-                Row::Label(text) => panel.child(meta(text).px(px(8.)).pt(px(6.)).pb(px(2.))),
+                Row::Label(text) => panel.child(
+                    meta(text)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(c().faint))
+                        .px(px(8.))
+                        .pt(px(6.))
+                        .pb(px(4.)),
+                ),
                 Row::Profile => panel.child(
                     div()
                         .flex()
@@ -404,7 +407,7 @@ impl Hangar {
                     };
                     panel.child(
                         menu_item(eid("menu-item", at))
-                            .when(menu.selected == Some(at), |d| d.bg(rgb(c().input)))
+                            .when(menu.selected == Some(at), |d| d.bg(rgba(c().lift_hover)))
                             .when(danger, |d| d.text_color(rgb(c().red)))
                             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                 if let (true, Some(menu)) = (*hovered, &mut this.menu)
@@ -417,7 +420,7 @@ impl Hangar {
                             .on_click(cx.listener(move |this, _, window, cx| this.pick(action, window, cx)))
                             .child(lead)
                             .child(div().flex_1().min_w_0().truncate().child(label))
-                            .when_some(keys, |d, keys| d.child(time(keys)))
+                            .when_some(keys, |d, combo| d.child(keycaps(combo)))
                             .when(badge > 0, |d| {
                                 d.child(
                                     div()
@@ -459,16 +462,16 @@ pub fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {
         .id(id)
         .flex()
         .items_center()
-        .gap(px(9.))
+        .gap(px(10.))
         .h(px(30.))
         .px(px(8.))
-        .rounded(px(5.))
+        .rounded(px(6.))
         .cursor_pointer()
         .text_color(rgb(c().text))
-        .active(|s| s.bg(rgb(c().border_2)))
+        .active(|s| s.bg(rgba(c().lift)))
 }
 
 /// A hairline between menu groups.
 pub fn rule() -> Div {
-    div().my(px(4.)).h(px(1.)).bg(rgb(c().border_2))
+    div().my(px(4.)).mx(px(-4.)).h(px(1.)).bg(rgb(c().border_2))
 }

@@ -1,10 +1,15 @@
-//! Small shared pieces: icons, status glyphs, pill buttons, cards, property rows, the type scale,
-//! toasts and empty states. Pages and overlays build from these, so the look stays in one place.
+//! Hangar's design system: icons, status glyphs, buttons, keycaps, cards and lists, the type scale,
+//! fields, toasts and empty states. Pages and overlays build from these, so the look stays in one
+//! place.
+//!
+//! The scale: text 13 (secondary 12, keycaps and tags 11); weights 400 body, 500 row titles and
+//! buttons, 600 headings. Controls are 28 tall (compact 24, fields 32) with radius 6; cards radius
+//! 8; floating panels radius 12. Spacing sits on a 4px grid. Hover and press ease (`hot`), never pop.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -20,6 +25,135 @@ pub fn ease(ms: u64) -> Animation {
     Animation::new(Duration::from_millis(ms)).with_easing(ease_out_quint())
 }
 
+// Eased hover and press. Each control the pointer is on, or just left, has a tween of its level
+// (0 at rest, 1 hovered, 2 pressed) keyed by its element id. Hover and press events retarget the
+// tween and refresh the window; while any tween moves, `end_frame` asks for one more frame, and once
+// all have settled nothing repaints. A control that stops rendering drops its tween.
+
+/// One control's level, moving from `from` to `to` since `start`.
+struct Tween {
+    from: f32,
+    to: f32,
+    start: Instant,
+}
+
+impl Tween {
+    /// Rising (hover, press) takes 100 ms, settling back 150 ms.
+    fn seconds(&self) -> f32 {
+        if self.to > self.from { 0.10 } else { 0.15 }
+    }
+
+    /// The level now, eased out, and whether it is still moving.
+    fn at(&self, now: Instant) -> (f32, bool) {
+        let t = now.duration_since(self.start).as_secs_f32() / self.seconds();
+        if t >= 1. {
+            return (self.to, false);
+        }
+        let eased = 1. - (1. - t).powi(3);
+        (self.from + (self.to - self.from) * eased, true)
+    }
+}
+
+#[derive(Default)]
+struct Hot {
+    tweens: HashMap<ElementId, Tween>,
+    /// Controls rendered this frame.
+    seen: HashSet<ElementId>,
+    /// Whether a tween read this frame is still moving.
+    moving: bool,
+}
+
+thread_local! {
+    static HOT: RefCell<Hot> = RefCell::new(Hot::default());
+}
+
+/// Starts control `key` easing from where it is toward level `to`.
+fn retarget(key: &ElementId, to: f32) {
+    HOT.with_borrow_mut(|hot| {
+        let now = Instant::now();
+        let current = hot.tweens.get(key).map(|t| (t.at(now).0, t.to));
+        if current.is_none_or(|(_, target)| target != to) {
+            let from = current.map_or(0., |(at, _)| at);
+            hot.tweens.insert(key.clone(), Tween { from, to, start: now });
+        }
+    });
+}
+
+/// The eased level of control `key` this frame: 0 at rest, 1 hovered, 2 pressed.
+fn level(key: &ElementId) -> f32 {
+    HOT.with_borrow_mut(|hot| {
+        let Some(tween) = hot.tweens.get(key) else { return 0. };
+        let (level, moving) = tween.at(Instant::now());
+        hot.moving |= moving;
+        hot.seen.insert(key.clone());
+        level
+    })
+}
+
+/// Call after the window's render: drops tweens of controls that settled at rest or no longer
+/// render, and asks for another frame while any still moves.
+pub fn end_frame(window: &Window) {
+    let moving = HOT.with_borrow_mut(|hot| {
+        let now = Instant::now();
+        let Hot { tweens, seen, moving } = hot;
+        tweens.retain(|key, tween| seen.contains(key) && !(tween.to == 0. && !tween.at(now).1));
+        seen.clear();
+        std::mem::take(moving)
+    });
+    if moving {
+        window.request_animation_frame();
+    }
+}
+
+/// Gives `el` (which has an id) eased hover and press, and returns its level this frame for the
+/// caller to color it with `mix`.
+pub fn hot(mut el: Stateful<Div>) -> (Stateful<Div>, f32) {
+    let Some(key) = el.interactivity().element_id.clone() else { return (el, 0.) };
+    let now = level(&key);
+    let (hover, down, up, out) = (key.clone(), key.clone(), key.clone(), key);
+    let el = el
+        .on_hover(move |on, window, _| {
+            retarget(&hover, if *on { 1. } else { 0. });
+            window.refresh();
+        })
+        .on_mouse_down(MouseButton::Left, move |_, window, _| {
+            retarget(&down, 2.);
+            window.refresh();
+        })
+        .on_mouse_up(MouseButton::Left, move |_, window, _| {
+            retarget(&up, 1.);
+            window.refresh();
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, window, _| {
+            retarget(&out, 0.);
+            window.refresh();
+        });
+    (el, now)
+}
+
+/// A color for `level` between its rest, hover and press colors.
+pub fn mix(level: f32, [rest, hover, press]: [Rgba; 3]) -> Hsla {
+    let lerp = |a: Rgba, b: Rgba, t: f32| Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    };
+    if level <= 1. { lerp(rest, hover, level.max(0.)) } else { lerp(hover, press, (level - 1.).min(1.)) }.into()
+}
+
+/// `color` (0xRRGGBBAA) with no alpha: the rest state of a fill that fades in.
+fn clear(color: u32) -> Rgba {
+    Rgba { a: 0., ..rgba(color) }
+}
+
+/// A row or control that fades in `fill` (0xRRGGBBAA, a `lift` token) under the pointer and turns
+/// `press` while pressed. For clickable list rows and sidebar rows.
+pub fn hover_fill(el: Stateful<Div>, fill: u32, press: u32) -> Stateful<Div> {
+    let (el, level) = hot(el);
+    el.bg(mix(level, [clear(fill), rgba(fill), rgba(press)]))
+}
+
 /// A tooltip builder for `.tooltip(...)`.
 pub fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |window, cx| Tooltip::new(text).build(window, cx)
@@ -31,17 +165,48 @@ pub fn tip_text(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App)
     move |window, cx| Tooltip::new(text.clone()).build(window, cx)
 }
 
-/// A tooltip with its shortcut after the label, in faint: `.tooltip(tip_keys("Search", "Ctrl K"))`.
-pub fn tip_keys(label: &'static str, keys: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+/// A tooltip with its shortcut as keycaps after the label: `.tooltip(tip_keys("Search", "Ctrl K"))`.
+pub fn tip_keys(label: &'static str, combo: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |window, cx| {
-        Tooltip::element(move |_, _| {
-            div().flex().gap(px(8.)).child(label).child(div().text_color(rgb(c().faint)).child(keys))
-        })
-        .build(window, cx)
+        Tooltip::element(move |_, _| div().flex().items_center().gap(px(8.)).child(label).child(keycaps(combo)))
+            .build(window, cx)
     }
 }
 
-/// An icon from assets/icons, drawn in `color`.
+/// One key as a keycap, 18 tall with radius 4: "Esc", "K".
+pub fn kbd(key: impl Into<SharedString>) -> Div {
+    div()
+        .h(px(18.))
+        .min_w(px(18.))
+        .px(px(5.))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgba(c().lift_edge))
+        .bg(rgba(c().lift))
+        .font_family(FONT)
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(c().muted))
+        .child(key.into())
+}
+
+/// A shortcut as keycaps, one per space-separated key: `keycaps("Ctrl Shift A")`, `keycaps("G O")`.
+pub fn keycaps(combo: &str) -> Div {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(3.))
+        .children(combo.split_whitespace().map(|key| kbd(key.to_string())))
+}
+
+/// An icon from assets/icons, drawn in `color`: 14 in buttons and rows, 16 in the sidebar and top
+/// bars.
 pub fn icon(name: &'static str, size: f32, color: u32) -> Svg {
     svg().path(format!("icons/{name}.svg")).size(px(size)).flex_shrink_0().text_color(rgb(color))
 }
@@ -91,8 +256,8 @@ pub fn status_label(status: Status) -> &'static str {
     }
 }
 
-/// The recessed track of a segmented control. Prefer `segmented`, which also slides; fill this
-/// one with `segment`s for a control that never needs to.
+/// The recessed track of a segmented control, 28 tall. Prefer `segmented`, which also slides;
+/// fill this one with `segment`s for a control that never needs to.
 pub fn segments() -> Div {
     div()
         .relative()
@@ -101,16 +266,15 @@ pub fn segments() -> Div {
         .p(px(2.))
         .gap(px(2.))
         .rounded(px(7.))
-        .bg(rgb(c().panel))
+        .bg(rgba(c().well))
         .border_1()
-        .border_color(rgb(c().border))
+        .border_color(rgba(c().lift_edge))
 }
 
 /// One option of a segmented control, raised while it is the current one.
 pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .min_w(px(52.))
+    let (el, level) = hot(div().id(id));
+    el.min_w(px(52.))
         .h(px(22.))
         .px(px(10.))
         .flex()
@@ -122,9 +286,11 @@ pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: boo
         .text_size(TEXT_SM)
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .text_color(rgb(if on { c().title } else { c().muted }))
-        .when(on, |d| d.bg(rgb(c().input)).border_color(rgb(c().border_2)))
-        .when(!on, |d| d.hover(|s| s.text_color(rgb(c().text))).active(|s| s.bg(rgb(c().nav_on))))
+        .when(on, |d| d.text_color(rgb(c().title)).bg(rgb(c().input)).border_color(rgb(c().border_2)))
+        .when(!on, |d| {
+            d.text_color(mix(level, [rgb(c().muted), rgb(c().text), rgb(c().text)]))
+                .bg(mix(level, [clear(c().lift), rgba(c().lift), rgba(c().lift_press)]))
+        })
         .child(label.into())
 }
 
@@ -189,7 +355,7 @@ pub fn segmented(
 
 /// An on/off switch; when `slide` is set (the user just flipped it) the knob slides across.
 pub fn switch(on: bool, slide: Option<ElementId>) -> Div {
-    let (width, knob, inset) = (30., 14., 3.);
+    let (width, knob, inset) = (28., 12., 3.);
     let (off_x, on_x) = (inset, width - knob - inset);
     let dot = div()
         .absolute()
@@ -198,11 +364,11 @@ pub fn switch(on: bool, slide: Option<ElementId>) -> Div {
         .size(px(knob))
         .rounded_full()
         .bg(rgb(if on { c().frame } else { c().muted }));
-    let track = div().relative().flex_shrink_0().w(px(width)).h(px(knob + inset * 2.)).rounded_full().bg(rgb(if on {
-        c().title
+    let track = div().relative().flex_shrink_0().w(px(width)).h(px(knob + inset * 2.)).rounded_full().bg(if on {
+        rgb(c().title)
     } else {
-        c().border_2
-    }));
+        rgba(c().lift_hover)
+    });
     match slide {
         Some(id) => {
             let (from, to) = if on { (off_x, on_x) } else { (on_x, off_x) };
@@ -217,13 +383,14 @@ pub fn setting(label: impl Into<SharedString>, hint: Option<&str>, control: impl
     card_row()
         .gap(px(16.))
         .py(px(12.))
+        .min_h(px(56.))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_w(px(220.))
-                .child(div().text_color(rgb(c().text)).child(label.into()))
+                .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().text)).child(label.into()))
                 .when_some(hint, |d, hint| d.child(meta(hint.to_string()).mt(px(2.)))),
         )
         .child(control)
@@ -236,7 +403,7 @@ pub fn radio(on: bool) -> Div {
         .flex_shrink_0()
         .rounded_full()
         .border(px(1.5))
-        .border_color(rgb(if on { c().title } else { c().muted }))
+        .border_color(rgb(if on { c().title } else { c().faint }))
         .flex()
         .items_center()
         .justify_center()
@@ -273,69 +440,130 @@ pub fn sync_label(sync: &SyncStatus, mode: &SyncMode) -> String {
     }
 }
 
+/// What a button looks like.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Pill {
-    Outline,
+pub enum Tone {
     /// The one light button on a surface: the action you most likely want.
     Primary,
-    /// Something destructive (Delete, Remove, Reset, End session, Deny): outlined, red text.
+    /// The default: a filled surface a step above its background with a low-contrast border.
+    Secondary,
+    /// No fill or border until hovered, for toolbars and row actions.
+    Ghost,
+    /// Something destructive (Delete, Remove, Reset, End session, Deny): secondary, in red.
     Danger,
-    /// Can't be clicked right now: sunk into the panel with faint text; give it a tooltip saying why.
+    /// Can't be clicked right now: sunk into its surface with faint text; give it a tooltip saying why.
     Off,
 }
 
-/// A round button, outlined, light or red, with an optional leading icon. Hover lightens it,
-/// press sinks it a shade; `disabled` dims it. Inside dialogs, `tab_stop` lets Tab reach it, and
-/// it shows keyboard focus with the `focus` border.
-pub fn pill(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    kind: Pill,
-    lead: Option<&'static str>,
-) -> Stateful<Div> {
-    let lead_color = match kind {
-        Pill::Outline => c().muted,
-        Pill::Primary => c().frame,
-        Pill::Danger => c().red,
-        Pill::Off => c().faint,
-    };
-    pill_with(id, label, kind, lead.map(|name| icon(name, 14., lead_color).into_any_element()))
+/// A button's fill, border, text and icon colors at rest, hovered and pressed.
+struct Look {
+    bg: [Rgba; 3],
+    border: [Rgba; 3],
+    text: [Rgba; 3],
+    icon: [Rgba; 3],
 }
 
-/// A `pill` led by any element, such as an icon that swaps in with a fade.
-pub fn pill_with(
+fn look(tone: Tone) -> Look {
+    let p = c();
+    let same = |color: Rgba| [color; 3];
+    let lift = [rgba(p.lift), rgba(p.lift_hover), rgba(p.lift_press)];
+    let edge = [rgba(p.lift_edge), rgba(p.lift_hover), rgba(p.lift_edge)];
+    match tone {
+        Tone::Primary => Look {
+            bg: [rgb(p.title), rgb(p.text), rgb(p.nav)],
+            border: [rgb(p.title), rgb(p.text), rgb(p.nav)],
+            text: same(rgb(p.frame)),
+            icon: same(rgb(p.frame)),
+        },
+        Tone::Secondary => {
+            Look { bg: lift, border: edge, text: same(rgb(p.text)), icon: [rgb(p.muted), rgb(p.text), rgb(p.text)] }
+        }
+        Tone::Ghost => Look {
+            bg: [clear(p.lift_hover), rgba(p.lift_hover), rgba(p.lift)],
+            border: same(clear(p.lift_edge)),
+            text: [rgb(p.muted), rgb(p.text), rgb(p.text)],
+            icon: [rgb(p.muted), rgb(p.title), rgb(p.title)],
+        },
+        Tone::Danger => Look { bg: lift, border: edge, text: same(rgb(p.red)), icon: same(rgb(p.red)) },
+        Tone::Off => Look {
+            bg: same(rgba(p.well)),
+            border: same(rgba(p.lift_edge)),
+            text: same(rgb(p.faint)),
+            icon: same(rgb(p.faint)),
+        },
+    }
+}
+
+/// A button, 28 tall with radius 6, in `tone`, with an optional 14px leading icon. Hover lifts it
+/// and press dips it, each eased. Inside dialogs, `tab_stop` lets Tab reach it, and it shows
+/// keyboard focus with the `focus` border.
+pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
-    kind: Pill,
+    tone: Tone,
+    lead: Option<&'static str>,
+) -> Stateful<Div> {
+    button_in(id, label, tone, lead.map(Lead::Icon), false)
+}
+
+/// A `button` led by any element, such as an icon that swaps in with a fade.
+pub fn button_with(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    tone: Tone,
     lead: Option<AnyElement>,
 ) -> Stateful<Div> {
-    let p = c();
-    // (background, border, text, hover background, hover border, pressed background)
-    let (bg, border, fg, hover, hover_border, press) = match kind {
-        Pill::Outline => (None, p.border_2, p.text, p.input, p.edge, p.border_2),
-        Pill::Primary => (Some(p.title), p.title, p.frame, p.text, p.text, p.nav),
-        Pill::Danger => (None, p.border_2, p.red, p.input, p.edge, p.border_2),
-        Pill::Off => (Some(p.panel), p.border, p.faint, p.panel, p.border, p.panel),
-    };
-    div()
-        .id(id)
-        .flex()
+    button_in(id, label, tone, lead.map(Lead::Element), false)
+}
+
+/// A compact button, 24 tall with 12px text, for property and table rows (Show, Keep files).
+pub fn button_sm(id: impl Into<ElementId>, label: impl Into<SharedString>, tone: Tone) -> Stateful<Div> {
+    button_in(id, label, tone, None, true)
+}
+
+enum Lead {
+    Icon(&'static str),
+    Element(AnyElement),
+}
+
+fn button_in(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    tone: Tone,
+    lead: Option<Lead>,
+    compact: bool,
+) -> Stateful<Div> {
+    let look = look(tone);
+    let el = div().id(id);
+    let (el, level) = if tone == Tone::Off { (el, 0.) } else { hot(el) };
+    let focus = rgb(c().focus);
+    let has_lead = lead.is_some();
+    let lead = lead.map(|lead| match lead {
+        Lead::Icon(name) => svg()
+            .path(format!("icons/{name}.svg"))
+            .size(px(14.))
+            .flex_shrink_0()
+            .text_color(mix(level, look.icon))
+            .into_any_element(),
+        Lead::Element(el) => el,
+    });
+    el.flex()
         .flex_shrink_0()
         .items_center()
+        .justify_center()
         .gap(px(6.))
-        .h(px(28.))
-        .px(px(11.))
-        .rounded_full()
+        .h(px(if compact { 24. } else { 28. }))
+        .px(px(if compact { 8. } else { 10. }))
+        .when(has_lead && !compact, |d| d.pl(px(8.)))
+        .rounded(px(6.))
         .border_1()
-        .border_color(rgb(border))
-        .text_size(TEXT_BASE)
+        .border_color(mix(level, look.border))
+        .bg(mix(level, look.bg))
+        .text_size(if compact { TEXT_SM } else { TEXT_BASE })
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(fg))
-        .when(kind != Pill::Off, |d| d.cursor_pointer())
-        .when_some(bg, |d, bg| d.bg(rgb(bg)))
-        .hover(move |s| s.bg(rgb(hover)).border_color(rgb(hover_border)))
-        .active(move |s| s.bg(rgb(press)))
-        .focus_visible(move |s| s.border_color(rgb(p.focus)).bg(rgb(if bg.is_some() { p.text } else { p.input })))
+        .text_color(mix(level, look.text))
+        .when(tone != Tone::Off, |d| d.cursor_pointer())
+        .focus_visible(move |s| s.border_color(focus))
         .children(lead)
         .child(label.into())
 }
@@ -346,21 +574,36 @@ pub fn tab_stop(el: Stateful<Div>) -> Stateful<Div> {
     el.tab_index(0)
 }
 
-/// A small square icon button for row actions, with a tooltip. Its glyph brightens on hover, to
-/// red for a trash can.
+/// A square ghost button holding an icon of `icon_size` that brightens to `lit` on hover.
+fn ghost_icon(id: impl Into<ElementId>, name: &'static str, size: f32, icon_size: f32, lit: u32) -> Stateful<Div> {
+    let (el, level) = hot(div().id(id));
+    el.size(px(size))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .bg(mix(level, [clear(c().lift_hover), rgba(c().lift_hover), rgba(c().lift)]))
+        .child(
+            svg()
+                .path(format!("icons/{name}.svg"))
+                .size(px(icon_size))
+                .flex_shrink_0()
+                .text_color(mix(level, [rgb(c().muted), rgb(lit), rgb(lit)])),
+        )
+}
+
+/// A 26px square ghost button with a 14px icon and a tooltip, for row and sheet actions. Its glyph
+/// brightens on hover, to red for a trash can.
 pub fn icon_button(id: impl Into<ElementId>, name: &'static str, hint: &'static str) -> Stateful<Div> {
     let lit = if name == "trash" { c().red } else { c().title };
-    div()
-        .id(id)
-        .group("icon-button")
-        .flex_shrink_0()
-        .p(px(5.))
-        .rounded(px(5.))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(c().input)))
-        .active(|s| s.bg(rgb(c().border_2)))
-        .tooltip(tip(hint))
-        .child(icon(name, 14., c().muted).group_hover("icon-button", move |s| s.text_color(rgb(lit))))
+    ghost_icon(id, name, 26., 14., lit).tooltip(tip(hint))
+}
+
+/// A 28px square ghost button with a 16px icon, for the title bar and top bars.
+pub fn tool_button(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div> {
+    ghost_icon(id, name, 28., 16., c().title)
 }
 
 /// A checkbox square for picking several rows.
@@ -373,71 +616,99 @@ pub fn check(on: bool) -> Div {
         .justify_center()
         .rounded(px(4.))
         .border(px(1.5))
-        .border_color(rgb(if on { c().title } else { c().muted }))
+        .border_color(rgb(if on { c().title } else { c().faint }))
         .when(on, |d| d.bg(rgb(c().title)).child(icon("check", 12., c().frame)))
 }
 
-/// A single-line text field: a well a shade below its surface, with a border that turns `focus`
-/// while it has the caret.
+/// A single-line text field, 32 tall: a well a shade below its surface, with a border that turns
+/// `focus` while it has the caret.
 pub fn field(state: &Entity<InputState>) -> Input {
-    Input::new(state).bg(rgb(c().panel)).text_size(TEXT_BASE).rounded(px(6.))
+    Input::new(state).h(px(32.)).bg(rgba(c().well)).text_size(TEXT_BASE).rounded(px(6.))
 }
 
 /// A multi-line text field, `height` tall: `px(110.)`, or `relative(1.)` to fill its parent.
 pub fn text_area(state: &Entity<TextareaState>, height: impl Into<DefiniteLength>) -> Textarea {
-    Textarea::new(state).h(height).bg(rgb(c().panel)).text_size(TEXT_BASE).rounded(px(6.))
+    Textarea::new(state).h(height).bg(rgba(c().well)).text_size(TEXT_BASE).rounded(px(6.))
 }
 
-/// A muted label over a form control.
+/// A label over a form control.
 pub fn labeled(label: &'static str, control: impl IntoElement) -> Div {
-    div().flex().flex_col().gap(px(6.)).child(meta(label)).child(control)
+    div().flex().flex_col().gap(px(6.)).child(meta(label).font_weight(FontWeight::MEDIUM)).child(control)
 }
 
-/// A plain round icon button, as the title bar's search and compose.
-pub fn round(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .size(px(30.))
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(c().hover)))
-        .active(|s| s.bg(rgb(c().border_2)))
-        .child(icon(name, 16., c().nav))
+/// The soft, large shadow under floating panels: menus, dialogs, sheets, toasts.
+pub fn float_shadow() -> Vec<BoxShadow> {
+    let shade = |alpha: f32, y: f32, blur: f32| BoxShadow {
+        color: hsla(0., 0., 0., alpha),
+        offset: point(px(0.), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(0.),
+        inset: false,
+    };
+    vec![shade(0.28, 2., 6.), shade(0.42, 12., 40.)]
 }
 
-/// A bordered card one shade lighter than the panel; rows are split by `divider` hairlines.
-/// Clickable rows hover in `card_hover`.
+/// A floating surface: a shade above the page with a 1px border and the soft shadow. Radius 12;
+/// menus and toasts round to 10.
+pub fn floating_surface(el: Div) -> Div {
+    el.rounded(px(12.)).border_1().border_color(rgb(c().border_2)).bg(rgb(c().pop)).shadow(float_shadow())
+}
+
+/// A bordered card one shade lighter than the panel, radius 8, for tables and settings: rows are
+/// split by `divider` hairlines. Lists of things to click use `list_card` instead.
 pub fn card(rows: impl IntoIterator<Item = AnyElement>) -> Div {
-    let mut card = div().flex().flex_col().rounded(px(8.)).border_1().border_color(rgb(c().border)).bg(rgb(c().card));
+    let mut card = card_shell();
     for (index, row) in rows.into_iter().enumerate() {
         card = card.child(div().when(index > 0, |d| d.border_t_1().border_color(rgb(c().divider))).child(row));
     }
     card
 }
 
-/// A card row: content laid out left to right with Linear's padding.
-pub fn card_row() -> Div {
-    div().flex().items_center().gap(px(10.)).px(px(16.)).py(px(11.)).min_h(px(44.))
+fn card_shell() -> Div {
+    div().flex().flex_col().rounded(px(8.)).border_1().border_color(rgb(c().border)).bg(rgb(c().card))
 }
 
-// The type scale. Page title `h1` 20/600, section `h2` 14/600, row title 13/500, secondary text
+/// A card row: content laid out left to right with 16px sides.
+pub fn card_row() -> Div {
+    div().flex().items_center().gap(px(10.)).px(px(16.)).py(px(10.)).min_h(px(44.))
+}
+
+/// A card of rows without hairlines: each row (a `list_row`) is inset 4px from the card's edge and
+/// hovers in its own rounded fill.
+pub fn list_card(rows: impl IntoIterator<Item = AnyElement>) -> Div {
+    card_shell().p(px(4.)).children(rows)
+}
+
+/// A row of a `list_card`: 36 tall, radius 6, its content 16px from the card's edge.
+pub fn list_row(id: impl Into<ElementId>) -> Stateful<Div> {
+    div().id(id).flex().flex_shrink_0().items_center().gap(px(10.)).h(px(36.)).px(px(12.)).rounded(px(6.))
+}
+
+/// A `list_row` that does something when clicked: its fill fades in under the pointer.
+pub fn link_row(id: impl Into<ElementId>) -> Stateful<Div> {
+    hover_fill(list_row(id), c().lift, c().lift_press).cursor_pointer()
+}
+
+// The type scale. Page title `h1` 20/600, section `h2` 15/600, row title 13/500, secondary text
 // `meta` 12/400 muted, timestamps `time` 12/400 faint. Body text is 13/400 in `text`.
 
 /// A page heading, only on single-item pages (an agent, a skill, the game).
 pub fn h1(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(c().title)).child(text.into())
+    div()
+        .text_size(px(20.))
+        .line_height(px(28.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(c().title))
+        .child(text.into())
 }
 
 /// A section heading in the panel.
 pub fn h2(text: impl Into<SharedString>) -> Div {
     div()
-        .mt(px(28.))
-        .mb(px(10.))
-        .text_size(px(14.))
+        .mt(px(32.))
+        .mb(px(12.))
+        .text_size(px(15.))
+        .line_height(px(20.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(c().title))
         .child(text.into())
@@ -445,10 +716,9 @@ pub fn h2(text: impl Into<SharedString>) -> Div {
 
 /// A section heading with a faint count after it: "Agents 3".
 pub fn h2_count(text: impl Into<SharedString>, count: usize) -> Div {
-    h2(text)
-        .flex()
-        .gap(px(6.))
-        .child(div().font_weight(FontWeight::NORMAL).text_color(rgb(c().faint)).child(count.to_string()))
+    h2(text).flex().items_baseline().gap(px(8.)).child(
+        div().text_size(TEXT_BASE).font_weight(FontWeight::MEDIUM).text_color(rgb(c().faint)).child(count.to_string()),
+    )
 }
 
 /// The title of a list row: 13px medium.
@@ -480,42 +750,45 @@ pub fn mono(text: impl Into<SharedString>) -> Div {
     div().font_family(MONO).text_size(TEXT_SM).child(text.into())
 }
 
-/// A small outlined tag, such as the lane on the Output panel.
+/// A small chip, 20 tall with radius 4 and 11px text, such as a place's sync mode. Status shows as
+/// a dot or text color inside it, never as a fill.
 pub fn tag(text: impl Into<SharedString>) -> Div {
     div()
-        .px(px(5.))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(4.))
+        .h(px(20.))
+        .px(px(6.))
         .rounded(px(4.))
         .border_1()
-        .border_color(rgb(c().border_2))
+        .border_color(rgba(c().lift_edge))
+        .bg(rgba(c().lift))
         .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(c().muted))
         .child(text.into())
 }
 
 /// An empty list's stand-in: one muted line, and the page's one primary action under it when
-/// there is one. `empty("No places yet.", Some(pill("add", "Add place", Pill::Primary, None)))`.
+/// there is one. `empty("No places yet.", Some(button("add", "Add place", Tone::Primary, None)))`.
 pub fn empty(line: impl Into<SharedString>, action: Option<Stateful<Div>>) -> Div {
-    div().flex().flex_col().items_start().gap(px(12.)).mt(px(12.)).child(muted(line)).children(action)
+    div().flex().flex_col().items_start().gap(px(12.)).py(px(4.)).child(muted(line)).children(action)
 }
 
 /// The toast `Hangar::toast` shows: a one-line success note floating bottom center. It rises in
 /// once under `seq`, and fades out once `leaving` (its timer ran out); a new one replaces it.
 pub fn toast(text: SharedString, seq: usize, leaving: bool) -> AnyElement {
-    let note = div()
+    let note = floating_surface(div())
         .relative()
         .flex()
         .items_center()
         .gap(px(8.))
-        .h(px(32.))
+        .h(px(36.))
         .px(px(12.))
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgb(c().edge))
-        .bg(rgb(c().pop))
-        .shadow_lg()
-        .text_size(TEXT_SM)
+        .rounded(px(10.))
         .text_color(rgb(c().text))
-        .child(icon("check", 14., c().muted))
+        .child(icon("check", 14., c().green))
         .child(text);
     let note = if leaving {
         note.with_animation(ElementId::NamedInteger("toast-out".into(), seq as u64), ease(180), |el, t| {
@@ -528,5 +801,5 @@ pub fn toast(text: SharedString, seq: usize, leaving: bool) -> AnyElement {
         })
         .into_any_element()
     };
-    div().absolute().bottom(px(16.)).left_0().right_0().flex().justify_center().child(note).into_any_element()
+    div().absolute().bottom(px(20.)).left_0().right_0().flex().justify_center().child(note).into_any_element()
 }

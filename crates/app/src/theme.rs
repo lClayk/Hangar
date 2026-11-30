@@ -21,10 +21,6 @@ pub struct Palette {
     pub input: u32,
     /// The current sidebar row.
     pub nav_on: u32,
-    /// Hover on the frame: sidebar and title bar rows.
-    pub hover: u32,
-    /// Hover on card rows.
-    pub card_hover: u32,
     /// Hairlines between rows inside a card; `border` is for outer edges.
     pub divider: u32,
     pub border: u32,
@@ -33,6 +29,15 @@ pub struct Palette {
     pub edge: u32,
     /// The border of a focused field or a keyboard-focused control.
     pub focus: u32,
+    /// Secondary buttons, keycaps and chips, 0xRRGGBBAA: a light wash that lifts any surface one
+    /// step, so one token works on the panel, a card or a dialog. `lift_hover` is a step higher,
+    /// `lift_press` a step lower, and `lift_edge` their low-contrast border.
+    pub lift: u32,
+    pub lift_hover: u32,
+    pub lift_press: u32,
+    pub lift_edge: u32,
+    /// The recessed well of a text field, 0xRRGGBBAA: a shade below any surface.
+    pub well: u32,
     pub title: u32,
     pub text: u32,
     pub nav: u32,
@@ -58,13 +63,16 @@ pub static OBSIDIAN: Palette = Palette {
     pop: 0x1b1b1b,
     input: 0x262626,
     nav_on: 0x1c1c1c,
-    hover: 0x111111,
-    card_hover: 0x1a1a1a,
     divider: 0x1a1a1a,
     border: 0x1f1f1f,
     border_2: 0x2e2e2e,
     edge: 0x3c3c3c,
     focus: 0x5e5e5e,
+    lift: 0xffffff0d,
+    lift_hover: 0xffffff17,
+    lift_press: 0xffffff08,
+    lift_edge: 0xffffff14,
+    well: 0x00000066,
     title: 0xffffff,
     text: 0xe5e5e5,
     nav: 0xb8b8b8,
@@ -87,13 +95,16 @@ pub static GRAPHITE: Palette = Palette {
     pop: 0x26292e,
     input: 0x30343b,
     nav_on: 0x23262b,
-    hover: 0x1a1c20,
-    card_hover: 0x26292e,
     divider: 0x25282d,
     border: 0x292c32,
     border_2: 0x373b44,
     edge: 0x484d59,
     focus: 0x6f7687,
+    lift: 0xe6e9f00f,
+    lift_hover: 0xe6e9f01a,
+    lift_press: 0xe6e9f009,
+    lift_edge: 0xe6e9f017,
+    well: 0x00000040,
     title: 0xf0f1f4,
     text: 0xd8dbe1,
     nav: 0xb4b8c2,
@@ -124,10 +135,23 @@ pub fn c() -> &'static Palette {
     CURRENT.get()
 }
 
-pub const FONT: &str = "Segoe UI Variable Text";
+/// Inter, embedded (assets/fonts, SIL OFL; see `load_fonts`), in 400, 500 and 600.
+pub const FONT: &str = "Inter";
 pub const MONO: &str = "Cascadia Mono";
 pub const TEXT_SM: Pixels = px(12.);
 pub const TEXT_BASE: Pixels = px(13.);
+
+/// Registers the embedded Inter weights with the text system, once at startup.
+pub fn load_fonts(cx: &App) {
+    let fonts = [
+        include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice(),
+        include_bytes!("../assets/fonts/Inter-Medium.ttf").as_slice(),
+        include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice(),
+    ];
+    if let Err(error) = cx.text_system().add_fonts(fonts.map(std::borrow::Cow::Borrowed).to_vec()) {
+        eprintln!("Could not load Inter: {error}");
+    }
+}
 
 /// Switches to `theme`, including the component colors (title bar, window controls, scrollbars).
 /// The caller redraws.

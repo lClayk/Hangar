@@ -32,26 +32,56 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
     }
 }
 
-/// The 46px bar across the panel's top, empty; `top_bar` fills it the usual way.
-fn bar() -> Div {
+/// The 48px bar across the panel's top, empty; `top_bar` fills it the usual way: lead and title on
+/// the left, then a spacer, then the page's actions on the right.
+pub fn bar() -> Div {
     div()
         .flex()
         .flex_shrink_0()
         .items_center()
-        .gap(px(9.))
-        .h(px(46.))
-        .pl(px(22.))
-        .pr(px(14.))
+        .gap(px(8.))
+        .h(px(48.))
+        .pl(px(20.))
+        .pr(px(12.))
         .border_b_1()
         .border_color(rgb(c().border))
 }
 
-/// The top bar: a lead icon, the title, a muted note, and actions.
+/// The top bar's title: 14/600.
+pub fn bar_title(title: impl Into<SharedString>) -> Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .text_size(px(14.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(c().title))
+        .child(title.into())
+}
+
+/// The top bar: a lead icon, the title, a faint note, and actions.
 pub fn top_bar(lead: impl IntoElement, title: impl Into<SharedString>, note: Option<String>) -> Div {
     bar()
         .child(lead)
-        .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child(title.into()))
-        .when_some(note, |d, note| d.child(muted(note)))
+        .child(bar_title(title))
+        .when_some(note, |d, note| d.child(div().flex_shrink_0().text_color(rgb(c().faint)).child(note)))
+}
+
+/// A breadcrumb step in the top bar that goes back up: muted, brightening on hover.
+pub fn crumb(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .cursor_pointer()
+        .text_size(px(14.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(c().muted))
+        .hover(|s| s.text_color(rgb(c().title)))
+        .child(label.into())
+}
+
+/// The chevron between breadcrumb steps.
+pub fn crumb_sep() -> Svg {
+    icon("chevron-right", 14., c().faint)
 }
 
 /// A page: its top bar over its body.
@@ -61,12 +91,12 @@ pub fn page(top: Div, body: impl IntoElement) -> AnyElement {
 
 /// A faint info glyph for the top bar, explaining the page on hover instead of a paragraph on it.
 fn info(id: &'static str, text: &'static str) -> Stateful<Div> {
-    div().id(id).p(px(3.)).tooltip(tip(text)).child(icon("info", 14., c().faint))
+    div().id(id).p(px(4.)).rounded(px(6.)).tooltip(tip(text)).child(icon("info", 14., c().faint))
 }
 
 /// A scrolling page body with a centered reading column.
 pub fn body(id: &'static str) -> Stateful<Div> {
-    div().id(id).flex_1().min_h_0().overflow_y_scroll().px(px(72.)).pt(px(28.)).pb(px(48.))
+    div().id(id).flex_1().min_h_0().overflow_y_scroll().px(px(72.)).pt(px(32.)).pb(px(64.))
 }
 
 pub fn column() -> Div {
@@ -85,10 +115,10 @@ pub fn notice_banner(view: &Hangar, cx: &mut Context<Hangar>) -> Option<Div> {
             .flex()
             .flex_shrink_0()
             .items_center()
-            .gap(px(9.))
-            .min_h(px(36.))
-            .pl(px(22.))
-            .pr(px(14.))
+            .gap(px(10.))
+            .min_h(px(40.))
+            .pl(px(20.))
+            .pr(px(12.))
             .border_b_1()
             .border_color(rgb(c().border))
             .child(icon("status-alert", 14., c().red))
@@ -119,10 +149,11 @@ const KEY_ACTIONS: f32 = 150.;
 /// The account's keys as a table: credentials that reach experiences across games.
 fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
     let header = card_row()
-        .py(px(8.))
+        .py(px(6.))
         .min_h(px(36.))
         .text_size(TEXT_SM)
-        .text_color(rgb(c().muted))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(c().faint))
         .child(div().w(px(KEY_NAME)).flex_shrink_0().child("Name"))
         .child(div().flex_1().child("Reaches"))
         .child(div().w(px(KEY_USED)).flex_shrink_0().flex().justify_end().child("Last used"))
@@ -136,7 +167,7 @@ fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
         empty(
             "No keys yet. Add one from Creator Hub so agents can use Open Cloud. Agents never see it.",
             Some(
-                pill("empty-add-key", "Add key", Pill::Primary, Some("plus"))
+                button("empty-add-key", "Add key", Tone::Primary, Some("plus"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_key(None, window, cx))),
             ),
         )
@@ -150,7 +181,7 @@ fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
         ))
         .child(div().flex_1())
         .child(
-            pill("add-key", "Add key", Pill::Outline, Some("plus"))
+            button("add-key", "Add key", Tone::Secondary, Some("plus"))
                 .on_click(cx.listener(|this, _, window, cx| this.open_key(None, window, cx))),
         );
     page(
@@ -206,11 +237,8 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
         .gap(px(2.))
         .when(expiring, |d| {
             d.child(
-                pill(eid("rotate-key", index), "Rotate", Pill::Outline, None)
-                    .h(px(24.))
-                    .px(px(9.))
+                button_sm(eid("rotate-key", index), "Rotate", Tone::Secondary)
                     .mr(px(4.))
-                    .text_size(TEXT_SM)
                     .tooltip(tip("Paste a new secret for this key"))
                     .on_click(cx.listener(move |this, _, window, cx| this.rotate_key(index, window, cx))),
             )
@@ -235,7 +263,7 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(10.))
                 .child(icon("key", 14., c().muted))
                 .child(row_title(key.name.clone()).min_w_0().truncate()),
         )
@@ -251,7 +279,7 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
         .flex_col()
         .gap(px(6.))
         .px(px(16.))
-        .py(px(10.))
+        .py(px(12.))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -259,7 +287,7 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
             }),
         )
         .child(line)
-        .child(div().pl(px(22.)).child(capabilities(index, key)))
+        .child(div().pl(px(24.)).child(capabilities(index, key)))
         .into_any_element()
 }
 
@@ -312,9 +340,10 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
     let workspace = view.workspace();
     let header = card_row()
         .py(px(8.))
-        .min_h(px(44.))
+        .min_h(px(48.))
         .text_size(TEXT_SM)
-        .text_color(rgb(c().muted))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(c().faint))
         .child(div().flex_1().child("Action"))
         .children(Env::ALL.map(|env| {
             let universe = workspace.experience(env).map_or("Not set".to_string(), |e| e.universe_id.to_string());
@@ -323,12 +352,12 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
                 .flex()
                 .flex_col()
                 .items_center()
-                .child(env.label())
-                .child(mono(universe).text_size(px(11.)).text_color(rgb(c().faint)))
+                .child(div().text_color(rgb(c().muted)).child(env.label()))
+                .child(mono(universe).text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(rgb(c().faint)))
         }));
     let mut rows = vec![header.into_any_element()];
     for (action_index, action) in Action::ALL.into_iter().enumerate() {
-        let mut row = card_row().py(px(7.)).min_h(px(40.)).child(div().flex_1().child(action.label()));
+        let mut row = card_row().py(px(6.)).min_h(px(44.)).child(row_title(action.label()).flex_1());
         for (env_index, env) in Env::ALL.into_iter().enumerate() {
             let rule_now = workspace.rules.get(env, action);
             let current = Rule::ALL.iter().position(|r| *r == rule_now);
@@ -385,7 +414,7 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
         ))
         .child(div().flex_1())
         .child(
-            pill("rule-presets", "Presets", Pill::Outline, None).child(icon("chevron-down", 12., c().muted)).on_click(
+            button("rule-presets", "Presets", Tone::Secondary, None).pr(px(8.)).child(icon("chevron-down", 14., c().muted)).on_click(
                 cx.listener(|this, e: &ClickEvent, _, cx| {
                     this.open_menu(MenuKind::RulePresets, e.position(), Anchor::TopRight, cx)
                 }),
@@ -401,7 +430,7 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         "General skills go to every agent, role skills to agents working in that role. Each is a file in the game's .hangar/skills.",
     ));
     if workspace.folder.is_none() {
-        let set = pill("skills-game", "Set game folder", Pill::Primary, Some("folder"))
+        let set = button("skills-game", "Set game folder", Tone::Primary, Some("folder"))
             .on_click(cx.listener(|this, _, _, cx| this.go(Page::Game, cx)));
         let line = "Skills live in the game's repo, in .hangar/skills. Set the game folder first.";
         return page(top, body("skills").child(column().child(empty(line, Some(set)))));
@@ -409,14 +438,11 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     let mut general = Vec::new();
     let mut roles = Vec::new();
     for (index, skill) in workspace.skills.iter().enumerate() {
-        let row = card_row()
-            .id(eid("skill", index))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(c().card_hover)))
+        let row = link_row(eid("skill", index))
             .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Skill(index), cx)))
-            .child(icon("book", 16., c().muted))
+            .child(icon("book", 14., c().muted))
             .child(row_title(skill_name(skill)))
-            .child(muted(skill.summary.clone()).flex_1().min_w_0().truncate());
+            .child(meta(skill.summary.clone()).flex_1().min_w_0().truncate());
         match &skill.kind {
             SkillKind::General => general.push(row.into_any_element()),
             SkillKind::Role(role) => {
@@ -426,13 +452,12 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                     role if role.eq_ignore_ascii_case(&skill.name) => None,
                     role => Some(role.to_string()),
                 };
-                roles
-                    .push(row.child(div().w(px(80.)).flex().justify_end().children(shown.map(tag))).into_any_element());
+                roles.push(row.children(shown.map(tag)).into_any_element());
             }
         }
     }
-    let top = top.child(div().flex_1()).child(pill("add-skill", "Add skill", Pill::Outline, Some("plus")).on_click(
-        cx.listener(|this, _, _, cx| {
+    let top = top.child(div().flex_1()).child(
+        button("add-skill", "Add skill", Tone::Secondary, Some("plus")).on_click(cx.listener(|this, _, _, cx| {
             let skills = &mut this.workspace_mut().skills;
             skills.push(Skill {
                 file: String::new(),
@@ -443,8 +468,8 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
             });
             let index = skills.len() - 1;
             this.go(Page::Skill(index), cx);
-        }),
-    ));
+        })),
+    );
     let (general_count, role_count) = (general.len(), roles.len());
     page(
         top,
@@ -454,13 +479,13 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                 .child(if general.is_empty() {
                     empty("No general skills. Every agent gets these.", None)
                 } else {
-                    card(general)
+                    list_card(general)
                 })
                 .child(h2_count("Roles", role_count))
                 .child(if roles.is_empty() {
                     empty("No role skills. Agents working in a role get its skills.", None)
                 } else {
-                    card(roles)
+                    list_card(roles)
                 }),
         ),
     )
@@ -482,42 +507,30 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
             SkillSave::Saved => ("Saved".to_string(), c().muted),
             SkillSave::Failed(error) => (format!("Not saved: {error}"), c().red),
         };
-        div().max_w(px(320.)).truncate().text_size(TEXT_SM).text_color(rgb(color)).child(text).with_animation(
-            eid("skill-save", *seq),
-            ease(140),
-            |el, t| el.opacity(t),
-        )
+        div()
+            .max_w(px(320.))
+            .mr(px(4.))
+            .truncate()
+            .text_size(TEXT_SM)
+            .text_color(rgb(color))
+            .child(text)
+            .with_animation(eid("skill-save", *seq), ease(140), |el, t| el.opacity(t))
     });
-    let open = |kind| pill("open-skill", "Open file", kind, Some("file"));
+    let open = |kind| button("open-skill", "Open file", kind, Some("file"));
     let open = match file.clone() {
-        Some((_, path)) => open(Pill::Outline).on_click(move |_, _, cx| cx.open_with_system(&path)),
-        None => open(Pill::Off).tooltip(tip("The file is written once the skill has a name")),
+        Some((_, path)) => open(Tone::Secondary).on_click(move |_, _, cx| cx.open_with_system(&path)),
+        None => open(Tone::Off).tooltip(tip("The file is written once the skill has a name")),
     };
     let top =
         bar()
             .child(icon("book", 16., c().muted))
-            .child(
-                div()
-                    .id("crumb-skills")
-                    .cursor_pointer()
-                    .text_color(rgb(c().muted))
-                    .hover(|s| s.text_color(rgb(c().title)))
-                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::Skills, cx)))
-                    .child("Skills"),
-            )
-            .child(div().text_color(rgb(c().faint)).child("/"))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(c().title))
-                    .child(skill_name(skill)),
-            )
+            .child(crumb("crumb-skills", "Skills").on_click(cx.listener(|this, _, _, cx| this.go(Page::Skills, cx))))
+            .child(crumb_sep())
+            .child(bar_title(skill_name(skill)))
             .child(div().flex_1())
             .children(save)
             .child(open)
-            .child(pill("delete-skill", "Delete", Pill::Danger, Some("trash")).on_click(
+            .child(button("delete-skill", "Delete", Tone::Danger, Some("trash")).on_click(
                 cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteSkill(index), window, cx)),
             ));
     let Some(editor) = &view.skill_editor else {
@@ -546,21 +559,8 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
         .enumerate()
         .map(|(chip, role)| {
             let on = role_now == Some(role.as_str());
-            div()
-                .id(eid("role-chip", chip))
-                .h(px(22.))
-                .px(px(9.))
-                .flex()
-                .items_center()
-                .rounded_full()
-                .border_1()
-                .border_color(rgb(if on { c().edge } else { c().border_2 }))
-                .when(on, |d| d.bg(rgb(c().input)))
-                .text_size(TEXT_SM)
-                .text_color(rgb(if on { c().title } else { c().muted }))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(c().input)).text_color(rgb(c().text)))
-                .child(role.clone())
+            button_sm(eid("role-chip", chip), role.clone(), Tone::Secondary)
+                .when(on, |d| d.bg(rgb(c().input)).border_color(rgb(c().border_2)).text_color(rgb(c().title)))
                 .on_click(cx.listener(move |this, _, window, cx| this.pick_role(index, role.clone(), window, cx)))
         })
         .collect();
@@ -602,7 +602,7 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
     let editor_body = column()
         .flex_1()
         .min_h_0()
-        .gap(px(18.))
+        .gap(px(20.))
         .child(
             div()
                 .flex()
@@ -619,7 +619,7 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
                 .when(!general, |d| d.child(labeled("Role", field(&editor.role)).flex_1())),
         )
         .when(!general && !chips.is_empty(), |d| {
-            d.child(div().flex().flex_wrap().gap(px(6.)).mt(px(-8.)).children(chips))
+            d.child(div().flex().flex_wrap().gap(px(6.)).mt(px(-10.)).children(chips))
         })
         .child(
             div()
@@ -628,11 +628,11 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(meta("Instructions"))
+                .child(meta("Instructions").font_weight(FontWeight::MEDIUM))
                 .child(div().flex_1().min_h_0().child(text_area(&editor.body, relative(1.)))),
         )
         .child(footer);
-    page(top, div().flex_1().min_h_0().flex().flex_col().px(px(72.)).pt(px(28.)).pb(px(24.)).child(editor_body))
+    page(top, div().flex_1().min_h_0().flex().flex_col().px(px(72.)).pt(px(32.)).pb(px(24.)).child(editor_body))
 }
 
 /// The game: its live and test experiences with the key that reaches each, its folder, and a way
@@ -671,7 +671,7 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
     };
     let rows =
         [universe(Env::Live, "The experience players use."), universe(Env::Test, "A copy agents can work on freely.")];
-    let delete = pill("delete-workspace", "Delete game", if only { Pill::Off } else { Pill::Danger }, Some("trash"));
+    let delete = button("delete-workspace", "Delete game", if only { Tone::Off } else { Tone::Danger }, Some("trash"));
     let delete = if only {
         delete.tooltip(tip("Your only game can't be deleted"))
     } else {
@@ -680,7 +680,7 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
         )
     };
     let top = top_bar(icon("gamepad", 16., c().muted), "Game", None).child(div().flex_1()).child(
-        pill("edit-game", "Edit", Pill::Outline, Some("pencil"))
+        button("edit-game", "Edit", Tone::Secondary, Some("pencil"))
             .on_click(cx.listener(move |this, _, window, cx| this.open_workspace(Some(current), window, cx))),
     );
     page(
@@ -689,7 +689,7 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
             column()
                 .child(h1(workspace.name.clone()))
                 .child(
-                    div().mt(px(24.)).child(card(rows.into_iter().chain([setting(
+                    div().mt(px(20.)).child(card(rows.into_iter().chain([setting(
                         "Game folder",
                         Some("The game's repo. Skills live in its .hangar/skills."),
                         folder_row(workspace.folder.as_ref(), FolderFor::Game, "Not set", cx).max_w(px(420.)),
@@ -698,7 +698,8 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                 )
                 .child(
                     div()
-                        .mt(px(40.))
+                        .mt(px(32.))
+                        .px(px(16.))
                         .flex()
                         .items_center()
                         .gap(px(16.))
@@ -766,16 +767,16 @@ fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
             None => icon("copy", 14., c().muted).into_any_element(),
         };
         card_row()
-            .child(div().w(px(96.)).flex_shrink_0().font_weight(FontWeight::MEDIUM).child(client))
+            .child(row_title(client).w(px(96.)).flex_shrink_0())
             .child(mono(line.clone()).flex_1().min_w_0().text_color(rgb(c().muted)))
-            .child(pill_with(eid("copy-setup", cli.len()), "Copy", Pill::Outline, Some(lead)).on_click(cx.listener(
-                move |this, _, _, cx| {
+            .child(button_with(eid("copy-setup", cli.len()), "Copy", Tone::Secondary, Some(lead)).on_click(
+                cx.listener(move |this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
                     this.copy_seq += 1;
                     this.copied = Some((client, this.copy_seq));
                     this.toast(format!("{client} setup copied"), cx);
-                },
-            )))
+                }),
+            ))
             .into_any_element()
     });
     card(rows)
@@ -798,11 +799,11 @@ pub fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         _ => "Update",
     };
     let kind = match () {
-        _ if b.installing => Pill::Off,
-        _ if b.current() => Pill::Outline,
-        _ => Pill::Primary,
+        _ if b.installing => Tone::Off,
+        _ if b.current() => Tone::Secondary,
+        _ => Tone::Primary,
     };
-    let button = pill("install-bridge", label, kind, None);
+    let button = button("install-bridge", label, kind, None);
     let button = match b.installing {
         true => button,
         false => button.on_click(cx.listener(|this, _, _, cx| this.install_bridge(cx))),
@@ -854,10 +855,8 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                                 .p(px(4.))
                                 .child(div().w(px(14.)).h(px(2.)).rounded_full().bg(rgb(p.title))),
                         );
-                    card_row()
-                        .id(eid("theme", theme as usize))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(c().card_hover)))
+                    link_row(eid("theme", theme as usize))
+                        .h(px(44.))
                         .on_click(cx.listener(move |this, _, _, cx| this.update_settings(|s| s.theme = theme, cx)))
                         .child(radio(s.theme == theme))
                         .child(swatch)
@@ -866,7 +865,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                         .into_any_element()
                 })
                 .collect();
-            page = page.child(h2("Theme").mt_0()).child(card(themes)).child(h2("Sidebar")).child(card([setting(
+            page = page.child(h2("Theme").mt_0()).child(list_card(themes)).child(h2("Sidebar")).child(card([setting(
                 "Hide finished agents",
                 Some("Done and ended agents leave the sidebar. They stay in Overview and Activity."),
                 toggle(view, "hide-finished", s.hide_finished, |s, on| s.hide_finished = on, cx),
@@ -957,7 +956,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 ]))
                 .child(
                     div().mt(px(16.)).flex().child(
-                        pill("sign-out", "Sign out", Pill::Outline, Some("sign-out"))
+                        button("sign-out", "Sign out", Tone::Secondary, Some("sign-out"))
                             .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
                     ),
                 );
@@ -975,7 +974,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                         .gap(px(12.))
                         .min_w_0()
                         .child(mono(data).min_w_0().truncate().text_color(rgb(c().muted)))
-                        .child(pill("open-data", "Open", Pill::Outline, None).on_click(|_, _, cx| {
+                        .child(button("open-data", "Open", Tone::Secondary, None).on_click(|_, _, cx| {
                             if let Some(dir) = hangar_core::data_dir() {
                                 let _ = std::fs::create_dir_all(&dir);
                                 cx.open_with_system(&dir);
@@ -986,7 +985,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 setting(
                     "Demo data",
                     Some("Replaces every game, key and agent with the demo."),
-                    pill("reset-demo", "Reset demo data", Pill::Danger, None)
+                    button("reset-demo", "Reset demo data", Tone::Danger, None)
                         .on_click(cx.listener(|this, _, window, cx| this.confirm(Confirm::ResetDemo, window, cx))),
                 )
                 .into_any_element(),

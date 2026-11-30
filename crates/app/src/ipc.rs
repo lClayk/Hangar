@@ -71,7 +71,8 @@ pub enum ToWindow {
     },
     Diff {
         id: u64,
-        result: Result<String, String>,
+        /// The diff, None when the folder has no git history, or why it could not be read.
+        result: Result<Option<String>, String>,
         /// The file itself, for Open in editor.
         #[serde(default)]
         path: Option<PathBuf>,

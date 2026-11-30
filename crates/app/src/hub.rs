@@ -391,7 +391,7 @@ impl Hub {
         workspace: WorkspaceId,
         agent: AgentId,
         file: &str,
-    ) -> (Result<String, String>, Option<PathBuf>) {
+    ) -> (Result<Option<String>, String>, Option<PathBuf>) {
         let folder = {
             let state = self.lock();
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);

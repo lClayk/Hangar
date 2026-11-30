@@ -2,6 +2,7 @@
 //! properties, session allowances, actions and Studio's Output; and the read-only diff sheet its
 //! changed files open.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -21,13 +22,43 @@ use crate::view::{Hangar, Page, TITLE_BAR, eid};
 pub struct DiffSheet {
     pub agent: AgentId,
     pub files: Vec<String>,
+    /// The file the switcher has picked.
     pub selected: usize,
     /// Numbers the requests to the host, so a late answer for another file is dropped.
     pub request: u64,
-    /// The diff once the host answered, or why it could not.
-    pub diff: Option<Result<String, String>>,
-    /// The file on disk, from the host's answer, for Open in editor.
-    pub path: Option<PathBuf>,
+    /// Each file's diff and its path on disk (for Open in editor) once the host answered, by index
+    /// into `files`. Switching back to a file shows it at once while it is read again.
+    pub loaded: HashMap<usize, (FileDiff, Option<PathBuf>)>,
+    /// The file whose diff the body shows: `selected` once it has loaded, until then the one
+    /// shown before, so a switch never blanks or resizes the sheet.
+    pub shown: usize,
+}
+
+/// What the host found for one file's diff.
+#[derive(Clone)]
+pub enum FileDiff {
+    /// Git's diff against HEAD; empty when the file has no changes now.
+    Text(String),
+    /// The folder has no git history to compare with.
+    NoHistory,
+    /// Reading it failed, in a line.
+    Failed(String),
+}
+
+impl FileDiff {
+    /// The host's answer: a diff, None outside a git repository, or an error, which reads as its
+    /// first line without git's "fatal:".
+    pub fn from_answer(result: Result<Option<String>, String>) -> FileDiff {
+        match result {
+            Ok(Some(text)) => FileDiff::Text(text),
+            Ok(None) => FileDiff::NoHistory,
+            Err(error) => {
+                let line = error.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Could not read the diff");
+                let line = line.trim_start_matches("fatal:").trim_start_matches("error:").trim();
+                FileDiff::Failed(line.trim_end_matches('.').to_string())
+            }
+        }
+    }
 }
 
 /// "14 min", "2 h 5 min": how long something took.
@@ -214,7 +245,7 @@ fn entry(
 
 /// A property row of the side panel: a 72px muted label, then the value.
 fn prop_row(label: &'static str, value: impl IntoElement) -> Div {
-    div().flex().items_center().gap(px(8.)).min_h(px(28.)).child(meta(label).w(px(72.)).flex_shrink_0()).child(
+    div().flex().items_center().gap(px(8.)).min_h(px(30.)).child(meta(label).w(px(72.)).flex_shrink_0()).child(
         div()
             .flex()
             .flex_1()
@@ -225,26 +256,6 @@ fn prop_row(label: &'static str, value: impl IntoElement) -> Div {
             .text_color(rgb(c().text))
             .child(value),
     )
-}
-
-/// A 22px outlined button for a property row, such as Studio's Show.
-pub fn small(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(22.))
-        .px(px(8.))
-        .rounded(px(5.))
-        .border_1()
-        .border_color(rgb(c().border_2))
-        .text_size(TEXT_SM)
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(c().text))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(c().input)).border_color(rgb(c().edge)))
-        .active(|s| s.bg(rgb(c().border_2)))
-        .child(label)
 }
 
 /// The side panel: properties, what the user allowed for the session, the task's actions, Studio's
@@ -317,9 +328,12 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
             }))
             // Only a working lane has a Studio of its own to show.
             .when(live && lane > 0, |d| {
-                d.child(small("toggle-studio", if studio == Studio::Shown { "Hide" } else { "Show" }).on_click(
-                    cx.listener(move |this, _, _, cx| this.set_studio(place_name.clone(), lane, studio.toggled(), cx)),
-                ))
+                d.child(
+                    button_sm("toggle-studio", if studio == Studio::Shown { "Hide" } else { "Show" }, Tone::Secondary)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_studio(place_name.clone(), lane, studio.toggled(), cx)
+                        })),
+                )
             }),
     ));
     let skills = agent.skills.iter().enumerate().map(|(i, name)| {
@@ -355,13 +369,17 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     // What the user allowed for the rest of the session, each pair revocable.
     let id = agent.id;
     let allows = (live && !agent.session_allows.is_empty()).then(|| {
-        div().flex().flex_col().mt(px(14.)).child(meta("Allowed for this session").mb(px(4.))).children(
-            agent.session_allows.iter().enumerate().map(|(i, &(action, env))| {
+        div()
+            .flex()
+            .flex_col()
+            .mt(px(16.))
+            .child(meta("Allowed for this session").font_weight(FontWeight::MEDIUM).mb(px(4.)))
+            .children(agent.session_allows.iter().enumerate().map(|(i, &(action, env))| {
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .min_h(px(28.))
+                    .min_h(px(30.))
                     .child(icon("shield", 14., c().green))
                     .child(div().flex_1().child(format!("{} · {}", action.label(), env.label().to_lowercase())))
                     .child(icon_button(eid("revoke-allow", i), "x", "Revoke").on_click(cx.listener(
@@ -370,8 +388,7 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                             this.toast("Allowance revoked", cx);
                         },
                     )))
-            }),
-        )
+            }))
     });
 
     let actions = match status {
@@ -385,21 +402,21 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                     .gap(px(8.))
                     .mt(px(16.))
                     .child(
-                        pill("copy-prompt", "Copy prompt", Pill::Outline, Some("copy"))
+                        button("copy-prompt", "Copy prompt", Tone::Secondary, Some("copy"))
                             .tooltip(tip("Copy a line that hands this task to an agent"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));
                                 this.toast("Prompt copied", cx);
                             })),
                     )
-                    .child(pill("edit-task", "Edit task", Pill::Outline, Some("pencil")).on_click(
+                    .child(button("edit-task", "Edit task", Tone::Secondary, Some("pencil")).on_click(
                         cx.listener(move |this, _, window, cx| this.open_task_from(index, true, window, cx)),
                     )),
             )
         }
         status if finished(status) => Some(
             div().flex().mt(px(16.)).child(
-                pill("run-again", "Run again", Pill::Outline, Some("play"))
+                button("run-again", "Run again", Tone::Secondary, Some("play"))
                     .tooltip(tip("A new task with the same goal"))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_task_from(index, false, window, cx))),
             ),
@@ -410,14 +427,14 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     let output = (!agent.output.is_empty()).then(|| output(view, agent, cx));
     let open = output.is_some() && view.output_open;
     let end = if live {
-        pill("end-session", "End session", Pill::Danger, Some("stop"))
+        button("end-session", "End session", Tone::Danger, Some("stop"))
             .tooltip(tip("Revoke its tools and close its Studio"))
             .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::EndSession(index), window, cx)))
     } else {
-        pill(
+        button(
             "remove-task",
             if status == Status::Queued { "Remove task" } else { "Remove" },
-            Pill::Danger,
+            Tone::Danger,
             Some("trash"),
         )
         .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemoveAgent(index), window, cx)))
@@ -432,14 +449,14 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         .border_color(rgb(c().border))
         .pl(px(24.))
         .pr(px(16.))
-        .pt(px(20.))
-        .pb(px(14.))
+        .pt(px(24.))
+        .pb(px(16.))
         .child(props)
         .children(allows)
         .children(actions)
         .children(output)
         .when(!open, |d| d.child(div().flex_1()))
-        .child(div().flex().mt(px(12.)).pt(px(12.)).border_t_1().border_color(rgb(c().divider)).child(end))
+        .child(div().flex().mt(px(12.)).pt(px(16.)).border_t_1().border_color(rgb(c().divider)).child(end))
 }
 
 /// Studio's Output for the agent's lane, docked in the panel: counts in its header, a filter for
@@ -469,7 +486,7 @@ fn output(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
         .flex()
         .items_center()
         .gap(px(8.))
-        .h(px(30.))
+        .h(px(32.))
         .cursor_pointer()
         .on_click(cx.listener(|this, _, _, cx| {
             this.output_open = !this.output_open;
@@ -489,7 +506,7 @@ fn output(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
         })))
         .child(icon(if open { "chevron-down" } else { "chevron-up" }, 14., c().muted));
     let drawer =
-        div().flex().flex_col().mt(px(14.)).pt(px(8.)).border_t_1().border_color(rgb(c().divider)).child(header);
+        div().flex().flex_col().mt(px(16.)).pt(px(8.)).border_t_1().border_color(rgb(c().divider)).child(header);
     if !open {
         return drawer;
     }
@@ -543,9 +560,11 @@ fn output(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
                 .flex()
                 .gap(px(8.))
                 .py(px(1.))
+                .px(px(4.))
+                .mx(px(-4.))
                 .cursor_pointer()
                 .rounded(px(4.))
-                .hover(|s| s.bg(rgb(c().card_hover)))
+                .hover(|s| s.bg(rgba(c().lift)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if !this.output_lines.remove(&i) {
                         this.output_lines.insert(i);
@@ -578,35 +597,25 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
     let position = order.iter().position(|&i| i == index).unwrap_or(0);
 
     let nav = |id: &'static str, name: &'static str, to: usize, hint: &'static str, keys: &'static str| {
-        div()
-            .id(id)
+        tool_button(id, name)
             .tooltip(tip_keys(hint, keys))
-            .p(px(4.))
-            .rounded(px(5.))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(c().input)))
             .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(to), cx)))
-            .child(icon(name, 16., c().muted))
     };
     let top = top_bar(view.glyph(index, status, 16.), agent.title.clone(), None)
         .child(div().flex_1())
         .child(
-            div()
-                .id("agent-more")
-                .p(px(4.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(c().input)))
-                .when(view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Agent(index)), |d| d.bg(rgb(c().input)))
+            tool_button("agent-more", "dots")
+                .when(view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Agent(index)), |d| {
+                    d.bg(rgba(c().lift_hover))
+                })
                 .tooltip(tip("More"))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     // Under the dots, right-aligned with them.
                     let at = point(window.viewport_size().width - px(138.), px(TITLE_BAR + 40.));
                     this.open_menu(MenuKind::Agent(index), at, Anchor::TopRight, cx);
-                }))
-                .child(icon("dots", 16., c().muted)),
+                })),
         )
-        .child(div().mx(px(6.)).child(time(format!("{} / {}", position + 1, order.len()))))
+        .child(div().mx(px(8.)).child(time(format!("{} / {}", position + 1, order.len()))))
         .child(nav("prev-agent", "arrow-up", view.agent_after(-1).unwrap_or(index), "Previous agent", "["))
         .child(nav("next-agent", "arrow-down", view.agent_after(1).unwrap_or(index), "Next agent", "]"));
 
@@ -617,7 +626,7 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
         .h_full()
         .overflow_y_scroll()
         .pr(px(48.))
-        .pt(px(28.))
+        .pt(px(32.))
         .pb(px(64.))
         .child(
             div()
@@ -627,7 +636,7 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
                 .child(h1(agent.title.clone()))
                 .child(
                     div()
-                        .mt(px(6.))
+                        .mt(px(8.))
                         .text_size(px(14.))
                         .line_height(px(22.))
                         .text_color(rgb(c().text))
@@ -649,36 +658,40 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
 }
 
 /// The diff sheet's body: a switcher between the changed files, then the diff with added lines
-/// green and removed ones red.
-pub fn diff_sheet(sheet: &DiffSheet, cx: &mut Context<Hangar>) -> Div {
+/// green and removed ones red, in a body `height` tall whatever the file, so switching files never
+/// resizes the sheet.
+pub fn diff_sheet(sheet: &DiffSheet, height: f32, cx: &mut Context<Hangar>) -> Div {
     let file = sheet.files.get(sheet.selected).cloned().unwrap_or_default();
     let tabs = (sheet.files.len() > 1).then(|| {
-        div().flex().flex_wrap().gap(px(4.)).px(px(16.)).pb(px(10.)).children(sheet.files.iter().enumerate().map(
+        div().flex().flex_wrap().gap(px(4.)).px(px(16.)).pb(px(12.)).children(sheet.files.iter().enumerate().map(
             |(i, name)| {
                 let on = i == sheet.selected;
-                div()
+                let tab = div()
                     .id(eid("diff-file", i))
                     .h(px(24.))
                     .px(px(8.))
                     .flex()
                     .items_center()
-                    .rounded(px(5.))
+                    .rounded(px(6.))
                     .font_family(MONO)
                     .text_size(TEXT_SM)
                     .cursor_pointer()
                     .text_color(rgb(if on { c().title } else { c().muted }))
-                    .when(on, |d| d.bg(rgb(c().input)))
-                    .when(!on, |d| d.hover(|s| s.bg(rgb(c().card_hover))))
                     .on_click(cx.listener(move |this, _, _, cx| this.select_diff(i, cx)))
-                    .child(name.clone())
+                    .child(name.clone());
+                if on { tab.bg(rgba(c().lift_hover)) } else { hover_fill(tab, c().lift, c().lift_press) }
             },
         ))
     });
-    let body = match &sheet.diff {
-        None => meta("Reading the diff").px(px(16.)).py(px(14.)),
-        Some(Err(error)) => meta(error.clone()).text_color(rgb(c().red)).px(px(16.)).py(px(14.)),
-        Some(Ok(diff)) if diff.trim().is_empty() => meta("No changes in this file now.").px(px(16.)).py(px(14.)),
-        Some(Ok(diff)) => {
+    let quiet = |text: SharedString, color: u32| meta(text).text_color(rgb(color)).px(px(16.)).py(px(14.));
+    let body = match sheet.loaded.get(&sheet.shown).map(|(diff, _)| diff) {
+        None => quiet("Reading the diff".into(), c().faint),
+        Some(FileDiff::NoHistory) => {
+            quiet("No git history for this folder, so there is nothing to compare.".into(), c().muted)
+        }
+        Some(FileDiff::Failed(error)) => quiet(format!("Could not read the diff: {error}").into(), c().red),
+        Some(FileDiff::Text(diff)) if diff.trim().is_empty() => quiet("No changes in this file now.".into(), c().muted),
+        Some(FileDiff::Text(diff)) => {
             let mut lines =
                 div().flex().flex_col().py(px(8.)).font_family(MONO).text_size(TEXT_SM).line_height(px(19.));
             // Git's header lines say what the switcher already does.
@@ -701,22 +714,35 @@ pub fn diff_sheet(sheet: &DiffSheet, cx: &mut Context<Hangar>) -> Div {
             lines
         }
     };
+    // Open in editor stays put while a file loads, so the header never shifts.
+    let path = sheet.loaded.get(&sheet.selected).and_then(|(_, path)| path.clone());
+    let open = match path {
+        Some(path) => button("diff-open", "Open in editor", Tone::Secondary, Some("pencil"))
+            .on_click(move |_, _, cx| cx.open_with_system(&path)),
+        None => button("diff-open", "Open in editor", Tone::Off, Some("pencil")),
+    };
     div()
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .px(px(16.))
-                .pt(px(14.))
-                .pb(px(10.))
+                .h(px(56.))
+                .pl(px(20.))
+                .pr(px(12.))
                 .child(icon("file", 16., c().muted))
-                .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_color(rgb(c().title)).child(file))
-                .children(sheet.path.clone().map(|path| {
-                    pill("diff-open", "Open in editor", Pill::Outline, Some("pencil"))
-                        .on_click(move |_, _, cx| cx.open_with_system(&path))
-                }))
-                .child(time("Esc"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(MONO)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(c().title))
+                        .child(file),
+                )
+                .child(open)
+                .child(div().ml(px(4.)).child(kbd("Esc")))
                 .child(
                     icon_button("diff-close", "x", "Close")
                         .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
@@ -726,8 +752,7 @@ pub fn diff_sheet(sheet: &DiffSheet, cx: &mut Context<Hangar>) -> Div {
         .child(
             div()
                 .id("diff-body")
-                .max_h(px(520.))
-                .pb(px(8.))
+                .h(px(height))
                 .overflow_y_scroll()
                 .border_t_1()
                 .border_color(rgb(c().border_2))
