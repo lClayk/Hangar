@@ -6,6 +6,7 @@
 //! (`ipc.rs`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent;
 mod forms;
 mod host;
 mod hub;
@@ -13,6 +14,7 @@ mod instance;
 mod ipc;
 mod menu;
 mod motion;
+mod overview;
 mod pages;
 mod platform;
 mod theme;

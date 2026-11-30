@@ -1,5 +1,5 @@
 //! What floats over the window: forms that add or edit, a confirm before anything destructive,
-//! and the command palette. One overlay is open at a time (`Hangar::overlay`); Escape closes it,
+//! the command palette, a changed file's diff, and the shortcut cheat sheet. One overlay is open at a time (`Hangar::overlay`); Escape closes it,
 //! Enter submits and Tab moves between its fields and buttons (see `Hangar::on_key`), and a form's
 //! problem shows in its footer. The skill page's fields live here too, written to the skill's file
 //! a moment after the last edit.
@@ -10,8 +10,9 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Command, Env, Key, PlaceIds, Secret, SkillKind, SyncMode, after_removal, skills};
+use hangar_core::{AgentId, Command, Env, Key, PlaceIds, Secret, SkillKind, SyncMode, after_removal, skills};
 
+use crate::agent::{DiffSheet, diff_sheet};
 use crate::hub::KeyCheck;
 use crate::ipc::ToHost;
 use crate::theme::*;
@@ -26,6 +27,8 @@ pub enum Overlay {
     Rename { agent: usize, title: Entity<InputState> },
     Confirm(Confirm),
     Palette(Palette),
+    Diff(DiffSheet),
+    Shortcuts,
 }
 
 /// Adds a key, or edits key `index`. Left empty on edit, the secret field keeps the old secret. A
@@ -98,10 +101,10 @@ pub struct PlaceForm {
 const MODES: [SyncMode; 5] =
     [SyncMode::Hangar, SyncMode::Rojo, SyncMode::Argon, SyncMode::Custom { command: String::new() }, SyncMode::None];
 
-/// A new agent task: it waits, queued, until an agent connects and takes it.
 /// A new agent task: it waits, queued, until an agent connects and takes it. Whichever MCP client
-/// claims it is its client.
+/// claims it is its client. With `edit`, it changes that queued task instead.
 pub struct TaskForm {
+    edit: Option<AgentId>,
     title: Entity<InputState>,
     goal: Entity<TextareaState>,
     /// Index into the workspace's places.
@@ -346,9 +349,69 @@ impl Hangar {
         let goal = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("What should the agent do, and how will it know it's done?")
         });
-        let form = TaskForm { title: input("Fix the shop purchase", "", window, cx), goal, place: 0, role: None };
+        let form =
+            TaskForm { edit: None, title: input("Fix the shop purchase", "", window, cx), goal, place: 0, role: None };
         let focus = form.title.focus_handle(cx);
         self.show(Overlay::Task(form), Some(focus), window, cx);
+    }
+
+    /// The task form filled from agent `index`: to edit it while queued (`edit`), or to run its
+    /// task again as a new one.
+    pub fn open_task_from(&mut self, index: usize, edit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = self.workspace();
+        let Some(agent) = workspace.agents.get(index) else { return };
+        let (title, goal, id) = (agent.title.clone(), agent.goal.clone(), agent.id);
+        let place = workspace.places.iter().position(|p| p.name == agent.place).unwrap_or(0);
+        // The role whose skills the agent got, if any.
+        let role = workspace.roles().into_iter().find(|role| {
+            workspace.skills.iter().any(|s| s.kind == SkillKind::Role(role.clone()) && agent.skills.contains(&s.name))
+        });
+        let goal = cx.new(|cx| TextareaState::new(window, cx).default_value(goal));
+        let title = input("Fix the shop purchase", title, window, cx);
+        let form = TaskForm { edit: edit.then_some(id), title, goal, place, role };
+        let focus = form.title.focus_handle(cx);
+        self.show(Overlay::Task(form), Some(focus), window, cx);
+    }
+
+    /// Opens the diff sheet on file `selected` of `files`, which agent `index` changed.
+    pub fn open_diff(
+        &mut self,
+        index: usize,
+        files: Vec<String>,
+        selected: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agent) = self.workspace().agents.get(index).map(|a| a.id) else { return };
+        let sheet = DiffSheet { agent, files, selected, request: 0, diff: None };
+        self.show(Overlay::Diff(sheet), None, window, cx);
+        self.select_diff(selected, cx);
+    }
+
+    /// Shows file `index` in the open diff sheet, asking the host for its diff.
+    pub fn select_diff(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.diff_seq += 1;
+        let (id, workspace) = (self.diff_seq, self.workspace_id());
+        let Some(Overlay::Diff(sheet)) = &mut self.overlay else { return };
+        let Some(file) = sheet.files.get(index).cloned() else { return };
+        (sheet.selected, sheet.request, sheet.diff) = (index, id, None);
+        let agent = sheet.agent;
+        self.link.send(&ToHost::Diff { id, workspace, agent, file });
+        cx.notify();
+    }
+
+    /// The host's answer to diff request `id`; one for a file no longer shown is dropped.
+    pub fn diff_answer(&mut self, id: u64, result: Result<String, String>, cx: &mut Context<Self>) {
+        if let Some(Overlay::Diff(sheet)) = &mut self.overlay
+            && sheet.request == id
+        {
+            sheet.diff = Some(result);
+            cx.notify();
+        }
+    }
+
+    pub fn open_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(Overlay::Shortcuts, None, window, cx);
     }
 
     pub fn open_rename(&mut self, agent: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -411,7 +474,7 @@ impl Hangar {
             Some(Overlay::Task(form)) => vec![form.title.focus_handle(cx), form.goal.focus_handle(cx)],
             Some(Overlay::Rename { title, .. }) => vec![title.focus_handle(cx)],
             Some(Overlay::Palette(palette)) => vec![palette.query.focus_handle(cx)],
-            Some(Overlay::Confirm(_)) | None => Vec::new(),
+            Some(Overlay::Confirm(_) | Overlay::Diff(_) | Overlay::Shortcuts) | None => Vec::new(),
         };
         focused != self.focus && !fields.contains(&focused)
     }
@@ -516,6 +579,11 @@ impl Hangar {
                 };
                 let skills = workspace.skills_for(form.role.as_deref());
                 let place = place.name.clone();
+                if let Some(agent) = form.edit {
+                    self.run(Command::EditTask { workspace: self.workspace_id(), agent, title, goal, place, skills });
+                    self.toast("Task saved", cx);
+                    return Ok(());
+                }
                 self.run(Command::QueueTask { workspace: self.workspace_id(), title, goal, place, skills });
                 let index = self.workspace().agents.len() - 1;
                 self.go(Page::Agent(index), cx);
@@ -536,8 +604,8 @@ impl Hangar {
                 self.confirmed(*confirm, cx);
                 Ok(())
             }
-            // `submit` handles the palette before it gets here.
-            Overlay::Palette(_) => Ok(()),
+            // `submit` handles the palette before it gets here; the rest only close.
+            Overlay::Palette(_) | Overlay::Diff(_) | Overlay::Shortcuts => Ok(()),
         }
     }
 
@@ -891,7 +959,7 @@ impl Hangar {
 
     /// A floating panel over a scrim; clicking the scrim closes it. Each time it opens, the panel
     /// drops in and the scrim fades up with it.
-    fn floating(&self, width: f32, panel: Div, cx: &mut Context<Self>) -> AnyElement {
+    pub fn floating(&self, width: f32, panel: Div, cx: &mut Context<Self>) -> AnyElement {
         let scrim = Hsla::from(rgba(c().scrim));
         div()
             .absolute()
@@ -1049,7 +1117,9 @@ impl Hangar {
                 self.dialog(title, body, submit, Pill::Primary, cx)
             }
             Overlay::Task(form) => {
-                self.dialog("New agent task", self.task_body(form, cx), "Create task", Pill::Primary, cx)
+                let (title, submit) =
+                    if form.edit.is_some() { ("Edit task", "Save") } else { ("New agent task", "Create task") };
+                self.dialog(title, self.task_body(form, cx), submit, Pill::Primary, cx)
             }
             Overlay::Rename { title, .. } => {
                 self.dialog("Rename", labeled("Title", field(title)), "Save", Pill::Primary, cx)
@@ -1060,6 +1130,8 @@ impl Hangar {
                 self.dialog(title, muted(message).line_height(px(20.)), submit, Pill::Danger, cx)
             }
             Overlay::Palette(palette) => self.palette(palette, cx),
+            Overlay::Diff(sheet) => self.floating(820., diff_sheet(sheet, cx), cx),
+            Overlay::Shortcuts => self.floating(440., shortcuts_sheet(), cx),
         })
     }
 
@@ -1364,4 +1436,30 @@ pub fn folder_row(folder: Option<&PathBuf>, target: FolderFor, empty: &'static s
             tab_stop(pill(id, "Choose", Pill::Outline, Some("folder")))
                 .on_click(cx.listener(move |this, _, _, cx| this.pick_folder(target, cx))),
         )
+}
+
+/// The `?` cheat sheet: every shortcut, its keys in faint.
+fn shortcuts_sheet() -> Div {
+    let rows = crate::view::shortcuts().into_iter().map(|(keys, label)| {
+        div()
+            .flex()
+            .items_center()
+            .h(px(28.))
+            .px(px(20.))
+            .child(div().flex_1().text_color(rgb(c().text)).child(label))
+            .child(time(keys))
+    });
+    div()
+        .pb(px(12.))
+        .child(
+            div()
+                .px(px(20.))
+                .pt(px(18.))
+                .pb(px(10.))
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(c().title))
+                .child("Shortcuts"),
+        )
+        .children(rows)
 }

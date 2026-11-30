@@ -212,6 +212,13 @@ impl Host {
                             let _ = replies.send(ipc::line(&ToWindow::KeyChecked { id, result }));
                         });
                     }
+                    Ok(ToHost::Diff { id, workspace, agent, file }) => {
+                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
+                        std::thread::spawn(move || {
+                            let result = hub.file_diff(workspace, agent, &file);
+                            let _ = replies.send(ipc::line(&ToWindow::Diff { id, result }));
+                        });
+                    }
                     Ok(ToHost::Closing) => post(Msg::WindowClosed(window)),
                     // Never echoed: the line may hold a secret.
                     Err(error) => eprintln!("Unreadable message from the window: {error}"),
