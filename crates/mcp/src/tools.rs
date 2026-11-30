@@ -33,7 +33,8 @@ pub fn specs(outside_studio: bool) -> Vec<Value> {
         },
         {
             "name": "places",
-            "description": "The game's places: id, project folder, sync mode and state, and lanes in use.",
+            "description": "The game's places: their live and test place IDs, project folder, sync mode and \
+                state, and lanes in use.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
         },
         {
@@ -96,14 +97,14 @@ pub fn specs(outside_studio: bool) -> Vec<Value> {
                 attributes?}; publish {place, version?: saved|published}; execute_luau {place, code, version?, \
                 timeout_secs?}; upload_asset {file, name, type: image|decal|audio|model|mesh|animation|video, \
                 description?, group? (else the key's own user)}; edit_product {product, name?, description?, price?, for_sale?}.",
-            "inputSchema": {"type": "object", "required": ["action", "env", "target", "params"],
+            "inputSchema": {"type": "object", "required": ["action", "env", "params"],
                 "additionalProperties": false,
                 "properties": {
                     "action": {"type": "string", "enum":
                         ["read_datastore", "write_datastore", "publish", "execute_luau", "upload_asset", "edit_product"]},
                     "env": {"type": "string", "enum": ["live", "test"]},
-                    "target": {"type": "string", "description": "What it touches, as the user sees it in the \
-                        approval: a DataStore and key, a place, an asset, a product"},
+                    "target": {"type": "string", "description": "Optional note on what it touches. The user's \
+                        approval shows what params touch, not this"},
                     "params": {"type": "object"}}},
         },
         {
@@ -156,6 +157,11 @@ struct EndArgs {
     outcome: Outcome,
     #[serde(default)]
     summary: Option<String>,
+}
+
+/// Whether `name` is one of Hangar's own tools rather than an outside Studio MCP's.
+pub fn own(name: &str) -> bool {
+    specs(false).iter().any(|spec| spec["name"] == name)
 }
 
 /// Runs one of Hangar's tools; the text is the agent's result.

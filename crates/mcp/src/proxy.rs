@@ -162,7 +162,7 @@ impl Drop for Proxy {
 }
 
 /// `<name>_`, with anything but ASCII letters and digits made `_`, so tool names stay valid.
-fn prefix(name: &str) -> String {
+pub(crate) fn prefix(name: &str) -> String {
     let clean: String =
         name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
     format!("{}_", if clean.is_empty() { "studio" } else { &clean })

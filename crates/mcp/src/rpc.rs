@@ -28,7 +28,8 @@ says waiting, call wait with its approval. Hangar holds the keys; never ask for 
 
 /// Reads requests until `input` closes, then ends the session. Tool calls run on their own threads
 /// so pings and quick calls stay responsive while one waits on the user; those still running at
-/// the end are waited for.
+/// the end are waited for. Once registered, an outside Studio MCP starts on a thread of its own and
+/// the client hears `tools/list_changed` when its tools join.
 pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session) {
     let output = Mutex::new(output);
     let write = |response: &Value| {
@@ -36,6 +37,7 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session) 
         // When stdout is gone there is no one left to tell.
         let _ = writeln!(output, "{response}").and_then(|()| output.flush());
     };
+    let write = &write;
     let reply = |message: Map<String, Value>| {
         // Never let one bad request end the session.
         let response = panic::catch_unwind(AssertUnwindSafe(|| handle(session, &message))).unwrap_or_else(|panic| {
@@ -55,15 +57,37 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session) 
             }
             match serde_json::from_slice(&line) {
                 Ok(Value::Object(message)) if message.get("method").and_then(Value::as_str) == Some("tools/call") => {
-                    scope.spawn(move || reply(message));
+                    scope.spawn(move || {
+                        reply(message);
+                        start_outside(scope, session, write);
+                    });
                 }
-                Ok(Value::Object(message)) => reply(message),
+                Ok(Value::Object(message)) => {
+                    reply(message);
+                    start_outside(scope, session, write);
+                }
                 Ok(_) => write(&error(Value::Null, -32600, "Invalid Request")),
                 Err(_) => write(&error(Value::Null, -32700, "Parse error")),
             }
         }
     });
     let _ = session.end(EndReason::Disconnected, None);
+}
+
+/// Starts the session's outside Studio MCP on a thread of `scope` once it is registered, and tells
+/// the client when its tools join.
+fn start_outside<'scope, 'env: 'scope>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    session: &'env Session,
+    write: &'env (impl Fn(&Value) + Sync),
+) {
+    if let Some(mcp) = session.take_outside() {
+        scope.spawn(move || {
+            if session.start_outside(&mcp) {
+                write(&json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+            }
+        });
+    }
 }
 
 /// Response for one JSON-RPC request, or None for notifications.
@@ -81,16 +105,15 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
             let version = PROTOCOL_VERSIONS.into_iter().find(|version| Some(*version) == requested);
             json!({
                 "protocolVersion": version.unwrap_or(PROTOCOL_VERSIONS[0]),
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {"listChanged": true}},
                 "serverInfo": {"name": "hangar", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": instructions(session),
             })
         }
         "ping" => json!({}),
         "tools/list" => {
-            let proxy = session.proxy();
-            let mut specs = tools::specs(proxy.is_some());
-            specs.extend(proxy.iter().flat_map(|proxy| proxy.tools().iter().cloned()));
+            let mut specs = tools::specs(session.outside_studio());
+            specs.extend(session.proxy().iter().flat_map(|proxy| proxy.tools().iter().cloned()));
             json!({ "tools": specs })
         }
         "tools/call" => {
@@ -126,12 +149,14 @@ fn instructions(session: &Session) -> String {
             let _ = write!(text, "\n- {}: {}", skill.name, skill.summary);
         }
     }
-    if let (Some(mcp), Some(proxy)) = (&registered.studio_mcp, session.proxy()) {
-        let _ = write!(text, "\nStudio tools come from {}, the game's Studio MCP", mcp.name);
-        if let Some(tool) = proxy.tools().first().and_then(|tool| tool["name"].as_str()) {
-            let _ = write!(text, ", named like {tool}");
-        }
-        text.push('.');
+    if let Some(mcp) = &registered.studio_mcp {
+        let prefix = crate::proxy::prefix(&mcp.name);
+        let _ = write!(
+            text,
+            "\nStudio tools come from {}, the game's Studio MCP, named {prefix}<tool>. They join the tool list \
+             once it has started.",
+            mcp.name
+        );
     }
     text
 }
@@ -139,7 +164,9 @@ fn instructions(session: &Session) -> String {
 /// An MCP tools/call result. Failures become isError results the agent can read. Outside Studio
 /// MCP results pass through as that MCP gave them.
 fn call_tool(session: &Session, name: &str, args: &tools::Args) -> Value {
-    let proxied = session.proxy().and_then(|proxy| Some((proxy.tool(name)?.to_string(), proxy)));
+    // Hangar's own tools never wait for the outside Studio MCP to start.
+    let outside = if tools::own(name) { None } else { session.proxy_for_call() };
+    let proxied = outside.and_then(|proxy| Some((proxy.tool(name)?.to_string(), proxy)));
     let result = match proxied {
         Some((tool, proxy)) => session.forward(&proxy, &tool, Value::Object(args.clone())),
         None => tools::run(session, name, args).map(|text| json!({"content": [{"type": "text", "text": text}]})),
@@ -183,11 +210,15 @@ mod tests {
         let mut output = Vec::new();
         serve(input.as_bytes(), &mut output, &session);
         server.close();
+        // Replies by id, notifications by method.
         output
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())
             .map(|line| serde_json::from_slice::<Value>(line).unwrap())
-            .map(|response| (response["id"].to_string(), response))
+            .map(|response| match response["method"].as_str() {
+                Some(method) => (method.to_string(), response),
+                None => (response["id"].to_string(), response),
+            })
             .collect()
     }
 
@@ -225,19 +256,24 @@ mod tests {
                 call(8, "run_luau", json!({})),
             ],
         );
-        assert_eq!(replies.len(), 9); // the notification and the blank line get no reply
+        // The client's notification and the blank line get no reply; the outside MCP starting sends one.
+        assert_eq!(replies.len(), 10);
 
         let initialized = &replies["1"]["result"];
         assert_eq!(initialized["protocolVersion"], "2025-03-26");
+        assert_eq!(initialized["capabilities"]["tools"]["listChanged"], true);
         let instructions = initialized["instructions"].as_str().unwrap();
         assert!(instructions.contains("Game: MyGame.\nQueued tasks:\n- 3: Fix the shop. Prices show"));
         assert!(instructions.contains("- style: How code is written here"));
-        assert!(instructions.contains("named like robloxstudio_echo"));
+        assert!(instructions.contains("named robloxstudio_<tool>"));
+        assert!(replies.contains_key("notifications/tools/list_changed"));
 
+        // Listed before or after the outside MCP started; Hangar's Studio tools give way to its tools.
         let names: Vec<&str> =
             replies["2"]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        let expected = ["task", "places", "lane", "sync", "cloud", "wait", "skill", "end", "robloxstudio_echo"];
-        assert_eq!(names, expected); // Hangar's Studio tools give way to the outside MCP's
+        let expected = ["task", "places", "lane", "sync", "cloud", "wait", "skill", "end"];
+        assert_eq!(names[..expected.len()], expected);
+        assert!(names[expected.len()..].iter().all(|name| *name == "robloxstudio_echo"));
 
         assert!(text(&replies["3"]).contains(r#""title":"Fix the shop""#));
         assert_eq!(text(&replies["4"]), r#""saved""#); // asked, then waited on within the same call
