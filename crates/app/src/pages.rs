@@ -488,10 +488,10 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
             |el, t| el.opacity(t),
         )
     });
-    let open = pill("open-skill", "Open file", Pill::Outline, Some("file"));
+    let open = |kind| pill("open-skill", "Open file", kind, Some("file"));
     let open = match file.clone() {
-        Some((_, path)) => open.on_click(move |_, _, cx| cx.open_with_system(&path)),
-        None => disabled(open).tooltip(tip("The file is written once the skill has a name")),
+        Some((_, path)) => open(Pill::Outline).on_click(move |_, _, cx| cx.open_with_system(&path)),
+        None => open(Pill::Off).tooltip(tip("The file is written once the skill has a name")),
     };
     let top =
         bar()
@@ -671,9 +671,9 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
     };
     let rows =
         [universe(Env::Live, "The experience players use."), universe(Env::Test, "A copy agents can work on freely.")];
-    let delete = pill("delete-workspace", "Delete game", Pill::Danger, Some("trash"));
+    let delete = pill("delete-workspace", "Delete game", if only { Pill::Off } else { Pill::Danger }, Some("trash"));
     let delete = if only {
-        disabled(delete).tooltip(tip("Your only game can't be deleted"))
+        delete.tooltip(tip("Your only game can't be deleted"))
     } else {
         delete.on_click(
             cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteWorkspace(current), window, cx)),
@@ -797,9 +797,14 @@ pub fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         _ if b.current() => "Reinstall",
         _ => "Update",
     };
-    let button = pill("install-bridge", label, if b.current() { Pill::Outline } else { Pill::Primary }, None);
+    let kind = match () {
+        _ if b.installing => Pill::Off,
+        _ if b.current() => Pill::Outline,
+        _ => Pill::Primary,
+    };
+    let button = pill("install-bridge", label, kind, None);
     let button = match b.installing {
-        true => disabled(button),
+        true => button,
         false => button.on_click(cx.listener(|this, _, _, cx| this.install_bridge(cx))),
     };
     let note = |glyph: &'static str, color: u32, text: String| {

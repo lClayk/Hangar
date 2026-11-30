@@ -606,10 +606,10 @@ fn checklist(view: &Hangar, steps: [(Step, bool); 5], cx: &mut Context<Hangar>) 
             Step::Bridge => {
                 let label =
                     if view.bridge.installed { "Update the Studio bridge" } else { "Install the Studio bridge" };
-                let button =
-                    pill("setup-bridge", if view.bridge.installed { "Update" } else { "Install" }, Pill::Outline, None);
+                let kind = if view.bridge.installing { Pill::Off } else { Pill::Outline };
+                let button = pill("setup-bridge", if view.bridge.installed { "Update" } else { "Install" }, kind, None);
                 let button = if view.bridge.installing {
-                    disabled(button)
+                    button
                 } else {
                     button.on_click(cx.listener(|this, _, _, cx| {
                         this.bridge.installing = true;

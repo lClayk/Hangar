@@ -280,6 +280,8 @@ pub enum Pill {
     Primary,
     /// Something destructive (Delete, Remove, Reset, End session, Deny): outlined, red text.
     Danger,
+    /// Can't be clicked right now: sunk into the panel with faint text; give it a tooltip saying why.
+    Off,
 }
 
 /// A round button, outlined, light or red, with an optional leading icon. Hover lightens it,
@@ -295,6 +297,7 @@ pub fn pill(
         Pill::Outline => c().muted,
         Pill::Primary => c().frame,
         Pill::Danger => c().red,
+        Pill::Off => c().faint,
     };
     pill_with(id, label, kind, lead.map(|name| icon(name, 14., lead_color).into_any_element()))
 }
@@ -312,6 +315,7 @@ pub fn pill_with(
         Pill::Outline => (None, p.border_2, p.text, p.input, p.edge, p.border_2),
         Pill::Primary => (Some(p.title), p.title, p.frame, p.text, p.text, p.nav),
         Pill::Danger => (None, p.border_2, p.red, p.input, p.edge, p.border_2),
+        Pill::Off => (Some(p.panel), p.border, p.faint, p.panel, p.border, p.panel),
     };
     div()
         .id(id)
@@ -327,24 +331,13 @@ pub fn pill_with(
         .text_size(TEXT_BASE)
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(fg))
-        .cursor_pointer()
+        .when(kind != Pill::Off, |d| d.cursor_pointer())
         .when_some(bg, |d, bg| d.bg(rgb(bg)))
         .hover(move |s| s.bg(rgb(hover)).border_color(rgb(hover_border)))
         .active(move |s| s.bg(rgb(press)))
         .focus_visible(move |s| s.border_color(rgb(p.focus)).bg(rgb(if bg.is_some() { p.text } else { p.input })))
         .children(lead)
         .child(label.into())
-}
-
-/// A pill that can't be clicked: sunk into the panel with faint text; give it a tooltip saying why.
-pub fn disabled(pill: Stateful<Div>) -> Stateful<Div> {
-    let p = c();
-    pill.bg(rgb(p.panel))
-        .border_color(rgb(p.border))
-        .text_color(rgb(p.faint))
-        .cursor_default()
-        .hover(move |s| s.bg(rgb(p.panel)).border_color(rgb(p.border)))
-        .active(move |s| s.bg(rgb(p.panel)))
 }
 
 /// Makes a control reachable with Tab, for buttons in dialogs (see `Hangar::on_key`). Enter or
