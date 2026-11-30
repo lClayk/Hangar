@@ -166,7 +166,7 @@ impl Host {
                 }
             }
         });
-        // Rojo, Lune or the plugin may have changed since the last window.
+        // The plugin may have changed since the last window.
         self.hub.refresh_bridge();
         let _ = tx.send(ipc::line(&ToWindow::State { snapshot: self.hub.snapshot() }));
         let (hub, replies) = (Arc::clone(&self.hub), tx.clone());
@@ -193,7 +193,7 @@ impl Host {
         Ok((window, child))
     }
 
-    /// Quit: the window process, the control server and every Rojo server stop.
+    /// Quit: the window process, the control server and every sync stop.
     fn shutdown(mut self) {
         self.tray = None;
         *self.sink.lock().unwrap_or_else(PoisonError::into_inner) = None;

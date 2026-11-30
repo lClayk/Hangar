@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Command, Env, Key, SkillKind, after_removal, skills};
+use hangar_core::{Command, Env, Key, SkillKind, SyncMode, after_removal, skills};
 
 use crate::hub::KeyCheck;
 use crate::ipc::ToHost;
@@ -81,11 +81,20 @@ pub enum FolderFor {
     Game,
 }
 
+/// Adds a place, or edits place `index`, whose name stays (lanes and agents know it by name).
 pub struct PlaceForm {
+    index: Option<usize>,
     name: Entity<InputState>,
     place_id: Entity<InputState>,
     folder: Option<PathBuf>,
+    /// The picked sync mode; a Custom one takes its command from `command` on submit.
+    mode: SyncMode,
+    command: Entity<InputState>,
 }
+
+/// The sync modes a place can pick, in the order the form shows them.
+const MODES: [SyncMode; 5] =
+    [SyncMode::Hangar, SyncMode::Rojo, SyncMode::Argon, SyncMode::Custom { command: String::new() }, SyncMode::None];
 
 /// A new agent task: it waits, queued, until an agent connects and takes it.
 pub struct TaskForm {
@@ -307,10 +316,24 @@ impl Hangar {
         self.show(Overlay::Workspace(form), Some(focus), window, cx);
     }
 
-    pub fn open_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let form =
-            PlaceForm { name: input("Lobby", "", window, cx), place_id: input("123456", "", window, cx), folder: None };
-        let focus = form.name.focus_handle(cx);
+    pub fn open_place(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let place = index.and_then(|i| self.workspace().places.get(i));
+        let name = place.map(|p| p.name.clone()).unwrap_or_default();
+        let place_id = place.map(|p| p.place_id.to_string()).unwrap_or_default();
+        let (folder, mode) = (place.map(|p| p.folder.clone()), place.map(|p| p.mode.clone()).unwrap_or_default());
+        let command = match &mode {
+            SyncMode::Custom { command } => command.clone(),
+            _ => String::new(),
+        };
+        let form = PlaceForm {
+            index,
+            name: input("Lobby", name, window, cx),
+            place_id: input("123456", place_id, window, cx),
+            folder,
+            mode,
+            command: input("tool serve {project} --port {port}", command, window, cx),
+        };
+        let focus = if index.is_some() { &form.place_id } else { &form.name }.focus_handle(cx);
         self.show(Overlay::Place(form), Some(focus), window, cx);
     }
 
@@ -423,10 +446,21 @@ impl Hangar {
                     return Err("Enter the place ID.");
                 };
                 let Some(folder) = form.folder.clone() else { return Err("Pick the project folder.") };
-                if self.workspace().places.iter().any(|p| p.name == name) {
-                    return Err("A place with this name exists.");
+                let mode = match &form.mode {
+                    SyncMode::Custom { .. } => match text(&form.command, cx) {
+                        command if command.is_empty() => return Err("Enter the command that serves the project."),
+                        command => SyncMode::Custom { command },
+                    },
+                    mode => mode.clone(),
+                };
+                let workspace = self.workspace_id();
+                match form.index {
+                    Some(place) => self.run(Command::EditPlace { workspace, place, place_id, folder, mode }),
+                    None if self.workspace().places.iter().any(|p| p.name == name) => {
+                        return Err("A place with this name exists.");
+                    }
+                    None => self.run(Command::AddPlace { workspace, name, place_id, folder, mode }),
                 }
-                self.run(Command::AddPlace { workspace: self.workspace_id(), name, place_id, folder });
                 Ok(())
             }
             Overlay::Task(form) => {
@@ -886,6 +920,22 @@ impl Hangar {
                 self.dialog(title, body, submit, cx)
             }
             Overlay::Place(form) => {
+                let mut modes = segments();
+                for (index, mode) in MODES.iter().enumerate() {
+                    let on = std::mem::discriminant(mode) == std::mem::discriminant(&form.mode);
+                    modes = modes.child(segment(eid("place-mode", index), mode.label(), on).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(Overlay::Place(form)) = &mut this.overlay {
+                                form.mode = MODES[index].clone();
+                                cx.notify();
+                            }
+                        },
+                    )));
+                }
+                let name = match form.index {
+                    Some(_) => labeled("Name", div().h(px(30.)).flex().items_center().child(text(&form.name, cx))),
+                    None => labeled("Name", field(&form.name)),
+                };
                 let body = div()
                     .flex()
                     .flex_col()
@@ -894,14 +944,20 @@ impl Hangar {
                         div()
                             .flex()
                             .gap(px(12.))
-                            .child(labeled("Name", field(&form.name)).flex_1())
+                            .child(name.flex_1())
                             .child(labeled("Place ID", field(&form.place_id)).w(px(150.))),
                     )
                     .child(labeled(
                         "Project folder",
                         folder_row(form.folder.as_ref(), FolderFor::Place, "None picked", cx),
-                    ));
-                self.dialog("Add place", body, "Add place", cx)
+                    ))
+                    .child(labeled("Sync", div().flex().child(modes)))
+                    .when(matches!(form.mode, SyncMode::Custom { .. }), |body| {
+                        body.child(labeled("Command, with {project} and {port}", field(&form.command)))
+                    });
+                let (title, submit) =
+                    if form.index.is_some() { ("Edit place", "Save") } else { ("Add place", "Add place") };
+                self.dialog(title, body, submit, cx)
             }
             Overlay::Task(form) => self.dialog("New agent task", self.task_body(form, cx), "Create task", cx),
             Overlay::Rename { title, .. } => self.dialog("Rename", labeled("Title", field(title)), "Save", cx),

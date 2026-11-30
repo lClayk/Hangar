@@ -6,7 +6,7 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Status, SyncState};
+use hangar_core::{Status, SyncMode, SyncState, SyncStatus};
 
 use crate::theme::*;
 
@@ -158,6 +158,7 @@ pub fn sync_dot(sync: SyncState) -> Div {
         SyncState::Off => c().faint,
         SyncState::Starting | SyncState::Serving => c().yellow,
         SyncState::Connected => c().green,
+        SyncState::Error => c().red,
     };
     div()
         .size(px(16.))
@@ -168,12 +169,19 @@ pub fn sync_dot(sync: SyncState) -> Div {
         .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
 }
 
-pub fn sync_label(sync: SyncState) -> &'static str {
-    match sync {
-        SyncState::Off => "Off",
-        SyncState::Starting => "Starting",
-        SyncState::Serving => "Serving, no Studio",
-        SyncState::Connected => "Synced",
+/// A sync's state in a few words, for its place's mode.
+pub fn sync_label(sync: &SyncStatus, mode: &SyncMode) -> String {
+    match (sync.state, mode) {
+        (_, SyncMode::None) => "No sync".into(),
+        (SyncState::Off, _) => "Off".into(),
+        (SyncState::Starting, _) => "Starting".into(),
+        (SyncState::Serving, SyncMode::Hangar) => "Watching, no Studio synced".into(),
+        (SyncState::Serving, _) => match sync.port {
+            Some(port) => format!("{} on port {port}", mode.label()),
+            None => format!("{} running", mode.label()),
+        },
+        (SyncState::Connected, _) => format!("Synced, revision {}", sync.revision),
+        (SyncState::Error, _) => "Studio cannot sync".into(),
     }
 }
 

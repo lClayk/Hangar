@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
     Action, Agent, Approval, ApprovalState, Choice, Command, Decision, Env, Event, EventKind, Finish, Level, Place,
-    Rule, Settings, Skill, SkillKind, Status, Studio, StudioTools, SyncState, Theme, ago, pick_key,
+    Rule, Settings, Skill, SkillKind, Status, Studio, StudioTools, SyncMode, SyncState, Theme, ago, pick_key,
 };
 
 use crate::forms::{Confirm, FolderFor, folder_row};
@@ -295,14 +295,16 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
     let status = agent.status();
     let count = workspace.agents.len();
     let live = agent.live();
-    // A lane syncs from its own Rojo server, not the place's.
+    // A lane syncs on its own, in its place's mode.
+    let place = workspace.places.iter().find(|p| p.name == agent.place);
     let sync = match agent.lane {
-        0 => workspace.places.iter().find(|p| p.name == agent.place).map(|p| p.sync),
+        0 => place.map(|p| p.sync.clone()),
         lane => {
             Some(view.studios.iter().find(|s| s.workspace == workspace.id && s.place == agent.place && s.lane == lane))
-                .map(|studio| studio.map_or(SyncState::Off, |s| s.sync))
+                .map(|studio| studio.map(|s| s.sync.clone()).unwrap_or_default())
         }
     };
+    let sync = sync.zip(place.map(|p| p.mode.clone()));
 
     // A thin rail joins the activity icons, Linear-style; icons and cards sit on top of it.
     let mut events = div()
@@ -404,7 +406,7 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
             "Place",
             [
                 Some(prop_value(icon("cube", 14., c().muted), place_label(agent))),
-                sync.map(|sync| prop_value(sync_dot(sync), sync_label(sync))),
+                sync.map(|(sync, mode)| prop_value(sync_dot(sync.state), sync_label(&sync, &mode))),
             ]
             .into_iter()
             .flatten(),
@@ -726,7 +728,7 @@ fn places(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         .child(
             top_bar(icon("cube", 16., c().muted), "Places", None).child(div().flex_1()).child(
                 pill("add-place", "Add place", Pill::Outline, Some("plus"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_place(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.open_place(None, window, cx))),
             ),
         )
         .child(
@@ -748,11 +750,33 @@ fn places(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         .into_any_element()
 }
 
-/// A place: its sync state and folder, then the sync switch and remove.
+/// A place: its sync mode, state and folder, what keeps it from syncing, its latest log lines, then
+/// the sync switch, edit and remove.
 fn place_row(index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElement {
-    let serving = place.sync != SyncState::Off;
+    let serving = place.sync.state != SyncState::Off;
+    let problem = place.sync.problem.clone().or_else(|| {
+        let first = place.sync.errors.first()?;
+        Some(match place.sync.errors.len() {
+            1 => first.clone(),
+            n => format!("{first} (and {} more)", n - 1),
+        })
+    });
+    let log =
+        place.sync.log.iter().filter(|_| serving).map(|line| mono(line.clone()).text_color(rgb(c().faint)).truncate());
+    let switch = (place.mode != SyncMode::None).then(|| {
+        pill(
+            eid("sync", index),
+            if serving { "Stop" } else { "Start" },
+            Pill::Outline,
+            Some(if serving { "stop" } else { "play" }),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.run(Command::Sync { workspace: this.workspace_id(), place: index, on: !serving });
+            cx.notify();
+        }))
+    });
     card_row()
-        .child(sync_dot(place.sync))
+        .child(sync_dot(place.sync.state))
         .child(
             div()
                 .flex()
@@ -767,7 +791,8 @@ fn place_row(index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElemen
                         .child(
                             div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child(place.name.clone()),
                         )
-                        .child(mono(place.place_id.to_string()).text_color(rgb(c().muted))),
+                        .child(mono(place.place_id.to_string()).text_color(rgb(c().muted)))
+                        .child(muted(place.mode.label()).text_size(TEXT_SM)),
                 )
                 .child(
                     div()
@@ -775,23 +800,16 @@ fn place_row(index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElemen
                         .gap(px(8.))
                         .text_size(TEXT_SM)
                         .text_color(rgb(c().muted))
-                        .child(sync_label(place.sync))
+                        .child(sync_label(&place.sync, &place.mode))
                         .child(mono(place.folder.display().to_string()).min_w_0().truncate()),
-                ),
-        )
-        .child(
-            div().w(px(84.)).flex().justify_end().child(
-                pill(
-                    eid("sync", index),
-                    if serving { "Stop" } else { "Start" },
-                    Pill::Outline,
-                    Some(if serving { "stop" } else { "play" }),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.run(Command::Sync { workspace: this.workspace_id(), place: index, on: !serving });
-                    cx.notify();
-                })),
-            ),
+                .children(problem.map(|problem| div().text_size(TEXT_SM).text_color(rgb(c().red)).child(problem)))
+                .children(log),
+        )
+        .child(div().w(px(84.)).flex().justify_end().children(switch))
+        .child(
+            icon_button(eid("edit-place", index), "pencil", "Edit place")
+                .on_click(cx.listener(move |this, _, window, cx| this.open_place(Some(index), window, cx))),
         )
         .child(
             icon_button(eid("remove-place", index), "trash", "Remove place").on_click(
@@ -1315,15 +1333,14 @@ fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
 }
 
 /// The Studio bridge card: what is installed against what this Hangar carries, Install or Update,
-/// what keeps an install from running, and how the last one went.
+/// and how the last one went.
 fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let b = &view.bridge;
-    let rojo = b.rojo.as_ref().map(|rojo| format!(" with Rojo {rojo}")).unwrap_or_default();
     let state = match b.version.filter(|_| b.installed) {
         _ if !b.installed => "Not installed. Studio cannot reach Hangar without it.".to_string(),
         None => format!("Installed, version unknown. This Hangar carries version {}.", b.bundled),
-        Some(version) if version == b.bundled => format!("Version {version}{rojo}, up to date."),
-        Some(version) => format!("Version {version}{rojo}. This Hangar carries version {}.", b.bundled),
+        Some(version) if version == b.bundled => format!("Version {version}, up to date."),
+        Some(version) => format!("Version {version}. This Hangar carries version {}.", b.bundled),
     };
     let label = match () {
         _ if b.installing => "Installing",
@@ -1332,7 +1349,7 @@ fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         _ => "Update",
     };
     let button = pill("install-bridge", label, if b.current() { Pill::Outline } else { Pill::Primary }, None);
-    let button = match b.installing || !b.missing.is_empty() {
+    let button = match b.installing {
         true => disabled(button),
         false => button.on_click(cx.listener(|this, _, _, cx| {
             this.bridge.installing = true;
@@ -1345,11 +1362,6 @@ fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         card_row().child(icon(glyph, 14., color)).child(muted(text).text_size(TEXT_SM)).into_any_element()
     };
     let mut rows = vec![setting("Studio plugin", Some(&state), button).into_any_element()];
-    for tool in &b.missing {
-        let repo = if tool == "Rojo" { "rojo-rbx/rojo" } else { "lune-org/lune" };
-        let text = format!("Installing needs {tool}. Install it with Rokit: rokit add --global {repo}");
-        rows.push(note("status-alert", c().orange, text));
-    }
     match &b.last {
         Some(Ok(done)) => rows.push(note("status-check", c().green, done.clone())),
         Some(Err(error)) => rows.push(note("status-x", c().red, error.clone())),

@@ -18,14 +18,15 @@ use hangar_control::{
     ActionReply, ActionRequest, ApprovalId, AssetType, ClaimTask, ClientInfo, CloudCall, ControlError, EndReason,
     EndSession, GetSkill, Handler, Lane, LaneCall, ListPlaces, ListSkills, ListTasks, LuauContext, LuauResult,
     Notifier, Output, PlaceInfo, Playtest, PlaytestStatus, ProxyCall, QueuedTask, ReadOutput, Register, Registered,
-    RunLuau, SessionId, Skill as SkillReply, SkillSummary, StartTask, StudioMcp, Task, TaskId, VersionType,
+    RunLuau, SessionId, Skill as SkillReply, SkillSummary, StartTask, StudioMcp, SyncCall, SyncReply, TargetSync, Task,
+    TaskId, VersionType,
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, BridgeStatus, Command, Decision, Env, Event, EventKind, Finish,
-    IdleClose, LaneStudio, Level, OutputLine, Phase, Settings, Snapshot, Store, Studio, StudioTools, SyncState,
+    IdleClose, LaneStudio, Level, OutputLine, Phase, Settings, Snapshot, Store, Studio, StudioTools, SyncStatus,
     Unanswered, WorkspaceId, pick_key, skills,
 };
-use hangar_places::{Engine, Event as EngineEvent, ServerState, StudioState, TargetId, install, lanes};
+use hangar_places::{Engine, Event as EngineEvent, StudioState, TargetId, install, lanes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -227,7 +228,7 @@ impl Hub {
         for workspace in &mut state.account.workspaces {
             let id = workspace.id;
             for place in &mut workspace.places {
-                place.sync = sync_state(self.engine.status(&TargetId::place(&place_key(id, &place.name))));
+                place.sync = sync_status(self.engine.status(&TargetId::place(&place_key(id, &place.name))));
             }
         }
         let mut studios: Vec<LaneStudio> = Vec::new();
@@ -245,7 +246,7 @@ impl Hub {
                     lane: lane.number,
                     folder: lane.folder.clone(),
                     studio,
-                    sync: sync_state(status),
+                    sync: sync_status(status),
                 });
             }
         }
@@ -361,11 +362,17 @@ impl Hub {
         }
         let mut close: Vec<TargetId> = Vec::new();
         let mut forget: Option<String> = None;
+        let mut edited: Option<(WorkspaceId, String, (u64, PathBuf))> = None;
         {
             let mut state = self.lock();
             if let Command::RemovePlace { workspace, place } = &command {
                 let w = state.account.workspaces.iter().find(|w| w.id == *workspace);
                 forget = w.and_then(|w| w.places.get(*place)).map(|p| place_key(*workspace, &p.name));
+            }
+            if let Command::EditPlace { workspace, place, .. } = &command {
+                let w = state.account.workspaces.iter().find(|w| w.id == *workspace);
+                let p = w.and_then(|w| w.places.get(*place));
+                edited = p.map(|p| (*workspace, p.name.clone(), (p.place_id, p.folder.clone())));
             }
             let applied = command.apply(&mut state.account, now);
             match &applied {
@@ -403,6 +410,10 @@ impl Hub {
             let hub = self.me.upgrade();
             std::thread::spawn(move || hub.map(|hub| hub.engine.remove_place(&key)));
         }
+        if let Some((workspace, name, before)) = edited {
+            let hub = self.me.upgrade();
+            std::thread::spawn(move || hub.map(|hub| hub.place_edited(workspace, &name, before)));
+        }
         (self.changed)();
     }
 
@@ -424,7 +435,7 @@ impl Hub {
         }
     }
 
-    /// Starts or stops a place's Rojo server from its own folder.
+    /// Starts or stops a place's sync from its own folder, in its mode.
     fn sync(&self, workspace: WorkspaceId, place: usize, on: bool) {
         let found = {
             let mut state = self.lock();
@@ -433,10 +444,10 @@ impl Hub {
             w.and_then(|w| {
                 let place = w.places.get(place)?;
                 let published = w.experience(Env::Live).map(|e| (place.place_id, e.universe_id));
-                Some((place_key(workspace, &place.name), place.folder.clone(), published))
+                Some((place_key(workspace, &place.name), place.folder.clone(), published, place.mode.clone()))
             })
         };
-        let Some((key, folder, published)) = found else { return };
+        let Some((key, folder, published, mode)) = found else { return };
         let id = TargetId::place(&key);
         let result = match on {
             false => {
@@ -444,13 +455,58 @@ impl Hub {
                 Ok(())
             }
             true if self.engine.status(&id).is_none() => {
-                self.engine.add_place(&key, &folder, published).and_then(|_| self.engine.serve(&id).map(|_| ()))
+                self.engine.add_place(&key, &folder, published, mode).and_then(|_| self.engine.serve(&id).map(|_| ()))
             }
             true => self.engine.serve(&id).map(|_| ()),
         };
         match result {
             Ok(()) => (self.changed)(),
             Err(error) => self.notice(error),
+        }
+    }
+
+    /// Follows an edited place: a new folder or place ID re-adds its engine target (syncing again if
+    /// it was), and a new mode switches it and its lanes.
+    fn place_edited(&self, workspace: WorkspaceId, name: &str, (place_id, folder): (u64, PathBuf)) {
+        let found = {
+            let state = self.lock();
+            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
+            w.and_then(|w| {
+                let place = w.places.iter().find(|p| p.name == name)?;
+                let published = w.experience(Env::Live).map(|e| (place.place_id, e.universe_id));
+                let lanes: Vec<TargetId> = state
+                    .sessions
+                    .values()
+                    .filter(|s| !s.ended && s.workspace == workspace)
+                    .filter_map(|s| s.lane.as_ref().filter(|l| l.place == name).map(|l| l.target.clone()))
+                    .collect();
+                Some((place.place_id, place.folder.clone(), place.mode.clone(), published, lanes))
+            })
+        };
+        let Some((new_id, new_folder, mode, published, lanes)) = found else { return };
+        let (key, mut errors) = (place_key(workspace, name), Vec::new());
+        let id = TargetId::place(&key);
+        if let Some(status) = self.engine.status(&id) {
+            let result = if new_id != place_id || new_folder != folder {
+                let running = status.sync.state != hangar_core::SyncState::Off;
+                self.engine.remove_place(&key).and_then(|()| match running {
+                    true => self
+                        .engine
+                        .add_place(&key, &new_folder, published, mode.clone())
+                        .and_then(|_| self.engine.serve(&id).map(drop)),
+                    false => Ok(()),
+                })
+            } else {
+                self.engine.set_mode(&id, mode.clone())
+            };
+            errors.extend(result.err());
+        }
+        for lane in lanes {
+            errors.extend(self.engine.set_mode(&lane, mode.clone()).err());
+        }
+        match errors.into_iter().next() {
+            Some(error) => self.notice(error),
+            None => (self.changed)(),
         }
     }
 
@@ -1021,7 +1077,8 @@ impl Handler for Hub {
                     name: place.name.clone(),
                     place_id: place.place_id,
                     folder: place.folder.clone(),
-                    sync: sync_state(self.engine.status(&TargetId::place(&place_key(w.id, &place.name)))),
+                    mode: place.mode.clone(),
+                    sync: sync_status(self.engine.status(&TargetId::place(&place_key(w.id, &place.name)))).state,
                     lanes: lanes.len() as u8,
                 }
             })
@@ -1041,7 +1098,7 @@ impl Handler for Hub {
             }
             return Ok(None);
         };
-        let (lane, hidden, minutes, agent) = {
+        let (lane, hidden, minutes, agent, mode) = {
             let mut state = self.lock();
             let s = Self::session(&state, session)?;
             let (workspace, cwd, agent) = (s.workspace, s.cwd.clone(), s.agent);
@@ -1067,6 +1124,7 @@ impl Handler for Hub {
                 lanes.iter().find(|l| l.target == target).map(|l| l.number).unwrap_or_else(|| {
                     (1..=u8::MAX).find(|n| !lanes.iter().any(|l| l.number == *n)).unwrap_or(u8::MAX)
                 });
+            let mode = found.mode.clone();
             let lane = SessionLane { place: place.clone(), number, folder, target };
             let hidden = hidden.unwrap_or(!state.settings.show_new_studios);
             let minutes = idle_minutes(state.settings.idle_close);
@@ -1079,10 +1137,10 @@ impl Handler for Hub {
                 agent_state.lane = number;
                 self.save_agent(&state, workspace, agent);
             }
-            (lane, hidden, minutes, agent)
+            (lane, hidden, minutes, agent, mode)
         };
         let (place_name, lane_name) = (lane.target.place.clone(), lane.target.lane.clone().unwrap_or_default());
-        self.engine.add_lane(&place_name, &lane_name, &lane.folder).map_err(refused)?;
+        self.engine.add_lane(&place_name, &lane_name, &lane.folder, mode).map_err(refused)?;
         if let Some(missing) = Self::bridge_missing() {
             self.notice(format!("{}: {missing}", lane.place));
             return Err(refused(missing));
@@ -1092,6 +1150,59 @@ impl Handler for Hub {
         let status = self.engine.open_studio(&lane.target, hidden).map_err(refused)?;
         let _ = agent;
         Ok(Some(Lane { place: lane.place, lane: lane.number, folder: lane.folder, studio: studio(status.studio) }))
+    }
+
+    fn sync(&self, session: SessionId, call: SyncCall) -> Result<SyncReply, ControlError> {
+        match call {
+            SyncCall::Status => {
+                let (lane, places) = {
+                    let state = self.lock();
+                    let s = Self::session(&state, session)?;
+                    let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
+                    let places: Vec<(String, TargetId)> = w.map_or_else(Vec::new, |w| {
+                        w.places.iter().map(|p| (p.name.clone(), TargetId::place(&place_key(w.id, &p.name)))).collect()
+                    });
+                    (s.lane.clone(), places)
+                };
+                // The session's lane, and the places that sync.
+                let lane = lane.and_then(|l| {
+                    self.engine.status(&l.target).map(|s| target_sync(format!("{} lane {}", l.place, l.number), s))
+                });
+                let places = places
+                    .into_iter()
+                    .filter_map(|(name, id)| self.engine.status(&id).map(|status| target_sync(name, status)))
+                    .filter(|t| t.state != hangar_core::SyncState::Off);
+                Ok(SyncReply::Status { targets: lane.into_iter().chain(places).collect() })
+            }
+            SyncCall::Build { path, place } => {
+                let (folder, cwd) = {
+                    let state = self.lock();
+                    let s = Self::session(&state, session)?;
+                    let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
+                    let w = w.ok_or_else(|| refused("The game is gone"))?;
+                    let name = place.or_else(|| s.lane.as_ref().map(|l| l.place.clone()));
+                    let name = name.or_else(|| w.places.first().map(|p| p.name.clone()));
+                    let name = name.ok_or_else(|| refused("The game has no places."))?;
+                    let found = w.places.iter().find(|p| p.name == name);
+                    let found = found.ok_or_else(|| refused(format!("No place named {name}. See places.")))?;
+                    let game = w.folder.as_deref().ok_or_else(|| refused("The game has no folder set in Hangar."))?;
+                    let folder = lane_folder(game, &found.folder, &s.cwd).ok_or_else(|| {
+                        refused(format!("{name}'s project folder is outside the game folder, so it cannot be built."))
+                    })?;
+                    (folder, s.cwd.clone())
+                };
+                let out = inside(&cwd, &path)
+                    .filter(|out| out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rbxl")))
+                    .ok_or_else(|| refused("path must be an .rbxl file inside your working directory."))?;
+                let place = hangar_places::place_file(&folder).map_err(refused)?;
+                std::fs::write(&out, place).map_err(|e| refused(format!("Could not write {}: {e}", out.display())))?;
+                Ok(SyncReply::Built { built: out })
+            }
+            SyncCall::Owner { id } => {
+                let target = self.lane_target(session)?;
+                Ok(SyncReply::Owner { file: self.engine.owner(&target, &id).map_err(refused)? })
+            }
+        }
     }
 
     fn skills(&self, session: SessionId, _: ListSkills) -> Result<Vec<SkillSummary>, ControlError> {
@@ -1158,31 +1269,45 @@ fn find(account: &Account, workspace: WorkspaceId, agent: AgentId) -> Option<(us
     Some((w, a))
 }
 
-/// The bridge plugin in Studio's Plugins folder and the tools its install needs, as Settings shows
-/// them. A few file checks.
+/// The bridge plugin in Studio's Plugins folder, as Settings shows it. A few file checks.
 fn bridge_status(data: &Path) -> BridgeStatus {
     let plugins = install::plugins_dir();
-    let built = install::installed_bridge(&plugins, data);
-    let missing = [("rojo", "Rojo"), ("lune", "Lune")].into_iter().filter(|(exe, _)| install::find_tool(exe).is_none());
     BridgeStatus {
         installed: plugins.join(install::BRIDGE_PLUGIN).is_file(),
-        version: built.as_ref().map(|b| b.bridge),
-        rojo: built.map(|b| b.rojo),
+        version: install::installed_bridge(&plugins, data).map(|b| b.bridge),
         bundled: install::BRIDGE_VERSION,
-        missing: missing.map(|(_, name)| name.to_string()).collect(),
         installing: false,
         last: None,
     }
 }
 
-/// What the window shows of a target's Rojo server.
-fn sync_state(status: Option<hangar_places::Status>) -> SyncState {
-    match status.map(|s| s.server) {
-        None | Some(ServerState::Off) => SyncState::Off,
-        Some(ServerState::Starting) => SyncState::Starting,
-        Some(ServerState::Serving) => SyncState::Serving,
-        Some(ServerState::Connected) => SyncState::Connected,
+/// What the window shows of a target's sync; off for a target the engine does not have.
+fn sync_status(status: Option<hangar_places::Status>) -> SyncStatus {
+    status.map(|s| s.sync).unwrap_or_default()
+}
+
+/// A target's sync as an agent reads it.
+fn target_sync(target: String, status: hangar_places::Status) -> TargetSync {
+    let studios =
+        status.studios.into_iter().map(|s| hangar_control::StudioSync { applied: s.applied, problem: s.problem });
+    TargetSync {
+        target,
+        mode: status.mode,
+        state: status.sync.state,
+        port: status.sync.port,
+        revision: status.sync.revision,
+        studios: studios.collect(),
+        errors: status.sync.errors,
+        log: status.sync.log,
     }
+}
+
+/// `path`, relative to `cwd` or absolute, when it stays inside `cwd` (`..` resolved).
+fn inside(cwd: &Path, path: &Path) -> Option<PathBuf> {
+    let out = normalize(&normalize(cwd).join(path));
+    let rest = relative(cwd, &out)?;
+    let plain = rest.components().all(|c| matches!(c, Component::Normal(_)));
+    (plain && !rest.as_os_str().is_empty()).then_some(out)
 }
 
 /// Ends the sessions `which` picks; answers their lanes, whose Studios may close.
@@ -1421,7 +1546,7 @@ fn execute(
             .map_err(fail),
         CloudCall::Publish { place: name, version } => {
             let (place_id, folder) = place_named(name)?;
-            let file = build_place(&folder)?;
+            let file = hangar_places::place_file(&folder)?;
             let version = match version {
                 VersionType::Saved => hangar_cloud::VersionType::Saved,
                 VersionType::Published => hangar_cloud::VersionType::Published,
@@ -1481,22 +1606,6 @@ fn asset_creator(group: Option<u64>, user: Option<u64>) -> Result<hangar_cloud::
         (None, Some(user)) => Ok(hangar_cloud::Creator::User(user)),
         (None, None) => Err("Pass group, or paste this key again under Keys so Hangar learns its user.".into()),
     }
-}
-
-/// The place file `rojo build` makes from a project folder, for publishing.
-fn build_place(folder: &Path) -> Result<Vec<u8>, String> {
-    let rojo = hangar_places::install::find_tool("rojo").ok_or("Rojo is not installed. Install it with Rokit.")?;
-    let out = tempfile::Builder::new().suffix(".rbxl").tempfile().map_err(|error| error.to_string())?;
-    let mut command = std::process::Command::new(rojo);
-    command.arg("build").arg(folder).arg("--output").arg(out.path()).stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-    let output = command.output().map_err(|error| format!("Could not run Rojo: {error}"))?;
-    if !output.status.success() {
-        let text = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Rojo could not build the place: {}", text.trim()));
-    }
-    std::fs::read(out.path()).map_err(|error| error.to_string())
 }
 
 /// The content type Open Cloud wants for a file extension.
