@@ -6,7 +6,7 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Status, SyncMode, SyncState, SyncStatus};
+use hangar_core::{Skill, Status, SyncMode, SyncState, SyncStatus};
 
 use crate::theme::*;
 
@@ -48,6 +48,11 @@ pub fn status_glyph(status: Status, size: f32) -> Div {
         .size(px(size))
         .child(if filled { shape.bg(rgb(color)) } else { shape.border(px(1.75 * scale)).border_color(rgb(color)) })
         .child(icon(mark, size, if filled { c().panel } else { color }).absolute().top_0().left_0())
+}
+
+/// A skill's name, or a stand-in while it has none.
+pub fn skill_name(skill: &Skill) -> String {
+    if skill.name.is_empty() { "Untitled skill".into() } else { skill.name.clone() }
 }
 
 pub fn status_label(status: Status) -> &'static str {

@@ -23,6 +23,8 @@ use crate::{instance, platform};
 pub enum Msg {
     /// Open the window, or bring it to the front; with a workspace, on its Inbox.
     Show(Option<WorkspaceId>),
+    /// Open the window on the Inbox of the game with the oldest waiting approval.
+    ShowWaiting,
     NotificationClicked,
     Quit,
     /// The window process with this number is closing or gone.
@@ -82,6 +84,10 @@ impl Host {
         while let Ok(msg) = self.inbox.try_recv() {
             match msg {
                 Msg::Show(inbox) => self.show(inbox),
+                Msg::ShowWaiting => {
+                    let first = self.hub.waiting().first().map(|w| w.workspace);
+                    self.show(first);
+                }
                 Msg::NotificationClicked => self.show(self.notified),
                 Msg::Quit => return false,
                 Msg::WindowClosed(id) => {
