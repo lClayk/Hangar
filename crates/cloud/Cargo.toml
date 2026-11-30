@@ -3,7 +3,7 @@ name = "hangar-cloud"
 description = "Open Cloud calls Hangar makes with stored API keys, and the keys' storage in Windows Credential Manager"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
