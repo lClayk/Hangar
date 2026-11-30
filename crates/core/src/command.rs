@@ -10,8 +10,8 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Account, Action, Agent, AgentId, Decision, Env, Key, Place, Rule, Settings, Studio, StudioTools, SyncMode,
-    Workspace, WorkspaceId,
+    Account, Action, Agent, AgentId, Decision, Env, Key, Place, PlaceIds, Rule, Secret, Settings, Studio, StudioTools,
+    SyncMode, Workspace, WorkspaceId,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -21,7 +21,7 @@ pub enum Command {
     /// is new: the host stores it in Credential Manager before the key is listed.
     SaveKey {
         key: Key,
-        secret: Option<String>,
+        secret: Option<Secret>,
     },
     RemoveKey {
         key: String,
@@ -56,7 +56,7 @@ pub enum Command {
     AddPlace {
         workspace: WorkspaceId,
         name: String,
-        place_id: u64,
+        ids: PlaceIds,
         folder: PathBuf,
         mode: SyncMode,
     },
@@ -64,7 +64,7 @@ pub enum Command {
     EditPlace {
         workspace: WorkspaceId,
         place: usize,
-        place_id: u64,
+        ids: PlaceIds,
         folder: PathBuf,
         mode: SyncMode,
     },
@@ -78,13 +78,12 @@ pub enum Command {
         place: usize,
         on: bool,
     },
-    /// A task for an agent to claim.
+    /// A task for an agent to claim. Its client is whichever claims it.
     QueueTask {
         workspace: WorkspaceId,
         title: String,
         goal: String,
         place: String,
-        client: String,
         skills: Vec<String>,
     },
     RenameAgent {
@@ -107,6 +106,18 @@ pub enum Command {
     EndSession {
         workspace: WorkspaceId,
         agent: AgentId,
+    },
+    /// Takes back every "Allow for session" the user gave the agent.
+    RevokeAllows {
+        workspace: WorkspaceId,
+        agent: AgentId,
+    },
+    /// Dismisses the host's notice. The host only.
+    ClearNotice,
+    /// A problem the window ran into, such as a skill file it could not write: the host shows it
+    /// as its notice. The host only.
+    Notice {
+        message: String,
     },
     /// Shows, hides or closes a lane's Studio. The host's engine only.
     Studio {
@@ -197,25 +208,19 @@ impl Command {
                 account.workspaces[index].studio_tools = *tools;
                 Applied::Account
             }
-            Command::AddPlace { workspace: id, name, place_id, folder, mode } => {
+            Command::AddPlace { workspace: id, name, ids, folder, mode } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 let places = &mut account.workspaces[index].places;
                 if places.iter().any(|p| &p.name == name) {
                     return Applied::Nothing;
                 }
-                places.push(Place {
-                    name: name.clone(),
-                    place_id: *place_id,
-                    folder: folder.clone(),
-                    mode: mode.clone(),
-                    sync: Default::default(),
-                });
+                places.push(Place::new(name.clone(), *ids, folder.clone(), mode.clone()));
                 Applied::Account
             }
-            Command::EditPlace { workspace: id, place, place_id, folder, mode } => {
+            Command::EditPlace { workspace: id, place, ids, folder, mode } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 let Some(p) = account.workspaces[index].places.get_mut(*place) else { return Applied::Nothing };
-                (p.place_id, p.folder, p.mode) = (*place_id, folder.clone(), mode.clone());
+                (p.ids, p.folder, p.mode) = (*ids, folder.clone(), mode.clone());
                 Applied::Account
             }
             Command::RemovePlace { workspace: id, place } => {
@@ -227,7 +232,7 @@ impl Command {
                 places.remove(*place);
                 Applied::Account
             }
-            Command::QueueTask { workspace: id, title, goal, place, client, skills } => {
+            Command::QueueTask { workspace: id, title, goal, place, skills } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 let agent = AgentId(account.next_id());
                 let task = Agent::queued(
@@ -235,7 +240,7 @@ impl Command {
                     title.clone(),
                     goal.clone(),
                     place.clone(),
-                    client.clone(),
+                    String::new(),
                     skills.clone(),
                     now,
                 );
@@ -265,7 +270,10 @@ impl Command {
                 }
                 live
             }),
+            Command::RevokeAllows { workspace: id, agent } => with_agent(account, *id, *agent, Agent::revoke_allows),
             Command::Sync { .. }
+            | Command::ClearNotice
+            | Command::Notice { .. }
             | Command::Studio { .. }
             | Command::Settings(_)
             | Command::ResetDemo
@@ -313,7 +321,6 @@ mod tests {
             title: "Fix the door".into(),
             goal: String::new(),
             place: "Lobby".into(),
-            client: "Codex".into(),
             skills: vec![],
         };
         let Applied::Agent(_, task) = queue.apply(&mut account, now) else { panic!() };
@@ -331,7 +338,8 @@ mod tests {
         assert_eq!(Command::RemoveWorkspace { workspace: second }.apply(&mut account, now), Applied::Nothing);
 
         let (folder, mode) = (PathBuf::from("C:/MyGame"), SyncMode::Rojo);
-        let add = Command::AddPlace { workspace: second, name: "Main".into(), place_id: 1, folder, mode };
+        let ids = PlaceIds { live: Some(1), test: None };
+        let add = Command::AddPlace { workspace: second, name: "Main".into(), ids, folder, mode };
         assert_eq!(add.apply(&mut account, now), Applied::Nothing, "the workspace has a place named Main");
     }
 

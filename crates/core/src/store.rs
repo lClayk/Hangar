@@ -13,7 +13,7 @@
 //! after changing an agent, `append_event` after pushing an event. Each is a few small writes.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -72,6 +72,7 @@ impl Store {
         };
         let mut account: Account =
             serde_json::from_slice(&bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        account.migrate();
         for workspace in &mut account.workspaces {
             workspace.reload_skills();
         }
@@ -149,11 +150,21 @@ impl Store {
         write_whole(&self.session(agent.id), text.as_bytes())
     }
 
-    /// Appends one event to an agent's file, which `save_agent` wrote first.
+    /// Appends one event to an agent's file, which `save_agent` wrote first. A last line a crash
+    /// cut short is ended first, so it does not swallow this one.
     pub fn append_event(&self, agent: AgentId, event: &Event) -> io::Result<()> {
-        let mut line = serde_json::to_vec(event)?;
+        let mut file = OpenOptions::new().read(true).append(true).open(self.session(agent))?;
+        let mut line = Vec::new();
+        let mut last = *b"\n";
+        if file.seek(SeekFrom::End(-1)).is_ok() {
+            file.read_exact(&mut last)?;
+        }
+        if last[0] != b'\n' {
+            line.push(b'\n');
+        }
+        serde_json::to_writer(&mut line, event)?;
         line.push(b'\n');
-        OpenOptions::new().append(true).open(self.session(agent))?.write_all(&line)
+        file.write_all(&line)
     }
 
     /// Deletes an agent's file.
@@ -204,7 +215,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{Action, Decision, Env, EventKind, Outcome, Rule, Status, StudioTools};
+    use crate::{Action, Ask, Decision, Env, EventKind, Outcome, Rule, Status, StudioTools};
 
     #[test]
     fn the_account_round_trips() {
@@ -246,7 +257,8 @@ mod tests {
         let (id, events) = (game.agents[0].id, game.agents[0].events.len());
 
         // An approval is appended; deciding it rewrites the file.
-        let Outcome::Asked(event) = game.request(0, &keys, Action::Publish, Env::Live, "Arena", now) else { panic!() };
+        let ask = Ask { action: Action::Publish, env: Env::Live, target: "Arena".into(), detail: None };
+        let Outcome::Asked(event) = game.request(0, &keys, ask, now) else { panic!() };
         store.append_event(id, &game.agents[0].events[event]).unwrap();
         let mut reloaded = store.load().unwrap().unwrap();
         let agent = &mut reloaded.workspaces[0].agents[0];
@@ -255,8 +267,9 @@ mod tests {
         agent.decide(event, Decision::AllowForSession);
         agent.title = "Renamed".into();
         store.save_agent(reloaded.workspaces[0].id, &reloaded.workspaces[0].agents[0]).unwrap();
-        // A torn last line, as a crash mid-append leaves, is skipped.
+        // A torn last line, as a crash mid-append leaves, is skipped, and the next event still lands.
         OpenOptions::new().append(true).open(store.session(id)).unwrap().write_all(b"{\"at\":").unwrap();
+        store.append_event(id, &Event { at: now, kind: EventKind::Ended }).unwrap();
         let again = store.load().unwrap().unwrap();
         let agent = &again.workspaces[0].agents[0];
         assert_eq!(agent.title, "Renamed");
@@ -264,6 +277,7 @@ mod tests {
         let EventKind::Approval(approval) = &agent.events[event].kind else { panic!() };
         assert_eq!(approval.target, "Arena");
         assert_eq!(approval.state, crate::ApprovalState::AllowedForSession);
+        assert!(matches!(agent.events.last().unwrap().kind, EventKind::Ended));
         let order: Vec<AgentId> = account.workspaces[0].agents.iter().map(|a| a.id).collect();
         assert_eq!(again.workspaces[0].agents.iter().map(|a| a.id).collect::<Vec<_>>(), order);
 

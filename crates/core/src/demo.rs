@@ -24,7 +24,7 @@ fn skill(name: &str, summary: &str, kind: SkillKind) -> Skill {
 
 /// A place whose project folder is inside the game's folder.
 fn place(game: &Path, name: &str, place_id: u64) -> Place {
-    Place { name: name.into(), place_id, folder: game.join(name), mode: SyncMode::Hangar, sync: SyncStatus::default() }
+    Place::new(name.into(), PlaceIds { live: Some(place_id), test: None }, game.join(name), SyncMode::Hangar)
 }
 
 const MY_GAME_LIVE: u64 = 1_111_111;
@@ -66,7 +66,12 @@ pub fn account(now: SystemTime, folders: &Path) -> Account {
         },
     ];
     let mut my_game = my_game(now, &folders.join("MyGame"));
-    my_game.request(0, &keys, Action::Publish, Env::Live, "Lobby", now);
+    my_game.request(
+        0,
+        &keys,
+        Ask { action: Action::Publish, env: Env::Live, target: "Lobby".into(), detail: None },
+        now,
+    );
     Account { workspaces: vec![my_game, obby(&folders.join("Obby Rush"))], keys, next_id: 6 }
 }
 

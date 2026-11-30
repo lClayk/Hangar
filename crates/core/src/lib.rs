@@ -56,6 +56,19 @@ impl Account {
         self.next_id += 1;
         self.next_id - 1
     }
+    /// Brings what an older account.json held into today's shape: a place's single ID becomes its
+    /// live one, or its test one in a game with only a test experience.
+    pub fn migrate(&mut self) {
+        for workspace in &mut self.workspaces {
+            let test_only = workspace.experience(Env::Live).is_none() && workspace.experience(Env::Test).is_some();
+            for place in &mut workspace.places {
+                let Some(id) = place.legacy_id.take() else { continue };
+                let slot = if test_only { &mut place.ids.test } else { &mut place.ids.live };
+                slot.get_or_insert(id);
+            }
+        }
+    }
+
     /// Removes workspace `index` and returns where `current` points now. The last workspace stays:
     /// returns None and changes nothing.
     pub fn remove_workspace(&mut self, index: usize, current: usize) -> Option<usize> {
@@ -196,6 +209,24 @@ impl Workspace {
         roles
     }
 
+    /// The place named `name` and its ID in the `env` experience, for publishing and Open Cloud
+    /// Luau; or what is missing, said so an agent can pass it on.
+    pub fn place_in(&self, name: &str, env: Env) -> Result<(&Place, u64), String> {
+        let place = self.places.iter().find(|p| p.name == name);
+        let place = place.ok_or_else(|| format!("No place named {name}. See places."))?;
+        let env_name = env.label().to_lowercase();
+        let id = place.ids.get(env).ok_or_else(|| {
+            format!("{name} has no {env_name} place ID in Hangar. Ask the user to set it under Places.")
+        })?;
+        Ok((place, id))
+    }
+
+    /// The published place Studio opens for `place`'s sync, as (place id, universe id): its live
+    /// one, else its test one. None builds a place file instead.
+    pub fn published(&self, place: &Place) -> Option<(u64, u64)> {
+        Env::ALL.into_iter().find_map(|env| Some((place.ids.get(env)?, self.experience(env)?.universe_id)))
+    }
+
     /// Whether `key` reaches any of this game's experiences.
     pub fn uses(&self, key: &Key) -> bool {
         self.experiences.iter().any(|e| key.universes.contains(&e.universe_id))
@@ -206,41 +237,51 @@ impl Workspace {
         self.agents.iter().enumerate().flat_map(|(agent, a)| a.pending().map(move |event| (agent, event)))
     }
 
-    /// Agent `agent` asks to do `action` to `target` in the `env` experience. Hangar picks a key
-    /// that reaches it; then session approvals and Allow rules pass, Deny rules refuse, and Ask
-    /// rules wait for `Agent::decide`.
-    pub fn request(
-        &mut self,
-        agent: usize,
-        keys: &[Key],
-        action: Action,
-        env: Env,
-        target: &str,
-        now: SystemTime,
-    ) -> Outcome {
-        let key = self.experience(env).and_then(|e| pick_key(keys, e.universe_id, now)).map(|k| k.name.clone());
+    /// Agent `agent` asks to do `action` to `target` in the `env` experience; `detail` is the full
+    /// call the approval can unfold (code, a value, a path). Hangar picks a key that reaches it;
+    /// then Deny rules refuse, session approvals and Allow rules pass, and Ask rules wait for
+    /// `Agent::decide`. A Deny set after "Allow for session" still wins.
+    pub fn request(&mut self, agent: usize, keys: &[Key], ask: Ask, now: SystemTime) -> Outcome {
+        let Ask { action, env, target, detail } = ask;
+        let key = self.experience(env).and_then(|e| pick_key_for(keys, e.universe_id, action, now));
+        let key = key.map(|k| k.name.clone());
         let rule = self.rules.get(env, action);
         let agent = &mut self.agents[agent];
         let (state, outcome) = match key {
             None => (ApprovalState::NoKey, Outcome::NoKey),
-            Some(_) if agent.session_allows.contains(&(action, env)) => {
+            Some(_) if rule == Rule::Deny => (ApprovalState::ByRule(Rule::Deny), Outcome::Denied),
+            Some(_) if rule == Rule::Allow || agent.session_allows.contains(&(action, env)) => {
                 (ApprovalState::ByRule(Rule::Allow), Outcome::Allowed)
             }
-            Some(_) => match rule {
-                Rule::Allow => (ApprovalState::ByRule(Rule::Allow), Outcome::Allowed),
-                Rule::Deny => (ApprovalState::ByRule(Rule::Deny), Outcome::Denied),
-                Rule::Ask => (ApprovalState::Pending, Outcome::Asked(agent.events.len())),
-            },
+            Some(_) => (ApprovalState::Pending, Outcome::Asked(agent.events.len())),
         };
-        let approval = Approval { action, env, target: target.into(), key: key.unwrap_or_default(), state };
+        let approval = Approval { action, env, target, detail, key: key.unwrap_or_default(), state };
         agent.events.push(Event { at: now, kind: EventKind::Approval(approval) });
         outcome
     }
 }
 
+/// What an agent asks to do, for `Workspace::request`.
+pub struct Ask {
+    pub action: Action,
+    pub env: Env,
+    /// A short line naming what it touches.
+    pub target: String,
+    /// The whole call, when the line leaves something out.
+    pub detail: Option<String>,
+}
+
 /// The first key that reaches the universe and has not expired.
 pub fn pick_key(keys: &[Key], universe_id: u64, now: SystemTime) -> Option<&Key> {
-    keys.iter().find(|key| key.universes.contains(&universe_id) && key.days_left(now) != Some(0))
+    keys.iter().find(|key| key.universes.contains(&universe_id) && !key.expired(now))
+}
+
+/// The key for `action` in the universe: one whose scopes cover it, else one whose scopes Hangar
+/// does not know, else any that reaches it (Roblox then says what it lacks).
+pub fn pick_key_for(keys: &[Key], universe_id: u64, action: Action, now: SystemTime) -> Option<&Key> {
+    let usable = || keys.iter().filter(|key| key.universes.contains(&universe_id) && !key.expired(now));
+    let covering = usable().find(|key| key.covers(action) == Some(true));
+    covering.or_else(|| usable().find(|key| key.covers(action).is_none())).or_else(|| usable().next())
 }
 
 /// A game's rule for every action, in each environment. New games ask before touching live and
@@ -303,10 +344,15 @@ impl From<Rules> for SavedRules {
 }
 
 /// A Roblox place the workspace syncs from files.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Place {
     pub name: String,
-    pub place_id: u64,
+    /// The place in each experience: publishing and Open Cloud Luau on an environment use its own.
+    #[serde(default)]
+    pub ids: PlaceIds,
+    /// The single place ID account.json held before `ids`; `Account::migrate` moves it.
+    #[serde(default, rename = "place_id", skip_serializing)]
+    legacy_id: Option<u64>,
     /// The project folder the place syncs from.
     pub folder: PathBuf,
     /// How its files reach Studio; its lanes sync the same way.
@@ -315,6 +361,30 @@ pub struct Place {
     /// Runtime state from the places engine, never saved: every place starts off.
     #[serde(skip)]
     pub sync: SyncStatus,
+}
+
+impl Place {
+    pub fn new(name: String, ids: PlaceIds, folder: PathBuf, mode: SyncMode) -> Place {
+        Place { name, ids, legacy_id: None, folder, mode, sync: SyncStatus::default() }
+    }
+}
+
+/// A place's ID in the game's live and test experience; either may be unset.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct PlaceIds {
+    #[serde(default)]
+    pub live: Option<u64>,
+    #[serde(default)]
+    pub test: Option<u64>,
+}
+
+impl PlaceIds {
+    pub fn get(self, env: Env) -> Option<u64> {
+        match env {
+            Env::Live => self.live,
+            Env::Test => self.test,
+        }
+    }
 }
 
 /// How a place's files reach Studio. Hangar syncs them itself; the others run that tool's server,
@@ -425,6 +495,24 @@ impl Action {
     pub const ALL: [Action; 6] =
         [Action::ReadData, Action::WriteData, Action::Publish, Action::ExecuteLuau, Action::Assets, Action::Products];
 
+    /// The Open Cloud scopes, as (name, operation), any one of which lets a key do the action.
+    pub fn scopes(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Action::ReadData => &[
+                ("universe-datastores.objects", "read"),
+                ("universe-datastores.objects", "list"),
+                ("universe-datastores.control", "list"),
+            ],
+            Action::WriteData => {
+                &[("universe-datastores.objects", "create"), ("universe-datastores.objects", "update")]
+            }
+            Action::Publish => &[("universe-places", "write")],
+            Action::ExecuteLuau => &[("universe.place.luau-execution-session", "write")],
+            Action::Assets => &[("asset", "write")],
+            Action::Products => &[("developer-product", "write")],
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Action::ReadData => "Read DataStores",
@@ -487,15 +575,45 @@ pub struct Scope {
     pub operations: Vec<String>,
 }
 
+/// A key's secret on its way to Credential Manager. Its Debug never shows it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
 /// 16 random hex digits, from the OS-seeded hasher keys std already has.
 pub fn random_id() -> String {
     format!("{:016x}", std::collections::hash_map::RandomState::new().build_hasher().finish())
 }
 
 impl Key {
-    /// Whole days left, or None for a key that does not expire. Zero once expired.
+    /// Whole days left, or None for a key that does not expire. Zero in its last day and once
+    /// expired (see `expired`).
     pub fn days_left(&self, now: SystemTime) -> Option<u64> {
         self.expires.map(|at| at.duration_since(now).unwrap_or_default().as_secs() / 86_400)
+    }
+
+    pub fn expired(&self, now: SystemTime) -> bool {
+        self.expires.is_some_and(|at| at <= now)
+    }
+
+    /// Whether the key's scopes on Roblox let it do `action`; None when Hangar does not know them.
+    /// A scope listed without operations counts as having all of them.
+    pub fn covers(&self, action: Action) -> Option<bool> {
+        if self.scopes.is_empty() {
+            return None;
+        }
+        let has = |&(name, operation): &(&str, &str)| {
+            self.scopes
+                .iter()
+                .any(|s| s.name == name && (s.operations.is_empty() || s.operations.iter().any(|o| o == operation)))
+        };
+        Some(action.scopes().iter().any(has))
     }
 }
 
@@ -644,6 +762,18 @@ pub enum EventKind {
     StudioTool {
         tool: String,
     },
+    /// Luau the agent ran in its lane's Studio; `error` when it failed.
+    RanLuau {
+        code: String,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// The agent opened (`open`) or closed its lane `lane` of `place`.
+    Lane {
+        place: String,
+        lane: u8,
+        open: bool,
+    },
     /// The user ended the session.
     Ended,
     /// The agent ended the session itself, or its MCP client went away.
@@ -669,6 +799,9 @@ pub struct Approval {
     pub action: Action,
     pub env: Env,
     pub target: String,
+    /// The whole call when `target` leaves something out: the Luau, the value written, the file.
+    #[serde(default)]
+    pub detail: Option<String>,
     /// The key Hangar picked, empty when none reaches the experience.
     pub key: String,
     pub state: ApprovalState,
@@ -781,6 +914,13 @@ impl Agent {
         true
     }
 
+    /// Takes back what the user allowed for the rest of the session. Returns false if nothing was.
+    pub fn revoke_allows(&mut self) -> bool {
+        let any = !self.session_allows.is_empty();
+        self.session_allows.clear();
+        any
+    }
+
     /// The user ends the session: anything still waiting is denied.
     pub fn end(&mut self, now: SystemTime) {
         self.close(Phase::Ended, EventKind::Ended, now);
@@ -834,6 +974,29 @@ mod tests {
         assert_eq!(serde_json::from_str::<Place>(&saved).unwrap().mode, custom);
     }
 
+    #[test]
+    fn a_places_old_single_id_becomes_the_id_of_the_experience_it_fits() {
+        let old = |json: &str| serde_json::from_str::<Place>(json).unwrap();
+        let (mut both, mut test_only) = (game("Both", 1, 2), game("TestOnly", 3, 4));
+        test_only.set_experience(Env::Live, None);
+        both.places.push(old(r#"{"name": "Lobby", "place_id": 10, "folder": "C:/MyGame"}"#));
+        test_only.places.push(old(r#"{"name": "Lobby", "place_id": 30, "folder": "C:/MyGame"}"#));
+        let mut account = Account { keys: vec![], workspaces: vec![both, test_only], next_id: 0 };
+        account.migrate();
+        assert_eq!(account.workspaces[0].places[0].ids, PlaceIds { live: Some(10), test: None });
+        assert_eq!(account.workspaces[1].places[0].ids, PlaceIds { live: None, test: Some(30) });
+        let saved = serde_json::to_value(&account.workspaces[0].places[0]).unwrap();
+        assert!(saved.get("place_id").is_none(), "only ids is saved: {saved}");
+
+        // Publishing and Luau on an environment reach that environment's place.
+        let game = &account.workspaces[0];
+        assert_eq!(game.place_in("Lobby", Env::Live).map(|(_, id)| id), Ok(10));
+        assert!(game.place_in("Lobby", Env::Test).unwrap_err().contains("no test place ID"));
+        assert!(game.place_in("Arena", Env::Live).unwrap_err().contains("No place named Arena"));
+        assert_eq!(game.published(&game.places[0]), Some((10, 1)));
+        assert_eq!(account.workspaces[1].published(&account.workspaces[1].places[0]), Some((30, 4)));
+    }
+
     fn game(name: &str, live: u64, test: u64) -> Workspace {
         Workspace {
             id: WorkspaceId(live),
@@ -864,6 +1027,10 @@ mod tests {
         }
     }
 
+    fn ask(action: Action, env: Env, target: &str) -> Ask {
+        Ask { action, env, target: target.into(), detail: None }
+    }
+
     fn key(universes: &[u64]) -> Key {
         Key {
             id: "fake".into(),
@@ -884,23 +1051,59 @@ mod tests {
         let (mut first, mut second) = (game("First", 1, 2), game("Second", 3, 4));
         first.rules.set(Env::Live, Action::ReadData, Rule::Allow);
         second.rules.set(Env::Live, Action::ReadData, Rule::Deny);
-        assert_eq!(first.request(0, &keys, Action::ReadData, Env::Live, "PlayerData", now), Outcome::Allowed);
-        assert_eq!(second.request(0, &keys, Action::ReadData, Env::Live, "PlayerData", now), Outcome::Denied);
-        assert_eq!(first.request(0, &keys, Action::ReadData, Env::Test, "PlayerData", now), Outcome::NoKey);
+        assert_eq!(first.request(0, &keys, ask(Action::ReadData, Env::Live, "PlayerData"), now), Outcome::Allowed);
+        assert_eq!(second.request(0, &keys, ask(Action::ReadData, Env::Live, "PlayerData"), now), Outcome::Denied);
+        assert_eq!(first.request(0, &keys, ask(Action::ReadData, Env::Test, "PlayerData"), now), Outcome::NoKey);
 
-        let Outcome::Asked(event) = first.request(0, &keys, Action::Publish, Env::Live, "Lobby", now) else { panic!() };
+        let Outcome::Asked(event) = first.request(0, &keys, ask(Action::Publish, Env::Live, "Lobby"), now) else {
+            panic!()
+        };
         assert_eq!(first.agents[0].status(), Status::Waiting);
         assert!(first.agents[0].decide(event, Decision::AllowForSession));
         assert!(!first.agents[0].decide(event, Decision::Deny), "an answered approval stays answered");
         assert_eq!(first.agents[0].status(), Status::Running);
-        assert_eq!(first.request(0, &keys, Action::Publish, Env::Live, "Lobby", now), Outcome::Allowed);
+        assert_eq!(first.request(0, &keys, ask(Action::Publish, Env::Live, "Lobby"), now), Outcome::Allowed);
+
+        // A Deny set later beats the session's allowance, and the user can take an allowance back.
+        first.rules.set(Env::Live, Action::Publish, Rule::Deny);
+        assert_eq!(first.request(0, &keys, ask(Action::Publish, Env::Live, "Lobby"), now), Outcome::Denied);
+        first.rules.set(Env::Live, Action::Publish, Rule::Ask);
+        assert!(first.agents[0].revoke_allows());
+        assert!(matches!(first.request(0, &keys, ask(Action::Publish, Env::Live, "Lobby"), now), Outcome::Asked(_)));
+    }
+
+    #[test]
+    fn keys_are_picked_by_scope_and_expire_at_their_time() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let scoped = |name: &str, scope: &str, operations: &[&str]| Key {
+            name: name.into(),
+            scopes: vec![Scope { name: scope.into(), operations: operations.iter().map(|o| o.to_string()).collect() }],
+            ..key(&[1])
+        };
+        let data = scoped("Data", "universe-datastores.objects", &["read", "update"]);
+        let places = scoped("Places", "universe-places", &["write"]);
+        let unknown = Key { name: "Unknown".into(), ..key(&[1]) };
+        let keys = vec![data.clone(), unknown.clone(), places.clone()];
+        let pick = |keys: &[Key], action| pick_key_for(keys, 1, action, now).map(|k| k.name.clone());
+        assert_eq!(pick(&keys, Action::Publish).as_deref(), Some("Places"), "the key whose scopes cover it");
+        assert_eq!(pick(&keys, Action::WriteData).as_deref(), Some("Data"));
+        assert_eq!(pick(&keys, Action::Assets).as_deref(), Some("Unknown"), "then one whose scopes are unknown");
+        assert_eq!(pick(&[data, places], Action::Assets).as_deref(), Some("Data"), "then any that reaches it");
+
+        // A key works until its expiry, even within its last day.
+        let expiring = |secs| Key { expires: Some(now + Duration::from_secs(secs)), ..unknown.clone() };
+        assert_eq!(expiring(3_600).days_left(now), Some(0));
+        assert!(pick_key(&[expiring(3_600)], 1, now).is_some(), "an hour left still counts");
+        assert!(pick_key(&[expiring(0)], 1, now).is_none(), "expired at its time");
     }
 
     #[test]
     fn ending_a_session_denies_what_waits() {
         let (keys, now) = (vec![key(&[1])], SystemTime::now());
         let mut game = game("First", 1, 2);
-        let Outcome::Asked(event) = game.request(0, &keys, Action::Publish, Env::Live, "Lobby", now) else { panic!() };
+        let Outcome::Asked(event) = game.request(0, &keys, ask(Action::Publish, Env::Live, "Lobby"), now) else {
+            panic!()
+        };
         game.agents[0].end(now);
         assert_eq!(game.agents[0].status(), Status::Ended);
         let EventKind::Approval(approval) = &game.agents[0].events[event].kind else { panic!() };
