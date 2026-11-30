@@ -4,13 +4,13 @@ use std::time::SystemTime;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{
-    Action, Choice, Env, Key, Rule, Settings, Skill, SkillKind, Theme, ago, pick_key, pick_key_for, skills,
-};
+use hangar_core::{Action, Choice, Env, Key, Rule, Settings, Skill, SkillKind, ago, pick_key, pick_key_for, skills};
 
+use crate::appearance;
 use crate::forms::{Confirm, FolderFor, folder_row};
 use crate::menu::MenuKind;
 use crate::overview::rich;
+use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
 use crate::view::{Hangar, Page, Section, SkillSave, eid};
@@ -826,46 +826,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
     let mut page = column();
     match section {
         Section::Appearance => {
-            let themes: Vec<AnyElement> = Theme::ALL
-                .iter()
-                .map(|&theme| {
-                    let p = palette(theme);
-                    let note = match theme {
-                        Theme::Obsidian => "True black and white, with grays only between them.",
-                        Theme::Graphite => "Soft neutral grays.",
-                    };
-                    // A tiny window in the theme's own colors: frame, panel, and a line of text.
-                    let swatch = div()
-                        .w(px(44.))
-                        .h(px(28.))
-                        .flex_shrink_0()
-                        .p(px(4.))
-                        .pl(px(10.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(rgb(c().border_2))
-                        .bg(rgb(p.frame))
-                        .child(
-                            div()
-                                .size_full()
-                                .rounded(px(3.))
-                                .border_1()
-                                .border_color(rgb(p.border_2))
-                                .bg(rgb(p.panel))
-                                .p(px(4.))
-                                .child(div().w(px(14.)).h(px(2.)).rounded_full().bg(rgb(p.title))),
-                        );
-                    link_row(eid("theme", theme as usize))
-                        .h(px(44.))
-                        .on_click(cx.listener(move |this, _, _, cx| this.update_settings(|s| s.theme = theme, cx)))
-                        .child(radio(s.theme == theme))
-                        .child(swatch)
-                        .child(div().font_weight(FontWeight::MEDIUM).child(theme.label()))
-                        .child(muted(note))
-                        .into_any_element()
-                })
-                .collect();
-            page = page.child(h2("Theme").mt_0()).child(list_card(themes)).child(h2("Sidebar")).child(card([setting(
+            page = page.children(appearance::themes(view, cx)).child(h2("Sidebar")).child(card([setting(
                 "Hide finished agents",
                 Some("Done and ended agents leave the sidebar. They stay in Overview and Activity."),
                 toggle(view, "hide-finished", s.hide_finished, |s, on| s.hide_finished = on, cx),

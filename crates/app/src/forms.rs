@@ -17,6 +17,7 @@ use crate::agent::{DiffSheet, FileDiff, diff_sheet};
 use crate::hub::KeyCheck;
 use crate::ipc::ToHost;
 use crate::places::{SyncSheet, short_path, sync_sheet};
+use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
 use crate::view::{Hangar, Page, Section, SkillSave, eid};

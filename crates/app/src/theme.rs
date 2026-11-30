@@ -1,12 +1,18 @@
 //! Hangar's palettes. Depth comes from layers a shade apart, never glow; color shows only status.
-//! Draw with the current palette, `c()`: `rgb(c().panel)`. Colors are 0xRRGGBB.
+//! Draw with the current palette, `c()`: `rgb(c().panel)`. Colors are 0xRRGGBB, opaque. Themes
+//! with a backdrop (`Look`) derive their palette from it, with translucent surfaces: those colors
+//! carry a transparency in the top byte (`alpha`), which this module's `rgb` reads. Files that
+//! draw import it by name, `use crate::theme::rgb;`, over GPUI's.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 use gpui_kit::component::input::CursorBlink;
 use gpui_kit::component::{Theme as ComponentTheme, ThemeMode};
-use gpui_kit::{App, Hsla, Pixels, px, rgb, rgba};
-use hangar_core::Theme;
+use gpui_kit::{App, Hsla, Pixels, Rgba, px, rgba};
+use hangar_core::{Settings, Theme};
+
+use crate::backdrop::{self, Backdrop};
 
 pub struct Palette {
     /// The window, under the sidebar.
@@ -119,15 +125,182 @@ pub static GRAPHITE: Palette = Palette {
     selection: 0xd8dbe130,
 };
 
-pub fn palette(theme: Theme) -> &'static Palette {
+/// What a theme draws behind the window.
+#[derive(Clone, Copy)]
+pub enum Look {
+    Solid(&'static Palette),
+    /// Five colors, top to bottom.
+    Gradient([u32; 5]),
+    /// A picture in assets/backgrounds, by name, and where its subject sits (0 to 1 across and
+    /// down), which stays in view when the window crops it.
+    Image(&'static str, (f32, f32)),
+    /// The user's picture, `Settings::background`.
+    Custom,
+}
+
+pub fn look(theme: Theme) -> Look {
     match theme {
-        Theme::Obsidian => &OBSIDIAN,
-        Theme::Graphite => &GRAPHITE,
+        Theme::Obsidian => Look::Solid(&OBSIDIAN),
+        Theme::Graphite => Look::Solid(&GRAPHITE),
+        Theme::VioletDaybreak => Look::Gradient([0x1b0d5a, 0x4e27b2, 0xc469cc, 0xf19d9c, 0xb22f68]),
+        Theme::PeachSunrise => Look::Gradient([0xc637a0, 0xfb81a2, 0xffdab0, 0xf79d67, 0xc6382a]),
+        Theme::LagoonMorning => Look::Gradient([0x256bce, 0x6ccced, 0xcbfaf0, 0x39cdc2, 0x004c8d]),
+        Theme::StarRiver => Look::Gradient([0x091131, 0x2c2c84, 0xaca0e5, 0x3b4895, 0x091741]),
+        Theme::Laurel => Look::Image("laurel", (0.8, 0.2)),
+        Theme::Aqueduct => Look::Image("aqueduct", (0.7, 0.8)),
+        Theme::Athena => Look::Image("athena", (0., 0.3)),
+        Theme::Frieze => Look::Image("frieze", (0.5, 0.8)),
+        Theme::Temple => Look::Image("temple", (0.3, 0.6)),
+        Theme::Colosseum => Look::Image("colosseum", (1., 0.5)),
+        Theme::Nocturne => Look::Image("nocturne", (0.4, 0.6)),
+        Theme::Redshift => Look::Image("redshift", (0.5, 0.5)),
+        Theme::Ultraviolet => Look::Image("ultraviolet", (0.5, 0.6)),
+        Theme::Custom => Look::Custom,
+    }
+}
+
+/// `color` (0xRRGGBB) at `opacity`, as a palette color.
+pub const fn alpha(color: u32, opacity: f32) -> u32 {
+    ((255 - (opacity * 255.) as u32) << 24) | (color & 0xffffff)
+}
+
+/// A palette color as GPUI draws it: 0xRRGGBB with an optional transparency in the top byte.
+pub fn rgb(color: u32) -> Rgba {
+    gpui_kit::rgb(color & 0xffffff).opacity(1. - (color >> 24) as f32 / 255.)
+}
+
+fn channels(color: u32) -> [f32; 3] {
+    [16, 8, 0].map(|shift| ((color >> shift) & 0xff) as f32)
+}
+
+fn pack([r, g, b]: [f32; 3]) -> u32 {
+    let byte = |v: f32| v.round().clamp(0., 255.) as u32;
+    (byte(r) << 16) | (byte(g) << 8) | byte(b)
+}
+
+/// `from` blended toward `to` by `t`, as the GPU blends a layer over another.
+pub fn blend(from: u32, to: u32, t: f32) -> u32 {
+    let (a, b) = (channels(from), channels(to));
+    pack([0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t))
+}
+
+/// WCAG relative luminance.
+fn luminance(color: u32) -> f32 {
+    let linear = |v: f32| {
+        let v = v / 255.;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let [r, g, b] = channels(color).map(linear);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// WCAG contrast ratio, 1 to 21.
+fn contrast(a: u32, b: u32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The least opacity of `layer` over `under` at which `text` on it reads at `ratio`.
+fn cover(layer: u32, under: u32, text: u32, ratio: f32) -> f32 {
+    (0..=100).map(|step| step as f32 / 100.).find(|&t| contrast(text, blend(under, layer, t)) >= ratio).unwrap_or(1.)
+}
+
+/// The colors a backdrop's palette comes from: its most common vivid hue, at full strength, and
+/// its brightest color, which text over it must still read against.
+#[derive(Clone, Copy, Debug)]
+pub struct Tint {
+    pub hue: u32,
+    pub bright: u32,
+}
+
+impl Tint {
+    /// Reads `colors`, a backdrop's pixels or gradient, sampled evenly.
+    pub fn of(colors: &[u32]) -> Tint {
+        // Twelve hue buckets weighted by chroma; the heaviest bucket's average is the hue.
+        let mut buckets = [([0f32; 3], 0f32); 12];
+        let mut chroma_sum = 0.;
+        for &color in colors {
+            let [r, g, b] = channels(color);
+            let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+            let chroma = (max - min) / 255.;
+            chroma_sum += chroma;
+            if chroma < 0.08 {
+                continue;
+            }
+            let d = max - min;
+            let hue = match () {
+                _ if max == r => ((g - b) / d).rem_euclid(6.),
+                _ if max == g => (b - r) / d + 2.,
+                _ => (r - g) / d + 4.,
+            };
+            let bucket = &mut buckets[((hue * 2.) as usize).min(11)];
+            for (sum, v) in bucket.0.iter_mut().zip([r, g, b]) {
+                *sum += v * chroma;
+            }
+            bucket.1 += chroma;
+        }
+        let (sum, weight) = buckets.into_iter().fold(([0.; 3], 0.), |best, b| if b.1 > best.1 { b } else { best });
+        // A mostly gray backdrop gets a neutral palette.
+        let hue = match chroma_sum / colors.len().max(1) as f32 {
+            vivid if vivid >= 0.06 && weight > 0. => sum.map(|v| v / weight),
+            _ => [128.; 3],
+        };
+        // Full strength: the brightest channel at 224, keeping hue and saturation.
+        let top = hue[0].max(hue[1]).max(hue[2]).max(1.);
+        let hue = pack(hue.map(|v| v * 224. / top));
+        let mut by_light = colors.to_vec();
+        by_light.sort_by(|a, b| luminance(*a).total_cmp(&luminance(*b)));
+        let bright = by_light.get(by_light.len() * 19 / 20).copied().unwrap_or(0xffffff);
+        Tint { hue, bright }
+    }
+
+    /// The palette over this backdrop, and the veil laid over the backdrop itself. The veil keeps
+    /// sidebar text at WCAG AA (faint labels at 3:1) on the backdrop's brightest part; panels sit
+    /// over it, translucent enough to show the backdrop faintly, opaque enough that muted text
+    /// reads at AA.
+    pub fn palette(self) -> (Palette, u32) {
+        let hue = self.hue;
+        let text = blend(0xededed, hue, 0.06);
+        let nav = blend(0xdcdcdc, hue, 0.08);
+        let muted = blend(0xbababa, hue, 0.1);
+        let faint = blend(0xa0a0a0, hue, 0.12);
+        let veil = blend(0x000000, hue, 0.1);
+        let veil_alpha = cover(veil, self.bright, nav, 4.5).max(cover(veil, self.bright, faint, 3.)).max(0.12);
+        let veiled = blend(self.bright, veil, veil_alpha);
+        let panel = blend(0x000000, hue, 0.12);
+        // Cards add a light layer on the panel, so muted text gets a margin.
+        let panel_alpha = cover(panel, veiled, muted, 5.).clamp(0.8, 0.96);
+        let white = |opacity| alpha(0xffffff, opacity);
+        let palette = Palette {
+            // Ink: the switch knob, text on the primary pill, the check in a checkbox.
+            frame: blend(0x000000, hue, 0.07),
+            panel: alpha(panel, panel_alpha),
+            card: white(0.045),
+            pop: alpha(blend(0x000000, hue, 0.16), panel_alpha.max(0.95)),
+            input: white(0.1),
+            nav_on: white(0.12),
+            divider: white(0.07),
+            border: white(0.1),
+            border_2: white(0.16),
+            edge: white(0.22),
+            focus: blend(hue, 0xffffff, 0.45),
+            title: 0xffffff,
+            text,
+            nav,
+            muted,
+            faint,
+            scrim: (blend(0x000000, hue, 0.08) << 8) | 0x99,
+            selection: (blend(hue, 0xffffff, 0.25) << 8) | 0x5c,
+            ..OBSIDIAN
+        };
+        (palette, alpha(veil, veil_alpha))
     }
 }
 
 thread_local! {
     static CURRENT: Cell<&'static Palette> = const { Cell::new(&OBSIDIAN) };
+    /// Palettes derived for built-in backdrops, made once each.
+    static DERIVED: RefCell<HashMap<Theme, &'static Palette>> = RefCell::default();
 }
 
 /// The current palette.
@@ -153,10 +326,41 @@ pub fn load_fonts(cx: &App) {
     }
 }
 
-/// Switches to `theme`, including the component colors (title bar, window controls, scrollbars).
-/// The caller redraws.
-pub fn apply(theme: Theme, cx: &mut App) {
-    let p = palette(theme);
+/// A backdrop's palette, kept for the life of the window: made once per built-in theme, and once
+/// per picture the user picks for Custom.
+fn derive(theme: Theme, colors: &[u32]) -> (&'static Palette, u32) {
+    let (palette, veil) = Tint::of(colors).palette();
+    let leak = || -> &'static Palette { Box::leak(Box::new(palette)) };
+    let palette = match theme {
+        Theme::Custom => leak(),
+        _ => DERIVED.with_borrow_mut(|kept| *kept.entry(theme).or_insert_with(leak)),
+    };
+    (palette, veil)
+}
+
+/// Switches to the settings' theme: its palette, its backdrop (decoding a picture here, once), and
+/// the component colors (title bar, window controls, scrollbars). A picture that can't be read
+/// falls back to Obsidian. The caller redraws.
+pub fn apply(settings: &Settings, cx: &mut App) {
+    let theme = settings.theme;
+    let picture = |picture: Option<backdrop::Picture>, focus| match picture {
+        Some((image, colors)) => {
+            let (p, veil) = derive(theme, &colors);
+            (p, Some((Backdrop::Image(image, focus), veil)))
+        }
+        None => (&OBSIDIAN, None),
+    };
+    let (p, shown) = match look(theme) {
+        Look::Solid(p) => (p, None),
+        Look::Gradient(stops) => {
+            let (p, veil) = derive(theme, &backdrop::gradient_colors(stops));
+            (p, Some((Backdrop::Gradient(stops), veil)))
+        }
+        Look::Image(name, focus) => picture(backdrop::builtin(name), focus),
+        Look::Custom => picture(settings.background.as_deref().and_then(backdrop::custom), (0.5, 0.5)),
+    };
+    let backdrop = shown.is_some();
+    backdrop::show(shown);
     CURRENT.set(p);
     ComponentTheme::change(ThemeMode::Dark, None, cx);
     let component = ComponentTheme::global_mut(cx);
@@ -167,6 +371,7 @@ pub fn apply(theme: Theme, cx: &mut App) {
     component.radius = px(6.);
     component.shadow = false;
     let hsla = |color: u32| -> Hsla { rgb(color).into() };
+    let clear = Hsla::transparent_black();
     // Inputs draw their text in `foreground` and placeholders in `muted_foreground`; a thin
     // border that lightens a shade on focus, never a glow ring.
     component.focus_ring = false;
@@ -179,8 +384,9 @@ pub fn apply(theme: Theme, cx: &mut App) {
     colors.ring = hsla(p.focus);
     colors.caret = hsla(p.title);
     colors.border = hsla(p.border);
-    colors.title_bar = hsla(p.frame);
-    colors.title_bar_border = hsla(p.frame);
+    // Over a backdrop the title bar is frame the backdrop shows through.
+    colors.title_bar = if backdrop { clear } else { hsla(p.frame) };
+    colors.title_bar_border = colors.title_bar;
     colors.window_border = hsla(p.border);
     colors.secondary_hover = hsla(p.input);
     colors.secondary_active = hsla(p.border_2);
@@ -190,8 +396,35 @@ pub fn apply(theme: Theme, cx: &mut App) {
     colors.danger_foreground = hsla(p.title);
     colors.popover = hsla(p.pop);
     colors.popover_foreground = hsla(p.text);
-    colors.scrollbar = Hsla::transparent_black();
+    colors.scrollbar = clear;
     colors.scrollbar_thumb = hsla(p.border_2);
     colors.scrollbar_thumb_hover = hsla(p.edge);
     colors.selection = rgba(p.selection).into();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Text keeps WCAG AA over the brightest backdrops: on the veiled frame and on a card.
+    #[test]
+    fn text_reads_over_bright_backdrops() {
+        for bright in [0xffffff, 0xffdab0, 0xcbfaf0, 0xf2e6c8] {
+            let tint = Tint { hue: 0xe07040, bright };
+            let (p, veil) = tint.palette();
+            let opacity = |color: u32| 1. - (color >> 24) as f32 / 255.;
+            let frame = blend(bright, veil & 0xffffff, opacity(veil));
+            assert!(contrast(p.nav, frame) >= 4.5, "nav on {bright:06x}");
+            let panel = blend(frame, p.panel & 0xffffff, opacity(p.panel));
+            let card = blend(panel, 0xffffff, opacity(p.card));
+            assert!(contrast(p.muted, card) >= 4.5, "muted on a card over {bright:06x}");
+        }
+    }
+
+    #[test]
+    fn a_gray_picture_gets_a_neutral_hue() {
+        let grays: Vec<u32> = (0..64).map(|v| v * 0x040404).collect();
+        let hue = Tint::of(&grays).hue;
+        assert_eq!(hue >> 16, hue & 0xff);
+    }
 }

@@ -18,10 +18,11 @@ use crate::ipc::{Link, ToHost, ToWindow};
 use crate::menu::{MenuKind, OpenMenu};
 use crate::motion::{Motion, SyncKey, diff};
 use crate::overview::{self, Filter, by_attention, finished};
-use crate::pages;
 use crate::theme;
+use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
+use crate::{backdrop, pages};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -223,7 +224,7 @@ impl Hangar {
                 this.flush_skill();
             }
         });
-        theme::apply(settings.theme, cx);
+        theme::apply(&settings, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let this = cx.weak_entity();
@@ -785,10 +786,10 @@ impl Hangar {
     /// Changes settings, saves them for the next launch, and tells the host, which acts on some
     /// (idle close, unanswered approvals, notifications, new Studios).
     pub fn update_settings(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
-        let theme = self.settings.theme;
+        let look = (self.settings.theme, self.settings.background.clone());
         change(&mut self.settings);
-        if self.settings.theme != theme {
-            theme::apply(self.settings.theme, cx);
+        if (self.settings.theme, self.settings.background.clone()) != look {
+            theme::apply(&self.settings, cx);
         }
         if let Err(error) = self.settings.save() {
             eprintln!("Could not save settings: {error}");
@@ -1086,7 +1087,7 @@ impl Hangar {
 impl Render for Hangar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.signed_out {
-            return self.render_signed_out(cx).into_any_element();
+            return self.render_signed_out(window, cx).into_any_element();
         }
         self.sync_skill_editor(window, cx);
         self.width = window.viewport_size().width;
@@ -1103,6 +1104,7 @@ impl Render for Hangar {
             .font_family(FONT)
             .text_size(TEXT_BASE)
             .text_color(rgb(c().text))
+            .children(backdrop::layer(window))
             .child(self.render_title_bar(cx))
             .child(
                 div().flex().flex_1().min_h_0().pr(px(8.)).pb(px(8.)).child(self.render_sidebar(now, cx)).child(
@@ -1132,10 +1134,11 @@ impl Render for Hangar {
 
 impl Hangar {
     /// Signed out, the window holds only a way back in. Accounts (Clerk) replace this later.
-    fn render_signed_out(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_signed_out(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("root")
             .track_focus(&self.focus)
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -1143,6 +1146,7 @@ impl Hangar {
             .font_family(FONT)
             .text_size(TEXT_BASE)
             .text_color(rgb(c().text))
+            .children(backdrop::layer(window))
             .child(TitleBar::new().h(px(TITLE_BAR)))
             .child(
                 div()

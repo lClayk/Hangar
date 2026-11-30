@@ -17,7 +17,9 @@ mod snapshot;
 mod store;
 
 pub use command::{Applied, Command};
-pub use settings::{Choice, ExpiryWarning, IdleClose, Notify, Settings, Theme, Unanswered, data_dir};
+pub use settings::{
+    Choice, ExpiryWarning, IdleClose, Notify, Settings, Theme, Unanswered, custom_background, data_dir,
+};
 pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, Snapshot};
 pub use store::Store;
 

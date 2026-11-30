@@ -1,7 +1,7 @@
 //! The user's app settings, saved as settings.json in Hangar's data folder:
 //! `HANGAR_DATA_DIR` when set (isolated test profiles), else `%LOCALAPPDATA%\Hangar`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ pub trait Choice: Copy + PartialEq + 'static {
 macro_rules! choice {
     ($(#[$doc:meta])* $name:ident { $first:ident => $first_label:literal $(, $variant:ident => $label:literal)* $(,)? }) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
         pub enum $name {
             #[default]
@@ -37,8 +37,26 @@ macro_rules! choice {
 }
 
 choice!(
-    /// Obsidian is true black and white with grays between; Graphite is soft neutral grays.
-    Theme { Obsidian => "Obsidian", Graphite => "Graphite" }
+    /// The window's look. Obsidian and Graphite are solid grays; the rest draw a gradient or a
+    /// picture behind the window, and Custom draws the user's own picture (`Settings::background`).
+    Theme {
+        Obsidian => "Obsidian",
+        Graphite => "Graphite",
+        VioletDaybreak => "Violet Daybreak",
+        PeachSunrise => "Peach Sunrise",
+        LagoonMorning => "Lagoon Morning",
+        StarRiver => "Star River",
+        Laurel => "Laurel",
+        Aqueduct => "Aqueduct",
+        Athena => "Athena",
+        Frieze => "Frieze",
+        Temple => "Temple",
+        Colosseum => "Colosseum",
+        Nocturne => "Nocturne",
+        Redshift => "Redshift",
+        Ultraviolet => "Ultraviolet",
+        Custom => "Custom",
+    }
 );
 
 choice!(
@@ -87,6 +105,9 @@ impl Default for Notify {
 #[serde(default)]
 pub struct Settings {
     pub theme: Theme,
+    /// The picture for `Theme::Custom`: Hangar's own copy, a file name in the data folder
+    /// (`custom_background`), so moving the original breaks nothing.
+    pub background: Option<String>,
     /// Leave done and ended agents out of the sidebar.
     pub hide_finished: bool,
     /// Show a new agent's Studio instead of keeping it hidden.
@@ -132,6 +153,13 @@ pub fn data_dir() -> Option<PathBuf> {
         }
         None => Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join("Hangar")),
     }
+}
+
+/// Where the custom background named in `Settings::background` lives. Only a plain file name
+/// resolves, so a hand-edited setting can't reach outside the data folder.
+pub fn custom_background(name: &str) -> Option<PathBuf> {
+    let plain = Path::new(name).file_name().is_some_and(|file| file == name);
+    data_dir().filter(|_| plain).map(|dir| dir.join(name))
 }
 
 fn file() -> Option<PathBuf> {

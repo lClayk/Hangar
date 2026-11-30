@@ -14,6 +14,7 @@ use crate::forms::FolderFor;
 use crate::hub::verb;
 use crate::menu::MenuKind;
 use crate::pages::{body, column, expiry, top_bar};
+use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
 use crate::view::{Hangar, Page, Section, eid};

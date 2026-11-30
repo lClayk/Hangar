@@ -14,6 +14,7 @@ use crate::forms::Confirm;
 use crate::menu::MenuKind;
 use crate::overview::{approval_card, entries, event_row, finished, line_of, link, place_label, plain, rich};
 use crate::pages::top_bar;
+use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
 use crate::view::{Hangar, Page, TITLE_BAR, eid};

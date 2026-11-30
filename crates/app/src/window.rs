@@ -10,7 +10,7 @@ use gpui_kit::*;
 use hangar_core::Snapshot;
 
 use crate::ipc::{Link, ToHost, ToWindow};
-use crate::view;
+use crate::{backdrop, view};
 
 /// Embeds assets/icons/<name>.svg for each name, served at icons/<name>.svg.
 macro_rules! icons {
@@ -73,12 +73,12 @@ icons![
     "status-queued",
 ];
 
-/// Hangar's icons first, then the component library's own (window controls).
+/// Hangar's icons and theme thumbnails first, then the component library's own (window controls).
 struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        match icon(path) {
+        match icon(path).or_else(|| backdrop::thumb(path)) {
             Some(bytes) => Ok(Some(Cow::Borrowed(bytes))),
             None => gpui_kit::assets::Assets.load(path),
         }

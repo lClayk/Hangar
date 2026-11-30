@@ -15,6 +15,7 @@ use crate::forms::Confirm;
 use crate::menu::MenuKind;
 use crate::overview::link;
 use crate::pages::{body, column, page, top_bar};
+use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
 use crate::view::{Hangar, Page, eid};

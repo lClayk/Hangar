@@ -17,6 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{Skill, Status, SyncMode, SyncState, SyncStatus};
 
+use crate::theme::rgb;
 use crate::theme::*;
 
 /// A short eased-out transition, as Linear uses for things appearing. It plays once when its

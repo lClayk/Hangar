@@ -11,6 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{AgentId, Command, RulePreset, Studio};
 
+use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
 use crate::view::{Hangar, Page, Section, TITLE_BAR, TITLE_INSET, avatar, eid};
