@@ -6,9 +6,7 @@ use std::time::SystemTime;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{
-    Agent, AgentId, ApprovalState, Decision, Event, EventKind, Finish, Rule, Status, Workspace, ago, pick_key,
-};
+use hangar_core::{Agent, AgentId, ApprovalState, Decision, Event, EventKind, Finish, Rule, Status, ago, pick_key};
 
 use crate::forms::FolderFor;
 use crate::hub::verb;
@@ -533,35 +531,6 @@ fn expiring_rows(view: &Hangar, keys: &[usize], now: SystemTime, cx: &mut Contex
     Some(card(rows).my(px(6.)))
 }
 
-/// "1 waiting · 2 running · 1 done", each with its status glyph.
-fn status_counts(workspace: &Workspace) -> Div {
-    let order = [Status::Waiting, Status::Running, Status::Queued, Status::Done, Status::Failed, Status::Ended];
-    let mut row = div().flex().flex_wrap().gap(px(16.));
-    for status in order {
-        let count = workspace.agents.iter().filter(|a| a.status() == status).count();
-        if count == 0 {
-            continue;
-        }
-        let word = match status {
-            Status::Waiting => "waiting",
-            Status::Running => "running",
-            Status::Queued => "queued",
-            Status::Done => "done",
-            Status::Failed => "failed",
-            Status::Ended => "ended",
-        };
-        row = row.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(status_glyph(status, 12.))
-                .child(meta(format!("{count} {word}"))),
-        );
-    }
-    row
-}
-
 /// A step of setting a game up, for Overview's checklist.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -599,6 +568,7 @@ impl Step {
 }
 
 /// The checklist while setup is incomplete: each step, done or with the one click that does it.
+/// It opens the page, so its heading sits at the top.
 fn checklist(view: &Hangar, steps: [(Step, bool); 5], cx: &mut Context<Hangar>) -> Div {
     let w = view.workspace();
     let rows = steps.into_iter().map(|(step, done)| {
@@ -671,7 +641,7 @@ fn checklist(view: &Hangar, steps: [(Step, bool); 5], cx: &mut Context<Hangar>) 
             .into_any_element()
     });
     div()
-        .child(h2("Set up this game").flex().items_center().child(div().flex_1()).child(
+        .child(h2("Set up this game").mt_0().flex().items_center().child(div().flex_1()).child(
             icon_button("setup-dismiss", "x", "Hide").on_click(cx.listener(|this, _, _, cx| {
                 let id = this.workspace_id();
                 this.update_settings(|s| s.setup_hidden.push(id), cx);
@@ -850,18 +820,20 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
         }
     }
 
+    // The page opens at its first section; the agent list itself gives the counts.
     let main = div()
         .flex()
         .flex_col()
         .flex_1()
         .min_w_0()
         .max_w(px(620.))
-        .child(status_counts(workspace).min_h(px(20.)).mb(px(4.)))
         .when(show_list, |d| d.child(checklist(view, steps, cx)))
         .when(needs > 0, |d| {
-            d.child(h2_count("Needs you", needs)).children(waiting).children(expiring_rows(view, &keys, now, cx))
+            d.child(h2_count("Needs you", needs).when(!show_list, |d| d.mt_0()))
+                .children(waiting)
+                .children(expiring_rows(view, &keys, now, cx))
         })
-        .child(h2_count("Agents", workspace.agents.len()))
+        .child(h2_count("Agents", workspace.agents.len()).when(!show_list && needs == 0, |d| d.mt_0()))
         .child(if rows.is_empty() {
             empty(
                 "No agents yet.",
@@ -885,7 +857,7 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
             .max_w(px(620. + 32. + 280.))
             .mx_auto()
             .child(main)
-            .child(side.w(px(280.)).flex_shrink_0().pt(px(52.)))
+            .child(side.w(px(280.)).flex_shrink_0().pt(px(3.)))
     } else {
         column().child(main).child(side.mt(px(28.)))
     };
