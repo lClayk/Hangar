@@ -63,7 +63,7 @@ enum Check {
     Failed(String),
 }
 
-/// Adds a workspace, or edits workspace `index`.
+/// Adds a game, or edits game `index`.
 pub struct WorkspaceForm {
     index: Option<usize>,
     name: Entity<InputState>,
@@ -127,11 +127,15 @@ pub struct Palette {
     _changes: Subscription,
 }
 
-/// Where a palette hit goes.
+/// Where a palette hit goes, or what it opens.
 #[derive(Clone, Copy)]
 enum Target {
     Page(Page),
     Workspace(usize),
+    NewTask,
+    AddKey,
+    AddPlace,
+    NewGame,
 }
 
 struct Hit {
@@ -374,7 +378,16 @@ impl Hangar {
     }
 
     /// Submits the open overlay: it closes once its change is made, or stays open with the problem.
+    /// The palette closes and goes to its selected hit, which may open another overlay.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Overlay::Palette(palette)) = &self.overlay {
+            let target = self.hits(&text(&palette.query, cx)).get(palette.selected).map(|hit| hit.target);
+            self.close_overlay(window, cx);
+            if let Some(target) = target {
+                self.go_to(target, window, cx);
+            }
+            return;
+        }
         let Some(overlay) = self.overlay.take() else { return };
         match self.apply(&overlay, cx) {
             Ok(()) => self.close_overlay(window, cx),
@@ -392,7 +405,7 @@ impl Hangar {
             Overlay::Workspace(form) => {
                 let name = text(&form.name, cx);
                 if name.is_empty() {
-                    return Err("Give the workspace a name.");
+                    return Err("Give the game a name.");
                 }
                 let live = number(&form.live, "Universe IDs are numbers.", cx)?;
                 let test = number(&form.test, "Universe IDs are numbers.", cx)?;
@@ -453,7 +466,7 @@ impl Hangar {
                 let goal = form.goal.read(cx).value().trim().to_string();
                 let workspace = self.workspace();
                 let Some(place) = workspace.places.get(form.place) else {
-                    return Err("Add a place to this workspace first.");
+                    return Err("Add a place to this game first.");
                 };
                 let skills = workspace.skills_for(form.role.as_deref());
                 let place = place.name.clone();
@@ -477,13 +490,8 @@ impl Hangar {
                 self.confirmed(*confirm, cx);
                 Ok(())
             }
-            Overlay::Palette(palette) => {
-                let hits = self.hits(&text(&palette.query, cx));
-                if let Some(hit) = hits.get(palette.selected) {
-                    self.go_to(hit.target, cx);
-                }
-                Ok(())
-            }
+            // `submit` handles the palette before it gets here.
+            Overlay::Palette(_) => Ok(()),
         }
     }
 
@@ -612,15 +620,19 @@ impl Hangar {
         }
     }
 
-    fn go_to(&mut self, target: Target, cx: &mut Context<Self>) {
+    fn go_to(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         match target {
             Target::Page(page) => self.go(page, cx),
             Target::Workspace(index) => self.switch_workspace(index, cx),
+            Target::NewTask => self.open_task(window, cx),
+            Target::AddKey => self.open_key(None, window, cx),
+            Target::AddPlace => self.open_place(None, window, cx),
+            Target::NewGame => self.open_workspace(None, window, cx),
         }
     }
 
-    /// What the palette finds for `query`: pages, then this workspace's agents, skills and
-    /// places, then keys, workspaces and settings sections.
+    /// What the palette finds for `query`: pages and actions, then this game's agents, skills and
+    /// places, then keys, games and settings sections.
     fn hits(&self, query: &str) -> Vec<Hit> {
         let workspace = self.workspace();
         let hit = |label: String, kind, icon, target| Hit { label, kind, icon, target };
@@ -635,8 +647,15 @@ impl Hangar {
             ("Rules", "shield", Page::Rules),
             ("Skills", "book", Page::Skills),
         ];
+        let actions = [
+            ("New task", "compose", Target::NewTask),
+            ("Add key", "key", Target::AddKey),
+            ("Add place", "cube", Target::AddPlace),
+            ("New game", "plus", Target::NewGame),
+        ];
         let mut all: Vec<Hit> =
             pages.into_iter().map(|(label, icon, page)| hit(label.into(), "Page", icon, Target::Page(page))).collect();
+        all.extend(actions.into_iter().map(|(label, icon, target)| hit(label.into(), "Action", icon, target)));
         all.extend(
             workspace
                 .agents
@@ -649,7 +668,7 @@ impl Hangar {
                 .skills
                 .iter()
                 .enumerate()
-                .map(|(i, s)| hit(s.name.clone(), "Skill", "book", Target::Page(Page::Skill(i)))),
+                .map(|(i, s)| hit(skill_name(s), "Skill", "book", Target::Page(Page::Skill(i)))),
         );
         all.extend(workspace.places.iter().map(|p| hit(p.name.clone(), "Place", "cube", Target::Page(Page::Places))));
         all.extend(self.account.keys.iter().map(|k| hit(k.name.clone(), "Key", "key", Target::Page(Page::Keys))));
@@ -658,7 +677,7 @@ impl Hangar {
                 .workspaces
                 .iter()
                 .enumerate()
-                .map(|(i, w)| hit(w.name.clone(), "Workspace", "gamepad", Target::Workspace(i))),
+                .map(|(i, w)| hit(w.name.clone(), "Game", "gamepad", Target::Workspace(i))),
         );
         all.extend(Section::ALL.map(|s| hit(s.label().into(), "Settings", s.icon(), Target::Page(Page::Settings(s)))));
         let query = query.to_lowercase();
@@ -682,6 +701,7 @@ impl Hangar {
         }
         self.flush_skill();
         let skill = &self.workspace().skills[index];
+        let new = skill.file.is_empty();
         let (name, summary, body) = (skill.name.clone(), skill.summary.clone(), skill.body.clone());
         let role = match &skill.kind {
             SkillKind::Role(role) => role.clone(),
@@ -698,7 +718,36 @@ impl Hangar {
             cx.subscribe(&role, on_change),
             cx.subscribe(&body, on_change),
         ];
+        // A skill just added starts at its name.
+        if new {
+            window.focus(&name.focus_handle(cx), cx);
+        }
         self.skill_editor = Some(SkillEditor { index, name, summary, role, body, _changes: changes });
+    }
+
+    /// Takes out the open skill, and its file if it has one, when it is blank, so leaving it leaves
+    /// no "Untitled skill" behind. Returns its index when it did.
+    pub fn drop_blank_skill(&mut self) -> Option<usize> {
+        let Page::Skill(index) = self.page else { return None };
+        let skill = self.workspace().skills.get(index)?;
+        let no_role = match &skill.kind {
+            SkillKind::General => true,
+            SkillKind::Role(role) => role.is_empty(),
+        };
+        if !(no_role && skill.name.is_empty() && skill.summary.is_empty() && skill.body.trim().is_empty()) {
+            return None;
+        }
+        self.skill_write = None;
+        self.skill_editor = None;
+        let skill = self.workspace_mut().skills.remove(index);
+        if let Some(folder) = &self.workspace().folder
+            && !skill.file.is_empty()
+            && let Err(error) = skills::delete(folder, &skill)
+        {
+            eprintln!("Could not delete the skill's file: {error}");
+        }
+        self.page = Page::Skills;
+        Some(index)
     }
 
     /// Copies the skill page's fields into the skill, and writes its file once edits settle.
@@ -882,8 +931,7 @@ impl Hangar {
                 self.dialog(title, self.key_body(form, cx), submit, cx)
             }
             Overlay::Workspace(form) => {
-                let (title, submit) =
-                    if form.index.is_some() { ("Edit game", "Save") } else { ("New workspace", "Create") };
+                let (title, submit) = if form.index.is_some() { ("Edit game", "Save") } else { ("New game", "Create") };
                 let body = div()
                     .flex()
                     .flex_col()
@@ -1075,7 +1123,7 @@ impl Hangar {
                 "Remove",
             ),
             Confirm::DeleteWorkspace(i) => (
-                "Delete workspace",
+                "Delete game",
                 format!(
                     "{} leaves Hangar with its places, rules, skills and agents. Nothing changes on Roblox.",
                     name(self.account.workspaces.get(i).map(|w| &w.name))
@@ -1085,14 +1133,14 @@ impl Hangar {
             Confirm::RemovePlace(i) => (
                 "Remove place",
                 format!(
-                    "{} stops syncing and leaves this workspace. Its files stay where they are.",
+                    "{} stops syncing and leaves this game. Its files stay where they are.",
                     name(workspace.places.get(i).map(|p| &p.name))
                 ),
                 "Remove",
             ),
             Confirm::RemoveAgent(i) => (
                 "Remove agent",
-                format!("{} and its activity leave this workspace.", name(workspace.agents.get(i).map(|a| &a.title))),
+                format!("{} and its activity leave this game.", name(workspace.agents.get(i).map(|a| &a.title))),
                 "Remove",
             ),
             Confirm::EndSession(i) => (
@@ -1113,7 +1161,7 @@ impl Hangar {
             ),
             Confirm::ResetDemo => (
                 "Reset demo data",
-                "Every workspace, key and agent leaves Hangar, keys leave Credential Manager, and the demo comes back. Settings stay.".into(),
+                "Every game, key and agent leaves Hangar, keys leave Credential Manager, and the demo comes back. Settings stay.".into(),
                 "Reset",
             ),
         }
@@ -1165,10 +1213,16 @@ impl Hangar {
                     .rounded(px(6.))
                     .cursor_pointer()
                     .when(index == palette.selected, |d| d.bg(rgb(c().input)))
-                    .hover(|s| s.bg(rgb(c().input)))
+                    // The pointer moves the one selection, so hover and keys never light two rows.
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if let (true, Some(Overlay::Palette(palette))) = (*hovered, &mut this.overlay) {
+                            palette.selected = index;
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.go_to(target, cx);
                         this.close_overlay(window, cx);
+                        this.go_to(target, window, cx);
                     }))
                     .child(icon(hit.icon, 16., c().muted))
                     .child(div().flex_1().min_w_0().truncate().text_color(rgb(c().text)).child(hit.label))

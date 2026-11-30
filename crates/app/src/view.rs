@@ -30,7 +30,7 @@ pub enum Page {
     Skills,
     /// One skill, edited in place.
     Skill(usize),
-    /// The workspace's game: its name and experiences.
+    /// The game itself: its experiences and folder.
     Game,
     /// The account's keys, shared by every workspace.
     Keys,
@@ -43,7 +43,6 @@ pub enum Page {
 pub enum Section {
     Appearance,
     Agents,
-    Keys,
     Notifications,
     Privacy,
     Account,
@@ -51,10 +50,9 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 6] = [
         Section::Appearance,
         Section::Agents,
-        Section::Keys,
         Section::Notifications,
         Section::Privacy,
         Section::Account,
@@ -65,7 +63,6 @@ impl Section {
         match self {
             Section::Appearance => "Appearance",
             Section::Agents => "Agents",
-            Section::Keys => "Keys",
             Section::Notifications => "Notifications",
             Section::Privacy => "Privacy",
             Section::Account => "Account",
@@ -77,7 +74,6 @@ impl Section {
         match self {
             Section::Appearance => "contrast",
             Section::Agents => "bot",
-            Section::Keys => "key",
             Section::Notifications => "bell",
             Section::Privacy => "lock",
             Section::Account => "user",
@@ -156,7 +152,6 @@ const SIDEBAR: f32 = 242.;
 pub const TITLE_BAR: f32 = 40.;
 /// Space before the title bar's content, past the traffic lights on macOS.
 const TITLE_INSET: f32 = if cfg!(target_os = "macos") { 84. } else { 18. };
-const WORKSPACE_COLORS: [u32; 4] = [0x5e6ad2, 0x4cb782, 0xf2994a, 0x4ea7fc];
 
 /// A numbered element id, for rows built from lists.
 pub fn eid(name: &'static str, index: usize) -> ElementId {
@@ -227,6 +222,9 @@ impl Hangar {
     fn on_key(&mut self, keys: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         let ctrl = keys.modifiers.control || keys.modifiers.platform;
         let palette = matches!(self.overlay, Some(Overlay::Palette(_)));
+        // Shortcuts that act on the page, while nothing floats over it.
+        let free = self.overlay.is_none() && !self.signed_out;
+        let ctrl_shift = ctrl && keys.modifiers.shift;
         match keys.key.as_str() {
             "escape" if self.overlay.is_some() => self.close_overlay(window, cx),
             "escape" if self.agent_menu || self.menu_open => {
@@ -240,6 +238,10 @@ impl Hangar {
             "down" if palette => self.palette_step(1, cx),
             "k" if ctrl && !self.signed_out => self.open_palette(window, cx),
             "," if ctrl && !self.signed_out => self.go(Page::Settings(Section::Appearance), cx),
+            "a" if free && ctrl_shift => self.decide_top(Decision::Allow, cx),
+            "d" if free && ctrl_shift => self.decide_top(Decision::Deny, cx),
+            "up" if free && keys.modifiers.alt => self.step_agent(-1, cx),
+            "down" if free && keys.modifiers.alt => self.step_agent(1, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -254,6 +256,10 @@ impl Hangar {
     }
 
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+        let page = match (self.drop_blank_skill(), page) {
+            (Some(dropped), Page::Skill(index)) if index > dropped => Page::Skill(index - 1),
+            (_, page) => page,
+        };
         if !matches!(self.page, Page::Settings(_)) {
             self.back = self.page;
         }
@@ -266,7 +272,58 @@ impl Hangar {
         cx.notify();
     }
 
+    /// The agents the sidebar lists: all of them, or, with "Hide finished agents" on, those still
+    /// going and the one open.
+    pub fn visible_agents(&self) -> Vec<usize> {
+        let hide = self.settings.hide_finished;
+        let agents = &self.workspace().agents;
+        (0..agents.len())
+            .filter(|&i| {
+                !hide || !matches!(agents[i].status(), Status::Done | Status::Ended) || self.page == Page::Agent(i)
+            })
+            .collect()
+    }
+
+    /// The visible agent `step` places from the open one, wrapping around; from any other page,
+    /// the first or last.
+    pub fn agent_after(&self, step: isize) -> Option<usize> {
+        let visible = self.visible_agents();
+        let count = visible.len() as isize;
+        let at = match self.page {
+            Page::Agent(index) => visible.iter().position(|&i| i == index),
+            _ => None,
+        };
+        let next = match at {
+            Some(at) => (at as isize + step).rem_euclid(count),
+            None if step > 0 => 0,
+            None => count - 1,
+        };
+        visible.get(usize::try_from(next).ok()?).copied()
+    }
+
+    fn step_agent(&mut self, step: isize, cx: &mut Context<Self>) {
+        if let Some(agent) = self.agent_after(step) {
+            self.go(Page::Agent(agent), cx);
+        }
+    }
+
+    /// The approval the shortcuts answer: the open agent's oldest, or else the game's.
+    pub fn top_approval(&self) -> Option<(usize, usize)> {
+        let mut pending = self.workspace().pending();
+        match self.page {
+            Page::Agent(agent) => pending.find(|&(a, _)| a == agent),
+            _ => pending.next(),
+        }
+    }
+
+    fn decide_top(&mut self, decision: Decision, cx: &mut Context<Self>) {
+        if let Some((agent, event)) = self.top_approval() {
+            self.decide(agent, event, decision, cx);
+        }
+    }
+
     pub fn switch_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.drop_blank_skill();
         self.flush_skill();
         self.current = index;
         self.page = Page::Overview;
@@ -503,7 +560,7 @@ impl Hangar {
             .hover(|s| s.text_color(rgb(c().text)))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(group, cx)))
             .child(match group {
-                Group::Workspace => "Workspace",
+                Group::Workspace => "Game",
                 Group::Agents => "Agents",
             })
             .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., c().muted))
@@ -536,7 +593,6 @@ impl Hangar {
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let name = self.workspace().name.clone();
-        let color = WORKSPACE_COLORS[self.current % WORKSPACE_COLORS.len()];
         TitleBar::new().h(px(TITLE_BAR)).child(
             div()
                 .flex()
@@ -564,7 +620,7 @@ impl Hangar {
                             this.menu_open = !this.menu_open;
                             cx.notify();
                         }))
-                        .child(avatar(&name, color, 20.).rounded(px(5.)))
+                        .child(avatar(&name, 20.).rounded(px(5.)))
                         .child(
                             div()
                                 .text_size(px(14.))
@@ -636,18 +692,12 @@ impl Hangar {
         let workspace = self.workspace();
         let pending = workspace.pending().count();
         let mut agents = div().flex().flex_col();
-        let hide_finished = self.settings.hide_finished;
         if workspace.agents.is_empty() {
             agents =
                 agents.child(div().h(px(30.)).flex().items_center().text_color(rgb(c().faint)).child("No agents yet"));
         }
-        for (index, agent) in workspace.agents.iter().enumerate() {
-            if hide_finished
-                && matches!(agent.status(), Status::Done | Status::Ended)
-                && self.page != Page::Agent(index)
-            {
-                continue;
-            }
+        for index in self.visible_agents() {
+            let agent = &workspace.agents[index];
             agents = agents.child(self.nav(
                 format!("nav-agent-{index}"),
                 self.glyph(index, agent.status(), 16.),
@@ -751,11 +801,10 @@ impl Hangar {
     fn render_account_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut workspaces = div().flex().flex_col();
         for (index, workspace) in self.account.workspaces.iter().enumerate() {
-            let color = WORKSPACE_COLORS[index % WORKSPACE_COLORS.len()];
             workspaces = workspaces.child(
                 menu_item(eid("menu-workspace", index))
                     .on_click(cx.listener(move |this, _, _, cx| this.switch_workspace(index, cx)))
-                    .child(avatar(&workspace.name, color, 16.).rounded(px(4.)))
+                    .child(avatar(&workspace.name, 16.).rounded(px(4.)))
                     .child(div().flex_1().child(workspace.name.clone()))
                     .when(index == self.current, |d| d.child(icon("check", 14., c().muted))),
             );
@@ -797,7 +846,7 @@ impl Hangar {
                             .px(px(8.))
                             .pt(px(8.))
                             .pb(px(6.))
-                            .child(avatar("Alex Rivera", 0x52525b, 28.))
+                            .child(avatar("Alex Rivera", 28.))
                             .child(
                                 div()
                                     .child(
@@ -819,14 +868,14 @@ impl Hangar {
                             .pb(px(2.))
                             .text_size(TEXT_SM)
                             .text_color(rgb(c().muted))
-                            .child("Workspaces"),
+                            .child("Games"),
                     )
                     .child(workspaces)
                     .child(
                         menu_item("menu-new")
                             .on_click(cx.listener(|this, _, window, cx| this.open_workspace(None, window, cx)))
                             .child(icon("plus", 14., c().muted))
-                            .child("New workspace"),
+                            .child("New game"),
                     )
                     .child(rule())
                     .child(
@@ -949,8 +998,8 @@ impl Hangar {
     }
 }
 
-/// A round letter mark for a person or workspace.
-fn avatar(name: &str, color: u32, size: f32) -> Div {
+/// A round gray letter mark for a person or game.
+fn avatar(name: &str, size: f32) -> Div {
     let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
     div()
         .size(px(size))
@@ -959,10 +1008,10 @@ fn avatar(name: &str, color: u32, size: f32) -> Div {
         .items_center()
         .justify_center()
         .rounded_full()
-        .bg(rgb(color))
+        .bg(rgb(c().border_2))
         .text_size(px(size * 0.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0xffffff))
+        .text_color(rgb(c().title))
         .child(letter)
 }
 

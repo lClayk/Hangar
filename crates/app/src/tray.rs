@@ -1,5 +1,8 @@
-//! The host's tray icon: Open Hangar and Quit, the count of approvals waiting, and Windows
-//! notifications. A left click opens the window; clicking a notification opens it on the Inbox.
+//! The host's tray icon: Open Hangar and Quit, an "N waiting" entry while approvals wait, and
+//! Windows notifications. A left click opens the window; clicking a notification or the waiting
+//! entry opens it on the Inbox.
+
+use std::cell::Cell;
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -17,7 +20,10 @@ const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 
 pub struct Tray {
     icon: TrayIcon,
-    open: MenuItem,
+    menu: Menu,
+    /// "N waiting", at the top of the menu while approvals wait.
+    waiting: MenuItem,
+    waiting_shown: Cell<bool>,
     guid: u128,
 }
 
@@ -39,6 +45,7 @@ impl Tray {
         // An icon left behind by a crashed run would make adding this GUID again fail.
         shell_notify(guid, None, NIM_DELETE, |_| {});
         let open = MenuItem::with_id("hangar-open", "Open Hangar", true, None);
+        let waiting = MenuItem::with_id("hangar-waiting", "", true, None);
         let menu = Menu::new();
         menu.append(&open)?;
         menu.append(&PredefinedMenuItem::separator())?;
@@ -47,26 +54,31 @@ impl Tray {
             .with_id("hangar-tray")
             .with_guid(guid)
             .with_tooltip("Hangar")
-            .with_menu(Box::new(menu))
+            .with_menu(Box::new(menu.clone()))
             .with_icon(tray_icon::Icon::from_rgba(mark(), SIZE, SIZE)?)
             .build()?;
         // SAFETY: tray-icon's window belongs to this thread and outlives the subclass.
         unsafe {
             let _ = SetWindowSubclass(HWND(icon.window_handle() as *mut _), Some(clicks), 7, 0);
         }
-        Ok(Tray { icon, open, guid })
+        Ok(Tray { icon, menu, waiting, waiting_shown: Cell::new(false), guid })
     }
 
-    /// Shows how many approvals wait, in the menu and the tooltip.
+    /// Shows how many approvals wait, as a menu entry that opens the Inbox and in the tooltip.
     pub fn set_waiting(&self, waiting: usize) {
         let text = match waiting {
             0 => "Hangar".to_string(),
             count => format!("Hangar: {count} waiting"),
         };
-        self.open.set_text(match waiting {
-            0 => "Open Hangar".to_string(),
-            count => format!("Open Hangar ({count} waiting)"),
-        });
+        self.waiting.set_text(format!("{waiting} waiting"));
+        if self.waiting_shown.get() != (waiting > 0) {
+            let changed =
+                if waiting > 0 { self.menu.insert(&self.waiting, 0) } else { self.menu.remove(&self.waiting) };
+            match changed {
+                Ok(()) => self.waiting_shown.set(waiting > 0),
+                Err(error) => eprintln!("Could not update the tray menu: {error}"),
+            }
+        }
         // tray-icon's set_tooltip leaves out the GUID, which Windows needs to find this icon.
         shell_notify(self.guid, Some(&self.icon), NIM_MODIFY, |data| {
             data.uFlags |= NIF_TIP | NIF_SHOWTIP;
@@ -110,6 +122,7 @@ pub fn forward_events() {
     }));
     MenuEvent::set_event_handler(Some(|event: MenuEvent| match event.id.as_ref() {
         "hangar-open" => host::post(Msg::Show(None)),
+        "hangar-waiting" => host::post(Msg::ShowWaiting),
         "hangar-quit" => host::post(Msg::Quit),
         _ => {}
     }));
