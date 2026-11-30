@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::time::SystemTime;
 
 use hangar_control::{ControlServer, Handler};
 use hangar_core::{AgentId, Settings, Store, WorkspaceId};
@@ -72,6 +73,9 @@ struct Host {
     control: Option<ControlServer>,
     /// Approvals already seen, so each notifies once.
     seen: HashSet<(AgentId, usize)>,
+    /// Agents already seen done or failed, and keys already seen expiring, so each notifies once.
+    finished: HashSet<AgentId>,
+    expiring: HashSet<String>,
     /// The workspace of the last notification, which its click opens on.
     notified: Option<WorkspaceId>,
 }
@@ -97,7 +101,7 @@ impl Host {
                 Msg::Changed => {
                     CHANGED.store(false, Ordering::SeqCst);
                     self.send(&ToWindow::State { snapshot: self.hub.snapshot() });
-                    self.approvals();
+                    self.alerts();
                 }
             }
         }
@@ -110,27 +114,47 @@ impl Host {
         }
     }
 
-    /// Shows the waiting count on the tray, and notifies about a new approval while the window is
-    /// closed or behind another, when the Notifications setting allows it.
-    fn approvals(&mut self) {
-        let waiting = self.hub.waiting();
-        let fresh: Vec<_> = waiting.iter().filter(|w| !self.seen.contains(&(w.agent, w.event))).collect();
-        let in_front = self.window.as_ref().is_some_and(|(_, child)| platform::in_front(child.id()));
-        if let (Some(tray), Some(first)) = (&self.tray, fresh.first())
-            && !in_front
-            && self.hub.notify_approvals()
-        {
+    /// Shows the waiting count on the tray, and notifies about what is new while the window is
+    /// closed or behind another, as the Notifications settings allow: approvals, agents that
+    /// finished or failed, keys about to expire. Runs on every change (and so at startup), never on
+    /// a timer.
+    fn alerts(&mut self) {
+        let alerts = self.hub.alerts(SystemTime::now());
+        let notify = &alerts.notify;
+        let mut lines: Vec<(&str, String)> = Vec::new();
+        let fresh: Vec<_> = alerts.waiting.iter().filter(|w| !self.seen.contains(&(w.agent, w.event))).collect();
+        let approval = fresh.first().filter(|_| notify.approvals).map(|first| first.workspace);
+        if let Some(first) = fresh.first().filter(|_| notify.approvals) {
             let more = match fresh.len() {
                 1 => String::new(),
                 count => format!(" (and {} more)", count - 1),
             };
-            tray.notify("Approval needed", &format!("{}{more}", first.text));
-            self.notified = Some(first.workspace);
+            lines.push(("Approval needed", format!("{}{more}", first.text)));
+        }
+        for (_, failed, text) in alerts.finished.iter().filter(|(agent, ..)| !self.finished.contains(agent)) {
+            match failed {
+                true if notify.failed => lines.push(("Agent failed", text.clone())),
+                false if notify.finished => lines.push(("Agent finished", text.clone())),
+                _ => {}
+            }
+        }
+        for (_, text) in alerts.expiring.iter().filter(|(key, _)| !self.expiring.contains(key) && notify.expiring) {
+            lines.push(("Key expiring", text.clone()));
+        }
+        let in_front = self.window.as_ref().is_some_and(|(_, child)| platform::in_front(child.id()));
+        if let Some(tray) = self.tray.as_ref().filter(|_| !in_front && !lines.is_empty()) {
+            match lines.as_slice() {
+                [(title, text)] => tray.notify(title, text),
+                _ => tray.notify("Hangar", &lines.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join("\n")),
+            }
+            self.notified = approval;
         }
         if let Some(tray) = &self.tray {
-            tray.set_waiting(waiting.len());
+            tray.set_waiting(alerts.waiting.len());
         }
-        self.seen = waiting.iter().map(|w| (w.agent, w.event)).collect();
+        self.seen = alerts.waiting.iter().map(|w| (w.agent, w.event)).collect();
+        self.finished = alerts.finished.into_iter().map(|(agent, ..)| agent).collect();
+        self.expiring = alerts.expiring.into_iter().map(|(key, _)| key).collect();
     }
 
     /// Focus the window, starting its process when it is not open.
@@ -238,16 +262,29 @@ pub fn run() {
         }
     });
     if let Err(error) = hub.engine().listen() {
-        eprintln!("Studio's bridge cannot reach Hangar: {error}");
+        hub.notice(format!("Studio's bridge cannot reach Hangar: {error}"));
     }
     let handler: Arc<dyn Handler> = hub.clone();
     let control = ControlServer::start(handler, hub.notifier())
-        .inspect_err(|error| eprintln!("Agents cannot reach Hangar: {error}"))
+        .inspect_err(|error| hub.notice(format!("Agents cannot reach Hangar: {error}")))
         .ok();
     tray::forward_events();
     let tray = Tray::build().inspect_err(|error| eprintln!("Could not show the tray icon: {error}")).ok();
-    let seen = hub.waiting().iter().map(|w| (w.agent, w.event)).collect();
-    let host = Host { hub, inbox, tray, window: None, opened: 0, sink: Arc::default(), control, seen, notified: None };
+    // What was already waiting or finished notified before; expiring keys notify once at startup.
+    let alerts = hub.alerts(SystemTime::now());
+    let host = Host {
+        hub,
+        inbox,
+        tray,
+        window: None,
+        opened: 0,
+        sink: Arc::default(),
+        control,
+        seen: alerts.waiting.iter().map(|w| (w.agent, w.event)).collect(),
+        finished: alerts.finished.into_iter().map(|(agent, ..)| agent).collect(),
+        expiring: HashSet::new(),
+        notified: None,
+    };
     HOST.with(|slot| *slot.borrow_mut() = Some(host));
     post(Msg::Show(None));
     post(Msg::Changed);

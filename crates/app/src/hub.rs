@@ -8,7 +8,7 @@
 //! non-blocking reads (`status`, `output`) under the hub lock. Anything that can emit an event or
 //! block (adding targets, serving, Studio) runs with the hub lock released.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -22,9 +22,9 @@ use hangar_control::{
     TaskId, VersionType,
 };
 use hangar_core::{
-    Account, Agent, AgentId, Applied, ApprovalState, BridgeStatus, Command, Decision, Env, Event, EventKind, Finish,
-    IdleClose, LaneStudio, Level, OutputLine, Phase, Settings, Snapshot, Store, Studio, StudioTools, SyncStatus,
-    Unanswered, WorkspaceId, pick_key, skills,
+    Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, Command, Decision, Env, Event, EventKind,
+    Finish, IdleClose, LaneStudio, Level, Notify, OutputLine, Phase, PlaceIds, Settings, Snapshot, Store, Studio,
+    StudioTools, SyncStatus, Unanswered, WorkspaceId, pick_key_for, skills,
 };
 use hangar_places::{Engine, Event as EngineEvent, StudioState, TargetId, install, lanes};
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,9 @@ const NO_BRIDGE: &str =
 
 pub struct Hub {
     state: Mutex<State>,
+    /// The last thing that went wrong, shown in a banner until dismissed. Its own lock, so a save
+    /// that fails under the state lock can still report it.
+    notice: Mutex<Option<String>>,
     store: Store,
     engine: Arc<Engine>,
     /// The data folder the engine and the bridge install keep their files in.
@@ -54,25 +57,26 @@ pub struct Hub {
 struct State {
     account: Account,
     settings: Settings,
+    /// Live sessions. One that ends leaves for `ended`.
     sessions: HashMap<SessionId, Session>,
+    /// Sessions ended by the agent, the user, or their process going away: every further call is
+    /// refused, and HangarMCP must not register again on their behalf.
+    ended: HashSet<SessionId>,
     /// Approvals agents wait on, by the id the agent was given.
     approvals: HashMap<ApprovalId, Asked>,
     next_approval: u64,
-    /// The last thing that went wrong, shown on the Places and Studio pages.
-    notice: Option<String>,
     bridge: BridgeStatus,
 }
 
 /// One HangarMCP process: an agent's MCP client working in `cwd`.
 struct Session {
+    id: SessionId,
     workspace: WorkspaceId,
     cwd: PathBuf,
     client: ClientInfo,
     /// The agent the session works as, once it claimed or started a task.
     agent: Option<AgentId>,
     lane: Option<SessionLane>,
-    /// Ended by the agent, the user, or its process going away: every further call is refused.
-    ended: bool,
 }
 
 /// The lane a session opened: the place's folder inside its working copy, as an engine target.
@@ -118,8 +122,14 @@ pub struct Waiting {
     pub text: String,
 }
 
-fn refused(message: impl Into<String>) -> ControlError {
-    ControlError::bad(message)
+/// What the host may notify about, read under one lock (see `Host::alerts`).
+pub struct Alerts {
+    pub notify: Notify,
+    pub waiting: Vec<Waiting>,
+    /// Agents that ended their session done or failed, as (agent, failed, text).
+    pub finished: Vec<(AgentId, bool, String)>,
+    /// Keys within the expiry warning, as (key id, text).
+    pub expiring: Vec<(String, String)>,
 }
 
 impl Hub {
@@ -143,13 +153,14 @@ impl Hub {
                 account,
                 settings,
                 sessions: HashMap::new(),
+                ended: HashSet::new(),
                 approvals: HashMap::new(),
                 next_approval: 0,
-                notice: None,
                 bridge,
             };
             Hub {
                 state: Mutex::new(state),
+                notice: Mutex::new(None),
                 store,
                 engine,
                 data: engine_dir,
@@ -189,7 +200,7 @@ impl Hub {
 
     fn save(&self, state: &State) {
         if let Err(error) = self.store.save(&state.account) {
-            eprintln!("Could not save the account: {error}");
+            self.set_notice(format!("Could not save the account: {error}"));
         }
     }
 
@@ -197,7 +208,7 @@ impl Hub {
         if let Some((w, a)) = find(&state.account, workspace, agent) {
             let workspace = &state.account.workspaces[w];
             if let Err(error) = self.store.save_agent(workspace.id, &workspace.agents[a]) {
-                eprintln!("Could not save agent {}: {error}", agent.0);
+                self.set_notice(format!("Could not save {}: {error}", workspace.agents[a].title));
             }
         }
     }
@@ -208,7 +219,7 @@ impl Hub {
             && let Some(event) = state.account.workspaces[w].agents[a].events.last()
             && let Err(error) = self.store.append_event(agent, event)
         {
-            eprintln!("Could not save agent {}: {error}", agent.0);
+            self.set_notice(format!("Could not save {}: {error}", state.account.workspaces[w].agents[a].title));
         }
     }
 
@@ -232,7 +243,7 @@ impl Hub {
             }
         }
         let mut studios: Vec<LaneStudio> = Vec::new();
-        for session in state.sessions.values().filter(|s| !s.ended) {
+        for session in state.sessions.values() {
             let Some(lane) = &session.lane else { continue };
             let status = self.engine.status(&lane.target);
             let open = status.as_ref().map(|s| studio(s.studio)).filter(|s| *s != Studio::Closed);
@@ -250,7 +261,8 @@ impl Hub {
                 });
             }
         }
-        Snapshot::encode(&state.account, &studios, state.notice.as_deref(), &state.bridge)
+        let notice = self.notice.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        Snapshot::encode(&state.account, &studios, notice.as_deref(), &state.bridge)
     }
 
     /// Reads the bridge plugin and the tools its install needs again, such as when a window opens.
@@ -287,10 +299,11 @@ impl Hub {
         (!installed).then_some(NO_BRIDGE)
     }
 
-    /// Approvals waiting on the user, across workspaces.
-    pub fn waiting(&self) -> Vec<Waiting> {
+    /// Approvals waiting on the user, finished agents and expiring keys, across workspaces, with
+    /// the Notifications settings.
+    pub fn alerts(&self, now: SystemTime) -> Alerts {
         let state = self.lock();
-        let mut waiting = Vec::new();
+        let (mut waiting, mut finished) = (Vec::new(), Vec::new());
         for workspace in &state.account.workspaces {
             for (a, event) in workspace.pending() {
                 let agent = &workspace.agents[a];
@@ -299,13 +312,33 @@ impl Hub {
                 let text = format!("{} wants to {} {} on {env}", agent.title, verb(approval.action), approval.target);
                 waiting.push(Waiting { workspace: workspace.id, agent: agent.id, event, text });
             }
+            for agent in workspace.agents.iter().filter(|a| matches!(a.phase, Phase::Done | Phase::Failed)) {
+                let failed = agent.phase == Phase::Failed;
+                let summary = agent.events.iter().rev().find_map(|e| match &e.kind {
+                    EventKind::Finished { summary: Some(summary), .. } => Some(format!(": {summary}")),
+                    _ => None,
+                });
+                let word = if failed { "failed" } else { "finished" };
+                finished.push((agent.id, failed, format!("{} {word}{}", agent.title, summary.unwrap_or_default())));
+            }
         }
-        waiting
-    }
-
-    /// Whether Windows notifications for approvals are on.
-    pub fn notify_approvals(&self) -> bool {
-        self.lock().settings.notify.approvals
+        let warn = state.settings.expiry_warning.days();
+        let expiring = state
+            .account
+            .keys
+            .iter()
+            .filter_map(|key| {
+                let text = match key.days_left(now)? {
+                    _ if key.expired(now) => format!("Key {} has expired", key.name),
+                    days if days >= warn => return None,
+                    0 => format!("Key {} expires today", key.name),
+                    1 => format!("Key {} expires tomorrow", key.name),
+                    days => format!("Key {} expires in {days} days", key.name),
+                };
+                Some((key.id.clone(), text))
+            })
+            .collect();
+        Alerts { notify: state.settings.notify.clone(), waiting, finished, expiring }
     }
 
     /// What Roblox says about a pasted secret. Blocks.
@@ -334,16 +367,21 @@ impl Hub {
         match &command {
             // The secret goes to Credential Manager first, so a key is never listed without one.
             Command::SaveKey { key, secret: Some(secret) } => {
-                if let Err(error) = secrets::store(&key.id, &ApiKey::new(secret.clone())) {
+                if let Err(error) = secrets::store(&key.id, &ApiKey::new(secret.0.clone())) {
                     self.notice(format!("Could not save the key in Credential Manager: {error}"));
                     return;
                 }
             }
             Command::RemoveKey { key } => {
                 if let Err(error) = secrets::delete(key) {
-                    eprintln!("Could not remove the key from Credential Manager: {error}");
+                    self.set_notice(format!("Could not remove the key from Credential Manager: {error}"));
                 }
             }
+            Command::ClearNotice => {
+                self.set_notice(None);
+                return (self.changed)();
+            }
+            Command::Notice { message } => return self.notice(message.clone()),
             Command::ResetDemo => return self.reset(now),
             Command::InstallBridge => return self.install_bridge(),
             Command::Settings(settings) => return self.set_settings(settings.clone()),
@@ -362,7 +400,7 @@ impl Hub {
         }
         let mut close: Vec<TargetId> = Vec::new();
         let mut forget: Option<String> = None;
-        let mut edited: Option<(WorkspaceId, String, (u64, PathBuf))> = None;
+        let mut edited: Option<(WorkspaceId, String, (PlaceIds, PathBuf))> = None;
         {
             let mut state = self.lock();
             if let Command::RemovePlace { workspace, place } = &command {
@@ -372,7 +410,7 @@ impl Hub {
             if let Command::EditPlace { workspace, place, .. } = &command {
                 let w = state.account.workspaces.iter().find(|w| w.id == *workspace);
                 let p = w.and_then(|w| w.places.get(*place));
-                edited = p.map(|p| (*workspace, p.name.clone(), (p.place_id, p.folder.clone())));
+                edited = p.map(|p| (*workspace, p.name.clone(), (p.ids, p.folder.clone())));
             }
             let applied = command.apply(&mut state.account, now);
             match &applied {
@@ -385,7 +423,7 @@ impl Hub {
                 Applied::Removed(agents) => {
                     for agent in agents {
                         if let Err(error) = self.store.remove_agent(*agent) {
-                            eprintln!("Could not remove agent {}: {error}", agent.0);
+                            self.set_notice(format!("Could not remove an agent's file: {error}"));
                         }
                     }
                     self.save(&state);
@@ -417,10 +455,15 @@ impl Hub {
         (self.changed)();
     }
 
-    fn notice(&self, message: String) {
-        eprintln!("{message}");
-        self.lock().notice = Some(message);
+    /// Shows `message` in the window's banner until the user dismisses it.
+    pub fn notice(&self, message: String) {
+        self.set_notice(message);
         (self.changed)();
+    }
+
+    /// Sets or clears the notice without telling the host; safe under the state lock.
+    fn set_notice(&self, message: impl Into<Option<String>>) {
+        *self.notice.lock().unwrap_or_else(PoisonError::into_inner) = message.into();
     }
 
     fn set_settings(&self, settings: Settings) {
@@ -437,13 +480,13 @@ impl Hub {
 
     /// Starts or stops a place's sync from its own folder, in its mode.
     fn sync(&self, workspace: WorkspaceId, place: usize, on: bool) {
+        self.set_notice(None);
         let found = {
-            let mut state = self.lock();
-            state.notice = None;
+            let state = self.lock();
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);
             w.and_then(|w| {
                 let place = w.places.get(place)?;
-                let published = w.experience(Env::Live).map(|e| (place.place_id, e.universe_id));
+                let published = w.published(place);
                 Some((place_key(workspace, &place.name), place.folder.clone(), published, place.mode.clone()))
             })
         };
@@ -465,29 +508,28 @@ impl Hub {
         }
     }
 
-    /// Follows an edited place: a new folder or place ID re-adds its engine target (syncing again if
-    /// it was), and a new mode switches it and its lanes.
-    fn place_edited(&self, workspace: WorkspaceId, name: &str, (place_id, folder): (u64, PathBuf)) {
+    /// Follows an edited place: a new folder or place IDs re-add its engine target (syncing again
+    /// if it was), and a new mode switches it and its lanes.
+    fn place_edited(&self, workspace: WorkspaceId, name: &str, (ids, folder): (PlaceIds, PathBuf)) {
         let found = {
             let state = self.lock();
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);
             w.and_then(|w| {
                 let place = w.places.iter().find(|p| p.name == name)?;
-                let published = w.experience(Env::Live).map(|e| (place.place_id, e.universe_id));
                 let lanes: Vec<TargetId> = state
                     .sessions
                     .values()
-                    .filter(|s| !s.ended && s.workspace == workspace)
+                    .filter(|s| s.workspace == workspace)
                     .filter_map(|s| s.lane.as_ref().filter(|l| l.place == name).map(|l| l.target.clone()))
                     .collect();
-                Some((place.place_id, place.folder.clone(), place.mode.clone(), published, lanes))
+                Some((place.ids, place.folder.clone(), place.mode.clone(), w.published(place), lanes))
             })
         };
-        let Some((new_id, new_folder, mode, published, lanes)) = found else { return };
+        let Some((new_ids, new_folder, mode, published, lanes)) = found else { return };
         let (key, mut errors) = (place_key(workspace, name), Vec::new());
         let id = TargetId::place(&key);
         if let Some(status) = self.engine.status(&id) {
-            let result = if new_id != place_id || new_folder != folder {
+            let result = if new_ids != ids || new_folder != folder {
                 let running = status.sync.state != hangar_core::SyncState::Off;
                 self.engine.remove_place(&key).and_then(|()| match running {
                     true => self
@@ -512,9 +554,9 @@ impl Hub {
 
     /// Shows, hides or closes a lane's Studio from the window; showing a closed one opens it.
     fn lane_studio(&self, workspace: WorkspaceId, place: &str, lane: u8, studio: Studio) {
+        self.set_notice(None);
         let target = {
-            let mut state = self.lock();
-            state.notice = None;
+            let state = self.lock();
             state.sessions.values().filter(|s| s.workspace == workspace).find_map(|s| {
                 s.lane.as_ref().filter(|l| l.place == place && l.number == lane).map(|l| l.target.clone())
             })
@@ -539,17 +581,17 @@ impl Hub {
     fn reset(&self, now: SystemTime) {
         let close = {
             let mut state = self.lock();
+            self.set_notice(None);
             for key in &state.account.keys {
                 if let Err(error) = secrets::delete(&key.id) {
-                    eprintln!("Could not remove a key from Credential Manager: {error}");
+                    self.set_notice(format!("Could not remove a key from Credential Manager: {error}"));
                 }
             }
             match self.store.reset(now) {
                 Ok(account) => state.account = account,
-                Err(error) => eprintln!("Could not reset the demo data: {error}"),
+                Err(error) => self.set_notice(format!("Could not reset the demo data: {error}")),
             }
             state.approvals.clear();
-            state.notice = None;
             end_sessions(&mut state, |_| true)
         };
         self.notifier.notify();
@@ -562,9 +604,8 @@ impl Hub {
     fn close_lanes(&self, lanes: Vec<TargetId>) {
         let unused: Vec<TargetId> = {
             let state = self.lock();
-            let used = |lane: &TargetId| {
-                state.sessions.values().any(|s| !s.ended && s.lane.as_ref().is_some_and(|l| &l.target == lane))
-            };
+            let used =
+                |lane: &TargetId| state.sessions.values().any(|s| s.lane.as_ref().is_some_and(|l| &l.target == lane));
             lanes.into_iter().filter(|lane| !used(lane)).collect()
         };
         if unused.is_empty() {
@@ -625,21 +666,20 @@ impl Hub {
 
     // ------------------------------------------------------------- sessions
 
-    /// The live session, or why it cannot call.
+    /// The live session, or why it cannot call. A session this host never saw (it restarted) gets
+    /// `UNKNOWN_SESSION`, so HangarMCP registers again; an ended one stays refused.
     fn session(state: &State, session: SessionId) -> Result<&Session, ControlError> {
         match state.sessions.get(&session) {
-            None => {
-                Err(ControlError::new("Hangar restarted, so this session is gone. Restart the Hangar MCP server.", 404))
-            }
-            Some(s) if s.ended => Err(ControlError::new("This session has ended.", 410)),
             Some(s) => Ok(s),
+            None if state.ended.contains(&session) => Err(ControlError::new("This session has ended.", 410)),
+            None => Err(ControlError::new("Hangar restarted, so this session is gone.", ControlError::UNKNOWN_SESSION)),
         }
     }
 
     /// The session's workspace and agent, once it has a task.
     fn working(state: &State, session: SessionId) -> Result<(WorkspaceId, AgentId), ControlError> {
         let s = Self::session(state, session)?;
-        let agent = s.agent.ok_or_else(|| refused("Take a task first: task action=claim or start."))?;
+        let agent = s.agent.ok_or_else(|| ControlError::bad("Take a task first: task action=claim or start."))?;
         Ok((s.workspace, agent))
     }
 
@@ -647,7 +687,8 @@ impl Hub {
     fn lane_target(&self, session: SessionId) -> Result<TargetId, ControlError> {
         let state = self.lock();
         let s = Self::session(&state, session)?;
-        s.lane.as_ref().map(|l| l.target.clone()).ok_or_else(|| refused("Open a lane first: lane action=open."))
+        let lane = s.lane.as_ref().map(|l| l.target.clone());
+        lane.ok_or_else(|| ControlError::bad("Open a lane first: lane action=open."))
     }
 
     /// Records what the session changed in its working copy, as its agent's latest Changed event.
@@ -655,7 +696,7 @@ impl Hub {
     fn refresh_diff(&self, session: SessionId) {
         let found = {
             let state = self.lock();
-            state.sessions.get(&session).filter(|s| !s.ended).and_then(|s| Some((s.cwd.clone(), s.workspace, s.agent?)))
+            state.sessions.get(&session).and_then(|s| Some((s.cwd.clone(), s.workspace, s.agent?)))
         };
         let Some((cwd, workspace, agent)) = found else { return };
         let Ok(diff) = lanes::diff_stats(&cwd) else { return };
@@ -689,9 +730,9 @@ impl Hub {
     fn end_session(&self, session: SessionId, finish: Finish, summary: Option<String>) {
         let close = {
             let mut state = self.lock();
-            let Some(s) = state.sessions.get_mut(&session).filter(|s| !s.ended) else { return };
-            s.ended = true;
+            let Some(s) = state.sessions.get(&session) else { return };
             let (workspace, agent, lane) = (s.workspace, s.agent, s.lane.clone());
+            end_sessions(&mut state, |s| s.id == session);
             if let Some(agent) = agent
                 && let Some((w, a)) = find(&state.account, workspace, agent)
                 && state.account.workspaces[w].agents[a].live()
@@ -733,20 +774,23 @@ impl Hub {
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);
             w.and_then(|w| {
                 let universe = w.experience(env)?.universe_id;
-                let key = pick_key(&state.account.keys, universe, SystemTime::now())?;
+                let key = pick_key_for(&state.account.keys, universe, call.action(), SystemTime::now())?;
                 let key = (key.id.clone(), key.user);
-                let place =
-                    |name: &str| w.places.iter().find(|p| p.name == name).map(|p| (p.place_id, p.folder.clone()));
+                // The place in this environment's experience, checked again: it may have changed.
                 let place = match call {
-                    CloudCall::Publish { place, .. } | CloudCall::ExecuteLuau { place, .. } => Some(place.as_str()),
+                    CloudCall::Publish { place, .. } | CloudCall::ExecuteLuau { place, .. } => {
+                        Some(w.place_in(place, env).map(|(p, id)| (id, p.folder.clone())))
+                    }
                     _ => None,
-                }
-                .and_then(place);
+                };
                 Some((key, universe, place))
             })
         };
-        let result = match &found {
-            Some(((key, user), universe, place)) => execute(&self.cloud, key, *user, *universe, place.clone(), call),
+        let result = match found.clone() {
+            Some((_, _, Some(Err(missing)))) => Err(missing),
+            Some(((key, user), universe, place)) => {
+                execute(&self.cloud, &key, user, universe, place.and_then(Result::ok), call)
+            }
             None => Err("No key reaches the experience any more.".into()),
         };
         let mut state = self.lock();
@@ -769,8 +813,8 @@ impl Hub {
     fn session_skills(&self, session: SessionId) -> Result<Vec<hangar_core::Skill>, ControlError> {
         let state = self.lock();
         let s = Self::session(&state, session)?;
-        let w =
-            state.account.workspaces.iter().find(|w| w.id == s.workspace).ok_or_else(|| refused("The game is gone"))?;
+        let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
+        let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
         let all = w.folder.as_deref().map(skills::load).unwrap_or_default();
         let given = s
             .agent
@@ -800,7 +844,9 @@ impl Handler for Hub {
                     404,
                 ));
             };
+            // Saved at once, so a host that restarts never hands the id out again: HangarMCP keeps it.
             let session = SessionId(state.account.next_id());
+            self.save(&state);
             let w = &state.account.workspaces[index];
             let all = w.folder.as_deref().map(skills::load).unwrap_or_default();
             let registered = Registered {
@@ -811,17 +857,9 @@ impl Handler for Hub {
                 studio_mcp: studio_mcp(w.studio_tools),
             };
             let workspace = w.id;
-            state.sessions.insert(
-                session,
-                Session {
-                    workspace,
-                    cwd: call.cwd.clone(),
-                    client: call.client,
-                    agent: None,
-                    lane: None,
-                    ended: false,
-                },
-            );
+            let session_state =
+                Session { id: session, workspace, cwd: call.cwd.clone(), client: call.client, agent: None, lane: None };
+            state.sessions.insert(session, session_state);
             (session, registered)
         };
         if call.pid != 0 {
@@ -832,13 +870,15 @@ impl Handler for Hub {
 
     fn approval(&self, session: SessionId, approval: ApprovalId) -> Result<ActionReply, ControlError> {
         let mut state = self.lock();
+        // An ended session's approvals never run, even ones the user allowed before it ended.
+        Self::session(&state, session)?;
         let asked = state.approvals.get(&approval).filter(|a| a.session == session);
         let asked = asked.ok_or_else(|| ControlError::new("No such approval", 404))?;
         let (workspace, agent, event, env) = (asked.workspace, asked.agent, asked.event, asked.env);
         let at = asked.at;
-        let (w, a) = find(&state.account, workspace, agent).ok_or_else(|| refused("The agent is gone"))?;
+        let (w, a) = find(&state.account, workspace, agent).ok_or_else(|| ControlError::bad("The agent is gone"))?;
         let EventKind::Approval(found) = &state.account.workspaces[w].agents[a].events[event].kind else {
-            return Err(refused("No such approval"));
+            return Err(ControlError::bad("No such approval"));
         };
         match found.state {
             ApprovalState::Pending => {
@@ -881,7 +921,7 @@ impl Handler for Hub {
             let mut state = self.lock();
             let s = Self::session(&state, session)?;
             if s.agent.is_some() {
-                return Err(refused("This session already has a task. End it to take another."));
+                return Err(ControlError::bad("This session already has a task. End it to take another."));
             }
             let (workspace, client) = (s.workspace, client_label(&s.client));
             let agent = AgentId(call.task.0);
@@ -907,18 +947,14 @@ impl Handler for Hub {
             let mut state = self.lock();
             let s = Self::session(&state, session)?;
             if s.agent.is_some() {
-                return Err(refused("This session already has a task. End it to take another."));
+                return Err(ControlError::bad("This session already has a task. End it to take another."));
             }
             let (workspace, client) = (s.workspace, client_label(&s.client));
-            let w = state
-                .account
-                .workspaces
-                .iter_mut()
-                .find(|w| w.id == workspace)
-                .ok_or_else(|| refused("The game is gone"))?;
+            let w = state.account.workspaces.iter_mut().find(|w| w.id == workspace);
+            let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
             let place = match call.place {
                 Some(place) if w.places.iter().any(|p| p.name == place) => place,
-                Some(place) => return Err(refused(format!("No place named {place}. See places."))),
+                Some(place) => return Err(ControlError::bad(format!("No place named {place}. See places."))),
                 None => w.places.first().map(|p| p.name.clone()).unwrap_or_default(),
             };
             w.reload_skills();
@@ -938,16 +974,26 @@ impl Handler for Hub {
         self.task(session, workspace, agent)
     }
 
-    fn request(&self, session: SessionId, call: ActionRequest) -> Result<ActionReply, ControlError> {
+    fn request(&self, session: SessionId, mut call: ActionRequest) -> Result<ActionReply, ControlError> {
         self.refresh_diff(session);
         let mut state = self.lock();
         let (workspace, agent) = Self::working(&state, session)?;
-        let (w, a) = find(&state.account, workspace, agent).ok_or_else(|| refused("The agent is gone"))?;
+        let (w, a) = find(&state.account, workspace, agent).ok_or_else(|| ControlError::bad("The agent is gone"))?;
         let (action, env) = (call.call.action(), call.env);
+        // A file is the agent's, relative to its working directory, never Hangar's.
+        if let CloudCall::UploadAsset { file, .. } = &mut call.call
+            && file.is_relative()
+        {
+            *file = normalize(&state.sessions[&session].cwd.join(&*file));
+        }
+        // A place the call cannot reach is refused before the user is asked.
+        if let CloudCall::Publish { place, .. } | CloudCall::ExecuteLuau { place, .. } = &call.call {
+            state.account.workspaces[w].place_in(place, env).map_err(ControlError::bad)?;
+        }
         let keys = state.account.keys.clone();
         // What the approval shows comes from the call itself, never from the agent's `target`.
-        let target = describe(&call.call);
-        let outcome = state.account.workspaces[w].request(a, &keys, action, env, &target, SystemTime::now());
+        let ask = Ask { action, env, target: describe(&call.call), detail: detail(&call.call) };
+        let outcome = state.account.workspaces[w].request(a, &keys, ask, SystemTime::now());
         self.append_last(&state, workspace, agent);
         let env_name = env.label().to_lowercase();
         let reply = match outcome {
@@ -984,9 +1030,11 @@ impl Handler for Hub {
         };
         let playing = self.engine.status(&target).is_some_and(|s| s.playtest.is_some());
         if context == hangar_places::Context::Server && !playing {
-            return Err(refused("No playtest is running. Start one with playtest, then run Luau in its server."));
+            return Err(ControlError::bad(
+                "No playtest is running. Start one with playtest, then run Luau in its server.",
+            ));
         }
-        Ok(match self.engine.run_luau(&target, &call.code, context) {
+        let result = match self.engine.run_luau(&target, &call.code, context) {
             Ok(reply) => {
                 let printed = reply.get("output").and_then(Value::as_array).cloned().unwrap_or_default();
                 let output = printed
@@ -1002,7 +1050,13 @@ impl Handler for Hub {
                 LuauResult { ok, value: reply.get("returnValue").cloned().unwrap_or(Value::Null), output }
             }
             Err(error) => LuauResult { ok: false, value: Value::String(error), output: Vec::new() },
-        })
+        };
+        let error = (!result.ok).then(|| match &result.value {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        });
+        self.record(session, EventKind::RanLuau { code: call.code, error });
+        Ok(result)
     }
 
     fn playtest(&self, session: SessionId, call: Playtest) -> Result<PlaytestStatus, ControlError> {
@@ -1015,11 +1069,11 @@ impl Handler for Hub {
                 let mode = match players {
                     1 => hangar_places::Playtest::Play,
                     2..=8 => hangar_places::Playtest::Multiplayer(players),
-                    _ => return Err(refused("players takes 1 to 8.")),
+                    _ => return Err(ControlError::bad("players takes 1 to 8.")),
                 };
                 let loaded = self.engine.status(&target).and_then(|s| s.bridge);
                 if players > 1 && loaded.is_some_and(|version| version < MULTIPLAYER_BRIDGE) {
-                    return Err(refused(
+                    return Err(ControlError::bad(
                         "This Studio runs an older Hangar bridge without multiplayer playtests. Update it in \
                          Settings > Agents, then close the lane and open it again.",
                     ));
@@ -1035,21 +1089,17 @@ impl Handler for Hub {
                 (false, players, self.engine.stop_playtest(&target))
             }
         };
-        result.map_err(refused)?;
-        let mut state = self.lock();
-        if let Ok((workspace, agent)) = Self::working(&state, session) {
-            let result = if running { "started" } else { "stopped" }.to_string();
-            self.push_event(&mut state, workspace, agent, EventKind::Playtest { players, result });
-        }
-        drop(state);
-        (self.changed)();
+        result.map_err(ControlError::bad)?;
+        let result = if running { "started" } else { "stopped" }.to_string();
+        self.record(session, EventKind::Playtest { players, result });
         Ok(PlaytestStatus { running, players })
     }
 
     fn output(&self, session: SessionId, call: ReadOutput) -> Result<Output, ControlError> {
         let target = self.lane_target(session)?;
         let limit = call.limit.unwrap_or(200).clamp(1, 500) as usize;
-        let page = self.engine.output(&target, call.after.unwrap_or(0), Level::Output, limit).map_err(refused)?;
+        let page =
+            self.engine.output(&target, call.after.unwrap_or(0), Level::Output, limit).map_err(ControlError::bad)?;
         let lines = page
             .lines
             .into_iter()
@@ -1061,21 +1111,23 @@ impl Handler for Hub {
     fn places(&self, session: SessionId, _: ListPlaces) -> Result<Vec<PlaceInfo>, ControlError> {
         let state = self.lock();
         let s = Self::session(&state, session)?;
-        let w =
-            state.account.workspaces.iter().find(|w| w.id == s.workspace).ok_or_else(|| refused("The game is gone"))?;
+        let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
+        let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
         Ok(w.places
             .iter()
             .map(|place| {
                 let mut lanes: Vec<u8> = state
                     .sessions
                     .values()
-                    .filter(|s| !s.ended && s.workspace == w.id)
+                    .filter(|s| s.workspace == w.id)
                     .filter_map(|s| s.lane.as_ref().filter(|l| l.place == place.name).map(|l| l.number))
                     .collect();
+                // Sessions sharing a working copy share its lane.
+                lanes.sort_unstable();
                 lanes.dedup();
                 PlaceInfo {
                     name: place.name.clone(),
-                    place_id: place.place_id,
+                    ids: place.ids,
                     folder: place.folder.clone(),
                     mode: place.mode.clone(),
                     sync: sync_status(self.engine.status(&TargetId::place(&place_key(w.id, &place.name)))).state,
@@ -1089,35 +1141,31 @@ impl Handler for Hub {
         self.refresh_diff(session);
         let LaneCall::Open { place, hidden } = call else {
             let lane = {
-                let state = self.lock();
-                Self::session(&state, session)?.lane.clone()
+                let mut state = self.lock();
+                Self::session(&state, session)?;
+                state.sessions.get_mut(&session).and_then(|s| s.lane.take())
             };
             if let Some(lane) = lane {
-                self.lock().sessions.get_mut(&session).expect("checked above").lane = None;
+                self.record(session, EventKind::Lane { place: lane.place.clone(), lane: lane.number, open: false });
                 self.close_lanes(vec![lane.target]);
             }
             return Ok(None);
         };
-        let (lane, hidden, minutes, agent, mode) = {
+        let (lane, previous, hidden, minutes, mode) = {
             let mut state = self.lock();
             let s = Self::session(&state, session)?;
             let (workspace, cwd, agent) = (s.workspace, s.cwd.clone(), s.agent);
-            let w = state
-                .account
-                .workspaces
-                .iter()
-                .find(|w| w.id == workspace)
-                .ok_or_else(|| refused("The game is gone"))?;
+            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
+            let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
             let found = w.places.iter().find(|p| p.name == place);
-            let found = found.ok_or_else(|| refused(format!("No place named {place}. See places.")))?;
-            let game = w.folder.as_deref().ok_or_else(|| refused("The game has no folder set in Hangar."))?;
+            let found = found.ok_or_else(|| ControlError::bad(format!("No place named {place}. See places.")))?;
+            let game = w.folder.as_deref().ok_or_else(|| ControlError::bad("The game has no folder set in Hangar."))?;
             let folder = lane_folder(game, &found.folder, &cwd).ok_or_else(|| {
-                refused(format!("{place}'s project folder is outside the game folder, so it has no lane."))
+                ControlError::bad(format!("{place}'s project folder is outside the game folder, so it has no lane."))
             })?;
             let target = TargetId::lane(&place_key(workspace, &place), &lane_key(&cwd));
             // Sessions in the same working copy share a lane and its number.
-            let others =
-                state.sessions.iter().filter(|(id, s)| **id != session && !s.ended && s.workspace == workspace);
+            let others = state.sessions.iter().filter(|(id, s)| **id != session && s.workspace == workspace);
             let lanes: Vec<&SessionLane> =
                 others.filter_map(|(_, s)| s.lane.as_ref()).filter(|l| l.place == place).collect();
             let number =
@@ -1128,7 +1176,9 @@ impl Handler for Hub {
             let lane = SessionLane { place: place.clone(), number, folder, target };
             let hidden = hidden.unwrap_or(!state.settings.show_new_studios);
             let minutes = idle_minutes(state.settings.idle_close);
-            state.sessions.get_mut(&session).expect("checked above").lane = Some(lane.clone());
+            // A lane on another place (or working copy) replaces the session's old one.
+            let previous = state.sessions.get_mut(&session).expect("checked above").lane.replace(lane.clone());
+            let previous = previous.filter(|old| old.target != lane.target);
             if let Some(agent) = agent
                 && let Some((w, a)) = find(&state.account, workspace, agent)
             {
@@ -1137,18 +1187,21 @@ impl Handler for Hub {
                 agent_state.lane = number;
                 self.save_agent(&state, workspace, agent);
             }
-            (lane, hidden, minutes, agent, mode)
+            (lane, previous, hidden, minutes, mode)
         };
+        if let Some(previous) = previous {
+            self.close_lanes(vec![previous.target]);
+        }
         let (place_name, lane_name) = (lane.target.place.clone(), lane.target.lane.clone().unwrap_or_default());
-        self.engine.add_lane(&place_name, &lane_name, &lane.folder, mode).map_err(refused)?;
+        self.engine.add_lane(&place_name, &lane_name, &lane.folder, mode).map_err(ControlError::bad)?;
         if let Some(missing) = Self::bridge_missing() {
             self.notice(format!("{}: {missing}", lane.place));
-            return Err(refused(missing));
+            return Err(ControlError::bad(missing));
         }
         let _ = self.engine.set_idle_close(&lane.target, minutes);
         (self.changed)();
-        let status = self.engine.open_studio(&lane.target, hidden).map_err(refused)?;
-        let _ = agent;
+        let status = self.engine.open_studio(&lane.target, hidden).map_err(ControlError::bad)?;
+        self.record(session, EventKind::Lane { place: lane.place.clone(), lane: lane.number, open: true });
         Ok(Some(Lane { place: lane.place, lane: lane.number, folder: lane.folder, studio: studio(status.studio) }))
     }
 
@@ -1179,31 +1232,35 @@ impl Handler for Hub {
                     let state = self.lock();
                     let s = Self::session(&state, session)?;
                     let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
-                    let w = w.ok_or_else(|| refused("The game is gone"))?;
+                    let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
                     let name = place.or_else(|| s.lane.as_ref().map(|l| l.place.clone()));
                     let name = name.or_else(|| w.places.first().map(|p| p.name.clone()));
-                    let name = name.ok_or_else(|| refused("The game has no places."))?;
+                    let name = name.ok_or_else(|| ControlError::bad("The game has no places."))?;
                     let found = w.places.iter().find(|p| p.name == name);
-                    let found = found.ok_or_else(|| refused(format!("No place named {name}. See places.")))?;
-                    let game = w.folder.as_deref().ok_or_else(|| refused("The game has no folder set in Hangar."))?;
+                    let found =
+                        found.ok_or_else(|| ControlError::bad(format!("No place named {name}. See places.")))?;
+                    let game = w.folder.as_deref();
+                    let game = game.ok_or_else(|| ControlError::bad("The game has no folder set in Hangar."))?;
                     let folder = lane_folder(game, &found.folder, &s.cwd).ok_or_else(|| {
-                        refused(format!("{name}'s project folder is outside the game folder, so it cannot be built."))
+                        ControlError::bad(format!(
+                            "{name}'s project folder is outside the game folder, so it cannot be built."
+                        ))
                     })?;
                     (folder, s.cwd.clone())
                 };
                 let out = inside(&cwd, &path)
                     .filter(|out| out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rbxl")))
-                    .ok_or_else(|| refused("path must be an .rbxl file inside your working directory."))?;
-                let place = hangar_places::place_file(&folder).map_err(refused)?;
+                    .ok_or_else(|| ControlError::bad("path must be an .rbxl file inside your working directory."))?;
+                let place = hangar_places::place_file(&folder).map_err(ControlError::bad)?;
                 let write = |out: &Path| {
                     std::fs::create_dir_all(out.parent().unwrap_or(out)).and_then(|()| std::fs::write(out, place))
                 };
-                write(&out).map_err(|e| refused(format!("Could not write {}: {e}", out.display())))?;
+                write(&out).map_err(|e| ControlError::bad(format!("Could not write {}: {e}", out.display())))?;
                 Ok(SyncReply::Built { built: out })
             }
             SyncCall::Owner { id } => {
                 let target = self.lane_target(session)?;
-                Ok(SyncReply::Owner { file: self.engine.owner(&target, &id).map_err(refused)? })
+                Ok(SyncReply::Owner { file: self.engine.owner(&target, &id).map_err(ControlError::bad)? })
             }
         }
     }
@@ -1215,8 +1272,8 @@ impl Handler for Hub {
     fn skill(&self, session: SessionId, call: GetSkill) -> Result<SkillReply, ControlError> {
         let state = self.lock();
         let s = Self::session(&state, session)?;
-        let w =
-            state.account.workspaces.iter().find(|w| w.id == s.workspace).ok_or_else(|| refused("The game is gone"))?;
+        let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
+        let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
         let all = w.folder.as_deref().map(skills::load).unwrap_or_default();
         let skill = all.into_iter().find(|skill| skill.name == call.name);
         let skill = skill.ok_or_else(|| ControlError::new(format!("No skill named {}", call.name), 404))?;
@@ -1225,13 +1282,8 @@ impl Handler for Hub {
 
     fn proxy_call(&self, session: SessionId, call: ProxyCall) -> Result<(), ControlError> {
         self.refresh_diff(session);
-        let mut state = self.lock();
-        Self::session(&state, session)?;
-        if let Ok((workspace, agent)) = Self::working(&state, session) {
-            self.push_event(&mut state, workspace, agent, EventKind::StudioTool { tool: call.tool });
-        }
-        drop(state);
-        (self.changed)();
+        Self::session(&self.lock(), session)?;
+        self.record(session, EventKind::StudioTool { tool: call.tool });
         Ok(())
     }
 
@@ -1248,11 +1300,21 @@ impl Handler for Hub {
 }
 
 impl Hub {
+    /// Adds `kind` to the session's agent's activity, once it has a task, and tells the window.
+    fn record(&self, session: SessionId, kind: EventKind) {
+        let mut state = self.lock();
+        if let Ok((workspace, agent)) = Self::working(&state, session) {
+            self.push_event(&mut state, workspace, agent, kind);
+        }
+        drop(state);
+        (self.changed)();
+    }
+
     /// The session's task, with the skills index its agent gets.
     fn task(&self, session: SessionId, workspace: WorkspaceId, agent: AgentId) -> Result<Task, ControlError> {
         let skills = self.session_skills(session)?.iter().map(summary).collect();
         let state = self.lock();
-        let (w, a) = find(&state.account, workspace, agent).ok_or_else(|| refused("The agent is gone"))?;
+        let (w, a) = find(&state.account, workspace, agent).ok_or_else(|| ControlError::bad("The agent is gone"))?;
         let agent = &state.account.workspaces[w].agents[a];
         Ok(Task {
             id: TaskId(agent.id.0),
@@ -1313,19 +1375,24 @@ fn inside(cwd: &Path, path: &Path) -> Option<PathBuf> {
     (plain && !rest.as_os_str().is_empty()).then_some(out)
 }
 
-/// Ends the sessions `which` picks; answers their lanes, whose Studios may close.
+/// Ends the sessions `which` picks: they leave for `State::ended` and their approvals go. Answers
+/// their lanes, whose Studios may close.
 fn end_sessions(state: &mut State, which: impl Fn(&Session) -> bool) -> Vec<TargetId> {
+    let ending: Vec<SessionId> = state.sessions.values().filter(|s| which(s)).map(|s| s.id).collect();
     let mut lanes = Vec::new();
-    for session in state.sessions.values_mut().filter(|s| !s.ended && which(s)) {
-        session.ended = true;
-        lanes.extend(session.lane.as_ref().map(|l| l.target.clone()));
+    for id in ending {
+        if let Some(session) = state.sessions.remove(&id) {
+            lanes.extend(session.lane.map(|l| l.target));
+        }
+        state.ended.insert(id);
+        state.approvals.retain(|_, asked| asked.session != id);
     }
     lanes
 }
 
 /// The live agents working in a lane.
 fn lane_agents(state: &State, target: &TargetId) -> Vec<(WorkspaceId, AgentId)> {
-    let sessions = state.sessions.values().filter(|s| !s.ended && s.lane.as_ref().is_some_and(|l| &l.target == target));
+    let sessions = state.sessions.values().filter(|s| s.lane.as_ref().is_some_and(|l| &l.target == target));
     sessions.filter_map(|s| Some((s.workspace, s.agent?))).collect()
 }
 
@@ -1486,6 +1553,40 @@ fn describe(call: &CloudCall) -> String {
             changes.extend(for_sale.map(|on| if on { "for sale" } else { "off sale" }.to_string()));
             format!("product {product}: {}", changes.join(", "))
         }
+    }
+}
+
+/// The whole call an approval can unfold, when `describe` leaves part of it out.
+fn detail(call: &CloudCall) -> Option<String> {
+    let pretty = |value: &Value| serde_json::to_string_pretty(value).unwrap_or_default();
+    match call {
+        CloudCall::WriteDatastore { value, users, attributes, .. } => {
+            let mut text = pretty(value);
+            if !users.is_empty() {
+                let users: Vec<String> = users.iter().map(u64::to_string).collect();
+                text.push_str(&format!("\n\nUsers: {}", users.join(", ")));
+            }
+            if let Some(attributes) = attributes {
+                text.push_str(&format!("\n\nAttributes: {}", pretty(attributes)));
+            }
+            Some(text)
+        }
+        CloudCall::ExecuteLuau { code, version, .. } => Some(match version {
+            Some(version) => format!("-- On place version {version}\n{code}"),
+            None => code.clone(),
+        }),
+        CloudCall::UploadAsset { file, description, group, .. } => {
+            let mut text = file.display().to_string();
+            if !description.is_empty() {
+                text.push_str(&format!("\n\n{description}"));
+            }
+            if let Some(group) = group {
+                text.push_str(&format!("\n\nOwned by group {group}"));
+            }
+            Some(text)
+        }
+        CloudCall::EditProduct { description: Some(description), .. } => Some(description.clone()),
+        CloudCall::ReadDatastore { .. } | CloudCall::Publish { .. } | CloudCall::EditProduct { .. } => None,
     }
 }
 
@@ -1683,7 +1784,6 @@ mod tests {
             title: "Fix the door".into(),
             goal: "It opens".into(),
             place: "Lobby".into(),
-            client: "Codex".into(),
             skills: vec![],
         });
         let registered = register(&hub, &folder(&hub, 0)).unwrap();
@@ -1723,7 +1823,7 @@ mod tests {
         set(Action::ReadData, Rule::Ask);
         let ActionReply::Pending { approval } = hub.request(session, read("live")).unwrap() else { panic!() };
         assert_eq!(hub.approval(session, approval).unwrap(), ActionReply::Pending { approval });
-        let waiting = hub.waiting();
+        let waiting = hub.alerts(SystemTime::now()).waiting;
         let asked = waiting.iter().find(|w| w.agent.0 == session.0).unwrap();
         assert!(asked.text.contains("PlayerData/1"), "the approval shows the call, not the agent's target");
 
@@ -1743,6 +1843,71 @@ mod tests {
         let refused = hub.request(session, read("live")).unwrap_err();
         assert_eq!(refused.status, 410);
         assert!(hub.proxy_call(session, ProxyCall { tool: "run_code".into(), arguments: json!({}) }).is_err());
+    }
+
+    fn request(action: &str, env: &str, params: Value) -> ActionRequest {
+        serde_json::from_value(json!({"action": action, "env": env, "params": params})).unwrap()
+    }
+
+    #[test]
+    fn an_ended_session_never_runs_what_the_user_allowed() {
+        let (_dir, hub) = hub();
+        let workspace = hub.lock().account.workspaces[0].id;
+        let session = register(&hub, &folder(&hub, 0)).unwrap().session;
+        hub.start_task(session, StartTask { title: "Ship".into(), goal: String::new(), place: None }).unwrap();
+        let publish = request("publish", "live", json!({"place": "Lobby"}));
+        let ActionReply::Pending { approval } = hub.request(session, publish).unwrap() else { panic!() };
+        let asked = hub.alerts(SystemTime::now()).waiting.into_iter().find(|w| w.agent.0 == session.0).unwrap();
+        hub.command(Command::Decide { workspace, agent: asked.agent, event: asked.event, decision: Decision::Allow });
+        hub.command(Command::EndSession { workspace, agent: asked.agent });
+        assert_eq!(hub.approval(session, approval).unwrap_err().status, 410);
+        let state = hub.lock();
+        let (w, a) = find(&state.account, workspace, asked.agent).unwrap();
+        let events = &state.account.workspaces[w].agents[a].events;
+        assert!(!events.iter().any(|e| matches!(e.kind, EventKind::Cloud { .. })), "nothing ran");
+    }
+
+    #[test]
+    fn requests_check_the_place_and_show_the_whole_call() {
+        let (_dir, hub) = hub();
+        let game = folder(&hub, 0);
+        let session = register(&hub, &game).unwrap().session;
+        hub.start_task(session, StartTask { title: "Art".into(), goal: String::new(), place: None }).unwrap();
+        let events = |hub: &Hub| {
+            let state = hub.lock();
+            state.account.workspaces[0].agents.iter().find(|a| a.id.0 == session.0).unwrap().events.len()
+        };
+        let before = events(&hub);
+        // The demo's Lobby has only a live place ID: publishing to test is refused before asking.
+        let error = hub.request(session, request("publish", "test", json!({"place": "Lobby"}))).unwrap_err();
+        assert!(error.message.contains("no test place ID"), "{}", error.message);
+        assert_eq!(events(&hub), before);
+
+        // A relative file is the agent's, and the approval shows its full path.
+        let upload = json!({"file": "art/icon.png", "name": "Icon", "type": "image"});
+        let ActionReply::Pending { .. } = hub.request(session, request("upload_asset", "live", upload)).unwrap() else {
+            panic!()
+        };
+        let state = hub.lock();
+        let agent = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == session.0).unwrap();
+        let EventKind::Approval(approval) = &agent.events.last().unwrap().kind else { panic!() };
+        assert_eq!(approval.detail.as_deref(), Some(game.join("art").join("icon.png").to_str().unwrap()));
+    }
+
+    #[test]
+    fn session_ids_survive_a_restart_so_a_stale_session_registers_again() {
+        let (dir, hub) = hub();
+        let game = folder(&hub, 0);
+        let old = register(&hub, &game).unwrap().session;
+        drop(hub);
+        let store = Store::new(dir.path().join("data"));
+        let account = Hub::load(&store).unwrap();
+        let restarted = Hub::new(store, account, Settings::default(), dir.path().join("engine"), || {});
+        assert_eq!(restarted.tasks(old, ListTasks).unwrap_err().status, ControlError::UNKNOWN_SESSION);
+        let new = register(&restarted, &game).unwrap().session;
+        assert_ne!(new, old, "the old id is never handed out again");
+        restarted.end(new, EndSession { reason: EndReason::Done, summary: None }).unwrap();
+        assert_eq!(restarted.tasks(new, ListTasks).unwrap_err().status, 410, "an ended session stays ended");
     }
 
     #[test]
