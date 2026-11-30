@@ -313,13 +313,11 @@ fn a_studio_with_the_widget_holds_sync_until_a_side_is_picked() {
     let (_dir, server, _host, lane) = hangar_lane();
     server.report_bridge(1, writer(None, CHOOSE_BRIDGE), None);
     server.sync_answer(1); // owned
-    server.report_bridge(1, diverged_hydrate(&server, &lane, CHOOSE_BRIDGE), None);
-    let answer = server.connection_answer(1);
+    let started = Instant::now();
+    let answer = server.poll_bridge(1, diverged_hydrate(&server, &lane, CHOOSE_BRIDGE), None);
+    assert!(started.elapsed() < Duration::from_secs(1), "the widget hears at once, not after a held poll");
     assert_eq!(answer["pending"], json!({ "differs": 1, "filesOnly": 0, "studioOnly": 1 }));
     assert_eq!((answer["host"].as_str(), answer["project"].as_str()), (Some("test"), Some("Lobby/a1")));
-    let started = Instant::now();
-    assert!(server.link.poll(1, None, Duration::from_secs(5)).is_none());
-    assert!(started.elapsed() < Duration::from_secs(1), "the widget hears at once, not after a held poll");
 
     // No file change, no Studio edit, and the barrier says why at once.
     edit(&server, &lane, "print(2)");
@@ -451,7 +449,10 @@ fn a_studio_only_target_takes_studios_without_syncing() {
     host.places.lock().unwrap().push((0, Some(FILE.into()), studio.clone()));
     server.add_target(&studio, dir.path(), None);
     assert!(server.start(&studio).is_err(), "nothing to sync");
-    server.report_bridge(1, writer(None, CHOOSE_BRIDGE), None);
+    let started = Instant::now();
+    let answer = server.poll_bridge(1, writer(None, CHOOSE_BRIDGE), None);
+    assert!(started.elapsed() < Duration::from_secs(1), "a first poll is answered at once");
+    assert_eq!(answer["host"], "test");
     assert_eq!(server.edit_bridge(&studio), Ok(1), "its Studio can run Luau");
     assert!(server.sync_answer(1).is_empty());
     assert_eq!(server.writeback_for(1), Some(false), "it never watches Studio");

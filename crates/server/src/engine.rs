@@ -1597,11 +1597,16 @@ impl Server {
             };
             (result.id, outcome)
         });
+        // A bridge's first poll, and the one that starts it choosing a side, are answered at once,
+        // so its widget shows them.
+        let choosing = |server: &Self| server.lock().bridges.get(&id).map(|b| b.sync.choosing);
+        let before = choosing(self);
         self.report_bridge(id, poll, connection);
+        let tell = before.is_none() || (choosing(self) == Some(true) && before == Some(false));
         let deadline = Instant::now() + BRIDGE_HOLD;
         loop {
             let mut answer = self.sync_answer(id);
-            let urgent = !answer.is_empty();
+            let urgent = tell || !answer.is_empty();
             let hold = if urgent { Duration::ZERO } else { deadline.saturating_duration_since(Instant::now()) };
             let command = self.link.poll(id, result.take(), hold);
             // A nudge with nothing new for this bridge (another Studio's patch) holds on.
@@ -1633,7 +1638,7 @@ impl Server {
             Some(divergences(&tree, &folder, id, diverged))
         });
         let now = Instant::now();
-        let (changed, logs, events, choosing) = {
+        let (changed, logs, events) = {
             let mut guard = self.lock();
             let state = &mut *guard;
             let mut events = self.expire(state);
@@ -1707,14 +1712,9 @@ impl Server {
                 events.extend(before.and_then(|b| b.studio_event(false)));
                 events.extend(bridge.studio_event(true));
             }
-            // A Studio that starts choosing hears so in this poll's answer, not after a hold.
-            let choosing = bridge.sync.choosing && before.is_none_or(|b| !b.sync.choosing);
             state.bridges.insert(id, bridge);
-            (changed, target.map(|t| (t, logs)), events, choosing)
+            (changed, target.map(|t| (t, logs)), events)
         };
-        if choosing {
-            self.link.nudge(id);
-        }
         if let Some((target, logs)) = logs {
             for line in logs {
                 self.log(&target, &line);
