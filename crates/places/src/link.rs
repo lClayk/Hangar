@@ -2,7 +2,7 @@
 //! each poll brings the result of the command the previous one handed it, and is held until the next
 //! command for that bridge, or a few seconds.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,8 @@ struct Inner {
     queued: HashMap<u64, VecDeque<Command>>,
     /// Commands someone waits on, with their bridge and their result once it arrives.
     results: HashMap<u64, (u64, Option<Result<Value, String>>)>,
+    /// Bridges whose held poll should end now without a command: something else waits for them.
+    nudged: HashSet<u64>,
 }
 
 impl Link {
@@ -63,7 +65,8 @@ impl Link {
         }
     }
 
-    /// A poll from `bridge`: record the result it brings, then wait up to `hold` for its next command.
+    /// A poll from `bridge`: record the result it brings, then wait up to `hold` for its next command
+    /// or a `nudge`.
     pub fn poll(&self, bridge: u64, result: Option<(u64, Result<Value, String>)>, hold: Duration) -> Option<Command> {
         let deadline = Instant::now() + hold;
         let mut inner = self.lock();
@@ -77,12 +80,21 @@ impl Link {
             if let Some(command) = inner.queued.get_mut(&bridge).and_then(VecDeque::pop_front) {
                 return Some(command);
             }
+            if inner.nudged.remove(&bridge) {
+                return None;
+            }
             let now = Instant::now();
             if now >= deadline {
                 return None;
             }
             inner = self.wake.wait_timeout(inner, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
         }
+    }
+
+    /// End `bridge`'s held poll, or its next one, so the engine can answer with something new.
+    pub fn nudge(&self, bridge: u64) {
+        self.lock().nudged.insert(bridge);
+        self.wake.notify_all();
     }
 
     /// Whether someone still waits on a command for `bridge`. A bridge runs a command before it polls

@@ -3,7 +3,7 @@
 //! side by side. Everything arriving here is untrusted: any local program can send it.
 //!
 //! - POST /activate     whether a token from a place file is one Hangar issued (once each)
-//! - POST /bridge/<id>  a bridge's poll; held until a command for it, or BRIDGE_HOLD
+//! - POST /bridge/<id>  a bridge's poll; held until a command or a sync for it, or BRIDGE_HOLD
 //! - POST /output       new lines of Studio's Output
 //! - GET  /keep-cursor  whether the playtest asking runs in a hidden Studio
 
@@ -46,9 +46,9 @@ pub enum Context {
 /// A line's MessageType, least severe first; the bridge sends it lowercase, as core names it.
 pub use hangar_core::Level;
 
-/// A bridge's poll: its DataModel, its place (an unpublished place by its file name), the server
-/// its Rojo is connected to (0 for none), Rojo's status, the result of the command the previous poll
-/// handed it, and seconds since something last happened in its Studio.
+/// A bridge's poll: its DataModel, its place (an unpublished place by its file name), what it says
+/// of itself, the result of the command the previous poll handed it, seconds since something last
+/// happened in its Studio, and how Hangar sync went (see docs/sync.md).
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Poll {
@@ -57,14 +57,43 @@ pub(crate) struct Poll {
     pub place_name: Option<String>,
     #[serde(default)]
     pub context: Context,
-    #[serde(default)]
-    pub port: u16,
-    #[serde(default)]
-    pub rojo: Value,
+    /// Bridges before 4 call it `rojo`.
+    #[serde(default, alias = "rojo")]
+    pub status: Reported,
     #[serde(default)]
     pub result: Option<CommandResult>,
     #[serde(default)]
     pub idle: Option<u64>,
+    /// The last revision it applied since its last hydrate.
+    #[serde(default)]
+    pub synced: Option<u64>,
+    /// Why the last sync or hydrate it was handed failed; that sync was undone.
+    #[serde(default)]
+    pub sync_error: Option<String>,
+    /// How the last hydrate matched.
+    #[serde(default)]
+    pub hydrated: Option<Hydrated>,
+}
+
+/// What a bridge says of itself: its version, and the playtest its Studio runs.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Reported {
+    #[serde(default)]
+    pub bridge: Option<u32>,
+    /// "play", "run" or "multi".
+    #[serde(default)]
+    pub playtest: Option<String>,
+    #[serde(default)]
+    pub players: Option<u64>,
+}
+
+/// A hydrate's outcome, in subtrees: Hangar's nodes it matched and lacks, and Studio-only children
+/// of matched instances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) struct Hydrated {
+    pub matched: u64,
+    pub missing: u64,
+    pub extra: u64,
 }
 
 /// A bridge asking to activate with the token it found in its place file.

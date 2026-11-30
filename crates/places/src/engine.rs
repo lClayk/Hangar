@@ -1,6 +1,11 @@
-//! The engine: targets (places and lanes), their Rojo servers and logs, the Studio windows Hangar
-//! opens for them, and the bridges reporting from those windows. Every method can be called from any
-//! thread; changes are reported through the event callback, never while a lock is held.
+//! The engine: targets (places and lanes), their sync and logs, the Studio windows Hangar opens for
+//! them, and the bridges reporting from those windows. Every method can be called from any thread;
+//! changes are reported through the event callback, never while a lock is held.
+//!
+//! A target syncs in its place's mode. Hangar mode holds a `hangar_sync::Tree` and a watcher, and
+//! sends each change as a patch to every Studio of the target through the bridge's poll (see
+//! docs/sync.md). Rojo, Argon and Custom run that tool's server in a kill-on-close job; its own
+//! plugin connects. None syncs nothing.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -8,29 +13,32 @@ use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use hangar_core::{SyncMode, SyncState, SyncStatus};
+use hangar_sync::{Tree, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::bridge::{self, BridgePort, Context, Level, OutputBatch, Poll};
+use crate::bridge::{self, BridgePort, Context, Level, OutputBatch, Poll, Reported};
 use crate::link::Link;
 use crate::procs::{self, Job};
 use crate::{install, studio_process};
 
-/// Servers take the first free port from here. Rojo Manager numbers its projects up from 34872.
+/// Tool servers take the first free port from here. Rojo Manager numbers its projects up from 34872.
 pub const FIRST_PORT: u16 = 34900;
 /// The longest idle close: a week.
 pub const MAX_IDLE_CLOSE: u32 = 7 * 24 * 60;
-/// Log lines kept per target.
+/// Log lines kept per target, and shown in its status.
 const LOG_CAP: usize = 2000;
+const LOG_SHOWN: usize = 4;
 /// Output lines kept per target, and characters kept per line.
 const OUTPUT_CAP: usize = 2000;
 const OUTPUT_TEXT: usize = 2000;
 /// A bridge polls every few seconds; one silent this long has unloaded with its Studio.
 const BRIDGE_TTL: Duration = Duration::from_secs(15);
-/// How long a bridge's poll waits for a command before the bridge reports again.
+/// How long a bridge's poll waits for a command or a sync before the bridge reports again.
 const BRIDGE_HOLD: Duration = Duration::from_secs(5);
 /// How long agent Luau may run in Studio.
 const LUAU_TIMEOUT: Duration = Duration::from_secs(60);
@@ -38,14 +46,23 @@ const LUAU_TIMEOUT: Duration = Duration::from_secs(60);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a new playtest's server has to report; a multiplayer one starts a Studio of its own.
 const PLAYTEST_TIMEOUT: Duration = Duration::from_secs(75);
-/// How long a new server has to start listening.
+/// How long a new tool server has to start listening.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a new Studio has to load and its bridge to report.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(180);
-/// How long open_studio then waits for Rojo to connect.
+/// How long open_studio then waits for a Hangar-synced Studio to catch up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
 /// The longest unpublished place name kept from a bridge; Hangar's place files are much shorter.
 const MAX_PLACE_NAME: usize = 255;
+/// Patches kept per target for Studios catching up; one further behind matches the tree again.
+const PATCHES_KEPT: usize = 256;
+/// How long the sync barrier waits for every Studio to apply the latest change.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a file just written has to reach the watcher before the barrier flushes it. The OS
+/// reports a write within milliseconds; this covers a write that finished right before the call.
+const SETTLE: Duration = Duration::from_millis(30);
+/// The first bridge version that applies Hangar sync.
+pub const SYNC_BRIDGE: u32 = 4;
 
 /// A place, or one of its lanes. Place names must be unique across workspaces.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -74,9 +91,9 @@ impl fmt::Display for TargetId {
     }
 }
 
-/// What a target opens in Studio: its published place, or a place file Hangar builds from its files
-/// with `rojo build`. Lanes always build their own file, so each has a Studio of its own. A bridge
-/// names an unpublished place by its file name, so file names are unique.
+/// What a target opens in Studio: its published place, or a place file Hangar builds from its files.
+/// Lanes always build their own file, so each has a Studio of its own. A bridge names an unpublished
+/// place by its file name, so file names are unique.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StudioPlace {
     Published { place_id: u64, universe_id: u64 },
@@ -93,36 +110,11 @@ impl StudioPlace {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ServerState {
-    Off,
-    /// `rojo serve` runs but does not answer on its port yet.
-    Starting,
-    /// Answering, with no Studio connected.
-    Serving,
-    /// Answering, with a Studio's Rojo connected.
-    Connected,
-}
-
-/// A running server's progress.
+/// A running tool server's progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
     Starting,
     Listening,
-}
-
-impl ServerState {
-    /// A target's state from its server's phase and whether a live bridge reports Rojo connected to
-    /// its port. A bridge can still report a server that is gone or not answering yet.
-    pub(crate) fn of(phase: Option<Phase>, connected: bool) -> ServerState {
-        match phase {
-            None => ServerState::Off,
-            Some(Phase::Starting) => ServerState::Starting,
-            Some(Phase::Listening) if connected => ServerState::Connected,
-            Some(Phase::Listening) => ServerState::Serving,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,12 +145,11 @@ pub struct Status {
     /// The Rojo project folder: the place's own, or the lane's inside the session's working copy.
     pub folder: PathBuf,
     pub place: StudioPlace,
-    /// The server's port, kept once picked.
-    pub port: Option<u16>,
-    pub server: ServerState,
+    pub mode: SyncMode,
+    pub sync: SyncStatus,
+    /// Hangar sync: each Studio of the target, and the revision it applied.
+    pub studios: Vec<StudioSync>,
     pub studio: StudioState,
-    /// Rojo in its Studio waits for its first sync to be accepted or aborted (`answer_sync`).
-    pub confirming: bool,
     pub playtest: Option<Playtest>,
     /// Minutes of nothing happening in its Studio after which Hangar closes it.
     pub idle_close: Option<u32>,
@@ -166,7 +157,17 @@ pub struct Status {
     pub bridge: Option<u32>,
 }
 
-/// One line of a target's Rojo output, numbered within the target.
+/// One Studio of a Hangar-synced target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StudioSync {
+    pub pid: Option<u32>,
+    /// The revision it last applied, or matched with a hydrate; None until known.
+    pub applied: Option<u64>,
+    /// Why it cannot sync, worded to follow "Studio ": an old bridge, or a change it failed to apply.
+    pub problem: Option<String>,
+}
+
+/// One line of a target's sync log, numbered within the target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LogLine {
     pub seq: u64,
@@ -214,6 +215,7 @@ struct Opened {
     hidden: bool,
 }
 
+/// A tool's server process.
 struct Server {
     child: Child,
     job: Option<Job>,
@@ -223,7 +225,7 @@ struct Server {
 }
 
 impl Server {
-    /// End rojo and everything it started.
+    /// End the tool and everything it started.
     fn end(mut self) {
         match &self.job {
             Some(job) => job.terminate(),
@@ -235,12 +237,56 @@ impl Server {
     }
 }
 
+/// Hangar sync for one target: its tree and the watcher that refreshes it. The tree has a lock of
+/// its own, so a refresh or a place file build never holds up the engine. Never take it while
+/// holding the engine's lock: the watcher's thread takes the engine's lock after the tree's.
+struct HangarSync {
+    tree: Mutex<Tree>,
+    /// Set right after the tree is in place; changes before that still refresh the tree.
+    watcher: OnceLock<Watcher>,
+    /// sourcemap.json beside the project file, and what Hangar last wrote there.
+    sourcemap: (PathBuf, Mutex<String>),
+}
+
+impl HangarSync {
+    fn tree(&self) -> MutexGuard<'_, Tree> {
+        self.tree.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Write the sourcemap when it changed. Hangar's own write never reaches the tree.
+    fn write_sourcemap(&self, map: &Value) -> Result<(), String> {
+        let text = map.to_string();
+        let mut last = self.sourcemap.1.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *last == text {
+            return Ok(());
+        }
+        if let Some(watcher) = self.watcher.get() {
+            watcher.ignore_next_write(&self.sourcemap.0);
+        }
+        std::fs::write(&self.sourcemap.0, &text).map_err(|e| format!("Could not write sourcemap.json: {e}"))?;
+        *last = text;
+        Ok(())
+    }
+}
+
 struct Target {
     folder: PathBuf,
     project_file: String,
     place: StudioPlace,
+    mode: SyncMode,
+    /// The tool server's port, kept once picked.
     port: Option<u16>,
     server: Option<Server>,
+    /// Hangar mode, while it syncs.
+    hangar: Option<Arc<HangarSync>>,
+    /// Hangar sync: the tree's revision, the patches that led to it as the bridge's `sync` message
+    /// (newest last), and the files it could not load.
+    revision: u64,
+    patches: VecDeque<(u64, Value)>,
+    file_errors: Vec<String>,
+    /// The revision of the place file built for the Studio Hangar is opening; that Studio's first
+    /// poll takes it, so it starts at that revision without a hydrate.
+    fresh: Option<u64>,
     logs: VecDeque<LogLine>,
     log_seq: u64,
     output: VecDeque<OutputLine>,
@@ -248,13 +294,16 @@ struct Target {
     opened: Option<Opened>,
 }
 
+impl Target {
+    fn syncing(&self) -> bool {
+        self.server.is_some() || self.hangar.is_some()
+    }
+}
+
 /// What a bridge last said.
 struct Bridge {
     context: Context,
-    /// The server its Rojo is connected to, or 0.
-    port: u16,
-    /// Rojo's status as the bridge describes it, with the playtest it runs.
-    rojo: Value,
+    status: Reported,
     seen: Instant,
     /// Its Studio process, found once through the poll's connection.
     pid: Option<u32>,
@@ -264,14 +313,31 @@ struct Bridge {
     hidden: bool,
     /// Being closed for being idle.
     closing: bool,
+    sync: Applied,
 }
 
 impl Bridge {
-    /// What the window shows of it.
-    fn shown(&self) -> (u16, bool, Option<&str>, Option<&str>, Option<&TargetId>) {
-        let text = |key: &str| self.rojo.get(key).and_then(Value::as_str);
-        (self.port, self.hidden, text("status"), text("playtest"), self.target.as_ref())
+    /// Whether it applies Hangar sync: an Edit-mode bridge new enough.
+    fn syncs(&self) -> bool {
+        self.context == Context::Edit && self.status.bridge.is_some_and(|v| v >= SYNC_BRIDGE)
     }
+
+    /// What the window shows of it.
+    fn shown(&self) -> (bool, &Reported, Option<&TargetId>, &Applied) {
+        (self.hidden, &self.status, self.target.as_ref(), &self.sync)
+    }
+}
+
+/// Where Hangar sync stands in one Studio.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Applied {
+    /// The revision its map and instances are at: the last it reported, or where a place file or a
+    /// hydrate put it. None: unknown, so the next poll sends a hydrate.
+    at: Option<u64>,
+    /// The revision of the last patch handed to it.
+    sent: Option<u64>,
+    /// The revision it failed to apply and why, until it applies a later one.
+    error: Option<(u64, String)>,
 }
 
 #[derive(Default)]
@@ -300,8 +366,8 @@ impl State {
         opened.map(|(id, _)| id.clone()).or(first)
     }
 
-    /// The live bridge in a target's Studio, in `context`.
-    fn bridge(&self, id: &TargetId, context: Context, link: &Link) -> Option<(u64, &Bridge)> {
+    /// The live bridges of a target in `context`, the most recent first.
+    fn bridges_of(&self, id: &TargetId, context: Context, link: &Link) -> Vec<(u64, &Bridge)> {
         let mut found: Vec<(u64, &Bridge)> = self
             .bridges
             .iter()
@@ -309,43 +375,67 @@ impl State {
             .map(|(bridge, b)| (*bridge, b))
             .collect();
         found.sort_by_key(|(_, b)| std::cmp::Reverse(b.seen));
-        found.into_iter().next()
+        found
+    }
+
+    /// The live bridge in a target's Studio, in `context`.
+    fn bridge(&self, id: &TargetId, context: Context, link: &Link) -> Option<(u64, &Bridge)> {
+        self.bridges_of(id, context, link).into_iter().next()
     }
 
     fn status(&self, id: &TargetId, link: &Link) -> Option<Status> {
         let target = self.targets.get(id)?;
-        let edit = self.bridge(id, Context::Edit, link).map(|(_, b)| b);
-        let phase = target.server.as_ref().map(|server| server.phase);
-        let connected = target.port.is_some_and(|port| {
-            self.bridges
-                .iter()
-                .any(|(bridge, b)| live(*bridge, b, link) && b.context == Context::Edit && b.port == port)
-        });
+        let edits = self.bridges_of(id, Context::Edit, link);
+        let edit = edits.first().map(|(_, b)| *b);
         let studio = match (edit, target.opened) {
             (Some(bridge), _) if bridge.hidden => StudioState::Hidden,
             (Some(_), _) => StudioState::Shown,
             (None, Some(_)) => StudioState::Starting,
             (None, None) => StudioState::Closed,
         };
-        let rojo = |key: &str| edit.and_then(|b| b.rojo.get(key)?.as_str().map(str::to_string));
+        let studios: Vec<StudioSync> = match target.hangar {
+            Some(_) => edits.iter().map(|(_, b)| studio_sync(b, target.revision)).collect(),
+            None => Vec::new(),
+        };
+        let problem = studios.iter().find_map(|s| s.problem.clone());
+        let state = match (&target.mode, &target.server, &target.hangar) {
+            (SyncMode::None, ..) => SyncState::Off,
+            (_, _, Some(_)) if problem.is_some() => SyncState::Error,
+            (_, _, Some(_)) if !studios.is_empty() && studios.iter().all(|s| s.applied == Some(target.revision)) => {
+                SyncState::Connected
+            }
+            (_, _, Some(_)) => SyncState::Serving,
+            (_, Some(server), _) if server.phase == Phase::Starting => SyncState::Starting,
+            (_, Some(_), _) => SyncState::Serving,
+            _ => SyncState::Off,
+        };
+        let shown = target.logs.len().saturating_sub(LOG_SHOWN);
+        let reported = edit.map(|b| &b.status);
         Some(Status {
             folder: target.folder.clone(),
             place: target.place.clone(),
-            port: target.port,
-            server: ServerState::of(phase, connected),
+            mode: target.mode.clone(),
+            sync: SyncStatus {
+                state,
+                port: target.server.as_ref().and(target.port),
+                revision: target.revision,
+                problem: problem.map(|problem| format!("Studio {problem}")),
+                errors: target.file_errors.clone(),
+                log: target.logs.iter().skip(shown).map(|line| line.text.clone()).collect(),
+            },
+            studios,
             studio,
-            confirming: rojo("status").as_deref() == Some("Confirming"),
-            playtest: match rojo("playtest").as_deref() {
+            playtest: match reported.and_then(|r| r.playtest.as_deref()) {
                 Some("play") => Some(Playtest::Play),
                 Some("run") => Some(Playtest::Run),
                 Some("multi") => {
-                    let players = edit.and_then(|b| b.rojo.get("players")?.as_u64()).unwrap_or(0);
+                    let players = reported.and_then(|r| r.players).unwrap_or(0);
                     Some(Playtest::Multiplayer(players.min(u64::from(u8::MAX)) as u8))
                 }
                 _ => None,
             },
             idle_close: target.idle_close,
-            bridge: edit.and_then(|b| b.rojo.get("bridge")?.as_u64()).and_then(|v| u32::try_from(v).ok()),
+            bridge: reported.and_then(|r| r.bridge),
         })
     }
 
@@ -360,6 +450,25 @@ impl State {
             self.bridges.values().find(|b| b.context == Context::Edit && b.pid.is_some_and(|p| owners.contains(&p)));
         edit.and_then(|b| b.target.clone())
     }
+
+    /// The bridges that apply the target's Hangar sync.
+    fn syncing_bridges(&self, id: &TargetId, link: &Link) -> Vec<u64> {
+        self.bridges_of(id, Context::Edit, link).into_iter().filter(|(_, b)| b.syncs()).map(|(id, _)| id).collect()
+    }
+}
+
+/// One Studio's Hangar sync, as the window and agents see it.
+fn studio_sync(bridge: &Bridge, revision: u64) -> StudioSync {
+    let problem = match (bridge.status.bridge, &bridge.sync.error) {
+        (Some(version), _) if version < SYNC_BRIDGE => Some(format!(
+            "runs Hangar bridge {version}, which cannot sync files. Update the bridge in Settings > Agents, then \
+             reopen the Studio."
+        )),
+        (None, _) => Some("runs an old Hangar bridge, which cannot sync files. Update it in Settings > Agents.".into()),
+        (_, Some((failed, error))) => Some(format!("could not apply revision {failed}: {error}")),
+        _ => None,
+    };
+    StudioSync { pid: bridge.pid, applied: bridge.sync.at.filter(|at| *at <= revision), problem }
 }
 
 /// The Studio processes whose Edit-mode bridge a DataModel in `pid` belongs to: its own (a solo
@@ -386,7 +495,7 @@ pub(crate) fn pick_port(first: u16, taken: impl Fn(u16) -> bool) -> Option<u16> 
     (first..=u16::MAX).find(|port| !taken(*port))
 }
 
-/// Rojo prints colors; logs show plain text.
+/// Tools print colors; logs show plain text.
 fn strip_ansi(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
@@ -438,6 +547,12 @@ fn project_file(folder: &Path) -> Result<String, String> {
     }
 }
 
+/// The place file (rbxl) the Rojo project in `folder` builds, in process and without any token, for
+/// publishing or for an agent.
+pub fn place_file(folder: &Path) -> Result<Vec<u8>, String> {
+    Tree::open(&folder.join(project_file(folder)?))?.place_file(&[])
+}
+
 /// 128 random bits as hex, from the OS-seeded keys std's hash maps use.
 fn new_token() -> String {
     use std::hash::{BuildHasher, Hasher, RandomState};
@@ -452,6 +567,43 @@ fn new_token() -> String {
 /// The Creator Hub's Edit in Studio link.
 fn launch_uri(place_id: u64, universe_id: u64) -> String {
     format!("roblox-studio:1+launchmode:edit+task:EditPlace+placeId:{place_id}+universeId:{universe_id}")
+}
+
+/// The command that serves `project` on `port` in a tool's mode, as the log shows it, and whether
+/// the tool listens on that port (a custom command without `{port}` may not).
+fn serve_command(mode: &SyncMode, folder: &Path, project: &str, port: u16) -> Result<(Command, String, bool), String> {
+    let tool = |name: &str, label: &str, repo: &str| {
+        let exe = install::find_tool(name)
+            .ok_or_else(|| format!("{label} is not installed. Install it with Rokit: rokit add --global {repo}"))?;
+        let mut command = Command::new(exe);
+        command.arg("serve").arg(folder.join(project)).arg("--port").arg(port.to_string());
+        Ok::<_, String>((command, format!("{name} serve {project} --port {port}"), true))
+    };
+    match mode {
+        SyncMode::Rojo => tool("rojo", "Rojo", "rojo-rbx/rojo"),
+        SyncMode::Argon => tool("argon", "Argon", "argon-rbx/argon"),
+        SyncMode::Custom { command } if !command.trim().is_empty() => {
+            let path = folder.join(project);
+            let line =
+                command.replace("{project}", &format!("\"{}\"", path.display())).replace("{port}", &port.to_string());
+            #[cfg(windows)]
+            let shell = {
+                use std::os::windows::process::CommandExt;
+                let mut shell = Command::new("cmd");
+                shell.arg("/S").arg("/C").raw_arg(format!("\"{line}\""));
+                shell
+            };
+            #[cfg(not(windows))]
+            let shell = {
+                let mut shell = Command::new("sh");
+                shell.arg("-c").arg(&line);
+                shell
+            };
+            Ok((shell, line, command.contains("{port}")))
+        }
+        SyncMode::Custom { .. } => Err("The custom sync command is empty. Set it in the place's settings.".into()),
+        SyncMode::Hangar | SyncMode::None => Err("This sync mode runs no server".into()),
+    }
 }
 
 /// A Studio Hangar opened, kept in studios.json so a restart of Hangar can still close it.
@@ -503,16 +655,17 @@ impl Engine {
         Ok(())
     }
 
-    /// Stop serving the bridges and stop every server. Studios stay open; studios.json lets the next
+    /// Stop serving the bridges and stop every sync. Studios stay open; studios.json lets the next
     /// start close them.
     pub fn shutdown(&self) {
-        let (servers, port) = {
+        let (servers, syncs, port) = {
             let mut state = self.lock();
             state.closing = true;
             let servers: Vec<Server> = state.targets.values_mut().filter_map(|t| t.server.take()).collect();
-            (servers, state.bridge_port.take())
+            let syncs: Vec<Arc<HangarSync>> = state.targets.values_mut().filter_map(|t| t.hangar.take()).collect();
+            (servers, syncs, state.bridge_port.take())
         };
-        drop(port);
+        drop((port, syncs));
         servers.into_iter().for_each(Server::end);
     }
 
@@ -575,9 +728,15 @@ impl Engine {
 
     // ------------------------------------------------------------- targets
 
-    /// Add a place syncing from the Rojo project in `folder`. `published` is its (place ID, universe
-    /// ID) to open in Studio; without it Studio opens a place file built from `folder`.
-    pub fn add_place(&self, place: &str, folder: &Path, published: Option<(u64, u64)>) -> Result<TargetId, String> {
+    /// Add a place syncing from the Rojo project in `folder` in `mode`. `published` is its (place ID,
+    /// universe ID) to open in Studio; without it Studio opens a place file built from `folder`.
+    pub fn add_place(
+        &self,
+        place: &str,
+        folder: &Path,
+        published: Option<(u64, u64)>,
+        mode: SyncMode,
+    ) -> Result<TargetId, String> {
         if place.trim().is_empty() {
             return Err("Name the place".into());
         }
@@ -593,22 +752,22 @@ impl Engine {
                 return Err(format!("{place} is already added"));
             }
             let opened = state.restored.remove(&id);
-            state.targets.insert(id.clone(), Target::new(folder.to_path_buf(), project_file, studio_place, opened));
+            let target = Target::new(folder.to_path_buf(), project_file, studio_place, mode, opened);
+            state.targets.insert(id.clone(), target);
         }
         self.changed(&id);
         Ok(id)
     }
 
-    /// Stop the place's server, close the Studio Hangar opened for it, and forget it. Its folder
-    /// stays.
+    /// Stop the place's sync, close the Studio Hangar opened for it, and forget it. Its folder stays.
     pub fn remove_place(&self, place: &str) -> Result<(), String> {
         self.forget(&TargetId::place(place))
     }
 
     /// Add a lane of `place`: a target syncing from `folder`, the place's project folder inside an
-    /// agent session's working copy, with a place file of its own so it gets a Studio of its own. A
-    /// lane already added is kept. `serve` or `open_studio` start it.
-    pub fn add_lane(&self, place: &str, lane: &str, folder: &Path) -> Result<TargetId, String> {
+    /// agent session's working copy, in its place's `mode`, with a place file of its own so it gets
+    /// a Studio of its own. A lane already added is kept. `serve` or `open_studio` start it.
+    pub fn add_lane(&self, place: &str, lane: &str, folder: &Path, mode: SyncMode) -> Result<TargetId, String> {
         let id = TargetId::lane(place, lane);
         if self.lock().targets.contains_key(&id) {
             return Ok(id);
@@ -621,18 +780,18 @@ impl Engine {
             state
                 .targets
                 .entry(id.clone())
-                .or_insert_with(|| Target::new(folder.into(), project_file, studio_place, opened));
+                .or_insert_with(|| Target::new(folder.into(), project_file, studio_place, mode, opened));
         }
         self.changed(&id);
         Ok(id)
     }
 
-    /// Stop the lane's server, close the Studio Hangar opened for it, and forget it. Its folder stays.
+    /// Stop the lane's sync, close the Studio Hangar opened for it, and forget it. Its folder stays.
     pub fn remove_lane(&self, place: &str, lane: &str) -> Result<(), String> {
         self.forget(&TargetId::lane(place, lane))
     }
 
-    /// Close the target's Studio and stop its server, then drop it with its place file.
+    /// Close the target's Studio and stop its sync, then drop it with its place file.
     fn forget(&self, id: &TargetId) -> Result<(), String> {
         self.close_studio(id).or_else(|error| if self.studio_open(id) { Err(error) } else { Ok(()) })?;
         self.stop(id);
@@ -646,6 +805,25 @@ impl Engine {
         Ok(())
     }
 
+    /// Switch the target to another sync mode, restarting its sync if it ran.
+    pub fn set_mode(self: &Arc<Self>, id: &TargetId, mode: SyncMode) -> Result<(), String> {
+        let running = {
+            let mut state = self.lock();
+            let target = state.target(id)?;
+            if target.mode == mode {
+                return Ok(());
+            }
+            target.syncing()
+        };
+        self.stop(id);
+        self.lock().target(id)?.mode = mode;
+        self.changed(id);
+        if running {
+            self.serve(id)?;
+        }
+        Ok(())
+    }
+
     /// Every place and lane, places first.
     pub fn targets(&self) -> Vec<TargetId> {
         self.lock().targets.keys().cloned().collect()
@@ -655,36 +833,242 @@ impl Engine {
         self.lock().status(id, &self.link)
     }
 
-    /// The target's recent Rojo output, oldest first.
+    /// The target's recent sync log, oldest first.
     pub fn logs(&self, id: &TargetId) -> Vec<LogLine> {
         self.lock().targets.get(id).map(|t| t.logs.iter().cloned().collect()).unwrap_or_default()
     }
 
-    // ------------------------------------------------------------- servers
+    /// The file a synced instance comes from, by its Hangar id, while the target syncs in Hangar mode.
+    pub fn owner(&self, id: &TargetId, instance: &str) -> Result<Option<PathBuf>, String> {
+        let sync = self.lock().target(id)?.hangar.clone();
+        let sync = sync.ok_or_else(|| format!("{id} does not sync with Hangar right now"))?;
+        Ok(sync.tree().owner(instance).map(Path::to_path_buf))
+    }
 
-    /// Run `rojo serve` for the target on a free port and wait until it answers there (30 s at most).
-    /// Answers its port; a server already running is kept. Blocks, so call it off the UI thread.
-    pub fn serve(self: &Arc<Self>, id: &TargetId) -> Result<u16, String> {
-        let running = {
+    // ------------------------------------------------------------- sync
+
+    /// Start the target's sync in its mode: Hangar loads its tree and watches its files, a tool's
+    /// server runs on a free port and is waited on until it answers (30 s at most). Answers the tool
+    /// server's port. A sync already running is kept. Blocks, so call it off the UI thread.
+    pub fn serve(self: &Arc<Self>, id: &TargetId) -> Result<Option<u16>, String> {
+        let (mode, running) = {
             let mut state = self.lock();
             if state.closing {
                 return Err("Hangar is closing".into());
             }
             let target = state.target(id)?;
-            target.server.as_ref().zip(target.port).map(|(server, port)| (port, server.id))
+            let running = target.server.as_ref().zip(target.port).map(|(server, port)| (port, server.id));
+            (target.mode.clone(), running.ok_or(target.hangar.is_some()))
         };
-        let (port, server) = match running {
-            Some(running) => running,
-            None => self.spawn_server(id)?,
-        };
-        self.wait_listening(id, server, port)
+        match (mode, running) {
+            (SyncMode::None, _) | (SyncMode::Hangar, Err(true)) => Ok(None),
+            (SyncMode::Hangar, _) => self.start_hangar(id).map(|()| None),
+            (_, Ok((port, server))) => self.wait_listening(id, server, port).map(Some),
+            (_, Err(_)) => {
+                let (port, server, listens) = self.spawn_server(id)?;
+                match listens {
+                    true => self.wait_listening(id, server, port).map(Some),
+                    false => Ok(Some(port)),
+                }
+            }
+        }
     }
 
-    /// Spawn the server in a kill-on-close job and read its output on a thread of its own.
-    fn spawn_server(self: &Arc<Self>, id: &TargetId) -> Result<(u16, u64), String> {
-        let rojo = install::find_tool("rojo").ok_or("Rojo is not installed. Install it with Rokit.")?;
+    /// Load the target's tree, watch its files, and write its sourcemap.
+    fn start_hangar(self: &Arc<Self>, id: &TargetId) -> Result<(), String> {
+        let (folder, project) = {
+            let mut state = self.lock();
+            let target = state.target(id)?;
+            (target.folder.clone(), target.project_file.clone())
+        };
+        let tree = Tree::open(&folder.join(&project)).inspect_err(|error| self.log(id, error))?;
+        let (roots, errors, map) = (tree.watched_roots(), tree.errors(), tree.sourcemap());
+        let sourcemap = folder.join("sourcemap.json");
+        let written = std::fs::read_to_string(&sourcemap).unwrap_or_default();
+        let sync = Arc::new(HangarSync {
+            tree: Mutex::new(tree),
+            watcher: OnceLock::new(),
+            sourcemap: (sourcemap, Mutex::new(written)),
+        });
+        let errors: Vec<String> = errors.iter().map(|e| file_error(&folder, &e.path, &e.message)).collect();
+        {
+            let mut guard = self.lock();
+            let state = &mut *guard;
+            let target = state.target(id)?;
+            if target.hangar.is_some() {
+                return Ok(()); // started by another caller meanwhile
+            }
+            target.hangar = Some(Arc::clone(&sync));
+            (target.revision, target.fresh) = (0, None);
+            target.patches.clear();
+            target.file_errors = errors.clone();
+            // Studios that synced an earlier tree match this one first.
+            for bridge in state.bridges.values_mut().filter(|b| b.target.as_ref() == Some(id)) {
+                bridge.sync = Applied::default();
+            }
+        }
+        let (engine, weak_sync, target) = (Arc::downgrade(self), Arc::downgrade(&sync), id.clone());
+        let watcher = Watcher::new(roots, move |paths| {
+            if let (Some(engine), Some(sync)) = (engine.upgrade(), weak_sync.upgrade()) {
+                engine.on_files(&target, &sync, paths);
+            }
+        });
+        match watcher {
+            Ok(watcher) => drop(sync.watcher.set(watcher)),
+            Err(error) => {
+                if let Some(target) = self.lock().targets.get_mut(id) {
+                    target.hangar = None;
+                }
+                self.log(id, &error);
+                return Err(error);
+            }
+        }
+        if let Err(error) = sync.write_sourcemap(&map) {
+            self.log(id, &error);
+        }
+        self.log(id, &format!("Hangar sync: watching {project}"));
+        for error in &errors {
+            self.log(id, &format!("Error: {error}"));
+        }
+        let bridges = self.lock().syncing_bridges(id, &self.link);
+        bridges.into_iter().for_each(|bridge| self.link.nudge(bridge));
+        self.changed(id);
+        Ok(())
+    }
+
+    /// The watcher's batch of changed paths: refresh the tree, queue the patch for every Studio of
+    /// the target, and log what changed.
+    fn on_files(&self, id: &TargetId, sync: &Arc<HangarSync>, paths: Vec<PathBuf>) {
+        let (patch, errors, rebuilt) = {
+            let mut tree = sync.tree();
+            let patch = tree.refresh(&paths);
+            let rebuilt = patch.is_some().then(|| (tree.watched_roots(), tree.sourcemap()));
+            (patch, tree.errors(), rebuilt)
+        };
+        let mut lines = Vec::new();
+        if let Some((roots, map)) = rebuilt {
+            let watching = sync.watcher.get().map_or(Ok(()), |watcher| watcher.set_roots(roots));
+            lines.extend(watching.err());
+            lines.extend(sync.write_sourcemap(&map).err());
+        }
+        let (bridges, changed) = {
+            let mut guard = self.lock();
+            let state = &mut *guard;
+            let Some(target) =
+                state.targets.get_mut(id).filter(|t| t.hangar.as_ref().is_some_and(|h| Arc::ptr_eq(h, sync)))
+            else {
+                return; // stopped meanwhile
+            };
+            let errors: Vec<String> = errors.iter().map(|e| file_error(&target.folder, &e.path, &e.message)).collect();
+            let fresh: Vec<String> = errors.iter().filter(|e| !target.file_errors.contains(e)).cloned().collect();
+            let cleared = errors.is_empty() && !target.file_errors.is_empty();
+            let changed = patch.is_some() || errors != target.file_errors;
+            target.file_errors = errors;
+            if let Some(patch) = &patch {
+                lines.push(format!(
+                    "Revision {}: {} removed, {} added, {} updated",
+                    patch.revision,
+                    patch.removed.len(),
+                    patch.added.len(),
+                    patch.updated.len()
+                ));
+                target.revision = patch.revision;
+                target.patches.push_back((patch.revision, patch.to_json()));
+                if target.patches.len() > PATCHES_KEPT {
+                    target.patches.pop_front();
+                }
+            }
+            lines.extend(fresh.into_iter().map(|error| format!("Error: {error}")));
+            if cleared {
+                lines.push("Every file loads again".into());
+            }
+            (state.syncing_bridges(id, &self.link), changed)
+        };
+        bridges.into_iter().for_each(|bridge| self.link.nudge(bridge));
+        for line in lines {
+            self.log(id, &line);
+        }
+        if changed {
+            self.changed(id);
+        }
+    }
+
+    /// What a bridge's poll answer carries for Hangar sync: `hydrate` (the tree to match) for a
+    /// Studio whose map is unknown or too far behind, else `sync`, the next patch it lacks.
+    fn sync_answer(&self, bridge: u64) -> Option<(&'static str, Value)> {
+        let sync = {
+            let mut guard = self.lock();
+            let state = &mut *guard;
+            let b = state.bridges.get(&bridge).filter(|b| b.syncs())?;
+            let target = state.targets.get(b.target.as_ref()?)?;
+            let sync = Arc::clone(target.hangar.as_ref()?);
+            let next = match b.sync.at {
+                Some(at) if at >= target.revision => return None,
+                Some(at) => {
+                    target.patches.iter().find(|(revision, _)| *revision == at + 1).map(|(r, p)| (*r, p.clone()))
+                }
+                None => None,
+            };
+            if let Some((revision, patch)) = next {
+                state.bridges.get_mut(&bridge)?.sync.sent = Some(revision);
+                return Some(("sync", patch));
+            }
+            sync
+        };
+        let (revision, tree) = {
+            let tree = sync.tree();
+            (tree.revision(), tree.hydrate())
+        };
+        let services = tree.get("children").cloned().unwrap_or_else(|| json!([]));
+        let mut state = self.lock();
+        let b = state.bridges.get_mut(&bridge)?;
+        // Optimistic: a hydrate that fails leaves the old map, so the next patch fails and asks again.
+        (b.sync.at, b.sync.sent) = (Some(revision), None);
+        Some(("hydrate", services))
+    }
+
+    /// Flush the target's watcher, then wait (`timeout` at most) until every Studio of a
+    /// Hangar-synced target has applied its latest revision. Errors name why one has not.
+    fn sync_barrier(&self, id: &TargetId, timeout: Duration) -> Result<(), String> {
+        let Some(sync) = self.lock().targets.get(id).and_then(|t| t.hangar.clone()) else { return Ok(()) };
+        std::thread::sleep(SETTLE);
+        if let Some(watcher) = sync.watcher.get() {
+            watcher.flush();
+        }
+        drop(sync);
+        self.wait_until(timeout, || !matches!(self.synced(id), Ok(false)));
+        match self.synced(id) {
+            Ok(true) => Ok(()),
+            Err(problem) => Err(problem),
+            Ok(false) => {
+                let status = self.status(id).ok_or_else(|| missing(id))?;
+                let behind = status.studios.iter().find(|s| s.applied < Some(status.sync.revision));
+                let at = behind.and_then(|s| s.applied).map_or("none yet".into(), |at| at.to_string());
+                Err(format!(
+                    "{id}'s Studio has not applied revision {} after {} seconds (it has applied {at}). Its Output may \
+                     say why.",
+                    status.sync.revision,
+                    timeout.as_secs()
+                ))
+            }
+        }
+    }
+
+    /// Whether every Studio of a Hangar-synced target has applied its latest revision: Ok(true) yes
+    /// (or nothing syncs), Ok(false) not yet, Err why one cannot.
+    fn synced(&self, id: &TargetId) -> Result<bool, String> {
+        let status = self.status(id).ok_or_else(|| missing(id))?;
+        if let Some(problem) = status.studios.iter().find_map(|s| s.problem.as_ref()) {
+            return Err(format!("{id}'s Studio {problem}"));
+        }
+        Ok(status.studios.iter().all(|s| s.applied >= Some(status.sync.revision)))
+    }
+
+    /// Spawn the tool's server in a kill-on-close job and read its output on a thread of its own.
+    /// Answers its port, the server's id, and whether it listens on that port.
+    fn spawn_server(self: &Arc<Self>, id: &TargetId) -> Result<(u16, u64, bool), String> {
         let listening = procs::listeners().unwrap_or_default();
-        let (port, server, reader, project) = {
+        let (port, server, reader, shown, listens) = {
             let mut state = self.lock();
             let taken: HashSet<u16> =
                 state.targets.iter().filter(|(other, _)| *other != id).filter_map(|(_, t)| t.port).collect();
@@ -692,36 +1076,34 @@ impl Engine {
             let server_id = state.server_seq;
             let target = state.target(id)?;
             if let (Some(server), Some(port)) = (&target.server, target.port) {
-                return Ok((port, server.id)); // started by another caller meanwhile
+                return Ok((port, server.id, true)); // started by another caller meanwhile
             }
             let port = match target.port {
                 Some(port) if !listening.contains_key(&port) => port,
                 _ => pick_port(FIRST_PORT, |port| taken.contains(&port) || listening.contains_key(&port))
-                    .ok_or("No free port for Rojo")?,
+                    .ok_or("No free port for the sync server")?,
             };
+            let (mut command, shown, listens) =
+                serve_command(&target.mode, &target.folder, &target.project_file, port)?;
             let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
-            let mut command = Command::new(&rojo);
             command
-                .arg("serve")
-                .arg(target.folder.join(&target.project_file))
-                .arg("--port")
-                .arg(port.to_string())
                 .current_dir(&target.folder)
                 .stdin(Stdio::null())
                 .stdout(writer.try_clone().map_err(|e| e.to_string())?)
                 .stderr(writer);
-            let (child, job) = Job::spawn(&mut command).map_err(|e| format!("Could not run Rojo: {e}"))?;
-            drop(command); // closes our copies of the pipe's write end, so reading ends with rojo
-            target.server = Some(Server { child, job, phase: Phase::Starting, id: server_id });
+            let (child, job) = Job::spawn(&mut command).map_err(|e| format!("Could not run {shown}: {e}"))?;
+            drop(command); // closes our copies of the pipe's write end, so reading ends with the tool
+            let phase = if listens { Phase::Starting } else { Phase::Listening };
+            target.server = Some(Server { child, job, phase, id: server_id });
             target.port = Some(port);
-            (port, server_id, reader, target.project_file.clone())
+            (port, server_id, reader, shown, listens)
         };
-        self.log(id, &format!("$ rojo serve {project} --port {port}"));
+        self.log(id, &format!("$ {shown}"));
         self.changed(id);
         let engine = Arc::clone(self);
         let id = id.clone();
         std::thread::spawn(move || engine.read_server(&id, server, reader));
-        Ok((port, server))
+        Ok((port, server, listens))
     }
 
     /// Log a server's output until it ends; an end nobody asked for is a crash.
@@ -744,9 +1126,9 @@ impl Engine {
         let Some(mut ended) = ended else { return }; // stopped on purpose
         let code = ended.child.wait().ok().and_then(|status| status.code());
         let shown = code.map_or("unknown".to_string(), |code| code.to_string());
-        self.log(id, &format!("[rojo exited with code {shown}]"));
+        self.log(id, &format!("[exited with code {shown}]"));
         self.changed(id);
-        self.notice(format!("{id}: Rojo stopped unexpectedly (code {shown}). See its log."));
+        self.notice(format!("{id}: its sync server stopped unexpectedly (code {shown}). See its log."));
     }
 
     /// Wait for the server `server` to answer on its port; Starting becomes Serving then.
@@ -763,7 +1145,7 @@ impl Engine {
                 None => {
                     let last = self.logs(id).into_iter().rev().find(|line| !line.text.starts_with('['));
                     let detail = last.map_or_else(|| "no output".into(), |line| line.text);
-                    return Err(format!("Rojo stopped before serving {id}: {detail}"));
+                    return Err(format!("The sync server stopped before serving {id}: {detail}"));
                 }
                 Some(Phase::Listening) => return Ok(port),
                 Some(Phase::Starting) => {}
@@ -777,61 +1159,52 @@ impl Engine {
             }
             if Instant::now() >= deadline {
                 self.stop(id);
-                return Err(format!("Rojo did not start serving {id} within 30 seconds. See its log."));
+                return Err(format!("The sync server did not start serving {id} within 30 seconds. See its log."));
             }
             std::thread::sleep(Duration::from_millis(200));
         }
     }
 
-    /// Stop the target's server and everything it started. Rojo in a Studio connected to it is
-    /// disconnected first, so it is not left in an error.
+    /// Stop the target's sync: Hangar's watcher, or the tool's server and everything it started.
     pub fn stop(&self, id: &TargetId) {
-        let connected = {
-            let state = self.lock();
-            let port = state.targets.get(id).and_then(|t| t.server.as_ref().and(t.port));
-            let link = &self.link;
-            port.and_then(|port| {
-                state.bridges.iter().find(|(bridge, b)| live(**bridge, b, link) && b.port == port).map(|(b, _)| *b)
-            })
+        let (server, hangar) = {
+            let mut state = self.lock();
+            let Some(target) = state.targets.get_mut(id) else { return };
+            target.patches.clear();
+            target.fresh = None;
+            (target.server.take(), target.hangar.take())
         };
-        if let Some(bridge) = connected {
-            let _ = self.link.run(bridge, "disconnect", json!({}), Duration::from_secs(5));
-        }
-        let server = self.lock().targets.get_mut(id).and_then(|t| t.server.take());
         if let Some(server) = server {
             server.end();
             self.log(id, "[stopped]");
-            self.changed(id);
         }
+        if hangar.is_some() {
+            self.log(id, "Hangar sync stopped");
+        }
+        self.changed(id);
     }
 
     // ------------------------------------------------------------- Studio
 
-    /// Open the target's place in Studio, shown or hidden, starting its server first so the bridge
-    /// connects Rojo at once. A Studio already open is only shown or hidden. Waits for the bridge to
-    /// report (3 minutes at most), then for Rojo to connect or ask to confirm its first sync.
+    /// Open the target's place in Studio, shown or hidden, starting its sync first. A Studio already
+    /// open is only shown or hidden. Waits for the bridge to report (3 minutes at most), then, in
+    /// Hangar mode, for the Studio to catch up.
     pub fn open_studio(self: &Arc<Self>, id: &TargetId, hidden: bool) -> Result<Status, String> {
         if self.studio_open(id) {
             self.set_hidden(id, hidden)?;
             return self.status(id).ok_or_else(|| missing(id));
         }
         self.serve(id)?;
-        let (place, folder, project_file) = {
-            let mut state = self.lock();
-            let target = state.target(id)?;
-            (target.place.clone(), target.folder.clone(), target.project_file.clone())
-        };
+        let place = self.lock().target(id)?.place.clone();
         let link = match &place {
             StudioPlace::Published { place_id, universe_id } => launch_uri(*place_id, *universe_id),
             StudioPlace::Local { file } => {
                 let path = self.data_dir.join("places").join(file);
-                if !path.is_file() {
-                    self.build_place(id, &folder, &project_file, &path)?;
-                }
                 // The bridge activates only in Studios Hangar opened: it finds this token on load.
                 let token = self.issue_token();
-                install::stamp_token(&path, &token, bridge::port())
-                    .map_err(|e| format!("Could not prepare {id}'s place: {e}"))?;
+                let fresh =
+                    self.build_place(id, &path, &token).map_err(|e| format!("Could not build {id}'s place: {e}"))?;
+                self.lock().target(id)?.fresh = fresh;
                 // A lock left by a Studio closed by force keeps Studio from opening the file. A
                 // running Studio holds its lock open, so only a stale one goes.
                 let _ = std::fs::remove_file(format!("{}.lock", path.display()));
@@ -863,9 +1236,7 @@ impl Engine {
                 "Studio opened for {id}, but Hangar's bridge did not report from it within 3 minutes. {fix}."
             ));
         }
-        self.wait_until(CONNECT_TIMEOUT, || {
-            self.status(id).is_some_and(|status| status.server == ServerState::Connected || status.confirming)
-        });
+        self.wait_until(CONNECT_TIMEOUT, || !matches!(self.synced(id), Ok(false)));
         self.status(id).ok_or_else(|| missing(id))
     }
 
@@ -883,33 +1254,30 @@ impl Engine {
         self.lock().tokens.remove(token).is_some_and(|issued| issued.elapsed() < REPORT_TIMEOUT)
     }
 
-    /// Build the target's place file with `rojo build`.
-    fn build_place(&self, id: &TargetId, folder: &Path, project_file: &str, path: &Path) -> Result<(), String> {
-        let rojo = install::find_tool("rojo").ok_or("Rojo is not installed. Install it with Rokit.")?;
+    /// Build the target's place file at `path` in process, with the one-time token its bridge
+    /// activates with and the bridge port that confirms it. Answers the revision a Studio opening it
+    /// starts at, when the target syncs with Hangar.
+    fn build_place(&self, id: &TargetId, path: &Path, token: &str) -> Result<Option<u64>, String> {
+        let (sync, project) = {
+            let mut state = self.lock();
+            let target = state.target(id)?;
+            (target.hangar.clone(), target.folder.join(&target.project_file))
+        };
+        let port = bridge::port().to_string();
+        let attributes = [("HangarToken", token), ("HangarPort", port.as_str())];
+        let (bytes, revision) = match &sync {
+            Some(sync) => {
+                let tree = sync.tree();
+                (tree.place_file(&attributes)?, Some(tree.revision()))
+            }
+            None => (Tree::open(&project)?.place_file(&attributes)?, None),
+        };
         let places = path.parent().ok_or("Invalid place folder")?;
         std::fs::create_dir_all(places).map_err(|e| format!("Could not make {}: {e}", places.display()))?;
+        std::fs::write(path, bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
         let file = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        self.log(id, &format!("$ rojo build {project_file} --output {file}"));
-        let mut command = Command::new(rojo);
-        command
-            .arg("build")
-            .arg(folder.join(project_file))
-            .arg("--output")
-            .arg(path)
-            .current_dir(folder)
-            .stdin(Stdio::null());
-        procs::no_window(&mut command);
-        let output = command.output().map_err(|e| format!("Could not run Rojo: {e}"))?;
-        let text = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
-        for line in text.lines().filter(|line| !line.trim().is_empty()) {
-            self.log(id, line);
-        }
-        if output.status.success() && path.is_file() {
-            return Ok(());
-        }
-        let _ = std::fs::remove_file(path); // a half-written file would be opened next time
-        let last = text.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("no output");
-        Err(format!("Could not build {id}'s place: {}", strip_ansi(last)))
+        self.log(id, &format!("Built {file}"));
+        Ok(revision)
     }
 
     /// Whether the target has a Studio: one whose bridge reports, or one Hangar opened that is loading.
@@ -958,10 +1326,10 @@ impl Engine {
         })
     }
 
-    /// Close the target's Studio by force, disconnecting Rojo first. Only a Studio Hangar opened is
-    /// closed; unsaved changes there are lost.
+    /// Close the target's Studio by force. Only a Studio Hangar opened is closed; unsaved changes
+    /// there are lost.
     pub fn close_studio(&self, id: &TargetId) -> Result<(), String> {
-        let (bridge, pid) = self.studio(id)?;
+        let (_, pid) = self.studio(id)?;
         let Some(pid) = pid else {
             // Opened without a known process, and its bridge never reported: nothing to close.
             if let Some(target) = self.lock().targets.get_mut(id) {
@@ -972,9 +1340,6 @@ impl Engine {
         };
         if !self.opened_by_us(id, pid) {
             return Err(format!("{id}'s Studio was not opened by Hangar, so it stays open. Close it in Studio."));
-        }
-        if let Some(bridge) = bridge {
-            let _ = self.link.run(bridge, "disconnect", json!({}), Duration::from_secs(5));
         }
         procs::kill_process(pid).map_err(|e| format!("Could not close Studio (process {pid}): {e}"))?;
         self.forget_studio(pid);
@@ -1084,25 +1449,32 @@ impl Engine {
         found.ok_or_else(|| format!("No playtest is running in {id}'s Studio"))
     }
 
-    /// Run Luau in the target's Studio with plugin permissions: in Edit mode, or in a running
-    /// playtest's server. Answers {"success", "returnValue", "output"}: what it returned and printed.
+    /// Run Luau in the target's Studio with plugin permissions: in Edit mode, once every file change
+    /// has synced (see `sync_barrier`), or in a running playtest's server. Answers {"success",
+    /// "returnValue", "output"}: what it returned and printed.
     pub fn run_luau(&self, id: &TargetId, code: &str, context: Context) -> Result<Value, String> {
         let args = json!({ "code": code });
         match context {
-            Context::Edit => self.command(id, "luau", args, LUAU_TIMEOUT),
+            Context::Edit => {
+                self.edit_bridge(id)?;
+                self.sync_barrier(id, SYNC_TIMEOUT)?;
+                self.command(id, "luau", args, LUAU_TIMEOUT)
+            }
             Context::Server => self.link.run(self.server_bridge(id)?, "luau", args, LUAU_TIMEOUT),
             Context::Client => Err("Luau runs in Edit mode or in a playtest's server, not in a client".into()),
         }
     }
 
-    /// Start a playtest in the target's Studio. Returns once its server's bridge reports, so Luau
-    /// can run there.
+    /// Start a playtest in the target's Studio once every file change has synced. Returns once its
+    /// server's bridge reports, so Luau can run there.
     pub fn start_playtest(&self, id: &TargetId, mode: Playtest) -> Result<(), String> {
         let args = match mode {
             Playtest::Play => json!({ "mode": "play" }),
             Playtest::Run => json!({ "mode": "run" }),
             Playtest::Multiplayer(players) => json!({ "mode": "multi", "players": players }),
         };
+        self.edit_bridge(id)?;
+        self.sync_barrier(id, SYNC_TIMEOUT)?;
         self.command(id, "playtest", args, COMMAND_TIMEOUT)?;
         let started = self.wait_until(PLAYTEST_TIMEOUT, || self.server_bridge(id).is_ok());
         started.then_some(()).ok_or_else(|| {
@@ -1121,12 +1493,6 @@ impl Engine {
         stopped.then_some(()).ok_or_else(|| format!("The playtest in {id}'s Studio did not stop"))
     }
 
-    /// Accept or abort the first sync Rojo waits on in the target's Studio.
-    pub fn answer_sync(&self, id: &TargetId, accept: bool) -> Result<(), String> {
-        let action = if accept { "accept" } else { "abort" };
-        self.command(id, action, json!({}), COMMAND_TIMEOUT).map(|_| ())
-    }
-
     /// The target's Studio Output, oldest first: the newest `count` lines after `since` that are at
     /// least as severe as `level`, and `next`, the `since` for the next read.
     pub fn output(&self, id: &TargetId, since: u64, level: Level, count: usize) -> Result<OutputPage, String> {
@@ -1141,23 +1507,31 @@ impl Engine {
 
     // ------------------------------------------------------------- the bridge port
 
-    /// A bridge's poll: record what it says, then hold it for its next command. Answers {"port",
-    /// "accept", "command"}: the server to connect Rojo to and whether to accept its first sync.
+    /// A bridge's poll: record what it says, then answer at once with a sync it lacks, or hold it
+    /// until its next command or sync (BRIDGE_HOLD at most). Answers {"command", "sync"|"hydrate"}.
     pub(crate) fn poll_bridge(self: &Arc<Self>, id: u64, mut poll: Poll, connection: Option<(u16, u16)>) -> Value {
-        let result = poll.result.take().map(|result| {
+        let mut result = poll.result.take().map(|result| {
             let outcome = match result.ok {
                 true => Ok(result.value),
                 false => Err(result.value.as_str().unwrap_or("The command failed in Studio").to_string()),
             };
             (result.id, outcome)
         });
-        let offer = self.report_bridge(id, poll, connection);
-        let command = self.link.poll(id, result, BRIDGE_HOLD);
-        json!({
-            "port": offer.map(|(port, _)| port),
-            "accept": offer.is_some_and(|(_, accept)| accept),
-            "command": command,
-        })
+        self.report_bridge(id, poll, connection);
+        let deadline = Instant::now() + BRIDGE_HOLD;
+        loop {
+            let sync = self.sync_answer(id);
+            let hold = if sync.is_some() { Duration::ZERO } else { deadline.saturating_duration_since(Instant::now()) };
+            let command = self.link.poll(id, result.take(), hold);
+            // A nudge with nothing new for this bridge (another Studio's patch) holds on.
+            if command.is_some() || sync.is_some() || Instant::now() >= deadline {
+                let mut answer = json!({ "command": command });
+                if let Some((key, value)) = sync {
+                    answer[key] = value;
+                }
+                return answer;
+            }
+        }
     }
 
     /// The Studio process at the other end of a bridge port connection.
@@ -1166,15 +1540,8 @@ impl Engine {
         procs::connection_owner(client, server).filter(|pid| procs::is_studio(*pid))
     }
 
-    /// Record a bridge's poll. Answers the server its Rojo should connect to, with whether to accept
-    /// the first sync: always for Hangar's own place files, never for a published place, whose
-    /// Studio-only instances that sync would remove.
-    pub(crate) fn report_bridge(
-        self: &Arc<Self>,
-        id: u64,
-        poll: Poll,
-        connection: Option<(u16, u16)>,
-    ) -> Option<(u16, bool)> {
+    /// Record a bridge's poll, with how Hangar sync went in its Studio.
+    pub(crate) fn report_bridge(self: &Arc<Self>, id: u64, poll: Poll, connection: Option<(u16, u16)>) {
         let known = self.lock().bridges.get(&id).and_then(|b| b.pid);
         let pid = known.or_else(|| Self::connection_studio(connection));
         let hidden = pid.and_then(studio_process::hidden).unwrap_or(false);
@@ -1183,10 +1550,11 @@ impl Engine {
         }
         let foreground = pid.is_some_and(studio_process::foreground);
         let owners = if poll.context == Context::Edit { Vec::new() } else { owners(pid) };
-        let place_name = poll.place_name.filter(|name| poll.place_id == 0 && name.len() <= MAX_PLACE_NAME);
+        let place_name = poll.place_name.clone().filter(|name| poll.place_id == 0 && name.len() <= MAX_PLACE_NAME);
         let now = Instant::now();
-        let (changed, offer, idle) = {
-            let mut state = self.lock();
+        let (changed, idle, logs) = {
+            let mut guard = self.lock();
+            let state = &mut *guard;
             let link = &self.link;
             let mut changed: HashSet<TargetId> = HashSet::new();
             state.bridges.retain(|bridge, b| {
@@ -1219,32 +1587,45 @@ impl Engine {
                     && !link.busy(id)
                     && active.elapsed() >= Duration::from_secs(u64::from(*minutes) * 60)
             });
+            let synced = target.as_ref().and_then(|t| state.targets.get_mut(t)).filter(|t| t.hangar.is_some());
+            let mut logs = Vec::new();
+            let sync = match (before.filter(|b| b.target == target), synced) {
+                (_, None) => Applied::default(),
+                (Some(before), Some(t)) => before.sync.clone().report(&poll, t.revision, &mut logs),
+                // New to the engine: a Studio opening Hangar's place file starts at its revision;
+                // any other (a published place, a reloaded plugin, a restarted Hangar) matches first.
+                (None, Some(t)) => {
+                    let opened = t.opened.is_some_and(|o| o.pid.is_none() || o.pid == pid);
+                    let fresh = if poll.context == Context::Edit && opened { t.fresh.take() } else { None };
+                    Applied { at: fresh, ..Applied::default() }
+                }
+            };
             let bridge = Bridge {
                 context: poll.context,
-                port: poll.port,
-                rojo: poll.rojo,
+                status: poll.status,
                 seen: now,
                 pid,
                 target: target.clone(),
                 active,
                 hidden,
                 closing: closing || idle.is_some(),
+                sync,
             };
+            let before = state.bridges.get(&id);
             if before.map(Bridge::shown) != Some(bridge.shown()) {
                 changed.extend(before.and_then(|b| b.target.clone()));
                 changed.extend(target.clone());
             }
             state.bridges.insert(id, bridge);
-            let offer = target.as_ref().filter(|_| poll.context == Context::Edit && idle.is_none()).and_then(|t| {
-                let target = state.targets.get(t)?;
-                let listening = target.server.as_ref().is_some_and(|server| server.phase == Phase::Listening);
-                let accept = matches!(target.place, StudioPlace::Local { .. });
-                listening.then_some((target.port?, accept))
-            });
-            (changed, offer, idle.zip(target))
+            (changed, idle.zip(target.clone()), target.map(|t| (t, logs)))
         };
         if let Some(pid) = pid {
             self.watch_exit(pid);
+        }
+        if let Some((target, logs)) = logs {
+            for line in logs {
+                self.log(&target, &line);
+            }
         }
         for target in &changed {
             self.changed(target);
@@ -1253,7 +1634,6 @@ impl Engine {
             let engine = Arc::clone(self);
             std::thread::spawn(move || engine.close_idle(&target, id, minutes));
         }
-        offer
     }
 
     /// Close an idle Studio. One Hangar did not open stays, and stays marked so this runs once.
@@ -1321,14 +1701,62 @@ impl Engine {
     }
 }
 
+impl Applied {
+    /// Take in what a poll says of sync in a Studio already known: the revision it applied (only
+    /// one of the current tree's, so once its map is known), and an error, after which it matches
+    /// the tree again. Lines for the target's log go to `logs`.
+    fn report(mut self, poll: &Poll, revision: u64, logs: &mut Vec<String>) -> Applied {
+        if let (Some(at), Some(synced)) = (self.at, poll.synced.filter(|synced| *synced <= revision)) {
+            self.at = Some(at.max(synced));
+            if self.error.as_ref().is_some_and(|(failed, _)| *failed < synced) {
+                self.error = None;
+            }
+        }
+        if let Some(error) = &poll.sync_error {
+            let failed = self.sent.or(self.at).unwrap_or(0);
+            logs.push(format!("Studio could not apply revision {failed}: {error}"));
+            // A failed patch was undone whole; match the tree again. A failed hydrate is not retried.
+            if !error.starts_with("Hydrate failed") {
+                self.at = None;
+            }
+            self.error = Some((failed, error.clone()));
+        }
+        if let Some(h) = poll.hydrated {
+            logs.push(format!(
+                "Studio matched {} instances ({} missing, {} only in Studio)",
+                h.matched, h.missing, h.extra
+            ));
+        }
+        self
+    }
+}
+
+/// A file error as the window and agents show it: its path inside the target's folder.
+fn file_error(folder: &Path, path: &Path, message: &str) -> String {
+    let shown = path.strip_prefix(folder).unwrap_or(path).to_string_lossy().replace('\\', "/");
+    format!("{shown}: {message}")
+}
+
 impl Target {
-    fn new(folder: PathBuf, project_file: String, place: StudioPlace, opened: Option<Opened>) -> Target {
+    fn new(
+        folder: PathBuf,
+        project_file: String,
+        place: StudioPlace,
+        mode: SyncMode,
+        opened: Option<Opened>,
+    ) -> Target {
         Target {
             folder,
             project_file,
             place,
+            mode,
             port: None,
             server: None,
+            hangar: None,
+            revision: 0,
+            patches: VecDeque::new(),
+            file_errors: Vec::new(),
+            fresh: None,
             logs: VecDeque::new(),
             log_seq: 0,
             output: VecDeque::new(),
@@ -1351,14 +1779,6 @@ mod tests {
     }
 
     #[test]
-    fn a_server_is_connected_only_while_it_answers_and_a_bridge_reports_it() {
-        assert_eq!(ServerState::of(None, true), ServerState::Off);
-        assert_eq!(ServerState::of(Some(Phase::Starting), true), ServerState::Starting);
-        assert_eq!(ServerState::of(Some(Phase::Listening), false), ServerState::Serving);
-        assert_eq!(ServerState::of(Some(Phase::Listening), true), ServerState::Connected);
-    }
-
-    #[test]
     fn place_files_have_the_name_the_bridge_recognizes_and_stay_the_same() {
         let file = local_file("My Game/lane 1", Path::new(r"C:\Games\MyGame\"));
         assert_eq!(file, local_file("My Game/lane 1", Path::new("c:/games/mygame")));
@@ -1368,13 +1788,12 @@ mod tests {
         assert_ne!(file, local_file("My Game/lane 1", Path::new(r"C:\Games\Other")));
     }
 
-    fn poll(place_id: u64, place_name: Option<&str>, context: Context, port: u16) -> Poll {
+    fn poll(place_id: u64, place_name: Option<&str>, context: Context) -> Poll {
         Poll {
             place_id,
             place_name: place_name.map(str::to_string),
             context,
-            port,
-            rojo: json!({ "status": "Connected" }),
+            status: Reported { bridge: Some(SYNC_BRIDGE), ..Reported::default() },
             ..Poll::default()
         }
     }
@@ -1397,7 +1816,7 @@ mod tests {
             std::fs::write(folder.join("default.project.json"), "{}").unwrap();
         }
         let engine = Engine::new(dir.path().join("data"), |_| {});
-        let lobby = engine.add_place("Lobby", &place, Some((123456, 654321))).unwrap();
+        let lobby = engine.add_place("Lobby", &place, Some((123456, 654321)), SyncMode::Rojo).unwrap();
         let lane = TargetId::lane("Lobby", "fix-door");
         let file = local_file("Lobby-fix-door", &lane_folder);
         engine.lock().targets.insert(
@@ -1406,20 +1825,21 @@ mod tests {
                 lane_folder.clone(),
                 "default.project.json".into(),
                 StudioPlace::Local { file: file.clone() },
+                SyncMode::Rojo,
                 None,
             ),
         );
 
-        assert_eq!(engine.report_bridge(1, poll(0, Some(&file), Context::Edit, 0), None), None, "nothing serves yet");
+        engine.report_bridge(1, poll(0, Some(&file), Context::Edit), None);
         let lane_status = engine.status(&lane).unwrap();
-        assert_eq!((lane_status.studio, lane_status.server), (StudioState::Shown, ServerState::Off));
+        assert_eq!((lane_status.studio, lane_status.sync.state), (StudioState::Shown, SyncState::Off));
         assert_eq!(engine.status(&lobby).unwrap().studio, StudioState::Closed);
         assert_eq!(engine.edit_bridge(&lane), Ok(1));
         assert!(engine.edit_bridge(&lobby).is_err());
 
         // A place file of the same name under a published ID, or another file, is not the lane's.
-        engine.report_bridge(2, poll(0, Some("Other-00000000.rbxl"), Context::Edit, 0), None);
-        engine.report_bridge(3, poll(123456, None, Context::Edit, 0), None);
+        engine.report_bridge(2, poll(0, Some("Other-00000000.rbxl"), Context::Edit), None);
+        engine.report_bridge(3, poll(123456, None, Context::Edit), None);
         assert_eq!(engine.edit_bridge(&lobby), Ok(3));
 
         engine.report_output(batch(0, Some(&file), &[("hello", Level::Output), ("oops", Level::Error)]), None);
@@ -1431,9 +1851,12 @@ mod tests {
         assert!(engine.output(&lane, page.next, Level::Output, 10).unwrap().lines.is_empty());
         assert_eq!(engine.output(&lobby, 0, Level::Output, 10).unwrap().lines.len(), 1);
 
-        // A multiplayer playtest and the bridge version show in the lane's status.
-        let rojo = json!({ "status": "Connected", "bridge": 3, "playtest": "multi", "players": 3 });
-        engine.report_bridge(1, Poll { rojo, ..poll(0, Some(&file), Context::Edit, 0) }, None);
+        // A multiplayer playtest and the bridge version show in the lane's status; bridges before 4
+        // report them as `rojo`.
+        let old: Poll = serde_json::from_value(json!({ "placeId": 0, "placeName": file, "context": "edit",
+            "rojo": { "status": "Connected", "bridge": 3, "playtest": "multi", "players": 3 } }))
+        .unwrap();
+        engine.report_bridge(1, old, None);
         let lane_status = engine.status(&lane).unwrap();
         assert_eq!((lane_status.playtest, lane_status.bridge), (Some(Playtest::Multiplayer(3)), Some(3)));
     }
@@ -1443,7 +1866,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("game.project.json"), "{}").unwrap();
         let engine = Engine::new(dir.path().join("data"), |_| {});
-        let id = engine.add_place("Lobby", dir.path(), None).unwrap();
+        let id = engine.add_place("Lobby", dir.path(), None, SyncMode::None).unwrap();
         assert!(engine.set_idle_close(&id, Some(0)).is_err());
         assert!(engine.set_idle_close(&id, Some(MAX_IDLE_CLOSE + 1)).is_err());
         engine.set_idle_close(&id, Some(30)).unwrap();
@@ -1463,5 +1886,122 @@ mod tests {
         let issued = Instant::now().checked_sub(REPORT_TIMEOUT).unwrap();
         engine.lock().tokens.insert(other.clone(), issued);
         assert!(!engine.activate(&other));
+    }
+
+    /// A lane syncing a one-script place with Hangar, its place file built as for a Studio opening.
+    fn hangar_lane() -> (tempfile::TempDir, Arc<Engine>, TargetId, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("game");
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        let project = r#"{"name": "Game", "tree": {"$className": "DataModel",
+            "ServerScriptService": {"$className": "ServerScriptService", "Main": {"$path": "src/main.server.luau"}}}}"#;
+        std::fs::write(folder.join("default.project.json"), project).unwrap();
+        std::fs::write(folder.join("src/main.server.luau"), "print(1)").unwrap();
+        let engine = Engine::new(dir.path().join("data"), |_| {});
+        let lane = engine.add_lane("Lobby", "a1", &folder, SyncMode::Hangar).unwrap();
+        engine.serve(&lane).unwrap();
+        let file = match &engine.status(&lane).unwrap().place {
+            StudioPlace::Local { file } => file.clone(),
+            other => panic!("{other:?}"),
+        };
+        let fresh = engine.build_place(&lane, &dir.path().join("data/places").join(&file), "token").unwrap();
+        let mut state = engine.lock();
+        let target = state.targets.get_mut(&lane).unwrap();
+        (target.fresh, target.opened) = (fresh, Some(Opened { pid: None, hidden: true }));
+        drop(state);
+        (dir, engine, lane, file)
+    }
+
+    /// Edit the lane's script and refresh as the watcher would.
+    fn edit(engine: &Arc<Engine>, lane: &TargetId, source: &str) {
+        let folder = engine.status(lane).unwrap().folder;
+        let script = folder.join("src/main.server.luau");
+        std::fs::write(&script, source).unwrap();
+        let sync = engine.lock().targets[lane].hangar.clone().unwrap();
+        engine.on_files(lane, &sync, vec![std::path::absolute(script).unwrap()]);
+    }
+
+    fn synced(place_name: &str, revision: Option<u64>) -> Poll {
+        Poll { synced: revision, ..poll(0, Some(place_name), Context::Edit) }
+    }
+
+    #[test]
+    fn patches_queue_for_every_studio_until_each_applies_them() {
+        let (_dir, engine, lane, file) = hangar_lane();
+        assert!(_dir.path().join("game/sourcemap.json").is_file(), "the sourcemap is written");
+        // The Studio Hangar opened starts at its place file's revision: nothing to send.
+        engine.report_bridge(1, synced(&file, None), None);
+        assert_eq!(engine.sync_answer(1), None);
+        assert_eq!(engine.synced(&lane), Ok(true));
+
+        edit(&engine, &lane, "print(2)");
+        let (kind, patch) = engine.sync_answer(1).unwrap();
+        assert_eq!((kind, patch["revision"].as_u64()), ("sync", Some(1)));
+        assert_eq!(patch["updated"][0]["source"], "print(2)");
+        assert_eq!(engine.synced(&lane), Ok(false), "sent is not applied");
+        assert_eq!(engine.status(&lane).unwrap().sync.state, SyncState::Serving);
+
+        // Another Studio of the lane (a reloaded plugin) matches the tree first.
+        engine.report_bridge(2, synced(&file, Some(9)), None);
+        let (kind, tree) = engine.sync_answer(2).unwrap();
+        assert_eq!(kind, "hydrate");
+        assert_eq!(tree[0]["name"], "ServerScriptService");
+        assert_eq!(engine.sync_answer(2), None, "a hydrated Studio is at the tree's revision");
+
+        engine.report_bridge(1, synced(&file, Some(1)), None);
+        assert_eq!(engine.sync_answer(1), None);
+        assert_eq!(engine.synced(&lane), Ok(true));
+        assert_eq!(engine.status(&lane).unwrap().sync.state, SyncState::Connected);
+
+        // A patch the Studio failed to apply is reported, and the Studio matches the tree again.
+        edit(&engine, &lane, "print(3)");
+        assert_eq!(engine.sync_answer(1).unwrap().0, "sync");
+        let failed = Poll { sync_error: Some("Unknown instance id".into()), ..synced(&file, Some(1)) };
+        engine.report_bridge(1, failed, None);
+        let error = engine.synced(&lane).unwrap_err();
+        assert!(error.contains("could not apply revision 2: Unknown instance id"), "{error}");
+        assert_eq!(engine.sync_answer(1).unwrap().0, "hydrate");
+        // Its next change applies, which clears the error.
+        edit(&engine, &lane, "print(4)");
+        assert_eq!(engine.sync_answer(1).unwrap().0, "sync");
+        engine.report_bridge(1, synced(&file, Some(3)), None);
+        for revision in [2, 3] {
+            engine.report_bridge(2, synced(&file, Some(revision - 1).filter(|r| *r > 1)), None);
+            assert_eq!(engine.sync_answer(2).unwrap().1["revision"], revision, "it catches up one by one");
+        }
+        engine.report_bridge(2, synced(&file, Some(3)), None);
+        assert_eq!(engine.synced(&lane), Ok(true));
+    }
+
+    #[test]
+    fn the_barrier_waits_for_every_studio_and_names_why_one_cannot_sync() {
+        let (_dir, engine, lane, file) = hangar_lane();
+        engine.report_bridge(1, synced(&file, None), None);
+        assert_eq!(engine.sync_barrier(&lane, Duration::ZERO), Ok(()));
+
+        // An edit the watcher has not delivered yet: the barrier flushes it, then waits for Studio.
+        let folder = engine.status(&lane).unwrap().folder;
+        std::fs::write(folder.join("src/main.server.luau"), "print(2)").unwrap();
+        let error = engine.sync_barrier(&lane, Duration::from_millis(100)).unwrap_err();
+        assert!(error.contains("has not applied revision 1"), "{error}");
+        let studio = {
+            let engine = Arc::clone(&engine);
+            let file = file.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                engine.report_bridge(1, synced(&file, Some(1)), None);
+                engine.changed(&TargetId::lane("Lobby", "a1"));
+            })
+        };
+        assert_eq!(engine.sync_barrier(&lane, Duration::from_secs(5)), Ok(()));
+        studio.join().unwrap();
+
+        // A Studio whose bridge cannot sync fails at once, not after the timeout.
+        let old = Poll { status: Reported { bridge: Some(3), ..Reported::default() }, ..synced(&file, None) };
+        engine.report_bridge(2, old, None);
+        let started = Instant::now();
+        let error = engine.sync_barrier(&lane, Duration::from_secs(5)).unwrap_err();
+        assert!(error.contains("runs Hangar bridge 3"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
