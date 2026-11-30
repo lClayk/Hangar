@@ -304,11 +304,16 @@ fn place_files_carry_ids_and_server_storage_attributes() {
 }
 
 #[test]
-fn script_models_hold_one_script() {
-    let dom = common::read(&hangar_sync::script_model("Script", "HangarBridge", "print(1)"));
+fn script_models_hold_a_script_and_its_children() {
+    let model =
+        hangar_sync::script_model(("Script", "HangarBridge", "print(1)"), &[("ModuleScript", "Sync", "return {}")]);
+    let dom = common::read(&model);
     let script = dom.get_by_ref(dom.root().children()[0]).unwrap();
     assert_eq!((script.name.as_str(), script.class.as_str()), ("HangarBridge", "Script"));
     assert_eq!(script.properties.get(&"Source".into()), Some(&Variant::String("print(1)".into())));
+    let module = dom.get_by_ref(script.children()[0]).unwrap();
+    assert_eq!((module.name.as_str(), module.class.as_str()), ("Sync", "ModuleScript"));
+    assert_eq!(module.properties.get(&"Source".into()), Some(&Variant::String("return {}".into())));
 }
 
 #[test]

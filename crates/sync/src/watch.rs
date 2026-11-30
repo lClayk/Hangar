@@ -21,8 +21,8 @@ enum Message {
 }
 
 pub struct Watcher {
-    watcher: RecommendedWatcher,
-    watched: Vec<(PathBuf, RecursiveMode)>,
+    /// The OS watcher and what it watches; locked so `set_roots` works from the change callback.
+    watcher: Mutex<(RecommendedWatcher, Vec<(PathBuf, RecursiveMode)>)>,
     tx: Sender<Message>,
     ignored: Arc<Mutex<HashSet<PathBuf>>>,
 }
@@ -85,25 +85,27 @@ impl Watcher {
             })
             .map_err(|e| format!("Could not start the file watcher: {e}"))?;
 
-        let mut this = Watcher { watcher, watched: Vec::new(), tx, ignored };
+        let this = Watcher { watcher: Mutex::new((watcher, Vec::new())), tx, ignored };
         this.set_roots(roots)?;
         Ok(this)
     }
 
     /// Changes what is watched, for when a project's `$path`s change.
-    pub fn set_roots(&mut self, roots: Vec<PathBuf>) -> Result<(), String> {
+    pub fn set_roots(&self, roots: Vec<PathBuf>) -> Result<(), String> {
         let wanted = plan(&roots);
-        for (path, mode) in self.watched.clone() {
+        let mut guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+        let (watcher, watched) = &mut *guard;
+        for (path, mode) in watched.clone() {
             if !wanted.contains(&(path.clone(), mode)) {
-                let _ = self.watcher.unwatch(&path);
+                let _ = watcher.unwatch(&path);
             }
         }
         for (path, mode) in &wanted {
-            if !self.watched.contains(&(path.clone(), *mode)) {
-                self.watcher.watch(path, *mode).map_err(|e| format!("Could not watch {}: {e}", path.display()))?;
+            if !watched.contains(&(path.clone(), *mode)) {
+                watcher.watch(path, *mode).map_err(|e| format!("Could not watch {}: {e}", path.display()))?;
             }
         }
-        self.watched = wanted;
+        *watched = wanted;
         Ok(())
     }
 

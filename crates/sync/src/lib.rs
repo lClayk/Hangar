@@ -329,9 +329,18 @@ fn collect_reference_ids(node: &Node, ids: &mut HashMap<String, Vec<PathBuf>>) {
     node.children.iter().for_each(|c| collect_reference_ids(c, ids));
 }
 
-/// An rbxm holding one script, used to build Hangar's own plugin file.
-pub fn script_model(class: &str, name: &str, source: &str) -> Vec<u8> {
-    let mut node = Node::new(name, class);
-    node.props.insert("Source".into(), Variant::String(source.to_string()));
-    dom::model(&node, None, false).expect("a script always serializes")
+/// A script for [`script_model`]: its class, name and source.
+pub type Script<'a> = (&'a str, &'a str, &'a str);
+
+/// An rbxm holding one script with child scripts, used to build Hangar's own plugin file in
+/// process (the bridge Script and its Sync module).
+pub fn script_model(script: Script, children: &[Script]) -> Vec<u8> {
+    let node = |(class, name, source): Script| {
+        let mut node = Node::new(name, class);
+        node.props.insert("Source".into(), Variant::String(source.to_string()));
+        node
+    };
+    let mut root = node(script);
+    root.children = children.iter().map(|child| std::sync::Arc::new(node(*child))).collect();
+    dom::model(&root, None, true).expect("scripts always serialize")
 }
