@@ -576,7 +576,7 @@ pub fn tab_stop(el: Stateful<Div>) -> Stateful<Div> {
 }
 
 /// A square ghost button holding an icon of `icon_size` that brightens to `lit` on hover.
-fn ghost_icon(id: impl Into<ElementId>, name: &'static str, size: f32, icon_size: f32, lit: u32) -> Stateful<Div> {
+pub fn ghost_icon(id: impl Into<ElementId>, name: &'static str, size: f32, icon_size: f32, lit: u32) -> Stateful<Div> {
     let (el, level) = hot(div().id(id));
     el.size(px(size))
         .flex()

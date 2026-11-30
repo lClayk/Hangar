@@ -10,7 +10,7 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{AgentId, Command, RulePreset, Studio};
+use hangar_core::{AgentId, Command, PlaceFlag, RulePreset, Studio};
 
 use crate::theme::rgb;
 use crate::theme::*;
@@ -30,7 +30,7 @@ pub enum MenuKind {
     Key(usize),
     /// The Rules page's Presets.
     RulePresets,
-    /// What can be done with place `index`: its More, or right-click on its row.
+    /// What can be done with place `index`, and its switches: its More, or right-click on its row.
     Place(usize),
     /// The roles skill `index` can be given to, and New role.
     SkillRole(usize),
@@ -82,8 +82,11 @@ pub enum MenuAction {
     /// Starts or stops place `index`'s sync.
     SyncPlace(usize, bool),
     EditPlace(usize),
-    ImportPlace,
+    /// Flips one of place `.0`'s switches.
+    PlaceFlag(usize, PlaceFlag),
     OpenPlaceFolder(usize),
+    /// Opens place `index`'s journal: copies of the files two-way sync overwrote or deleted.
+    OpenJournal(usize),
     RemovePlace(usize),
     /// Gives skill `.0` to the game's role number `.1` (see `Workspace::roles`).
     PickRole(usize, usize),
@@ -252,8 +255,29 @@ impl Hangar {
                     rows.push(item(Lead::Icon(glyph), label, MenuAction::SyncPlace(index, !on)));
                 }
                 rows.push(item(Lead::Icon("pencil"), "Edit", MenuAction::EditPlace(index)));
-                rows.push(item(Lead::Icon("arrow-down"), "Import place", MenuAction::ImportPlace));
                 rows.push(item(Lead::Icon("folder"), "Open folder", MenuAction::OpenPlaceFolder(index)));
+                // Hangar sync's switches, checked while on; the place's card tags what they change.
+                if place.mode == hangar_core::SyncMode::Hangar {
+                    rows.push(Row::Rule);
+                    for (flag, glyph, label) in [
+                        (PlaceFlag::TwoWay, "refresh", "Two-way sync"),
+                        (PlaceFlag::Protected, "lock", "Protected"),
+                        (PlaceFlag::PlaytestSync, "window", "Playtest sync"),
+                    ] {
+                        rows.push(Row::Item {
+                            lead: Lead::Icon(glyph),
+                            label: label.into(),
+                            keys: None,
+                            danger: false,
+                            checked: place.flag(flag),
+                            badge: 0,
+                            action: MenuAction::PlaceFlag(index, flag),
+                        });
+                    }
+                    if place.sync.journal.is_some() {
+                        rows.push(item(Lead::Icon("file"), "Open journal folder", MenuAction::OpenJournal(index)));
+                    }
+                }
                 rows.push(Row::Rule);
                 rows.push(danger("trash", "Remove", MenuAction::RemovePlace(index)));
                 rows
@@ -361,8 +385,18 @@ impl Hangar {
             MenuAction::RemoveKey(key) => self.confirm(crate::forms::Confirm::RemoveKey(key), window, cx),
             MenuAction::SyncPlace(place, on) => self.run(Command::Sync { workspace: self.workspace_id(), place, on }),
             MenuAction::EditPlace(place) => self.open_place(Some(place), window, cx),
-            MenuAction::ImportPlace => self.open_import(window, cx),
+            MenuAction::PlaceFlag(place, flag) => {
+                if let Some(on) = self.workspace().places.get(place).map(|p| p.flag(flag)) {
+                    self.run(Command::SetPlaceFlag { workspace: self.workspace_id(), place, flag, on: !on });
+                }
+            }
             MenuAction::OpenPlaceFolder(place) => self.open_place_folder(place, cx),
+            MenuAction::OpenJournal(place) => {
+                if let Some(journal) = self.workspace().places.get(place).and_then(|p| p.sync.journal.clone()) {
+                    let _ = std::fs::create_dir_all(&journal);
+                    cx.open_with_system(&journal);
+                }
+            }
             MenuAction::RemovePlace(place) => self.remove_place(place, window, cx),
             MenuAction::PickRole(skill, role) => {
                 if let Some(role) = self.workspace().roles().into_iter().nth(role) {

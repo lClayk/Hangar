@@ -1,6 +1,7 @@
-//! The Places page: each place's sync, switches and disagreements, with the lanes agents work in
-//! (their Studios) as sub-rows, and which Studio tools agents get. Also the sync diagnostics sheet
-//! a sync status opens.
+//! The Places page: each place's sync, tags for what its switches change, and its
+//! disagreements, with the lanes agents work in (their Studios) as sub-rows. The switches
+//! themselves are in the place's menu (`menu.rs`). Also the sync diagnostics sheet a sync status
+//! opens.
 
 use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path, PathBuf};
 
@@ -113,7 +114,9 @@ pub fn render(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     page(top, body("places").child(list))
 }
 
-/// A place as one card: its row, its switches and what needs the user, then its lanes.
+/// A place as one card: its row, what needs the user, then its lanes. Its switches (two-way,
+/// protected, playtest sync) live in its menu; the row tags what they change:
+/// Protected, One-way, Playtest sync.
 fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
     let game = workspace.folder.as_deref();
@@ -121,11 +124,14 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
     let hangar = place.mode == SyncMode::Hangar;
     let serving = sync.state != SyncState::Off;
     let protects = hangar && workspace.protects(place);
+    let only_files = hangar && !place.flag(PlaceFlag::TwoWay);
+    let playtest = hangar && place.flag(PlaceFlag::PlaytestSync);
+    let menu_open = view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Place(index));
 
     let switch_button = (place.mode != SyncMode::None).then(|| {
         button(
             eid("sync", index),
-            if serving { "Stop" } else { "Start" },
+            if serving { "Stop sync" } else { "Start sync" },
             Tone::Secondary,
             Some(if serving { "stop" } else { "play" }),
         )
@@ -158,7 +164,25 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
                         .gap(px(8.))
                         .child(row_title(place.name.clone()).text_color(rgb(c().title)))
                         .child(tag(place.mode.label()))
-                        .when(protects, |d| d.child(badge("lock", "Protected: files don't reach this Studio")))
+                        .when(protects, |d| {
+                            d.child(badge("lock", "Protected").id(eid("place-protected", index)).tooltip(tip(
+                                "Files never reach the Studio of the live place; its edits still come back",
+                            )))
+                        })
+                        .when(only_files, |d| {
+                            d.child(
+                                tag("One-way")
+                                    .id(eid("place-one-way", index))
+                                    .tooltip(tip("Edits made in Studio are not written to the files")),
+                            )
+                        })
+                        .when(playtest, |d| {
+                            d.child(
+                                tag("Playtest sync")
+                                    .id(eid("place-playtest", index))
+                                    .tooltip(tip("File edits also reach a running playtest's server")),
+                            )
+                        })
                         .when_some(sync.locked_by.clone(), |d, user| {
                             d.child(badge("user", format!("Synced by {user}")))
                         }),
@@ -175,16 +199,16 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
                 ),
         )
         .children(switch_button)
-        .child(icon_button(eid("place-more", index), "dots", "More").on_click(cx.listener(
-            move |this, e: &ClickEvent, _, cx| {
-                this.open_menu(MenuKind::Place(index), e.position(), Anchor::TopRight, cx)
-            },
-        )));
+        .child(
+            ghost_icon(eid("place-more", index), "dots", 26., 14., c().title)
+                // While its menu is open, the tooltip would sit on top of it.
+                .when(menu_open, |d| d.bg(rgba(c().lift_hover)))
+                .when(!menu_open, |d| d.tooltip(tip("More")))
+                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                    this.open_menu(MenuKind::Place(index), e.position(), Anchor::TopRight, cx)
+                })),
+        );
     let mut rows = vec![head.into_any_element()];
-
-    if hangar {
-        rows.push(switches(view, index, place, cx).into_any_element());
-    }
     if let Some(problem) = problem(sync) {
         rows.push(note("status-x", c().red, problem).into_any_element());
     }
@@ -273,54 +297,6 @@ fn one_way(view: &Hangar, id: ElementId, cx: &mut Context<Hangar>) -> Div {
         "This Studio's bridge is too old to send edits back. Update it, then restart Studio.",
     )
     .child(button)
-}
-
-/// A place's switches: two-way sync, protected and playtest sync, and its journal folder.
-fn switches(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hangar>) -> Div {
-    let flag = |flag: PlaceFlag, label: &'static str, hint: &'static str, cx: &mut Context<Hangar>| {
-        let on = place.flag(flag);
-        let key: SharedString = format!("place-{index}-{flag:?}").into();
-        let slide = (view.flipped.as_ref() == Some(&key)).then(|| ElementId::Name(format!("{key}-{on}").into()));
-        div()
-            .id(ElementId::Name(key.clone()))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .cursor_pointer()
-            .tooltip(tip(hint))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.flipped = Some(key.clone());
-                this.run(Command::SetPlaceFlag { workspace: this.workspace_id(), place: index, flag, on: !on });
-                cx.notify();
-            }))
-            .child(switch(on, slide))
-            .child(meta(label).font_weight(FontWeight::MEDIUM).text_color(rgb(c().text)))
-    };
-    let journal = place.sync.journal.clone();
-    card_row()
-        .min_h(px(44.))
-        .py(px(8.))
-        .gap(px(24.))
-        .child(flag(PlaceFlag::TwoWay, "Two-way", "Edits made in Studio are written to the files", cx))
-        .child(flag(
-            PlaceFlag::Protected,
-            "Protected",
-            "Files never reach the Studio of the live place; Studio's edits still come back",
-            cx,
-        ))
-        .child(flag(PlaceFlag::PlaytestSync, "Playtest sync", "File edits also reach a running playtest's server", cx))
-        .child(div().flex_1())
-        .when_some(journal, |d, journal| {
-            d.child(
-                link(eid("journal", index), "Open journal folder")
-                    .text_size(TEXT_SM)
-                    .tooltip(tip("Copies of the files two-way sync overwrote or deleted"))
-                    .on_click(move |_, _, cx| {
-                        let _ = std::fs::create_dir_all(&journal);
-                        cx.open_with_system(&journal);
-                    }),
-            )
-        })
 }
 
 /// Where a place's or lane's Studio and files disagree: one line on what waits, Keep files and
