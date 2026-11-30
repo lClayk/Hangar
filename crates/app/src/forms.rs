@@ -16,7 +16,7 @@ use crate::hub::KeyCheck;
 use crate::ipc::ToHost;
 use crate::theme::*;
 use crate::ui::*;
-use crate::view::{Hangar, Page, Section, eid};
+use crate::view::{Hangar, Page, Section, SkillSave, eid};
 
 pub enum Overlay {
     Key(KeyForm),
@@ -47,6 +47,8 @@ pub struct KeyForm {
     reach: Vec<u64>,
     scopes: Vec<hangar_core::Scope>,
     check: Check,
+    /// Counts changes to `check`, so the secret field's status icon fades in once per change.
+    check_seq: usize,
     /// The check whose answer the form waits for; 0 for none.
     check_id: u64,
     /// The pending check; a new secret replaces it, which cancels it.
@@ -61,6 +63,15 @@ enum Check {
     Checking,
     Checked,
     Failed(String),
+}
+
+impl KeyForm {
+    fn set_check(&mut self, check: Check) {
+        if self.check != check {
+            self.check = check;
+            self.check_seq += 1;
+        }
+    }
 }
 
 /// Adds a game, or edits game `index`.
@@ -221,13 +232,13 @@ fn on_secret(
     let secret = state.read(cx).value().trim().to_string();
     let Some(Overlay::Key(form)) = &mut this.overlay else { return };
     if secret.len() < MIN_SECRET {
-        form.check = Check::Idle;
+        form.set_check(Check::Idle);
         form.check_id = 0;
         form.check_task = None;
         cx.notify();
         return;
     }
-    form.check = Check::Checking;
+    form.set_check(Check::Checking);
     // The host asks Roblox; its answer comes back as `key_checked`.
     form.check_task = Some(cx.spawn_in(window, async move |this, cx| {
         cx.background_executor().timer(SETTLE).await;
@@ -296,12 +307,55 @@ impl Hangar {
             reach,
             scopes,
             check: Check::Idle,
+            check_seq: 0,
             check_id: 0,
             check_task: None,
             _secret_changes: secret_changes,
         };
         let focus = form.name.focus_handle(cx);
         self.show(Overlay::Key(form), Some(focus), window, cx);
+    }
+
+    /// Opens key `index` for a new secret, the field focused: for a key about to expire.
+    pub fn rotate_key(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_key(Some(index), window, cx);
+        if let Some(Overlay::Key(form)) = &self.overlay {
+            let secret = form.secret.focus_handle(cx);
+            window.focus(&secret, cx);
+        }
+    }
+
+    /// Asks the host to check key `index`'s stored secret with Roblox again; the answer comes
+    /// back as `key_rechecked`. The secret itself never reaches the window.
+    pub fn recheck_key(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(key) = self.account.keys.get(index).map(|k| k.id.clone()) else { return };
+        if self.rechecking.insert(key.clone()) {
+            self.link.send(&ToHost::RecheckKey { key });
+        }
+        cx.notify();
+    }
+
+    /// Takes what Roblox now says about a stored key: its reach, scopes and expiry, keeping the
+    /// name the user gave it. A failure goes to the banner.
+    pub fn key_rechecked(&mut self, id: String, info: Result<KeyCheck, String>, cx: &mut Context<Self>) {
+        self.rechecking.remove(&id);
+        let Some(key) = self.account.keys.iter().find(|k| k.id == id).cloned() else { return };
+        match info {
+            Ok(info) => {
+                let all = self.account.workspaces.iter().flat_map(|w| w.experiences.iter().map(|e| e.universe_id));
+                let universes = info.reach.unwrap_or_else(|| all.collect());
+                let key = Key { user: info.user, universes, scopes: info.scopes, expires: info.expires, ..key };
+                let name = key.name.clone();
+                self.run(Command::SaveKey { key, secret: None });
+                if info.expired {
+                    self.show_notice(format!("Roblox says {name} has expired. Rotate it under Keys."));
+                } else {
+                    self.toast(format!("{name} checked with Roblox"), cx);
+                }
+            }
+            Err(error) => self.show_notice(format!("Could not check {} with Roblox: {error}", key.name)),
+        }
+        cx.notify();
     }
 
     pub fn open_workspace(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -559,7 +613,7 @@ impl Hangar {
         let info = match info {
             Ok(info) => info,
             Err(error) => {
-                form.check = Check::Failed(error);
+                form.set_check(Check::Failed(error));
                 cx.notify();
                 return;
             }
@@ -579,8 +633,11 @@ impl Hangar {
         set(&form.expires, form.expires_was.clone(), window, cx);
         form.reach = info.reach.unwrap_or(all);
         form.scopes = info.scopes;
-        form.check =
-            if info.expired { Check::Failed("Roblox says this key has expired".into()) } else { Check::Checked };
+        form.set_check(if info.expired {
+            Check::Failed("Roblox says this key has expired".into())
+        } else {
+            Check::Checked
+        });
         cx.notify();
     }
 
@@ -750,6 +807,7 @@ impl Hangar {
             return;
         }
         self.flush_skill();
+        self.skill_save = None;
         let skill = &self.workspace().skills[index];
         let new = skill.file.is_empty();
         let (name, summary, body) = (skill.name.clone(), skill.summary.clone(), skill.body.clone());
@@ -800,6 +858,14 @@ impl Hangar {
         Some(index)
     }
 
+    /// Puts `role` in the open skill's Role field, making it a role skill: a role chip's click.
+    pub fn pick_role(&mut self, index: usize, role: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.skill_editor {
+            editor.role.update(cx, |state, cx| state.set_value(role, window, cx));
+        }
+        self.set_skill_kind(index, false, cx);
+    }
+
     /// Copies the skill page's fields into the skill, and writes its file once edits settle.
     fn save_skill(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = &self.skill_editor else { return };
@@ -832,10 +898,22 @@ impl Hangar {
 
     /// Writes the open skill's file `SETTLE` after the last call; each call restarts the wait.
     fn write_skill_soon(&mut self, cx: &mut Context<Self>) {
+        self.set_skill_save(SkillSave::Pending);
         self.skill_write = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
-            this.update(cx, |this, _| this.flush_skill()).ok();
+            this.update(cx, |this, cx| {
+                this.flush_skill();
+                cx.notify();
+            })
+            .ok();
         }));
+    }
+
+    fn set_skill_save(&mut self, save: SkillSave) {
+        if self.skill_save.as_ref().map(|(s, _)| s) != Some(&save) {
+            self.skill_save_seq += 1;
+            self.skill_save = Some((save, self.skill_save_seq));
+        }
     }
 
     /// Writes the open skill's file now if an edit is waiting: before the page, workspace or
@@ -846,11 +924,14 @@ impl Hangar {
         }
         let Some(index) = self.skill_editor.as_ref().map(|editor| editor.index) else { return };
         let workspace = &mut self.account.workspaces[self.current];
-        if let (Some(folder), Some(skill)) = (&workspace.folder, workspace.skills.get_mut(index))
-            && let Err(error) = skills::save(folder, skill)
-        {
-            let message = format!("Could not write skill {}: {error}", skill.name);
-            self.show_notice(message);
+        let (Some(folder), Some(skill)) = (&workspace.folder, workspace.skills.get_mut(index)) else { return };
+        match skills::save(folder, skill) {
+            Ok(()) => self.set_skill_save(SkillSave::Saved),
+            Err(error) => {
+                let message = format!("Could not write skill {}: {error}", skill.name);
+                self.set_skill_save(SkillSave::Failed(error.to_string()));
+                self.show_notice(message);
+            }
         }
     }
 
@@ -1099,17 +1180,15 @@ impl Hangar {
             .flex_col()
             .gap(px(14.))
             .child(labeled("Name", field(&form.name)))
-            .child(labeled("Secret", field(&form.secret)).when_some(
+            .child(labeled("Secret", field(&form.secret).suffix(check_icon(&form.check, form.check_seq))).when_some(
                 match &form.check {
-                    Check::Idle => None,
-                    Check::Checking => Some(muted("Checking with Roblox")),
-                    Check::Checked => Some(muted("Filled in from Roblox")),
-                    Check::Failed(problem) => Some(div().text_color(rgb(c().red)).child(format!(
+                    Check::Failed(problem) => Some(format!(
                         "Could not check the key: {}. Fill in the rest yourself.",
                         problem.trim_end_matches('.')
-                    ))),
+                    )),
+                    _ => None,
                 },
-                |d, note| d.child(note.text_size(TEXT_SM)),
+                |d, problem| d.child(div().text_size(TEXT_SM).text_color(rgb(c().red)).child(problem)),
             ))
             .child(
                 div()
@@ -1170,10 +1249,10 @@ impl Hangar {
         div()
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .child(labeled("Title", field(&form.title)))
-            .child(labeled("Goal", text_area(&form.goal, 110.)))
-            .child(labeled(
+            .gap(px(10.))
+            .child(beside("Title", field(&form.title)))
+            .child(beside("Goal", text_area(&form.goal, px(110.))))
+            .child(beside(
                 "Place",
                 if workspace.places.is_empty() {
                     muted("No places yet.").into_any_element()
@@ -1181,7 +1260,7 @@ impl Hangar {
                     div().flex().child(places).into_any_element()
                 },
             ))
-            .child(labeled("Role", div().flex().child(roles)))
+            .child(beside("Role", div().flex().child(roles)))
     }
 
     fn confirm_text(&self, confirm: Confirm) -> (&'static str, String, &'static str) {
@@ -1342,6 +1421,28 @@ impl Hangar {
             .child(list);
         self.floating(560., panel, cx)
     }
+}
+
+/// A dialog row with its label on the left, for short forms like the task dialog.
+fn beside(label: &'static str, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(12.))
+        .child(meta(label).w(px(56.)).flex_shrink_0().pt(px(6.)))
+        .child(div().flex_1().min_w_0().child(control))
+}
+
+/// The key secret field's status: a dashed ring while Roblox checks it, a green check once it
+/// did, a red x when it could not; each fades in when it changes.
+fn check_icon(check: &Check, seq: usize) -> AnyElement {
+    let (name, color) = match check {
+        Check::Idle => return div().into_any_element(),
+        Check::Checking => ("status-queued", c().faint),
+        Check::Checked => ("check", c().green),
+        Check::Failed(_) => ("x", c().red),
+    };
+    icon(name, 14., color).with_animation(eid("key-check", seq), ease(160), |el, t| el.opacity(t)).into_any_element()
 }
 
 /// A picked folder, or `empty` when there is none, with a Choose button that picks one for `target`.

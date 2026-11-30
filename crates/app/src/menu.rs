@@ -9,7 +9,7 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::Command;
+use hangar_core::{Command, RulePreset};
 
 use crate::theme::*;
 use crate::ui::*;
@@ -22,13 +22,18 @@ pub enum MenuKind {
     Account,
     /// The agent page's More menu, for agent `index`.
     Agent(usize),
+    /// Right-click on key `index` on the Keys page.
+    Key(usize),
+    /// The Rules page's Presets.
+    RulePresets,
 }
 
 impl MenuKind {
     fn width(self) -> f32 {
         match self {
             MenuKind::Account => 250.,
-            MenuKind::Agent(_) => 210.,
+            MenuKind::Agent(_) | MenuKind::RulePresets => 210.,
+            MenuKind::Key(_) => 190.,
         }
     }
 }
@@ -56,6 +61,10 @@ pub enum MenuAction {
     CopyGoal(usize),
     RevokeAllows(usize),
     RemoveAgent(usize),
+    EditKey(usize),
+    RecheckKey(usize),
+    RemoveKey(usize),
+    RulePreset(RulePreset),
 }
 
 /// What leads a menu item.
@@ -158,6 +167,23 @@ impl Hangar {
                 }
                 rows
             }
+            MenuKind::Key(key) => vec![
+                item(Lead::Icon("pencil"), "Edit", MenuAction::EditKey(key)),
+                item(Lead::Icon("refresh"), "Re-check with Roblox", MenuAction::RecheckKey(key)),
+                Row::Rule,
+                Row::Item {
+                    lead: Lead::Icon("trash"),
+                    label: "Remove".into(),
+                    keys: None,
+                    danger: true,
+                    checked: false,
+                    action: MenuAction::RemoveKey(key),
+                },
+            ],
+            MenuKind::RulePresets => RulePreset::ALL
+                .into_iter()
+                .map(|preset| item(Lead::Icon("shield"), preset.label(), MenuAction::RulePreset(preset)))
+                .collect(),
         }
     }
 
@@ -218,6 +244,13 @@ impl Hangar {
                 }
             }
             MenuAction::RemoveAgent(agent) => self.confirm(crate::forms::Confirm::RemoveAgent(agent), window, cx),
+            MenuAction::EditKey(key) => self.open_key(Some(key), window, cx),
+            MenuAction::RecheckKey(key) => self.recheck_key(key, cx),
+            MenuAction::RemoveKey(key) => self.confirm(crate::forms::Confirm::RemoveKey(key), window, cx),
+            MenuAction::RulePreset(preset) => {
+                self.run(Command::SetRules { workspace: self.workspace_id(), preset });
+                self.toast(format!("Rules set to {}", preset.label().to_lowercase()), cx);
+            }
         }
         cx.notify();
     }
