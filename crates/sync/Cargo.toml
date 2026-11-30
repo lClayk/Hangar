@@ -3,7 +3,7 @@ name = "hangar-sync"
 description = "Hangar's sync engine: loads Rojo projects into an instance tree, diffs it into patches, builds place and model files and sourcemaps"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 rust-version.workspace = true
 
 [dependencies]

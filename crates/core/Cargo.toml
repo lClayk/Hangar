@@ -3,7 +3,7 @@ name = "hangar-core"
 description = "Hangar's model: workspaces, agents, places, keys and the rules that gate what agents may do"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 rust-version.workspace = true
 
 [dependencies]

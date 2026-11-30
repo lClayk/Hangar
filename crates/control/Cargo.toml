@@ -3,7 +3,7 @@ name = "hangar-control"
 description = "The control API between Hangar's host and HangarMCP: protocol types, the host's server, and the client"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 rust-version.workspace = true
 
 [features]

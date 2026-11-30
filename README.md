@@ -56,3 +56,7 @@ Everything lives in `%LOCALAPPDATA%\Hangar`, or `HANGAR_DATA_DIR` when set:
 - `crates/sync` - Hangar sync: loads a Rojo project into an instance tree, turns file changes into patches, builds place and model files and the sourcemap. See `docs/sync.md`.
 - `crates/places` - sync for places and lanes (Hangar's own, or a tool's server), lanes and their changed files, hidden Studio windows and the Studio bridge.
 - `patches/` - GPUI's Windows backend with an idle fix, shared with Rojo Manager.
+
+## License
+
+Source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE), with one addition: you may use Hangar for anything, including making games you sell. You may change it for your own use. You may not sell it, distribute it for a fee or as part of a commercial product, or use it to build a competing product.
