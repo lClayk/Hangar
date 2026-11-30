@@ -283,7 +283,10 @@ impl Hangar {
         let ctrl_shift = ctrl && keys.modifiers.shift;
         let menu = self.menu.is_some() && self.overlay.is_none();
         // Single keys, while nothing floats over the page and no field has the caret.
-        let plain = free && self.menu.is_none() && !ctrl && !keys.modifiers.alt && !self.typing(window, cx);
+        // [, ] and ? take AltGr or Shift on some layouts, so those keys count with any modifier.
+        let unmodified = !ctrl && !keys.modifiers.alt;
+        let bare = free && self.menu.is_none() && !self.typing(window, cx);
+        let plain = bare && unmodified;
         if plain && std::mem::take(&mut self.chord) {
             if let Some(page) = chord_page(&keys.key) {
                 self.go(page, cx);
@@ -316,14 +319,14 @@ impl Hangar {
             "d" if free && ctrl_shift => self.decide_top(Decision::Deny, cx),
             "up" if free && keys.modifiers.alt => self.step_agent(-1, cx),
             "down" if free && keys.modifiers.alt => self.step_agent(1, cx),
-            _ if plain && question => self.open_shortcuts(window, cx),
+            _ if bare && question => self.open_shortcuts(window, cx),
             "g" if plain && !keys.modifiers.shift => {
                 self.chord = true;
                 cx.notify();
             }
             "c" if plain && !keys.modifiers.shift => self.open_task(window, cx),
-            "[" if plain => self.step_agent(-1, cx),
-            "]" if plain => self.step_agent(1, cx),
+            "[" if bare => self.step_agent(-1, cx),
+            "]" if bare => self.step_agent(1, cx),
             "j" if plain && self.page == Page::Inbox => self.step_inbox(1, cx),
             "k" if plain && self.page == Page::Inbox => self.step_inbox(-1, cx),
             _ => return,

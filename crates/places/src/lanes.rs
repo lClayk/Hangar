@@ -51,6 +51,8 @@ pub fn file_diff(folder: &Path, file: &str) -> Result<String, String> {
     if Path::new(file).components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
         return Err(format!("{file} is not a path inside the working copy."));
     }
+    // Outside a repository, git diff compares files instead and says something confusing.
+    git(folder, &["rev-parse", "--git-dir"]).map_err(|_| format!("{} is not a git repository.", folder.display()))?;
     let diff = git(folder, &["diff", "HEAD", "--", file])?;
     if !diff.is_empty() || git(folder, &["ls-files", "--others", "--exclude-standard", "--", file])?.is_empty() {
         return Ok(diff);

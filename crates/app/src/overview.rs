@@ -296,7 +296,8 @@ pub fn entries(events: &[Event]) -> Vec<Range<usize>> {
 }
 
 /// A row with a 14px icon in its left column, then `content`, then its time right-aligned in an
-/// 80px column; Activity puts the agent before it all. The icon sits on the panel so a timeline's
+/// 80px column (left out without `at`, for a card that shows its own); Activity puts the agent
+/// before it all. The icon sits on the panel so a timeline's
 /// rail runs behind it.
 pub fn event_row(icon_name: &'static str, color: u32, content: impl IntoElement, at: Option<String>) -> Div {
     div()
@@ -307,12 +308,9 @@ pub fn event_row(icon_name: &'static str, color: u32, content: impl IntoElement,
         .text_color(rgb(c().muted))
         .child(div().flex_shrink_0().mt(px(5.)).py(px(3.)).bg(rgb(c().panel)).child(icon(icon_name, 14., color)))
         .child(div().flex_1().min_w_0().py(px(6.)).child(content))
-        .child(time_column(at))
-}
-
-/// The right-aligned time column of an event row.
-pub fn time_column(at: Option<String>) -> Div {
-    div().w(px(80.)).flex_shrink_0().flex().justify_end().pt(px(7.)).children(at.map(time))
+        .when_some(at, |d, at| {
+            d.child(div().w(px(80.)).flex_shrink_0().flex().justify_end().pt(px(7.)).child(time(at)))
+        })
 }
 
 /// The approvals the Inbox lists, as (game, agent, event): this game's, or with its All games
@@ -432,6 +430,9 @@ pub fn approval_card(
             .child(div().flex_1())
             .child(
                 link(eid("approval-rule", key), rule)
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .truncate()
                     .text_size(TEXT_SM)
                     .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Rules, cx))),
             )
@@ -720,9 +721,9 @@ fn agent_row(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
         .into_any_element()
 }
 
-/// The game at a glance, beside the lists: its experiences with the key Hangar picks for each,
-/// its places and their sync, and the keys it uses.
-fn glance(view: &Hangar, steps: [(Step, bool); 5], now: SystemTime, cx: &mut Context<Hangar>) -> Div {
+/// The game at a glance, beside the lists: the setup `steps` as chips when given, its experiences
+/// with the key Hangar picks for each, its places and their sync, and the keys it uses.
+fn glance(view: &Hangar, steps: Option<[(Step, bool); 5]>, now: SystemTime, cx: &mut Context<Hangar>) -> Div {
     let w = view.workspace();
     let row = |id: ElementId| {
         div()
@@ -789,9 +790,8 @@ fn glance(view: &Hangar, steps: [(Step, bool); 5], now: SystemTime, cx: &mut Con
     div()
         .flex()
         .flex_col()
-        .child(heading("Setup").mt_0())
-        .child(chips(steps, cx))
-        .child(heading("Experiences"))
+        .when_some(steps, |d, steps| d.child(heading("Setup").mt_0()).child(chips(steps, cx)))
+        .child(heading("Experiences").when(steps.is_none(), |d| d.mt_0()))
         .children(experiences)
         .child(heading("Places"))
         .when(w.places.is_empty(), |d| d.child(meta("None yet").text_color(rgb(c().faint))))
@@ -816,7 +816,8 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
         order.into_iter().partition(|&i| !finished(workspace.agents[i].status()));
     let mut rows: Vec<AnyElement> = active.iter().map(|&i| agent_row(view, i, now, cx)).collect();
     if !done.is_empty() {
-        let open = view.show_finished;
+        // With nothing going, the finished ones are all there is to show.
+        let open = view.show_finished || active.is_empty();
         rows.push(
             card_row()
                 .id("overview-finished")
@@ -860,7 +861,8 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
         } else {
             card(rows)
         });
-    let side = glance(view, steps, now, cx);
+    // The chips stand in for the checklist while it is put away or done.
+    let side = glance(view, (!show_list).then_some(steps), now, cx);
     let wide = view.width >= px(WIDE);
     let page = if wide {
         div()
@@ -1013,6 +1015,7 @@ fn activity_row(
         .w(px(170.))
         .flex_shrink_0()
         .h(px(30.))
+        .mt(px(2.))
         .cursor_pointer()
         .text_size(TEXT_SM)
         .font_weight(FontWeight::MEDIUM)

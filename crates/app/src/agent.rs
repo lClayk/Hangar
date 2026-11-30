@@ -692,6 +692,7 @@ pub fn diff_sheet(sheet: &DiffSheet, cx: &mut Context<Hangar>) -> Div {
             div()
                 .id("diff-body")
                 .max_h(px(520.))
+                .pb(px(8.))
                 .overflow_y_scroll()
                 .border_t_1()
                 .border_color(rgb(c().border_2))
