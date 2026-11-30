@@ -139,11 +139,8 @@ mod tests {
     fn a_studio_place_becomes_a_project_that_loads_back_the_same() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("MyGame");
-        let shared = InstanceBuilder::new("Folder").with_name("Shared").with_child(script(
-            "ModuleScript",
-            "Util",
-            "return 1",
-        ));
+        let shared =
+            InstanceBuilder::new("Folder").with_name("Shared").with_child(script("ModuleScript", "Util", "return 1"));
         let roots = vec![
             ImportRoot {
                 path: vec!["ReplicatedStorage".into()],

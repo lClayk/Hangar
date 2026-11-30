@@ -369,27 +369,27 @@ impl Tree {
     /// model file's root, not everything inside it. A directory with an init file counts as that
     /// file's.
     pub fn made_from(&self, path: &Path) -> Vec<Id> {
-        fn walk(tree: &Tree, node: &Node, id: &str, path: &Path, out: &mut Vec<Id>) {
+        fn walk(node: &Node, id: &str, path: &Path, out: &mut Vec<Id>) {
             let owner = node.owner.as_deref();
-            let init_of = owner.filter(|o| o.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                snapshot::INIT_FILES.contains(&n)
-            }));
+            let init_of = owner
+                .filter(|o| o.file_name().and_then(|n| n.to_str()).is_some_and(|n| snapshot::INIT_FILES.contains(&n)));
             if owner == Some(path) || init_of.and_then(Path::parent) == Some(path) {
                 out.push(id.to_string());
                 return;
             }
             for (child, child_id) in node.children.iter().zip(diff::child_ids(id, &node.children)) {
-                walk(tree, child, &child_id, path, out);
+                walk(child, &child_id, path, out);
             }
         }
         let mut out = Vec::new();
-        walk(self, &self.root, diff::ROOT_ID, &normalize(path), &mut out);
+        walk(&self.root, diff::ROOT_ID, &normalize(path), &mut out);
         out
     }
 
     /// A node's path in the place, names joined by `/` from below the root:
     /// "ReplicatedStorage/Shared/Util".
     pub fn instance_path(&self, id: &str) -> Option<String> {
+        self.entry(id)?;
         let mut names = Vec::new();
         let mut current = id;
         while let Some(parent) = self.parent_id(current) {

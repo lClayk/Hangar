@@ -4,7 +4,8 @@
 
 use rbx_dom_weak::types::{
     Attributes, BinaryString, CFrame, Color3, Color3uint8, Content, ContentId, Enum, Font, FontStyle, FontWeight,
-    MaterialColors, Matrix3, NumberRange, Rect, Tags, UDim, UDim2, Variant, VariantType, Vector2, Vector2int16, Vector3, Vector3int16,
+    MaterialColors, Matrix3, NumberRange, Rect, Tags, UDim, UDim2, Variant, VariantType, Vector2, Vector2int16,
+    Vector3, Vector3int16,
 };
 use rbx_reflection::DataType;
 use serde_json::Value;
