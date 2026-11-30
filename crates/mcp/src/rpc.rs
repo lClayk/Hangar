@@ -18,8 +18,9 @@ const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const INSTRUCTIONS: &str = "Hangar runs this Roblox game for the user: its places, Studio, Open Cloud access and \
 skills. You work on one task in one lane while the user watches and approves in Hangar.
 - First take a task: claim one the user queued (task action=claim), or start your own (task action=start).
-- lane open gives you your lane of a place: its folder in your working copy, synced by Rojo into a Studio of its \
-own, where the Studio tools work.
+- lane open gives you your lane of a place: its folder in your working copy, synced into a Studio of its own, \
+where the Studio tools work. Edit the files: Hangar syncs each save to Studio, and run_luau and playtest wait until \
+Studio has your latest edits. sync status shows what synced and which files failed to load.
 - cloud reaches the game's live or test experience. Its rules may make an action wait for the user; while it \
 says waiting, call wait with its approval. Hangar holds the keys; never ask for one.
 - skill reads a skill by name. Read the ones that fit your task first.
@@ -235,7 +236,7 @@ mod tests {
 
         let names: Vec<&str> =
             replies["2"]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        let expected = ["task", "places", "lane", "cloud", "wait", "skill", "end", "robloxstudio_echo"];
+        let expected = ["task", "places", "lane", "sync", "cloud", "wait", "skill", "end", "robloxstudio_echo"];
         assert_eq!(names, expected); // Hangar's Studio tools give way to the outside MCP's
 
         assert!(text(&replies["3"]).contains(r#""title":"Fix the shop""#));

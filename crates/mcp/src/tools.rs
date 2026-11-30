@@ -3,7 +3,7 @@
 
 use hangar_control::{
     ActionReply, ActionRequest, Call, ClaimTask, EndReason, GetSkill, LaneCall, ListPlaces, ListSkills, ListTasks,
-    Playtest, ReadOutput, RunLuau, StartTask, WaitApproval,
+    Playtest, ReadOutput, RunLuau, StartTask, SyncCall, WaitApproval,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -33,14 +33,14 @@ pub fn specs(outside_studio: bool) -> Vec<Value> {
         },
         {
             "name": "places",
-            "description": "The game's places: id, project folder, sync state and lanes in use.",
+            "description": "The game's places: id, project folder, sync mode and state, and lanes in use.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
         },
         {
             "name": "lane",
-            "description": "Your lane of a place: the place's folder in your own working copy, synced by Rojo \
-                into a Studio of its own. open gives you the folder; edit files there. close closes its Studio and \
-                stops its sync.",
+            "description": "Your lane of a place: the place's folder in your own working copy, synced into a \
+                Studio of its own in the place's sync mode. open gives you the folder; edit files there. close closes \
+                its Studio and stops its sync.",
             "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                 "action": {"type": "string", "enum": ["open", "close"]},
                 "place": {"type": "string", "description": "For open: place name"},
@@ -49,7 +49,8 @@ pub fn specs(outside_studio: bool) -> Vec<Value> {
         },
         {
             "name": "run_luau",
-            "description": "Run Luau in your lane's Studio and get what it returns and prints.",
+            "description": "Run Luau in your lane's Studio and get what it returns and prints. In Edit mode it \
+                first waits until Studio has applied your latest file edits, so it always sees them.",
             "inputSchema": {"type": "object", "required": ["code"], "additionalProperties": false, "properties": {
                 "code": {"type": "string"},
                 "context": {"type": "string", "enum": ["edit", "server"], "default": "edit",
@@ -63,6 +64,20 @@ pub fn specs(outside_studio: bool) -> Vec<Value> {
             "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                 "action": {"type": "string", "enum": ["start", "stop"]},
                 "players": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1}}},
+        },
+        {
+            "name": "sync",
+            "description": "Hangar sync between your files and Studio. status: each target (your lane, the game's \
+                syncing places) with its mode, revision (changes synced), the revision each Studio applied, files \
+                that failed to load, and its latest log. build: write a place file of a place, built from your \
+                working copy, to path (.rbxl, inside your working directory). owner: the file an instance comes \
+                from, by its Hangar id.",
+            "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
+                "action": {"type": "string", "enum": ["status", "build", "owner"]},
+                "path": {"type": "string", "description": "For build: where to write it, relative to your working \
+                    directory"},
+                "place": {"type": "string", "description": "For build: the place. Omit for your lane's"},
+                "id": {"type": "string", "description": "For owner: the instance's Hangar id"}}},
         },
         {
             "name": "studio_output",
@@ -153,6 +168,7 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<String, String>
         },
         "places" => reply(session, &ListPlaces),
         "lane" => reply(session, &parse::<LaneCall>(args)?),
+        "sync" => reply(session, &parse::<SyncCall>(args)?),
         "run_luau" => reply(session, &parse::<RunLuau>(args)?),
         "playtest" => reply(session, &parse::<Playtest>(args)?),
         "studio_output" => reply(session, &parse::<ReadOutput>(args)?),

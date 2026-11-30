@@ -114,6 +114,7 @@ impl Handler for Fake {
             name: "Lobby".into(),
             place_id: 123456,
             folder: "C:/MyGame".into(),
+            mode: SyncMode::Hangar,
             sync: SyncState::Off,
             lanes: 0,
         }])
@@ -126,6 +127,15 @@ impl Handler for Fake {
                 Some(Lane { place, lane: 1, folder: "C:/MyGame-lane-1".into(), studio: Studio::Hidden })
             }
             LaneCall::Close => None,
+        })
+    }
+
+    fn sync(&self, session: SessionId, call: SyncCall) -> Result<SyncReply, ControlError> {
+        self.record("sync", Some(session), &call);
+        Ok(match call {
+            SyncCall::Status => SyncReply::Status { targets: Vec::new() },
+            SyncCall::Build { path, .. } => SyncReply::Built { built: path },
+            SyncCall::Owner { .. } => SyncReply::Owner { file: Some("C:/MyGame/src/main.server.luau".into()) },
         })
     }
 

@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub use hangar_core::{Action, Env, Level, Studio, SyncState};
+pub use hangar_core::{Action, Env, Level, Studio, SyncMode, SyncState};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -343,6 +343,8 @@ pub struct PlaceInfo {
     pub place_id: u64,
     /// The project folder it syncs from.
     pub folder: PathBuf,
+    /// How its files reach Studio; its lanes sync the same way.
+    pub mode: SyncMode,
     pub sync: SyncState,
     /// Lanes in use.
     pub lanes: u8,
@@ -366,9 +368,63 @@ pub enum LaneCall {
 pub struct Lane {
     pub place: String,
     pub lane: u8,
-    /// Where the agent edits files; Rojo syncs them into the lane's Studio.
+    /// Where the agent edits files; they sync into the lane's Studio.
     pub folder: PathBuf,
     pub studio: Studio,
+}
+
+/// Hangar sync for the session. `status`: its lane and the game's syncing places. `build`: a place
+/// file of `place` (default: the lane's place) from the session's working copy, written to `path`
+/// inside it. `owner`: the file an instance in the lane's Studio comes from, by its Hangar id.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SyncCall {
+    Status,
+    Build {
+        path: PathBuf,
+        #[serde(default)]
+        place: Option<String>,
+    },
+    Owner {
+        id: String,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SyncReply {
+    Status { targets: Vec<TargetSync> },
+    Built { built: PathBuf },
+    Owner { file: Option<PathBuf> },
+}
+
+/// One place's or lane's sync.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct TargetSync {
+    /// "Lobby", or "Lobby lane 2".
+    pub target: String,
+    pub mode: SyncMode,
+    pub state: SyncState,
+    /// A tool server's port.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Hangar sync: changes synced since it started.
+    pub revision: u64,
+    /// Each Studio of it, and the revision it applied.
+    pub studios: Vec<StudioSync>,
+    /// Files Hangar sync could not load.
+    pub errors: Vec<String>,
+    /// The newest lines of its log.
+    pub log: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct StudioSync {
+    #[serde(default)]
+    pub applied: Option<u64>,
+    /// Why it cannot sync.
+    #[serde(default)]
+    pub problem: Option<String>,
 }
 
 /// The skills index for the session: general skills, plus its role's once it has a task.
@@ -484,6 +540,7 @@ calls! {
     ListPlaces => places -> Vec<PlaceInfo>, 15;
     /// Opening may create the lane and open its Studio.
     LaneCall => lane -> Option<Lane>, 180;
+    SyncCall => sync -> SyncReply, 60;
     ListSkills => skills -> Vec<SkillSummary>, 15;
     GetSkill => skill -> Skill, 15;
     ProxyCall => proxy_call -> (), 15;
@@ -532,10 +589,19 @@ mod tests {
             name: "Lobby".into(),
             place_id: 1,
             folder: "C:/MyGame".into(),
+            mode: SyncMode::Custom { command: "tool serve {project}".into() },
             sync: SyncState::Serving,
             lanes: 0,
         };
-        assert_eq!(serde_json::to_value(place).unwrap()["sync"], "serving");
+        let place = serde_json::to_value(place).unwrap();
+        assert_eq!(
+            (&place["sync"], &place["mode"]["custom"]["command"]),
+            (&json!("serving"), &json!("tool serve {project}"))
+        );
+        // Each sync reply comes back as itself.
+        for reply in [SyncReply::Built { built: "C:/MyGame/out.rbxl".into() }, SyncReply::Owner { file: None }] {
+            assert_eq!(serde_json::from_value::<SyncReply>(serde_json::to_value(&reply).unwrap()).unwrap(), reply);
+        }
         let line = OutputLine { seq: 1, level: Level::Output, text: "hi".into() };
         assert_eq!(serde_json::to_value(line).unwrap()["level"], "output");
         assert_eq!(serde_json::to_value(Studio::Hidden).unwrap(), "hidden");
