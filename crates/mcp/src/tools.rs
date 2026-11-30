@@ -2,8 +2,8 @@
 //! straight into the call's protocol type, so schema property names match its fields.
 
 use hangar_control::{
-    ActionReply, ActionRequest, Call, ClaimTask, EndReason, GetSkill, LaneCall, ListPlaces, ListSkills, ListTasks,
-    Playtest, ReadOutput, RunLuau, StartTask, SyncCall, WaitApproval,
+    ActionReply, ActionRequest, Call, Check, ClaimTask, EndReason, GetSkill, LaneCall, ListPlaces, ListSkills,
+    ListTasks, Playtest, ReadOutput, Render, RunLuau, StartTask, SyncCall, WaitApproval,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -15,7 +15,7 @@ use crate::session::Session;
 pub type Args = Map<String, Value>;
 
 /// Tools that work in the session's Studio, left out when the game uses an outside Studio MCP.
-const STUDIO_TOOLS: [&str; 3] = ["run_luau", "playtest", "studio_output"];
+const STUDIO_TOOLS: [&str; 4] = ["run_luau", "playtest", "studio_output", "render"];
 
 /// The tools/list entries, in the order agents see them.
 pub fn specs(outside_studio: bool) -> Vec<Value> {
@@ -68,17 +68,37 @@ pub fn specs(outside_studio: bool) -> Vec<Value> {
         },
         {
             "name": "sync",
-            "description": "Hangar sync between your files and Studio. status: each target (your lane, the game's \
-                syncing places) with its mode, revision (changes synced), the revision each Studio applied, files \
-                that failed to load, and its latest log. build: write a place file of a place, built from your \
-                working copy, to path (.rbxl, inside your working directory). owner: the file an instance comes \
-                from, by its Hangar id.",
+            "description": "Hangar sync between your files and Studio, both ways. status: each target (your lane, \
+                the game's syncing places) with its mode, revision, the revision each Studio applied, files that \
+                failed to load, its latest log, whether two-way sync is on (writeback, set by the user), \
+                divergences (diverged: where Studio and the files disagree) and the journal folder; plus the open \
+                Studios import can read. build: write a place file of a place, built from your working copy, to \
+                path (.rbxl, inside your working directory). owner: the file an instance comes from, by its Hangar \
+                id. resolve: settle your lane's divergences, keep files (Studio gets the files) or studio (the \
+                files get Studio's version); keys from status, none for all. select: select in your lane's Studio \
+                what the file at path makes. selection: what is selected in your lane's Studio and the files \
+                behind it. import: make a project in path (an empty folder inside your working directory) from \
+                the place open in a Studio listed by status.",
             "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                "action": {"type": "string", "enum": ["status", "build", "owner"]},
-                "path": {"type": "string", "description": "For build: where to write it, relative to your working \
-                    directory"},
+                "action": {"type": "string",
+                    "enum": ["status", "build", "owner", "resolve", "select", "selection", "import"]},
+                "path": {"type": "string", "description": "For build: the .rbxl to write. For select: a file in \
+                    your lane. For import: the new project's folder. Relative to your working directory"},
                 "place": {"type": "string", "description": "For build: the place. Omit for your lane's"},
-                "id": {"type": "string", "description": "For owner: the instance's Hangar id"}}},
+                "id": {"type": "string", "description": "For owner: the instance's Hangar id"},
+                "keys": {"type": "array", "items": {"type": "string"},
+                    "description": "For resolve: divergence keys from status; omit for all"},
+                "keep": {"type": "string", "enum": ["files", "studio"], "description": "For resolve"},
+                "studio": {"type": "integer", "description": "For import: the Studio's bridge id from status"},
+                "name": {"type": "string", "description": "For import: the project's name. Omit for the folder's"}}},
+        },
+        {
+            "name": "check",
+            "description": "Type check your lane with luau-lsp (the game's own, through Rokit) and the live \
+                sourcemap, with Roblox's API types. Returns diagnostics: file, line, column, kind, message.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "files": {"type": "array", "items": {"type": "string"},
+                    "description": "Files to check, relative to your lane's folder. Omit for all of it"}}},
         },
         {
             "name": "studio_output",
@@ -87,6 +107,13 @@ pub fn specs(outside_studio: bool) -> Vec<Value> {
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                 "after": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500}}},
+        },
+        {
+            "name": "render",
+            "description": "A PNG of your lane's Studio viewport, in Edit mode: framed on the part or model at                 instance, or what the camera sees. Returns its path; read the file to look at it.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "instance": {"type": "string", "description": "Its path in the place, as sync selection shows it                     (Workspace/Map/Door). Omit for the camera's view"},
+                "width": {"type": "integer", "minimum": 16, "maximum": 1600, "description": "Pixels; 768 when                     omitted"}}},
         },
         {
             "name": "cloud",
@@ -175,9 +202,11 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<String, String>
         "places" => reply(session, &ListPlaces),
         "lane" => reply(session, &parse::<LaneCall>(args)?),
         "sync" => reply(session, &parse::<SyncCall>(args)?),
+        "check" => reply(session, &parse::<Check>(args)?),
         "run_luau" => reply(session, &parse::<RunLuau>(args)?),
         "playtest" => reply(session, &parse::<Playtest>(args)?),
         "studio_output" => reply(session, &parse::<ReadOutput>(args)?),
+        "render" => reply(session, &parse::<Render>(args)?),
         "cloud" => match session.call(&parse::<ActionRequest>(args)?)? {
             // Wait right away, so most approvals settle within this one call.
             ActionReply::Pending { approval } => settled(session.call(&WaitApproval { approval })?),

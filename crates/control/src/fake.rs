@@ -133,10 +133,24 @@ impl Handler for Fake {
     fn sync(&self, session: SessionId, call: SyncCall) -> Result<SyncReply, ControlError> {
         self.record("sync", Some(session), &call);
         Ok(match call {
-            SyncCall::Status => SyncReply::Status { targets: Vec::new() },
+            SyncCall::Status => SyncReply::Status { targets: Vec::new(), studios: Vec::new() },
             SyncCall::Build { path, .. } => SyncReply::Built { built: path },
             SyncCall::Owner { .. } => SyncReply::Owner { file: Some("C:/MyGame/src/main.server.luau".into()) },
+            SyncCall::Resolve { keys, .. } => SyncReply::Resolved { resolved: format!("Resolved {}", keys.len()) },
+            SyncCall::Select { .. } => SyncReply::Selected { selected: vec!["Workspace/Door".into()] },
+            SyncCall::Selection => SyncReply::Selection { selection: Vec::new() },
+            SyncCall::Import { path, .. } => SyncReply::Imported { imported: path, files: 1, skipped: Vec::new() },
         })
+    }
+
+    fn check(&self, session: SessionId, call: Check) -> Result<Checked, ControlError> {
+        self.record("check", Some(session), &call);
+        Ok(Checked { diagnostics: Vec::new(), total: 0, note: None })
+    }
+
+    fn render(&self, session: SessionId, call: Render) -> Result<Rendered, ControlError> {
+        self.record("render", Some(session), &call);
+        Ok(Rendered { path: "C:/Hangar/renders/Door.png".into(), width: 768, height: 432 })
     }
 
     fn skills(&self, session: SessionId, call: ListSkills) -> Result<Vec<SkillSummary>, ControlError> {

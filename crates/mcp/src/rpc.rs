@@ -20,7 +20,10 @@ skills. You work on one task in one lane while the user watches and approves in 
 - First take a task: claim one the user queued (task action=claim), or start your own (task action=start).
 - lane open gives you your lane of a place: its folder in your working copy, synced into a Studio of its own, \
 where the Studio tools work. Edit the files: Hangar syncs each save to Studio, and run_luau and playtest wait until \
-Studio has your latest edits. sync status shows what synced and which files failed to load.
+Studio has your latest edits. sync status shows what synced and which files failed to load. check type checks them.
+- Sync is two-way unless the user turned it off (sync status: writeback). Edits made in Studio, by the user or by your \
+own run_luau, come back as file changes in your lane: read those files again before you edit them. Where Studio and \
+the files disagree (sync status: diverged), Studio's edits are held until resolved; sync resolve settles them.
 - cloud reaches the game's live or test experience. Its rules may make an action wait for the user; while it \
 says waiting, call wait with its approval. Hangar holds the keys; never ask for one.
 - skill reads a skill by name. Read the ones that fit your task first.
@@ -271,7 +274,7 @@ mod tests {
         // Listed before or after the outside MCP started; Hangar's Studio tools give way to its tools.
         let names: Vec<&str> =
             replies["2"]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        let expected = ["task", "places", "lane", "sync", "cloud", "wait", "skill", "end"];
+        let expected = ["task", "places", "lane", "sync", "check", "cloud", "wait", "skill", "end"];
         assert_eq!(names[..expected.len()], expected);
         assert!(names[expected.len()..].iter().all(|name| *name == "robloxstudio_echo"));
 

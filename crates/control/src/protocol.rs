@@ -7,7 +7,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub use hangar_core::{Action, Env, Level, PlaceIds, Studio, SyncMode, SyncState};
+pub use hangar_core::{
+    Action, Diagnostic, Divergence, DivergenceKind, Env, Keep, Level, OpenStudio, PlaceIds, Selected, Studio, SyncMode,
+    SyncState,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -376,9 +379,14 @@ pub struct Lane {
     pub studio: Studio,
 }
 
-/// Hangar sync for the session. `status`: its lane and the game's syncing places. `build`: a place
-/// file of `place` (default: the lane's place) from the session's working copy, written to `path`
-/// inside it. `owner`: the file an instance in the lane's Studio comes from, by its Hangar id.
+/// Hangar sync for the session. `status`: its lane and the game's syncing places, and the Studios
+/// `import` can read. `build`: a place file of `place` (default: the lane's place) from the
+/// session's working copy, written to `path` inside it. `owner`: the file an instance in the lane's
+/// Studio comes from, by its Hangar id. `resolve`: settle the lane's divergences (`keys`, none for
+/// all) for the files or for Studio. `select`: select in the lane's Studio what the file at `path`
+/// makes. `selection`: what is selected there, with the files behind it. `import`: a new project
+/// at `path` (an empty folder inside the working directory) from the place open in the Studio
+/// `studio` (a bridge id from `status`).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum SyncCall {
@@ -391,14 +399,55 @@ pub enum SyncCall {
     Owner {
         id: String,
     },
+    Resolve {
+        #[serde(default)]
+        keys: Vec<String>,
+        keep: Keep,
+    },
+    Select {
+        path: PathBuf,
+    },
+    Selection,
+    Import {
+        studio: u64,
+        path: PathBuf,
+        /// The project's name; the folder's when absent.
+        #[serde(default)]
+        name: Option<String>,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SyncReply {
-    Status { targets: Vec<TargetSync> },
-    Built { built: PathBuf },
-    Owner { file: Option<PathBuf> },
+    Status {
+        targets: Vec<TargetSync>,
+        #[serde(default)]
+        studios: Vec<OpenStudio>,
+    },
+    Built {
+        built: PathBuf,
+    },
+    Resolved {
+        resolved: String,
+    },
+    /// The instances selected, by their path in the place.
+    Selected {
+        selected: Vec<String>,
+    },
+    Selection {
+        selection: Vec<Selected>,
+    },
+    Imported {
+        imported: PathBuf,
+        /// Files and folders written, the project file among them.
+        files: usize,
+        skipped: Vec<String>,
+    },
+    /// Last: an untagged reply whose only field may be missing matches anything.
+    Owner {
+        file: Option<PathBuf>,
+    },
 }
 
 /// One place's or lane's sync.
@@ -419,6 +468,64 @@ pub struct TargetSync {
     pub errors: Vec<String>,
     /// The newest lines of its log.
     pub log: Vec<String>,
+    /// Two-way sync: edits made in its Studio come back as file changes. Set by the user per place.
+    #[serde(default)]
+    pub writeback: bool,
+    /// A live place: file changes never reach its Studio.
+    #[serde(default)]
+    pub protected: bool,
+    /// File changes also reach a running playtest's server.
+    #[serde(default)]
+    pub playtest_sync: bool,
+    /// Two-way sync is on but a Studio's bridge is too old to send edits back.
+    #[serde(default)]
+    pub one_way: bool,
+    /// Where Studio and the files disagree; Studio edits there are held until resolved.
+    #[serde(default)]
+    pub diverged: Vec<Divergence>,
+    /// The folder holding copies of files two-way sync overwrote or deleted.
+    #[serde(default)]
+    pub journal: Option<PathBuf>,
+    /// Team Create: the user whose Studio syncs this place instead.
+    #[serde(default)]
+    pub locked_by: Option<String>,
+}
+
+/// Type checks the session's lane with luau-lsp: `files` relative to the lane's folder, none for
+/// all of it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Check {
+    #[serde(default)]
+    pub files: Vec<PathBuf>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Checked {
+    /// The first few hundred, file paths relative to the lane's folder.
+    pub diagnostics: Vec<Diagnostic>,
+    /// How many there were in all.
+    pub total: usize,
+    /// What the check ran without, when something was missing.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// A PNG of the session's lane's Studio viewport: framed on the part or model at `instance` (its
+/// path in the place, "Workspace/Map/Door"), or what the camera sees. `width` in pixels.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Render {
+    #[serde(default)]
+    pub instance: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Rendered {
+    /// The PNG, in Hangar's data folder.
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -547,7 +654,10 @@ calls! {
     ListPlaces => places -> Vec<PlaceInfo>, 15;
     /// Opening may create the lane and open its Studio.
     LaneCall => lane -> Option<Lane>, 180;
-    SyncCall => sync -> SyncReply, 60;
+    /// Import and resolve may wait on Studio for a minute.
+    SyncCall => sync -> SyncReply, 120;
+    Check => check -> Checked, 180;
+    Render => render -> Rendered, 90;
     ListSkills => skills -> Vec<SkillSummary>, 15;
     GetSkill => skill -> Skill, 15;
     ProxyCall => proxy_call -> (), 15;
@@ -606,7 +716,17 @@ mod tests {
             (&json!("serving"), &json!("tool serve {project}"))
         );
         // Each sync reply comes back as itself.
-        for reply in [SyncReply::Built { built: "C:/MyGame/out.rbxl".into() }, SyncReply::Owner { file: None }] {
+        let open = OpenStudio { bridge: 7, place_id: 0, universe_id: 0, name: "Lobby.rbxl".into(), syncs: None };
+        let selected = Selected { instance: "Workspace/Door".into(), file: Some("src/Door.model.json".into()) };
+        for reply in [
+            SyncReply::Status { targets: Vec::new(), studios: vec![open] },
+            SyncReply::Built { built: "C:/MyGame/out.rbxl".into() },
+            SyncReply::Owner { file: None },
+            SyncReply::Resolved { resolved: "Resolved 2 in favor of Studio".into() },
+            SyncReply::Selected { selected: vec!["Workspace/Door".into()] },
+            SyncReply::Selection { selection: vec![selected] },
+            SyncReply::Imported { imported: "C:/MyGame/Lobby".into(), files: 3, skipped: vec!["x: y".into()] },
+        ] {
             assert_eq!(serde_json::from_value::<SyncReply>(serde_json::to_value(&reply).unwrap()).unwrap(), reply);
         }
         let line = OutputLine { seq: 1, level: Level::Output, text: "hi".into() };
