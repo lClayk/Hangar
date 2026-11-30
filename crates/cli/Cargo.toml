@@ -1,0 +1,23 @@
+[package]
+name = "hangar-sync-cli"
+description = "hangar-sync: Hangar Sync without the Hangar app. Serves Rojo projects to Studio both ways, builds place files and sourcemaps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hangar-sync"
+path = "src/main.rs"
+
+[dependencies]
+hangar-control.workspace = true
+hangar-core.workspace = true
+hangar-server.workspace = true
+hangar-sync.workspace = true
+serde_json.workspace = true
+# Removes serve's control file on Ctrl+C, so agents never find a dead server.
+ctrlc = "3"
+
+[dev-dependencies]
+tempfile = "3"

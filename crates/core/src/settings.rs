@@ -182,7 +182,12 @@ pub fn data_dir() -> Option<PathBuf> {
         None if cfg!(target_os = "macos") => {
             Some(PathBuf::from(env::var_os("HOME")?).join("Library/Application Support/Hangar"))
         }
-        None => Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join("Hangar")),
+        None if cfg!(windows) => Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join("Hangar")),
+        // Linux, for hangar-sync: XDG's data folder.
+        None => {
+            let xdg = env::var_os("XDG_DATA_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+            Some(xdg.or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".local/share")))?.join("Hangar"))
+        }
     }
 }
 
