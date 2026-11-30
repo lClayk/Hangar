@@ -19,11 +19,18 @@
 --
 -- In Edit mode the answer can carry `hydrate` (Hangar's synced tree, to match), `owned` (the subtrees
 -- Studio owns, for a Studio that opened Hangar's place file) and `sync` (a patch), applied in that
--- order before any command; their outcome goes back with the next poll. `writeback` says whether to
+-- order before any command; their outcome goes back with the next poll. With playtest sync on, a
+-- playtest's server gets `hydrate` and `sync` too, so file edits reach the running game. In Team
+-- Create only one Studio syncs a place: the first to take the lock (an unsaved ObjectValue in
+-- ServerStorage naming its user, as Rojo does); the others report who holds it. `writeback` says whether to
 -- send this Studio's edits back (two-way sync): Sync watches the synced trees and posts the edits to
 -- Hangar's /changes, which writes them to files. A command is one of the actions below; its result
 -- goes back with the next poll too. Everything in an answer comes from Hangar's port and is
 -- validated before use.
+--
+-- In Edit mode it posts what is selected (synced instances by id) whenever the selection changes,
+-- and large results (an export for Import place, a render of the viewport) to /upload before
+-- answering their command.
 --
 -- In Edit mode and in a playtest's server it also sends Studio's Output to Hangar in small batches
 -- as lines appear. A playtest's server polls too, so Hangar can end the playtest and run Luau there.
@@ -36,14 +43,21 @@
 -- Studio is hidden, and until it is shown flags each player; the client then keeps an invisible
 -- modal button, which frees the mouse.
 
+local AssetService = game:GetService("AssetService")
+local CaptureService = game:GetService("CaptureService")
+local EncodingService = game:GetService("EncodingService")
 local HttpService = game:GetService("HttpService")
 local LogService = game:GetService("LogService")
+local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local Selection = game:GetService("Selection")
+local SerializationService = game:GetService("SerializationService")
+local ServerStorage = game:GetService("ServerStorage")
 local StudioTestService = game:GetService("StudioTestService")
 
 local Sync = require(script.Sync)
 
-local VERSION = 5
+local VERSION = 6
 -- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
@@ -78,6 +92,36 @@ local MAX_POLL_BYTES = 1024 * 1024
 local MAX_CHANGES_BYTES = 30 * 1024 * 1024
 -- How long a playtest's server waits after answering stop, so the answer reaches Hangar first.
 local STOP_DELAY = 0.5
+-- The largest upload Hangar accepts (an export); it takes 32 MB.
+local MAX_UPLOAD_BYTES = 30 * 1024 * 1024
+-- A render's width in pixels: the default, and the most it may be.
+local RENDER_WIDTH, MAX_RENDER_WIDTH = 768, 1600
+-- How long a viewport capture may take.
+local CAPTURE_TIMEOUT = 10
+-- How long selection changes wait to be reported together, and how many instances are reported.
+local SELECTION_DELAY = 0.25
+local MAX_SELECTED = 50
+-- Team Create's sync lock in ServerStorage, as Rojo's __Rojo_SessionLock.
+local LOCK_NAME = "__Hangar_SyncLock"
+-- What Import place reads: these services' children, Workspace's but for Terrain and cameras.
+-- StarterPlayer's script folders go apart, as Rojo projects declare them.
+local EXPORTED = {
+	"Workspace",
+	"Lighting",
+	"MaterialService",
+	"ReplicatedFirst",
+	"ReplicatedStorage",
+	"ServerScriptService",
+	"ServerStorage",
+	"StarterGui",
+	"StarterPack",
+	"StarterPlayer",
+	"SoundService",
+	"Teams",
+	"TextChatService",
+	"LocalizationService",
+}
+local PLAYER_FOLDERS = { StarterPlayerScripts = true, StarterCharacterScripts = true }
 
 -- A playtest's copy of the place is named "Game" without the DataModel's attributes, and Rojo
 -- renames the DataModel on its first sync. So the file name of a place file Hangar built
@@ -217,10 +261,267 @@ local function luau(args)
 	return { success = true, returnValue = if results.n <= 2 then returned[1] else returned, output = output }
 end
 
+-- This bridge's id for Hangar, picked when it loads, and the last sync revision it applied since
+-- its last hydrate.
+local bridgeId = Random.new():NextInteger(1, 2 ^ 31 - 1)
+local synced: number? = nil
+
+-- POST `body` as JSON to Hangar's `path`. Returns whether Hangar took it, and why not.
+local function post(path: string, body: any): (boolean, string?)
+	local encoded, json = pcall(HttpService.JSONEncode, HttpService, body)
+	if not encoded then
+		return false, tostring(json)
+	end
+	if #json > MAX_UPLOAD_BYTES then
+		return false, `it is too large to send ({#json} bytes)`
+	end
+	local ok, response = pcall(HttpService.RequestAsync, HttpService, {
+		Url = url(path),
+		Method = "POST",
+		Headers = { ["Content-Type"] = "application/json" },
+		Body = json,
+	})
+	if not ok then
+		return false, tostring(response)
+	end
+	return response.Success, if response.Success then nil else response.StatusMessage
+end
+
+-- A container's archivable children (but `skip`) as a base64 binary model; "" for none. Children
+-- that cannot be serialized are left out and named in `skipped`.
+local function serialized(container: Instance, skip: (Instance) -> boolean, skipped: { string }): string
+	local children = {}
+	for _, child in container:GetChildren() do
+		if child.Archivable and not skip(child) then
+			table.insert(children, child)
+		end
+	end
+	if #children == 0 then
+		return ""
+	end
+	local ok, data = pcall(SerializationService.SerializeInstancesAsync, SerializationService, children)
+	if not ok then
+		-- One at a time, to keep what can be kept.
+		local kept = {}
+		for _, child in children do
+			if pcall(SerializationService.SerializeInstancesAsync, SerializationService, { child }) then
+				table.insert(kept, child)
+			else
+				table.insert(skipped, child:GetFullName())
+			end
+		end
+		if #kept == 0 then
+			return ""
+		end
+		data = SerializationService:SerializeInstancesAsync(kept)
+	end
+	return buffer.tostring(EncodingService:Base64Encode(data))
+end
+
+-- Import place: post the place's containers and their children to Hangar's /upload.
+local function export()
+	local roots: { any } = {}
+	local skipped = {}
+	local function never(_: Instance): boolean
+		return false
+	end
+	for _, name in EXPORTED do
+		local service = game:FindService(name)
+		if service then
+			local skip = never
+			if name == "Workspace" then
+				skip = function(child: Instance): boolean
+					return child:IsA("Terrain") or child:IsA("Camera")
+				end
+			elseif name == "StarterPlayer" then
+				skip = function(child: Instance): boolean
+					return PLAYER_FOLDERS[child.ClassName] == true
+				end
+				for _, child in service:GetChildren() do
+					if PLAYER_FOLDERS[child.ClassName] then
+						table.insert(roots, {
+							path = { name, child.ClassName },
+							className = child.ClassName,
+							children = serialized(child, never, skipped),
+						})
+					end
+				end
+			end
+			table.insert(roots, { path = { name }, className = service.ClassName, children = serialized(service, skip, skipped) })
+		end
+	end
+	local ok, problem = post(`upload/{bridgeId}`, { roots = roots })
+	if not ok then
+		error(`Hangar did not take the place: {problem}`, 0)
+	end
+	return { containers = #roots, skipped = skipped }
+end
+
+-- Select the synced instances `args.ids` names, as far as this Studio has them.
+local function selectIds(args)
+	if type(args.ids) ~= "table" then
+		error("select needs ids", 0)
+	end
+	local found = {}
+	for _, id in args.ids do
+		local instance = if type(id) == "string" then Sync.get(id) else nil
+		if instance then
+			table.insert(found, instance)
+		end
+	end
+	if #found == 0 then
+		error("This Studio does not have those instances", 0)
+	end
+	Selection:Set(found)
+	return { selected = #found }
+end
+
+-- The instance at a path of names from the DataModel ({"Workspace", "Map", "Door"}).
+local function instanceAt(path: { any }): Instance
+	local at: Instance = game
+	for _, name in path do
+		local child = if type(name) == "string" then at:FindFirstChild(name) else nil
+		if not child then
+			error(`No instance at {table.concat(path, "/")}`, 0)
+		end
+		at = child
+	end
+	return at
+end
+
+-- The viewport as an EditableImage, captured by CaptureService.
+local function capture(): EditableImage
+	local captured: string? = nil
+	CaptureService:CaptureScreenshot(function(contentId: string)
+		captured = contentId
+	end)
+	local started = os.clock()
+	while not captured and os.clock() - started < CAPTURE_TIMEOUT do
+		task.wait(0.05)
+	end
+	if not captured then
+		error("Studio did not capture its viewport", 0)
+	end
+	return AssetService:CreateEditableImageAsync(Content.fromUri(captured))
+end
+
+-- Render what Studio's camera sees: with args.path, framed on that part or model from the front and
+-- above, without the selection outline; the camera and selection come back after. Posts the
+-- image, args.width wide, to /upload as base64 RGBA.
+local function render(args)
+	local target = if type(args.path) == "table" then instanceAt(args.path) else nil
+	local camera = workspace.CurrentCamera
+	local saved, selected = camera.CFrame, Selection:Get()
+	local savedFocus = camera.Focus
+	if target then
+		local frame: CFrame, size: Vector3
+		if target:IsA("Model") then
+			frame, size = target:GetBoundingBox()
+		elseif target:IsA("BasePart") then
+			frame, size = target.CFrame, target.Size
+		else
+			error(`Render frames a part or a model; {target:GetFullName()} is a {target.ClassName}`, 0)
+		end
+		local distance = (size.Magnitude / 2) / math.sin(math.rad(camera.FieldOfView / 2))
+		local direction = frame:VectorToWorldSpace(Vector3.new(0.6, 0.5, -1)).Unit
+		camera.CFrame = CFrame.lookAt(frame.Position + direction * distance, frame.Position)
+		camera.Focus = CFrame.new(frame.Position)
+		Selection:Set({})
+		task.wait(0.2)
+	end
+	local ok, image = pcall(capture)
+	if target then
+		camera.CFrame, camera.Focus = saved, savedFocus
+		Selection:Set(selected)
+	end
+	if not ok then
+		error(image, 0)
+	end
+	local wanted = if type(args.width) == "number" then args.width else RENDER_WIDTH
+	local scale = math.min(1, math.clamp(math.floor(wanted), 16, MAX_RENDER_WIDTH) / image.Size.X)
+	local size = Vector2.new(math.max(1, math.floor(image.Size.X * scale)), math.max(1, math.floor(image.Size.Y * scale)))
+	local scaled = AssetService:CreateEditableImage({ Size = size })
+	scaled:DrawImageTransformed(Vector2.zero, Vector2.new(scale, scale), 0, image, {
+		CombineType = Enum.ImageCombineType.Overwrite,
+		PivotPoint = Vector2.zero,
+	})
+	image:Destroy()
+	local pixels = scaled:ReadPixelsBuffer(Vector2.zero, size)
+	scaled:Destroy()
+	local rgba = buffer.tostring(EncodingService:Base64Encode(pixels))
+	local posted, problem = post(`upload/{bridgeId}`, { width = size.X, height = size.Y, rgba = rgba })
+	if not posted then
+		error(`Hangar did not take the render: {problem}`, 0)
+	end
+	return { width = size.X, height = size.Y }
+end
+
+-- Report what is selected to Hangar: synced instances by id, others by their path.
+local selectionScheduled = false
+local function reportSelection()
+	selectionScheduled = false
+	local ids, others = {}, {}
+	for index, instance in Selection:Get() do
+		if index > MAX_SELECTED then
+			break
+		end
+		local id = Sync.idOf(instance)
+		if id then
+			table.insert(ids, id)
+		else
+			table.insert(others, (string.gsub(instance:GetFullName(), "%.", "/")))
+		end
+	end
+	post(`selection/{bridgeId}`, { ids = ids, others = others })
+end
+local function selectionChanged()
+	if not selectionScheduled then
+		selectionScheduled = true
+		task.delay(SELECTION_DELAY, reportSelection)
+	end
+end
+
+-- Team Create: take or keep the sync lock. Returns the name of the user whose Studio holds it,
+-- when that is another Studio; nil when this one syncs (alone, or holding the lock).
+local function syncLock(): string?
+	local me = Players.LocalPlayer
+	if not me or #Players:GetPlayers() == 0 then
+		return nil
+	end
+	local lock = ServerStorage:FindFirstChild(LOCK_NAME)
+	if lock and not lock:IsA("ObjectValue") then
+		return nil
+	end
+	local holder = if lock then (lock :: ObjectValue).Value else nil
+	if holder and holder ~= me and holder.Parent == Players then
+		return holder.Name
+	end
+	if not lock then
+		local created = Instance.new("ObjectValue")
+		created.Name = LOCK_NAME
+		created.Archivable = false
+		created.Parent = ServerStorage
+		lock = created
+	end
+	(lock :: ObjectValue).Value = me
+	return nil
+end
+
+-- Let the sync lock go, if this Studio holds it.
+local function releaseLock()
+	local lock = ServerStorage:FindFirstChild(LOCK_NAME)
+	if lock and lock:IsA("ObjectValue") and lock.Value == Players.LocalPlayer then
+		lock:Destroy()
+	end
+end
+
 -- What Hangar can ask of the Edit-mode bridge.
 local actions = {
 	status = status,
 	luau = luau,
+	export = export,
+	select = selectIds,
+	render = render,
 	-- Settle where this Studio and the files disagree, for the files or for Studio (Sync.resolve).
 	resolve = Sync.resolve,
 	-- Start a playtest: args.mode "play" (solo, with a player), "run" (the server only) or "multi"
@@ -284,11 +585,6 @@ end
 -- Whether the bridge is still loaded; the poll loop ends when it unloads.
 local loaded = true
 
--- This bridge's id for Hangar, picked when it loads, and the last sync revision it applied since
--- its last hydrate.
-local bridgeId = Random.new():NextInteger(1, 2 ^ 31 - 1)
-local synced: number? = nil
-
 -- Post a batch of this Studio's edits to Hangar and answer its reply: new ids for what was renamed,
 -- moved and added, and what was not written. A batch too large to send goes edit by edit.
 local function sendChanges(changes: { any }): any?
@@ -334,6 +630,8 @@ end
 -- and `synced` (the last revision applied since the last hydrate) every time.
 local function poll(context: string)
 	local edit = context == "edit"
+	-- A playtest's server applies file changes too, when Hangar sends them (playtest sync).
+	local syncing = edit or context == "server"
 	local result = nil
 	local syncError: string? = nil
 	local hydrated: Sync.Counts? = nil
@@ -351,6 +649,8 @@ local function poll(context: string)
 			syncError = syncError,
 			hydrated = hydrated,
 			diverged = diverged,
+			gameId = game.GameId,
+			lockedBy = if edit then syncLock() else nil,
 		}
 		local encoded, json = pcall(HttpService.JSONEncode, HttpService, report)
 		if result and (not encoded or #json > MAX_POLL_BYTES) then
@@ -373,7 +673,7 @@ local function poll(context: string)
 			-- Delivered; a failed poll sends them again.
 			result, syncError, hydrated, diverged = nil, nil, nil, nil
 		end
-		if edit and body and body.hydrate ~= nil then
+		if syncing and body and body.hydrate ~= nil then
 			local matched, counts, found = pcall(Sync.hydrate, body.hydrate)
 			if matched then
 				-- A new map: revisions applied before it belong to an earlier tree.
@@ -385,7 +685,7 @@ local function poll(context: string)
 		if edit and body and body.owned ~= nil then
 			Sync.setOwned(body.owned)
 		end
-		if edit and body and body.sync ~= nil then
+		if syncing and body and body.sync ~= nil then
 			local applied, revision = pcall(Sync.apply, body.sync)
 			if applied then
 				synced = revision
@@ -640,7 +940,8 @@ local function startEdit()
 	Sync.collect()
 	local history = game:GetService("ChangeHistoryService")
 	table.insert(connections, forwardOutput("edit"))
-	table.insert(connections, game:GetService("Selection").SelectionChanged:Connect(markActive))
+	table.insert(connections, Selection.SelectionChanged:Connect(markActive))
+	table.insert(connections, Selection.SelectionChanged:Connect(selectionChanged))
 	table.insert(connections, history.OnRecordingFinished:Connect(markActive))
 	table.insert(connections, history.OnUndo:Connect(markActive))
 	table.insert(connections, history.OnRedo:Connect(markActive))
@@ -659,6 +960,9 @@ end
 plugin.Unloading:Connect(function()
 	loaded = false
 	Sync.unwatch()
+	if RunService:IsEdit() then
+		pcall(releaseLock)
+	end
 	for _, connection in connections do
 		connection:Disconnect()
 	end

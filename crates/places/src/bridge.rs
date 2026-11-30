@@ -6,6 +6,8 @@
 //! - POST /bridge/<id>  a bridge's poll; held until a command or a sync for it, or BRIDGE_HOLD
 //! - POST /output       new lines of Studio's Output
 //! - POST /changes/<id> edits made in a bridge's Studio, written back to files (see docs/sync.md)
+//! - POST /upload/<id>  a command's large result (an export, a render), kept until taken
+//! - POST /selection/<id> what is selected in a bridge's Studio, when it changes
 //! - GET  /keep-cursor  whether the playtest asking runs in a hidden Studio
 
 use std::io::{self, Read, Write};
@@ -79,6 +81,21 @@ pub(crate) struct Poll {
     /// Where the last hydrate found Studio and files apart (bridge 5).
     #[serde(default)]
     pub diverged: Option<Diverged>,
+    /// Its GameId: the universe of a published place (bridge 6).
+    #[serde(default)]
+    pub game_id: Option<u64>,
+    /// Team Create: the user whose Studio holds the sync lock, when it is not this one (bridge 6).
+    #[serde(default)]
+    pub locked_by: Option<String>,
+}
+
+/// What is selected in a bridge's Studio: the ids of synced instances, and the paths of others.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct Selection {
+    #[serde(default)]
+    pub ids: Vec<String>,
+    #[serde(default)]
+    pub others: Vec<String>,
 }
 
 /// Where a hydrate found Studio and files apart: scripts whose Source differs, Hangar's instances
@@ -212,6 +229,20 @@ fn route(engine: &Arc<Engine>, port: u16, request: &mut tiny_http::Request) -> (
     match (post, route, id) {
         (true, "changes", Some(id)) => match parse::<Changes>(request, MAX_CHANGES_BODY) {
             Ok(changes) => (200, engine.studio_changes(id, changes)),
+            Err(error) => (400, json!({ "error": error })),
+        },
+        (true, "upload", Some(id)) => match parse::<Value>(request, MAX_CHANGES_BODY) {
+            Ok(upload) => {
+                engine.upload(id, upload);
+                (200, json!({}))
+            }
+            Err(error) => (400, json!({ "error": error })),
+        },
+        (true, "selection", Some(id)) => match parse::<Selection>(request, MAX_BODY) {
+            Ok(selection) => {
+                engine.report_selection(id, selection);
+                (200, json!({}))
+            }
             Err(error) => (400, json!({ "error": error })),
         },
         (true, "bridge", Some(id)) => match parse::<Poll>(request, MAX_BODY) {

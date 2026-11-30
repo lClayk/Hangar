@@ -41,7 +41,16 @@
 //! // <data>/journal/<target>/, logged as Event::Log { wrote: Some(StudioWrite), .. }
 //! engine.set_writeback(&id, false)?;                   // files to Studio only; a place's lanes follow
 //! engine.status(&id).unwrap().diverged;                // Vec<Divergence>, found when matching a Studio
-//! engine.resolve(&id, &[key], Keep::Files)?;           // or Keep::Studio (blocking)
+//! engine.resolve(&id, &[key], Keep::Files)?;           // or Keep::Studio; no keys: all (blocking)
+//! engine.set_protected(&place, true)?;                 // a live place: files never reach its Studio
+//! engine.set_playtest_sync(&id, true)?;                // file changes reach a playtest's server too
+//!
+//! // Studios and their places (bridge 6, blocking)
+//! engine.studios();                                    // Vec<OpenStudio>: active Edit-mode bridges
+//! engine.import(bridge, folder, "MyGame")?;            // a project from that Studio's place
+//! engine.select(&id, file)?;                           // select what a file makes in Studio
+//! engine.status(&id).unwrap().sync.selection;          // what is selected there, with its files
+//! engine.render(&id, Some("Workspace/Map/Door"), None)?; // a PNG of it, framed in Studio's viewport
 //!
 //! // Studio (blocking)
 //! engine.open_studio(&id, hidden)?;                    // syncs first; waits for the bridge and its first sync
@@ -56,6 +65,7 @@
 //!                                                      // server and clients, Studios of their own
 //! engine.stop_playtest(&id)?;
 //! engine.output(&id, since, Level::Warning, 100)?;     // OutputPage { lines, next }; also Event::Output
+//! engine.check(&id, &files)?;                         // luau-lsp analyze with the live sourcemap
 //!
 //! // The bridge plugin, built in process: dormant until its Hangar button is clicked, or until Hangar
 //! // confirms the one-time token open_studio writes into a place file it built (POST /activate).
@@ -79,11 +89,13 @@
 //! studios.json in the data folder, so a restarted Hangar can still close them.
 
 mod bridge;
+pub mod check;
 mod engine;
 pub mod install;
 pub mod lanes;
 mod link;
 mod procs;
+pub mod render;
 mod studio_process;
 #[cfg(windows)]
 mod studio_sound;
@@ -91,8 +103,8 @@ mod studio_sound;
 pub use bridge::{BRIDGE_PORT, Context};
 pub use engine::{
     Divergence, DivergenceKind, Engine, Event, FIRST_PORT, Keep, LogLine, MAX_IDLE_CLOSE, OutputLine, OutputPage,
-    Playtest, SYNC_BRIDGE, Status, StudioPlace, StudioState, StudioSync, StudioWrite, TargetId, WRITEBACK_BRIDGE,
-    place_file,
+    PLAYTEST_BRIDGE, Playtest, SYNC_BRIDGE, Status, StudioPlace, StudioState, StudioSync, StudioWrite, TargetId,
+    WRITEBACK_BRIDGE, place_file,
 };
 pub use hangar_core::{Level, data_dir};
 pub use lanes::DiffStats;

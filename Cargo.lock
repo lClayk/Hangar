@@ -3097,14 +3097,17 @@ dependencies = [
 name = "hangar-places"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "hangar-core",
  "hangar-sync",
+ "png 0.18.1",
  "rbx_binary",
  "rbx_dom_weak",
  "serde",
  "serde_json",
  "tempfile",
  "tiny_http",
+ "ureq",
  "windows 0.62.2",
  "windows-core 0.62.2",
 ]

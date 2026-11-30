@@ -11,6 +11,11 @@ hangar-core.workspace = true
 hangar-sync.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+base64 = "0.22"
+# Downloads Roblox's type definitions for luau-lsp checks.
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+# Saves renders of Studio's viewport.
+png = "0.18"
 # Plain HTTP/1.1 server for the bridge port.
 tiny_http = "0.12"
 

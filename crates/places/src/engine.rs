@@ -18,12 +18,13 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use hangar_core::{SyncMode, SyncState, SyncStatus};
-use hangar_sync::{Change, FileAction, FileError, Patch, Tree, Watcher, WriteBack};
+pub use hangar_core::{Divergence, DivergenceKind, Keep};
+use hangar_core::{OpenStudio, Selected, SyncMode, SyncState, SyncStatus};
+use hangar_sync::{Change, FileAction, FileError, ImportRoot, Patch, Tree, Watcher, WriteBack};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::bridge::{self, BridgePort, Changes, Context, Diverged, Level, OutputBatch, Poll, Reported};
+use crate::bridge::{self, BridgePort, Changes, Context, Diverged, Level, OutputBatch, Poll, Reported, Selection};
 use crate::link::Link;
 use crate::procs::{self, Job};
 use crate::{install, studio_process};
@@ -56,6 +57,8 @@ const REPORT_TIMEOUT: Duration = Duration::from_secs(180);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
 /// The longest unpublished place name kept from a bridge; Hangar's place files are much shorter.
 const MAX_PLACE_NAME: usize = 255;
+/// The most selected instances kept from a bridge.
+const MAX_SELECTED: usize = 50;
 /// Patches kept per target for Studios catching up; one further behind matches the tree again.
 const PATCHES_KEPT: usize = 256;
 /// How long the sync barrier waits for every Studio to apply the latest change.
@@ -67,6 +70,10 @@ const SETTLE: Duration = Duration::from_millis(30);
 pub const SYNC_BRIDGE: u32 = 4;
 /// The first bridge version that sends Studio's edits back (two-way sync).
 pub const WRITEBACK_BRIDGE: u32 = 5;
+/// The first bridge version that syncs into a playtest's server, imports, selects and renders.
+pub const PLAYTEST_BRIDGE: u32 = 6;
+/// How long an export or a render may take in Studio.
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A place, or one of its lanes. Place names must be unique across workspaces.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -161,42 +168,11 @@ pub struct Status {
     pub bridge: Option<u32>,
     /// Two-way sync: edits made in its Studio are written to its files. On by default.
     pub writeback: bool,
-    /// Where its Studios and files disagree, found when Hangar matched a Studio it did not open.
-    /// Studio edits there are not written until each is resolved (`Engine::resolve`).
-    pub diverged: Vec<Divergence>,
-}
-
-/// One place where a Studio and the files disagree (see docs/sync.md, "Divergence").
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Divergence {
-    /// What `Engine::resolve` takes.
-    pub key: String,
-    pub kind: DivergenceKind,
-    /// The instance's path in the place: "ReplicatedStorage/Shared/Util".
-    pub instance: String,
-    /// The file behind it, relative to the target's folder; none for a Studio-only instance.
-    pub file: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DivergenceKind {
-    /// A script whose Source in Studio is not its file's.
-    Differs,
-    /// In the files, missing from Studio.
-    FilesOnly,
-    /// In Studio where the files own the children, missing from the files.
-    StudioOnly,
-}
-
-/// Which side wins when resolving a divergence: the files (pushed to Studio) or Studio (written
-/// to the files).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Keep {
-    Files,
-    Studio,
+    /// Protected: file changes never reach its Studio (a live place); Studio's edits still come
+    /// back. Divergences there can only keep Studio.
+    pub protected: bool,
+    /// File changes also reach the server of a playtest running in its Studio.
+    pub playtest_sync: bool,
 }
 
 /// What Hangar wrote for one batch of edits made in a Studio.
@@ -342,6 +318,10 @@ struct Target {
     file_errors: Vec<String>,
     /// Two-way sync: write edits made in its Studios to its files.
     writeback: bool,
+    /// Never send file changes to its Studios (see `Status::protected`).
+    protected: bool,
+    /// Send file changes to the server of a playtest in its Studio too.
+    playtest_sync: bool,
     /// The revision of the place file built for the Studio Hangar is opening; that Studio's first
     /// poll takes it, so it starts at that revision without a hydrate.
     fresh: Option<u64>,
@@ -401,12 +381,30 @@ struct Bridge {
     sync: Applied,
     /// Where its last hydrate found Studio and files apart, until resolved.
     diverged: Vec<Divergence>,
+    /// Its place: PlaceId, GameId, and name (a place file's for an unpublished place).
+    place: (u64, u64, String),
+    /// Team Create: the user whose Studio holds the sync lock, when it is not this one.
+    locked_by: Option<String>,
+    /// What is selected in its Studio, as last reported.
+    selection: Vec<Selected>,
 }
 
 impl Bridge {
-    /// Whether it applies Hangar sync: an Edit-mode bridge new enough.
+    /// Whether it applies Hangar sync: an Edit-mode bridge new enough, not locked out by another
+    /// Studio in Team Create.
     fn syncs(&self) -> bool {
-        self.context == Context::Edit && self.status.bridge.is_some_and(|v| v >= SYNC_BRIDGE)
+        self.context == Context::Edit
+            && self.status.bridge.is_some_and(|v| v >= SYNC_BRIDGE)
+            && self.locked_by.is_none()
+    }
+
+    /// Whether it takes file changes for `target`: an Edit-mode bridge that syncs, or a playtest
+    /// server's new enough bridge when the target has playtest sync on.
+    fn takes_sync(&self, target: &Target) -> bool {
+        self.syncs()
+            || (self.context == Context::Server
+                && target.playtest_sync
+                && self.status.bridge.is_some_and(|v| v >= PLAYTEST_BRIDGE))
     }
 
     /// Whether it sends its Studio's edits back: an Edit-mode bridge new enough.
@@ -415,8 +413,9 @@ impl Bridge {
     }
 
     /// What the window shows of it.
-    fn shown(&self) -> (bool, &Reported, Option<&TargetId>, &Applied, &[Divergence]) {
-        (self.hidden, &self.status, self.target.as_ref(), &self.sync, &self.diverged)
+    #[allow(clippy::type_complexity)]
+    fn shown(&self) -> (bool, &Reported, Option<&TargetId>, &Applied, &[Divergence], &Option<String>) {
+        (self.hidden, &self.status, self.target.as_ref(), &self.sync, &self.diverged, &self.locked_by)
     }
 }
 
@@ -450,6 +449,8 @@ struct State {
     server_seq: u64,
     bridge_port: Option<BridgePort>,
     closing: bool,
+    /// What a bridge last posted to /upload (an export, a render), until taken.
+    uploads: HashMap<u64, Value>,
 }
 
 impl State {
@@ -478,9 +479,13 @@ impl State {
         self.bridges_of(id, context, link).into_iter().next()
     }
 
-    fn status(&self, id: &TargetId, link: &Link) -> Option<Status> {
+    fn status(&self, id: &TargetId, link: &Link, journal: Option<PathBuf>) -> Option<Status> {
         let target = self.targets.get(id)?;
-        let edits = self.bridges_of(id, Context::Edit, link);
+        let all = self.bridges_of(id, Context::Edit, link);
+        let locked_by = all.iter().find_map(|(_, b)| b.locked_by.clone());
+        let selection = all.first().map(|(_, b)| b.selection.clone()).unwrap_or_default();
+        // A Studio locked out in Team Create does not sync, so it is not one of the target's.
+        let edits: Vec<(u64, &Bridge)> = all.iter().copied().filter(|(_, b)| b.locked_by.is_none()).collect();
         let edit = edits.first().map(|(_, b)| *b);
         let studio = match (edit, target.opened) {
             (Some(bridge), _) if bridge.hidden => StudioState::Hidden,
@@ -505,8 +510,11 @@ impl State {
             _ => SyncState::Off,
         };
         let shown = target.logs.len().saturating_sub(LOG_SHOWN);
+        let edit = edit.or(all.first().map(|(_, b)| *b));
         let reported = edit.map(|b| &b.status);
         let diverged = edits.iter().flat_map(|(_, b)| b.diverged.iter().cloned()).collect();
+        let hangar = target.hangar.is_some();
+        let one_way = hangar && target.writeback && edits.iter().any(|(_, b)| b.syncs() && !b.writes());
         Some(Status {
             folder: target.folder.clone(),
             place: target.place.clone(),
@@ -518,6 +526,11 @@ impl State {
                 problem: problem.map(|problem| format!("Studio {problem}")),
                 errors: target.file_errors.clone(),
                 log: target.logs.iter().skip(shown).map(|line| line.text.clone()).collect(),
+                one_way,
+                diverged,
+                journal: journal.filter(|_| hangar),
+                locked_by,
+                selection,
             },
             studios,
             studio,
@@ -533,7 +546,8 @@ impl State {
             idle_close: target.idle_close,
             bridge: reported.and_then(|r| r.bridge),
             writeback: target.writeback,
-            diverged,
+            protected: target.protected,
+            playtest_sync: target.playtest_sync,
         })
     }
 
@@ -549,9 +563,14 @@ impl State {
         edit.and_then(|b| b.target.clone())
     }
 
-    /// The bridges that apply the target's Hangar sync.
+    /// The bridges that take the target's file changes: its Studios', and with playtest sync on,
+    /// its playtest's server.
     fn syncing_bridges(&self, id: &TargetId, link: &Link) -> Vec<u64> {
-        self.bridges_of(id, Context::Edit, link).into_iter().filter(|(_, b)| b.syncs()).map(|(id, _)| id).collect()
+        let Some(target) = self.targets.get(id) else { return Vec::new() };
+        let taking = |(bridge, b): (&u64, &Bridge)| {
+            (live(*bridge, b, link) && b.target.as_ref() == Some(id) && b.takes_sync(target)).then_some(*bridge)
+        };
+        self.bridges.iter().filter_map(taking).collect()
     }
 }
 
@@ -880,12 +899,14 @@ impl Engine {
         {
             let mut state = self.lock();
             let opened = state.restored.remove(&id);
-            let writeback = state.targets.get(&TargetId::place(place)).is_none_or(|p| p.writeback);
+            let parent = state.targets.get(&TargetId::place(place));
+            let writeback = parent.is_none_or(|p| p.writeback);
+            let playtest_sync = parent.is_some_and(|p| p.playtest_sync);
             let target = state
                 .targets
                 .entry(id.clone())
                 .or_insert_with(|| Target::new(folder.into(), project_file, studio_place, mode, opened));
-            target.writeback = writeback;
+            (target.writeback, target.playtest_sync) = (writeback, playtest_sync);
         }
         self.changed(&id);
         Ok(id)
@@ -952,13 +973,60 @@ impl Engine {
         Ok(())
     }
 
+    /// Protect a place, or stop: protected, file changes never reach its Studio (it opens the live
+    /// place); Studio's edits still come back, and divergences can only keep Studio. Lanes open
+    /// place files of their own, so they are never protected.
+    pub fn set_protected(&self, id: &TargetId, on: bool) -> Result<(), String> {
+        if id.lane.is_some() {
+            return Err("Lanes open a place file of their own; only a place is protected".into());
+        }
+        let bridges = {
+            let mut state = self.lock();
+            let target = state.target(id)?;
+            if target.protected == on {
+                return Ok(());
+            }
+            target.protected = on;
+            state.syncing_bridges(id, &self.link)
+        };
+        bridges.into_iter().for_each(|bridge| self.link.nudge(bridge));
+        let line = if on { "Protected: file changes never reach this Studio" } else { "No longer protected" };
+        self.log(id, line);
+        self.changed(id);
+        Ok(())
+    }
+
+    /// Send file changes to the server of a playtest running in the target's Studio too, or stop.
+    /// For a place, its lanes follow. Off by default.
+    pub fn set_playtest_sync(&self, id: &TargetId, on: bool) -> Result<(), String> {
+        let affected: Vec<TargetId> = {
+            let mut state = self.lock();
+            state.target(id)?;
+            let place = id.lane.is_none();
+            let affected: Vec<TargetId> =
+                state.targets.keys().filter(|t| *t == id || (place && t.place == id.place)).cloned().collect();
+            for target in &affected {
+                if let Some(target) = state.targets.get_mut(target) {
+                    target.playtest_sync = on;
+                }
+            }
+            affected
+        };
+        for target in &affected {
+            self.changed(target);
+        }
+        Ok(())
+    }
+
     /// Every place and lane, places first.
     pub fn targets(&self) -> Vec<TargetId> {
         self.lock().targets.keys().cloned().collect()
     }
 
     pub fn status(&self, id: &TargetId) -> Option<Status> {
-        self.lock().status(id, &self.link)
+        let state = self.lock();
+        let journal = state.targets.get(id).map(|t| self.journal(id, t));
+        state.status(id, &self.link, journal)
     }
 
     /// The target's recent sync log, oldest first.
@@ -1145,11 +1213,16 @@ impl Engine {
         let (sync, hydrate) = {
             let mut guard = self.lock();
             let state = &mut *guard;
-            let Some(b) = state.bridges.get(&bridge).filter(|b| b.syncs()) else { return answer };
+            let Some(b) = state.bridges.get(&bridge) else { return answer };
             let Some(target) = b.target.as_ref().and_then(|t| state.targets.get(t)) else { return answer };
+            if !b.takes_sync(target) {
+                return answer;
+            }
             let Some(sync) = target.hangar.clone() else { return answer };
             let owned = b.writes() && !b.sync.owned_sent;
             let next = match b.sync.at {
+                // A protected target's Studios are matched, never sent file changes.
+                Some(_) if target.protected => Ok(None),
                 Some(at) if at >= target.revision => Ok(None),
                 Some(at) => target.patches.iter().find(|q| q.revision == at + 1).map(Some).ok_or(()),
                 None => Err(()),
@@ -1195,9 +1268,12 @@ impl Engine {
     /// with two-way sync on. None for a bridge that does not send them.
     fn writeback_for(&self, bridge: u64) -> Option<bool> {
         let state = self.lock();
-        let b = state.bridges.get(&bridge).filter(|b| b.writes())?;
+        let watches =
+            |b: &&Bridge| b.context == Context::Edit && b.status.bridge.is_some_and(|v| v >= WRITEBACK_BRIDGE);
+        let b = state.bridges.get(&bridge).filter(watches)?;
         let target = state.targets.get(b.target.as_ref()?)?;
-        Some(target.writeback && target.hangar.is_some())
+        // A Studio locked out in Team Create stops watching too.
+        Some(target.writeback && target.hangar.is_some() && b.locked_by.is_none())
     }
 
     /// Edits made in a bridge's Studio (POST /changes): write them to the target's files and queue
@@ -1213,6 +1289,7 @@ impl Engine {
                 Some((b, id)) => match state.targets.get(&id) {
                     Some(t) if !t.writeback => Err(format!("Two-way sync is off for {id}")),
                     Some(t) if t.hangar.is_some() => {
+                        let protected = t.protected;
                         // What this Studio has not applied yet: there the files win.
                         let at = body.synced.or(b.sync.at);
                         let pending: HashSet<String> = t
@@ -1227,13 +1304,13 @@ impl Engine {
                             .filter(|d| d.kind == DivergenceKind::Differs)
                             .filter_map(|d| d.key.split_once(':').map(|(_, id)| id.to_string()))
                             .collect();
-                        Ok((id.clone(), t.hangar.clone().expect("checked"), pending, differs))
+                        Ok((id.clone(), t.hangar.clone().expect("checked"), pending, differs, protected))
                     }
                     _ => Err(format!("{id} does not sync with Hangar right now")),
                 },
             }
         };
-        let (id, sync, pending, differs) = match found {
+        let (id, sync, pending, differs, protected) = match found {
             Ok(found) => found,
             Err(why) => return refused(why),
         };
@@ -1246,11 +1323,17 @@ impl Engine {
             for (index, value) in body.changes.iter().enumerate() {
                 match Change::from_json(value) {
                     // An addition under a parent the files removed meanwhile fails on its own.
-                    Ok(change) if !matches!(change, Change::Added { .. }) && pending.contains(change.id()) => skipped
-                        .push(format!(
-                            "{}: its file changed meanwhile, so Studio gets the file's version",
-                            named(change.id())
-                        )),
+                    Ok(change) if !matches!(change, Change::Added { .. }) && pending.contains(change.id()) => {
+                        skipped.push(match protected {
+                            true => format!(
+                                "{}: its file changed after this Studio matched it, and the place is protected, so                                  neither side wins on its own; reopen the Studio to match again",
+                                named(change.id())
+                            ),
+                            false => {
+                                format!("{}: its file changed meanwhile, so Studio gets the file's version", named(change.id()))
+                            }
+                        })
+                    }
                     Ok(change) if differs.contains(change.id()) => skipped
                         .push(format!("{}: Studio and the files disagree here; resolve it first", named(change.id()))),
                     Ok(change) => {
@@ -1340,8 +1423,22 @@ impl Engine {
             let state = self.lock();
             let target = state.targets.get(id).ok_or_else(|| missing(id))?;
             let sync = target.hangar.clone().ok_or_else(|| format!("{id} does not sync with Hangar right now"))?;
+            if target.protected && keep == Keep::Files {
+                return Err(format!(
+                    "{id} is protected: files never reach its Studio. Keep Studio, or turn protection off."
+                ));
+            }
+            let keys: Vec<String> = match keys.is_empty() {
+                // No keys: every divergence.
+                true => state
+                    .bridges_of(id, Context::Edit, &self.link)
+                    .iter()
+                    .flat_map(|(_, b)| b.diverged.iter().map(|d| d.key.clone()))
+                    .collect(),
+                false => keys.to_vec(),
+            };
             let mut by_bridge: BTreeMap<u64, Vec<Divergence>> = BTreeMap::new();
-            for key in keys {
+            for key in &keys {
                 let found = state
                     .bridges_of(id, Context::Edit, &self.link)
                     .into_iter()
@@ -1429,6 +1526,9 @@ impl Engine {
     /// (or nothing syncs), Ok(false) not yet, Err why one cannot.
     fn synced(&self, id: &TargetId) -> Result<bool, String> {
         let status = self.status(id).ok_or_else(|| missing(id))?;
+        if status.protected {
+            return Ok(true); // nothing is sent to wait for
+        }
         if let Some(problem) = status.studios.iter().find_map(|s| s.problem.as_ref()) {
             return Err(format!("{id}'s Studio {problem}"));
         }
@@ -1880,6 +1980,164 @@ impl Engine {
         Ok(OutputPage { lines, next })
     }
 
+    // ------------------------------------------------------------- Studio places
+
+    /// Studios whose bridge is active, in Edit mode, the most recent first: what `import` reads.
+    pub fn studios(&self) -> Vec<OpenStudio> {
+        let state = self.lock();
+        let mut found: Vec<(&u64, &Bridge)> =
+            state.bridges.iter().filter(|(id, b)| live(**id, b, &self.link) && b.context == Context::Edit).collect();
+        found.sort_by_key(|(_, b)| std::cmp::Reverse(b.seen));
+        let open = |(id, b): (&u64, &Bridge)| OpenStudio {
+            bridge: *id,
+            place_id: b.place.0,
+            universe_id: b.place.1,
+            name: b.place.2.clone(),
+            syncs: b.target.as_ref().map(TargetId::to_string),
+        };
+        found.into_iter().map(open).collect()
+    }
+
+    /// Fails with what to do when a bridge is older than `version`, which `what` needs.
+    fn require(&self, bridge: u64, version: u32, what: &str) -> Result<(), String> {
+        let state = self.lock();
+        let b = state.bridges.get(&bridge).ok_or("That Studio's Hangar bridge is gone")?;
+        match b.status.bridge.unwrap_or(0) {
+            loaded if loaded < version => Err(format!(
+                "{what} needs Hangar bridge {version}; this Studio runs {loaded}. Update the bridge in Settings > \
+                 Agents, then reopen the Studio."
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// A bridge's large result, posted to /upload (see `run_for_upload`).
+    pub(crate) fn upload(&self, bridge: u64, upload: Value) {
+        self.lock().uploads.insert(bridge, upload);
+    }
+
+    /// Run a command whose result is too large for a poll: the bridge posts it to /upload, then
+    /// answers the command.
+    fn run_for_upload(&self, bridge: u64, action: &str, args: Value) -> Result<Value, String> {
+        self.lock().uploads.remove(&bridge);
+        self.link.run(bridge, action, args, EXPORT_TIMEOUT)?;
+        self.lock().uploads.remove(&bridge).ok_or_else(|| "Studio did not send its result".to_string())
+    }
+
+    /// Make a Rojo project named `name` in `folder` (missing or empty) from the place open in the
+    /// Studio of `bridge` (see `studios`): its containers' children, written as two-way sync
+    /// would write them, and a default.project.json. Terrain and service properties stay in Studio.
+    pub fn import(&self, bridge: u64, folder: &Path, name: &str) -> Result<hangar_sync::Imported, String> {
+        if std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some()) {
+            return Err(format!("{} is not empty; import into an empty folder", folder.display()));
+        }
+        self.require(bridge, PLAYTEST_BRIDGE, "Import place")?;
+        let export = self.run_for_upload(bridge, "export", json!({}))?;
+        let roots = export_roots(&export)?;
+        hangar_sync::import(folder, name, &roots)
+    }
+
+    /// Select in the target's Studio the instances `file` makes (a script, a model file or a
+    /// directory). Answers their paths in the place.
+    pub fn select(&self, id: &TargetId, file: &Path) -> Result<Vec<String>, String> {
+        let sync = self.lock().target(id)?.hangar.clone();
+        let sync = sync.ok_or_else(|| format!("{id} does not sync with Hangar right now"))?;
+        let (ids, paths): (Vec<String>, Vec<String>) = {
+            let tree = sync.tree();
+            tree.made_from(file).into_iter().filter_map(|i| Some((i.clone(), tree.instance_path(&i)?))).unzip()
+        };
+        if ids.is_empty() {
+            return Err(format!("No synced instance comes from {}", file.display()));
+        }
+        let bridge = self.edit_bridge(id)?;
+        self.require(bridge, PLAYTEST_BRIDGE, "Selecting in Studio")?;
+        self.command(id, "select", json!({ "ids": ids }), COMMAND_TIMEOUT)?;
+        Ok(paths)
+    }
+
+    /// Render the target's Studio viewport to a PNG in the data folder's renders (see `render`):
+    /// framed on the part or model at `instance` (its path in the place, "Workspace/Map/Door"), or
+    /// what the camera sees. `width` in pixels, the bridge's default when None.
+    pub fn render(
+        &self,
+        id: &TargetId,
+        instance: Option<&str>,
+        width: Option<u32>,
+    ) -> Result<crate::render::Rendered, String> {
+        let bridge = self.edit_bridge(id)?;
+        self.require(bridge, PLAYTEST_BRIDGE, "Render")?;
+        let path: Option<Vec<&str>> = instance.map(|i| i.split('/').filter(|n| !n.is_empty()).collect());
+        let upload = self.run_for_upload(bridge, "render", json!({ "path": path, "width": width }))?;
+        let last = instance.and_then(|i| i.rsplit('/').find(|n| !n.is_empty())).unwrap_or("view");
+        let name: String =
+            last.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(40).collect();
+        let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
+        crate::render::save(&self.data_dir.join("renders"), &format!("{name}-{at}"), &upload)
+    }
+
+    /// What a bridge says is selected in its Studio, kept with the file each instance comes from.
+    pub(crate) fn report_selection(&self, bridge: u64, selection: Selection) {
+        let found = {
+            let state = self.lock();
+            let target = state.bridges.get(&bridge).and_then(|b| b.target.clone());
+            target.and_then(|t| {
+                let found = state.targets.get(&t)?;
+                Some((found.hangar.clone(), found.folder.clone(), t))
+            })
+        };
+        let Some((sync, folder, target)) = found else { return };
+        let mut selected: Vec<Selected> = Vec::new();
+        if let Some(sync) = sync {
+            let tree = sync.tree();
+            for id in selection.ids.iter().take(MAX_SELECTED) {
+                let Some(instance) = tree.instance_path(id) else { continue };
+                let file = tree.owner(id).map(|path| relative_to(&folder, path));
+                selected.push(Selected { instance, file });
+            }
+        }
+        let room = MAX_SELECTED.saturating_sub(selected.len());
+        let others = selection.others.into_iter().take(room).filter(|path| path.len() <= MAX_PLACE_NAME);
+        selected.extend(others.map(|instance| Selected { instance, file: None }));
+        let changed = {
+            let mut state = self.lock();
+            let Some(b) = state.bridges.get_mut(&bridge) else { return };
+            let changed = b.selection != selected;
+            b.selection = selected;
+            changed
+        };
+        if changed {
+            self.changed(&target);
+        }
+    }
+
+    /// Type check the target's files with luau-lsp (see `check`): `files` relative to its folder,
+    /// none for all of it. Uses the live sourcemap while it syncs with Hangar, else one built now.
+    /// Blocks while luau-lsp runs.
+    pub fn check(&self, id: &TargetId, files: &[PathBuf]) -> Result<crate::check::Checked, String> {
+        let (folder, project, live) = {
+            let mut state = self.lock();
+            let target = state.target(id)?;
+            (target.folder.clone(), target.folder.join(&target.project_file), target.hangar.is_some())
+        };
+        let sourcemap = match live && folder.join("sourcemap.json").is_file() {
+            true => folder.join("sourcemap.json"),
+            false => {
+                let map = Tree::open(&project)?.sourcemap();
+                let key = folder.to_string_lossy().to_lowercase();
+                let path = self.data_dir.join("luau-lsp").join(format!("{}-sourcemap.json", short_hash(&key)));
+                std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| e.to_string())?;
+                std::fs::write(&path, map.to_string()).map_err(|e| format!("Could not write the sourcemap: {e}"))?;
+                path
+            }
+        };
+        let definitions = crate::check::definitions(&self.data_dir);
+        let mut checked = crate::check::check(&folder, &sourcemap, definitions.as_deref().ok(), files)?;
+        if let Err(error) = definitions {
+            checked.note = Some(format!("{error}. {}", checked.note.unwrap_or_default()).trim().to_string());
+        }
+        Ok(checked)
+    }
+
     // ------------------------------------------------------------- the bridge port
 
     /// A bridge's poll: record what it says, then answer at once with a sync it lacks, or hold it
@@ -2003,6 +2261,15 @@ impl Engine {
                     diverged.len()
                 ));
             }
+            let selection = before.filter(|b| b.target == target).map(|b| b.selection.clone()).unwrap_or_default();
+            let name = place_name.clone().or(poll.place_name.clone()).unwrap_or_default();
+            let locked_by = poll.locked_by.clone().filter(|_| poll.context == Context::Edit);
+            if locked_by.is_some() && before.is_none_or(|b| b.locked_by != locked_by) {
+                logs.push(format!(
+                    "Team Create: {} syncs this place, so this Studio does not",
+                    locked_by.as_deref().unwrap_or("")
+                ));
+            }
             let bridge = Bridge {
                 context: poll.context,
                 status: poll.status,
@@ -2014,6 +2281,9 @@ impl Engine {
                 closing: closing || idle.is_some(),
                 sync,
                 diverged,
+                place: (poll.place_id, poll.game_id.unwrap_or(0), name),
+                locked_by,
+                selection,
             };
             let before = state.bridges.get(&id);
             if before.map(Bridge::shown) != Some(bridge.shown()) {
@@ -2165,8 +2435,41 @@ fn divergences(tree: &Tree, folder: &Path, bridge: u64, diverged: &Diverged) -> 
 
 /// A file error as the window and agents show it: its path inside the target's folder.
 fn file_error(folder: &Path, path: &Path, message: &str) -> String {
-    let shown = path.strip_prefix(folder).unwrap_or(path).to_string_lossy().replace('\\', "/");
-    format!("{shown}: {message}")
+    format!("{}: {message}", relative_to(folder, path))
+}
+
+/// `path` inside `folder`, with forward slashes, as the window and agents show it.
+fn relative_to(folder: &Path, path: &Path) -> String {
+    path.strip_prefix(folder).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
+/// The containers an export holds: `{"roots": [{"path": ["ReplicatedStorage"], "className",
+/// "children": "<base64 rbxm>"}]}`. Untrusted: it came over the bridge port.
+fn export_roots(export: &Value) -> Result<Vec<ImportRoot>, String> {
+    use base64::Engine as _;
+    let roots = export.get("roots").and_then(Value::as_array).ok_or("Studio's export has no roots")?;
+    roots
+        .iter()
+        .map(|root| {
+            let path: Vec<String> = root
+                .get("path")
+                .and_then(Value::as_array)
+                .map(|names| names.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let class = root.get("className").and_then(Value::as_str).unwrap_or_default().to_string();
+            let fine = |name: &String| !name.is_empty() && name.len() <= 100 && !name.contains(['/', '\\']);
+            if path.is_empty() || path.len() > 2 || !path.iter().all(fine) || class.is_empty() {
+                return Err("Studio's export names a container Hangar does not import".to_string());
+            }
+            let children = match root.get("children").and_then(Value::as_str) {
+                Some(b64) if !b64.is_empty() => base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("{}: the model is not base64: {e}", path.join("/")))?,
+                _ => Vec::new(),
+            };
+            Ok(ImportRoot { path, class, children })
+        })
+        .collect()
 }
 
 impl Target {
@@ -2189,6 +2492,8 @@ impl Target {
             patches: VecDeque::new(),
             file_errors: Vec::new(),
             writeback: true,
+            protected: false,
+            playtest_sync: false,
             fresh: None,
             logs: VecDeque::new(),
             log_seq: 0,
@@ -2540,7 +2845,7 @@ mod tests {
             ..writer(&file, None)
         };
         engine.report_bridge(1, hydrated, None);
-        let diverged = engine.status(&lane).unwrap().diverged;
+        let diverged = engine.status(&lane).unwrap().sync.diverged;
         assert_eq!(
             diverged,
             vec![
@@ -2562,5 +2867,103 @@ mod tests {
         assert!(reply["skipped"][0].as_str().unwrap().contains("resolve it first"), "{reply}");
         assert_eq!(std::fs::read_to_string(dir.path().join("game/src/main.server.luau")).unwrap(), "print(1)");
         assert!(engine.resolve(&lane, &["1:nope".into()], Keep::Files).is_err());
+    }
+
+    /// A poll from a bridge 6 in `context`.
+    fn bridge6(place_id: u64, place_name: Option<&str>, context: Context) -> Poll {
+        let status = Reported { bridge: Some(PLAYTEST_BRIDGE), ..Reported::default() };
+        Poll { status, ..poll(place_id, place_name, context) }
+    }
+
+    #[test]
+    fn a_protected_place_matches_its_studio_but_never_sends_it_files() {
+        let (dir, engine, _lane, _file) = hangar_lane();
+        let place =
+            engine.add_place("Lobby", &dir.path().join("game"), Some((123456, 654321)), SyncMode::Hangar).unwrap();
+        engine.set_protected(&place, true).unwrap();
+        assert!(engine.set_protected(&TargetId::lane("Lobby", "a1"), true).is_err(), "lanes are never protected");
+        engine.serve(&place).unwrap();
+        engine.report_bridge(1, bridge6(123456, None, Context::Edit), None);
+        assert_eq!(next(&engine, 1).unwrap().0, "hydrate", "it is matched, so its edits can come back");
+        let script = dir.path().join("game/src/main.server.luau");
+        std::fs::write(&script, "print(2)").unwrap();
+        let sync = engine.lock().targets[&place].hangar.clone().unwrap();
+        engine.on_files(&place, &sync, vec![std::path::absolute(&script).unwrap()]);
+        assert_eq!(engine.status(&place).unwrap().sync.revision, 1);
+        assert_eq!(next(&engine, 1), None, "no file change is sent");
+        assert_eq!(engine.synced(&place), Ok(true), "and nothing is waited on");
+        let error = engine.resolve(&place, &[], Keep::Files).unwrap_err();
+        assert!(error.contains("protected"), "{error}");
+    }
+
+    #[test]
+    fn a_playtest_server_takes_file_changes_only_with_playtest_sync_on() {
+        let (_dir, engine, lane, file) = hangar_lane();
+        engine.report_bridge(1, writer(&file, None), None);
+        engine.report_bridge(2, bridge6(0, Some(&file), Context::Server), None);
+        assert!(engine.sync_answer(2).is_empty(), "off by default");
+        engine.set_playtest_sync(&lane, true).unwrap();
+        assert_eq!(next(&engine, 2).unwrap().0, "hydrate");
+        edit(&engine, &lane, "print(2)");
+        assert_eq!(next(&engine, 2).unwrap().1["updated"][0]["source"], "print(2)");
+        // The playtest is not one of the lane's Studios: it never holds up the barrier.
+        engine.report_bridge(1, writer(&file, Some(1)), None);
+        assert_eq!(engine.synced(&lane), Ok(true));
+        let old = Poll {
+            status: Reported { bridge: Some(WRITEBACK_BRIDGE), ..Reported::default() },
+            ..bridge6(0, Some(&file), Context::Server)
+        };
+        engine.report_bridge(3, old, None);
+        assert!(engine.sync_answer(3).is_empty(), "an older bridge cannot sync a playtest");
+    }
+
+    #[test]
+    fn in_team_create_a_studio_locked_out_does_not_sync() {
+        let (_dir, engine, lane, file) = hangar_lane();
+        let locked = Poll { locked_by: Some("Alex Rivera".into()), ..bridge6(0, Some(&file), Context::Edit) };
+        engine.report_bridge(1, locked, None);
+        assert!(engine.sync_answer(1).is_empty());
+        let status = engine.status(&lane).unwrap();
+        assert_eq!(status.sync.locked_by.as_deref(), Some("Alex Rivera"));
+        assert!(status.studios.is_empty(), "it is not one of the lane's syncing Studios");
+        assert_eq!(engine.synced(&lane), Ok(true));
+        // Once it holds the lock, it syncs.
+        engine.report_bridge(1, bridge6(0, Some(&file), Context::Edit), None);
+        assert_eq!(engine.status(&lane).unwrap().sync.locked_by, None);
+        assert_eq!(engine.status(&lane).unwrap().studios.len(), 1);
+    }
+
+    #[test]
+    fn a_studio_selection_names_the_files_behind_it_and_studios_are_listed() {
+        let (_dir, engine, lane, file) = hangar_lane();
+        let main = main_id(&engine, &lane);
+        engine.report_bridge(1, Poll { game_id: Some(654321), ..bridge6(0, Some(&file), Context::Edit) }, None);
+        let selection = Selection { ids: vec![main, "gone".into()], others: vec!["Workspace/Camera".into()] };
+        engine.report_selection(1, selection);
+        assert_eq!(
+            engine.status(&lane).unwrap().sync.selection,
+            vec![
+                Selected { instance: "ServerScriptService/Main".into(), file: Some("src/main.server.luau".into()) },
+                Selected { instance: "Workspace/Camera".into(), file: None },
+            ]
+        );
+        let open = engine.studios();
+        assert_eq!(open.len(), 1);
+        assert_eq!((open[0].bridge, open[0].universe_id, open[0].syncs.as_deref()), (1, 654321, Some("Lobby/a1")));
+        assert_eq!(open[0].name, file);
+    }
+
+    #[test]
+    fn exports_name_only_containers_hangar_imports() {
+        let fine = json!({ "roots": [{ "path": ["StarterPlayer", "StarterPlayerScripts"],
+            "className": "StarterPlayerScripts", "children": "" }] });
+        assert_eq!(export_roots(&fine).unwrap()[0].path, ["StarterPlayer", "StarterPlayerScripts"]);
+        for bad in [
+            json!({}),
+            json!({ "roots": [{ "path": ["../x"], "className": "Folder" }] }),
+            json!({ "roots": [{ "path": ["A", "B", "C"], "className": "Folder" }] }),
+        ] {
+            assert!(export_roots(&bad).is_err(), "{bad}");
+        }
     }
 }

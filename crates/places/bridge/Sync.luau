@@ -1,7 +1,8 @@
 --!strict
 -- SPDX-License-Identifier: MPL-2.0
--- Hangar Sync in an Edit-mode Studio (docs/sync.md). The bridge calls it; it reaches Hangar only
--- through the `send` function the bridge hands Sync.watch.
+-- Hangar Sync in an Edit-mode Studio, and with playtest sync in a playtest's server (docs/sync.md).
+-- The bridge calls it; it reaches Hangar only through the `send` function the bridge hands
+-- Sync.watch. A playtest's server only matches and applies; it never watches.
 --
 -- Hangar names every synced instance by an id. This module keeps the id <-> Instance map:
 -- - Sync.collect, once on activation: a place file Hangar built stamps each synced instance with
@@ -24,6 +25,7 @@
 
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local CollectionService = game:GetService("CollectionService")
+local RunService = game:GetService("RunService")
 local EncodingService = game:GetService("EncodingService")
 local ReflectionService = game:GetService("ReflectionService")
 local SerializationService = game:GetService("SerializationService")
@@ -838,6 +840,19 @@ local function update(change: any)
 		end
 		(live :: any).Source = change.source
 	end
+	-- Terrain's colors have no property, only SetMaterialColor: { Grass = { r, g, b }, ... }.
+	if type(change.materialColors) == "table" and live:IsA("Terrain") then
+		for name, rgb in change.materialColors do
+			if type(name) == "string" and type(rgb) == "table" then
+				pcall(function()
+					(live :: Terrain):SetMaterialColor(
+						(Enum.Material :: any)[name],
+						Color3.fromRGB(tonumber(rgb[1]) or 0, tonumber(rgb[2]) or 0, tonumber(rgb[3]) or 0)
+					)
+				end)
+			end
+		end
+	end
 end
 
 -- Add a model under the instance named `parent`, recording its ids and the owned ones among them.
@@ -881,7 +896,8 @@ end
 -- and raise its error.
 local function recorded(label: string, f: () -> ())
 	local before, beforeOf = table.clone(ids), table.clone(idOf)
-	local recording = ChangeHistoryService:TryBeginRecording(label)
+	-- A playtest has no undo history.
+	local recording = if RunService:IsEdit() then ChangeHistoryService:TryBeginRecording(label) else nil
 	local ok, problem = pcall(quietly, f)
 	if recording then
 		ChangeHistoryService:FinishRecording(
@@ -966,9 +982,14 @@ function Sync.resolve(args: any): any
 	error("keep must be files or studio", 0)
 end
 
--- The instance named `id`, for tests.
+-- The instance named `id`, if this Studio has it.
 function Sync.get(id: string): Instance?
 	return ids[id]
+end
+
+-- The id of a synced instance.
+function Sync.idOf(instance: Instance): string?
+	return idOf[instance]
 end
 
 return Sync
