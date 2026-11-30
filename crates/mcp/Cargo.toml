@@ -11,6 +11,7 @@ name = "HangarMCP"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 hangar-control.workspace = true
 hangar-core.workspace = true
 hangar-server.workspace = true

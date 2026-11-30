@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use hangar_control::{
     ActionReply, ActionRequest, Call, ClaimTask, EndReason, GetSkill, HostKind, LaneCall, ListPlaces, ListSkills,
-    ListTasks, LuauContext, Playtest, PlaytestStatus, ReadOutput, Render, RunLuau, StartTask, StudioTool, SyncCall,
-    SyncMode, SyncReply, SyncState, WaitApproval,
+    ListTasks, LuauContext, Playtest, PlaytestStatus, Render, RunLuau, StartTask, StudioTool, SyncCall, SyncMode,
+    SyncReply, SyncState, WaitApproval,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -21,6 +21,16 @@ use crate::studio;
 
 /// A tool's arguments, as the agent sent them.
 pub type Args = Map<String, Value>;
+
+/// A tool's result: text, and an image file to show with it.
+pub struct Reply {
+    pub text: String,
+    pub image: Option<PathBuf>,
+}
+
+/// Seconds a playtest run waits by default, and at most.
+const RUN_SECONDS: u64 = 5;
+const MAX_RUN_SECONDS: u64 = 60;
 
 /// Which hosts list a tool.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,7 +50,7 @@ impl Offered {
     }
 }
 
-const CONTEXT: &str = "edit (default), or server: the server of a playtest you started";
+const CONTEXT: &str = "server: in a playtest you started";
 
 /// Every tool with who offers it, in the order agents see them.
 fn all() -> Vec<(Offered, Value)> {
@@ -50,22 +60,22 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::App,
             json!({
                 "name": "task",
-                "description": "Your task. list: tasks the user queued. claim: take one. start: begin your own. \
-                    The reply names the skills for its role.",
+                "description": "Your task. list: what the user queued. claim: take one. start: begin your own. The \
+                    reply names the skills for its role.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["list", "claim", "start"]},
-                    "task": {"type": "integer", "description": "For claim: the task id"},
+                    "task": {"type": "integer", "description": "For claim"},
                     "title": {"type": "string", "description": "For start: a few words"},
                     "goal": {"type": "string", "description": "For start: what done looks like"},
-                    "place": {"type": "string", "description": "For start: the place it is about"}}},
+                    "place": {"type": "string", "description": "For start"}}},
             }),
         ),
         (
             Offered::App,
             json!({
                 "name": "places",
-                "description": "The game's places: their live and test place IDs, project folder, sync mode and \
-                    state, and lanes in use.",
+                "description": "The game's places: live and test place IDs, project folder, sync mode and state, \
+                    lanes in use.",
                 "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
             }),
         ),
@@ -73,12 +83,11 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::App,
             json!({
                 "name": "lane",
-                "description": "Your lane of a place: the place's folder in your own working copy, synced into a \
-                    Studio of its own in the place's sync mode. open gives you the folder; edit files there. close closes \
-                    its Studio and stops its sync.",
+                "description": "Your lane of a place: its folder in your working copy, synced into a Studio of its \
+                    own. open gives the folder; edit files there. close closes its Studio.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["open", "close"]},
-                    "place": {"type": "string", "description": "For open: place name"},
+                    "place": {"type": "string", "description": "For open"},
                     "hidden": {"type": "boolean", "description": "For open: Studio without a window. Omit for the \
                         user's setting."}}},
             }),
@@ -87,9 +96,8 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "run_luau",
-                "description": "Run Luau in Studio with plugin permissions; get what it returns and prints. In Edit \
-                    mode it first waits until Studio has your latest file edits. Edits it makes to instances synced from \
-                    files are written to those files, and the reply names them.",
+                "description": "Run Luau in Studio with plugin permissions; returns what it returns and prints. Edits \
+                    to synced instances are written to their files.",
                 "inputSchema": {"type": "object", "required": ["code"], "additionalProperties": false, "properties": {
                     "code": {"type": "string"},
                     "context": context}},
@@ -99,14 +107,12 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "tree",
-                "description": "The place's instances as a tree: name, class, and the file each synced one comes \
-                    from. Without path: the main services.",
+                "description": "Instances as a tree: name, class, the file a synced one comes from. Siblings with \
+                    the same name and class show once with a count. Without path: the main services.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "path": {"type": "string", "description": "Where to start, Workspace/Map"},
-                    "depth": {"type": "integer", "minimum": 1, "maximum": 10, "description": "Levels below path; 2 \
-                        when omitted"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Instances shown; 200 \
-                        when omitted"},
+                    "path": {"type": "string", "description": "Workspace/Map"},
+                    "depth": {"type": "integer", "minimum": 1, "maximum": 10, "description": "Default 2"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Default 200"},
                     "context": context}},
             }),
         ),
@@ -114,14 +120,14 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "search",
-                "description": "Find instances by name (part of it, any case), class (IsA) or script source (exact \
-                    text; the reply shows matching lines). Searches the main services, or under a path.",
+                "description": "Find instances by name (part, any case), class (IsA) or script source (exact text; \
+                    shows matching lines), in the main services or under a path.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "name": {"type": "string"},
                     "class": {"type": "string", "description": "BasePart finds every part"},
-                    "source": {"type": "string", "description": "Text in a script's source"},
-                    "under": {"type": "string", "description": "Search below this path"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "50 when omitted"},
+                    "source": {"type": "string"},
+                    "under": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 50"},
                     "context": context}},
             }),
         ),
@@ -129,8 +135,8 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "inspect",
-                "description": "One instance: its properties (what Studio's Properties window shows, or those named), \
-                    attributes, tags, children and file. Values come in the form instance set takes back.",
+                "description": "One instance: properties that differ from a new one's (or those named), attributes, \
+                    tags, children, file. Values come in the form instance set takes.",
                 "inputSchema": {"type": "object", "required": ["path"], "additionalProperties": false, "properties": {
                     "path": {"type": "string"},
                     "properties": {"type": "array", "items": {"type": "string"}},
@@ -143,23 +149,25 @@ fn all() -> Vec<(Offered, Value)> {
                 "name": "instance",
                 "description": "Change instances in Studio, one undo step per call. set: properties ({\"Anchored\": \
                     true, \"Color\": \"#FF8800\", \"Size\": [4, 1, 2], \"Material\": \"Neon\"}, refs as paths), \
-                    attributes (null removes one) and tags (the whole list). create: class under parent, with name, \
-                    properties, source. delete: path or paths. clone: path into parent (its own when omitted). move: \
-                    path into parent. insert: a Creator Store asset Studio can load, under parent (Workspace when \
-                    omitted). Changes to instances synced from files are written to those files; where two-way sync \
-                    is off they are refused.",
-                "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
+                    attributes (null removes) and tags (the whole list) on path or paths. create: class under \
+                    parent, with name, properties, attributes, tags, source and children (each the same shape). \
+                    delete: path or paths. clone: path into parent (its own when omitted). move: path or paths into \
+                    parent. insert: a Creator Store asset under parent. ops: several of these, each {action, ...}, \
+                    in order, all or nothing. Changes to synced instances are written to their files.",
+                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["set", "create", "delete", "clone", "move", "insert"]},
                     "path": {"type": "string"},
-                    "paths": {"type": "array", "items": {"type": "string"}, "description": "For delete"},
+                    "paths": {"type": "array", "items": {"type": "string"}},
                     "parent": {"type": "string"},
-                    "class": {"type": "string", "description": "For create"},
-                    "name": {"type": "string", "description": "For create and clone"},
+                    "class": {"type": "string"},
+                    "name": {"type": "string"},
                     "properties": {"type": "object"},
                     "attributes": {"type": "object"},
                     "tags": {"type": "array", "items": {"type": "string"}},
-                    "source": {"type": "string", "description": "For create: a script's source"},
-                    "asset": {"type": "integer", "description": "For insert: the asset id"},
+                    "source": {"type": "string"},
+                    "children": {"type": "array", "items": {"type": "object"}},
+                    "asset": {"type": "integer"},
+                    "ops": {"type": "array", "items": {"type": "object"}},
                     "context": context}},
             }),
         ),
@@ -167,22 +175,21 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "script",
-                "description": "Read or change a script. read: numbered lines (from and to for part of it). write: \
-                    replace the whole source. replace: old text with new (old must match once, or pass all). lines: \
-                    replace lines start to end with text (end = start - 1 inserts, text \"\" deletes). A script synced \
-                    from a file is changed in that file, which syncs to Studio; the reply says which.",
+                "description": "Read or change a script. read: numbered lines (from, to). write: the whole source. \
+                    replace: old with new (old must match once, or pass all). lines: replace lines start to end with \
+                    text (end = start - 1 inserts, text \"\" deletes). A synced script is changed in its file.",
                 "inputSchema": {"type": "object", "required": ["action", "path"], "additionalProperties": false,
                     "properties": {
                         "action": {"type": "string", "enum": ["read", "write", "replace", "lines"]},
-                        "path": {"type": "string", "description": "The script, ServerScriptService/Main"},
+                        "path": {"type": "string"},
                         "from": {"type": "integer", "minimum": 1},
                         "to": {"type": "integer", "minimum": 1},
-                        "source": {"type": "string", "description": "For write"},
+                        "source": {"type": "string"},
                         "old": {"type": "string"},
                         "new": {"type": "string"},
                         "all": {"type": "boolean"},
                         "start": {"type": "integer", "minimum": 1},
-                        "end": {"type": "integer", "minimum": 0, "description": "start when omitted"},
+                        "end": {"type": "integer", "minimum": 0},
                         "text": {"type": "string"}}},
             }),
         ),
@@ -190,8 +197,8 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "selection",
-                "description": "What is selected in Studio, with the file behind each synced instance. set: select \
-                    paths, or what a file of the synced project makes (file, from your working directory).",
+                "description": "What is selected in Studio, with each synced instance's file. set: select paths, or \
+                    what a project file makes (file, from your working directory).",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["get", "set"], "default": "get"},
                     "paths": {"type": "array", "items": {"type": "string"}},
@@ -202,70 +209,66 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "render",
-                "description": "A PNG of Studio's viewport in Edit mode: framed on the part or model at instance, or \
-                    what the camera sees. Returns its path; read the file to look at it.",
+                "description": "An image of Studio's viewport in Edit mode, framed on the part or model at instance, \
+                    or what the camera sees. Also saved as a PNG.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "instance": {"type": "string", "description": "Its path, Workspace/Map/Door. Omit for the \
-                        camera's view"},
-                    "width": {"type": "integer", "minimum": 16, "maximum": 1600, "description": "Pixels; 768 when \
-                        omitted"}}},
+                    "instance": {"type": "string"},
+                    "width": {"type": "integer", "minimum": 16, "maximum": 1600, "description": "Default 768"}}},
             }),
         ),
         (
             Offered::All,
             json!({
                 "name": "playtest",
-                "description": "Start or stop a playtest. players 1 is a solo playtest; 2 to 8 start a local server \
-                    and that many clients. Their Output shows in studio_output, client lines marked with the player's \
-                    name. While one runs, tools take context server to work in its server.",
+                "description": "run: start a playtest, wait seconds, run code in its server, stop it, and return its \
+                    Output. start and stop leave it running between calls; tools then take context server. players \
+                    1 is solo; 2 to 8 start a server and that many clients.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["start", "stop"]},
-                    "players": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1}}},
+                    "action": {"type": "string", "enum": ["run", "start", "stop"]},
+                    "players": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1},
+                    "seconds": {"type": "integer", "minimum": 0, "maximum": 60, "description": "For run; default 5"},
+                    "code": {"type": "string", "description": "For run: Luau for the server, after the wait"}}},
             }),
         ),
         (
             Offered::All,
             json!({
                 "name": "studio_output",
-                "description": "Studio's Output (Edit, a playtest's server and clients), oldest first, each line \
-                    after its number. Pass after (the last number you saw) for new lines only.",
+                "description": "Studio's Output (Edit, playtest server and clients) since your last read, oldest \
+                    first; repeated lines once with a count.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "after": {"type": "integer", "minimum": 0},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 500}}},
+                    "all": {"type": "boolean", "description": "Everything kept, not just new lines"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Default 200, the newest"}}},
             }),
         ),
         (
             Offered::All,
             json!({
                 "name": "sync",
-                "description": "Hangar Sync between your files and Studio, both ways. status: each target with its \
-                    folder, mode, revision, the revision each Studio applied, files that failed to load, its latest \
-                    log, whether two-way sync is on (writeback, set by the user), divergences (diverged: where Studio \
-                    and the files disagree) and the journal folder; plus the open Studios import can read. resolve: \
-                    settle divergences, keep files (Studio gets the files) or studio (the files get Studio's version); \
-                    keys from status, none for all. build: write a place file (.rbxl) of the project to path. import: \
-                    make a project in path (an empty folder) from the place open in a Studio listed by status.",
+                "description": "Hangar Sync between your files and Studio. status: each target (folder, mode, \
+                    revision, each Studio's applied revision, files that failed to load, last log, writeback on or \
+                    off, divergences, journal) and the Studios import can read. resolve: settle divergences by key \
+                    (none for all), keep files or studio. build: a .rbxl of the project at path. import: a project in \
+                    path (an empty folder) from a Studio listed by status.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["status", "resolve", "build", "import"]},
-                    "path": {"type": "string", "description": "For build: the .rbxl to write. For import: the new \
-                        project's folder. Relative to your working directory"},
-                    "place": {"type": "string", "description": "For build in Hangar: the place. Omit for your lane's"},
-                    "keys": {"type": "array", "items": {"type": "string"},
-                        "description": "For resolve: divergence keys from status; omit for all"},
-                    "keep": {"type": "string", "enum": ["files", "studio"], "description": "For resolve"},
-                    "studio": {"type": "integer", "description": "For import: the Studio's bridge id from status"},
-                    "name": {"type": "string", "description": "For import: the project's name. Omit for the folder's"}}},
+                    "path": {"type": "string", "description": "Relative to your working directory"},
+                    "place": {"type": "string", "description": "For build in Hangar; omit for your lane's"},
+                    "keys": {"type": "array", "items": {"type": "string"}},
+                    "keep": {"type": "string", "enum": ["files", "studio"]},
+                    "studio": {"type": "integer", "description": "For import: a bridge id from status"},
+                    "name": {"type": "string", "description": "For import; default the folder's"}}},
             }),
         ),
         (
             Offered::All,
             json!({
                 "name": "check",
-                "description": "Type check the project with luau-lsp (the game's own, through Rokit) and its \
-                    sourcemap, with Roblox's API types. Returns diagnostics as file:line:column kind: message.",
+                "description": "Type check the project with luau-lsp, its sourcemap and Roblox's API types. Returns \
+                    file:line:column kind: message.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "files": {"type": "array", "items": {"type": "string"},
-                        "description": "Files to check, relative to the project folder. Omit for all of it"}}},
+                        "description": "Relative to the project folder; omit for all"}}},
             }),
         ),
         (
@@ -397,18 +400,48 @@ enum SelectionCall {
 }
 
 #[derive(Deserialize)]
+struct OutputArgs {
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+/// `playtest` with action run: start, wait, run code in the server, stop.
+#[derive(Deserialize)]
+struct PlaytestRun {
+    #[serde(default)]
+    players: Option<u8>,
+    #[serde(default)]
+    seconds: Option<u64>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct CheckArgs {
     #[serde(default)]
     files: Vec<PathBuf>,
 }
 
-/// Runs a tool the session's host offers; the text is the agent's result.
-pub fn run(session: &Session, name: &str, args: &Args) -> Result<String, String> {
+/// Runs a tool the session's host offers; the reply is the agent's result.
+pub fn run(session: &Session, name: &str, args: &Args) -> Result<Reply, String> {
     let host = session.host();
     let offered = all().into_iter().find(|(_, spec)| spec["name"] == name).map(|(offered, _)| offered);
     if !offered.is_some_and(|offered| offered.by(host)) {
         return Err(format!("Unknown tool {name}"));
     }
+    if name == "render" {
+        let rendered = session.call(&parse::<Render>(args)?).map_err(|error| studio::hint(session, error))?;
+        let text = format!("Saved {} ({}x{}).", rendered.path.display(), rendered.width, rendered.height);
+        return Ok(Reply { text, image: Some(rendered.path) });
+    }
+    text(session, name, args).map(|text| Reply { text, image: None })
+}
+
+/// Runs a tool whose result is text alone.
+fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
+    let host = session.host();
     let cwd = session.cwd();
     let value = Value::Object(args.clone());
     let read = |tool: StudioTool| {
@@ -444,14 +477,10 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<String, String>
                 Ok(studio::selection(cwd, &reply.result))
             }
         },
-        "render" => {
-            let rendered = session.call(&parse::<Render>(args)?).map_err(|error| studio::hint(session, error))?;
-            Ok(format!(
-                "Saved {} ({}x{}). Read the file to look at it.",
-                rendered.path.display(),
-                rendered.width,
-                rendered.height
-            ))
+        "playtest" if args.get("action").and_then(Value::as_str) == Some("run") => {
+            let run = parse::<PlaytestRun>(args)?;
+            let seconds = run.seconds.unwrap_or(RUN_SECONDS).min(MAX_RUN_SECONDS);
+            studio::playtest_run(session, run.players.unwrap_or(1), seconds, run.code)
         }
         "playtest" => {
             let PlaytestStatus { running, players } =
@@ -462,7 +491,10 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<String, String>
                 (false, _) => "Playtest stopped.".into(),
             })
         }
-        "studio_output" => Ok(studio::output(&session.call(&parse::<ReadOutput>(args)?)?.lines)),
+        "studio_output" => {
+            let OutputArgs { all, limit } = parse(args)?;
+            studio::read_output(session, all, limit)
+        }
         "sync" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or_default();
             if !sync_actions(host).contains(&action) {

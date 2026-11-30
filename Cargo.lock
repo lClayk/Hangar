@@ -3101,6 +3101,7 @@ dependencies = [
 name = "hangar-mcp"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "hangar-control",
  "hangar-core",
  "hangar-server",

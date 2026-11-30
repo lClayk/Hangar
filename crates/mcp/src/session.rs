@@ -50,6 +50,9 @@ struct Live {
     registered: Registered,
     /// Set while this process hosts the bridge.
     hosted: Option<Hosted>,
+    /// The last Output line read, so studio_output shows only newer ones. A new registration
+    /// starts over: another host numbers its lines anew.
+    output_seen: u64,
 }
 
 /// What a call needs from the live session.
@@ -79,7 +82,7 @@ impl Session {
             Some(client) => {
                 let register = Register { client: info.clone(), cwd: self.cwd.clone(), pid: std::process::id() };
                 let registered = client.call(None, &register).map_err(|error| error.to_string())?;
-                Ok(Live { client: client.clone(), registered, hosted: None })
+                Ok(Live { client: client.clone(), registered, hosted: None, output_seen: 0 })
             }
             None => connect(self.port, &self.cwd, info),
         }
@@ -169,6 +172,21 @@ impl Session {
         self.registered().map_or(HostKind::App, |registered| registered.host)
     }
 
+    /// The last Studio Output line this session read (0 for none).
+    pub fn output_seen(&self) -> u64 {
+        match &self.state().phase {
+            Phase::Live(live) => live.output_seen,
+            _ => 0,
+        }
+    }
+
+    /// Records that the session read Output up to line `seq`.
+    pub fn saw_output(&self, seq: u64) {
+        if let Phase::Live(live) = &mut self.state().phase {
+            live.output_seen = live.output_seen.max(seq);
+        }
+    }
+
     /// Whether this process hosts the bridge itself.
     pub fn hosting(&self) -> bool {
         matches!(&self.state().phase, Phase::Live(Live { hosted: Some(_), .. }))
@@ -207,7 +225,7 @@ fn connect(port: u16, cwd: &Path, info: &ClientInfo) -> Result<Live, String> {
     let register = Register { client: info.clone(), cwd: cwd.to_path_buf(), pid: std::process::id() };
     if let Some(client) = Client::for_bridge(port) {
         match client.call(None, &register) {
-            Ok(registered) => return Ok(Live { client, registered, hosted: None }),
+            Ok(registered) => return Ok(Live { client, registered, hosted: None, output_seen: 0 }),
             Err(ClientError::NotRunning) => {} // a control file left by a host that crashed
             Err(error) => return Err(error.to_string()),
         }
@@ -216,12 +234,12 @@ fn connect(port: u16, cwd: &Path, info: &ClientInfo) -> Result<Live, String> {
     if data.join("account.json").is_file() {
         let client = Client::locate();
         let registered = client.call(None, &register).map_err(|error| error.to_string())?;
-        return Ok(Live { client, registered, hosted: None });
+        return Ok(Live { client, registered, hosted: None, output_seen: 0 });
     }
     let hosted = Hosted::start(port, cwd, data)?;
     let client = Client::for_bridge(port).ok_or("The bridge this process hosts has no control file")?;
     let registered = client.call(None, &register).map_err(|error| error.to_string())?;
-    Ok(Live { client, registered, hosted: Some(hosted) })
+    Ok(Live { client, registered, hosted: Some(hosted), output_seen: 0 })
 }
 
 /// The bridge port served by this process: a Hangar Sync server whose one target is the working

@@ -20,7 +20,9 @@ const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const STUDIO: &str = "Studio tools work on the connected Studio's place. Instances are named by their path from the \
 DataModel, Workspace/Map/Door, as tree and search show them; inspect's values go back into instance set as they are. \
 Every Studio tool and run_luau in Edit mode first waits until Studio has your latest file edits. Use tree, search and \
-inspect to look, instance and script to change, run_luau for anything else. While a playtest runs, pass context \
+inspect to look, instance and script to change, run_luau for anything else. Batch changes: instance ops, create with \
+children, set and move on paths. playtest run plays, runs your code in the server, stops, and returns the Output in \
+one call; studio_output returns only lines since your last read. While a playtest you started runs, pass context \
 server to work in its server.";
 
 /// For a host that syncs files with Studio.
@@ -113,10 +115,10 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
             let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
             let no_args = Map::new();
             let args = params.get("arguments").and_then(Value::as_object).unwrap_or(&no_args);
-            let text = tools::run(session, name, args);
-            let failed = text.is_err();
-            let text = text.unwrap_or_else(|message| message);
-            json!({"content": [{"type": "text", "text": text}], "isError": failed})
+            match tools::run(session, name, args) {
+                Ok(reply) => json!({"content": content(reply), "isError": false}),
+                Err(message) => json!({"content": [{"type": "text", "text": message}], "isError": true}),
+            }
         }
         _ => return Some(error(id.clone(), -32601, &format!("Method not found: {method}"))),
     };
@@ -157,6 +159,17 @@ fn instructions(session: &Session) -> String {
         }
     }
     text
+}
+
+/// A tool's reply as MCP content: its text, then its image when the file can be read.
+fn content(reply: tools::Reply) -> Vec<Value> {
+    use base64::Engine as _;
+    let mut content = vec![json!({"type": "text", "text": reply.text})];
+    if let Some(data) = reply.image.and_then(|path| std::fs::read(path).ok()) {
+        let data = base64::engine::general_purpose::STANDARD.encode(data);
+        content.push(json!({"type": "image", "data": data, "mimeType": "image/png"}));
+    }
+    content
 }
 
 fn error(id: Value, code: i32, message: &str) -> Value {

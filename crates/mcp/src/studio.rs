@@ -8,10 +8,11 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::time::Duration;
 
 use hangar_control::{
-    HostKind, LuauContext, LuauResult, OutputLine, StudioCall, StudioReply, StudioTool, StudioWrite, SyncCall,
-    SyncReply,
+    HostKind, LuauContext, LuauResult, OutputLine, Playtest, ReadOutput, RunLuau, StudioCall, StudioReply, StudioTool,
+    StudioWrite, SyncCall, SyncReply,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,6 +21,11 @@ use crate::session::Session;
 
 /// Lines `script read` shows at most.
 const MAX_READ_LINES: usize = 400;
+/// Output lines a read shows at most, the newest.
+pub const OUTPUT_LINES: u32 = 200;
+/// How long a playtest run lets its last Output reach Hangar before stopping (the bridge sends it
+/// every half second).
+const OUTPUT_SETTLE: Duration = Duration::from_millis(700);
 
 /// Runs a Studio tool. A missing Studio, outside the app, gets how to connect one.
 pub fn call(session: &Session, tool: StudioTool, args: Value, context: LuauContext) -> Result<StudioReply, String> {
@@ -108,24 +114,101 @@ fn output_lines(out: &mut String, lines: &[OutputLine]) {
     }
 }
 
-/// Studio's Output lines, `seq` first so `after` can resume.
-pub fn output(lines: &[OutputLine]) -> String {
+/// Studio's Output lines, oldest first, a run of the same line once with how many times it came.
+/// `cut` says older lines were left out.
+pub fn output(lines: &[OutputLine], cut: bool) -> String {
     if lines.is_empty() {
         return "No new output.".into();
     }
     let mut out = String::new();
-    for line in lines {
-        let level = serde_json::to_value(line.level).ok();
-        match level.as_ref().and_then(Value::as_str).filter(|level| *level != "output") {
-            Some(level) => {
-                let _ = writeln!(out, "{}  {level}: {}", line.seq, line.text);
-            }
-            None => {
-                let _ = writeln!(out, "{}  {}", line.seq, line.text);
-            }
+    if cut {
+        let _ = writeln!(out, "(Only the newest {} lines.)", lines.len());
+    }
+    let mut rest = lines;
+    while let Some(line) = rest.first() {
+        // Studio prints an error's stack as lines between Stack Begin and Stack End: one line here.
+        if line.text == "Stack Begin" {
+            let frames: Vec<String> =
+                rest[1..].iter().take_while(|next| next.text != "Stack End").map(|next| frame(&next.text)).collect();
+            let _ = writeln!(out, "  at {}", frames.join(", "));
+            rest = &rest[(frames.len() + 2).min(rest.len())..];
+            continue;
         }
+        let run = rest.iter().take_while(|next| next.level == line.level && next.text == line.text).count();
+        let level = serde_json::to_value(line.level).ok();
+        if let Some(level) = level.as_ref().and_then(Value::as_str).filter(|level| *level != "output") {
+            let _ = write!(out, "{level}: ");
+        }
+        out.push_str(&line.text);
+        if run > 1 {
+            let _ = write!(out, " (x{run})");
+        }
+        out.push('\n');
+        rest = &rest[run..];
     }
     out.trim_end().to_string()
+}
+
+/// "Script 'ServerScriptService.Main', Line 3" as "ServerScriptService.Main:3".
+fn frame(text: &str) -> String {
+    let parsed = text.strip_prefix("Script '").and_then(|rest| rest.split_once("', Line "));
+    parsed.map_or_else(|| text.to_string(), |(script, line)| format!("{script}:{line}"))
+}
+
+/// Studio's Output since the session last read it (or all Hangar keeps, with `all`), at most
+/// `limit` lines, the newest.
+pub fn read_output(session: &Session, all: bool, limit: Option<u32>) -> Result<String, String> {
+    let limit = limit.unwrap_or(OUTPUT_LINES);
+    let after = if all { None } else { Some(session.output_seen()) };
+    let lines = session.call(&ReadOutput { after, limit: Some(limit) })?.lines;
+    if let Some(last) = lines.last() {
+        session.saw_output(last.seq);
+    }
+    Ok(output(&lines, lines.len() as u32 >= limit))
+}
+
+/// Start a playtest of `players`, let it run `seconds`, run `code` in its server, stop it whatever
+/// happened, and answer with the code's result and what the playtest printed.
+pub fn playtest_run(session: &Session, players: u8, seconds: u64, code: Option<String>) -> Result<String, String> {
+    let before = session.call(&ReadOutput { after: None, limit: Some(1) })?.lines;
+    let mark = before.last().map_or(0, |line| line.seq).max(session.output_seen());
+    session.call(&Playtest::Start { players }).map_err(|error| hint(session, error))?;
+    std::thread::sleep(Duration::from_secs(seconds));
+    let ran = code.map(|code| session.call(&RunLuau { code, context: LuauContext::Server }));
+    std::thread::sleep(OUTPUT_SETTLE);
+    let stopped = session.call(&Playtest::Stop);
+    let who = if players == 1 { "solo".to_string() } else { format!("with {players} players") };
+    let mut out = match &stopped {
+        Ok(_) => format!("Played {who} for {seconds} s, then stopped."),
+        Err(error) => format!("Played {who} for {seconds} s, but it did not stop: {error}"),
+    };
+    match ran {
+        Some(Ok(result)) if result.ok => {
+            let _ = write!(out, "\nCode returned {}", result.value);
+        }
+        Some(Ok(result)) => {
+            let _ = write!(
+                out,
+                "\nCode failed: {}",
+                result.value.as_str().map_or(result.value.to_string(), str::to_string)
+            );
+        }
+        Some(Err(error)) => {
+            let _ = write!(out, "\nCode did not run: {error}");
+        }
+        None => {}
+    }
+    let lines = session.call(&ReadOutput { after: Some(mark), limit: Some(OUTPUT_LINES) })?.lines;
+    if let Some(last) = lines.last() {
+        session.saw_output(last.seq);
+    }
+    match lines.is_empty() {
+        true => out.push_str("\nNo output."),
+        false => {
+            let _ = write!(out, "\nOutput:\n{}", output(&lines, lines.len() as u32 >= OUTPUT_LINES));
+        }
+    }
+    Ok(out)
 }
 
 pub fn tree(cwd: &Path, result: &Value) -> String {
@@ -137,6 +220,9 @@ pub fn tree(cwd: &Path, result: &Value) -> String {
             entry["file"] = Value::Null;
         }
         let _ = write!(out, "{}{}", "  ".repeat(depth), line(cwd, name, &entry));
+        if let Some(count) = item["count"].as_u64() {
+            let _ = write!(out, "  x{count}");
+        }
         if let Some(more) = item["more"].as_u64() {
             *cut = true;
             let _ = write!(out, "  +{more} more");
@@ -184,8 +270,7 @@ pub fn search(cwd: &Path, result: &Value) -> String {
 }
 
 pub fn inspect(cwd: &Path, result: &Value) -> String {
-    let mut out = line(cwd, text(&result["path"]), result);
-    let mut section = |title: &str, value: &Value| {
+    fn section(out: &mut String, title: &str, value: &Value) {
         let Some(map) = value.as_object().filter(|map| !map.is_empty()) else { return };
         let mut keys: Vec<&String> = map.keys().collect();
         keys.sort();
@@ -193,9 +278,13 @@ pub fn inspect(cwd: &Path, result: &Value) -> String {
         for key in keys {
             let _ = write!(out, "\n  {key} = {}", map[key]);
         }
-    };
-    section("Properties", &result["properties"]);
-    section("Attributes", &result["attributes"]);
+    }
+    let mut out = line(cwd, text(&result["path"]), result);
+    section(&mut out, "Properties", &result["properties"]);
+    if let Some(defaults) = result["defaults"].as_u64() {
+        let _ = write!(out, "\n  ({defaults} more at their defaults; name them in properties to read them)");
+    }
+    section(&mut out, "Attributes", &result["attributes"]);
     if let Some(tags) = result["tags"].as_array() {
         let tags: Vec<&str> = tags.iter().map(text).collect();
         let _ = write!(out, "\nTags: {}", tags.join(", "));
@@ -228,36 +317,102 @@ pub enum InstanceAction {
     Insert,
 }
 
+impl InstanceAction {
+    fn tool(self) -> StudioTool {
+        match self {
+            InstanceAction::Set => StudioTool::Set,
+            InstanceAction::Create => StudioTool::Create,
+            InstanceAction::Delete => StudioTool::Delete,
+            InstanceAction::Clone => StudioTool::Clone,
+            InstanceAction::Move => StudioTool::Move,
+            InstanceAction::Insert => StudioTool::Insert,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct InstanceArgs {
-    action: InstanceAction,
+    #[serde(default)]
+    action: Option<InstanceAction>,
+    /// Several changes in one undo step, each with its own action.
+    #[serde(default)]
+    ops: Option<Vec<Op>>,
     #[serde(default)]
     context: LuauContext,
 }
 
-/// One change to instances in Studio.
+#[derive(Deserialize)]
+struct Op {
+    action: InstanceAction,
+}
+
+/// A change to instances in Studio, or several (`ops`) in one undo step.
 pub fn instance(session: &Session, args: Value) -> Result<String, String> {
-    let InstanceArgs { action, context } = serde_json::from_value(args.clone()).map_err(invalid)?;
-    let tool = match action {
-        InstanceAction::Set => StudioTool::Set,
-        InstanceAction::Create => StudioTool::Create,
-        InstanceAction::Delete => StudioTool::Delete,
-        InstanceAction::Clone => StudioTool::Clone,
-        InstanceAction::Move => StudioTool::Move,
-        InstanceAction::Insert => StudioTool::Insert,
+    let InstanceArgs { action, ops, context } = serde_json::from_value(args.clone()).map_err(invalid)?;
+    let (tool, actions) = match (action, ops) {
+        (_, Some(ops)) if ops.is_empty() => return Err("ops is empty".into()),
+        (_, Some(ops)) => (StudioTool::Batch, ops.iter().map(|op| op.action).collect()),
+        (Some(action), None) => (action.tool(), vec![action]),
+        (None, None) => return Err("instance needs action, or ops".into()),
     };
+    let mut args = args;
+    unset_nulls(&mut args);
     let reply = call(session, tool, args, context)?;
+    let results = match tool {
+        StudioTool::Batch => reply.result["results"].as_array().cloned().unwrap_or_default(),
+        _ => vec![reply.result.clone()],
+    };
     let cwd = session.cwd();
-    let result = &reply.result;
-    let playtest = context == LuauContext::Server;
-    let mut out = match action {
+    let changes: Vec<String> =
+        actions.iter().zip(&results).map(|(action, result)| change(cwd, *action, result)).collect();
+    let mut out = changes.join("\n");
+    if context == LuauContext::Server {
+        out.push_str("\nIn the running playtest only; it ends with the playtest.");
+    } else {
+        // A change to one instance that has no file lives only in Studio.
+        let unfiled = results.iter().any(|result| result["path"].is_string() && result["file"].is_null());
+        let single = actions.iter().any(|action| !matches!(action, InstanceAction::Delete | InstanceAction::Insert));
+        wrote(&mut out, reply.wrote.as_ref(), syncs(session) && single && unfiled);
+    }
+    Ok(out)
+}
+
+/// Attributes set to null, which removes them, travel as `unset` (their names): a Luau table drops
+/// JSON nulls.
+fn unset_nulls(args: &mut Value) {
+    if let Some(ops) = args.get_mut("ops").and_then(Value::as_array_mut) {
+        ops.iter_mut().for_each(unset_nulls);
+    }
+    let Some(attributes) = args.get_mut("attributes").and_then(Value::as_object_mut) else { return };
+    let removed: Vec<String> =
+        attributes.iter().filter(|(_, value)| value.is_null()).map(|(name, _)| name.clone()).collect();
+    if !removed.is_empty() {
+        attributes.retain(|_, value| !value.is_null());
+        args["unset"] = json!(removed);
+    }
+}
+
+/// One change as the agent reads it: "Set Anchored on Workspace/Door [Part]".
+fn change(cwd: &Path, action: InstanceAction, result: &Value) -> String {
+    let here = || line(cwd, text(&result["path"]), result);
+    let count = result["count"].as_u64();
+    match action {
         InstanceAction::Set => {
             let changed: Vec<&str> = result["changed"].as_array().into_iter().flatten().map(text).collect();
-            format!("Set {} on {}", changed.join(", "), line(cwd, text(&result["path"]), result))
+            match count {
+                Some(count) => format!("Set {} on {count} instances", changed.join(", ")),
+                None => format!("Set {} on {}", changed.join(", "), here()),
+            }
         }
-        InstanceAction::Create => format!("Created {}", line(cwd, text(&result["path"]), result)),
-        InstanceAction::Clone => format!("Cloned to {}", line(cwd, text(&result["path"]), result)),
-        InstanceAction::Move => format!("Moved to {}", line(cwd, text(&result["path"]), result)),
+        InstanceAction::Create => match count {
+            Some(count) => format!("Created {count} instances, rooted at {}", here()),
+            None => format!("Created {}", here()),
+        },
+        InstanceAction::Clone => format!("Cloned to {}", here()),
+        InstanceAction::Move => match count {
+            Some(count) => format!("Moved {count} instances into {}", here()),
+            None => format!("Moved to {}", here()),
+        },
         InstanceAction::Delete => {
             let removed: Vec<&str> = result["removed"].as_array().into_iter().flatten().map(text).collect();
             let them = if removed.len() == 1 { "it" } else { "them" };
@@ -268,15 +423,7 @@ pub fn instance(session: &Session, args: Value) -> Result<String, String> {
             let lines: Vec<String> = inserted.iter().map(|item| line(cwd, text(&item["path"]), item)).collect();
             format!("Inserted {}", lines.join(", "))
         }
-    };
-    if playtest {
-        out.push_str("\nIn the running playtest only; it ends with the playtest.");
-    } else {
-        let has_file = result["file"].is_string();
-        let single = !matches!(action, InstanceAction::Delete | InstanceAction::Insert);
-        wrote(&mut out, reply.wrote.as_ref(), syncs(session) && single && !has_file);
     }
-    Ok(out)
 }
 
 /// The `script` tool: read a script, or change it in its file when it has one, else in Studio.
@@ -434,6 +581,8 @@ fn invalid(error: serde_json::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use hangar_control::Level;
+
     use super::*;
 
     fn lines(start: usize, end: Option<usize>, text: &str) -> ScriptCall {
@@ -479,6 +628,35 @@ mod tests {
             tree(Path::new("/game"), &result),
             "ServerScriptService\n  Main [Script]  src/Main\n    Util [ModuleScript]\n  Map [Model]  +12 more\n\
              (Pass a deeper path, or a larger depth or limit, to see more.)"
+        );
+    }
+
+    #[test]
+    fn attributes_set_to_null_travel_as_unset_in_ops_too() {
+        let mut args = json!({"ops": [{"action": "set", "path": "A", "attributes": {"Gone": null, "Kept": 1}}],
+            "attributes": {"Kept": true}});
+        unset_nulls(&mut args);
+        assert_eq!(args["ops"][0]["attributes"], json!({"Kept": 1}));
+        assert_eq!(args["ops"][0]["unset"], json!(["Gone"]));
+        assert!(args.get("unset").is_none(), "nothing to remove at the top");
+    }
+
+    #[test]
+    fn output_folds_repeats_and_stacks() {
+        let line = |seq, level, text: &str| OutputLine { seq, level, text: text.into() };
+        let lines = [
+            line(1, Level::Error, "attempt to index nil"),
+            line(2, Level::Info, "Stack Begin"),
+            line(3, Level::Info, "Script 'ServerScriptService.Main', Line 3"),
+            line(4, Level::Info, "Script 'ReplicatedStorage.Util', Line 10"),
+            line(5, Level::Info, "Stack End"),
+            line(6, Level::Output, "tick"),
+            line(7, Level::Output, "tick"),
+            line(8, Level::Warning, "tick"),
+        ];
+        assert_eq!(
+            output(&lines, false),
+            "error: attempt to index nil\n  at ServerScriptService.Main:3, ReplicatedStorage.Util:10\ntick (x2)\nwarning: tick"
         );
     }
 
