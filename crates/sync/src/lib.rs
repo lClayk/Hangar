@@ -10,6 +10,13 @@
 //!     send(patch.to_json());                            // the bridge's `sync` message
 //! }
 //! tree.sourcemap();  tree.hydrate();  tree.errors();  tree.owner(&id);
+//!
+//! // Studio to files: write a Studio's changes where each instance's content lives.
+//! let done = tree.write_back(&changes, Some(&journal_dir), &|path| watcher.ignore_next_write(path));
+//! done.patch;    // the change, for the target's other Studios
+//! done.remap;    // (old id, new id) of renamed and moved instances, for the Studio that made them
+//! done.adopted;  // new ids of the instances an Added or Moved change brought, in its model's order
+//! done.files;  done.skipped;
 //! ```
 //!
 //! It follows Rojo 7's rules, including `emitLegacyScripts` defaulting to true (`.client.luau` is a
@@ -17,16 +24,18 @@
 
 mod diff;
 mod dom;
+mod journal;
 mod lua;
 mod project;
 mod snapshot;
 mod value;
 mod vfs;
 mod watch;
+mod writeback;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use rbx_dom_weak::InstanceBuilder;
@@ -36,8 +45,10 @@ use serde_json::{Value, json};
 use snapshot::{Builder, Node};
 use vfs::{Vfs, normalize};
 
-pub use dom::ID_ATTRIBUTE;
+pub use dom::{ID_ATTRIBUTE, source_hash};
+pub use journal::JOURNAL_ENTRIES;
 pub use watch::Watcher;
+pub use writeback::{Change, FileAction, FileChange, Skipped, WriteBack};
 
 /// A node's id: unique within a tree, stable while the node exists, and the same for the same
 /// project in every run. It follows from the node's parent, name and class (see `diff`).
@@ -58,6 +69,8 @@ pub struct Added {
     pub parent: Id,
     /// rbxm of the new subtree, with a `HangarId` attribute on every instance.
     pub model: Vec<u8>,
+    /// Ids in the subtree whose Studio-only children Studio owns (`$ignoreUnknownInstances`).
+    pub owned: Vec<Id>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +83,14 @@ pub struct Updated {
     /// rbxm of the instance alone (no children, no `HangarId`), when properties other than its name
     /// and source changed: attributes and tags included.
     pub model: Option<Vec<u8>>,
+}
+
+impl Added {
+    /// An addition as the bridge's `sync` message holds it; the model is base64.
+    pub fn to_json(&self) -> Value {
+        let model = base64::engine::general_purpose::STANDARD.encode(&self.model);
+        json!({ "parent": self.parent, "model": model, "owned": self.owned })
+    }
 }
 
 impl Patch {
@@ -101,7 +122,7 @@ impl Patch {
         json!({
             "revision": self.revision,
             "removed": self.removed,
-            "added": self.added.iter().map(|a| json!({ "parent": a.parent, "model": b64(&a.model) })).collect::<Vec<_>>(),
+            "added": self.added.iter().map(Added::to_json).collect::<Vec<_>>(),
             "updated": updated,
         })
     }
@@ -115,6 +136,9 @@ pub struct FileError {
     pub message: String,
 }
 
+/// Each id's position (child indexes from the root) and its parent.
+type Index = HashMap<Id, (Vec<u32>, Option<Id>)>;
+
 /// A loaded Rojo project and the instance tree it describes.
 pub struct Tree {
     project_file: PathBuf,
@@ -123,8 +147,10 @@ pub struct Tree {
     revision: u64,
     build_errors: Vec<FileError>,
     roots: Vec<PathBuf>,
-    /// Each id's position (child indexes from the root), built when first asked for.
-    index: OnceLock<HashMap<Id, Vec<u32>>>,
+    /// The root project's `emitLegacyScripts`.
+    legacy: bool,
+    /// Each id's position (child indexes from the root) and its parent, built when first asked for.
+    index: OnceLock<Index>,
 }
 
 impl Tree {
@@ -139,6 +165,7 @@ impl Tree {
             revision: 0,
             build_errors: Vec::new(),
             roots: Vec::new(),
+            legacy: true,
             index: OnceLock::new(),
         };
         let Some(root) = tree.build() else {
@@ -159,8 +186,10 @@ impl Tree {
         let mut builder = Builder::new(&mut self.vfs);
         let root = builder.build(&self.project_file);
         let (errors, roots) = (std::mem::take(&mut builder.errors), std::mem::take(&mut builder.roots));
+        let legacy = builder.legacy;
         // A failed root project loads nothing, so pruning would drop its own error too.
         if root.is_some() {
+            self.legacy = legacy;
             self.vfs.prune();
             self.build_errors = errors.into_iter().map(|(path, message)| FileError { path, message }).collect();
             self.roots = roots;
@@ -175,25 +204,49 @@ impl Tree {
         root
     }
 
-    fn node(&self, id: &str) -> Option<&Node> {
-        fn walk(node: &Node, id: &str, at: &mut Vec<u32>, index: &mut HashMap<Id, Vec<u32>>) {
-            index.insert(id.to_string(), at.clone());
+    fn entry(&self, id: &str) -> Option<&(Vec<u32>, Option<Id>)> {
+        fn walk(node: &Node, id: &str, parent: Option<&str>, at: &mut Vec<u32>, index: &mut Index) {
+            index.insert(id.to_string(), (at.clone(), parent.map(str::to_string)));
             for (i, (child, child_id)) in node.children.iter().zip(diff::child_ids(id, &node.children)).enumerate() {
                 at.push(i as u32);
-                walk(child, &child_id, at, index);
+                walk(child, &child_id, Some(id), at, index);
                 at.pop();
             }
         }
         let index = self.index.get_or_init(|| {
             let mut index = HashMap::new();
-            walk(&self.root, diff::ROOT_ID, &mut Vec::new(), &mut index);
+            walk(&self.root, diff::ROOT_ID, None, &mut Vec::new(), &mut index);
             index
         });
+        index.get(id)
+    }
+
+    fn node(&self, id: &str) -> Option<&Node> {
         let mut node = &self.root;
-        for i in index.get(id)? {
+        for i in &self.entry(id)?.0 {
             node = node.children.get(*i as usize)?;
         }
         Some(node)
+    }
+
+    /// The node `id` as the tree shares it; None for the root.
+    fn shared(&self, id: &str) -> Option<Arc<Node>> {
+        let (at, _) = self.entry(id)?;
+        let (last, path) = at.split_last()?;
+        let mut node = &self.root;
+        for i in path {
+            node = node.children.get(*i as usize)?;
+        }
+        node.children.get(*last as usize).cloned()
+    }
+
+    fn parent_id(&self, id: &str) -> Option<&str> {
+        self.entry(id)?.1.as_deref()
+    }
+
+    /// How deep the node is: 0 for the root.
+    fn depth(&self, id: &str) -> usize {
+        self.entry(id).map_or(0, |(at, _)| at.len())
     }
 
     /// Goes up by one with every patch.
@@ -303,6 +356,46 @@ impl Tree {
         self.node(id)?.owner.as_deref()
     }
 
+    /// A node's path in the place, names joined by `/` from below the root:
+    /// "ReplicatedStorage/Shared/Util".
+    pub fn instance_path(&self, id: &str) -> Option<String> {
+        let mut names = Vec::new();
+        let mut current = id;
+        while let Some(parent) = self.parent_id(current) {
+            names.push(self.node(current)?.name.as_str());
+            current = parent;
+        }
+        names.reverse();
+        Some(names.join("/"))
+    }
+
+    /// A script's Source as the files have it.
+    pub fn source(&self, id: &str) -> Option<&str> {
+        match self.node(id)?.props.get("Source")? {
+            Variant::String(source) => Some(source),
+            _ => None,
+        }
+    }
+
+    /// The ids whose Studio-only children Studio owns (`$ignoreUnknownInstances`), so the bridge
+    /// never sends changes from inside them.
+    pub fn owned(&self) -> Vec<Id> {
+        let mut out = Vec::new();
+        diff::owned_ids(&self.root, diff::ROOT_ID, &mut out);
+        out
+    }
+
+    /// A node's subtree as the bridge adds it: its parent's id, an rbxm with `HangarId` on every
+    /// instance, and the owned ids in it (see [`Tree::owned`]). None for the root.
+    pub fn subtree(&self, id: &str) -> Option<Added> {
+        let parent = self.parent_id(id)?.to_string();
+        let node = self.node(id)?;
+        let model = dom::model(node, Some(id), true).ok()?;
+        let mut owned = Vec::new();
+        diff::owned_ids(node, id, &mut owned);
+        Some(Added { parent, model, owned })
+    }
+
     /// Whether Studio-only children of the node are left alone (`$ignoreUnknownInstances`).
     pub fn ignores_unknown(&self, id: &str) -> bool {
         self.node(id).is_some_and(|n| n.ignore_unknown)
@@ -341,6 +434,6 @@ pub fn script_model(script: Script, children: &[Script]) -> Vec<u8> {
         node
     };
     let mut root = node(script);
-    root.children = children.iter().map(|child| std::sync::Arc::new(node(*child))).collect();
+    root.children = children.iter().map(|child| Arc::new(node(*child))).collect();
     dom::model(&root, None, true).expect("scripts always serialize")
 }

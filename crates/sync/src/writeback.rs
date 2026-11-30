@@ -1,0 +1,1598 @@
+//! Studio to files (docs/sync.md, "Ownership"): writes changes made in Studio where each instance's
+//! content lives. A script's Source goes to its file; properties, attributes and tags of a script,
+//! data file or directory go to its `.meta.json` (`init.meta.json` for a directory); anything inside
+//! a `.model.json`, `.rbxm` or `.rbxmx` rewrites that file; a new instance under a directory becomes
+//! new files; removals delete or rewrite what owned the instance; renames and moves move files.
+//! Instances a project file declares are left alone and reported as not written.
+//!
+//! Changes are planned against the tree as it is, then done in an order that keeps every planned
+//! path valid: file contents, additions, removals, moves, then renames (deepest first), then model
+//! files. Each overwritten or deleted file is copied to the journal first. Afterwards the tree is
+//! refreshed from what was written, which gives the patch for the target's other Studios.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use base64::Engine as _;
+use rbx_dom_weak::WeakDom;
+use rbx_dom_weak::types::{Attributes, Color3, Ref, Variant, VariantType};
+use rbx_reflection::{DataType, PropertyKind, PropertySerialization};
+use serde_json::{Map, Value, json};
+
+use crate::diff::child_ids;
+use crate::journal::Journal;
+use crate::project::parse_json;
+use crate::snapshot::{DEFAULT_RULES, INIT_FILES, Node, from_dom};
+use crate::{ID_ATTRIBUTE, Id, Patch, Tree, dom, value};
+
+/// One change a Studio made to a synced instance (the bridge's `changes`, see docs/sync.md).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Change {
+    /// A script's new Source.
+    Source {
+        id: Id,
+        source: String,
+    },
+    Name {
+        id: Id,
+        name: String,
+    },
+    /// An rbxm of a copy of the instance alone, holding its properties, attributes and tags; None
+    /// when Studio could not copy it.
+    Properties {
+        id: Id,
+        model: Option<Vec<u8>>,
+    },
+    /// A new subtree under `parent`, as an rbxm with one root.
+    Added {
+        parent: Id,
+        model: Vec<u8>,
+    },
+    Removed {
+        id: Id,
+    },
+    /// The instance now under `parent`; `model` is its subtree, written new when its files cannot
+    /// simply move.
+    Moved {
+        id: Id,
+        parent: Id,
+        model: Vec<u8>,
+    },
+}
+
+impl Change {
+    /// A change as the bridge sends it: `{ "kind", "id" | "parent", ... }`, models base64.
+    pub fn from_json(value: &Value) -> Result<Change, String> {
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("a change needs \"{key}\""))
+        };
+        let model = |key: &str| -> Result<Option<Vec<u8>>, String> {
+            match value.get(key).and_then(Value::as_str) {
+                Some(b64) => base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map(Some)
+                    .map_err(|e| format!("\"{key}\" is not base64: {e}")),
+                None => Ok(None),
+            }
+        };
+        let needed = |key: &str| model(key)?.ok_or_else(|| format!("a change needs \"{key}\""));
+        Ok(match value.get("kind").and_then(Value::as_str) {
+            Some("source") => Change::Source { id: text("id")?, source: text("source")? },
+            Some("name") => Change::Name { id: text("id")?, name: text("name")? },
+            Some("properties") => Change::Properties { id: text("id")?, model: model("model")? },
+            Some("added") => Change::Added { parent: text("parent")?, model: needed("model")? },
+            Some("removed") => Change::Removed { id: text("id")? },
+            Some("moved") => Change::Moved { id: text("id")?, parent: text("parent")?, model: needed("model")? },
+            other => return Err(format!("unknown change kind {other:?}")),
+        })
+    }
+
+    /// The instance the change is about; for an addition, its new parent.
+    pub fn id(&self) -> &str {
+        match self {
+            Change::Source { id, .. }
+            | Change::Name { id, .. }
+            | Change::Properties { id, .. }
+            | Change::Removed { id }
+            | Change::Moved { id, .. } => id,
+            Change::Added { parent, .. } => parent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileAction {
+    Wrote,
+    Created,
+    Deleted,
+    Moved { from: PathBuf },
+}
+
+/// A file or directory writeback changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: PathBuf,
+    pub action: FileAction,
+}
+
+/// A change, or part of one, that was not written, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// The instance's path in the place ("Workspace/Baseplate"), or the file that failed.
+    pub instance: String,
+    pub reason: String,
+}
+
+/// New ids per change (by index), in the order of its model's instances.
+pub type Adopted = Vec<(usize, Vec<Option<Id>>)>;
+
+/// What [`Tree::write_back`] did.
+#[derive(Debug, Default)]
+pub struct WriteBack {
+    /// The tree's change, for the target's other Studios; None when no file changed.
+    pub patch: Option<Patch>,
+    /// (old id, new id) for renamed and moved instances and everything in them, so the Studio
+    /// that made the change keeps its map.
+    pub remap: Vec<(Id, Id)>,
+    /// For each Added or Moved change (by index) that brought new instances: their ids, in the
+    /// order of its model's instances (depth first, parents before children); None for one that
+    /// is not synced.
+    pub adopted: Adopted,
+    pub files: Vec<FileChange>,
+    pub skipped: Vec<Skipped>,
+}
+
+impl WriteBack {
+    /// The answer to the bridge that sent the changes: `{ revision, remap, adopted, skipped }`.
+    pub fn reply(&self) -> Value {
+        json!({
+            "revision": self.patch.as_ref().map(|p| p.revision),
+            "remap": self.remap.iter().map(|(old, new)| json!([old, new])).collect::<Vec<_>>(),
+            "adopted": self.adopted.iter().map(|(change, ids)| json!({ "change": change + 1, "ids": ids })).collect::<Vec<_>>(),
+            "skipped": self.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect::<Vec<_>>(),
+        })
+    }
+}
+
+impl Tree {
+    /// Write a Studio's changes to files, journaling what they overwrite or delete in `journal`
+    /// (a folder for this target), calling `before_write` with each path just before it changes,
+    /// then refresh the tree from them. Changes that cannot be written are listed in `skipped`.
+    pub fn write_back(
+        &mut self,
+        changes: &[Change],
+        journal: Option<&Path>,
+        before_write: &dyn Fn(&Path),
+    ) -> WriteBack {
+        let mut plan = Plan::new(self);
+        for (index, change) in changes.iter().enumerate() {
+            plan.change(index, change);
+        }
+        let (ops, follows, mut skipped) = plan.finish();
+        let base = self.project_file.parent().unwrap_or(Path::new("")).to_path_buf();
+        let mut run = Run {
+            journal: journal.map(|root| Journal::new(root, &base)),
+            base,
+            before: before_write,
+            moves: Vec::new(),
+            files: Vec::new(),
+            touched: Vec::new(),
+        };
+        for op in ops {
+            if let Err((path, error)) = run.run(op) {
+                skipped.push(Skipped { instance: shown(&run.base, &path), reason: error });
+            }
+        }
+        let Run { journal, files, touched, .. } = run;
+        if let Some(journal) = journal {
+            journal.finish();
+        }
+        let patch = if touched.is_empty() { None } else { self.refresh(&touched) };
+        let (remap, adopted) = self.follow(follows);
+        WriteBack { patch, remap, adopted, files, skipped }
+    }
+
+    /// Find where renamed, moved and added instances ended up in the refreshed tree.
+    fn follow(&self, follows: Vec<Follow>) -> (Vec<(Id, Id)>, Adopted) {
+        let (mut moved, added): (Vec<Follow>, Vec<Follow>) =
+            follows.into_iter().partition(|f| matches!(f, Follow::Moved { .. }));
+        moved.sort_by_key(|f| match f {
+            Follow::Moved { depth, .. } => *depth,
+            Follow::Added { .. } => 0,
+        });
+        let mut remap: HashMap<Id, Id> = HashMap::new();
+        let mut pairs = Vec::new();
+        let translate = |remap: &HashMap<Id, Id>, id: &Id| remap.get(id).cloned().unwrap_or_else(|| id.clone());
+        for follow in moved {
+            let Follow::Moved { old, old_id, parent, name, class, before, .. } = follow else { continue };
+            let parent = translate(&remap, &parent);
+            let Some(new_id) = self.new_child(&parent, &name, &class, &before) else { continue };
+            let Some(new) = self.node(&new_id) else { continue };
+            let mut found = Vec::new();
+            match_nodes(&old, &old_id, new, &new_id, &mut found);
+            for (old, new) in found {
+                remap.insert(old.clone(), new.clone());
+                pairs.push((old, new));
+            }
+        }
+        let mut adopted = Vec::new();
+        for follow in added {
+            let Follow::Added { change, parent, shape, before } = follow else { continue };
+            let parent = translate(&remap, &parent);
+            let found = self.new_child(&parent, &shape.name, &shape.class, &before);
+            let mut ids = Vec::new();
+            adopt(&shape, found.as_deref().and_then(|id| Some((self.node(id)?, id))), &mut ids);
+            adopted.push((change, ids));
+        }
+        (pairs, adopted)
+    }
+
+    /// The child of `parent` named `name` of `class` that was not among `before`.
+    fn new_child(&self, parent: &str, name: &str, class: &str, before: &HashSet<Id>) -> Option<Id> {
+        let node = self.node(parent)?;
+        let ids = child_ids(parent, &node.children);
+        node.children
+            .iter()
+            .zip(ids)
+            .find(|(child, id)| child.name == name && child.class == class && !before.contains(id))
+            .map(|(_, id)| id)
+    }
+
+    fn child_set(&self, id: &str) -> HashSet<Id> {
+        self.node(id).map(|n| child_ids(id, &n.children).into_iter().collect()).unwrap_or_default()
+    }
+}
+
+/// Pairs the ids of an instance before and after a rename or move, children matched by name and
+/// class in order.
+fn match_nodes(old: &Node, old_id: &str, new: &Node, new_id: &str, out: &mut Vec<(Id, Id)>) {
+    if old_id != new_id {
+        out.push((old_id.to_string(), new_id.to_string()));
+    }
+    let new_ids = child_ids(new_id, &new.children);
+    let mut claimed = vec![false; new.children.len()];
+    for (child, child_id) in old.children.iter().zip(child_ids(old_id, &old.children)) {
+        let hit = new
+            .children
+            .iter()
+            .enumerate()
+            .find(|(i, c)| !claimed[*i] && c.name == child.name && c.class == child.class);
+        if let Some((i, new_child)) = hit {
+            claimed[i] = true;
+            match_nodes(child, &child_id, new_child, &new_ids[i], out);
+        }
+    }
+}
+
+/// A Studio model's instances by name and class, as the bridge lists them.
+struct Shape {
+    name: String,
+    class: String,
+    children: Vec<Shape>,
+}
+
+fn shape(dom: &WeakDom, r: Ref) -> Shape {
+    let instance = dom.get_by_ref(r).expect("children exist");
+    Shape {
+        name: instance.name.clone(),
+        class: instance.class.to_string(),
+        children: instance.children().iter().map(|c| shape(dom, *c)).collect(),
+    }
+}
+
+/// The ids of a shape's instances, depth first, matched to the node children by name and class.
+fn adopt(shape: &Shape, found: Option<(&Node, &str)>, out: &mut Vec<Option<Id>>) {
+    out.push(found.map(|(_, id)| id.to_string()));
+    let ids = found.map(|(node, id)| child_ids(id, &node.children)).unwrap_or_default();
+    let mut claimed = vec![false; ids.len()];
+    for child in &shape.children {
+        let hit = found.and_then(|(node, _)| {
+            let (i, c) = node
+                .children
+                .iter()
+                .enumerate()
+                .find(|(i, c)| !claimed[*i] && c.name == child.name && c.class == child.class)?;
+            claimed[i] = true;
+            Some((c.as_ref(), ids[i].as_str()))
+        });
+        adopt(child, hit, out);
+    }
+}
+
+/// Where an instance's content lives.
+enum Where {
+    /// A file that is the whole instance: a script or a data file.
+    File(PathBuf),
+    /// A directory: a Folder, or a script or table with an init file (the node's owner).
+    Dir(PathBuf),
+    /// Inside a model file (or its root), which is rewritten whole.
+    Model { file: PathBuf, root: Id },
+    /// Declared by a project file with no `$path`.
+    Project,
+}
+
+enum Op {
+    Write {
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
+    MakeDir {
+        path: PathBuf,
+    },
+    Delete {
+        path: PathBuf,
+    },
+    /// Move `from` to `dir/name`, both seen through the moves done before it.
+    Move {
+        from: PathBuf,
+        dir: PathBuf,
+        name: String,
+    },
+}
+
+/// Edits to one model file, applied to its tree when it is rewritten.
+#[derive(Default)]
+struct ModelEdit {
+    root: Id,
+    props: HashMap<Id, Vec<(String, Option<Variant>)>>,
+    sources: HashMap<Id, String>,
+    names: HashMap<Id, String>,
+    removed: HashSet<Id>,
+    added: HashMap<Id, Vec<Node>>,
+}
+
+/// What to look up in the refreshed tree.
+enum Follow {
+    /// A renamed or moved instance: its node before, and where to find it now.
+    Moved { old: Arc<Node>, old_id: Id, parent: Id, name: String, class: String, before: HashSet<Id>, depth: usize },
+    /// The instances an Added (or Moved) change brought, under `parent`.
+    Added { change: usize, parent: Id, shape: Shape, before: HashSet<Id> },
+}
+
+const CONTENT: usize = 0;
+const ADD: usize = 1;
+const REMOVE: usize = 2;
+const MOVE: usize = 3;
+
+struct Plan<'a> {
+    tree: &'a Tree,
+    base: PathBuf,
+    phases: [Vec<Op>; 4],
+    /// Renames, with the depth of what they rename, done deepest first.
+    renames: Vec<(usize, Op)>,
+    models: BTreeMap<PathBuf, ModelEdit>,
+    deleted: HashSet<PathBuf>,
+    /// New paths this batch makes (lowercase), so two new siblings cannot take the same file.
+    claimed: HashSet<String>,
+    written: HashSet<PathBuf>,
+    converted: HashMap<Id, PathBuf>,
+    follows: Vec<Follow>,
+    skipped: Vec<Skipped>,
+}
+
+impl<'a> Plan<'a> {
+    fn new(tree: &'a Tree) -> Plan<'a> {
+        Plan {
+            tree,
+            base: tree.project_file.parent().unwrap_or(Path::new("")).to_path_buf(),
+            phases: Default::default(),
+            renames: Vec::new(),
+            models: BTreeMap::new(),
+            deleted: HashSet::new(),
+            claimed: HashSet::new(),
+            written: HashSet::new(),
+            converted: HashMap::new(),
+            follows: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
+
+    fn shown(&self, path: &Path) -> String {
+        shown(&self.base, path)
+    }
+
+    fn push(&mut self, phase: usize, op: Op) {
+        match &op {
+            Op::Write { path, .. } => drop(self.written.insert(path.clone())),
+            Op::Delete { path } => drop(self.deleted.insert(path.clone())),
+            _ => {}
+        }
+        self.phases[phase].push(op);
+    }
+
+    fn skip(&mut self, instance: String, reason: String) {
+        self.skipped.push(Skipped { instance, reason });
+    }
+
+    fn change(&mut self, index: usize, change: &Change) {
+        let result = match change {
+            Change::Source { id, source } => self.source(id, source),
+            Change::Name { id, name } => self.name(id, name),
+            Change::Properties { id, model } => self.properties(id, model.as_deref()),
+            Change::Added { parent, model } => self.added(index, parent, model),
+            Change::Removed { id } => self.removed(id),
+            Change::Moved { id, parent, model } => self.moved(index, id, parent, model),
+        };
+        if let Err(reason) = result {
+            let at = self.tree.instance_path(change.id()).unwrap_or_else(|| change.id().to_string());
+            let instance = match change {
+                Change::Added { model, .. } => match read_model(model) {
+                    Ok(dom) => format!("{at}/{}", dom.get_by_ref(dom.root().children()[0]).map_or("", |i| &i.name)),
+                    Err(_) => at,
+                },
+                _ => at,
+            };
+            self.skip(instance, reason);
+        }
+    }
+
+    /// The node and where its content lives.
+    fn locate(&self, id: &str) -> Result<(&'a Node, Where), String> {
+        let tree = self.tree;
+        let node = tree.node(id).ok_or("Hangar no longer has this instance")?;
+        let owner = node.owner.clone().ok_or("it comes from no file")?;
+        let name = file_name(&owner);
+        let place = if name.ends_with(".project.json") {
+            Where::Project
+        } else if owner.is_dir() {
+            Where::Dir(owner)
+        } else if INIT_FILES.contains(&name.as_str()) {
+            Where::Dir(owner.parent().unwrap_or(Path::new("")).to_path_buf())
+        } else if is_model_file(&name) {
+            let mut root = id.to_string();
+            while let Some(parent) = tree.parent_id(&root)
+                && tree.node(parent).is_some_and(|p| p.owner.as_ref() == Some(&owner))
+            {
+                root = parent.to_string();
+            }
+            Where::Model { file: owner, root }
+        } else {
+            Where::File(owner)
+        };
+        Ok((node, place))
+    }
+
+    fn model(&mut self, file: &Path, root: &str) -> &mut ModelEdit {
+        self.models
+            .entry(file.to_path_buf())
+            .or_insert_with(|| ModelEdit { root: root.to_string(), ..Default::default() })
+    }
+
+    fn declared(&self) -> String {
+        format!("it is declared in {}; change it there", self.shown(&self.tree.project_file))
+    }
+
+    fn source(&mut self, id: &str, source: &str) -> Result<(), String> {
+        let (node, place) = self.locate(id)?;
+        if !is_script(&node.class) {
+            return Err("it is not a script".into());
+        }
+        match place {
+            Where::Model { file, root } => drop(self.model(&file, &root).sources.insert(id.into(), source.into())),
+            Where::Project => return Err(self.declared()),
+            Where::File(_) | Where::Dir(_) => {
+                let file = node.owner.clone().expect("located");
+                if !is_lua(&file) {
+                    return Err(format!("its source is made from {}, which is not a script file", self.shown(&file)));
+                }
+                // Keep the file's line endings; Studio has only LF.
+                let crlf = std::fs::read(&file).is_ok_and(|b| b.windows(2).any(|w| w == b"\r\n"));
+                let text = if crlf { source.replace("\r\n", "\n").replace('\n', "\r\n") } else { source.to_string() };
+                self.push(CONTENT, Op::Write { path: file, bytes: text.into_bytes() });
+            }
+        }
+        Ok(())
+    }
+
+    fn properties(&mut self, id: &str, model: Option<&[u8]>) -> Result<(), String> {
+        let (node, place) = self.locate(id)?;
+        let model = model.ok_or("Studio could not copy its properties")?;
+        let dom = read_model(model)?;
+        let copy = dom.get_by_ref(dom.root().children()[0]).expect("read_model checks");
+        if copy.class != node.class.as_str() {
+            return Err(format!("it is a {} in Studio but a {} in files", copy.class, node.class));
+        }
+        let changes = changed(node, copy.properties.iter().map(|(k, v)| (k.as_str(), v)));
+        if changes.is_empty() {
+            return Ok(());
+        }
+        // A project node with a `$path` keeps its properties in that path's meta file, except
+        // what the project node sets itself.
+        if let Some((key, _)) = changes.iter().find(|(key, _)| node.project_props.contains(key)) {
+            return Err(format!("its {key} is set in {}; change it there", self.shown(&self.tree.project_file)));
+        }
+        match place {
+            Where::Model { file, root } => drop(self.model(&file, &root).props.insert(id.into(), changes)),
+            Where::Project => return Err(self.declared()),
+            Where::File(path) if file_name(&path).ends_with(".txt") && changes.iter().all(|(k, _)| k == "Value") => {
+                let text = match changes.into_iter().next() {
+                    Some((_, Some(Variant::String(text)))) => text,
+                    _ => String::new(),
+                };
+                self.push(CONTENT, Op::Write { path, bytes: text.into_bytes() });
+            }
+            Where::File(path) => {
+                let meta = path.with_file_name(format!("{}.meta.json", instance_name(&path)));
+                self.meta(id, meta, &node.class, changes)?;
+            }
+            Where::Dir(dir) => self.meta(id, dir.join("init.meta.json"), &node.class, changes)?,
+        }
+        Ok(())
+    }
+
+    /// Apply property changes to a meta file, keeping its other keys.
+    fn meta(
+        &mut self,
+        id: &str,
+        path: PathBuf,
+        class: &str,
+        changes: Vec<(String, Option<Variant>)>,
+    ) -> Result<(), String> {
+        let mut map = match std::fs::read(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", self.shown(&path)))?;
+                match parse_json(&text).map_err(|e| format!("{}: {e}", self.shown(&path)))? {
+                    Value::Object(map) => map,
+                    _ => return Err(format!("{} is not a JSON object", self.shown(&path))),
+                }
+            }
+            Err(_) => Map::new(),
+        };
+        let at = self.tree.instance_path(id).unwrap_or_default();
+        for (key, value) in changes {
+            if key == "Attributes" {
+                let attributes = match &value {
+                    Some(Variant::Attributes(a)) => self.attributes_json(&at, a),
+                    _ => Map::new(),
+                };
+                match attributes.is_empty() {
+                    true => drop(map.remove("attributes")),
+                    false => drop(map.insert("attributes".into(), Value::Object(attributes))),
+                }
+                continue;
+            }
+            let properties = map.entry("properties").or_insert_with(|| json!({}));
+            if !properties.is_object() {
+                *properties = json!({});
+            }
+            let properties = properties.as_object_mut().expect("just made an object");
+            match value.as_ref().map(|v| (v, json_value(class, &key, v))) {
+                None => drop(properties.remove(&key)),
+                Some((_, Some(json))) => drop(properties.insert(key, json)),
+                Some((_, None)) => self
+                    .skipped
+                    .push(Skipped { instance: at.clone(), reason: format!("{key} cannot be written to a .meta.json") }),
+            }
+        }
+        if map.get("properties").and_then(Value::as_object).is_some_and(Map::is_empty) {
+            map.remove("properties");
+        }
+        if map.is_empty() {
+            if path.is_file() {
+                self.push(CONTENT, Op::Delete { path });
+            }
+        } else {
+            self.push(CONTENT, Op::Write { path, bytes: pretty(&Value::Object(map)) });
+        }
+        Ok(())
+    }
+
+    fn attributes_json(&mut self, at: &str, attributes: &Attributes) -> Map<String, Value> {
+        let mut out = Map::new();
+        for (key, value) in clean_attributes(attributes) {
+            match attribute_json(&value) {
+                Some(json) => drop(out.insert(key, json)),
+                None => self.skip(at.to_string(), format!("the attribute {key} cannot be written to JSON")),
+            }
+        }
+        out
+    }
+
+    fn name(&mut self, id: &str, new: &str) -> Result<(), String> {
+        let (node, place) = self.locate(id)?;
+        if node.declared {
+            return Err(self.declared());
+        }
+        if new == node.name {
+            return Ok(());
+        }
+        check_name(new)?;
+        match place {
+            Where::Model { file, root } if root != id => {
+                drop(self.model(&file, &root).names.insert(id.into(), new.into()))
+            }
+            Where::Model { file, .. } | Where::File(file) => {
+                let file_name = file_name(&file);
+                let suffix =
+                    file_name.strip_prefix(node.name.as_str()).ok_or("its file name does not start with its name")?;
+                let renamed = format!("{new}{suffix}");
+                self.rename(id, &file, renamed)?;
+                let meta = file.with_file_name(format!("{}.meta.json", node.name));
+                if meta.is_file() {
+                    self.rename(id, &meta, format!("{new}.meta.json"))?;
+                }
+            }
+            Where::Dir(dir) => self.rename(id, &dir, new.to_string())?,
+            Where::Project => return Err(self.declared()),
+        }
+        self.follow_move(id, node, self.tree.parent_id(id).unwrap_or_default().to_string(), new);
+        Ok(())
+    }
+
+    fn rename(&mut self, id: &str, from: &Path, name: String) -> Result<(), String> {
+        let to = from.with_file_name(&name);
+        if to.exists() && !file_name(from).eq_ignore_ascii_case(&name) {
+            return Err(format!("{} already exists", self.shown(&to)));
+        }
+        let dir = from.parent().unwrap_or(Path::new("")).to_path_buf();
+        self.renames.push((self.tree.depth(id), Op::Move { from: from.to_path_buf(), dir, name }));
+        Ok(())
+    }
+
+    fn follow_move(&mut self, id: &str, node: &Node, parent: Id, name: &str) {
+        let Some(old) = self.tree.shared(id) else { return };
+        let before = self.tree.child_set(&parent);
+        let depth = self.tree.depth(id);
+        let (old_id, class, name) = (id.to_string(), node.class.clone(), name.to_string());
+        self.follows.push(Follow::Moved { old, old_id, parent, name, class, before, depth });
+    }
+
+    fn removed(&mut self, id: &str) -> Result<(), String> {
+        let (node, place) = self.locate(id)?;
+        if node.declared {
+            return Err(self.declared());
+        }
+        match place {
+            Where::Model { file, root } if root != id => drop(self.model(&file, &root).removed.insert(id.into())),
+            Where::Model { file, .. } | Where::File(file) => {
+                let meta = file.with_file_name(format!("{}.meta.json", node.name));
+                self.push(REMOVE, Op::Delete { path: file });
+                if meta.is_file() {
+                    self.push(REMOVE, Op::Delete { path: meta });
+                }
+            }
+            Where::Dir(dir) => self.push(REMOVE, Op::Delete { path: dir }),
+            Where::Project => return Err(self.declared()),
+        }
+        Ok(())
+    }
+
+    fn added(&mut self, index: usize, parent: &str, model: &[u8]) -> Result<(), String> {
+        let dom = read_model(model)?;
+        let root = dom.root().children()[0];
+        let (parent_node, place) = self.locate(parent)?;
+        match place {
+            Where::Dir(dir) => self.create(&dir, &dom, root)?,
+            Where::File(file) if is_lua(&file) && is_script(&parent_node.class) => {
+                let dir = self.convert(parent, parent_node, &file)?;
+                self.create(&dir, &dom, root)?;
+            }
+            Where::Model { file, root: model_root } => {
+                let mut node = from_dom(&dom)?;
+                clean(&mut node);
+                self.model(&file, &model_root).added.entry(parent.into()).or_default().push(node);
+            }
+            Where::Project => return Err(format!("its parent is declared in {}", self.shown(&self.tree.project_file))),
+            Where::File(file) => {
+                return Err(format!("its parent comes from {}, which cannot hold children", self.shown(&file)));
+            }
+        }
+        let before = self.tree.child_set(parent);
+        self.follows.push(Follow::Added { change: index, parent: parent.into(), shape: shape(&dom, root), before });
+        Ok(())
+    }
+
+    /// Turn a script file into a directory with an init file, so it can hold children:
+    /// `Door.server.luau` becomes `Door/init.server.luau` (its meta file `Door/init.meta.json`).
+    fn convert(&mut self, id: &str, node: &Node, file: &Path) -> Result<PathBuf, String> {
+        if let Some(dir) = self.converted.get(id) {
+            return Ok(dir.clone());
+        }
+        let dir = file.with_file_name(&node.name);
+        let suffix = file_name(file).strip_prefix(node.name.as_str()).map(str::to_string);
+        let suffix = suffix.ok_or("its file name does not start with its name")?;
+        if dir.exists() {
+            return Err(format!("{} already exists", self.shown(&dir)));
+        }
+        self.push(ADD, Op::Move { from: file.to_path_buf(), dir: dir.clone(), name: format!("init{suffix}") });
+        let meta = file.with_file_name(format!("{}.meta.json", node.name));
+        if meta.is_file() || self.written.contains(&meta) {
+            self.push(ADD, Op::Move { from: meta, dir: dir.clone(), name: "init.meta.json".into() });
+        }
+        self.converted.insert(id.into(), dir.clone());
+        Ok(dir)
+    }
+
+    fn claim(&mut self, path: &Path) -> Result<(), String> {
+        let key = path.to_string_lossy().to_lowercase();
+        if path.exists() || !self.claimed.insert(key) {
+            return Err(format!("{} already exists", self.shown(path)));
+        }
+        Ok(())
+    }
+
+    /// Plan the files for a new instance in `dir`: a script file (a directory with an init file
+    /// when it has children), a directory for a Folder, else a `.model.json`, or an `.rbxm` when
+    /// JSON cannot hold it.
+    fn create(&mut self, dir: &Path, dom: &WeakDom, r: Ref) -> Result<(), String> {
+        let instance = dom.get_by_ref(r).expect("children exist");
+        let name = instance.name.as_str();
+        check_name(name)?;
+        let class = instance.class.as_str();
+        let mut props = kept(class, instance.properties.iter().map(|(k, v)| (k.as_str(), v)));
+        let children = instance.children().to_vec();
+        if is_script(class) {
+            let source = match props.remove("Source") {
+                Some(Variant::String(source)) => source,
+                Some(Variant::BinaryString(bytes)) => String::from_utf8_lossy(bytes.as_ref()).into_owned(),
+                _ => String::new(),
+            };
+            let context = props.get("RunContext").and_then(|v| enum_name("RunContext", v));
+            let (suffix, implied) = script_suffix(class, context, self.tree.legacy);
+            if implied.is_some() && implied == context {
+                props.remove("RunContext");
+            }
+            let (folder, file, meta) = match children.is_empty() {
+                true => (None, dir.join(file_for(name, suffix)?), dir.join(format!("{name}.meta.json"))),
+                false => {
+                    let folder = dir.join(name);
+                    (Some(folder.clone()), folder.join(format!("init{suffix}")), folder.join("init.meta.json"))
+                }
+            };
+            self.claim(folder.as_deref().unwrap_or(&file))?;
+            self.push(ADD, Op::Write { path: file, bytes: source.into_bytes() });
+            self.new_meta(dom, r, meta, class, props)?;
+            for child in children {
+                self.create(folder.as_deref().expect("children make a folder"), dom, child)?;
+            }
+        } else if class == "Folder" {
+            let folder = dir.join(name);
+            self.claim(&folder)?;
+            self.push(ADD, Op::MakeDir { path: folder.clone() });
+            self.new_meta(dom, r, folder.join("init.meta.json"), class, props)?;
+            for child in children {
+                self.create(&folder, dom, child)?;
+            }
+        } else {
+            let mut inside = HashSet::new();
+            collect_refs(dom, r, &mut inside);
+            match dom_json(dom, r, true, &inside) {
+                Some(json) => {
+                    let path = dir.join(file_for(name, ".model.json")?);
+                    self.claim(&path)?;
+                    self.push(ADD, Op::Write { path, bytes: pretty(&json) });
+                }
+                None => {
+                    let path = dir.join(file_for(name, ".rbxm")?);
+                    self.claim(&path)?;
+                    self.push(ADD, Op::Write { path, bytes: dom::write(dom, &[r])? });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A meta file for a new script or folder, when it has properties or attributes to hold.
+    fn new_meta(
+        &mut self,
+        dom: &WeakDom,
+        r: Ref,
+        path: PathBuf,
+        class: &str,
+        mut props: BTreeMap<String, Variant>,
+    ) -> Result<(), String> {
+        let at = dom.get_by_ref(r).map_or_else(String::new, |i| i.name.clone());
+        let mut map = Map::new();
+        if let Some(Variant::Attributes(attributes)) = props.remove("Attributes") {
+            let attributes = self.attributes_json(&at, &attributes);
+            if !attributes.is_empty() {
+                map.insert("attributes".into(), Value::Object(attributes));
+            }
+        }
+        let mut properties = Map::new();
+        for (key, value) in props {
+            match json_value(class, &key, &value) {
+                Some(json) => drop(properties.insert(key, json)),
+                None => self.skip(at.clone(), format!("{key} cannot be written to a .meta.json")),
+            }
+        }
+        if !properties.is_empty() {
+            map.insert("properties".into(), Value::Object(properties));
+        }
+        if !map.is_empty() {
+            self.claim(&path)?;
+            self.push(ADD, Op::Write { path, bytes: pretty(&Value::Object(map)) });
+        }
+        Ok(())
+    }
+
+    fn moved(&mut self, index: usize, id: &str, parent: &str, model: &[u8]) -> Result<(), String> {
+        let (node, from) = self.locate(id)?;
+        if node.declared {
+            return Err(self.declared());
+        }
+        let (_, to) = self.locate(parent)?;
+        let whole = match &from {
+            Where::File(file) => Some(file.clone()),
+            Where::Dir(dir) => Some(dir.clone()),
+            Where::Model { file, root } if root == id => Some(file.clone()),
+            _ => None,
+        };
+        if let (Some(path), Where::Dir(dir)) = (whole, &to) {
+            let name = file_name(&path);
+            if dir.join(&name).exists() {
+                return Err(format!("{} already exists", self.shown(&dir.join(&name))));
+            }
+            let meta = path.with_file_name(format!("{}.meta.json", node.name));
+            let has_meta = matches!(from, Where::File(_)) && meta.is_file();
+            self.push(MOVE, Op::Move { from: path, dir: dir.clone(), name });
+            if has_meta {
+                self.push(MOVE, Op::Move { from: meta, dir: dir.clone(), name: format!("{}.meta.json", node.name) });
+            }
+            self.follow_move(id, node, parent.into(), &node.name.clone());
+            return Ok(());
+        }
+        // Its files cannot simply move: write it new where it went.
+        self.removed(id)?;
+        self.added(index, parent, model)
+    }
+
+    /// Every operation in order, with model files rewritten last.
+    fn finish(mut self) -> (Vec<Op>, Vec<Follow>, Vec<Skipped>) {
+        let mut models = Vec::new();
+        for (file, edit) in std::mem::take(&mut self.models) {
+            if self.deleted.contains(&file) {
+                continue;
+            }
+            let Some(original) = self.tree.node(&edit.root) else { continue };
+            let mut root = original.clone();
+            apply(&mut root, &edit.root, &edit);
+            let name = file_name(&file);
+            let bytes = if name.ends_with(".model.json") {
+                // The file's own JSON is edited in place, so keys Hangar does not read stay.
+                let mut lost = Vec::new();
+                let read = std::fs::read(&file).ok().and_then(|b| String::from_utf8(b).ok());
+                let json = match read.and_then(|text| parse_json(&text).ok()) {
+                    Some(mut json) if same_shape(&json, original) => {
+                        patch_json(&mut json, original, &edit.root, &edit, &mut lost);
+                        json
+                    }
+                    _ => node_json(&root, true, &mut lost),
+                };
+                for (instance, key) in lost {
+                    self.skip(instance, format!("{key} cannot be written to {name}"));
+                }
+                Ok(pretty(&json))
+            } else if name.ends_with(".rbxmx") {
+                dom::model_xml(&root)
+            } else {
+                dom::model(&root, None, true)
+            };
+            match bytes {
+                Ok(bytes) => models.push(Op::Write { path: file, bytes }),
+                Err(error) => self.skip(self.shown(&file), error),
+            }
+        }
+        self.renames.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+        let ops = std::mem::take(&mut self.phases)
+            .into_iter()
+            .flatten()
+            .chain(self.renames.drain(..).map(|(_, op)| op))
+            .chain(models)
+            .collect();
+        (ops, self.follows, self.skipped)
+    }
+}
+
+/// Apply a model file's edits to its tree, `node` being the instance `id`.
+fn apply(node: &mut Node, id: &str, edit: &ModelEdit) {
+    for (key, value) in edit.props.get(id).into_iter().flatten() {
+        match value {
+            Some(value) => drop(node.props.insert(key.clone(), value.clone())),
+            None => drop(node.props.remove(key)),
+        }
+    }
+    if let Some(source) = edit.sources.get(id) {
+        node.props.insert("Source".into(), Variant::String(source.clone()));
+    }
+    if let Some(name) = edit.names.get(id) {
+        node.name = name.clone();
+    }
+    // Ids come from the names before this edit, so they are taken first.
+    let ids = child_ids(id, &node.children);
+    for (mut child, child_id) in std::mem::take(&mut node.children).into_iter().zip(ids) {
+        if !edit.removed.contains(&child_id) {
+            apply(Arc::make_mut(&mut child), &child_id, edit);
+            node.children.push(child);
+        }
+    }
+    node.children.extend(edit.added.get(id).into_iter().flatten().cloned().map(Arc::new));
+}
+
+fn children_of(json: &Value) -> Option<&Vec<Value>> {
+    json.get("children").or_else(|| json.get("Children")).and_then(Value::as_array)
+}
+
+/// Whether a `.model.json` file's instances line up with the node's, child for child.
+fn same_shape(json: &Value, node: &Node) -> bool {
+    let children = children_of(json).map_or(&[][..], Vec::as_slice);
+    children.len() == node.children.len() && children.iter().zip(&node.children).all(|(j, n)| same_shape(j, n))
+}
+
+/// The key a `.model.json` object uses: camelCase, or the older PascalCase when only that is there.
+fn key<'k>(map: &Map<String, Value>, camel: &'k str, pascal: &'k str) -> &'k str {
+    if !map.contains_key(camel) && map.contains_key(pascal) { pascal } else { camel }
+}
+
+/// Apply a model file's edits to its JSON, `json` being the instance `id` (see [`same_shape`]).
+/// Values JSON cannot hold are left out and listed in `lost`.
+fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &mut Vec<(String, String)>) {
+    let Some(map) = json.as_object_mut() else { return };
+    let mut changes = edit.props.get(id).cloned().unwrap_or_default();
+    if let Some(source) = edit.sources.get(id) {
+        changes.push(("Source".into(), Some(Variant::String(source.clone()))));
+    }
+    for (property, value) in changes {
+        if property == "Attributes" {
+            let mut attributes = Map::new();
+            if let Some(Variant::Attributes(a)) = &value {
+                for (k, v) in clean_attributes(a) {
+                    match attribute_json(&v) {
+                        Some(json) => drop(attributes.insert(k, json)),
+                        None => lost.push((node.name.clone(), format!("the attribute {k}"))),
+                    }
+                }
+            }
+            match attributes.is_empty() {
+                true => drop(map.remove("attributes")),
+                false => drop(map.insert("attributes".into(), Value::Object(attributes))),
+            }
+            continue;
+        }
+        let properties_key = key(map, "properties", "Properties");
+        let properties = map.entry(properties_key).or_insert_with(|| json!({}));
+        let Some(properties) = properties.as_object_mut() else { continue };
+        match value.map(|v| json_value(&node.class, &property, &v)) {
+            None => drop(properties.remove(&property)),
+            Some(Some(json)) => drop(properties.insert(property, json)),
+            Some(None) => lost.push((node.name.clone(), property)),
+        }
+        if properties.is_empty() {
+            map.remove(properties_key);
+        }
+    }
+    if let Some(name) = edit.names.get(id) {
+        map.insert(key(map, "name", "Name").into(), json!(name));
+    }
+    let children_key = key(map, "children", "Children");
+    let ids = child_ids(id, &node.children);
+    if let Some(Value::Array(children)) = map.get_mut(children_key) {
+        for ((mut child, child_node), child_id) in std::mem::take(children).into_iter().zip(&node.children).zip(&ids) {
+            if !edit.removed.contains(child_id) {
+                patch_json(&mut child, child_node, child_id, edit, lost);
+                children.push(child);
+            }
+        }
+    }
+    if let Some(added) = edit.added.get(id).filter(|added| !added.is_empty()) {
+        let children = map.entry(children_key).or_insert_with(|| json!([]));
+        if let Some(children) = children.as_array_mut() {
+            children.extend(added.iter().map(|n| node_json(n, false, lost)));
+        }
+    }
+}
+
+/// Does the operations, journaling what they overwrite or delete.
+struct Run<'a> {
+    journal: Option<Journal>,
+    base: PathBuf,
+    before: &'a dyn Fn(&Path),
+    moves: Vec<(PathBuf, PathBuf)>,
+    files: Vec<FileChange>,
+    touched: Vec<PathBuf>,
+}
+
+impl Run<'_> {
+    /// Where a planned path is now, after the moves done so far.
+    fn now(&self, path: &Path) -> PathBuf {
+        let mut path = path.to_path_buf();
+        for (from, to) in &self.moves {
+            if let Ok(rest) = path.strip_prefix(from) {
+                path = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) };
+            }
+        }
+        path
+    }
+
+    fn save(&mut self, path: &Path) -> Result<(), (PathBuf, String)> {
+        if let Some(journal) = &mut self.journal {
+            journal
+                .save(path)
+                .map_err(|e| (path.to_path_buf(), format!("could not keep a copy in the journal: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn note(&mut self, line: String) {
+        if let Some(journal) = &mut self.journal {
+            journal.note(line);
+        }
+    }
+
+    fn run(&mut self, op: Op) -> Result<(), (PathBuf, String)> {
+        let failed = |path: &Path| {
+            let path = path.to_path_buf();
+            move |e: std::io::Error| (path, e.to_string())
+        };
+        match op {
+            Op::Write { path, bytes } => {
+                let path = self.now(&path);
+                let action = match std::fs::read(&path) {
+                    Ok(old) if old == bytes => return Ok(()),
+                    Ok(_) => {
+                        self.save(&path)?;
+                        FileAction::Wrote
+                    }
+                    Err(_) => FileAction::Created,
+                };
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(failed(&path))?;
+                }
+                (self.before)(&path);
+                std::fs::write(&path, bytes).map_err(failed(&path))?;
+                let verb = if action == FileAction::Wrote { "wrote" } else { "created" };
+                self.note(format!("{verb} {}", shown(&self.base, &path)));
+                self.done(path, action);
+            }
+            Op::MakeDir { path } => {
+                let path = self.now(&path);
+                if path.is_dir() {
+                    return Ok(());
+                }
+                (self.before)(&path);
+                std::fs::create_dir_all(&path).map_err(failed(&path))?;
+                self.note(format!("created {}", shown(&self.base, &path)));
+                self.done(path, FileAction::Created);
+            }
+            Op::Delete { path } => {
+                let path = self.now(&path);
+                if !path.exists() {
+                    return Ok(());
+                }
+                self.save(&path)?;
+                (self.before)(&path);
+                match path.is_dir() {
+                    true => std::fs::remove_dir_all(&path),
+                    false => std::fs::remove_file(&path),
+                }
+                .map_err(failed(&path))?;
+                self.note(format!("deleted {}", shown(&self.base, &path)));
+                self.done(path, FileAction::Deleted);
+            }
+            Op::Move { from, dir, name } => {
+                let from = self.now(&from);
+                let to = self.now(&dir).join(&name);
+                if to.exists() && !file_name(&from).eq_ignore_ascii_case(&name) {
+                    return Err((to, "already exists".into()));
+                }
+                if let Some(parent) = to.parent() {
+                    std::fs::create_dir_all(parent).map_err(failed(&to))?;
+                }
+                (self.before)(&from);
+                (self.before)(&to);
+                std::fs::rename(&from, &to).map_err(failed(&from))?;
+                self.note(format!("moved {} to {}", shown(&self.base, &from), shown(&self.base, &to)));
+                self.moves.push((from.clone(), to.clone()));
+                self.touched.push(from.clone());
+                self.done(to, FileAction::Moved { from });
+            }
+        }
+        Ok(())
+    }
+
+    fn done(&mut self, path: PathBuf, action: FileAction) {
+        self.touched.push(path.clone());
+        self.files.push(FileChange { path, action });
+    }
+}
+
+// ------------------------------------------------------------- values
+
+/// Properties never written: unique to each instance, or set by Studio itself.
+const IGNORED: &[&str] =
+    &["UniqueId", "HistoryId", "ScriptGuid", "SourceAssetId", "Capabilities", "DefinesCapabilities"];
+
+fn descriptor(class: &str, property: &str) -> Option<&'static rbx_reflection::PropertyDescriptor<'static>> {
+    let db = value::database();
+    let mut current = db.classes.get(class);
+    while let Some(descriptor) = current {
+        if let Some(found) = descriptor.properties.get(property) {
+            return Some(found);
+        }
+        current = descriptor.superclass.and_then(|s| db.classes.get(s));
+    }
+    None
+}
+
+/// Whether files hold the property: known to the reflection database, saved, and not unique to the
+/// instance.
+fn written(class: &str, property: &str) -> bool {
+    if IGNORED.contains(&property) || property == "Name" {
+        return false;
+    }
+    matches!(
+        descriptor(class, property).map(|d| &d.kind),
+        Some(PropertyKind::Canonical { serialization }) if !matches!(serialization, PropertySerialization::DoesNotSerialize)
+    )
+}
+
+fn default(class: &str, property: &str) -> Option<&'static Variant> {
+    let db = value::database();
+    let mut current = db.classes.get(class);
+    while let Some(descriptor) = current {
+        if let Some(found) = descriptor.default_properties.get(property) {
+            return Some(found);
+        }
+        current = descriptor.superclass.and_then(|s| db.classes.get(s));
+    }
+    None
+}
+
+/// Attributes without the id Hangar stamps, strings as text.
+fn clean_attributes(attributes: &Attributes) -> BTreeMap<String, Variant> {
+    attributes
+        .iter()
+        .filter(|(key, _)| key.as_str() != ID_ATTRIBUTE)
+        .map(|(key, value)| (key.clone(), text(value)))
+        .collect()
+}
+
+/// A string read back from a binary file as a BinaryString, as text.
+fn text(value: &Variant) -> Variant {
+    match value {
+        Variant::BinaryString(bytes) => match std::str::from_utf8(bytes.as_ref()) {
+            Ok(text) => Variant::String(text.to_string()),
+            Err(_) => value.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn quantize(color: &Color3) -> [u8; 3] {
+    let q = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [q(color.r), q(color.g), q(color.b)]
+}
+
+/// Whether two values are the same once their spelling is set aside: a Color3 and the
+/// Color3uint8 Studio keeps it as, text and binary strings, attributes in any order.
+fn same(a: &Variant, b: &Variant) -> bool {
+    use Variant as V;
+    match (a, b) {
+        (V::Color3(c), V::Color3uint8(u)) | (V::Color3uint8(u), V::Color3(c)) => quantize(c) == [u.r, u.g, u.b],
+        (V::String(_), V::BinaryString(_)) | (V::BinaryString(_), V::String(_)) => text(a) == text(b),
+        (V::Attributes(x), V::Attributes(y)) => {
+            let (x, y) = (clean_attributes(x), clean_attributes(y));
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w)))
+        }
+        (V::Content(c), V::ContentId(id)) | (V::ContentId(id), V::Content(c)) => {
+            c.as_uri().unwrap_or("") == AsRef::<str>::as_ref(id)
+        }
+        (V::Content(x), V::Content(y)) => x == y || (x.as_uri().unwrap_or("") == y.as_uri().unwrap_or("")),
+        (V::Float32(x), V::Float64(y)) | (V::Float64(y), V::Float32(x)) => *x == *y as f32,
+        (V::Int32(x), V::Int64(y)) | (V::Int64(y), V::Int32(x)) => i64::from(*x) == *y,
+        (V::Enum(e), V::EnumItem(item)) | (V::EnumItem(item), V::Enum(e)) => e.to_u32() == item.value,
+        (V::Float32(x), V::Float32(y)) => x == y || (x.is_nan() && y.is_nan()),
+        _ => a == b,
+    }
+}
+
+/// The properties Studio's copy of an instance changed against its files: (name, value), None
+/// when it went back to the class default. Source, refs and properties files do not hold are left
+/// out.
+fn changed<'v>(node: &Node, copy: impl Iterator<Item = (&'v str, &'v Variant)>) -> Vec<(String, Option<Variant>)> {
+    let class = node.class.as_str();
+    let mut out = Vec::new();
+    for (key, studio) in copy {
+        if key == "Source" || matches!(studio, Variant::Ref(_)) || !written(class, key) {
+            continue;
+        }
+        let studio = match studio {
+            Variant::Attributes(a) => {
+                let mut cleaned = Attributes::new();
+                for (k, v) in clean_attributes(a) {
+                    cleaned.insert(k, v);
+                }
+                Variant::Attributes(cleaned)
+            }
+            other => text(other),
+        };
+        let fallback = default(class, key);
+        let Some(files) = node.props.get(key).or(fallback) else { continue };
+        if same(&studio, files) {
+            continue;
+        }
+        // RunContext may come from a script's file name, so it is written even when default.
+        let back = fallback.is_some_and(|d| same(&studio, d)) && key != "RunContext";
+        out.push((key.to_string(), (!back).then_some(studio)));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// The properties files hold for a Studio instance: those written that differ from the class
+/// default, attributes without Hangar's id. Refs are left out.
+fn kept<'v>(class: &str, props: impl Iterator<Item = (&'v str, &'v Variant)>) -> BTreeMap<String, Variant> {
+    let mut out = BTreeMap::new();
+    for (key, value) in props {
+        if matches!(value, Variant::Ref(_)) || !written(class, key) {
+            continue;
+        }
+        let value = match value {
+            Variant::Attributes(a) => {
+                let cleaned = clean_attributes(a);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                let mut attributes = Attributes::new();
+                for (k, v) in cleaned {
+                    attributes.insert(k, v);
+                }
+                Variant::Attributes(attributes)
+            }
+            Variant::Tags(tags) if tags.is_empty() => continue,
+            other => text(other),
+        };
+        // Without a known default, an empty string is taken as one (Studio's SerializedOverrides).
+        let empty = matches!(&value, Variant::String(s) if s.is_empty());
+        if default(class, key).map_or(empty, |d| same(d, &value)) {
+            continue;
+        }
+        out.insert(key.to_string(), value);
+    }
+    out
+}
+
+/// A node from a Studio model, its properties trimmed to what files hold. Its refs pointed into
+/// Studio's model and are dropped.
+fn clean(node: &mut Node) {
+    let props = std::mem::take(&mut node.props);
+    node.props = kept(&node.class, props.iter().map(|(k, v)| (k.as_str(), v)));
+    node.refs.clear();
+    node.file_index = None;
+    for child in &mut node.children {
+        clean(Arc::make_mut(child));
+    }
+}
+
+/// A float as JSON in its shortest form (0.2, not 0.20000000298023224).
+fn number(x: f32) -> Option<Value> {
+    serde_json::from_str(&x.to_string()).ok()
+}
+
+/// A double as JSON, whole numbers without a fraction (12, not 12.0).
+fn float64(x: f64) -> Option<Value> {
+    if x.fract() == 0.0 && x.abs() < 9e15 {
+        return Some(json!(x as i64));
+    }
+    x.is_finite().then(|| json!(x))
+}
+
+fn numbers(xs: &[f32]) -> Option<Value> {
+    xs.iter().map(|x| number(*x)).collect::<Option<Vec<_>>>().map(Value::Array)
+}
+
+/// A value fully qualified, `{"Vector3": [1, 2, 3]}`, as Rojo and Hangar read it.
+fn qualified(value: &Variant) -> Option<Value> {
+    if matches!(
+        value.ty(),
+        VariantType::Ref
+            | VariantType::SharedString
+            | VariantType::UniqueId
+            | VariantType::NetAssetRef
+            | VariantType::SecurityCapabilities
+            | VariantType::MaterialColors
+            | VariantType::BinaryString
+    ) {
+        return None;
+    }
+    serde_json::from_str(&serde_json::to_string(value).ok()?).ok()
+}
+
+/// The name of an Enum value, if the reflection database knows it.
+fn enum_name(enum_name: &str, value: &Variant) -> Option<&'static str> {
+    let number = match value {
+        Variant::Enum(e) => e.to_u32(),
+        Variant::EnumItem(item) => item.value,
+        _ => return None,
+    };
+    let items = &value::database().enums.get(enum_name)?.items;
+    items.iter().find(|(_, v)| **v == number).map(|(name, _)| name.as_ref())
+}
+
+/// A property value as a project file holds it, the way Rojo reads it back as the same value:
+/// implicit where it has the property's type (`[1, 2, 3]` for a Vector3), else fully qualified.
+/// None when JSON cannot hold it.
+fn json_value(class: &str, property: &str, value: &Variant) -> Option<Value> {
+    use Variant as V;
+    let ty = value::property_type(class, property);
+    let value = match (value, &ty) {
+        (V::Color3uint8(u), Some(DataType::Value(VariantType::Color3))) => {
+            V::Color3(Color3::new(f32::from(u.r) / 255.0, f32::from(u.g) / 255.0, f32::from(u.b) / 255.0))
+        }
+        (other, _) => text(other),
+    };
+    let implicit = match (&ty, &value) {
+        (Some(DataType::Enum(name)), V::Enum(_) | V::EnumItem(_)) => enum_name(name, &value).map(|n| json!(n)),
+        (Some(DataType::Value(t)), _) if *t == value.ty() => match &value {
+            V::Bool(b) => Some(json!(b)),
+            V::String(s) => Some(json!(s)),
+            V::Int32(n) => Some(json!(n)),
+            V::Int64(n) => Some(json!(n)),
+            V::Float32(x) => number(*x),
+            V::Float64(x) => float64(*x),
+            V::Vector2(v) => numbers(&[v.x, v.y]),
+            V::Vector3(v) => numbers(&[v.x, v.y, v.z]),
+            V::Color3(c) => numbers(&[c.r, c.g, c.b]),
+            V::UDim(u) => Some(json!([number(u.scale)?, u.offset])),
+            V::UDim2(u) => Some(json!([[number(u.x.scale)?, u.x.offset], [number(u.y.scale)?, u.y.offset]])),
+            V::NumberRange(r) => numbers(&[r.min, r.max]),
+            V::CFrame(c) => {
+                let (p, o) = (c.position, c.orientation);
+                numbers(&[p.x, p.y, p.z, o.x.x, o.x.y, o.x.z, o.y.x, o.y.y, o.y.z, o.z.x, o.z.y, o.z.z])
+            }
+            V::Tags(tags) => Some(json!(tags.iter().collect::<Vec<_>>())),
+            V::ContentId(id) => Some(json!(AsRef::<str>::as_ref(id))),
+            V::Content(c) => c.as_uri().map(|uri| json!(uri)),
+            V::Font(font) => Some(json!({
+                "family": font.family,
+                "weight": serde_json::to_value(font.weight).ok()?,
+                "style": serde_json::to_value(font.style).ok()?,
+            })),
+            _ => None,
+        },
+        _ => None,
+    };
+    let json = implicit.or_else(|| qualified(&value))?;
+    // Only what reads back as the same value.
+    value::property(class, property, &json).ok().filter(|back| same(back, &value)).map(|_| json)
+}
+
+/// An attribute value as JSON: booleans, numbers and strings plain, anything else fully
+/// qualified. None when JSON cannot hold it.
+fn attribute_json(value: &Variant) -> Option<Value> {
+    let value = text(value);
+    let json = match &value {
+        Variant::Bool(b) => json!(b),
+        Variant::String(s) => json!(s),
+        Variant::Float64(x) => float64(*x)?,
+        other => qualified(other)?,
+    };
+    value::attribute(&json).ok().filter(|back| same(back, &value)).map(|_| json)
+}
+
+/// A node as a `.model.json` instance. Properties JSON cannot hold are left out and listed in
+/// `lost` as (instance name, property).
+fn node_json(node: &Node, root: bool, lost: &mut Vec<(String, String)>) -> Value {
+    let mut out = Map::new();
+    if !root {
+        out.insert("name".into(), json!(node.name));
+    }
+    out.insert("className".into(), json!(node.class));
+    let mut properties = Map::new();
+    let mut attributes = Map::new();
+    for (key, value) in &node.props {
+        if let Variant::Attributes(a) = value {
+            for (k, v) in clean_attributes(a) {
+                match attribute_json(&v) {
+                    Some(json) => drop(attributes.insert(k, json)),
+                    None => lost.push((node.name.clone(), format!("the attribute {k}"))),
+                }
+            }
+            continue;
+        }
+        if matches!(value, Variant::Ref(_)) {
+            continue;
+        }
+        match json_value(&node.class, key, value) {
+            Some(json) => drop(properties.insert(key.clone(), json)),
+            None => lost.push((node.name.clone(), key.clone())),
+        }
+    }
+    if !properties.is_empty() {
+        out.insert("properties".into(), Value::Object(properties));
+    }
+    if !attributes.is_empty() {
+        out.insert("attributes".into(), Value::Object(attributes));
+    }
+    let children: Vec<Value> = node.children.iter().map(|c| node_json(c, false, lost)).collect();
+    if !children.is_empty() {
+        out.insert("children".into(), Value::Array(children));
+    }
+    Value::Object(out)
+}
+
+fn collect_refs(dom: &WeakDom, r: Ref, out: &mut HashSet<Ref>) {
+    out.insert(r);
+    for child in dom.get_by_ref(r).map(|i| i.children().to_vec()).unwrap_or_default() {
+        collect_refs(dom, child, out);
+    }
+}
+
+/// A Studio subtree as a `.model.json` instance, or None when JSON cannot hold it: a property
+/// with no JSON form, or refs between its instances (welds, a model's PrimaryPart), which only a
+/// binary model keeps.
+fn dom_json(dom: &WeakDom, r: Ref, root: bool, inside: &HashSet<Ref>) -> Option<Value> {
+    let instance = dom.get_by_ref(r)?;
+    if instance.properties.values().any(|v| matches!(v, Variant::Ref(target) if inside.contains(target))) {
+        return None;
+    }
+    let class = instance.class.as_str();
+    let mut props = kept(class, instance.properties.iter().map(|(k, v)| (k.as_str(), v)));
+    let mut out = Map::new();
+    if !root {
+        out.insert("name".into(), json!(instance.name));
+    }
+    out.insert("className".into(), json!(class));
+    if let Some(Variant::Attributes(a)) = props.remove("Attributes") {
+        let attributes = clean_attributes(&a)
+            .into_iter()
+            .map(|(k, v)| Some((k, attribute_json(&v)?)))
+            .collect::<Option<Map<_, _>>>()?;
+        out.insert("attributes".into(), Value::Object(attributes));
+    }
+    let properties =
+        props.into_iter().map(|(k, v)| Some((k.clone(), json_value(class, &k, &v)?))).collect::<Option<Map<_, _>>>()?;
+    if !properties.is_empty() {
+        out.insert("properties".into(), Value::Object(properties));
+    }
+    let children =
+        instance.children().iter().map(|c| dom_json(dom, *c, false, inside)).collect::<Option<Vec<Value>>>()?;
+    if !children.is_empty() {
+        out.insert("children".into(), Value::Array(children));
+    }
+    Some(Value::Object(out))
+}
+
+// ------------------------------------------------------------- files
+
+/// Columns a nested value may fill on one line before it is broken up.
+const WIDTH: usize = 100;
+
+/// JSON the way people write project files: the top level broken into lines, nested values on one
+/// line (`[4, 4, 4]`, `{ "name": "Box", "className": "Part" }`) while they fit in `WIDTH`.
+fn pretty(value: &Value) -> Vec<u8> {
+    let mut out = String::new();
+    lines(value, 0, &mut out);
+    out.push('\n');
+    out.into_bytes()
+}
+
+fn inline(value: &Value) -> String {
+    match value {
+        Value::Array(a) if !a.is_empty() => format!("[{}]", a.iter().map(inline).collect::<Vec<_>>().join(", ")),
+        Value::Object(o) if !o.is_empty() => {
+            let fields: Vec<String> =
+                o.iter().map(|(k, v)| format!("{}: {}", Value::from(k.as_str()), inline(v))).collect();
+            format!("{{ {} }}", fields.join(", "))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// `value` broken into lines at `depth`; nested values stay inline when they fit after `prefix`.
+fn lines(value: &Value, depth: usize, out: &mut String) {
+    let (open, close, items): (char, char, Vec<(String, &Value)>) = match value {
+        Value::Array(a) if !a.is_empty() => ('[', ']', a.iter().map(|v| (String::new(), v)).collect()),
+        Value::Object(o) if !o.is_empty() => {
+            ('{', '}', o.iter().map(|(k, v)| (format!("{}: ", Value::from(k.as_str())), v)).collect())
+        }
+        other => return out.push_str(&inline(other)),
+    };
+    let pad = "  ".repeat(depth + 1);
+    out.push(open);
+    for (i, (prefix, v)) in items.iter().enumerate() {
+        out.push_str(if i == 0 { "\n" } else { ",\n" });
+        out.push_str(&pad);
+        out.push_str(prefix);
+        let one = inline(v);
+        if pad.len() + prefix.len() + one.len() <= WIDTH {
+            out.push_str(&one);
+        } else {
+            lines(v, depth + 1, out);
+        }
+    }
+    out.push('\n');
+    out.push_str(&"  ".repeat(depth));
+    out.push(close);
+}
+
+fn shown(base: &Path, path: &Path) -> String {
+    path.strip_prefix(base).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn is_script(class: &str) -> bool {
+    matches!(class, "Script" | "LocalScript" | "ModuleScript")
+}
+
+fn is_lua(path: &Path) -> bool {
+    matches!(path.extension().and_then(|e| e.to_str()), Some("lua" | "luau"))
+}
+
+fn is_model_file(name: &str) -> bool {
+    name.ends_with(".model.json") || name.ends_with(".rbxm") || name.ends_with(".rbxmx")
+}
+
+/// A Studio model with exactly one top-level instance.
+fn read_model(bytes: &[u8]) -> Result<WeakDom, String> {
+    let dom = rbx_binary::from_reader(bytes).map_err(|e| format!("Studio's model could not be read: {e}"))?;
+    match dom.root().children().len() {
+        1 => Ok(dom),
+        n => Err(format!("Studio's model holds {n} instances instead of one")),
+    }
+}
+
+/// Whether an instance name can be a file or directory name everywhere Rojo runs, and is not one
+/// Rojo reads as something else (`init`).
+fn check_name(name: &str) -> Result<(), String> {
+    const BAD: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
+        "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let bad = name.is_empty()
+        || name.chars().any(|c| BAD.contains(&c) || c.is_control())
+        || name.ends_with(['.', ' '])
+        || RESERVED.contains(&stem.as_str())
+        || stem == "INIT";
+    match bad {
+        true => Err(format!("\"{name}\" cannot be a file name")),
+        false => Ok(()),
+    }
+}
+
+/// `name` + `suffix` as a file name, if Rojo's rules read it back as `name` with that suffix
+/// (a ModuleScript named "Door.server" would come back as a Script named "Door").
+/// The name Rojo gives the instance a file makes, which names its meta file: `Main` for
+/// `Main.server.luau`.
+fn instance_name(file: &Path) -> String {
+    let name = file_name(file);
+    DEFAULT_RULES
+        .iter()
+        .find_map(|(pattern, _, suffix)| name.ends_with(&pattern[1..]).then(|| name.strip_suffix(*suffix)).flatten())
+        .filter(|stem| !stem.is_empty())
+        .map_or_else(|| file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), str::to_string)
+}
+
+fn file_for(name: &str, suffix: &str) -> Result<String, String> {
+    let file = format!("{name}{suffix}");
+    let rule = DEFAULT_RULES.iter().find(|(pattern, ..)| file.ends_with(&pattern[1..]));
+    match rule {
+        Some((_, _, rule_suffix)) if *rule_suffix == suffix => Ok(file),
+        _ => Err(format!("a file named {file} would not read back as {name}")),
+    }
+}
+
+/// The file suffix for a new script, and the RunContext that suffix already gives it.
+fn script_suffix(class: &str, context: Option<&str>, legacy: bool) -> (&'static str, Option<&'static str>) {
+    match (class, context, legacy) {
+        ("ModuleScript", ..) => (".luau", None),
+        ("LocalScript", _, true) => (".client.luau", None),
+        ("LocalScript", _, false) => (".local.luau", None),
+        (_, Some("Plugin"), _) => (".plugin.luau", Some("Plugin")),
+        (_, Some("Server"), false) => (".server.luau", Some("Server")),
+        (_, Some("Client"), false) => (".client.luau", Some("Client")),
+        (_, _, false) => (".legacy.luau", None),
+        // A Script with a RunContext keeps it in its meta file.
+        (_, _, true) => (".server.luau", None),
+    }
+}

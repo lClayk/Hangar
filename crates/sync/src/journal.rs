@@ -1,0 +1,126 @@
+//! The writeback journal: before Hangar overwrites or deletes a file for a Studio edit, it copies
+//! the old content here, so a bad writeback can be undone by hand. One entry per batch of Studio
+//! changes, a folder named for when it was written (UTC, `20261130-142501-123`), holding the old
+//! files at their paths inside the project folder and `changes.txt`, a line per file written.
+//! The newest [`JOURNAL_ENTRIES`] entries are kept.
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// How many entries a journal keeps.
+pub const JOURNAL_ENTRIES: usize = 200;
+
+pub(crate) struct Journal {
+    /// The journal folder for one target.
+    root: PathBuf,
+    /// The project folder, which saved paths are relative to.
+    base: PathBuf,
+    /// This batch's entry, made with the first file it saves or line it notes.
+    entry: Option<PathBuf>,
+    lines: Vec<String>,
+}
+
+impl Journal {
+    pub fn new(root: &Path, base: &Path) -> Journal {
+        Journal { root: root.to_path_buf(), base: base.to_path_buf(), entry: None, lines: Vec::new() }
+    }
+
+    fn entry(&mut self) -> std::io::Result<&Path> {
+        if self.entry.is_none() {
+            let stamp = stamp(SystemTime::now());
+            let mut entry = self.root.join(&stamp);
+            let mut n = 1;
+            while entry.exists() {
+                n += 1;
+                entry = self.root.join(format!("{stamp}-{n}"));
+            }
+            std::fs::create_dir_all(&entry)?;
+            self.entry = Some(entry);
+        }
+        Ok(self.entry.as_deref().expect("just made"))
+    }
+
+    /// Copy `path` (a file, or a directory with everything in it) into this batch's entry.
+    pub fn save(&mut self, path: &Path) -> std::io::Result<()> {
+        let relative = match path.strip_prefix(&self.base) {
+            Ok(relative) => relative.to_path_buf(),
+            // Outside the project folder (a `$path` with `..`): kept under its file name.
+            Err(_) => PathBuf::from("outside").join(path.file_name().unwrap_or_default()),
+        };
+        let target = self.entry()?.join(relative);
+        copy(path, &target)
+    }
+
+    pub fn note(&mut self, line: String) {
+        self.lines.push(line);
+    }
+
+    /// Write `changes.txt` and drop the oldest entries past [`JOURNAL_ENTRIES`].
+    pub fn finish(mut self) {
+        if self.lines.is_empty() && self.entry.is_none() {
+            return;
+        }
+        let mut text = self.lines.join("\n");
+        text.push('\n');
+        if let Ok(entry) = self.entry() {
+            let _ = std::fs::write(entry.join("changes.txt"), text);
+        }
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&self.root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        let extra = entries.len().saturating_sub(JOURNAL_ENTRIES);
+        for old in &entries[..extra] {
+            let _ = std::fs::remove_dir_all(old);
+        }
+    }
+}
+
+fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)?.flatten() {
+            copy(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(from, to).map(|_| ())
+}
+
+/// `YYYYMMDD-HHMMSS-mmm` in UTC, so entries sort by time.
+fn stamp(at: SystemTime) -> String {
+    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let (secs, millis) = (since.as_secs(), since.subsec_millis());
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}{month:02}{day:02}-{:02}{:02}{:02}-{millis:03}", rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn stamps_are_utc_dates_that_sort() {
+        let at = UNIX_EPOCH + Duration::from_millis(1_764_512_701_123);
+        assert_eq!(stamp(at), "20251130-142501-123");
+        assert_eq!(stamp(UNIX_EPOCH), "19700101-000000-000");
+    }
+}

@@ -5,6 +5,7 @@
 //! - POST /activate     whether a token from a place file is one Hangar issued (once each)
 //! - POST /bridge/<id>  a bridge's poll; held until a command or a sync for it, or BRIDGE_HOLD
 //! - POST /output       new lines of Studio's Output
+//! - POST /changes/<id> edits made in a bridge's Studio, written back to files (see docs/sync.md)
 //! - GET  /keep-cursor  whether the playtest asking runs in a hidden Studio
 
 use std::io::{self, Read, Write};
@@ -29,6 +30,8 @@ pub(crate) fn port() -> u16 {
 }
 /// A poll can carry a command's result, such as the output of agent Luau.
 const MAX_BODY: usize = 1024 * 1024;
+/// Studio's changes can carry models of what was added; the bridge splits batches larger than this.
+const MAX_CHANGES_BODY: usize = 32 * 1024 * 1024;
 /// Each open Studio holds one worker with its poll, and its playtest another.
 const WORKERS: usize = 16;
 
@@ -73,6 +76,40 @@ pub(crate) struct Poll {
     /// How the last hydrate matched.
     #[serde(default)]
     pub hydrated: Option<Hydrated>,
+    /// Where the last hydrate found Studio and files apart (bridge 5).
+    #[serde(default)]
+    pub diverged: Option<Diverged>,
+}
+
+/// Where a hydrate found Studio and files apart: scripts whose Source differs, Hangar's instances
+/// Studio lacks, and Studio-only instances where files own the children.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Diverged {
+    #[serde(default)]
+    pub differs: Vec<String>,
+    #[serde(default)]
+    pub missing: Vec<String>,
+    #[serde(default)]
+    pub extra: Vec<Extra>,
+}
+
+/// A Studio-only instance, by the key the bridge gave it until its next hydrate.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Extra {
+    pub key: String,
+    pub parent: String,
+    pub name: String,
+    pub class_name: String,
+}
+
+/// Edits made in a bridge's Studio: the last revision it applied, and the changes (see
+/// `hangar_sync::Change::from_json`), checked one by one.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Changes {
+    #[serde(default)]
+    pub synced: Option<u64>,
+    pub changes: Vec<Value>,
 }
 
 /// What a bridge says of itself: its version, and the playtest its Studio runs.
@@ -173,15 +210,19 @@ fn route(engine: &Arc<Engine>, port: u16, request: &mut tiny_http::Request) -> (
     let id = rest.bytes().all(|b| b.is_ascii_digit()).then(|| rest.parse::<u64>().ok()).flatten();
     let connection = request.remote_addr().map(|client| (client.port(), port));
     match (post, route, id) {
-        (true, "bridge", Some(id)) => match parse::<Poll>(request) {
+        (true, "changes", Some(id)) => match parse::<Changes>(request, MAX_CHANGES_BODY) {
+            Ok(changes) => (200, engine.studio_changes(id, changes)),
+            Err(error) => (400, json!({ "error": error })),
+        },
+        (true, "bridge", Some(id)) => match parse::<Poll>(request, MAX_BODY) {
             Ok(poll) => (200, engine.poll_bridge(id, poll, connection)),
             Err(error) => (400, json!({ "error": error })),
         },
-        (true, "activate", None) if rest.is_empty() => match parse::<Activate>(request) {
+        (true, "activate", None) if rest.is_empty() => match parse::<Activate>(request, MAX_BODY) {
             Ok(activate) => (200, json!({ "ok": engine.activate(&activate.token) })),
             Err(error) => (400, json!({ "error": error })),
         },
-        (true, "output", None) if rest.is_empty() => match parse::<OutputBatch>(request) {
+        (true, "output", None) if rest.is_empty() => match parse::<OutputBatch>(request, MAX_BODY) {
             Ok(batch) => {
                 engine.report_output(batch, connection);
                 (200, json!({}))
@@ -193,11 +234,11 @@ fn route(engine: &Arc<Engine>, port: u16, request: &mut tiny_http::Request) -> (
     }
 }
 
-/// The request's JSON body as `T`; at most MAX_BODY bytes.
-fn parse<T: serde::de::DeserializeOwned>(request: &mut tiny_http::Request) -> Result<T, String> {
+/// The request's JSON body as `T`; at most `max` bytes.
+fn parse<T: serde::de::DeserializeOwned>(request: &mut tiny_http::Request, max: usize) -> Result<T, String> {
     let length = header(request, "Content-Length").and_then(|length| length.trim().parse::<usize>().ok());
     let length = length.ok_or("Pass a Content-Length")?;
-    if length > MAX_BODY {
+    if length > max {
         return Err("Request body is too large".into());
     }
     let mut data = Vec::new();

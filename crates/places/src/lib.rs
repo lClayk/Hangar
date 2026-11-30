@@ -37,6 +37,12 @@
 //! engine.serve(&id)?;                                  // Hangar: loads and watches; a tool: -> port once it answers
 //! engine.stop(&id);
 //!
+//! // Two-way sync (Hangar mode, bridge 5): Studio edits are written to the files, journaled in
+//! // <data>/journal/<target>/, logged as Event::Log { wrote: Some(StudioWrite), .. }
+//! engine.set_writeback(&id, false)?;                   // files to Studio only; a place's lanes follow
+//! engine.status(&id).unwrap().diverged;                // Vec<Divergence>, found when matching a Studio
+//! engine.resolve(&id, &[key], Keep::Files)?;           // or Keep::Studio (blocking)
+//!
 //! // Studio (blocking)
 //! engine.open_studio(&id, hidden)?;                    // syncs first; waits for the bridge and its first sync
 //! engine.set_hidden(&id, hidden)?;
@@ -84,8 +90,9 @@ mod studio_sound;
 
 pub use bridge::{BRIDGE_PORT, Context};
 pub use engine::{
-    Engine, Event, FIRST_PORT, LogLine, MAX_IDLE_CLOSE, OutputLine, OutputPage, Playtest, SYNC_BRIDGE, Status,
-    StudioPlace, StudioState, StudioSync, TargetId, place_file,
+    Divergence, DivergenceKind, Engine, Event, FIRST_PORT, Keep, LogLine, MAX_IDLE_CLOSE, OutputLine, OutputPage,
+    Playtest, SYNC_BRIDGE, Status, StudioPlace, StudioState, StudioSync, StudioWrite, TargetId, WRITEBACK_BRIDGE,
+    place_file,
 };
 pub use hangar_core::{Level, data_dir};
 pub use lanes::DiffStats;

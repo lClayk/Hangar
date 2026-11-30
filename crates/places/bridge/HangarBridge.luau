@@ -17,10 +17,13 @@
 -- Studio gives game.Name when it opens the file (see placeName). Hangar holds the poll until it has
 -- something for this Studio, or a few seconds.
 --
--- In Edit mode the answer can carry `hydrate` (Hangar's synced tree, to match) and `sync` (a patch),
--- applied in that order before any command; their outcome goes back with the next poll. A command
--- is one of the actions below; its result goes back with the next poll too. Everything in an
--- answer comes from Hangar's port and is validated before use.
+-- In Edit mode the answer can carry `hydrate` (Hangar's synced tree, to match), `owned` (the subtrees
+-- Studio owns, for a Studio that opened Hangar's place file) and `sync` (a patch), applied in that
+-- order before any command; their outcome goes back with the next poll. `writeback` says whether to
+-- send this Studio's edits back (two-way sync): Sync watches the synced trees and posts the edits to
+-- Hangar's /changes, which writes them to files. A command is one of the actions below; its result
+-- goes back with the next poll too. Everything in an answer comes from Hangar's port and is
+-- validated before use.
 --
 -- In Edit mode and in a playtest's server it also sends Studio's Output to Hangar in small batches
 -- as lines appear. A playtest's server polls too, so Hangar can end the playtest and run Luau there.
@@ -40,7 +43,7 @@ local StudioTestService = game:GetService("StudioTestService")
 
 local Sync = require(script.Sync)
 
-local VERSION = 4
+local VERSION = 5
 -- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
@@ -71,6 +74,8 @@ local OUTPUT_KINDS = {
 local RETRY_SECONDS = 5
 -- The largest poll Hangar accepts, results included.
 local MAX_POLL_BYTES = 1024 * 1024
+-- The largest batch of edits sent at once; Hangar accepts 32 MB. A larger one goes edit by edit.
+local MAX_CHANGES_BYTES = 30 * 1024 * 1024
 -- How long a playtest's server waits after answering stop, so the answer reaches Hangar first.
 local STOP_DELAY = 0.5
 
@@ -216,6 +221,8 @@ end
 local actions = {
 	status = status,
 	luau = luau,
+	-- Settle where this Studio and the files disagree, for the files or for Studio (Sync.resolve).
+	resolve = Sync.resolve,
 	-- Start a playtest: args.mode "play" (solo, with a player), "run" (the server only) or "multi"
 	-- (a server and args.players clients). Returns once it is underway; the playtest's own bridge
 	-- ends it.
@@ -277,16 +284,60 @@ end
 -- Whether the bridge is still loaded; the poll loop ends when it unloads.
 local loaded = true
 
+-- This bridge's id for Hangar, picked when it loads, and the last sync revision it applied since
+-- its last hydrate.
+local bridgeId = Random.new():NextInteger(1, 2 ^ 31 - 1)
+local synced: number? = nil
+
+-- Post a batch of this Studio's edits to Hangar and answer its reply: new ids for what was renamed,
+-- moved and added, and what was not written. A batch too large to send goes edit by edit.
+local function sendChanges(changes: { any }): any?
+	local encoded, json = pcall(HttpService.JSONEncode, HttpService, { synced = synced, changes = changes })
+	if not encoded or #json > MAX_CHANGES_BYTES then
+		if #changes == 1 then
+			warn("Hangar could not take an edit: it is too large to send")
+			return nil
+		end
+		local merged = { remap = {}, adopted = {}, skipped = {} }
+		for index, change in changes do
+			local reply = sendChanges({ change })
+			if type(reply) == "table" then
+				for _, pair in reply.remap or {} do
+					table.insert(merged.remap, pair)
+				end
+				for _, entry in reply.adopted or {} do
+					table.insert(merged.adopted, { change = index, ids = entry.ids })
+				end
+				for _, line in reply.skipped or {} do
+					table.insert(merged.skipped, line)
+				end
+			end
+		end
+		return merged
+	end
+	local ok, response = pcall(HttpService.RequestAsync, HttpService, {
+		Url = url(`changes/{bridgeId}`),
+		Method = "POST",
+		Headers = { ["Content-Type"] = "application/json" },
+		Body = json,
+	})
+	if not ok or not response.Success then
+		warn(`Hangar did not take this Studio's edits: {if ok then response.StatusMessage else response}`)
+		return nil
+	end
+	local decoded, reply = pcall(HttpService.JSONDecode, HttpService, response.Body)
+	return if decoded then reply else nil
+end
+
 -- Poll until the plugin unloads. In Edit mode, apply the hydrate and sync an answer carries before
 -- its command, and report how they went with the next poll: `hydrated` once, `syncError` once,
 -- and `synced` (the last revision applied since the last hydrate) every time.
 local function poll(context: string)
-	local id = Random.new():NextInteger(1, 2 ^ 31 - 1)
 	local edit = context == "edit"
 	local result = nil
-	local synced: number? = nil
 	local syncError: string? = nil
 	local hydrated: Sync.Counts? = nil
+	local diverged: Sync.Diverged? = nil
 	while loaded do
 		local started = os.clock()
 		local report = {
@@ -299,6 +350,7 @@ local function poll(context: string)
 			synced = synced,
 			syncError = syncError,
 			hydrated = hydrated,
+			diverged = diverged,
 		}
 		local encoded, json = pcall(HttpService.JSONEncode, HttpService, report)
 		if result and (not encoded or #json > MAX_POLL_BYTES) then
@@ -309,7 +361,7 @@ local function poll(context: string)
 			json = HttpService:JSONEncode(report)
 		end
 		local ok, response = pcall(HttpService.RequestAsync, HttpService, {
-			Url = url(`bridge/{id}`),
+			Url = url(`bridge/{bridgeId}`),
 			Method = "POST",
 			Headers = { ["Content-Type"] = "application/json" },
 			Body = json,
@@ -319,16 +371,19 @@ local function poll(context: string)
 			local decoded, value = pcall(HttpService.JSONDecode, HttpService, response.Body)
 			body = if decoded and type(value) == "table" then value else nil
 			-- Delivered; a failed poll sends them again.
-			result, syncError, hydrated = nil, nil, nil
+			result, syncError, hydrated, diverged = nil, nil, nil, nil
 		end
 		if edit and body and body.hydrate ~= nil then
-			local matched, counts = pcall(Sync.hydrate, body.hydrate)
+			local matched, counts, found = pcall(Sync.hydrate, body.hydrate)
 			if matched then
 				-- A new map: revisions applied before it belong to an earlier tree.
-				hydrated, synced = counts, nil
+				hydrated, synced, diverged = counts, nil, found
 			else
 				syncError = `Hydrate failed: {counts}`
 			end
+		end
+		if edit and body and body.owned ~= nil then
+			Sync.setOwned(body.owned)
 		end
 		if edit and body and body.sync ~= nil then
 			local applied, revision = pcall(Sync.apply, body.sync)
@@ -337,6 +392,11 @@ local function poll(context: string)
 			else
 				syncError = tostring(revision)
 			end
+		end
+		if edit and body and body.writeback == true and Sync.ready() then
+			Sync.watch(sendChanges)
+		elseif edit and body and body.writeback == false then
+			Sync.unwatch()
 		end
 		if body and type(body.command) == "table" then
 			result = run(if edit then actions else serverActions, body.command)
@@ -598,6 +658,7 @@ end
 
 plugin.Unloading:Connect(function()
 	loaded = false
+	Sync.unwatch()
 	for _, connection in connections do
 		connection:Disconnect()
 	end

@@ -11,16 +11,19 @@ plugin connects.
   tree (rbx-dom `WeakDom`) where every node knows the file that owns it, reloads only what changed and
   turns it into a `Patch`, builds place and model files, writes the sourcemap. It follows Rojo 7's
   rules, including `emitLegacyScripts` defaulting to true (`.client.luau` is a LocalScript unless a
-  project sets it to false). Later: turns Studio changes into file writes.
+  project sets it to false). Turns Studio's edits into file writes (`Tree::write_back`), journaling
+  what they overwrite.
 - `crates/places`: runs a target in a sync mode (`SyncMode` per place in core; lanes follow their
   place). In Hangar mode it holds a `hangar_sync::Tree` and a watcher instead of a `rojo serve`
   process, builds the target's place file in process (`place_file` with `HangarToken` and
   `HangarPort`), sends patches to the target's Studios through the bridge poll, tracks the revision
   each Studio applied, and writes `sourcemap.json` beside the project file whenever the tree changes.
-  Rojo, Argon and Custom run that tool's serve command in a kill-on-close job; None runs nothing.
+  With two-way sync on (per place, on by default) it writes Studio's edits to files and lists where a
+  Studio and the files disagree. Rojo, Argon and Custom run that tool's serve command in a kill-on-close job; None runs nothing.
 - `HangarBridge` plugin: a standalone plugin (no longer a patch of Rojo's plugin), built by Hangar in
   process (`install::bridge_plugin`: the `HangarBridge` Script with its `Sync` ModuleScript). Besides
-  Luau, playtests and Output it applies patches, and later watches synced trees and sends changes back.
+  Luau, playtests and Output it applies patches, and (bridge 5) watches synced trees and sends
+  Studio's edits back.
 
 ## Findings from the spike (Studio, Nov 2026)
 
@@ -48,14 +51,14 @@ addition. Studio maps ids to instances:
   bridge records and removes them.
 - Instances in an `added` model carry `HangarId` the same way.
 - A Studio that did not open Hangar's build gets a `hydrate` message on its first poll: the synced
-  services as `{ id, name, className, children }`. That is a published place, a reloaded plugin (a new
+  services as `{ id, name, className, children }`, scripts with `hash` (djb2 of their Source, mod
+  2^32). That is a published place, a reloaded plugin (a new
   bridge id from a Studio Hangar knows), a Studio that outlived a restart of Hangar, a Studio of a
   target whose sync restarted, one too far behind for the patches Hangar keeps (256), and one whose
   patch failed. The bridge matches children by name and class in order, reports the counts
   (`hydrated`), and changes nothing in the place: matched instances keep their Studio content until
-  their file changes, and missing ones are not added. A hydrate resets the bridge's `synced`.
-  (Making files win on hydrate, and removing Studio-only instances after the user accepts, are left
-  for later.)
+  their file changes, and missing ones are not added. A hydrate resets the bridge's `synced`. Bridge 5
+  also reports where they differ (`diverged`, see Divergence).
 
 ## Bridge messages (Hangar mode)
 
@@ -79,12 +82,41 @@ The poll answer can carry `sync`, applied before any command:
   copied on update (the model holds the instance alone). When a readable but not writable property
   differs (`MeshId`), it replaces the instance, moving its children and keeping its id.
 - One `ChangeHistoryService` recording per patch ("Hangar sync"), so one undo reverts it, except
-  script `Source` edits, which Studio keeps out of undo.
+  script `Source` edits, which Studio keeps out of undo. An empty patch (the revision of the
+  Studio's own edit, written back) records nothing, so the user's redo stays.
 - The next poll reports `"synced": 7` (the last revision applied) or `"syncError": "..."`. A failed
   patch was undone whole; Hangar shows the error on the target until a later patch applies, and
   hydrates that Studio again so later patches find their instances.
 - A bridge older than 4 cannot sync. Hangar shows its Studio as needing a bridge update instead of
-  waiting on it, and sends it no `sync` or `hydrate`.
+  waiting on it, and sends it no `sync` or `hydrate`. Bridge 4 syncs one way.
+
+Bridge 5 adds:
+
+- `"owned": ["id"]` in an answer, once per Studio Hangar opened (others get `hydrate` instead): the
+  ids whose Studio-only children Studio owns (`$ignoreUnknownInstances`). The bridge never watches
+  inside them.
+- `"writeback": true | false` in every answer while the target syncs with Hangar: whether to watch
+  and send edits. Off, the bridge disconnects its watchers.
+- `"diverged": { "differs": ["id"], "missing": ["id"], "extra": [{ "key": "x1", "parent": "id",
+  "name": "Spare", "className": "Script" }] }` in the poll after a hydrate. `key` names a
+  Studio-only instance until the next hydrate.
+- `POST /changes/<bridgeId>` with `{ "synced": 7, "changes": [...] }`, 32 MB at most (the bridge
+  splits bigger batches). Changes, in the order the bridge found them:
+
+  ```json
+  { "kind": "source", "id": "id", "source": "print(1)" }
+  { "kind": "name", "id": "id", "name": "New" }
+  { "kind": "properties", "id": "id", "model": "<base64 rbxm of the instance alone>" }
+  { "kind": "added", "parent": "id", "model": "<base64 rbxm of the new subtree>" }
+  { "kind": "removed", "id": "id" }
+  { "kind": "moved", "id": "id", "parent": "id", "model": "<base64 rbxm of the subtree>" }
+  ```
+
+  The reply is `{ "revision": 8, "remap": [["old", "new"]], "adopted": [{ "change": 3, "ids":
+  ["id", ...] }], "skipped": ["Workspace/Baseplate: it is declared in default.project.json; change
+  it there"] }`. `remap` gives renamed and moved instances their new ids; `adopted` gives the
+  instances of an `added` change (1-based) their ids, root first, depth first. Skipped changes stay
+  in Studio; the bridge warns in Output.
 
 ## Sync barrier
 
@@ -93,14 +125,62 @@ until every Studio of the target reports `synced >= revision`. An agent that edi
 runs Luau always runs against its edit. A Studio with an old bridge or a failed patch fails the
 barrier at once with that reason; a timeout names the revision the Studio is at.
 
-## Ownership (writeback, phase 2)
+## Studio to files (writeback)
 
-- Script file: its Source and name. `.meta.json`: properties, attributes and tags of the script or
-  directory beside it.
-- `.model.json`, `.rbxm`, `.rbxmx`: the whole subtree inside. A Studio edit rewrites that file.
-- A new instance under a directory-backed folder: a new file (script `.luau`, folder a directory,
-  other `.model.json`; `.rbxm` only when JSON cannot hold it).
-- Under `$ignoreUnknownInstances`: Studio owns it; never written to files.
+The bridge watches the synced trees in Edit mode: `Changed`, `AttributeChanged`, tag signals and
+`ChildAdded` on synced instances only, nothing per frame. Changes the bridge makes itself (a patch,
+a resolve) are not sent: a counter is raised while it applies and lowered in `task.defer`. Edits are
+batched for 0.3 s, then sent. Undo and redo in Studio are edits like any other.
+
+Who owns what, and so where an edit goes:
+
+- Script file: its Source and name. `.meta.json` (or a folder's `init.meta.json`): properties,
+  attributes and tags of the instance beside it. A project node with a `$path` keeps its properties
+  in that path's meta file too, except the keys its `$properties` or `$attributes` set.
+- `.model.json`, `.rbxm`, `.rbxmx`: the whole subtree inside. A `.model.json` is patched in place,
+  keeping keys Hangar does not read; a binary model is rewritten.
+- A new instance under a folder the files own: a new file. Scripts get `.luau` with the suffix their
+  class, `RunContext` and `emitLegacyScripts` call for; a Folder becomes a directory; anything else
+  a `.model.json`, or `.rbxm` when JSON cannot hold a value or the subtree has refs inside it. A
+  script file that gains a child becomes a directory with an init file.
+- Removals delete what owned the instance; renames and moves rename or move its files (renaming
+  changes ids, given back in `remap`).
+- Not written, and listed with why: anything declared in the project file (names, and properties of
+  nodes without `$path`), anything under `$ignoreUnknownInstances` (Studio owns it), instances made
+  from non-script files (`.json`, `.csv`, ...) except a `.txt` StringValue's `Value`, and values JSON
+  cannot hold in a `.meta.json`.
+
+Values go in the implicit form where the property's type allows (`[1, 2, 3]`), else fully
+qualified; each is read back with the same rules the loader uses, and only kept if it reads back as
+the same value. Only changed properties are written; one that returns to its default loses its key.
+
+Each write is marked with `Watcher::ignore_next_write` (for 2 s), and the tree refreshes from the
+files at once. The originating Studio gets an empty patch with the new revision; the target's other
+Studios get the whole patch. Files win over pending patches: an edit to an instance a patch newer
+than the Studio's `synced` touched is skipped.
+
+### Journal
+
+Before a file is overwritten or deleted, its old content is copied to
+`<data>/journal/<target>-<hash>/<UTC timestamp>/` at its path relative to the target's folder, with
+a `changes.txt` of what the batch did. The newest 200 entries per target are kept.
+
+### Divergence
+
+After a hydrate, a bridge 5 reports scripts whose Source hash differs from their file's, Hangar's
+instances Studio lacks, and Studio-only instances where the files own the children. The engine lists
+them in `Status::diverged` (`Divergence { key, kind, instance, file }`, kind `Differs`, `FilesOnly`
+or `StudioOnly`, key `<bridge>:<id or extra key>`), and holds back Studio's edits to those
+instances until they are resolved. `Engine::resolve(target, keys, Keep::Files | Keep::Studio)`
+sends Studio the files' version (Source, missing instances, removing Studio-only ones), or sends
+Studio's version as edits (and deletes files-only instances' files). The list clears on the
+bridge's next hydrate or when it goes away.
+
+### Two-way switch
+
+`Engine::set_writeback(place, on)` turns writeback on or off for a place and its lanes (new lanes
+take the place's setting); `Status::writeback` shows it. Off, bridges stop watching and Hangar
+skips anything sent.
 
 ## Phases
 
@@ -108,6 +188,8 @@ barrier at once with that reason; a timeout names the revision the Studio is at.
    (Hangar, Rojo, Argon, Custom, None). Places and lanes sync with Hangar by default. Checked against
    `rojo build` on real projects (built by both, trees compared).
 2. Studio to files: bridge watcher, writeback, journal of overwritten files, divergence list on
-   connect, Studio edits in the session timeline.
+   connect, Studio edits in the session timeline. Engine and bridge done (bridge 5); the window and
+   MCP surfaces are next.
+
 3. Files win on hydrate; protected places; Import place; playtest sync; luau-lsp check;
    render instance; Team Create lock; Terrain.MaterialColors; select in Studio from a file.

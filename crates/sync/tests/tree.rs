@@ -216,7 +216,7 @@ fn patches_serialize_to_the_bridge_shape() {
     let patch = Patch {
         revision: 7,
         removed: vec!["3".into()],
-        added: vec![hangar_sync::Added { parent: "1".into(), model: vec![1, 2, 3] }],
+        added: vec![hangar_sync::Added { parent: "1".into(), model: vec![1, 2, 3], owned: vec!["2".into()] }],
         updated: vec![hangar_sync::Updated {
             id: "4".into(),
             name: None,
@@ -229,7 +229,7 @@ fn patches_serialize_to_the_bridge_shape() {
         serde_json::json!({
             "revision": 7,
             "removed": ["3"],
-            "added": [{ "parent": "1", "model": "AQID" }],
+            "added": [{ "parent": "1", "model": "AQID", "owned": ["2"] }],
             "updated": [{ "id": "4", "source": "print(1)" }],
         })
     );

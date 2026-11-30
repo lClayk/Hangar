@@ -2,17 +2,20 @@
 //! batch of changed paths goes out once nothing has changed for 50 ms. Idle, its thread sleeps on a
 //! channel.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
 use crate::vfs::normalize;
 
 const QUIET: Duration = Duration::from_millis(50);
+/// How long an ignored write waits for its change to arrive. A write the OS never reports (it can
+/// fold events together) must not swallow a real edit to that file later.
+const IGNORE_FOR: Duration = Duration::from_secs(2);
 
 enum Message {
     Changed(Vec<PathBuf>),
@@ -24,7 +27,7 @@ pub struct Watcher {
     /// The OS watcher and what it watches; locked so `set_roots` works from the change callback.
     watcher: Mutex<(RecommendedWatcher, Vec<(PathBuf, RecursiveMode)>)>,
     tx: Sender<Message>,
-    ignored: Arc<Mutex<HashSet<PathBuf>>>,
+    ignored: Arc<Mutex<HashMap<PathBuf, Instant>>>,
 }
 
 impl Watcher {
@@ -32,7 +35,7 @@ impl Watcher {
     /// the watcher's thread with each batch of changed paths.
     pub fn new(roots: Vec<PathBuf>, on_change: impl Fn(Vec<PathBuf>) + Send + 'static) -> Result<Watcher, String> {
         let (tx, rx) = mpsc::channel::<Message>();
-        let ignored: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+        let ignored: Arc<Mutex<HashMap<PathBuf, Instant>>> = Arc::default();
         let events = tx.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else { return };
@@ -50,7 +53,8 @@ impl Watcher {
                 let mut pending = BTreeSet::new();
                 let deliver = |pending: &mut BTreeSet<PathBuf>| {
                     let mut skip = skip.lock().unwrap_or_else(|e| e.into_inner());
-                    pending.retain(|p| !skip.remove(p));
+                    skip.retain(|_, at| at.elapsed() < IGNORE_FOR);
+                    pending.retain(|p| skip.remove(p).is_none());
                     drop(skip);
                     if !pending.is_empty() {
                         on_change(std::mem::take(pending).into_iter().collect());
@@ -109,9 +113,11 @@ impl Watcher {
         Ok(())
     }
 
-    /// Leaves the next change to `path` out of the batches, for Hangar's own writes.
+    /// Leaves the next change to `path` out of the batches, for Hangar's own writes. Only for paths
+    /// the OS reports: a file written, made, deleted or renamed, not the files inside a renamed
+    /// directory. Forgotten after two seconds either way.
     pub fn ignore_next_write(&self, path: &Path) {
-        self.ignored.lock().unwrap_or_else(|e| e.into_inner()).insert(normalize(path));
+        self.ignored.lock().unwrap_or_else(|e| e.into_inner()).insert(normalize(path), Instant::now());
     }
 
     /// Delivers pending changes now and returns once `on_change` has run for them.
