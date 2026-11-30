@@ -15,16 +15,16 @@ use std::time::{Duration, Instant, SystemTime};
 
 use hangar_cloud::{ApiKey, Reach, secrets};
 use hangar_control::{
-    ActionReply, ActionRequest, ApprovalId, AssetType, ClaimTask, ClientInfo, CloudCall, ControlError, EndReason,
-    EndSession, GetSkill, Handler, Lane, LaneCall, ListPlaces, ListSkills, ListTasks, LuauContext, LuauResult,
-    Notifier, Output, PlaceInfo, Playtest, PlaytestStatus, ProxyCall, QueuedTask, ReadOutput, Register, Registered,
-    RunLuau, SessionId, Skill as SkillReply, SkillSummary, StartTask, StudioMcp, SyncCall, SyncReply, TargetSync, Task,
-    TaskId, VersionType,
+    ActionReply, ActionRequest, ApprovalId, AssetType, Check, Checked, ClaimTask, ClientInfo, CloudCall, ControlError,
+    EndReason, EndSession, GetSkill, Handler, Lane, LaneCall, ListPlaces, ListSkills, ListTasks, LuauContext,
+    LuauResult, Notifier, Output, PlaceInfo, Playtest, PlaytestStatus, ProxyCall, QueuedTask, ReadOutput, Register,
+    Registered, Render, Rendered, RunLuau, SessionId, Skill as SkillReply, SkillSummary, StartTask, StudioMcp,
+    SyncCall, SyncReply, TargetSync, Task, TaskId, VersionType,
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, Command, Decision, Env, Event, EventKind,
-    Finish, IdleClose, LaneStudio, Level, Notify, OutputLine, Phase, PlaceIds, Settings, Snapshot, Store, Studio,
-    StudioTools, SyncStatus, Unanswered, WorkspaceId, pick_key_for, skills,
+    Finish, IdleClose, Keep, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds, Settings, Snapshot,
+    Store, Studio, StudioTools, SyncMode, SyncStatus, Unanswered, WorkspaceId, pick_key_for, skills,
 };
 use hangar_places::{Engine, Event as EngineEvent, StudioState, TargetId, install, lanes};
 use serde::{Deserialize, Serialize};
@@ -261,8 +261,14 @@ impl Hub {
                 });
             }
         }
+        let open: Vec<OpenStudio> = self
+            .engine
+            .studios()
+            .into_iter()
+            .map(|studio| OpenStudio { syncs: studio.syncs.as_deref().and_then(|t| target_label(state, t)), ..studio })
+            .collect();
         let notice = self.notice.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        Snapshot::encode(&state.account, &studios, notice.as_deref(), &state.bridge)
+        Snapshot::encode(&state.account, &studios, notice.as_deref(), &state.bridge, &open)
     }
 
     /// Reads the bridge plugin and the tools its install needs again, such as when a window opens.
@@ -396,16 +402,33 @@ impl Hub {
                 std::thread::spawn(move || hub.map(|hub| hub.lane_studio(workspace, &place, lane, studio)));
                 return;
             }
+            Command::Resolve { workspace, place, lane, keys, keep } => {
+                let (hub, workspace, place, lane, keys, keep) =
+                    (self.me.upgrade(), *workspace, place.clone(), *lane, keys.clone(), *keep);
+                std::thread::spawn(move || hub.map(|hub| hub.resolve(workspace, &place, lane, &keys, keep)));
+                return;
+            }
+            Command::ImportPlace { workspace, studio, name, folder } => {
+                let (hub, workspace, studio, name, folder) =
+                    (self.me.upgrade(), *workspace, *studio, name.clone(), folder.clone());
+                std::thread::spawn(move || hub.map(|hub| hub.import_place(workspace, studio, &name, &folder)));
+                return;
+            }
             _ => {}
         }
         let mut close: Vec<TargetId> = Vec::new();
         let mut forget: Option<String> = None;
         let mut edited: Option<(WorkspaceId, String, (PlaceIds, PathBuf))> = None;
+        let mut flagged: Option<(WorkspaceId, String)> = None;
         {
             let mut state = self.lock();
             if let Command::RemovePlace { workspace, place } = &command {
                 let w = state.account.workspaces.iter().find(|w| w.id == *workspace);
                 forget = w.and_then(|w| w.places.get(*place)).map(|p| place_key(*workspace, &p.name));
+            }
+            if let Command::SetPlaceFlag { workspace, place, .. } = &command {
+                let w = state.account.workspaces.iter().find(|w| w.id == *workspace);
+                flagged = w.and_then(|w| w.places.get(*place)).map(|p| (*workspace, p.name.clone()));
             }
             if let Command::EditPlace { workspace, place, .. } = &command {
                 let w = state.account.workspaces.iter().find(|w| w.id == *workspace);
@@ -452,7 +475,103 @@ impl Hub {
             let hub = self.me.upgrade();
             std::thread::spawn(move || hub.map(|hub| hub.place_edited(workspace, &name, before)));
         }
+        if let Some((workspace, name)) = flagged {
+            let hub = self.me.upgrade();
+            std::thread::spawn(move || hub.map(|hub| hub.apply_flags(workspace, &name)));
+        }
         (self.changed)();
+    }
+
+    /// Passes a place's switches to the engine: two-way sync and playtest sync for the place and its
+    /// lanes, protection for the place (only when it opens its live place). Off this thread; a place
+    /// the engine does not have yet takes them when it is added.
+    fn apply_flags(&self, workspace: WorkspaceId, name: &str) {
+        let found = {
+            let state = self.lock();
+            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
+            w.and_then(|w| {
+                let place = w.places.iter().find(|p| p.name == name)?;
+                let lanes: Vec<TargetId> = state
+                    .sessions
+                    .values()
+                    .filter(|s| s.workspace == workspace)
+                    .filter_map(|s| s.lane.as_ref().filter(|l| l.place == name).map(|l| l.target.clone()))
+                    .collect();
+                Some((place.two_way, w.protects(place), place.playtest_sync, lanes))
+            })
+        };
+        let Some((two_way, protects, playtest_sync, lanes)) = found else { return };
+        let id = TargetId::place(&place_key(workspace, name));
+        let mut errors = Vec::new();
+        for target in std::iter::once(&id).chain(&lanes).filter(|t| self.engine.status(t).is_some()) {
+            if self.engine.status(target).is_some_and(|s| s.writeback != two_way) {
+                errors.extend(self.engine.set_writeback(target, two_way).err());
+            }
+            errors.extend(self.engine.set_playtest_sync(target, playtest_sync).err());
+        }
+        if self.engine.status(&id).is_some() {
+            errors.extend(self.engine.set_protected(&id, protects).err());
+        }
+        match errors.into_iter().next() {
+            Some(error) => self.notice(error),
+            None => (self.changed)(),
+        }
+    }
+
+    /// Settles a place's or lane's divergences from the window.
+    fn resolve(&self, workspace: WorkspaceId, place: &str, lane: Option<u8>, keys: &[String], keep: Keep) {
+        self.set_notice(None);
+        let target = match lane {
+            None => Some(TargetId::place(&place_key(workspace, place))),
+            Some(number) => {
+                let state = self.lock();
+                state.sessions.values().filter(|s| s.workspace == workspace).find_map(|s| {
+                    s.lane.as_ref().filter(|l| l.place == place && l.number == number).map(|l| l.target.clone())
+                })
+            }
+        };
+        let Some(target) = target else { return };
+        if let Err(error) = self.engine.resolve(&target, keys, keep) {
+            self.notice(error);
+        }
+    }
+
+    /// Makes a project from the place open in a Studio, then adds it as a place of the workspace,
+    /// with its place ID in the experience whose universe that Studio reports.
+    fn import_place(&self, workspace: WorkspaceId, studio: u64, name: &str, folder: &Path) {
+        self.set_notice(None);
+        let imported = match self.engine.import(studio, folder, name) {
+            Ok(imported) => imported,
+            Err(error) => return self.notice(error),
+        };
+        let open = self.engine.studios().into_iter().find(|s| s.bridge == studio);
+        let ids = {
+            let state = self.lock();
+            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
+            let env = w.and_then(|w| {
+                let open = open.as_ref().filter(|o| o.place_id != 0)?;
+                Env::ALL.into_iter().find(|env| w.experience(*env).is_some_and(|e| e.universe_id == open.universe_id))
+            });
+            let place_id = open.map(|o| o.place_id);
+            match env {
+                Some(Env::Live) => PlaceIds { live: place_id, test: None },
+                Some(Env::Test) => PlaceIds { live: None, test: place_id },
+                None => PlaceIds::default(),
+            }
+        };
+        let add =
+            Command::AddPlace { workspace, name: name.into(), ids, folder: folder.into(), mode: SyncMode::Hangar };
+        self.command(add);
+        if !imported.skipped.is_empty() {
+            let lines: Vec<String> =
+                imported.skipped.iter().take(5).map(|s| format!("{}: {}", s.instance, s.reason)).collect();
+            self.notice(format!(
+                "Imported {name} ({} files and folders). Not imported: {}{}",
+                imported.files.len(),
+                lines.join("; "),
+                if imported.skipped.len() > 5 { "; ..." } else { "" }
+            ));
+        }
     }
 
     /// Shows `message` in the window's banner until the user dismisses it.
@@ -498,7 +617,10 @@ impl Hub {
                 Ok(())
             }
             true if self.engine.status(&id).is_none() => {
-                self.engine.add_place(&key, &folder, published, mode).and_then(|_| self.engine.serve(&id).map(|_| ()))
+                self.engine.add_place(&key, &folder, published, mode).and_then(|_| {
+                    self.apply_flags(workspace, key.split_once(':').map_or(key.as_str(), |(_, name)| name));
+                    self.engine.serve(&id).map(|_| ())
+                })
             }
             true => self.engine.serve(&id).map(|_| ()),
         };
@@ -532,10 +654,10 @@ impl Hub {
             let result = if new_ids != ids || new_folder != folder {
                 let running = status.sync.state != hangar_core::SyncState::Off;
                 self.engine.remove_place(&key).and_then(|()| match running {
-                    true => self
-                        .engine
-                        .add_place(&key, &new_folder, published, mode.clone())
-                        .and_then(|_| self.engine.serve(&id).map(drop)),
+                    true => self.engine.add_place(&key, &new_folder, published, mode.clone()).and_then(|_| {
+                        self.apply_flags(workspace, name);
+                        self.engine.serve(&id).map(drop)
+                    }),
                     false => Ok(()),
                 })
             } else {
@@ -660,6 +782,17 @@ impl Hub {
                 (self.changed)();
             }
             EngineEvent::Notice(message) => self.notice(message),
+            // Studio edits two-way sync wrote show in the lane's agents' activity; a place's stay in
+            // its sync log.
+            EngineEvent::Log { target, wrote: Some(wrote), .. } if target.lane.is_some() => {
+                let mut state = self.lock();
+                for (workspace, agent) in lane_agents(&state, &target) {
+                    let kind = EventKind::StudioWrote { files: wrote.files.clone(), skipped: wrote.skipped.clone() };
+                    self.push_event(&mut state, workspace, agent, kind);
+                }
+                drop(state);
+                (self.changed)();
+            }
             EngineEvent::Log { .. } => {}
         }
     }
@@ -1151,7 +1284,7 @@ impl Handler for Hub {
             }
             return Ok(None);
         };
-        let (lane, previous, hidden, minutes, mode) = {
+        let (lane, previous, hidden, minutes, mode, (two_way, playtest_sync)) = {
             let mut state = self.lock();
             let s = Self::session(&state, session)?;
             let (workspace, cwd, agent) = (s.workspace, s.cwd.clone(), s.agent);
@@ -1173,6 +1306,7 @@ impl Handler for Hub {
                     (1..=u8::MAX).find(|n| !lanes.iter().any(|l| l.number == *n)).unwrap_or(u8::MAX)
                 });
             let mode = found.mode.clone();
+            let flags = (found.two_way, found.playtest_sync);
             let lane = SessionLane { place: place.clone(), number, folder, target };
             let hidden = hidden.unwrap_or(!state.settings.show_new_studios);
             let minutes = idle_minutes(state.settings.idle_close);
@@ -1187,13 +1321,18 @@ impl Handler for Hub {
                 agent_state.lane = number;
                 self.save_agent(&state, workspace, agent);
             }
-            (lane, previous, hidden, minutes, mode)
+            (lane, previous, hidden, minutes, mode, flags)
         };
         if let Some(previous) = previous {
             self.close_lanes(vec![previous.target]);
         }
         let (place_name, lane_name) = (lane.target.place.clone(), lane.target.lane.clone().unwrap_or_default());
         self.engine.add_lane(&place_name, &lane_name, &lane.folder, mode).map_err(ControlError::bad)?;
+        // A lane follows its place's switches, even while the place itself does not sync.
+        if !two_way {
+            self.engine.set_writeback(&lane.target, false).map_err(ControlError::bad)?;
+        }
+        self.engine.set_playtest_sync(&lane.target, playtest_sync).map_err(ControlError::bad)?;
         if let Some(missing) = Self::bridge_missing() {
             self.notice(format!("{}: {missing}", lane.place));
             return Err(ControlError::bad(missing));
@@ -1225,7 +1364,13 @@ impl Handler for Hub {
                     .into_iter()
                     .filter_map(|(name, id)| self.engine.status(&id).map(|status| target_sync(name, status)))
                     .filter(|t| t.state != hangar_core::SyncState::Off);
-                Ok(SyncReply::Status { targets: lane.into_iter().chain(places).collect() })
+                let studios = {
+                    let state = self.lock();
+                    let open = self.engine.studios().into_iter();
+                    open.map(|s| OpenStudio { syncs: s.syncs.as_deref().and_then(|t| target_label(&state, t)), ..s })
+                        .collect()
+                };
+                Ok(SyncReply::Status { targets: lane.into_iter().chain(places).collect(), studios })
             }
             SyncCall::Build { path, place } => {
                 let (folder, cwd) = {
@@ -1262,7 +1407,66 @@ impl Handler for Hub {
                 let target = self.lane_target(session)?;
                 Ok(SyncReply::Owner { file: self.engine.owner(&target, &id).map_err(ControlError::bad)? })
             }
+            // Only the session's own lane: a place's divergences are the user's to settle.
+            SyncCall::Resolve { keys, keep } => {
+                let target = self.lane_target(session)?;
+                let resolved = self.engine.resolve(&target, &keys, keep).map_err(ControlError::bad)?;
+                Ok(SyncReply::Resolved { resolved })
+            }
+            SyncCall::Select { path } => {
+                let target = self.lane_target(session)?;
+                let folder = self.engine.status(&target).map(|s| s.folder).unwrap_or_default();
+                let cwd = Self::session(&self.lock(), session)?.cwd.clone();
+                let file = inside(&cwd, &path).filter(|file| inside(&folder, file).is_some()).ok_or_else(|| {
+                    ControlError::bad(
+                        "path must be a file or folder inside your lane's folder, from your working directory.",
+                    )
+                })?;
+                Ok(SyncReply::Selected { selected: self.engine.select(&target, &file).map_err(ControlError::bad)? })
+            }
+            SyncCall::Selection => {
+                let target = self.lane_target(session)?;
+                let selection = self.engine.status(&target).map(|s| s.sync.selection).unwrap_or_default();
+                Ok(SyncReply::Selection { selection })
+            }
+            // Reads a Studio and writes only inside the session's working directory, like build, so
+            // no rule gates it: rules gate keyed Open Cloud actions.
+            SyncCall::Import { studio, path, name } => {
+                let cwd = Self::session(&self.lock(), session)?.cwd.clone();
+                let folder = inside(&cwd, &path)
+                    .ok_or_else(|| ControlError::bad("path must be a folder inside your working directory."))?;
+                let name = name
+                    .or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| "Imported".into());
+                let imported = self.engine.import(studio, &folder, &name).map_err(ControlError::bad)?;
+                self.refresh_diff(session);
+                Ok(SyncReply::Imported {
+                    imported: folder,
+                    files: imported.files.len(),
+                    skipped: imported.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect(),
+                })
+            }
         }
+    }
+
+    fn check(&self, session: SessionId, call: Check) -> Result<Checked, ControlError> {
+        let target = self.lane_target(session)?;
+        let folder = self.engine.status(&target).map(|s| s.folder).unwrap_or_default();
+        let files = call
+            .files
+            .iter()
+            .map(|file| {
+                inside(&folder, file).ok_or_else(|| ControlError::bad("files must be inside your lane's folder."))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let checked = self.engine.check(&target, &files).map_err(ControlError::bad)?;
+        Ok(Checked { diagnostics: checked.diagnostics, total: checked.total, note: checked.note })
+    }
+
+    fn render(&self, session: SessionId, call: Render) -> Result<Rendered, ControlError> {
+        let target = self.lane_target(session)?;
+        let rendered = self.engine.render(&target, call.instance.as_deref(), call.width).map_err(ControlError::bad)?;
+        Ok(Rendered { path: rendered.path, width: rendered.width, height: rendered.height })
     }
 
     fn skills(&self, session: SessionId, _: ListSkills) -> Result<Vec<SkillSummary>, ControlError> {
@@ -1355,6 +1559,8 @@ fn sync_status(status: Option<hangar_places::Status>) -> SyncStatus {
 fn target_sync(target: String, status: hangar_places::Status) -> TargetSync {
     let studios =
         status.studios.into_iter().map(|s| hangar_control::StudioSync { applied: s.applied, problem: s.problem });
+    // Only Hangar's own sync writes Studio's edits back and syncs into playtests.
+    let hangar = status.mode == SyncMode::Hangar;
     TargetSync {
         target,
         mode: status.mode,
@@ -1364,6 +1570,31 @@ fn target_sync(target: String, status: hangar_places::Status) -> TargetSync {
         studios: studios.collect(),
         errors: status.sync.errors,
         log: status.sync.log,
+        writeback: hangar && status.writeback,
+        protected: status.protected,
+        playtest_sync: hangar && status.playtest_sync,
+        one_way: status.sync.one_way,
+        diverged: status.sync.diverged,
+        journal: status.sync.journal,
+        locked_by: status.sync.locked_by,
+    }
+}
+
+/// How the window and agents name an engine target ("1:Lobby", "1:Lobby/a1b2c3d4"): the place's
+/// name, or "Lobby lane 2" for a session's lane. None for one the hub does not know.
+fn target_label(state: &State, target: &str) -> Option<String> {
+    let (key, lane) = match target.split_once('/') {
+        Some((key, lane)) => (key, Some(lane)),
+        None => (target, None),
+    };
+    let (_, place) = key.split_once(':')?;
+    match lane {
+        None => Some(place.to_string()),
+        Some(_) => {
+            let id = TargetId { place: key.into(), lane: lane.map(str::to_string) };
+            let found = state.sessions.values().find_map(|s| s.lane.as_ref().filter(|l| l.target == id));
+            found.map(|l| format!("{} lane {}", l.place, l.number))
+        }
     }
 }
 
