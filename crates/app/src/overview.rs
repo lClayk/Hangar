@@ -830,9 +830,11 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
     let (active, done): (Vec<usize>, Vec<usize>) =
         order.into_iter().partition(|&i| !finished(workspace.agents[i].status()));
     let mut rows: Vec<AnyElement> = active.iter().map(|&i| agent_row(view, i, now, cx)).collect();
-    if !done.is_empty() {
-        // With nothing going, the finished ones are all there is to show.
-        let open = view.show_finished || active.is_empty();
+    if active.is_empty() {
+        // With nothing going, the finished ones are all there is to show, so no fold.
+        rows.extend(done.iter().map(|&i| agent_row(view, i, now, cx)));
+    } else if !done.is_empty() {
+        let open = view.show_finished;
         rows.push(
             link_row("overview-finished")
                 .on_click(cx.listener(|this, _, _, cx| {
