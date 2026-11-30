@@ -361,6 +361,18 @@ impl Hub {
         })
     }
 
+    /// The diff of `file` in the agent's working copy: its session's while it works, else the
+    /// game's folder, where most agents work. Runs git; call it off the main thread.
+    pub fn file_diff(&self, workspace: WorkspaceId, agent: AgentId, file: &str) -> Result<String, String> {
+        let folder = {
+            let state = self.lock();
+            let session = state.sessions.values().find(|s| s.agent == Some(agent)).map(|s| s.cwd.clone());
+            let game = state.account.workspaces.iter().find(|w| w.id == workspace).and_then(|w| w.folder.clone());
+            session.or(game)
+        };
+        lanes::file_diff(&folder.ok_or("This game has no folder to read the diff from.")?, file)
+    }
+
     /// Applies a command from the window, saves what it changed, and makes its side effects.
     pub fn command(&self, command: Command) {
         let now = SystemTime::now();

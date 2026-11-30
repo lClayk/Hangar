@@ -45,6 +45,21 @@ pub fn diff_stats(folder: &Path) -> Result<DiffStats, String> {
     Ok(stats)
 }
 
+/// The working copy's diff of `file` (a path as `diff_stats` lists it) against HEAD, as git prints
+/// it; a new untracked file reads as all added.
+pub fn file_diff(folder: &Path, file: &str) -> Result<String, String> {
+    if Path::new(file).components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        return Err(format!("{file} is not a path inside the working copy."));
+    }
+    let diff = git(folder, &["diff", "HEAD", "--", file])?;
+    if !diff.is_empty() || git(folder, &["ls-files", "--others", "--exclude-standard", "--", file])?.is_empty() {
+        return Ok(diff);
+    }
+    let text = std::fs::read_to_string(folder.join(file)).map_err(|e| format!("Could not read {file}: {e}"))?;
+    let lines: Vec<String> = text.lines().map(|line| format!("+{line}")).collect();
+    Ok(format!("@@ new file @@\n{}", lines.join("\n")))
+}
+
 fn line_count(data: &[u8]) -> u32 {
     let newlines = data.iter().filter(|byte| **byte == b'\n').count();
     (newlines + usize::from(data.last().is_some_and(|byte| *byte != b'\n'))) as u32

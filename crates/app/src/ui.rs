@@ -458,24 +458,6 @@ pub fn time(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-/// A muted label over a property value, as in the agent page's right column.
-pub fn prop(label: &'static str, values: impl IntoIterator<Item = AnyElement>) -> Div {
-    div().flex().flex_col().gap(px(8.)).mb(px(22.)).child(meta(label)).children(values)
-}
-
-/// A property value with a leading icon or glyph.
-pub fn prop_value(lead: impl IntoElement, text: impl Into<SharedString>) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(c().text))
-        .child(lead)
-        .child(text.into())
-        .into_any_element()
-}
-
 pub fn muted(text: impl Into<SharedString>) -> Div {
     div().text_color(rgb(c().muted)).child(text.into())
 }

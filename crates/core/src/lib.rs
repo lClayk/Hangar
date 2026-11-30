@@ -914,11 +914,12 @@ impl Agent {
         true
     }
 
-    /// Takes back what the user allowed for the rest of the session. Returns false if nothing was.
-    pub fn revoke_allows(&mut self) -> bool {
-        let any = !self.session_allows.is_empty();
-        self.session_allows.clear();
-        any
+    /// Takes back what the user allowed for the rest of the session for `action` on `env`. Returns
+    /// false if it was not allowed.
+    pub fn revoke_allow(&mut self, action: Action, env: Env) -> bool {
+        let before = self.session_allows.len();
+        self.session_allows.retain(|allow| *allow != (action, env));
+        self.session_allows.len() != before
     }
 
     /// The user ends the session: anything still waiting is denied.
@@ -1068,7 +1069,8 @@ mod tests {
         first.rules.set(Env::Live, Action::Publish, Rule::Deny);
         assert_eq!(first.request(0, &keys, ask(Action::Publish, Env::Live, "Lobby"), now), Outcome::Denied);
         first.rules.set(Env::Live, Action::Publish, Rule::Ask);
-        assert!(first.agents[0].revoke_allows());
+        assert!(!first.agents[0].revoke_allow(Action::Publish, Env::Test), "only what was allowed");
+        assert!(first.agents[0].revoke_allow(Action::Publish, Env::Live));
         assert!(matches!(first.request(0, &keys, ask(Action::Publish, Env::Live, "Lobby"), now), Outcome::Asked(_)));
     }
 

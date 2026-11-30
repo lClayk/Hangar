@@ -1,5 +1,5 @@
-//! Menus: the account menu, the agent page's More menu, and right-click menus anchored at the
-//! cursor. One is open at a time (`Hangar::menu`). Up and Down move its one highlight, which the
+//! Menus: the account menu, the agent menu (the agent page's More, and right-click on an agent),
+//! Activity's agent filter, and right-click menus anchored at the cursor. One is open at a time (`Hangar::menu`). Up and Down move its one highlight, which the
 //! pointer moves too; Enter picks, Escape or a click outside closes.
 //!
 //! A new menu is a `MenuKind` (where it opens and how wide it is), its rows in `Hangar::menu_rows`
@@ -9,7 +9,7 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::Command;
+use hangar_core::{AgentId, Studio};
 
 use crate::theme::*;
 use crate::ui::*;
@@ -20,8 +20,10 @@ use crate::view::{Hangar, Page, Section, TITLE_BAR, TITLE_INSET, avatar, eid};
 pub enum MenuKind {
     /// Under the game name in the title bar.
     Account,
-    /// The agent page's More menu, for agent `index`.
+    /// What can be done with agent `index`: the agent page's More, or right-click on an agent row.
     Agent(usize),
+    /// Activity's agent filter.
+    ActivityAgent,
 }
 
 impl MenuKind {
@@ -29,6 +31,7 @@ impl MenuKind {
         match self {
             MenuKind::Account => 250.,
             MenuKind::Agent(_) => 210.,
+            MenuKind::ActivityAgent => 230.,
         }
     }
 }
@@ -54,8 +57,12 @@ pub enum MenuAction {
     SignOut,
     Rename(usize),
     CopyGoal(usize),
-    RevokeAllows(usize),
+    ToggleStudio(usize),
+    OpenFolder(usize),
+    EndSession(usize),
     RemoveAgent(usize),
+    /// Activity shows only this agent's events, or everyone's.
+    FilterAgent(Option<AgentId>),
 }
 
 /// What leads a menu item.
@@ -63,18 +70,21 @@ pub enum Lead {
     Icon(&'static str),
     /// A game's letter mark.
     Avatar(String),
+    /// An agent's status glyph.
+    Status(hangar_core::Status),
 }
 
 /// One row of a menu.
 pub enum Row {
     /// Something to pick. A `danger` item draws in red; `checked` marks the current one; `keys` is
-    /// its shortcut, in faint.
+    /// its shortcut, in faint; `badge` is another game's waiting approvals, in orange.
     Item {
         lead: Lead,
         label: SharedString,
         keys: Option<&'static str>,
         danger: bool,
         checked: bool,
+        badge: usize,
         action: MenuAction,
     },
     /// A hairline between groups.
@@ -86,7 +96,19 @@ pub enum Row {
 }
 
 fn item(lead: Lead, label: impl Into<SharedString>, action: MenuAction) -> Row {
-    Row::Item { lead, label: label.into(), keys: None, danger: false, checked: false, action }
+    Row::Item { lead, label: label.into(), keys: None, danger: false, checked: false, badge: 0, action }
+}
+
+fn danger(lead: &'static str, label: &'static str, action: MenuAction) -> Row {
+    Row::Item {
+        lead: Lead::Icon(lead),
+        label: label.into(),
+        keys: None,
+        danger: true,
+        checked: false,
+        badge: 0,
+        action,
+    }
 }
 
 impl Hangar {
@@ -116,6 +138,7 @@ impl Hangar {
                     keys: None,
                     danger: false,
                     checked: index == self.current,
+                    badge: if index == self.current { 0 } else { workspace.pending().count() },
                     action: MenuAction::Workspace(index),
                 }));
                 rows.extend([
@@ -127,6 +150,7 @@ impl Hangar {
                         keys: Some("Ctrl ,"),
                         danger: false,
                         checked: false,
+                        badge: 0,
                         action: MenuAction::Settings,
                     },
                     item(Lead::Icon("user"), "Account", MenuAction::Account),
@@ -138,24 +162,46 @@ impl Hangar {
             }
             MenuKind::Agent(agent) => {
                 let Some(found) = self.workspace().agents.get(agent) else { return Vec::new() };
-                let mut rows = vec![
-                    item(Lead::Icon("pencil"), "Rename", MenuAction::Rename(agent)),
+                let mut rows = Vec::new();
+                // Only a working lane has a Studio of its own to show.
+                if found.live() && found.lane > 0 {
+                    let label = if found.studio == Studio::Shown { "Hide Studio" } else { "Show Studio" };
+                    rows.push(item(Lead::Icon("window"), label, MenuAction::ToggleStudio(agent)));
+                }
+                if self.lane_folder(agent).is_some() {
+                    rows.push(item(Lead::Icon("folder"), "Open lane folder", MenuAction::OpenFolder(agent)));
+                }
+                rows.extend([
                     item(Lead::Icon("copy"), "Copy goal", MenuAction::CopyGoal(agent)),
-                ];
-                if found.live() && !found.session_allows.is_empty() {
-                    rows.push(item(Lead::Icon("shield"), "Revoke session allowances", MenuAction::RevokeAllows(agent)));
-                }
-                if found.removable() {
-                    rows.push(Row::Rule);
-                    rows.push(Row::Item {
-                        lead: Lead::Icon("trash"),
-                        label: "Remove".into(),
-                        keys: None,
-                        danger: true,
-                        checked: false,
-                        action: MenuAction::RemoveAgent(agent),
-                    });
-                }
+                    item(Lead::Icon("pencil"), "Rename", MenuAction::Rename(agent)),
+                    Row::Rule,
+                ]);
+                rows.push(match found.live() {
+                    true => danger("stop", "End session", MenuAction::EndSession(agent)),
+                    false => danger("trash", "Remove", MenuAction::RemoveAgent(agent)),
+                });
+                rows
+            }
+            MenuKind::ActivityAgent => {
+                let on = self.activity.agent;
+                let mut rows = vec![Row::Item {
+                    lead: Lead::Icon("bot"),
+                    label: "All agents".into(),
+                    keys: None,
+                    danger: false,
+                    checked: on.is_none(),
+                    badge: 0,
+                    action: MenuAction::FilterAgent(None),
+                }];
+                rows.extend(self.workspace().agents.iter().map(|agent| Row::Item {
+                    lead: Lead::Status(agent.status()),
+                    label: agent.title.clone().into(),
+                    keys: None,
+                    danger: false,
+                    checked: on == Some(agent.id),
+                    badge: 0,
+                    action: MenuAction::FilterAgent(Some(agent.id)),
+                }));
                 rows
             }
         }
@@ -212,14 +258,31 @@ impl Hangar {
                     self.toast("Goal copied", cx);
                 }
             }
-            MenuAction::RevokeAllows(agent) => {
-                if let Some(id) = self.workspace().agents.get(agent).map(|a| a.id) {
-                    self.run(Command::RevokeAllows { workspace: self.workspace_id(), agent: id });
+            MenuAction::ToggleStudio(agent) => {
+                if let Some(a) = self.workspace().agents.get(agent) {
+                    let (place, lane, studio) = (a.place.clone(), a.lane, a.studio.toggled());
+                    self.set_studio(place, lane, studio, cx);
                 }
             }
+            MenuAction::OpenFolder(agent) => {
+                if let Some(folder) = self.lane_folder(agent) {
+                    cx.open_with_system(&folder);
+                }
+            }
+            MenuAction::EndSession(agent) => self.confirm(crate::forms::Confirm::EndSession(agent), window, cx),
             MenuAction::RemoveAgent(agent) => self.confirm(crate::forms::Confirm::RemoveAgent(agent), window, cx),
+            MenuAction::FilterAgent(agent) => self.activity.agent = agent,
         }
         cx.notify();
+    }
+
+    /// The folder of agent `agent`'s lane while its Studio is open: the place's folder in its
+    /// working copy.
+    fn lane_folder(&self, agent: usize) -> Option<std::path::PathBuf> {
+        let a = self.workspace().agents.get(agent).filter(|a| a.lane > 0)?;
+        let id = self.workspace_id();
+        let lane = self.studios.iter().find(|s| s.workspace == id && s.place == a.place && s.lane == a.lane)?;
+        Some(lane.folder.clone())
     }
 
     /// Where the account menu opens: under the game name.
@@ -268,13 +331,14 @@ impl Hangar {
                                 .child(meta("alex@example.com")),
                         ),
                 ),
-                Row::Item { lead, label, keys, danger, checked, action } => {
+                Row::Item { lead, label, keys, danger, checked, badge, action } => {
                     let at = index;
                     index += 1;
                     let color = if danger { c().red } else { c().muted };
                     let lead = match lead {
                         Lead::Icon(name) => icon(name, 14., color).into_any_element(),
                         Lead::Avatar(name) => avatar(&name, 16.).rounded(px(4.)).into_any_element(),
+                        Lead::Status(status) => status_glyph(status, 14.).into_any_element(),
                     };
                     panel.child(
                         menu_item(eid("menu-item", at))
@@ -292,6 +356,15 @@ impl Hangar {
                             .child(lead)
                             .child(div().flex_1().min_w_0().truncate().child(label))
                             .when_some(keys, |d, keys| d.child(time(keys)))
+                            .when(badge > 0, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(TEXT_SM)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(c().orange))
+                                        .child(badge.to_string()),
+                                )
+                            })
                             .when(checked, |d| d.child(icon("check", 14., c().muted))),
                     )
                 }

@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::sync::{Mutex, PoisonError};
 
-use hangar_core::{Command, WorkspaceId};
+use hangar_core::{AgentId, Command, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -23,6 +23,13 @@ pub enum ToHost {
     CheckKey {
         id: u64,
         secret: String,
+    },
+    /// The working copy's diff of `file`, which the agent changed; the answer carries `id`.
+    Diff {
+        id: u64,
+        workspace: WorkspaceId,
+        agent: AgentId,
+        file: String,
     },
     /// The window is closing: a show request from now on opens a new window instead of reaching
     /// this one while its process winds down.
@@ -44,6 +51,10 @@ pub enum ToWindow {
     /// Come to the front; with `inbox`, on that workspace's Inbox.
     Show {
         inbox: Option<WorkspaceId>,
+    },
+    Diff {
+        id: u64,
+        result: Result<String, String>,
     },
 }
 
