@@ -46,7 +46,40 @@ macro_rules! pictures {
     };
 }
 
-pictures!["laurel", "aqueduct", "athena", "frieze", "temple", "colosseum", "nocturne", "redshift", "ultraviolet"];
+pictures![
+    "laurel",
+    "aqueduct",
+    "athena",
+    "frieze",
+    "temple",
+    "colosseum",
+    "nocturne",
+    "redshift",
+    "ultraviolet",
+    "seal",
+    "bridge",
+    "liberty",
+    "gorgon",
+    "sun_temple",
+    "great_wave",
+    "haze_range",
+    "joshua_tree",
+    "dune",
+    "breach",
+    "grey_wolf",
+    "bull_elk",
+    "earthrise",
+    "free_flight",
+    "deep_space_dish",
+    "saturn",
+    "liftoff",
+    "herakles",
+    "jellyfish",
+    "synth_grid",
+    "circuit",
+    "nebula",
+    "aurora",
+];
 
 /// The file the custom picture is kept in, in the data folder.
 const CUSTOM: &str = "background.jpg";
