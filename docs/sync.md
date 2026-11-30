@@ -1,9 +1,10 @@
 # Hangar Sync
 
-Hangar's own sync engine: it keeps Studio and a game's files in step, both ways, without a separate
-server process. It reads Rojo projects unchanged, so a repo can switch between Hangar and Rojo freely.
-Rojo, Argon and other tools stay available per place; Hangar then runs their server and their own
-plugin connects.
+Hangar's own sync engine: it keeps Studio and a game's files in step, both ways. It reads Rojo
+projects unchanged, so a repo can switch between Hangar and Rojo freely. It runs inside the Hangar
+app, or on its own as `hangar-sync`, with the same server, plugin and protocol. In the app, Rojo,
+Argon and other tools stay available per place; Hangar then runs their server and their own plugin
+connects.
 
 ## Pieces
 
@@ -13,17 +14,26 @@ plugin connects.
   rules, including `emitLegacyScripts` defaulting to true (`.client.luau` is a LocalScript unless a
   project sets it to false). Turns Studio's edits into file writes (`Tree::write_back`), journaling
   what they overwrite.
-- `crates/places`: runs a target in a sync mode (`SyncMode` per place in core; lanes follow their
-  place). In Hangar mode it holds a `hangar_sync::Tree` and a watcher instead of a `rojo serve`
-  process, builds the target's place file in process (`place_file` with `HangarToken` and
-  `HangarPort`), sends patches to the target's Studios through the bridge poll, tracks the revision
-  each Studio applied, and writes `sourcemap.json` beside the project file whenever the tree changes.
-  With two-way sync on (per place, on by default) it writes Studio's edits to files and lists where a
-  Studio and the files disagree. Rojo, Argon and Custom run that tool's serve command in a kill-on-close job; None runs nothing.
-- `HangarBridge` plugin: a standalone plugin (no longer a patch of Rojo's plugin), built by Hangar in
-  process (`install::bridge_plugin`: the `HangarBridge` Script with its `Sync` ModuleScript). Besides
-  Luau, playtests and Output it applies patches, and (bridge 5) watches synced trees and sends
-  Studio's edits back.
+- `crates/server` (`hangar-server`): Hangar Sync's server, shared by its two hosts, the Hangar app
+  and the standalone `hangar-sync` CLI. It serves the bridge port, holds a `hangar_sync::Tree` and a
+  watcher per syncing target, builds a target's place file in process (`build_for_studio`, with
+  `HangarToken` and `HangarPort` for Studios the app opens), sends patches to the target's Studios
+  through the bridge poll, tracks the revision each Studio applied, and writes `sourcemap.json` beside
+  the project file whenever the tree changes. With two-way sync on (per target, on by default) it
+  writes Studio's edits to files and lists where a Studio and the files disagree. It also runs the
+  Studio tools (Luau, playtests, Output, import, select, render) and answers the control API for one
+  target (`Attach`). A `Host` (name, label, events, which target a poll belongs to, token activation)
+  is all that differs between the two hosts. A target without a project file never syncs; its
+  Studios still run Luau, playtests and Output (see Attach).
+- `crates/places`: the app's layer over the server: places and lanes, their sync modes (`SyncMode`
+  per place in core; lanes follow their place), the Studio windows Hangar opens (hidden, muted, idle
+  close), one-time tokens, and tool servers: Rojo, Argon and Custom run that tool's serve command in a
+  kill-on-close job; None runs nothing.
+- `crates/cli` (`hangar-sync`): the standalone host, for macOS, Linux and Windows. See hangar-sync.
+- `HangarBridge` plugin: a standalone plugin (no longer a patch of Rojo's plugin), built in process
+  (`plugin::bridge_plugin`: the `HangarBridge` Script with its `Sync` ModuleScript). Besides Luau,
+  playtests and Output it applies patches, (bridge 5) watches synced trees and sends Studio's edits
+  back, and (bridge 7) shows the Hangar Sync widget.
 
 ## Findings from the spike (Studio, Nov 2026)
 
@@ -168,17 +178,17 @@ a `changes.txt` of what the batch did. The newest 200 entries per target are kep
 ### Divergence
 
 After a hydrate, a bridge 5 reports scripts whose Source hash differs from their file's, Hangar's
-instances Studio lacks, and Studio-only instances where the files own the children. The engine lists
+instances Studio lacks, and Studio-only instances where the files own the children. The server lists
 them in `Status::diverged` (`Divergence { key, kind, instance, file }`, kind `Differs`, `FilesOnly`
 or `StudioOnly`, key `<bridge>:<id or extra key>`), and holds back Studio's edits to those
-instances until they are resolved. `Engine::resolve(target, keys, Keep::Files | Keep::Studio)`
+instances until they are resolved. `Server::resolve(target, keys, Keep::Files | Keep::Studio)`
 sends Studio the files' version (Source, missing instances, removing Studio-only ones), or sends
 Studio's version as edits (and deletes files-only instances' files). The list clears on the
 bridge's next hydrate or when it goes away.
 
 ### Two-way switch
 
-`Engine::set_writeback(place, on)` turns writeback on or off for a place and its lanes (new lanes
+`Server::set_writeback(place, on)` turns writeback on or off for a place and its lanes (new lanes
 take the place's setting); `Status::writeback` shows it. Off, bridges stop watching and Hangar
 skips anything sent.
 
@@ -193,7 +203,7 @@ Polls also report `gameId` (the universe, for Import place) and `lockedBy` (see 
 - `POST /selection/<bridgeId>` with `{ "ids": ["id"], "others": ["Workspace/Spare"] }`, sent 0.25 s
   after Studio's selection changes (50 instances at most). Hangar keeps it with the file each synced
   instance comes from (`SyncStatus::selection`). The `select` action (`{ "ids": [...] }`) selects
-  synced instances; `Engine::select(target, file)` picks the outermost instances the file or folder
+  synced instances; `Server::select(target, file)` picks the outermost instances the file or folder
   makes (`Tree::made_from`).
 - `POST /upload/<bridgeId>` (32 MB at most) carries a command's large result before the command
   answers: the `export` action posts `{ "roots": [{ "path": ["Workspace"], "className", "children":
@@ -225,7 +235,7 @@ syncs. The lock goes when its Studio closes.
 
 ### Import place
 
-`Engine::import(bridge, folder, name)` asks a Studio's bridge to `export`, then
+`Server::import(bridge, folder, name)` asks a Studio's bridge to `export`, then
 `hangar_sync::import` writes a project in `folder`, which must be missing or empty: a
 `default.project.json` declaring each exported service (`$path: "src/<name>"` when it has
 children, Workspace with `$ignoreUnknownInstances`) and the children as files, by the writeback
@@ -242,11 +252,96 @@ as `{ file, line, column, kind, message }`, 200 at most.
 
 ### Render
 
-`Engine::render(target, instance, width)` asks the Edit Studio to `render`: it frames the camera
+`Server::render(target, instance, width)` asks the Edit Studio to `render`: it frames the camera
 on the part or model at `instance` (from the front and above, selection cleared), captures the
 viewport with `CaptureService:CaptureScreenshot`, reads it with an `EditableImage`, scales it to
 `width` (768 by default), and puts the camera and selection back. Hangar saves a PNG in
 `<data>/renders/` and keeps the newest 20. It works in hidden Studios too.
+
+## Bridge 7: the widget
+
+The Hangar button in the Plugins tab opens the Hangar Sync widget. Not connected, it shows a port
+(remembered in the plugin's settings, 34881 by default, the app's) and Connect. Connected, it shows
+the project, the host (`Hangar` or `hangar-sync 0.1.0`), the port, and the sync state (`Synced at
+revision 12`, `Syncing to revision 12`, the Team Create holder, or Studio tools only), with
+Disconnect. It changes only when what it shows changes; nothing animates. A Studio the app opened
+with a token still connects on its own; the bridge stays dormant everywhere else until Connect.
+
+Every poll answer now carries `host`, `project` (the host's label for the target), and while the
+Studio takes file changes `revision` and `applied` (the target's revision and the one this Studio
+applied). `POST /disconnect/<bridgeId>` (Disconnect) forgets the bridge at once; its poll loop ends.
+
+### First connect
+
+After a hydrate that found Studio and the files apart, a bridge 7 Studio waits for the user instead
+of syncing (`Applied::choosing`): the answer carries `"pending": { "differs": 1, "filesOnly": 0,
+"studioOnly": 2 }`, the widget shows the counts with Use files and Keep Studio, and until one is
+picked no patch is sent, no edit is written back, and the barrier fails at once naming the choice.
+Either button posts `POST /resolve/<bridgeId>` with `{ "keep": "files" | "studio" }`, which resolves
+every divergence of that Studio (as `Server::resolve`) and answers `{ "ok", "message" }` once
+Studio has applied it. With no divergence it just connects. A protected place never chooses: its
+divergences are listed as before. Older bridges keep the list-and-resolve behavior, and a bridge 7
+talking to an older Hangar shows `Hangar` with no choice.
+
+## Attach
+
+Whichever process owns a bridge port, the Hangar app or `hangar-sync serve`, answers the control API
+(`crates/control`) for it, so another process (an agent tool such as Hangar MCP) can run commands in
+the connected Studio without hosting the bridge itself.
+
+Finding the owner: `Client::for_bridge(port)` reads `<data>/control-<port>.json` (written by
+`hangar-sync serve`, removed on Ctrl+C), else the app's `<data>/control.json` when its `bridge` field
+is that port. Both hold `{ "port", "token", "pid", "bridge" }`. A file left by a host that crashed
+answers `NotRunning`. `<data>` is `HANGAR_DATA_DIR`, else `%LOCALAPPDATA%\Hangar`,
+`~/Library/Application Support/Hangar` or `$XDG_DATA_HOME/Hangar` (`~/.local/share/Hangar`).
+
+Calls: `POST http://127.0.0.1:<port>/call` with `Authorization: Bearer <token>` and `{ "op",
+"session", "args" }`; the reply is the call's JSON, or `{ "error" }` with a status. Start with
+`register` (`{ client: { name, version }, cwd, pid }`), which answers `{ session, workspace }`, then:
+
+| op | args | reply |
+| --- | --- | --- |
+| `run_luau` | `{ "code", "context": "edit" \| "server" }` | `{ ok, value, output }`; Edit Luau runs after the barrier |
+| `sync` | `{ "action": "barrier" }` | `{ synced }` once every Studio applied the latest file change (10 s at most) |
+| `sync` | `{ "action": "status" }` | `{ targets: [{ state, revision, studios, diverged, journal, ... }], studios }` |
+| `sync` | `{ "action": "resolve", "keys": [], "keep": "files" \| "studio" }` | `{ resolved }`; no keys resolves every divergence |
+| `sync` | `import` (`studio`, `path`, `name`), `select` (`path`), `selection`, `owner` (`id`), `build` (`path`) | as in the app |
+| `playtest` | `{ "action": "start", "players": 1 }` or `{ "action": "stop" }` | `{ running, players }` |
+| `output` | `{ "after", "limit" }` | `{ lines: [{ seq, level, text }] }` |
+| `render` | `{ "instance", "width" }` | `{ path, width, height }` |
+
+The app answers these for the session's lane and everything else it offers; `hangar-sync serve`
+answers them for its one project (`Attach`) and refuses the app's other calls (tasks, Open Cloud,
+lanes, skills, check) with 404 "This host does not offer ...". Rust callers use `Client::call` with
+the typed calls (`RunLuau`, `SyncCall::Barrier`, ...).
+
+When no process owns the port, an agent tool can host the bridge itself with sync off: a `Server`
+with its own `Host`, `listen(port)`, and a target added with no project file
+(`add_target(&id, folder, None)`), answered in process by `Attach::new(server, id)`. Its Studios
+connect with the widget and run Luau, playtests, Output and import; there is nothing to sync, so the
+barrier passes at once.
+
+## hangar-sync
+
+`hangar-sync` is Hangar Sync without the app: one binary (`crates/cli`) on Windows, macOS and Linux,
+with no `windows` crate in its tree.
+
+- `serve [project] [--port N]`: serve a Rojo project (a folder with a `*.project.json`, or the file)
+  on the bridge port, 34881 by default, so pick another while the app runs. Two-way sync, the
+  journal, the live `sourcemap.json`, the barrier, playtest sync off, Team Create lock, first-connect
+  choice, all as in the app; every Studio that connects syncs this project. It prints what it serves,
+  the port, the journal folder, Studios connecting and leaving, sync errors and Studio edits written
+  back; nothing else. It serves the control API (Attach) and sleeps between changes.
+- `build [project] -o FILE`: `.rbxl` or `.rbxlx` for a project rooted at a DataModel, `.rbxm` or
+  `.rbxmx` for any other, as `rojo build` writes them (no `HangarId`s).
+- `sourcemap [project] [-o FILE] [--watch] [--include-non-scripts]`: Rojo's sourcemap shape, to
+  stdout without `-o`; `--watch` rewrites it whenever it changes.
+- `init [folder]`: a project file with server, client and shared folders, a script in each, and a
+  `.gitignore`.
+- `import [folder] [--port N] [--name NAME]`: a project from the place open in Studio, through the
+  port's owner when one runs, else hosting the bridge until a Studio connects.
+- `plugin install`: writes `HangarBridge.rbxm` into Studio's Plugins folder (`HANGAR_PLUGINS_DIR`
+  overrides it). Studio loads it on its next start.
 
 ## Phases
 
@@ -258,4 +353,6 @@ viewport with `CaptureService:CaptureScreenshot`, reads it with an `EditableImag
    is next.
 3. Protected places, Import place, playtest sync, luau-lsp check, render, Team Create lock,
    Terrain.MaterialColors, select in Studio from a file and the Studio selection. Engine, bridge 6,
-   core and MCP done; the window is next. Still open: files win on hydrate.
+   core and MCP done; the window is next.
+4. Standalone: the server split out of places (`crates/server`), `hangar-sync`, the bridge 7 widget
+   with the first-connect choice (the files no longer silently lose on hydrate), and Attach.
