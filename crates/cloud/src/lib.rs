@@ -16,10 +16,14 @@
 //! POST) a few times, honouring `Retry-After`, and fail with a typed [`Error`]. [`ApiKey`] has a
 //! redacted Debug and no Display or Serialize, and no [`Error`] carries the key, so neither can end up
 //! in a log by accident.
+//!
+//! [`Github`] reads skill files from GitHub for skill imports and update checks, with an optional
+//! token kept the same way ([`secrets::store_github_token`]).
 
 mod assets;
 mod client;
 mod datastores;
+mod github;
 mod keys;
 mod luau;
 mod places;
@@ -29,6 +33,7 @@ pub mod secrets;
 pub use assets::{AssetType, Creator, NewAsset};
 pub use client::{Client, Error, Page, ROBLOX_API};
 pub use datastores::{Entry, Store};
+pub use github::{Fetched, Github, GithubError};
 pub use keys::{KeyInfo, KeyScope, Reach, UniverseDatastore};
 pub use luau::{LuauFailure, LuauRun};
 pub use places::{PlaceFormat, VersionType};

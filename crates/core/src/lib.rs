@@ -815,6 +815,8 @@ pub struct Skill {
     pub kind: SkillKind,
     /// The instructions agents get.
     pub body: String,
+    /// Where it came from on GitHub, for skills imported from there (see `skills::Source`).
+    pub source: Option<skills::Source>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

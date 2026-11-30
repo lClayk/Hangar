@@ -560,6 +560,12 @@ pub struct Skill {
     pub name: String,
     pub summary: String,
     pub body: String,
+    /// The GitHub file it was imported from, if any.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Whether the last update check found a newer version there; None when never checked.
+    #[serde(default)]
+    pub update: Option<bool>,
 }
 
 /// Reports a call HangarMCP is about to forward to the outside Studio MCP, so it shows in

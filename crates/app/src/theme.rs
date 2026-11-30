@@ -44,6 +44,8 @@ pub struct Palette {
     pub lift_edge: u32,
     /// The recessed well of a text field, 0xRRGGBBAA: a shade below any surface.
     pub well: u32,
+    /// A dialog footer's surface, 0xRRGGBBAA: a half step below the dialog.
+    pub sunk: u32,
     pub title: u32,
     pub text: u32,
     pub nav: u32,
@@ -79,6 +81,7 @@ pub static OBSIDIAN: Palette = Palette {
     lift_press: 0xffffff08,
     lift_edge: 0xffffff14,
     well: 0x00000066,
+    sunk: 0x00000033,
     title: 0xffffff,
     text: 0xe5e5e5,
     nav: 0xb8b8b8,
@@ -111,6 +114,7 @@ pub static GRAPHITE: Palette = Palette {
     lift_press: 0xe6e9f009,
     lift_edge: 0xe6e9f017,
     well: 0x00000040,
+    sunk: 0x00000026,
     title: 0xf0f1f4,
     text: 0xd8dbe1,
     nav: 0xb4b8c2,
@@ -307,7 +311,8 @@ impl Tint {
             frame: blend(0x000000, hue, 0.07),
             panel: alpha(panel, panel_alpha),
             card: white(0.045),
-            pop: alpha(blend(0x000000, hue, 0.16), panel_alpha.max(0.95)),
+            // Dialogs and menus stay nearly opaque, so the picture never muddies a form.
+            pop: alpha(blend(0x000000, hue, 0.16), panel_alpha.max(0.985)),
             input: white(0.1),
             nav_on: white(0.12),
             divider: white(0.07),
@@ -320,7 +325,7 @@ impl Tint {
             nav,
             muted,
             faint,
-            scrim: (blend(0x000000, hue, 0.08) << 8) | 0x99,
+            scrim: (blend(0x000000, hue, 0.08) << 8) | 0xb3,
             selection: (blend(hue, 0xffffff, 0.25) << 8) | 0x5c,
             ..OBSIDIAN
         };

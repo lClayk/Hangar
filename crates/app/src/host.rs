@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::SystemTime;
 
+use hangar_cloud::{ApiKey, secrets};
 use hangar_control::{ControlServer, Handler};
 use hangar_core::{AgentId, Settings, Store, WorkspaceId};
 
@@ -199,6 +200,7 @@ impl Host {
         // The plugin may have changed since the last window.
         self.hub.refresh_bridge();
         let _ = tx.send(ipc::line(&ToWindow::State { snapshot: self.hub.snapshot() }));
+        let _ = tx.send(ipc::line(&ToWindow::GithubToken { set: github_token() }));
         let (hub, replies) = (Arc::clone(&self.hub), tx.clone());
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines() {
@@ -232,6 +234,38 @@ impl Host {
                             let result = hub.recheck_key(&key);
                             let _ = replies.send(ipc::line(&ToWindow::KeyRechecked { key, result }));
                         });
+                    }
+                    Ok(ToHost::CheckSkills { workspace, force }) => {
+                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
+                        std::thread::spawn(move || {
+                            let checks = hub.sources.check(&hub.skill_sources(workspace), force);
+                            let _ = replies.send(ipc::line(&ToWindow::SkillChecks { checks }));
+                        });
+                    }
+                    Ok(ToHost::GithubOffered { id, url }) => {
+                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
+                        std::thread::spawn(move || {
+                            let result = hub.sources.offered(&url);
+                            let _ = replies.send(ipc::line(&ToWindow::GithubOffered { id, result }));
+                        });
+                    }
+                    Ok(ToHost::GithubFetch { id, urls }) => {
+                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
+                        std::thread::spawn(move || {
+                            let result = hub.sources.fetch(&urls);
+                            let _ = replies.send(ipc::line(&ToWindow::GithubFetched { id, result }));
+                        });
+                    }
+                    Ok(ToHost::SetGithubToken { token }) => {
+                        let saved = match token {
+                            Some(token) => secrets::store_github_token(&ApiKey::new(token)),
+                            None => secrets::delete_github_token(),
+                        };
+                        if let Err(error) = saved {
+                            hub.set_notice(format!("Could not save the GitHub token: {error}"));
+                        }
+                        hub.sources.forget_errors();
+                        let _ = replies.send(ipc::line(&ToWindow::GithubToken { set: github_token() }));
                     }
                     Ok(ToHost::Closing) => post(Msg::WindowClosed(window)),
                     // Never echoed: the line may hold a secret.
@@ -316,4 +350,9 @@ pub fn run() {
     post(Msg::Show(None));
     post(Msg::Changed);
     platform::run();
+}
+
+/// Whether a GitHub token is saved in Credential Manager, for Settings.
+fn github_token() -> bool {
+    secrets::load_github_token().is_ok_and(|token| token.is_some())
 }

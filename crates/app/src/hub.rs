@@ -49,6 +49,8 @@ pub struct Hub {
     data: PathBuf,
     notifier: Notifier,
     cloud: hangar_cloud::Client,
+    /// Skills' GitHub sources and what checking them found.
+    pub sources: crate::sources::Sources,
     /// Tells the host the state changed; it sends the window a snapshot.
     changed: Box<dyn Fn() + Send + Sync>,
     me: Weak<Hub>,
@@ -166,6 +168,7 @@ impl Hub {
                 data: engine_dir,
                 notifier: Notifier::default(),
                 cloud: hangar_cloud::Client::new(),
+                sources: crate::sources::Sources::default(),
                 changed: Box::new(changed),
                 me: me.clone(),
             }
@@ -231,6 +234,21 @@ impl Hub {
     }
 
     // ------------------------------------------------------------- the window
+
+    /// The GitHub sources of workspace `workspace`'s skills, read from its folder.
+    pub fn skill_sources(&self, workspace: WorkspaceId) -> Vec<String> {
+        let folder = self.lock().account.workspaces.iter().find(|w| w.id == workspace).and_then(|w| w.folder.clone());
+        let mut urls: Vec<String> = folder
+            .as_deref()
+            .map(skills::load)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| s.source.map(|s| s.url))
+            .collect();
+        urls.sort();
+        urls.dedup();
+        urls
+    }
 
     /// The window's state: the account with runtime state, lane Studios, and the last notice.
     pub fn snapshot(&self) -> Value {
@@ -618,7 +636,7 @@ impl Hub {
     }
 
     /// Sets or clears the notice without telling the host; safe under the state lock.
-    fn set_notice(&self, message: impl Into<Option<String>>) {
+    pub fn set_notice(&self, message: impl Into<Option<String>>) {
         *self.notice.lock().unwrap_or_else(PoisonError::into_inner) = message.into();
     }
 
@@ -1536,7 +1554,13 @@ impl Handler for Hub {
         let all = w.folder.as_deref().map(skills::load).unwrap_or_default();
         let skill = all.into_iter().find(|skill| skill.name == call.name);
         let skill = skill.ok_or_else(|| ControlError::new(format!("No skill named {}", call.name), 404))?;
-        Ok(SkillReply { name: skill.name, summary: skill.summary, body: skill.body })
+        // What the last update check found; agents only read it, the user updates in Hangar.
+        let update = skill.source.as_ref().and_then(|source| {
+            let remote = self.sources.cached(&source.url)?.remote?;
+            Some(skills::update(&skill, &remote.hash()) != Some(skills::Update::Current))
+        });
+        let source = skill.source.map(|source| source.url);
+        Ok(SkillReply { name: skill.name, summary: skill.summary, body: skill.body, source, update })
     }
 
     fn proxy_call(&self, session: SessionId, call: ProxyCall) -> Result<(), ControlError> {

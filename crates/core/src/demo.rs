@@ -19,7 +19,14 @@ fn line(at: SystemTime, level: Level, text: &str) -> OutputLine {
 }
 
 fn skill(name: &str, summary: &str, kind: SkillKind) -> Skill {
-    Skill { file: String::new(), name: name.into(), summary: summary.into(), kind, body: format!("{summary}.\n") }
+    Skill {
+        file: String::new(),
+        name: name.into(),
+        summary: summary.into(),
+        kind,
+        body: format!("{summary}.\n"),
+        source: None,
+    }
 }
 
 /// A place whose project folder is inside the game's folder.

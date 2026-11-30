@@ -245,7 +245,7 @@ fn entry(
 }
 
 /// A property row of the side panel: a 72px muted label, then the value.
-fn prop_row(label: &'static str, value: impl IntoElement) -> Div {
+pub fn prop_row(label: &'static str, value: impl IntoElement) -> Div {
     div().flex().items_center().gap(px(8.)).min_h(px(30.)).child(meta(label).w(px(72.)).flex_shrink_0()).child(
         div()
             .flex()
@@ -658,6 +658,29 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
         .into_any_element()
 }
 
+/// A unified diff's lines from its first `@@`, added ones green and removed ones red on a card
+/// shade, in monospace. Git's header lines say what the sheet's header already does.
+pub fn diff_lines(diff: &str) -> Div {
+    let mut lines = div().flex().flex_col().py(px(8.)).font_family(MONO).text_size(TEXT_SM).line_height(px(19.));
+    for line in diff.lines().skip_while(|l| !l.starts_with("@@")) {
+        let (color, bg) = match line.as_bytes().first() {
+            Some(b'+') => (c().green, Some(c().card)),
+            Some(b'-') => (c().red, Some(c().card)),
+            Some(b'@') => (c().faint, None),
+            _ => (c().text, None),
+        };
+        lines = lines.child(
+            div()
+                .px(px(16.))
+                .min_h(px(19.))
+                .text_color(rgb(color))
+                .when_some(bg, |d, bg| d.bg(rgb(bg)))
+                .child(line.replace('\t', "    ")),
+        );
+    }
+    lines
+}
+
 /// The diff sheet's body: a switcher between the changed files, then the diff with added lines
 /// green and removed ones red, in a body `height` tall whatever the file, so switching files never
 /// resizes the sheet.
@@ -692,28 +715,7 @@ pub fn diff_sheet(sheet: &DiffSheet, height: f32, cx: &mut Context<Hangar>) -> D
         }
         Some(FileDiff::Failed(error)) => quiet(format!("Could not read the diff: {error}").into(), c().red),
         Some(FileDiff::Text(diff)) if diff.trim().is_empty() => quiet("No changes in this file now.".into(), c().muted),
-        Some(FileDiff::Text(diff)) => {
-            let mut lines =
-                div().flex().flex_col().py(px(8.)).font_family(MONO).text_size(TEXT_SM).line_height(px(19.));
-            // Git's header lines say what the switcher already does.
-            for line in diff.lines().skip_while(|l| !l.starts_with("@@")) {
-                let (color, bg) = match line.as_bytes().first() {
-                    Some(b'+') => (c().green, Some(c().card)),
-                    Some(b'-') => (c().red, Some(c().card)),
-                    Some(b'@') => (c().faint, None),
-                    _ => (c().text, None),
-                };
-                lines = lines.child(
-                    div()
-                        .px(px(16.))
-                        .min_h(px(19.))
-                        .text_color(rgb(color))
-                        .when_some(bg, |d, bg| d.bg(rgb(bg)))
-                        .child(line.replace('\t', "    ")),
-                );
-            }
-            lines
-        }
+        Some(FileDiff::Text(diff)) => diff_lines(diff),
     };
     // Open in editor stays put while a file loads, so the header never shifts.
     let path = sheet.loaded.get(&sheet.selected).and_then(|(_, path)| path.clone());

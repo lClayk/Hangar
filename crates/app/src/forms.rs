@@ -1,8 +1,13 @@
 //! What floats over the window: forms that add or edit, a confirm before anything destructive,
-//! the command palette, a changed file's diff, a sync's diagnostics, and the shortcut cheat sheet. One overlay is open at a time (`Hangar::overlay`); Escape closes it,
-//! Enter submits and Tab moves between its fields and buttons (see `Hangar::on_key`), and a form's
-//! problem shows in its footer. The skill page's fields live here too, written to the skill's file
-//! a moment after the last edit.
+//! the command palette, a changed file's diff, a sync's diagnostics, and the shortcut cheat sheet.
+//! One overlay is open at a time (`Hangar::overlay`); Escape closes it, Enter (Ctrl+Enter in a
+//! multi-line field) submits and Tab moves between its fields and buttons (see `Hangar::on_key`).
+//!
+//! Every dialog has the same frame (`Hangar::dialog`): a header with its title, a one-line
+//! description and a close button; the body, its fields labeled above with a line under each for a
+//! hint or what is wrong with it (`ui::form_field`); and a footer with a secondary action on the
+//! left and Cancel and the primary action on the right. The skill page's fields live here too,
+//! written to the skill's file a moment after the last edit.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,6 +20,7 @@ use hangar_core::{AgentId, Command, Env, Key, PlaceIds, Secret, SkillKind, SyncM
 
 use crate::agent::{DiffSheet, FileDiff, diff_sheet};
 use crate::hub::KeyCheck;
+use crate::imports::{GithubForm, SkillUpdate};
 use crate::ipc::ToHost;
 use crate::places::{SyncSheet, short_path, sync_sheet};
 use crate::theme::rgb;
@@ -27,14 +33,51 @@ pub enum Overlay {
     Workspace(WorkspaceForm),
     Place(PlaceForm),
     Task(TaskForm),
-    Rename { agent: usize, title: Entity<InputState> },
+    Rename {
+        agent: usize,
+        title: Entity<InputState>,
+    },
+    /// Names a new role and gives skill `skill` to it.
+    NewRole {
+        skill: usize,
+        name: Entity<InputState>,
+    },
     Confirm(Confirm),
     Palette(Palette),
     Diff(DiffSheet),
     Sync(SyncSheet),
     Import(ImportForm),
+    /// Add skills from a GitHub link.
+    Github(GithubForm),
+    /// A linked skill's new version on GitHub, against the local one.
+    SkillUpdate(SkillUpdate),
     Shortcuts,
 }
+
+/// Which field a form's problem is about, so it shows under that field; `Form` for one that is
+/// about no field, shown in the footer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Field {
+    Name,
+    Secret,
+    Expires,
+    Live,
+    Test,
+    Folder,
+    Command,
+    Title,
+    Studio,
+    Url,
+    Form,
+}
+
+/// What is wrong with what a form holds, and where.
+pub type Problem = (Field, &'static str);
+
+/// Dialog widths: confirms and one-field forms, most forms, and forms with wide controls.
+pub const SMALL: f32 = 480.;
+pub const DEFAULT: f32 = 560.;
+pub const LARGE: f32 = 720.;
 
 /// Adds a key, or edits key `index`. Left empty on edit, the secret field keeps the old secret. A
 /// secret pasted or typed is checked with Roblox, which fills in the rest.
@@ -195,11 +238,12 @@ struct Hit {
 
 /// The open skill page's fields; every edit saves into the skill.
 pub struct SkillEditor {
-    index: usize,
+    pub index: usize,
     pub name: Entity<InputState>,
     pub summary: Entity<InputState>,
-    pub role: Entity<InputState>,
     pub body: Entity<TextareaState>,
+    /// The role the skill had last, which it gets back when it goes from General to Role.
+    role: String,
     _changes: Vec<Subscription>,
 }
 
@@ -227,7 +271,7 @@ fn text(state: &Entity<InputState>, cx: &App) -> String {
 }
 
 /// An optional number field: empty is None, anything but a whole number is `problem`.
-fn number(state: &Entity<InputState>, problem: &'static str, cx: &App) -> Result<Option<u64>, &'static str> {
+fn number(state: &Entity<InputState>, problem: Problem, cx: &App) -> Result<Option<u64>, Problem> {
     match text(state, cx) {
         value if value.is_empty() => Ok(None),
         value => value.parse().map(Some).map_err(|_| problem),
@@ -334,7 +378,8 @@ impl Hangar {
             check_task: None,
             _secret_changes: secret_changes,
         };
-        let focus = form.name.focus_handle(cx);
+        // A new key starts at its secret, which fills in the rest.
+        let focus = if index.is_some() { &form.name } else { &form.secret }.focus_handle(cx);
         self.show(Overlay::Key(form), Some(focus), window, cx);
     }
 
@@ -570,8 +615,17 @@ impl Hangar {
             Some(Overlay::Task(form)) => vec![form.title.focus_handle(cx), form.goal.focus_handle(cx)],
             Some(Overlay::Import(form)) => vec![form.name.focus_handle(cx)],
             Some(Overlay::Rename { title, .. }) => vec![title.focus_handle(cx)],
+            Some(Overlay::NewRole { name, .. }) => vec![name.focus_handle(cx)],
+            Some(Overlay::Github(form)) => vec![form.url.focus_handle(cx)],
             Some(Overlay::Palette(palette)) => vec![palette.query.focus_handle(cx)],
-            Some(Overlay::Confirm(_) | Overlay::Diff(_) | Overlay::Sync(_) | Overlay::Shortcuts) | None => Vec::new(),
+            Some(
+                Overlay::Confirm(_)
+                | Overlay::Diff(_)
+                | Overlay::Sync(_)
+                | Overlay::SkillUpdate(_)
+                | Overlay::Shortcuts,
+            )
+            | None => Vec::new(),
         };
         focused != self.focus && !fields.contains(&focused)
     }
@@ -584,6 +638,10 @@ impl Hangar {
     /// Submits the open overlay: it closes once its change is made, or stays open with the problem.
     /// The palette closes and goes to its selected hit, which may open another overlay.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Adding from GitHub asks the host first, so its dialog stays open.
+        if matches!(self.overlay, Some(Overlay::Github(_))) {
+            return self.github_submit(cx);
+        }
         if let Some(Overlay::Palette(palette)) = &self.overlay {
             let target = self.hits(&text(&palette.query, cx)).get(palette.selected).map(|hit| hit.target);
             self.close_overlay(window, cx);
@@ -597,23 +655,23 @@ impl Hangar {
             Ok(()) => self.close_overlay(window, cx),
             Err(problem) => {
                 self.overlay = Some(overlay);
-                self.form_error = Some(problem);
+                self.form_error = Some((problem.0, problem.1.into()));
                 self.form_error_seq += 1;
                 cx.notify();
             }
         }
     }
 
-    fn apply(&mut self, overlay: &Overlay, cx: &mut Context<Self>) -> Result<(), &'static str> {
+    fn apply(&mut self, overlay: &Overlay, cx: &mut Context<Self>) -> Result<(), Problem> {
         match overlay {
             Overlay::Key(form) => self.apply_key(form, cx),
             Overlay::Workspace(form) => {
                 let name = text(&form.name, cx);
                 if name.is_empty() {
-                    return Err("Give the game a name.");
+                    return Err((Field::Name, "Give the game a name."));
                 }
-                let live = number(&form.live, "Universe IDs are numbers.", cx)?;
-                let test = number(&form.test, "Universe IDs are numbers.", cx)?;
+                let live = number(&form.live, (Field::Live, "Universe IDs are numbers."), cx)?;
+                let test = number(&form.test, (Field::Test, "Universe IDs are numbers."), cx)?;
                 let folder = form.folder.clone();
                 match form.index {
                     Some(index) if index < self.account.workspaces.len() => {
@@ -653,18 +711,20 @@ impl Hangar {
             Overlay::Place(form) => {
                 let name = text(&form.name, cx);
                 if name.is_empty() {
-                    return Err("Give the place a name.");
+                    return Err((Field::Name, "Give the place a name."));
                 }
-                let live = number(&form.live, "Place IDs are numbers.", cx)?;
-                let test = number(&form.test, "Place IDs are numbers.", cx)?;
+                let live = number(&form.live, (Field::Live, "Place IDs are numbers."), cx)?;
+                let test = number(&form.test, (Field::Test, "Place IDs are numbers."), cx)?;
                 if live.is_none() && test.is_none() {
-                    return Err("Enter the place's live or test ID.");
+                    return Err((Field::Live, "Enter the place's live or test ID."));
                 }
                 let ids = PlaceIds { live, test };
-                let Some(folder) = form.folder.clone() else { return Err("Pick the project folder.") };
+                let Some(folder) = form.folder.clone() else { return Err((Field::Folder, "Pick the project folder.")) };
                 let mode = match &form.mode {
                     SyncMode::Custom { .. } => match text(&form.command, cx) {
-                        command if command.is_empty() => return Err("Enter the command that serves the project."),
+                        command if command.is_empty() => {
+                            return Err((Field::Command, "Enter the command that serves the project."));
+                        }
                         command => SyncMode::Custom { command },
                     },
                     mode => mode.clone(),
@@ -673,7 +733,7 @@ impl Hangar {
                 match form.index {
                     Some(place) => self.run(Command::EditPlace { workspace, place, ids, folder, mode }),
                     None if self.workspace().places.iter().any(|p| p.name == name) => {
-                        return Err("A place with this name exists.");
+                        return Err((Field::Name, "A place with this name exists."));
                     }
                     None => self.run(Command::AddPlace { workspace, name, ids, folder, mode }),
                 }
@@ -682,12 +742,12 @@ impl Hangar {
             Overlay::Task(form) => {
                 let title = text(&form.title, cx);
                 if title.is_empty() {
-                    return Err("Give the task a title.");
+                    return Err((Field::Title, "Give the task a title."));
                 }
                 let goal = form.goal.read(cx).value().trim().to_string();
                 let workspace = self.workspace();
                 let Some(place) = workspace.places.get(form.place) else {
-                    return Err("Add a place to this game first.");
+                    return Err((Field::Form, "Add a place to this game first."));
                 };
                 let skills = workspace.skills_for(form.role.as_deref());
                 let place = place.name.clone();
@@ -705,35 +765,48 @@ impl Hangar {
             Overlay::Rename { agent, title } => {
                 let title = text(title, cx);
                 if title.is_empty() {
-                    return Err("Give the agent a title.");
+                    return Err((Field::Title, "Give the agent a title."));
                 }
                 if let Some(id) = self.workspace().agents.get(*agent).map(|a| a.id) {
                     self.run(Command::RenameAgent { workspace: self.workspace_id(), agent: id, title });
                 }
                 Ok(())
             }
+            Overlay::NewRole { skill, name } => {
+                let role = text(name, cx);
+                if role.is_empty() {
+                    return Err((Field::Name, "Give the role a name."));
+                }
+                self.pick_role(*skill, role, cx);
+                Ok(())
+            }
             Overlay::Confirm(confirm) => {
                 self.confirmed(*confirm, cx);
                 Ok(())
             }
-            // `submit` handles the palette before it gets here; the rest only close.
+            Overlay::SkillUpdate(update) => self.take_update(update, cx),
             Overlay::Import(form) => {
                 let Some(studio) = form.studio.filter(|id| self.open.iter().any(|s| s.bridge == *id)) else {
-                    return Err("Pick the Studio to import from.");
+                    return Err((Field::Studio, "Pick the Studio to import from."));
                 };
                 let name = text(&form.name, cx);
                 if name.is_empty() {
-                    return Err("Give the place a name.");
+                    return Err((Field::Name, "Give the place a name."));
                 }
                 if self.workspace().places.iter().any(|p| p.name == name) {
-                    return Err("A place with this name exists.");
+                    return Err((Field::Name, "A place with this name exists."));
                 }
-                let Some(folder) = form.folder.clone() else { return Err("Pick an empty folder for the project.") };
+                let Some(folder) = form.folder.clone() else {
+                    return Err((Field::Folder, "Pick an empty folder for the project."));
+                };
                 self.run(Command::ImportPlace { workspace: self.workspace_id(), studio, name, folder });
                 self.toast("Importing the place", cx);
                 Ok(())
             }
-            Overlay::Palette(_) | Overlay::Diff(_) | Overlay::Sync(_) | Overlay::Shortcuts => Ok(()),
+            // `submit` handles the palette and GitHub before they get here; the rest only close.
+            Overlay::Palette(_) | Overlay::Github(_) | Overlay::Diff(_) | Overlay::Sync(_) | Overlay::Shortcuts => {
+                Ok(())
+            }
         }
     }
 
@@ -783,23 +856,23 @@ impl Hangar {
         cx.notify();
     }
 
-    fn apply_key(&mut self, form: &KeyForm, cx: &mut Context<Self>) -> Result<(), &'static str> {
+    fn apply_key(&mut self, form: &KeyForm, cx: &mut Context<Self>) -> Result<(), Problem> {
         let name = text(&form.name, cx);
         let secret = text(&form.secret, cx);
         let owner = text(&form.owner, cx);
         let days = text(&form.expires, cx);
-        if name.is_empty() {
-            return Err("Give the key a name.");
-        }
         if form.index.is_none() && secret.is_empty() {
-            return Err("Paste the key's secret.");
+            return Err((Field::Secret, "Paste the key's secret."));
+        }
+        if name.is_empty() {
+            return Err((Field::Name, "Give the key a name."));
         }
         let expires = match days.as_str() {
             days if days == form.expires_was => form.expires_at,
             "" => None,
             days => match days.parse::<u64>() {
                 Ok(days) if days > 0 => Some(SystemTime::now() + Duration::from_secs(days * 86_400)),
-                _ => return Err("Expiry is a number of days, or empty for never."),
+                _ => return Err((Field::Expires, "A number of days, or empty for never.")),
             },
         };
         let owner = if owner.is_empty() { "You".into() } else { owner };
@@ -949,29 +1022,28 @@ impl Hangar {
         }
         self.flush_skill();
         self.skill_save = None;
-        let skill = &self.workspace().skills[index];
+        let workspace = self.workspace();
+        let skill = &workspace.skills[index];
         let new = skill.file.is_empty();
         let (name, summary, body) = (skill.name.clone(), skill.summary.clone(), skill.body.clone());
         let role = match &skill.kind {
             SkillKind::Role(role) => role.clone(),
-            SkillKind::General => String::new(),
+            SkillKind::General => workspace.roles().into_iter().next().unwrap_or_default(),
         };
-        let name = input("Skill name", name, window, cx);
-        let summary = input("One line on what it covers", summary, window, cx);
-        let role = input("UI, Data, Building, ...", role, window, cx);
-        let body =
-            cx.new(|cx| TextareaState::new(window, cx).placeholder("The instructions agents get").default_value(body));
-        let changes = vec![
-            cx.subscribe(&name, on_change),
-            cx.subscribe(&summary, on_change),
-            cx.subscribe(&role, on_change),
-            cx.subscribe(&body, on_change),
-        ];
+        let name = input("Untitled skill", name, window, cx);
+        let summary = input("Add a one-line summary", summary, window, cx);
+        let body = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Write the instructions agents get, in markdown")
+                .default_value(body)
+        });
+        let changes =
+            vec![cx.subscribe(&name, on_change), cx.subscribe(&summary, on_change), cx.subscribe(&body, on_change)];
         // A skill just added starts at its name.
         if new {
             window.focus(&name.focus_handle(cx), cx);
         }
-        self.skill_editor = Some(SkillEditor { index, name, summary, role, body, _changes: changes });
+        self.skill_editor = Some(SkillEditor { index, name, summary, body, role, _changes: changes });
     }
 
     /// Takes out the open skill, and its file if it has one, when it is blank, so leaving it leaves
@@ -999,12 +1071,23 @@ impl Hangar {
         Some(index)
     }
 
-    /// Puts `role` in the open skill's Role field, making it a role skill: a role chip's click.
-    pub fn pick_role(&mut self, index: usize, role: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(editor) = &self.skill_editor {
-            editor.role.update(cx, |state, cx| state.set_value(role, window, cx));
+    /// Gives skill `index` to `role`, making it a role skill: the role menu's pick, or New role.
+    pub fn pick_role(&mut self, index: usize, role: String, cx: &mut Context<Self>) {
+        if let Some(editor) = self.skill_editor.as_mut().filter(|e| e.index == index) {
+            editor.role = role.clone();
         }
-        self.set_skill_kind(index, false, cx);
+        if let Some(skill) = self.workspace_mut().skills.get_mut(index) {
+            skill.kind = SkillKind::Role(role);
+        }
+        self.write_skill_soon(cx);
+        cx.notify();
+    }
+
+    /// Opens New role, which names a role for skill `index`.
+    pub fn open_new_role(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let name = input("UI, Data, Building", "", window, cx);
+        let focus = name.focus_handle(cx);
+        self.show(Overlay::NewRole { skill: index, name }, Some(focus), window, cx);
     }
 
     /// Copies the skill page's fields into the skill, and writes its file once edits settle.
@@ -1013,23 +1096,28 @@ impl Hangar {
         let index = editor.index;
         let name = text(&editor.name, cx);
         let summary = text(&editor.summary, cx);
-        let role = text(&editor.role, cx);
         let body = editor.body.read(cx).value().to_string();
         if let Some(skill) = self.workspace_mut().skills.get_mut(index) {
             skill.name = name;
             skill.summary = summary;
             skill.body = body;
-            if let SkillKind::Role(current) = &mut skill.kind {
-                *current = role;
-            }
         }
         self.write_skill_soon(cx);
         cx.notify();
     }
 
-    /// Makes skill `index` general, or a role skill for the role in its field.
+    /// Makes skill `index` general, or a role skill for the role it had last.
     pub fn set_skill_kind(&mut self, index: usize, general: bool, cx: &mut Context<Self>) {
-        let role = self.skill_editor.as_ref().map(|e| text(&e.role, cx)).unwrap_or_default();
+        let editor = self.skill_editor.as_mut().filter(|e| e.index == index);
+        let current = self.account.workspaces[self.current].skills.get(index).map(|s| s.kind.clone());
+        let role = match (editor, current) {
+            (Some(editor), Some(SkillKind::Role(role))) => {
+                editor.role = role.clone();
+                role
+            }
+            (Some(editor), _) => editor.role.clone(),
+            (None, _) => String::new(),
+        };
         if let Some(skill) = self.workspace_mut().skills.get_mut(index) {
             skill.kind = if general { SkillKind::General } else { SkillKind::Role(role) };
         }
@@ -1133,6 +1221,7 @@ impl Hangar {
             )
             .child(
                 floating_surface(panel)
+                    .shadow(dialog_shadow())
                     .id("floating")
                     .relative()
                     .w(px(width))
@@ -1147,144 +1236,203 @@ impl Hangar {
             .into_any_element()
     }
 
-    /// A dialog: a title, the body, then a footer with any problem with what was entered (fading
-    /// in on each failed submit), Cancel, and `submit` as a `kind` pill.
-    fn dialog(
-        &self,
-        title: impl Into<SharedString>,
-        body: impl IntoElement,
-        submit: &'static str,
-        kind: Tone,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let panel = div()
+    /// What the line under field `field` says: the form's problem when it is about this field,
+    /// else `hint`.
+    pub fn note(&self, field: Field, hint: Option<&str>) -> Note {
+        match &self.form_error {
+            Some((at, problem)) if *at == field => Note::Problem(problem.clone(), self.form_error_seq),
+            _ => hint.map_or(Note::Empty, |hint| Note::Hint(hint.to_string().into())),
+        }
+    }
+
+    /// A dialog in the shared frame (see the module doc). A problem about no field fades in on the
+    /// footer's left, beside `aside`.
+    pub fn dialog(&self, d: Dialog, cx: &mut Context<Self>) -> AnyElement {
+        let header = div()
+            .flex()
+            .items_start()
+            .gap(px(12.))
+            .pl(px(20.))
+            .pr(px(12.))
+            .pt(px(16.))
+            .pb(px(14.))
+            .when(d.body.is_some(), |h| h.border_b_1().border_color(rgb(c().divider)))
             .child(
                 div()
-                    .px(px(20.))
-                    .pt(px(20.))
-                    .text_size(px(15.))
-                    .line_height(px(20.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(c().title))
-                    .child(title.into()),
-            )
-            .child(div().flex().flex_col().gap(px(16.)).px(px(20.)).pt(px(16.)).pb(px(20.)).child(body))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(20.))
-                    .pb(px(20.))
-                    .child(div().flex_1().min_w_0().children(self.form_error.map(|problem| {
-                        div().truncate().text_size(TEXT_SM).text_color(rgb(c().red)).child(problem).with_animation(
-                            eid("form-error", self.form_error_seq),
-                            ease(140),
-                            |el, t| el.opacity(t),
-                        )
-                    })))
+                    .flex_1()
+                    .min_w_0()
+                    .pt(px(3.))
                     .child(
-                        tab_stop(button("dialog-cancel", "Cancel", Tone::Secondary, None))
-                            .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
+                        div()
+                            .text_size(px(15.))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(c().title))
+                            .child(d.title),
                     )
-                    .child(
-                        tab_stop(button("dialog-submit", submit, kind, None))
-                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                    ),
+                    .children(d.description.map(|text| {
+                        div()
+                            .mt(px(4.))
+                            .text_size(TEXT_BASE)
+                            .line_height(px(20.))
+                            .text_color(rgb(c().muted))
+                            .child(text)
+                    })),
+            )
+            .child(
+                icon_button("dialog-close", "x", "Close")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
             );
-        self.floating(520., panel, cx)
+        let problem = self.form_error.clone().filter(|(field, _)| *field == Field::Form).map(|(_, problem)| {
+            div().truncate().text_size(TEXT_SM).text_color(rgb(c().red)).child(problem).with_animation(
+                eid("form-error", self.form_error_seq),
+                ease(140),
+                |el, t| el.opacity(t),
+            )
+        });
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(16.))
+            .py(px(12.))
+            .border_t_1()
+            .border_color(rgb(c().divider))
+            .bg(rgba(c().sunk))
+            .children(d.aside)
+            .child(div().flex_1().min_w_0().children(problem))
+            .child(
+                tab_stop(with_keys(button("dialog-cancel", "Cancel", Tone::Secondary, None), "Esc", false))
+                    .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
+            )
+            .child(match d.submit {
+                Some((label, tone)) => {
+                    tab_stop(with_keys(button("dialog-submit", label, tone, None), "Ctrl ↵", tone == Tone::Primary))
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+                        .into_any_element()
+                }
+                None => div().into_any_element(),
+            });
+        let body = d.body.map(|body| match d.flush {
+            true => div().child(body),
+            false => div().px(px(20.)).pt(px(18.)).pb(px(8.)).child(body),
+        });
+        self.floating(d.width, div().child(header).children(body).child(footer), cx)
     }
 
     pub fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let overlay = self.overlay.as_ref()?;
         Some(match overlay {
             Overlay::Key(form) => {
-                let (title, submit) = if form.index.is_some() { ("Edit key", "Save") } else { ("Add key", "Add key") };
-                self.dialog(title, self.key_body(form, cx), submit, Tone::Primary, cx)
-            }
-            Overlay::Workspace(form) => {
-                let (title, submit) = if form.index.is_some() { ("Edit game", "Save") } else { ("New game", "Create") };
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(labeled("Name", field(&form.name)))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(12.))
-                            .child(labeled("Live universe ID", field(&form.live)).flex_1())
-                            .child(labeled("Test universe ID", field(&form.test)).flex_1()),
-                    )
-                    .child(labeled(
-                        "Game folder",
-                        folder_row(form.folder.as_ref(), FolderFor::WorkspaceForm, "None picked", cx),
-                    ))
-                    .when(!form.found.is_empty(), |body| body.child(labeled("Places found", found_places(form, cx))));
-                self.dialog(title, body, submit, Tone::Primary, cx)
-            }
-            Overlay::Place(form) => {
-                let current =
-                    MODES.iter().position(|m| std::mem::discriminant(m) == std::mem::discriminant(&form.mode));
-                let items = (0..MODES.len()).map(|index| {
-                    tab_stop(segment(eid("place-mode", index), MODES[index].label(), current == Some(index))).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.slide_from("place-mode", current);
-                            if let Some(Overlay::Place(form)) = &mut this.overlay {
-                                form.mode = MODES[index].clone();
-                                cx.notify();
-                            }
-                        }),
+                let editing = form.index.is_some();
+                let aside = form.index.map(|index| {
+                    button("dialog-remove", "Remove", Tone::Danger, Some("trash")).on_click(
+                        cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemoveKey(index), window, cx)),
                     )
                 });
-                let modes = segmented("place-mode", items, current, self.slid("place-mode"));
-                let name = match form.index {
-                    Some(_) => {
-                        labeled("Name", div().h(px(32.)).flex().items_center().child(row_title(text(&form.name, cx))))
-                    }
-                    None => labeled("Name", field(&form.name)),
-                };
-                let body = div()
+                let dialog =
+                    Dialog::new(if editing { "Edit key" } else { "Add key" }, if editing { "Save" } else { "Add key" })
+                        .describe(if editing {
+                            "Games use it for keyed actions in the experiences it reaches."
+                        } else {
+                            "Paste an Open Cloud key. Hangar asks Roblox about it and fills in the rest."
+                        })
+                        .body(self.key_body(form, cx));
+                self.dialog(Dialog { aside, ..dialog }, cx)
+            }
+            Overlay::Workspace(form) => {
+                let editing = form.index.is_some();
+                let aside =
+                    form.index.filter(|_| self.account.workspaces.len() > 1).map(|index| {
+                        button("dialog-remove", "Delete", Tone::Danger, Some("trash")).on_click(cx.listener(
+                            move |this, _, window, cx| this.confirm(Confirm::DeleteWorkspace(index), window, cx),
+                        ))
+                    });
+                let ids = div()
+                    .flex()
+                    .gap(px(12.))
+                    .child(form_field("Live universe ID", field(&form.live), self.note(Field::Live, None)).flex_1())
+                    .child(form_field("Test universe ID", field(&form.test), self.note(Field::Test, None)).flex_1());
+                let mut body = div()
                     .flex()
                     .flex_col()
-                    .gap(px(16.))
-                    .child(name)
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(12.))
-                            .child(labeled("Live place ID", field(&form.live)).flex_1())
-                            .child(labeled("Test place ID", field(&form.test)).flex_1()),
-                    )
-                    .child(labeled(
-                        "Project folder",
-                        folder_row(form.folder.as_ref(), FolderFor::Place, "None picked", cx),
-                    ))
-                    .child(labeled(
-                        "Sync",
-                        div().flex().items_center().gap(px(10.)).child(modes).when_some(form.suggested, |d, file| {
-                            d.child(meta(format!("From {file}")).text_color(rgb(c().faint)))
-                        }),
-                    ))
-                    .when(matches!(form.mode, SyncMode::Custom { .. }), |body| {
-                        body.child(labeled("Command, with {project} and {port}", field(&form.command)))
-                    });
-                let (title, submit) =
-                    if form.index.is_some() { ("Edit place", "Save") } else { ("Add place", "Add place") };
-                self.dialog(title, body, submit, Tone::Primary, cx)
+                    .gap(px(8.))
+                    .child(form_field("Name", field(&form.name), self.note(Field::Name, None)))
+                    .child(ids)
+                    .child(form_field(
+                        "Game folder",
+                        folder_row(form.folder.as_ref(), FolderFor::WorkspaceForm, "The game's repo", cx),
+                        self.note(
+                            Field::Folder,
+                            Some("Skills live in its .hangar/skills. Places inside it are found."),
+                        ),
+                    ));
+                if !form.found.is_empty() {
+                    let on = form.found.iter().filter(|(.., on)| *on).count();
+                    body = body
+                        .child(section("Places found", Some(format!("{on} of {}", form.found.len()))))
+                        .child(found_places(form, cx));
+                }
+                let (title, submit) = if editing { ("Edit game", "Save") } else { ("New game", "Create game") };
+                let description = if editing {
+                    "Its experiences and repo."
+                } else {
+                    "A game holds its places, rules, skills and agents."
+                };
+                self.dialog(Dialog { aside, ..Dialog::new(title, submit).describe(description).body(body) }, cx)
+            }
+            Overlay::Place(form) => {
+                let editing = form.index.is_some();
+                let aside = form.index.map(|index| {
+                    button("dialog-remove", "Remove", Tone::Danger, Some("trash"))
+                        .on_click(cx.listener(move |this, _, window, cx| this.remove_place(index, window, cx)))
+                });
+                let (title, submit) = if editing { ("Edit place", "Save") } else { ("Add place", "Add place") };
+                let description = if editing {
+                    format!("{} keeps its name; agents and lanes know it by it.", text(&form.name, cx))
+                } else {
+                    "A Roblox place synced from a project folder.".into()
+                };
+                let dialog = Dialog::new(title, submit).describe(description).body(self.place_body(form, cx));
+                self.dialog(Dialog { aside, ..dialog }, cx)
             }
             Overlay::Task(form) => {
-                let (title, submit) =
-                    if form.edit.is_some() { ("Edit task", "Save") } else { ("New agent task", "Create task") };
-                self.dialog(title, self.task_body(form, cx), submit, Tone::Primary, cx)
+                let editing = form.edit.is_some();
+                let aside =
+                    form.edit.and_then(|id| self.workspace().agents.iter().position(|a| a.id == id)).map(|index| {
+                        button("dialog-remove", "Remove task", Tone::Danger, Some("trash")).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.confirm(Confirm::RemoveAgent(index), window, cx)
+                            }),
+                        )
+                    });
+                let (title, submit) = if editing { ("Edit task", "Save") } else { ("New agent task", "Create task") };
+                let dialog = Dialog::new(title, submit)
+                    .describe("It waits in the queue until an agent connects and claims it.")
+                    .width(LARGE)
+                    .body(self.task_body(form, cx));
+                self.dialog(Dialog { aside, ..dialog }, cx)
             }
             Overlay::Rename { title, .. } => {
-                self.dialog("Rename", labeled("Title", field(title)), "Save", Tone::Primary, cx)
+                let body = form_field("Title", field(title), self.note(Field::Title, None));
+                self.dialog(Dialog::new("Rename agent", "Save").width(SMALL).body(body), cx)
+            }
+            Overlay::NewRole { name, .. } => {
+                let body = form_field("Name", field(name), self.note(Field::Name, None));
+                let dialog = Dialog::new("New role", "Add role")
+                    .describe("Agents working in this role get its skills.")
+                    .width(SMALL)
+                    .body(body);
+                self.dialog(dialog, cx)
             }
             // Every confirm is for something destructive.
             Overlay::Confirm(confirm) => {
                 let (title, message, submit) = self.confirm_text(*confirm);
-                self.dialog(title, muted(message).line_height(px(20.)), submit, Tone::Danger, cx)
+                let dialog = Dialog {
+                    submit: Some((submit.into(), Tone::Danger)),
+                    ..Dialog::new(title, submit).describe(message).width(SMALL)
+                };
+                self.dialog(dialog, cx)
             }
             Overlay::Palette(palette) => self.palette(palette, cx),
             Overlay::Diff(sheet) => {
@@ -1294,9 +1442,14 @@ impl Hangar {
             }
             Overlay::Sync(sheet) => self.floating(640., sync_sheet(self, sheet, cx), cx),
             Overlay::Import(form) => {
-                self.dialog("Import place", self.import_body(form, cx), "Import", Tone::Primary, cx)
+                let dialog = Dialog::new("Import place", "Import")
+                    .describe("Writes a project from a place open in Studio, then syncs it.")
+                    .body(self.import_body(form, cx));
+                self.dialog(dialog, cx)
             }
-            Overlay::Shortcuts => self.floating(440., shortcuts_sheet(), cx),
+            Overlay::Github(form) => self.github_dialog(form, cx),
+            Overlay::SkillUpdate(update) => self.update_sheet(update, cx),
+            Overlay::Shortcuts => self.floating(SMALL, shortcuts_sheet(cx), cx),
         })
     }
 
@@ -1308,7 +1461,7 @@ impl Hangar {
                 let on = form.reach.contains(&universe);
                 let id = index * 2 + usize::from(experience.env == Env::Test);
                 reach.push(
-                    link_row(eid("reach", id))
+                    choice_row(eid("reach", id))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(Overlay::Key(form)) = &mut this.overlay {
                                 match form.reach.iter().position(|u| *u == universe) {
@@ -1319,43 +1472,96 @@ impl Hangar {
                             }
                         }))
                         .child(check(on))
-                        .child(format!("{} {}", workspace.name, experience.env.label().to_lowercase()))
+                        .child(div().text_color(rgb(c().text)).child(workspace.name.clone()))
+                        .child(meta(experience.env.label()).text_color(rgb(c().faint)))
                         .child(div().flex_1())
-                        .child(mono(universe.to_string()).text_color(rgb(c().muted)))
-                        .into_any_element(),
+                        .child(mono(universe.to_string()).text_color(rgb(c().faint))),
                 );
             }
         }
+        let secret_note = match &form.check {
+            _ if matches!(self.form_error, Some((Field::Secret, _))) => self.note(Field::Secret, None),
+            Check::Failed(problem) => Note::Problem(
+                format!("Could not check it: {}. Fill in the rest yourself.", problem.trim_end_matches('.')).into(),
+                form.check_seq,
+            ),
+            Check::Checking => Note::Hint("Checking with Roblox".into()),
+            Check::Checked => Note::Hint("Checked with Roblox".into()),
+            Check::Idle if form.index.is_some() => Note::Hint("Left empty, the key keeps its secret.".into()),
+            Check::Idle => Note::Hint("Stored in Windows Credential Manager, never shown to agents.".into()),
+        };
+        let total = reach.len();
+        let on = form.reach.len().min(total);
         div()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .child(labeled("Name", field(&form.name)))
-            .child(labeled("Secret", field(&form.secret).suffix(check_icon(&form.check, form.check_seq))).when_some(
-                match &form.check {
-                    Check::Failed(problem) => Some(format!(
-                        "Could not check the key: {}. Fill in the rest yourself.",
-                        problem.trim_end_matches('.')
-                    )),
-                    _ => None,
-                },
-                |d, problem| d.child(div().text_size(TEXT_SM).text_color(rgb(c().red)).child(problem)),
+            .gap(px(8.))
+            .child(form_field(
+                "Secret",
+                field(&form.secret).suffix(check_icon(&form.check, form.check_seq)),
+                secret_note,
             ))
+            .child(form_field("Name", field(&form.name), self.note(Field::Name, None)))
             .child(
-                div()
-                    .flex()
-                    .gap(px(12.))
-                    .child(labeled("Owner", field(&form.owner)).flex_1())
-                    .child(labeled("Expires in days", field(&form.expires)).w(px(150.))),
+                div().flex().gap(px(12.)).child(form_field("Owner", field(&form.owner), Note::Empty).flex_1()).child(
+                    form_field("Expires in days", field(&form.expires), self.note(Field::Expires, None)).w(px(180.)),
+                ),
             )
-            .child(labeled(
-                "Reaches",
-                if reach.is_empty() {
-                    muted("No experiences yet. Add universe IDs to a game first.")
-                } else {
-                    list_card(reach)
-                },
+            .child(section("Reaches", (total > 0).then(|| format!("{on} of {total}"))))
+            .child(if reach.is_empty() {
+                meta("No experiences yet. Add universe IDs to a game first.").pb(px(12.))
+            } else {
+                div().flex().flex_col().pb(px(12.)).children(reach)
+            })
+    }
+
+    fn place_body(&self, form: &PlaceForm, cx: &mut Context<Self>) -> Div {
+        let current = MODES.iter().position(|m| std::mem::discriminant(m) == std::mem::discriminant(&form.mode));
+        let items = (0..MODES.len()).map(|index| {
+            tab_stop(segment(eid("place-mode", index), MODES[index].label(), current == Some(index))).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.slide_from("place-mode", current);
+                    if let Some(Overlay::Place(form)) = &mut this.overlay {
+                        form.mode = MODES[index].clone();
+                        cx.notify();
+                    }
+                }),
+            )
+        });
+        let modes = div().flex().child(segmented("place-mode", items, current, self.slid("place-mode")));
+        let sync_hint = match (&form.mode, form.suggested) {
+            (_, Some(file)) => format!("Suggested by {file}"),
+            (SyncMode::Hangar, None) => "Hangar's own two-way sync. No tool to install.".into(),
+            (SyncMode::None, None) => "Studio opens the place without syncing files.".into(),
+            (SyncMode::Custom { .. }, None) => "A command that serves the project.".into(),
+            (mode, None) => format!("Runs {}'s server for this project.", mode.label()),
+        };
+        let ids = div()
+            .flex()
+            .gap(px(12.))
+            .child(form_field("Live place ID", field(&form.live), self.note(Field::Live, None)).flex_1())
+            .child(form_field("Test place ID", field(&form.test), self.note(Field::Test, None)).flex_1());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .when(form.index.is_none(), |d| {
+                d.child(form_field("Name", field(&form.name), self.note(Field::Name, None)))
+            })
+            .child(ids)
+            .child(form_field(
+                "Project folder",
+                folder_row(form.folder.as_ref(), FolderFor::Place, "None picked", cx),
+                self.note(Field::Folder, None),
             ))
+            .child(form_field("Sync", modes, Note::Hint(sync_hint.into())))
+            .when(matches!(form.mode, SyncMode::Custom { .. }), |body| {
+                body.child(form_field(
+                    "Command",
+                    field(&form.command),
+                    self.note(Field::Command, Some("{project} and {port} are filled in")),
+                ))
+            })
     }
 
     fn task_body(&self, form: &TaskForm, cx: &mut Context<Self>) -> Div {
@@ -1397,21 +1603,27 @@ impl Hangar {
             on_role,
             self.slid("task-role"),
         );
+        let place = if workspace.places.is_empty() {
+            meta("No places yet").h(px(28.)).flex().items_center().into_any_element()
+        } else {
+            div().flex().child(places).into_any_element()
+        };
+        let skills = workspace.skills_for(form.role.as_deref()).len();
         div()
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .child(beside("Title", field(&form.title)))
-            .child(beside("Goal", text_area(&form.goal, px(110.))))
-            .child(beside(
-                "Place",
-                if workspace.places.is_empty() {
-                    muted("No places yet.").into_any_element()
-                } else {
-                    div().flex().child(places).into_any_element()
-                },
+            .gap(px(8.))
+            .child(form_field("Title", field(&form.title), self.note(Field::Title, None)))
+            .child(form_field(
+                "Goal",
+                text_area(&form.goal, px(120.)).line_height(px(20.)),
+                Note::Hint("Ctrl Enter creates the task".into()),
             ))
-            .child(beside("Role", div().flex().child(roles)))
+            .child(div().flex().gap(px(24.)).child(form_field("Place", place, Note::Empty)).child(form_field(
+                "Role",
+                div().flex().child(roles),
+                Note::Hint(format!("{skills} skill{} given", if skills == 1 { "" } else { "s" }).into()),
+            )))
     }
 
     fn confirm_text(&self, confirm: Confirm) -> (&'static str, String, &'static str) {
@@ -1473,7 +1685,7 @@ impl Hangar {
 
     /// Import place: the open Studios to pick from, the place's name and the empty folder.
     fn import_body(&self, form: &ImportForm, cx: &mut Context<Self>) -> Div {
-        let studios: Vec<AnyElement> = self
+        let studios: Vec<Stateful<Div>> = self
             .open
             .iter()
             .enumerate()
@@ -1484,8 +1696,7 @@ impl Hangar {
                     (0, None) => "Place file".to_string(),
                     (place, None) => format!("Place {place}"),
                 };
-                link_row(eid("import-studio", i))
-                    .mx(px(-12.))
+                choice_row(eid("import-studio", i))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let Some(Overlay::Import(form)) = &mut this.overlay else { return };
                         form.studio = Some(id);
@@ -1500,24 +1711,35 @@ impl Hangar {
                         div().flex_1().min_w_0().truncate().text_color(rgb(c().text)).child(studio_name(&studio.name)),
                     )
                     .child(meta(what).text_color(rgb(c().faint)))
-                    .into_any_element()
             })
             .collect();
+        let count = studios.len();
         let studios = if studios.is_empty() {
-            muted("Open the place in Studio first. Studios with Hangar's bridge, in Edit mode, show here.")
-                .text_size(TEXT_SM)
+            meta("Open the place in Studio first. Studios with Hangar's bridge, in Edit mode, show here.")
+                .line_height(px(18.))
+                .into_any_element()
         } else {
-            div().flex().flex_col().children(studios)
+            div().flex().flex_col().children(studios).into_any_element()
+        };
+        let problem = match &self.form_error {
+            Some((Field::Studio, problem)) => Some(meta(problem.clone()).text_color(rgb(c().red)).with_animation(
+                eid("studio-problem", self.form_error_seq),
+                ease(140),
+                |el, t| el.opacity(t),
+            )),
+            _ => None,
         };
         div()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .child(labeled("Studio", studios))
-            .child(labeled("Name", field(&form.name)))
-            .child(labeled(
+            .gap(px(8.))
+            .child(section("Studio", (count > 0).then(|| format!("{count} open"))))
+            .child(div().flex().flex_col().gap(px(4.)).pb(px(12.)).child(studios).children(problem))
+            .child(form_field("Name", field(&form.name), self.note(Field::Name, None)))
+            .child(form_field(
                 "Project folder",
                 folder_row(form.folder.as_ref(), FolderFor::Import, "An empty folder", cx),
+                self.note(Field::Folder, Some("Hangar writes the project there")),
             ))
     }
 
@@ -1650,14 +1872,78 @@ impl Hangar {
     }
 }
 
-/// A dialog row with its label on the left, for short forms like the task dialog.
-fn beside(label: &'static str, control: impl IntoElement) -> Div {
+/// A dialog in the shared frame, built with `Dialog::new(title, submit)` and its setters.
+pub struct Dialog {
+    pub title: SharedString,
+    /// One line under the title saying what the dialog does.
+    pub description: Option<SharedString>,
+    pub width: f32,
+    pub body: Option<AnyElement>,
+    /// Draws the body edge to edge, for a diff.
+    pub flush: bool,
+    /// The primary action and its tone; None for a dialog with only Cancel.
+    pub submit: Option<(SharedString, Tone)>,
+    /// A secondary action on the footer's left, such as Remove.
+    pub aside: Option<Stateful<Div>>,
+}
+
+impl Dialog {
+    pub fn new(title: impl Into<SharedString>, submit: impl Into<SharedString>) -> Dialog {
+        Dialog {
+            title: title.into(),
+            description: None,
+            width: DEFAULT,
+            body: None,
+            flush: false,
+            submit: Some((submit.into(), Tone::Primary)),
+            aside: None,
+        }
+    }
+
+    pub fn describe(self, text: impl Into<SharedString>) -> Dialog {
+        Dialog { description: Some(text.into()), ..self }
+    }
+
+    pub fn width(self, width: f32) -> Dialog {
+        Dialog { width, ..self }
+    }
+
+    pub fn body(self, body: impl IntoElement) -> Dialog {
+        Dialog { body: Some(body.into_any_element()), ..self }
+    }
+}
+
+/// A heading over a group of rows in a dialog, with a faint count or note on its right.
+pub fn section(label: &'static str, note: Option<String>) -> Div {
     div()
         .flex()
-        .items_start()
-        .gap(px(12.))
-        .child(meta(label).font_weight(FontWeight::MEDIUM).w(px(56.)).flex_shrink_0().pt(px(8.)))
-        .child(div().flex_1().min_w_0().child(control))
+        .items_center()
+        .h(px(16.))
+        .mt(px(4.))
+        .mb(px(2.))
+        .child(meta(label).font_weight(FontWeight::MEDIUM).flex_1())
+        .children(note.map(time))
+}
+
+/// A row to tick or pick in a dialog's list: a `link_row` whose content lines up with the labels.
+pub fn choice_row(id: impl Into<ElementId>) -> Stateful<Div> {
+    link_row(id).mx(px(-12.))
+}
+
+/// A dialog button with its shortcut as keycaps after the label, tinted to sit on `primary`'s
+/// light fill.
+fn with_keys(button: Stateful<Div>, combo: &str, primary: bool) -> Stateful<Div> {
+    let caps = combo.split_whitespace().map(|key| {
+        let cap = kbd(key.to_string());
+        if primary {
+            cap.bg(rgb(alpha(c().frame, 0.08)))
+                .border_color(rgb(alpha(c().frame, 0.14)))
+                .text_color(rgb(alpha(c().frame, 0.6)))
+        } else {
+            cap
+        }
+    });
+    button.pr(px(5.)).child(div().flex().gap(px(3.)).ml(px(2.)).children(caps))
 }
 
 /// The key secret field's status: a dashed ring while Roblox checks it, a green check once it
@@ -1680,19 +1966,26 @@ pub fn folder_row(folder: Option<&PathBuf>, target: FolderFor, empty: &'static s
         FolderFor::Import => "pick-import-folder",
         FolderFor::Game => "pick-game-folder",
     };
-    div()
+    let well = div()
         .flex()
-        .items_center()
-        .gap(px(10.))
+        .flex_1()
         .min_w_0()
+        .items_center()
+        .h(px(32.))
+        .px(px(10.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(c().border_2))
+        .bg(rgba(c().well))
         .child(match folder {
-            Some(folder) => mono(folder.display().to_string()).flex_1().min_w_0().truncate(),
-            None => muted(empty).flex_1(),
-        })
-        .child(
-            tab_stop(button(id, "Choose", Tone::Secondary, Some("folder")))
-                .on_click(cx.listener(move |this, _, window, cx| this.pick_folder(target, window, cx))),
-        )
+            Some(folder) => mono(folder.display().to_string()).text_color(rgb(c().text)).min_w_0().truncate(),
+            None => div().text_color(rgb(c().faint)).child(empty),
+        });
+    div().flex().items_center().gap(px(8.)).min_w_0().child(well).child(
+        tab_stop(button(id, "Choose", Tone::Secondary, Some("folder")))
+            .h(px(32.))
+            .on_click(cx.listener(move |this, _, window, cx| this.pick_folder(target, window, cx))),
+    )
 }
 
 /// A Studio's place name without a place file's extension.
@@ -1711,8 +2004,7 @@ fn found_places(form: &WorkspaceForm, cx: &mut Context<Hangar>) -> Div {
             .or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_default();
         let mode = found.mode.as_ref().map(|(mode, _)| mode.label()).unwrap_or(SyncMode::Hangar.label());
-        link_row(eid("found-place", i))
-            .mx(px(-12.))
+        choice_row(eid("found-place", i))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(Overlay::Workspace(form)) = &mut this.overlay
                     && let Some(found) = form.found.get_mut(i)
@@ -1729,7 +2021,7 @@ fn found_places(form: &WorkspaceForm, cx: &mut Context<Hangar>) -> Div {
 }
 
 /// The `?` cheat sheet: every shortcut, its keys as keycaps.
-fn shortcuts_sheet() -> Div {
+fn shortcuts_sheet(cx: &mut Context<Hangar>) -> Div {
     let rows = crate::view::shortcuts().into_iter().map(|(combo, label)| {
         div()
             .flex()
@@ -1740,14 +2032,17 @@ fn shortcuts_sheet() -> Div {
             .child(keycaps(combo))
     });
     div()
-        .pb(px(12.))
         .child(
             div()
                 .flex()
                 .items_center()
-                .px(px(20.))
-                .pt(px(20.))
-                .pb(px(8.))
+                .gap(px(8.))
+                .pl(px(20.))
+                .pr(px(12.))
+                .pt(px(16.))
+                .pb(px(14.))
+                .border_b_1()
+                .border_color(rgb(c().divider))
                 .child(
                     div()
                         .flex_1()
@@ -1757,7 +2052,11 @@ fn shortcuts_sheet() -> Div {
                         .text_color(rgb(c().title))
                         .child("Shortcuts"),
                 )
-                .child(kbd("Esc")),
+                .child(kbd("Esc"))
+                .child(
+                    icon_button("shortcuts-close", "x", "Close")
+                        .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
+                ),
         )
-        .children(rows)
+        .child(div().py(px(8.)).children(rows))
 }

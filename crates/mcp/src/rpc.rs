@@ -26,7 +26,8 @@ own run_luau, come back as file changes in your lane: read those files again bef
 the files disagree (sync status: diverged), Studio's edits are held until resolved; sync resolve settles them.
 - cloud reaches the game's live or test experience. Its rules may make an action wait for the user; while it \
 says waiting, call wait with its approval. Hangar holds the keys; never ask for one.
-- skill reads a skill by name. Read the ones that fit your task first.
+- skill reads a skill by name. Read the ones that fit your task first. A skill imported from GitHub names its \
+source and says when a newer version is there; only the user updates skills, in Hangar.
 - end when the task is done or you cannot finish it.";
 
 /// Reads requests until `input` closes, then ends the session. Tool calls run on their own threads

@@ -162,7 +162,13 @@ impl Handler for Fake {
         self.record("skill", Some(session), &call);
         let summary = skill();
         match call.name == summary.name {
-            true => Ok(Skill { name: summary.name, summary: summary.summary, body: "Use tabs.".into() }),
+            true => Ok(Skill {
+                name: summary.name,
+                summary: summary.summary,
+                body: "Use tabs.".into(),
+                source: None,
+                update: None,
+            }),
             false => Err(ControlError::new(format!("No skill named {}", call.name), 404)),
         }
     }

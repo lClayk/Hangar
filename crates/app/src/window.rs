@@ -54,6 +54,7 @@ icons![
     "minus",
     "x",
     "refresh",
+    "link",
     "status-alert",
     "chevron-right",
     "chevron-up",

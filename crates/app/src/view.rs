@@ -1,6 +1,6 @@
 //! The window: title bar with the account menu, the sidebar, and the main panel the pages draw in.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -13,11 +13,12 @@ use hangar_core::{
     Snapshot, Status, Studio, StudioTools, SyncState, Workspace, WorkspaceId, after_removal,
 };
 
-use crate::forms::{Overlay, SkillEditor};
+use crate::forms::{Field, Overlay, SkillEditor};
 use crate::ipc::{Link, ToHost, ToWindow};
 use crate::menu::{MenuKind, OpenMenu};
 use crate::motion::{Motion, SyncKey, diff};
 use crate::overview::{self, Filter, by_attention, finished};
+use crate::sources::SourceCheck;
 use crate::theme;
 use crate::theme::rgb;
 use crate::theme::*;
@@ -139,11 +140,21 @@ pub struct Hangar {
     pub overlay: Option<Overlay>,
     /// Counts overlays and menus opening, so each drops in once.
     pub overlay_seq: usize,
-    /// What is wrong with what the open form holds.
-    pub form_error: Option<&'static str>,
+    /// What is wrong with what the open form holds, and which field it is about.
+    pub form_error: Option<(Field, SharedString)>,
     /// Counts failed submits, so each one's problem fades in.
     pub form_error_seq: usize,
     pub skill_editor: Option<SkillEditor>,
+    /// Numbers Add from GitHub's requests to the host, so a late answer is ignored.
+    pub github_seq: u64,
+    /// What the last checks of linked skills found, by source URL.
+    pub skill_checks: HashMap<String, SourceCheck>,
+    /// A Check for updates is on its way.
+    pub checking: bool,
+    /// A GitHub token is saved in Credential Manager; the host says so.
+    pub github_token: bool,
+    /// Settings' field for a new GitHub token.
+    pub token_field: Entity<gpui_kit::component::input::InputState>,
     /// The open skill's pending write to its file, a short while after the last edit.
     pub skill_write: Option<Task<()>>,
     /// Signed out: the window shows only a way to sign back in.
@@ -220,6 +231,7 @@ impl Hangar {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.reload_skills(cx);
+                this.check_skills(false, cx);
             } else {
                 this.flush_skill();
             }
@@ -227,6 +239,9 @@ impl Hangar {
         theme::apply(&settings, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let token_field = cx.new(|cx| {
+            gpui_kit::component::input::InputState::new(window, cx).masked(true).placeholder("github_pat_...")
+        });
         let this = cx.weak_entity();
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
             if let Some(this) = this.upgrade() {
@@ -276,6 +291,11 @@ impl Hangar {
             form_error: None,
             form_error_seq: 0,
             skill_editor: None,
+            github_seq: 0,
+            skill_checks: HashMap::new(),
+            checking: false,
+            github_token: false,
+            token_field,
             signed_out: false,
             copied: None,
             copy_seq: 0,
@@ -375,6 +395,9 @@ impl Hangar {
         self.slid = None;
         self.copied = None;
         self.menu = None;
+        if matches!(page, Page::Skills | Page::Skill(_)) {
+            self.check_skills(false, cx);
+        }
         cx.notify();
     }
 
@@ -514,6 +537,13 @@ impl Hangar {
             ToWindow::Diff { id, result, path } => self.diff_answer(id, result, path, cx),
             ToWindow::SyncLog { id, lines } => self.sync_log_answer(id, lines, cx),
             ToWindow::KeyRechecked { key, result } => self.key_rechecked(key, result, cx),
+            ToWindow::SkillChecks { checks } => self.skill_checks_answer(checks, cx),
+            ToWindow::GithubOffered { id, result } => self.github_offered(id, result, cx),
+            ToWindow::GithubFetched { id, result } => self.github_fetched(id, result, window, cx),
+            ToWindow::GithubToken { set } => {
+                self.github_token = set;
+                cx.notify();
+            }
             ToWindow::Show { inbox } => {
                 window.activate_window();
                 if let Some(index) = inbox.and_then(|id| self.account.workspaces.iter().position(|w| w.id == id)) {

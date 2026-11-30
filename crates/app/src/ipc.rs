@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::hub::KeyCheck;
+use crate::sources::{Offered, SourceCheck};
+use hangar_core::skills::Remote;
 
 /// Window to host.
 #[derive(Debug, Serialize, Deserialize)]
@@ -43,6 +45,26 @@ pub enum ToHost {
     /// itself, so it never reaches the window.
     RecheckKey {
         key: String,
+    },
+    /// Check workspace `workspace`'s linked skills against GitHub: those not checked within the
+    /// hour, or all with `force`. The answer is `skill_checks`.
+    CheckSkills {
+        workspace: WorkspaceId,
+        force: bool,
+    },
+    /// The skill files a pasted GitHub link offers; the answer carries `id`.
+    GithubOffered {
+        id: u64,
+        url: String,
+    },
+    /// Fetch these GitHub files to import as skills; the answer carries `id`.
+    GithubFetch {
+        id: u64,
+        urls: Vec<String>,
+    },
+    /// Save the GitHub token in Credential Manager, or remove it with None. Never logged.
+    SetGithubToken {
+        token: Option<String>,
     },
     /// The window is closing: a show request from now on opens a new window instead of reaching
     /// this one while its process winds down.
@@ -80,6 +102,22 @@ pub enum ToWindow {
     SyncLog {
         id: u64,
         lines: Vec<String>,
+    },
+    /// What checking linked skills against GitHub found, one per source.
+    SkillChecks {
+        checks: Vec<SourceCheck>,
+    },
+    GithubOffered {
+        id: u64,
+        result: Result<Vec<Offered>, String>,
+    },
+    GithubFetched {
+        id: u64,
+        result: Result<Vec<Remote>, String>,
+    },
+    /// Whether a GitHub token is saved, when the window opens and after it changes.
+    GithubToken {
+        set: bool,
     },
 }
 

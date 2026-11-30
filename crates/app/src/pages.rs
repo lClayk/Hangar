@@ -2,14 +2,18 @@
 
 use std::time::SystemTime;
 
+use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{Action, Choice, Env, Key, Rule, Settings, Skill, SkillKind, ago, pick_key, pick_key_for, skills};
 
+use crate::agent::prop_row;
 use crate::appearance;
 use crate::forms::{Confirm, FolderFor, folder_row};
+use crate::imports::{SourceState, kind_label, short_source, source_repo};
+use crate::ipc::ToHost;
 use crate::menu::MenuKind;
-use crate::overview::rich;
+use crate::overview::{link, rich};
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
@@ -438,38 +442,56 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     let mut general = Vec::new();
     let mut roles = Vec::new();
     for (index, skill) in workspace.skills.iter().enumerate() {
+        let state = view.source_state(skill);
+        let update = matches!(state, Some(SourceState::Available { .. }));
         let row = link_row(eid("skill", index))
             .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Skill(index), cx)))
             .child(icon("book", 14., c().muted))
             .child(row_title(skill_name(skill)))
-            .child(meta(skill.summary.clone()).flex_1().min_w_0().truncate());
+            .child(meta(skill.summary.clone()).flex_1().min_w_0().truncate())
+            .when(update, |row| row.child(meta("Update available").text_color(rgb(c().yellow))))
+            .when(state.is_some(), |row| {
+                row.child(div().id(eid("skill-linked", index)).tooltip(tip("Linked to GitHub")).child(icon(
+                    "link",
+                    14.,
+                    c().faint,
+                )))
+            })
+            .children(kind_label(skill).map(tag));
         match &skill.kind {
             SkillKind::General => general.push(row.into_any_element()),
-            SkillKind::Role(role) => {
-                // A UI skill for the UI role needs no tag saying so.
-                let shown = match role.as_str() {
-                    "" => Some("No role".to_string()),
-                    role if role.eq_ignore_ascii_case(&skill.name) => None,
-                    role => Some(role.to_string()),
-                };
-                roles.push(row.children(shown.map(tag)).into_any_element());
-            }
+            SkillKind::Role(_) => roles.push(row.into_any_element()),
         }
     }
-    let top = top.child(div().flex_1()).child(
-        button("add-skill", "Add skill", Tone::Secondary, Some("plus")).on_click(cx.listener(|this, _, _, cx| {
-            let skills = &mut this.workspace_mut().skills;
-            skills.push(Skill {
-                file: String::new(),
-                name: String::new(),
-                summary: String::new(),
-                kind: SkillKind::General,
-                body: String::new(),
-            });
-            let index = skills.len() - 1;
-            this.go(Page::Skill(index), cx);
-        })),
-    );
+    let linked = workspace.skills.iter().any(|s| s.source.is_some());
+    let top = top
+        .child(div().flex_1())
+        .when(linked, |top| {
+            top.child(match view.checking {
+                true => button("check-skills", "Checking", Tone::Off, Some("refresh")),
+                false => button("check-skills", "Check for updates", Tone::Ghost, Some("refresh"))
+                    .on_click(cx.listener(|this, _, _, cx| this.check_skills(true, cx))),
+            })
+        })
+        .child(
+            button("github-skills", "Add from GitHub", Tone::Secondary, Some("link"))
+                .on_click(cx.listener(|this, _, window, cx| this.open_github(window, cx))),
+        )
+        .child(button("add-skill", "Add skill", Tone::Secondary, Some("plus")).on_click(cx.listener(
+            |this, _, _, cx| {
+                let skills = &mut this.workspace_mut().skills;
+                skills.push(Skill {
+                    file: String::new(),
+                    name: String::new(),
+                    summary: String::new(),
+                    kind: SkillKind::General,
+                    body: String::new(),
+                    source: None,
+                });
+                let index = skills.len() - 1;
+                this.go(Page::Skill(index), cx);
+            },
+        )));
     let (general_count, role_count) = (general.len(), roles.len());
     page(
         top,
@@ -491,51 +513,71 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     )
 }
 
-/// One skill, edited in place; every change saves as it is typed. Its instructions fill the page.
+/// One skill as a document beside its properties, like the agent page: the name as its title, the
+/// summary under it, and the instructions filling the page, every edit saved as it is typed. The
+/// panel says who gets it, where it came from, its file and who has it.
 fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
     let skill = &workspace.skills[index];
-    let general = skill.kind == SkillKind::General;
-    let file = workspace
-        .folder
-        .as_ref()
-        .filter(|_| !skill.file.is_empty())
-        .map(|folder| (folder.clone(), skills::dir(folder).join(format!("{}.md", skill.file))));
-    let save = view.skill_save.as_ref().map(|(save, seq)| {
-        let (text, color) = match save {
-            SkillSave::Pending => ("Saving".to_string(), c().faint),
-            SkillSave::Saved => ("Saved".to_string(), c().muted),
-            SkillSave::Failed(error) => (format!("Not saved: {error}"), c().red),
-        };
-        div()
-            .max_w(px(320.))
-            .mr(px(4.))
-            .truncate()
-            .text_size(TEXT_SM)
-            .text_color(rgb(color))
-            .child(text)
-            .with_animation(eid("skill-save", *seq), ease(140), |el, t| el.opacity(t))
-    });
+    let file = workspace.folder.as_ref().and_then(|folder| Some((folder.clone(), skills::path(folder, skill)?)));
     let open = |kind| button("open-skill", "Open file", kind, Some("file"));
     let open = match file.clone() {
         Some((_, path)) => open(Tone::Secondary).on_click(move |_, _, cx| cx.open_with_system(&path)),
         None => open(Tone::Off).tooltip(tip("The file is written once the skill has a name")),
     };
-    let top =
-        bar()
-            .child(icon("book", 16., c().muted))
-            .child(crumb("crumb-skills", "Skills").on_click(cx.listener(|this, _, _, cx| this.go(Page::Skills, cx))))
-            .child(crumb_sep())
-            .child(bar_title(skill_name(skill)))
-            .child(div().flex_1())
-            .children(save)
-            .child(open)
-            .child(button("delete-skill", "Delete", Tone::Danger, Some("trash")).on_click(
-                cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteSkill(index), window, cx)),
-            ));
+    let top = bar()
+        .child(icon("book", 16., c().muted))
+        .child(crumb("crumb-skills", "Skills").on_click(cx.listener(|this, _, _, cx| this.go(Page::Skills, cx))))
+        .child(crumb_sep())
+        .child(bar_title(skill_name(skill)))
+        .child(div().flex_1())
+        .child(open);
     let Some(editor) = &view.skill_editor else {
         return page(top, div());
     };
+    let doc = div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .pr(px(48.))
+        .pt(px(28.))
+        .pb(px(24.))
+        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(c().title)).child(
+            Input::new(&editor.name).appearance(false).px_0().h(px(36.)).text_size(px(24.)).line_height(px(32.)),
+        ))
+        .child(div().text_color(rgb(c().muted)).child(
+            Input::new(&editor.summary).appearance(false).px_0().h(px(26.)).text_size(px(14.)).line_height(px(22.)),
+        ))
+        .child(div().h(px(1.)).my(px(16.)).bg(rgb(c().divider)))
+        .child(
+            div().flex_1().min_h_0().mx(px(-10.)).child(
+                Textarea::new(&editor.body)
+                    .appearance(false)
+                    .h(relative(1.))
+                    .text_size(px(14.))
+                    .line_height(px(24.))
+                    .text_color(rgb(c().text)),
+            ),
+        );
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top)
+        .child(div().flex().flex_1().min_h_0().justify_center().pl(px(48.)).child(
+            div().flex().w_full().max_w(px(720. + 48. + 300.)).h_full().child(doc).child(skill_panel(view, index, cx)),
+        ))
+        .into_any_element()
+}
+
+/// The skill page's properties: who gets it, its GitHub source and update state, its file, size,
+/// who has it, whether it is saved, and Delete at the bottom.
+fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
+    let workspace = view.workspace();
+    let skill = &workspace.skills[index];
+    let general = skill.kind == SkillKind::General;
     let on = Some(usize::from(!general));
     let kind = segmented(
         "skill-kind",
@@ -548,27 +590,35 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
         on,
         view.slid("skill-kind"),
     );
-    // The game's roles, one click away under the Role field.
-    let role_now = match &skill.kind {
-        SkillKind::Role(role) => Some(role.as_str()),
-        SkillKind::General => None,
+    let role = match &skill.kind {
+        SkillKind::Role(role) if !role.is_empty() => Some(role.clone()),
+        _ => None,
     };
-    let chips: Vec<Stateful<Div>> = workspace
-        .roles()
-        .into_iter()
-        .enumerate()
-        .map(|(chip, role)| {
-            let on = role_now == Some(role.as_str());
-            button_sm(eid("role-chip", chip), role.clone(), Tone::Secondary)
-                .when(on, |d| d.bg(rgb(c().input)).border_color(rgb(c().border_2)).text_color(rgb(c().title)))
-                .on_click(cx.listener(move |this, _, window, cx| this.pick_role(index, role.clone(), window, cx)))
-        })
-        .collect();
-    // Its file, roughly what it costs an agent to read (four characters a token), and who has it.
-    let path = match &file {
-        Some((folder, path)) => path.strip_prefix(folder).unwrap_or(path).display().to_string(),
-        None => "Not saved yet".into(),
+    let picker = button_sm("skill-role-menu", role.clone().unwrap_or_else(|| "Pick a role".into()), Tone::Secondary)
+        .when(role.is_none(), |b| b.text_color(rgb(c().muted)))
+        .pr(px(6.))
+        .child(icon("chevron-down", 12., c().muted))
+        .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+            this.open_menu(MenuKind::SkillRole(index), e.position(), Anchor::TopLeft, cx)
+        }));
+
+    let file = workspace.folder.as_ref().and_then(|folder| Some((folder.clone(), skills::path(folder, skill)?)));
+    let path = match file {
+        Some((folder, path)) => {
+            let shown = path.strip_prefix(&folder).unwrap_or(&path).display().to_string();
+            link("skill-file", shown)
+                .font_family(MONO)
+                .text_size(TEXT_SM)
+                .font_weight(FontWeight::NORMAL)
+                .text_color(rgb(c().text))
+                .truncate()
+                .tooltip(tip("Open the file"))
+                .on_click(move |_, _, cx| cx.open_with_system(&path))
+                .into_any_element()
+        }
+        None => meta("Written once it has a name").text_color(rgb(c().faint)).into_any_element(),
     };
+    // Roughly what it costs an agent to read: four characters a token.
     let tokens = (skill.name.len() + skill.summary.len() + skill.body.len()).div_ceil(4);
     let users: Vec<(usize, String)> = workspace
         .agents
@@ -578,61 +628,139 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
         .map(|(agent, a)| (agent, a.title.clone()))
         .collect();
     let last = users.len().saturating_sub(1);
-    let footer = div()
+    let users = div()
         .flex()
         .flex_wrap()
-        .items_center()
-        .gap(px(6.))
-        .text_size(TEXT_SM)
-        .text_color(rgb(c().faint))
-        .child(mono(path))
-        .child("·")
-        .child(format!("~{tokens} tokens"))
-        .child("·")
-        .child(if users.is_empty() { "No agent has it yet" } else { "Used by" })
+        .gap_x(px(5.))
+        .when(users.is_empty(), |d| d.child(meta("No agent yet").text_color(rgb(c().faint))))
         .children(users.into_iter().enumerate().map(|(n, (agent, title))| {
-            div()
-                .id(eid("skill-user", agent))
-                .cursor_pointer()
-                .text_color(rgb(c().muted))
-                .hover(|s| s.text_color(rgb(c().title)))
+            link(eid("skill-user", agent), if n < last { format!("{title},") } else { title })
+                .text_color(rgb(c().text))
                 .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(agent), cx)))
-                .child(if n < last { format!("{title},") } else { title })
         }));
-    let editor_body = column()
-        .flex_1()
-        .min_h_0()
-        .gap(px(20.))
-        .child(
-            div()
-                .flex()
-                .gap(px(12.))
-                .child(labeled("Name", field(&editor.name)).w(px(240.)).flex_shrink_0())
-                .child(labeled("Summary", field(&editor.summary)).flex_1().min_w_0()),
-        )
+    let saved = match view.skill_save.as_ref() {
+        Some((SkillSave::Pending, seq)) => fade(meta("Saving").text_color(rgb(c().faint)), *seq),
+        Some((SkillSave::Saved, seq)) => fade(meta("Saved").text_color(rgb(c().muted)), *seq),
+        Some((SkillSave::Failed(error), seq)) => {
+            fade(meta(format!("Not saved: {error}")).text_color(rgb(c().red)).truncate(), *seq)
+        }
+        None if skill.file.is_empty() => meta("Not yet").text_color(rgb(c().faint)).into_any_element(),
+        None => meta("Saved").text_color(rgb(c().muted)).into_any_element(),
+    };
+
+    let props = div()
+        .flex()
+        .flex_col()
+        .child(prop_row("Given to", kind))
+        .when(!general, |d| d.child(prop_row("Role", picker)))
+        .children(source_props(view, skill, index, cx))
+        .child(div().h(px(1.)).my(px(10.)).bg(rgb(c().divider)))
+        .child(prop_row("File", path))
+        .child(prop_row(
+            "Size",
+            meta(format!("~{tokens} tokens")).text_color(rgb(c().text)).font_weight(FontWeight::NORMAL),
+        ))
         .child(
             div()
                 .flex()
                 .items_start()
-                .gap(px(12.))
-                .child(labeled("Given to", kind))
-                .when(!general, |d| d.child(labeled("Role", field(&editor.role)).flex_1())),
+                .gap(px(8.))
+                .py(px(6.))
+                .child(meta("Used by").w(px(72.)).flex_shrink_0().mt(px(1.)))
+                .child(div().flex_1().min_w_0().font_weight(FontWeight::MEDIUM).child(users)),
         )
-        .when(!general && !chips.is_empty(), |d| {
-            d.child(div().flex().flex_wrap().gap(px(6.)).mt(px(-10.)).children(chips))
+        .child(prop_row("Changes", saved));
+    div()
+        .w(px(300.))
+        .flex_shrink_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .border_l_1()
+        .border_color(rgb(c().border))
+        .pl(px(24.))
+        .pr(px(16.))
+        .pt(px(24.))
+        .pb(px(16.))
+        .child(props)
+        .child(div().flex_1())
+        .child(div().flex().mt(px(12.)).pt(px(16.)).border_t_1().border_color(rgb(c().divider)).child(
+            button("delete-skill", "Delete skill", Tone::Danger, Some("trash")).on_click(
+                cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteSkill(index), window, cx)),
+            ),
+        ))
+}
+
+/// `el` fading in once under `seq`.
+fn fade(el: Div, seq: usize) -> AnyElement {
+    el.with_animation(eid("skill-save", seq), ease(140), |el, t| el.opacity(t)).into_any_element()
+}
+
+/// The panel's source rows for a skill linked to GitHub: where it came from, and whether GitHub
+/// has a newer version, with Review, Check now and Unlink. None for a skill written here.
+fn source_props(view: &Hangar, skill: &Skill, index: usize, cx: &mut Context<Hangar>) -> Option<Div> {
+    let source = skill.source.as_ref()?;
+    let state = view.source_state(skill)?;
+    let url = source.url.clone();
+    let from = link("skill-source", source_repo(&source.url))
+        .min_w_0()
+        .text_color(rgb(c().text))
+        .truncate()
+        .tooltip(tip_text(short_source(&source.url)))
+        .on_click(move |_, _, cx| cx.open_url(&url));
+    let quiet = |text: String, color: u32| meta(text).text_color(rgb(color)).font_weight(FontWeight::NORMAL);
+    let status = match &state {
+        SourceState::Unchecked => quiet("Not checked yet".into(), c().faint).into_any_element(),
+        SourceState::Checking => quiet("Checking".into(), c().faint).into_any_element(),
+        SourceState::Current => quiet("Up to date".into(), c().muted).into_any_element(),
+        SourceState::Available { .. } => div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .gap(px(8.))
+            .child(quiet("Update available".into(), c().yellow).flex_1())
+            .child(
+                button_sm("review-update", "Review", Tone::Secondary)
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_skill_update(index, window, cx))),
+            )
+            .into_any_element(),
+        SourceState::Failed(error) => div()
+            .id("source-error")
+            .min_w_0()
+            .truncate()
+            .text_size(TEXT_SM)
+            .text_color(rgb(c().red))
+            .tooltip(tip_text(error.clone()))
+            .child(error.clone())
+            .into_any_element(),
+    };
+    let edited = skills::edited_since_sync(skill)
+        .then(|| div().pl(px(80.)).pb(px(4.)).child(quiet("Edited here since the last sync".into(), c().faint)));
+    let actions = div()
+        .flex()
+        .gap(px(6.))
+        .pl(px(80.))
+        .pt(px(4.))
+        .child(match view.checking {
+            true => button_sm("check-skill", "Checking", Tone::Off),
+            false => button_sm("check-skill", "Check now", Tone::Secondary)
+                .on_click(cx.listener(|this, _, _, cx| this.check_skills(true, cx))),
         })
         .child(
-            div()
-                .flex_1()
-                .min_h(px(320.))
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(meta("Instructions").font_weight(FontWeight::MEDIUM))
-                .child(div().flex_1().min_h_0().child(text_area(&editor.body, relative(1.)))),
-        )
-        .child(footer);
-    page(top, div().flex_1().min_h_0().flex().flex_col().px(px(72.)).pt(px(32.)).pb(px(24.)).child(editor_body))
+            button_sm("unlink-skill", "Unlink", Tone::Ghost)
+                .tooltip(tip("Stop tracking GitHub; the skill stays as it is"))
+                .on_click(cx.listener(move |this, _, _, cx| this.unlink_source(index, cx))),
+        );
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .child(div().h(px(1.)).my(px(10.)).bg(rgb(c().divider)))
+            .child(prop_row("Source", from))
+            .child(prop_row("Updates", status))
+            .children(edited)
+            .child(actions),
+    )
 }
 
 /// The game: its live and test experiences with the key that reaches each, its folder, and a way
@@ -820,6 +948,29 @@ pub fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     card(rows)
 }
 
+/// The GitHub token setting: Saved with Remove once one is saved, else a field to paste one.
+fn github_token(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
+    if view.github_token {
+        return div().flex().items_center().gap(px(10.)).child(meta("Saved")).child(
+            button_sm("github-token-remove", "Remove", Tone::Danger).on_click(cx.listener(|this, _, _, cx| {
+                this.link.send(&ToHost::SetGithubToken { token: None });
+                this.toast("GitHub token removed", cx);
+            })),
+        );
+    }
+    div().flex().items_center().gap(px(8.)).child(div().w(px(220.)).child(field(&view.token_field))).child(
+        button("github-token-save", "Save", Tone::Secondary, None).on_click(cx.listener(|this, _, window, cx| {
+            let token = this.token_field.read(cx).value().trim().to_string();
+            if token.is_empty() {
+                return;
+            }
+            this.token_field.update(cx, |state, cx| state.set_value("", window, cx));
+            this.link.send(&ToHost::SetGithubToken { token: Some(token) });
+            this.toast("GitHub token saved", cx);
+        })),
+    )
+}
+
 fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyElement {
     let s = &view.settings;
     // The top bar names the section, so each starts at its first group.
@@ -859,6 +1010,13 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                     "When nobody answers",
                     Some("An agent still waiting is denied after this long. One no agent waits on stays open."),
                     choice(view, "unanswered", s.unanswered, |s, v| s.unanswered = v, cx),
+                )
+                .into_any_element()]))
+                .child(h2("Skills"))
+                .child(card([setting(
+                    "GitHub token",
+                    Some("Optional. Reaches private repositories when importing and checking skills. Kept in Credential Manager."),
+                    github_token(view, cx),
                 )
                 .into_any_element()]));
         }

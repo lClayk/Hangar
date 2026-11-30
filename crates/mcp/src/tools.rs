@@ -214,7 +214,18 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<String, String>
         },
         "wait" => settled(session.call(&parse::<WaitApproval>(args)?)?),
         "skill" => match args.contains_key("name") {
-            true => Ok(session.call(&parse::<GetSkill>(args)?)?.body),
+            true => {
+                let skill = session.call(&parse::<GetSkill>(args)?)?;
+                // A skill from GitHub says so first; updating it is the user's call, in Hangar.
+                let note = match skill.update {
+                    Some(true) => " (a newer version is there; the user can update it in Hangar)",
+                    _ => "",
+                };
+                Ok(match skill.source {
+                    Some(source) => format!("Source: {source}{note}\n\n{}", skill.body),
+                    None => skill.body,
+                })
+            }
             false => reply(session, &ListSkills),
         },
         "end" => {

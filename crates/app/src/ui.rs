@@ -632,9 +632,38 @@ pub fn text_area(state: &Entity<TextareaState>, height: impl Into<DefiniteLength
     Textarea::new(state).h(height).bg(rgba(c().well)).text_size(TEXT_BASE).rounded(px(6.))
 }
 
-/// A label over a form control.
-pub fn labeled(label: &'static str, control: impl IntoElement) -> Div {
-    div().flex().flex_col().gap(px(6.)).child(meta(label).font_weight(FontWeight::MEDIUM)).child(control)
+/// What the line under a dialog field says.
+pub enum Note {
+    Empty,
+    /// Help, in faint.
+    Hint(SharedString),
+    /// What is wrong with the field, in red, fading in under the failed submit's number.
+    Problem(SharedString, usize),
+}
+
+/// A dialog field: its label, the control, then one 16px line for a hint or a problem. The line is
+/// there even when empty, so a problem appearing never moves the form.
+pub fn form_field(label: impl Into<SharedString>, control: impl IntoElement, note: Note) -> Div {
+    let line = div().mt(px(4.)).h(px(16.)).min_w_0().truncate().text_size(TEXT_SM).line_height(px(16.));
+    let line = match note {
+        Note::Empty => line.into_any_element(),
+        Note::Hint(text) => line.text_color(rgb(c().faint)).child(text).into_any_element(),
+        Note::Problem(text, seq) => line
+            .text_color(rgb(c().red))
+            .child(text)
+            .with_animation(ElementId::NamedInteger("field-problem".into(), seq as u64), ease(140), |el, t| {
+                el.opacity(t)
+            })
+            .into_any_element(),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .pb(px(4.))
+        .child(meta(label.into()).font_weight(FontWeight::MEDIUM).mb(px(6.)))
+        .child(control)
+        .child(line)
 }
 
 /// The soft, large shadow under floating panels: menus, dialogs, sheets, toasts.
@@ -653,6 +682,18 @@ pub fn float_shadow() -> Vec<BoxShadow> {
 /// menus and toasts round to 10.
 pub fn floating_surface(el: Div) -> Div {
     el.rounded(px(12.)).border_1().border_color(rgb(c().border_2)).bg(rgb(c().pop)).shadow(float_shadow())
+}
+
+/// The deeper shadow under dialogs and sheets, which sit over a dimmed window.
+pub fn dialog_shadow() -> Vec<BoxShadow> {
+    let shade = |alpha: f32, y: f32, blur: f32| BoxShadow {
+        color: hsla(0., 0., 0., alpha),
+        offset: point(px(0.), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(0.),
+        inset: false,
+    };
+    vec![shade(0.3, 2., 8.), shade(0.5, 24., 64.)]
 }
 
 /// A bordered card one shade lighter than the panel, radius 8, for tables and settings: rows are
