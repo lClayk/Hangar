@@ -9,7 +9,8 @@
 //! if let Some(patch) = tree.refresh(&changed) {         // None when nothing changed
 //!     send(patch.to_json());                            // the bridge's `sync` message
 //! }
-//! tree.sourcemap();  tree.hydrate();  tree.errors();  tree.owner(&id);
+//! tree.sourcemap(false);  tree.hydrate();  tree.errors();  tree.owner(&id);
+//! tree.build(Format::Rbxl)?;                            // what `rojo build` writes, without ids
 //!
 //! // Studio to files: write a Studio's changes where each instance's content lives.
 //! let done = tree.write_back(&changes, Some(&journal_dir), &|path| watcher.ignore_next_write(path));
@@ -148,6 +149,29 @@ pub struct FileError {
 /// Each id's position (child indexes from the root) and its parent.
 type Index = HashMap<Id, (Vec<u32>, Option<Id>)>;
 
+/// A file [`Tree::build`] writes: a binary or XML place, or a binary or XML model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Rbxl,
+    Rbxlx,
+    Rbxm,
+    Rbxmx,
+}
+
+impl Format {
+    /// The format a file's extension names.
+    pub fn of(path: &Path) -> Option<Format> {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        match extension.as_str() {
+            "rbxl" => Some(Format::Rbxl),
+            "rbxlx" => Some(Format::Rbxlx),
+            "rbxm" => Some(Format::Rbxm),
+            "rbxmx" => Some(Format::Rbxmx),
+            _ => None,
+        }
+    }
+}
+
 /// A loaded Rojo project and the instance tree it describes.
 pub struct Tree {
     project_file: PathBuf,
@@ -177,7 +201,7 @@ impl Tree {
             legacy: true,
             index: OnceLock::new(),
         };
-        let Some(root) = tree.build() else {
+        let Some(root) = tree.snapshot() else {
             let reason = tree
                 .vfs
                 .errors()
@@ -190,7 +214,7 @@ impl Tree {
         Ok(tree)
     }
 
-    fn build(&mut self) -> Option<Node> {
+    fn snapshot(&mut self) -> Option<Node> {
         self.vfs.begin();
         let mut builder = Builder::new(&mut self.vfs);
         let root = builder.build(&self.project_file);
@@ -273,7 +297,7 @@ impl Tree {
         if !relevant {
             return None;
         }
-        let new = self.build()?; // the root project failed to load: keep the last tree
+        let new = self.snapshot()?; // the root project failed to load: keep the last tree
         let mut patch = Patch::default();
         let mut errors = Vec::new();
         diff::diff(&self.root, &new, diff::ROOT_ID, &mut patch, &mut errors);
@@ -334,11 +358,38 @@ impl Tree {
         dom::model(&self.root, None, true)
     }
 
+    /// The project as a file, as `rojo build` writes it: a place (.rbxl, .rbxlx) of a project whose
+    /// root is a DataModel, or a model (.rbxm, .rbxmx) of any other. No `HangarId`s.
+    pub fn build(&self, format: Format) -> Result<Vec<u8>, String> {
+        let place = matches!(format, Format::Rbxl | Format::Rbxlx);
+        match (place, self.root.class == "DataModel") {
+            (true, false) => return Err(format!("{} is a model: build an .rbxm or .rbxmx", self.root.name)),
+            (false, true) => return Err(format!("{} is a place: build an .rbxl or .rbxlx", self.root.name)),
+            _ => {}
+        }
+        let mut builder = dom::DomBuilder::new(InstanceBuilder::new("DataModel"));
+        let root = builder.dom.root_ref();
+        let roots: Vec<_> = match place {
+            true => self.root.children.iter().map(|child| builder.insert(root, child, None, true)).collect(),
+            false => vec![builder.insert(root, &self.root, None, true)],
+        };
+        let dom = builder.resolve_refs();
+        match format {
+            Format::Rbxl | Format::Rbxm => dom::write(&dom, &roots),
+            Format::Rbxlx | Format::Rbxmx => {
+                let mut out = Vec::new();
+                rbx_xml::to_writer_default(&mut out, &dom, &roots).map_err(|e| format!("could not write: {e}"))?;
+                Ok(out)
+            }
+        }
+    }
+
     /// The tree in Rojo's sourcemap shape (`name`, `className`, `filePaths`, `children`) for
-    /// luau-lsp: scripts and what holds them, paths relative to the project folder.
-    pub fn sourcemap(&self) -> Value {
+    /// luau-lsp, paths relative to the project folder: scripts and what holds them, or with
+    /// `non_scripts` every instance, as `rojo sourcemap --include-non-scripts` writes.
+    pub fn sourcemap(&self, non_scripts: bool) -> Value {
         let base = self.project_file.parent().unwrap_or(Path::new(""));
-        dom::sourcemap(&self.root, base, true).unwrap_or(Value::Null)
+        dom::sourcemap(&self.root, base, true, non_scripts).unwrap_or(Value::Null)
     }
 
     /// The tree as `{ id, name, className, children }` (plus `ignoreUnknownInstances: true` where it

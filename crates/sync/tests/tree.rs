@@ -4,7 +4,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use hangar_sync::{ID_ATTRIBUTE, Patch, Tree};
+use hangar_sync::{Format, ID_ATTRIBUTE, Patch, Tree};
 use rbx_dom_weak::WeakDom;
 use rbx_dom_weak::types::Variant;
 use serde_json::Value;
@@ -275,7 +275,7 @@ fn script_sync_names_and_negated_ignores() {
 #[test]
 fn the_sourcemap_lists_scripts_with_their_files() {
     let tree = open(&common::fixture("place"));
-    let map = tree.sourcemap();
+    let map = tree.sourcemap(false);
     assert_eq!(map["className"], "DataModel");
     assert_eq!(map["filePaths"], serde_json::json!(["default.project.json"]));
     let find = |node: &Value, name: &str| -> Value {
@@ -288,6 +288,8 @@ fn the_sourcemap_lists_scripts_with_their_files() {
     );
     assert_eq!(find(&shared, "Greeting"), Value::Null, "non-scripts without scripts inside are left out");
     assert_eq!(find(&find(&map, "ReplicatedStorage"), "Config"), Value::Null);
+    let all = tree.sourcemap(true);
+    assert_ne!(find(&find(&find(&all, "ReplicatedStorage"), "Shared"), "Greeting"), Value::Null);
 }
 
 #[test]
@@ -302,6 +304,14 @@ fn place_files_carry_ids_and_server_storage_attributes() {
     let workspace = dom.root().children().iter().copied().find(|r| dom.get_by_ref(*r).unwrap().name == "Workspace");
     assert_eq!(attribute(&dom, workspace.unwrap(), ID_ATTRIBUTE), Some(Variant::String(id(&tree, "Workspace"))));
     assert!(tree.model_file().is_err());
+
+    // A build is what Rojo writes: the same instances, no ids, binary or XML by extension.
+    let built = common::read(&tree.build(Format::of(Path::new("out.RBXL")).unwrap()).unwrap());
+    assert_eq!(built.descendants().count(), dom.descendants().count() - 1, "all but the token's storage");
+    assert!(built.descendants().all(|i| attribute(&built, i.referent(), ID_ATTRIBUTE).is_none()));
+    let xml = tree.build(Format::Rbxlx).unwrap();
+    assert!(xml.starts_with(b"<roblox"), "{}", String::from_utf8_lossy(&xml[..40]));
+    assert!(tree.build(Format::Rbxm).is_err());
 }
 
 #[test]

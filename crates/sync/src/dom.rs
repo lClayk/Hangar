@@ -131,10 +131,11 @@ fn is_script(class: &str) -> bool {
     matches!(class, "Script" | "LocalScript" | "ModuleScript")
 }
 
-/// The tree in Rojo's sourcemap shape, with file paths relative to `base`. The root is always listed.
-pub(crate) fn sourcemap(node: &Node, base: &Path, root: bool) -> Option<Value> {
-    let children: Vec<Value> = node.children.iter().filter_map(|c| sourcemap(c, base, false)).collect();
-    if children.is_empty() && !is_script(&node.class) && !root {
+/// The tree in Rojo's sourcemap shape, with file paths relative to `base`: scripts and what holds
+/// them, or every instance with `all`. The root is always listed.
+pub(crate) fn sourcemap(node: &Node, base: &Path, root: bool, all: bool) -> Option<Value> {
+    let children: Vec<Value> = node.children.iter().filter_map(|c| sourcemap(c, base, false, all)).collect();
+    if children.is_empty() && !is_script(&node.class) && !root && !all {
         return None;
     }
     let mut map = serde_json::Map::new();
