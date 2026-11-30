@@ -1,6 +1,6 @@
 //! Installing Hangar's bridge, HangarBridge.rbxm: built in process from the Luau sources in
-//! bridge/ (MPL-2.0, see bridge/LICENSE), a Script with its Sync module. Also finds the sync tools
-//! (Rojo, Argon) a place may use; Rokit installs them, Hangar never bundles them.
+//! bridge/ (MPL-2.0, see bridge/LICENSE), a Script with its Sync module. The Hangar app and
+//! hangar-sync install the same plugin.
 
 use std::path::{Path, PathBuf};
 
@@ -24,37 +24,22 @@ pub struct BridgeBuild {
     pub size: u64,
 }
 
-/// Studio's local plugins folder: %LOCALAPPDATA%\Roblox\Plugins, or HANGAR_PLUGINS_DIR when set
-/// (to try an install somewhere else). Only for the host to pass to `install_bridge`; tests never
-/// use it.
-pub fn plugins_dir() -> PathBuf {
+/// Studio's local plugins folder: %LOCALAPPDATA%\Roblox\Plugins on Windows, ~/Documents/Roblox/Plugins
+/// on macOS, or HANGAR_PLUGINS_DIR when set (to install somewhere else). None where Studio does not
+/// run. Only for hosts to pass to `install_bridge`; tests never use it.
+pub fn plugins_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("HANGAR_PLUGINS_DIR").filter(|dir| !dir.is_empty()) {
-        return PathBuf::from(dir);
+        return Some(PathBuf::from(dir));
     }
-    let home = std::env::home_dir().unwrap_or_default();
+    let home = std::env::home_dir()?;
+    if cfg!(target_os = "macos") {
+        return Some(home.join("Documents").join("Roblox").join("Plugins"));
+    }
+    if !cfg!(windows) {
+        return None;
+    }
     let local = std::env::var_os("LOCALAPPDATA").map_or_else(|| home.join("AppData").join("Local"), PathBuf::from);
-    local.join("Roblox").join("Plugins")
-}
-
-/// A tool by its executable name ("rojo"): Rokit's bin first (it may be newer than this process's
-/// PATH), then PATH.
-pub fn find_tool(executable: &str) -> Option<PathBuf> {
-    let file = format!("{executable}{}", std::env::consts::EXE_SUFFIX);
-    let rokit = std::env::home_dir().map(|home| home.join(".rokit").join("bin").join(&file));
-    if let Some(candidate) = rokit.filter(|candidate| candidate.is_file()) {
-        return Some(candidate);
-    }
-    let path = std::env::var_os("PATH")?;
-    let extensions: Vec<String> = match cfg!(windows) {
-        true => {
-            let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-            pathext.split(';').filter(|ext| !ext.is_empty()).map(str::to_ascii_lowercase).collect()
-        }
-        false => vec![String::new()],
-    };
-    std::env::split_paths(&path)
-        .flat_map(|folder| extensions.iter().map(move |ext| folder.join(format!("{executable}{ext}"))))
-        .find(|candidate| candidate.is_file())
+    Some(local.join("Roblox").join("Plugins"))
 }
 
 /// The bridge plugin: the HangarBridge Script with its Sync ModuleScript.
@@ -70,7 +55,7 @@ pub fn installed_bridge(plugins: &Path, data_dir: &Path) -> Option<BridgeBuild> 
 }
 
 /// Build the bridge plugin and write it to `plugins` as BRIDGE_PLUGIN. Nothing else in `plugins` is
-/// touched, so Rojo Manager's plugin stays.
+/// touched, so Rojo's and Rojo Manager's plugins stay.
 pub fn install_bridge(plugins: &Path, data_dir: &Path) -> Result<String, String> {
     std::fs::create_dir_all(plugins).map_err(|e| format!("Could not make {}: {e}", plugins.display()))?;
     let plugin = bridge_plugin();

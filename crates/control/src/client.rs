@@ -1,4 +1,4 @@
-//! HangarMCP's side: blocking typed calls to the running host.
+//! The agent side: blocking typed calls to a running host.
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::protocol::{Call, SessionId};
-use crate::{ControlError, control_path};
+use crate::{ControlError, bridge_control_path, control_path};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -50,6 +50,19 @@ impl Client {
 
     pub fn new(path: PathBuf) -> Client {
         Client { path: Some(path) }
+    }
+
+    /// The client for whichever host owns Studio's bridge port `port`: hangar-sync serve's
+    /// control file, else the app's when it owns that port. None when no control file names it;
+    /// one left by a host that crashed answers `NotRunning`.
+    pub fn for_bridge(port: u16) -> Option<Client> {
+        let own = bridge_control_path(port)?;
+        if own.is_file() {
+            return Some(Client::new(own));
+        }
+        let app = control_path()?;
+        let info: Value = serde_json::from_slice(&std::fs::read(&app).ok()?).ok()?;
+        (info.get("bridge").and_then(Value::as_u64) == Some(u64::from(port))).then(|| Client::new(app))
     }
 
     /// Sends `call` for `session` (None only for `register`) and waits up to `C::TIMEOUT`.

@@ -1,0 +1,1916 @@
+//! The server: Hangar Sync for targets (a project folder each), and the bridges reporting from the
+//! Studios that sync them. Every method can be called from any thread; changes reach the host
+//! through `Host::emit`, never while a lock is held.
+//!
+//! A target that syncs holds a `hangar_sync::Tree` and a watcher, and sends each change as a patch
+//! to every Studio of the target through the bridge's poll (see docs/sync.md). With two-way sync on
+//! (the default), edits made in its Studios come back through POST /changes and are written to the
+//! files (`studio_changes`), journaled in the data folder. A target without a project file never
+//! syncs: its Studios still run Luau, playtests and Output.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+pub use hangar_core::{Divergence, DivergenceKind, Keep};
+use hangar_core::{OpenStudio, Selected, StudioSync, SyncState, SyncStatus};
+use hangar_sync::{Change, FileAction, FileError, ImportRoot, Patch, Tree, Watcher, WriteBack};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::bridge::{self, BridgePort, Changes, Context, Diverged, Level, OutputBatch, Poll, Reported, Selection};
+use crate::link::Link;
+
+/// Log lines kept per target, and shown in its status.
+const LOG_CAP: usize = 2000;
+const LOG_SHOWN: usize = 4;
+/// Output lines kept per target, and characters kept per line.
+const OUTPUT_CAP: usize = 2000;
+const OUTPUT_TEXT: usize = 2000;
+/// A bridge polls every few seconds; one silent this long has unloaded with its Studio.
+pub const BRIDGE_TTL: Duration = Duration::from_secs(15);
+/// How long a bridge's poll waits for a command or a sync before the bridge reports again.
+const BRIDGE_HOLD: Duration = Duration::from_secs(5);
+/// How long agent Luau may run in Studio.
+const LUAU_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long other bridge commands may take.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a new playtest's server has to report; a multiplayer one starts a Studio of its own.
+const PLAYTEST_TIMEOUT: Duration = Duration::from_secs(75);
+/// The longest unpublished place name kept from a bridge; Hangar's place files are much shorter.
+pub const MAX_PLACE_NAME: usize = 255;
+/// The most selected instances kept from a bridge.
+const MAX_SELECTED: usize = 50;
+/// Patches kept per target for Studios catching up; one further behind matches the tree again.
+const PATCHES_KEPT: usize = 256;
+/// How long the sync barrier waits for every Studio to apply the latest change.
+pub const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a file just written has to reach the watcher before the barrier flushes it. The OS
+/// reports a write within milliseconds; this covers a write that finished right before the call.
+const SETTLE: Duration = Duration::from_millis(30);
+/// The first bridge version that applies Hangar sync.
+pub const SYNC_BRIDGE: u32 = 4;
+/// The first bridge version that sends Studio's edits back (two-way sync).
+pub const WRITEBACK_BRIDGE: u32 = 5;
+/// The first bridge version that syncs into a playtest's server, imports, selects and renders.
+pub const PLAYTEST_BRIDGE: u32 = 6;
+/// The first bridge version with the connect widget: after a hydrate that finds Studio and the
+/// files apart, its Studio waits for the user to pick a side before anything syncs.
+pub const CHOOSE_BRIDGE: u32 = 7;
+/// How long an export or a render may take in Studio.
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A place, or one of its lanes. Place names must be unique across workspaces.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TargetId {
+    pub place: String,
+    pub lane: Option<String>,
+}
+
+impl TargetId {
+    pub fn place(place: &str) -> TargetId {
+        TargetId { place: place.into(), lane: None }
+    }
+
+    pub fn lane(place: &str, lane: &str) -> TargetId {
+        TargetId { place: place.into(), lane: Some(lane.into()) }
+    }
+}
+
+impl fmt::Display for TargetId {
+    /// "Lobby", or "Lobby/fix-door" for a lane.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.lane {
+            Some(lane) => write!(f, "{}/{lane}", self.place),
+            None => f.write_str(&self.place),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Playtest {
+    /// A solo playtest with a player (Play).
+    Play,
+    /// The server only, no player (Run).
+    Run,
+    /// A local server and this many clients, each a Studio process of its own (1 to 8).
+    Multiplayer(u8),
+}
+
+/// What the server knows of one target. The app adds its sync mode, Studio window and tool server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    /// The Rojo project folder.
+    pub folder: PathBuf,
+    /// Its Hangar sync, with each Studio and the revision it applied; Off while it does not sync.
+    pub sync: SyncStatus,
+    pub playtest: Option<Playtest>,
+    /// The version of the bridge loaded in its Studio, once it reports.
+    pub bridge: Option<u32>,
+    /// Two-way sync: edits made in its Studio are written to its files. On by default.
+    pub writeback: bool,
+    /// Protected: file changes never reach its Studio (a live place); Studio's edits still come
+    /// back. Divergences there can only keep Studio.
+    pub protected: bool,
+    /// File changes also reach the server of a playtest running in its Studio.
+    pub playtest_sync: bool,
+    /// The bridge of its Edit-mode Studio that syncs (not locked out in Team Create), if one reports.
+    pub edit_bridge: Option<u64>,
+}
+
+/// What the server wrote for one batch of edits made in a Studio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StudioWrite {
+    /// One line per file, relative to the target's folder: "wrote src/shared/Util.luau",
+    /// "created src/shared/Ui/Hud.client.luau", "deleted ...", "moved a to b".
+    pub files: Vec<String>,
+    /// Changes not written, with why: "Workspace/Baseplate: it is declared in
+    /// default.project.json; change it there".
+    pub skipped: Vec<String>,
+}
+
+/// One line of a target's sync log, numbered within the target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LogLine {
+    pub seq: u64,
+    pub text: String,
+}
+
+/// One line of Studio's Output, numbered across all targets so a reader can ask for newer ones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutputLine {
+    pub seq: u64,
+    /// When the server received it.
+    pub at: SystemTime,
+    pub level: Level,
+    pub context: Context,
+    pub text: String,
+}
+
+/// The newest Output lines a reader asked for, oldest first, and the `since` for its next read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutputPage {
+    pub lines: Vec<OutputLine>,
+    pub next: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Something in this target's `status` changed.
+    Changed(TargetId),
+    Log {
+        target: TargetId,
+        line: LogLine,
+        /// Set on the first line logged for a batch of edits made in a Studio: what was written
+        /// and what was not.
+        wrote: Option<StudioWrite>,
+    },
+    Output {
+        target: TargetId,
+        line: OutputLine,
+    },
+    /// An Edit-mode Studio started or stopped reporting for a target; `place` is its place's name.
+    Studio {
+        target: TargetId,
+        place: String,
+        connected: bool,
+    },
+    /// A short message for the user, such as a crashed server or an idle Studio closed.
+    Notice(String),
+}
+
+/// A bridge port connection: the client's port and the server's.
+pub type Connection = (u16, u16);
+
+/// Where a bridge's poll belongs, as the host decides it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Route {
+    pub target: Option<TargetId>,
+    /// Its Studio process, when the host knows it.
+    pub pid: Option<u32>,
+    /// The host opened this Studio on the place file `build_for_studio` made, so a new bridge here
+    /// starts at that file's revision instead of matching the tree.
+    pub opened: bool,
+}
+
+/// What embeds the server: the Hangar app, or hangar-sync serve. Its methods are called outside the
+/// server's lock, so they may call back into the server.
+pub trait Host: Send + Sync + 'static {
+    /// Shown in the bridge's widget: "Hangar", or "hangar-sync 0.1.0".
+    fn name(&self) -> String;
+    /// How the widget names a target.
+    fn label(&self, target: &TargetId) -> String {
+        target.to_string()
+    }
+    fn emit(&self, event: Event);
+    /// The target a bridge's poll comes from. Called for every poll.
+    fn route(&self, bridge: u64, poll: &Poll, connection: Option<Connection>) -> Route;
+    /// The target a batch of Output belongs to.
+    fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Option<TargetId>;
+    /// Whether a bridge's token is one this host put in a place file it opened (once each).
+    fn activate(&self, _token: &str) -> bool {
+        false
+    }
+    /// Whether a playtest asking runs in a hidden Studio, so its client keeps the cursor free.
+    fn keep_cursor(&self, _connection: Option<Connection>) -> bool {
+        false
+    }
+}
+
+/// Hangar sync for one target: its tree and the watcher that refreshes it. The tree has a lock of
+/// its own, so a refresh or a place file build never holds up the server. Never take it while
+/// holding the server's lock: the watcher's thread takes the server's lock after the tree's.
+struct HangarSync {
+    tree: Mutex<Tree>,
+    /// Set right after the tree is in place; changes before that still refresh the tree.
+    watcher: OnceLock<Watcher>,
+    /// sourcemap.json beside the project file, and what was last written there.
+    sourcemap: (PathBuf, Mutex<String>),
+}
+
+impl HangarSync {
+    fn tree(&self) -> MutexGuard<'_, Tree> {
+        self.tree.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Write the sourcemap when it changed. Its own write never reaches the tree.
+    fn write_sourcemap(&self, map: &Value) -> Result<(), String> {
+        let text = map.to_string();
+        let mut last = self.sourcemap.1.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *last == text {
+            return Ok(());
+        }
+        if let Some(watcher) = self.watcher.get() {
+            watcher.ignore_next_write(&self.sourcemap.0);
+        }
+        std::fs::write(&self.sourcemap.0, &text).map_err(|e| format!("Could not write sourcemap.json: {e}"))?;
+        *last = text;
+        Ok(())
+    }
+}
+
+struct Target {
+    folder: PathBuf,
+    /// None: a Studio-only target, which never syncs.
+    project_file: Option<String>,
+    /// While it syncs.
+    hangar: Option<Arc<HangarSync>>,
+    /// The tree's revision, the patches that led to it (newest last), and the files it could not
+    /// load.
+    revision: u64,
+    patches: VecDeque<Queued>,
+    file_errors: Vec<String>,
+    /// Two-way sync: write edits made in its Studios to its files.
+    writeback: bool,
+    /// Never send file changes to its Studios (see `Status::protected`).
+    protected: bool,
+    /// Send file changes to the server of a playtest in its Studio too.
+    playtest_sync: bool,
+    /// The revision of the place file built for the Studio the host is opening; that Studio's first
+    /// poll takes it, so it starts at that revision without a hydrate.
+    fresh: Option<u64>,
+    logs: VecDeque<LogLine>,
+    log_seq: u64,
+    output: VecDeque<OutputLine>,
+}
+
+impl Target {
+    fn new(folder: PathBuf, project_file: Option<String>) -> Target {
+        Target {
+            folder,
+            project_file,
+            hangar: None,
+            revision: 0,
+            patches: VecDeque::new(),
+            file_errors: Vec::new(),
+            writeback: true,
+            protected: false,
+            playtest_sync: false,
+            fresh: None,
+            logs: VecDeque::new(),
+            log_seq: 0,
+            output: VecDeque::new(),
+        }
+    }
+}
+
+/// One revision of a target's tree, kept for Studios catching up.
+struct Queued {
+    revision: u64,
+    /// The bridge's `sync` message.
+    patch: Value,
+    /// The bridge whose Studio made this change (writeback): it already has it.
+    origin: Option<u64>,
+    /// Ids it updated or removed: a Studio's edit to one of them, made before it applied this,
+    /// loses to the file.
+    touched: HashSet<String>,
+}
+
+impl Queued {
+    fn new(patch: &Patch, origin: Option<u64>) -> Queued {
+        let touched = patch.updated.iter().map(|u| u.id.clone()).chain(patch.removed.iter().cloned()).collect();
+        Queued { revision: patch.revision, patch: patch.to_json(), origin, touched }
+    }
+
+    /// The `sync` message for `bridge`: the patch, or for the Studio that made it, only its revision.
+    fn for_bridge(&self, bridge: u64) -> Value {
+        match self.origin == Some(bridge) {
+            true => json!({ "revision": self.revision, "removed": [], "added": [], "updated": [] }),
+            false => self.patch.clone(),
+        }
+    }
+}
+
+/// What a bridge last said.
+struct Bridge {
+    context: Context,
+    status: Reported,
+    seen: Instant,
+    /// Its Studio process, as the host found it.
+    pid: Option<u32>,
+    target: Option<TargetId>,
+    sync: Applied,
+    /// Where its last hydrate found Studio and files apart, until resolved.
+    diverged: Vec<Divergence>,
+    /// Its place: PlaceId, GameId, and name (a place file's for an unpublished place).
+    place: (u64, u64, String),
+    /// Team Create: the user whose Studio holds the sync lock, when it is not this one.
+    locked_by: Option<String>,
+    /// What is selected in its Studio, as last reported.
+    selection: Vec<Selected>,
+}
+
+impl Bridge {
+    /// Whether it applies Hangar sync: an Edit-mode bridge new enough, not locked out by another
+    /// Studio in Team Create.
+    fn syncs(&self) -> bool {
+        self.context == Context::Edit
+            && self.status.bridge.is_some_and(|v| v >= SYNC_BRIDGE)
+            && self.locked_by.is_none()
+    }
+
+    /// Whether it takes file changes for `target`: an Edit-mode bridge that syncs, or a playtest
+    /// server's new enough bridge when the target has playtest sync on.
+    fn takes_sync(&self, target: &Target) -> bool {
+        self.syncs()
+            || (self.context == Context::Server
+                && target.playtest_sync
+                && self.status.bridge.is_some_and(|v| v >= PLAYTEST_BRIDGE))
+    }
+
+    /// Whether it sends its Studio's edits back: an Edit-mode bridge new enough.
+    fn writes(&self) -> bool {
+        self.syncs() && self.status.bridge.is_some_and(|v| v >= WRITEBACK_BRIDGE)
+    }
+
+    /// What the host shows of it.
+    #[allow(clippy::type_complexity)]
+    fn shown(&self) -> (&Reported, Option<&TargetId>, &Applied, &[Divergence], &Option<String>) {
+        (&self.status, self.target.as_ref(), &self.sync, &self.diverged, &self.locked_by)
+    }
+
+    /// The `Event::Studio` this bridge connecting or leaving makes: Edit-mode bridges of a target.
+    fn studio_event(&self, connected: bool) -> Option<Event> {
+        let target = self.target.clone().filter(|_| self.context == Context::Edit)?;
+        let (place_id, _, name) = &self.place;
+        let place = if name.is_empty() { format!("place {place_id}") } else { name.clone() };
+        Some(Event::Studio { target, place, connected })
+    }
+}
+
+/// Where Hangar sync stands in one Studio.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Applied {
+    /// The revision its map and instances are at: the last it reported, or where a place file or a
+    /// hydrate put it. None: unknown, so the next poll sends a hydrate.
+    at: Option<u64>,
+    /// The revision of the last patch handed to it.
+    sent: Option<u64>,
+    /// The revision it failed to apply and why, until it applies a later one.
+    error: Option<(u64, String)>,
+    /// Whether it has the ids whose Studio-only children Studio owns: from its hydrate, or sent
+    /// once to a Studio that opened the host's place file (bridge 5).
+    owned_sent: bool,
+    /// Its hydrate found Studio and the files apart, and it waits for the user to pick a side in its
+    /// widget (bridge 7): nothing is sent or written until then.
+    choosing: bool,
+}
+
+#[derive(Default)]
+struct State {
+    targets: BTreeMap<TargetId, Target>,
+    /// Each bridge's last poll, by the random id it picked when it loaded.
+    bridges: HashMap<u64, Bridge>,
+    output_seq: u64,
+    bridge_port: Option<BridgePort>,
+    closing: bool,
+    /// What a bridge last posted to /upload (an export, a render), until taken.
+    uploads: HashMap<u64, Value>,
+}
+
+impl State {
+    /// The live bridges of a target in `context`, the most recent first.
+    fn bridges_of(&self, id: &TargetId, context: Context, link: &Link) -> Vec<(u64, &Bridge)> {
+        let mut found: Vec<(u64, &Bridge)> = self
+            .bridges
+            .iter()
+            .filter(|(bridge, b)| live(**bridge, b, link) && b.context == context && b.target.as_ref() == Some(id))
+            .map(|(bridge, b)| (*bridge, b))
+            .collect();
+        found.sort_by_key(|(_, b)| std::cmp::Reverse(b.seen));
+        found
+    }
+
+    /// The live bridge in a target's Studio, in `context`.
+    fn bridge(&self, id: &TargetId, context: Context, link: &Link) -> Option<(u64, &Bridge)> {
+        self.bridges_of(id, context, link).into_iter().next()
+    }
+
+    fn status(&self, id: &TargetId, link: &Link, journal: Option<PathBuf>) -> Option<Status> {
+        let target = self.targets.get(id)?;
+        let all = self.bridges_of(id, Context::Edit, link);
+        let locked_by = all.iter().find_map(|(_, b)| b.locked_by.clone());
+        let selection = all.first().map(|(_, b)| b.selection.clone()).unwrap_or_default();
+        // A Studio locked out in Team Create does not sync, so it is not one of the target's.
+        let edits: Vec<(u64, &Bridge)> = all.iter().copied().filter(|(_, b)| b.locked_by.is_none()).collect();
+        let studios: Vec<StudioSync> = match target.hangar {
+            Some(_) => edits.iter().map(|(_, b)| studio_sync(b, target.revision)).collect(),
+            None => Vec::new(),
+        };
+        let problem = studios.iter().find_map(|s| s.problem.clone());
+        let hangar = target.hangar.is_some();
+        let state = match hangar {
+            false => SyncState::Off,
+            true if problem.is_some() => SyncState::Error,
+            true if !studios.is_empty() && studios.iter().all(|s| s.applied == Some(target.revision)) => {
+                SyncState::Connected
+            }
+            true => SyncState::Serving,
+        };
+        let shown = target.logs.len().saturating_sub(LOG_SHOWN);
+        let reported = edits.first().or(all.first()).map(|(_, b)| &b.status);
+        let diverged = edits.iter().flat_map(|(_, b)| b.diverged.iter().cloned()).collect();
+        let one_way = hangar && target.writeback && edits.iter().any(|(_, b)| b.syncs() && !b.writes());
+        Some(Status {
+            folder: target.folder.clone(),
+            sync: SyncStatus {
+                state,
+                port: None,
+                revision: target.revision,
+                problem: problem.map(|problem| format!("Studio {problem}")),
+                errors: target.file_errors.clone(),
+                log: target.logs.iter().skip(shown).map(|line| line.text.clone()).collect(),
+                one_way,
+                diverged,
+                journal: journal.filter(|_| hangar),
+                locked_by,
+                selection,
+                studios,
+            },
+            playtest: match reported.and_then(|r| r.playtest.as_deref()) {
+                Some("play") => Some(Playtest::Play),
+                Some("run") => Some(Playtest::Run),
+                Some("multi") => {
+                    let players = reported.and_then(|r| r.players).unwrap_or(0);
+                    Some(Playtest::Multiplayer(players.min(u64::from(u8::MAX)) as u8))
+                }
+                _ => None,
+            },
+            bridge: reported.and_then(|r| r.bridge),
+            writeback: target.writeback,
+            protected: target.protected,
+            playtest_sync: target.playtest_sync,
+            edit_bridge: edits.first().map(|(bridge, _)| *bridge),
+        })
+    }
+
+    fn target(&mut self, id: &TargetId) -> Result<&mut Target, String> {
+        self.targets.get_mut(id).ok_or_else(|| missing(id))
+    }
+
+    /// The bridges that take the target's file changes: its Studios', and with playtest sync on,
+    /// its playtest's server.
+    fn syncing_bridges(&self, id: &TargetId, link: &Link) -> Vec<u64> {
+        let Some(target) = self.targets.get(id) else { return Vec::new() };
+        let taking = |(bridge, b): (&u64, &Bridge)| {
+            (live(*bridge, b, link) && b.target.as_ref() == Some(id) && b.takes_sync(target)).then_some(*bridge)
+        };
+        self.bridges.iter().filter_map(taking).collect()
+    }
+}
+
+/// One Studio's Hangar sync, as the host and agents see it.
+fn studio_sync(bridge: &Bridge, revision: u64) -> StudioSync {
+    let problem = match (bridge.status.bridge, &bridge.sync.error) {
+        (Some(version), _) if version < SYNC_BRIDGE => Some(format!(
+            "runs Hangar bridge {version}, which cannot sync files. Update the bridge, then reopen the Studio."
+        )),
+        (None, _) => Some("runs an old Hangar bridge, which cannot sync files. Update the bridge.".into()),
+        (_, Some((failed, error))) => Some(format!("could not apply revision {failed}: {error}")),
+        _ if bridge.sync.choosing => Some(format!(
+            "waits for a choice in its Hangar widget, Use files or Keep Studio ({} differences); sync resolve \
+             settles it too",
+            bridge.diverged.len()
+        )),
+        _ => None,
+    };
+    StudioSync { pid: bridge.pid, applied: bridge.sync.at.filter(|at| *at <= revision), problem }
+}
+
+/// A bridge polled recently, or is running a command it was handed.
+fn live(id: u64, bridge: &Bridge, link: &Link) -> bool {
+    bridge.seen.elapsed() < BRIDGE_TTL || link.busy(id)
+}
+
+fn missing(id: &TargetId) -> String {
+    format!("No place or lane named {id}")
+}
+
+/// Tools print colors; logs show plain text.
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+        } else if chars.clone().next() == Some('[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// FNV-1a, for short stable names derived from paths.
+pub fn short_hash(text: &str) -> String {
+    let hash = text.bytes().fold(0x811c_9dc5u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
+    format!("{hash:08x}")
+}
+
+/// `name` with only letters, digits and dashes, at most 40 characters.
+pub fn file_stem(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect()
+}
+
+/// The Rojo project file in `folder`: default.project.json, else the first *.project.json.
+pub fn project_file(folder: &Path) -> Result<String, String> {
+    let mut files: Vec<String> = std::fs::read_dir(folder)
+        .map_err(|e| format!("Could not read {}: {e}", folder.display()))?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".project.json"))
+        .collect();
+    files.sort();
+    match files.iter().any(|name| name == "default.project.json") {
+        true => Ok("default.project.json".into()),
+        false => files.into_iter().next().ok_or_else(|| format!("{} has no Rojo project file", folder.display())),
+    }
+}
+
+/// The place file (rbxl) the Rojo project in `folder` builds, in process and without any token, for
+/// publishing or for an agent.
+pub fn place_file(folder: &Path) -> Result<Vec<u8>, String> {
+    Tree::open(&folder.join(project_file(folder)?))?.place_file(&[])
+}
+
+pub struct Server {
+    data_dir: PathBuf,
+    state: Mutex<State>,
+    host: Box<dyn Host>,
+    /// Counts changes, so `wait_until` can sleep until the next one.
+    changes: (Mutex<u64>, Condvar),
+    /// Commands on their way to the bridges.
+    link: Link,
+}
+
+impl Server {
+    /// A server keeping its files (journals, renders) in `data_dir`. Nothing runs until asked; call
+    /// `listen` to serve the bridges.
+    pub fn new(data_dir: PathBuf, host: impl Host) -> Arc<Server> {
+        Arc::new(Server {
+            data_dir,
+            state: Mutex::default(),
+            host: Box::new(host),
+            changes: (Mutex::new(0), Condvar::new()),
+            link: Link::default(),
+        })
+    }
+
+    /// Serve the bridges on 127.0.0.1:`port`. Fails when another program holds it.
+    pub fn listen(self: &Arc<Self>, port: u16) -> std::io::Result<()> {
+        let port = bridge::serve(Arc::clone(self), port)?;
+        self.lock().bridge_port = Some(port);
+        Ok(())
+    }
+
+    /// Stop serving the bridges and stop every sync.
+    pub fn shutdown(&self) {
+        let (syncs, port) = {
+            let mut state = self.lock();
+            state.closing = true;
+            let syncs: Vec<Arc<HangarSync>> = state.targets.values_mut().filter_map(|t| t.hangar.take()).collect();
+            (syncs, state.bridge_port.take())
+        };
+        drop((port, syncs));
+    }
+
+    pub(crate) fn host(&self) -> &dyn Host {
+        &*self.host
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn changed(&self, id: &TargetId) {
+        self.bump();
+        self.host.emit(Event::Changed(id.clone()));
+    }
+
+    /// Wake whoever waits on a change.
+    fn bump(&self) {
+        *self.changes.0.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        self.changes.1.notify_all();
+    }
+
+    /// Block until `done` holds or `timeout` passes; false on timeout. Checks after each change and
+    /// at least every 250 ms. Costs nothing while no one waits.
+    pub fn wait_until(&self, timeout: Duration, done: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let seen = *self.changes.0.lock().unwrap_or_else(|p| p.into_inner());
+            if done() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let guard = self.changes.0.lock().unwrap_or_else(|p| p.into_inner());
+            let slice = (deadline - now).min(Duration::from_millis(250));
+            let _ = self.changes.1.wait_timeout_while(guard, slice, |count| *count == seen);
+        }
+    }
+
+    /// Block until the next change, or `timeout` (None: no limit). For a host's idle loop.
+    pub fn wait_change(&self, timeout: Option<Duration>) {
+        let guard = self.changes.0.lock().unwrap_or_else(|p| p.into_inner());
+        let seen = *guard;
+        let wait = timeout.unwrap_or(Duration::from_secs(24 * 3600));
+        let _ = self.changes.1.wait_timeout_while(guard, wait, |count| *count == seen);
+    }
+
+    /// Log a line for a target, such as a tool server's output.
+    pub fn log(&self, id: &TargetId, text: &str) {
+        self.log_with(id, text, None);
+    }
+
+    /// Log a line, with what was written for a Studio's edits when it is about that.
+    fn log_with(&self, id: &TargetId, text: &str, wrote: Option<StudioWrite>) {
+        let text = strip_ansi(text.trim_end());
+        let line = {
+            let mut state = self.lock();
+            let Some(target) = state.targets.get_mut(id) else { return };
+            target.log_seq += 1;
+            let line = LogLine { seq: target.log_seq, text };
+            if target.logs.len() == LOG_CAP {
+                target.logs.pop_front();
+            }
+            target.logs.push_back(line.clone());
+            line
+        };
+        self.host.emit(Event::Log { target: id.clone(), line, wrote });
+    }
+
+    // ------------------------------------------------------------- targets
+
+    /// Add a target syncing from the Rojo project `project_file` in `folder`; None for a Studio-only
+    /// target that never syncs. A lane takes its place's two-way and playtest sync switches. A
+    /// target already added is kept.
+    pub fn add_target(&self, id: &TargetId, folder: &Path, project_file: Option<String>) {
+        {
+            let mut state = self.lock();
+            if state.targets.contains_key(id) {
+                return;
+            }
+            let parent = id.lane.as_ref().and_then(|_| state.targets.get(&TargetId::place(&id.place)));
+            let (writeback, playtest_sync) = parent.map_or((true, false), |p| (p.writeback, p.playtest_sync));
+            let mut target = Target::new(folder.to_path_buf(), project_file);
+            (target.writeback, target.playtest_sync) = (writeback, playtest_sync);
+            state.targets.insert(id.clone(), target);
+        }
+        self.changed(id);
+    }
+
+    /// Stop the target's sync and forget it. Its folder stays.
+    pub fn remove_target(&self, id: &TargetId) {
+        self.stop(id);
+        self.lock().targets.remove(id);
+        self.changed(id);
+    }
+
+    /// Turn two-way sync on or off: whether edits made in the target's Studios are written to its
+    /// files. For a place, its lanes follow. On by default.
+    pub fn set_writeback(&self, id: &TargetId, on: bool) -> Result<(), String> {
+        let affected = self.set_for_place(id, |target| target.writeback = on)?;
+        for target in &affected {
+            self.log(target, if on { "Two-way sync on" } else { "Two-way sync off: Studio edits stay in Studio" });
+            self.changed(target);
+        }
+        Ok(())
+    }
+
+    /// Send file changes to the server of a playtest running in the target's Studio too, or stop.
+    /// For a place, its lanes follow. Off by default.
+    pub fn set_playtest_sync(&self, id: &TargetId, on: bool) -> Result<(), String> {
+        let affected = self.set_for_place(id, |target| target.playtest_sync = on)?;
+        for target in &affected {
+            self.changed(target);
+        }
+        Ok(())
+    }
+
+    /// Apply `set` to the target and, for a place, its lanes. Answers the targets it changed.
+    fn set_for_place(&self, id: &TargetId, set: impl Fn(&mut Target)) -> Result<Vec<TargetId>, String> {
+        let mut state = self.lock();
+        state.target(id)?;
+        let place = id.lane.is_none();
+        let affected: Vec<TargetId> =
+            state.targets.keys().filter(|t| *t == id || (place && t.place == id.place)).cloned().collect();
+        for target in &affected {
+            if let Some(target) = state.targets.get_mut(target) {
+                set(target);
+            }
+        }
+        Ok(affected)
+    }
+
+    /// Protect a place, or stop: protected, file changes never reach its Studio (it opens the live
+    /// place); Studio's edits still come back, and divergences can only keep Studio. Lanes open
+    /// place files of their own, so they are never protected.
+    pub fn set_protected(&self, id: &TargetId, on: bool) -> Result<(), String> {
+        if id.lane.is_some() {
+            return Err("Lanes open a place file of their own; only a place is protected".into());
+        }
+        let bridges = {
+            let mut state = self.lock();
+            let target = state.target(id)?;
+            if target.protected == on {
+                return Ok(());
+            }
+            target.protected = on;
+            state.syncing_bridges(id, &self.link)
+        };
+        bridges.into_iter().for_each(|bridge| self.link.nudge(bridge));
+        let line = if on { "Protected: file changes never reach this Studio" } else { "No longer protected" };
+        self.log(id, line);
+        self.changed(id);
+        Ok(())
+    }
+
+    pub fn status(&self, id: &TargetId) -> Option<Status> {
+        let state = self.lock();
+        let journal = state.targets.get(id).map(|t| self.journal(id, t));
+        state.status(id, &self.link, journal)
+    }
+
+    /// The target's recent sync log, oldest first.
+    pub fn logs(&self, id: &TargetId) -> Vec<LogLine> {
+        self.lock().targets.get(id).map(|t| t.logs.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    /// The file a synced instance comes from, by its Hangar id, while the target syncs.
+    pub fn owner(&self, id: &TargetId, instance: &str) -> Result<Option<PathBuf>, String> {
+        let sync = self.lock().target(id)?.hangar.clone();
+        let sync = sync.ok_or_else(|| format!("{id} does not sync with Hangar right now"))?;
+        Ok(sync.tree().owner(instance).map(Path::to_path_buf))
+    }
+
+    // ------------------------------------------------------------- sync
+
+    /// Whether the target syncs right now.
+    pub fn syncing(&self, id: &TargetId) -> bool {
+        self.lock().targets.get(id).is_some_and(|t| t.hangar.is_some())
+    }
+
+    /// Start the target's sync: load its tree, watch its files, and write its sourcemap. A sync
+    /// already running is kept. Blocks while the project loads.
+    pub fn start(self: &Arc<Self>, id: &TargetId) -> Result<(), String> {
+        let (folder, project) = {
+            let mut state = self.lock();
+            if state.closing {
+                return Err("Hangar is closing".into());
+            }
+            let target = state.target(id)?;
+            if target.hangar.is_some() {
+                return Ok(());
+            }
+            let project = target.project_file.clone().ok_or_else(|| format!("{id} has no Rojo project to sync"))?;
+            (target.folder.clone(), project)
+        };
+        let tree = Tree::open(&folder.join(&project)).inspect_err(|error| self.log(id, error))?;
+        let (roots, errors, map) = (tree.watched_roots(), tree.errors(), tree.sourcemap(false));
+        let sourcemap = folder.join("sourcemap.json");
+        let written = std::fs::read_to_string(&sourcemap).unwrap_or_default();
+        let sync = Arc::new(HangarSync {
+            tree: Mutex::new(tree),
+            watcher: OnceLock::new(),
+            sourcemap: (sourcemap, Mutex::new(written)),
+        });
+        let errors: Vec<String> = errors.iter().map(|e| file_error(&folder, &e.path, &e.message)).collect();
+        {
+            let mut guard = self.lock();
+            let state = &mut *guard;
+            let target = state.target(id)?;
+            if target.hangar.is_some() {
+                return Ok(()); // started by another caller meanwhile
+            }
+            target.hangar = Some(Arc::clone(&sync));
+            (target.revision, target.fresh) = (0, None);
+            target.patches.clear();
+            target.file_errors = errors.clone();
+            // Studios that synced an earlier tree match this one first.
+            for bridge in state.bridges.values_mut().filter(|b| b.target.as_ref() == Some(id)) {
+                bridge.sync = Applied::default();
+            }
+        }
+        let (server, weak_sync, target) = (Arc::downgrade(self), Arc::downgrade(&sync), id.clone());
+        let watcher = Watcher::new(roots, move |paths| {
+            if let (Some(server), Some(sync)) = (server.upgrade(), weak_sync.upgrade()) {
+                server.on_files(&target, &sync, paths);
+            }
+        });
+        match watcher {
+            Ok(watcher) => drop(sync.watcher.set(watcher)),
+            Err(error) => {
+                if let Some(target) = self.lock().targets.get_mut(id) {
+                    target.hangar = None;
+                }
+                self.log(id, &error);
+                return Err(error);
+            }
+        }
+        if let Err(error) = sync.write_sourcemap(&map) {
+            self.log(id, &error);
+        }
+        self.log(id, &format!("Hangar sync: watching {project}"));
+        for error in &errors {
+            self.log(id, &format!("Error: {error}"));
+        }
+        let bridges = self.lock().syncing_bridges(id, &self.link);
+        bridges.into_iter().for_each(|bridge| self.link.nudge(bridge));
+        self.changed(id);
+        Ok(())
+    }
+
+    /// Stop the target's sync.
+    pub fn stop(&self, id: &TargetId) {
+        let hangar = {
+            let mut state = self.lock();
+            let Some(target) = state.targets.get_mut(id) else { return };
+            target.patches.clear();
+            target.fresh = None;
+            target.hangar.take()
+        };
+        if hangar.is_some() {
+            self.log(id, "Hangar sync stopped");
+            self.changed(id);
+        }
+    }
+
+    /// The target's place file for a Studio the host opens, built in process with `attributes` on
+    /// ServerStorage (the one-time token its bridge activates with). The first poll of the Studio
+    /// that opens it starts at the tree's revision instead of matching the tree.
+    pub fn build_for_studio(&self, id: &TargetId, attributes: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+        let (sync, project) = {
+            let mut state = self.lock();
+            let target = state.target(id)?;
+            let project = target.project_file.as_ref().map(|file| target.folder.join(file));
+            (target.hangar.clone(), project)
+        };
+        let (bytes, revision) = match (&sync, project) {
+            (Some(sync), _) => {
+                let tree = sync.tree();
+                (tree.place_file(attributes)?, Some(tree.revision()))
+            }
+            (None, Some(project)) => (Tree::open(&project)?.place_file(attributes)?, None),
+            (None, None) => return Err(format!("{id} has no Rojo project to build")),
+        };
+        self.lock().target(id)?.fresh = revision;
+        Ok(bytes)
+    }
+
+    /// The watcher's batch of changed paths: refresh the tree, queue the patch for every Studio of
+    /// the target, and log what changed.
+    fn on_files(&self, id: &TargetId, sync: &Arc<HangarSync>, paths: Vec<PathBuf>) {
+        let (patch, errors, rebuilt) = {
+            let mut tree = sync.tree();
+            let patch = tree.refresh(&paths);
+            let rebuilt = patch.is_some().then(|| (tree.watched_roots(), tree.sourcemap(false)));
+            (patch, tree.errors(), rebuilt)
+        };
+        self.after_refresh(id, sync, patch, errors, rebuilt, None);
+    }
+
+    /// Take in a refresh of the target's tree: watch its new roots, write its sourcemap, queue the
+    /// patch for its Studios (`origin`, the Studio whose edit it was, already has it), and log
+    /// what changed.
+    fn after_refresh(
+        &self,
+        id: &TargetId,
+        sync: &Arc<HangarSync>,
+        patch: Option<Patch>,
+        errors: Vec<FileError>,
+        rebuilt: Option<(Vec<PathBuf>, Value)>,
+        origin: Option<u64>,
+    ) {
+        let mut lines = Vec::new();
+        if let Some((roots, map)) = rebuilt {
+            let watching = sync.watcher.get().map_or(Ok(()), |watcher| watcher.set_roots(roots));
+            lines.extend(watching.err());
+            lines.extend(sync.write_sourcemap(&map).err());
+        }
+        let (bridges, changed) = {
+            let mut guard = self.lock();
+            let state = &mut *guard;
+            let Some(target) =
+                state.targets.get_mut(id).filter(|t| t.hangar.as_ref().is_some_and(|h| Arc::ptr_eq(h, sync)))
+            else {
+                return; // stopped meanwhile
+            };
+            let errors: Vec<String> = errors.iter().map(|e| file_error(&target.folder, &e.path, &e.message)).collect();
+            let fresh: Vec<String> = errors.iter().filter(|e| !target.file_errors.contains(e)).cloned().collect();
+            let cleared = errors.is_empty() && !target.file_errors.is_empty();
+            let changed = patch.is_some() || errors != target.file_errors;
+            target.file_errors = errors;
+            if let Some(patch) = &patch {
+                lines.push(format!(
+                    "Revision {}: {} removed, {} added, {} updated",
+                    patch.revision,
+                    patch.removed.len(),
+                    patch.added.len(),
+                    patch.updated.len()
+                ));
+                target.revision = patch.revision;
+                target.patches.push_back(Queued::new(patch, origin));
+                if target.patches.len() > PATCHES_KEPT {
+                    target.patches.pop_front();
+                }
+            }
+            lines.extend(fresh.into_iter().map(|error| format!("Error: {error}")));
+            if cleared {
+                lines.push("Every file loads again".into());
+            }
+            (state.syncing_bridges(id, &self.link), changed)
+        };
+        bridges.into_iter().for_each(|bridge| self.link.nudge(bridge));
+        for line in lines {
+            self.log(id, &line);
+        }
+        if changed {
+            self.changed(id);
+        }
+    }
+
+    /// What a bridge's poll answer carries for Hangar sync, all of it to send at once: `hydrate`
+    /// (the tree to match) for a Studio whose map is unknown or too far behind, else `sync`, the
+    /// next patch it lacks; and `owned` (see `Tree::owned`) once, for a Studio that opened the
+    /// host's place file and sends its edits back.
+    fn sync_answer(&self, bridge: u64) -> Map<String, Value> {
+        let mut answer = Map::new();
+        let (sync, hydrate) = {
+            let mut guard = self.lock();
+            let state = &mut *guard;
+            let Some(b) = state.bridges.get(&bridge) else { return answer };
+            let Some(target) = b.target.as_ref().and_then(|t| state.targets.get(t)) else { return answer };
+            if !b.takes_sync(target) {
+                return answer;
+            }
+            let Some(sync) = target.hangar.clone() else { return answer };
+            let owned = b.writes() && !b.sync.owned_sent;
+            let next = match b.sync.at {
+                // A protected target's Studios are matched, never sent file changes; one choosing a
+                // side gets nothing until it has.
+                Some(_) if target.protected || b.sync.choosing => Ok(None),
+                Some(at) if at >= target.revision => Ok(None),
+                Some(at) => target.patches.iter().find(|q| q.revision == at + 1).map(Some).ok_or(()),
+                None => Err(()),
+            };
+            match next {
+                Ok(next) => {
+                    let next = next.map(|q| (q.revision, q.for_bridge(bridge)));
+                    if let Some((revision, patch)) = next {
+                        answer.insert("sync".into(), patch);
+                        if let Some(b) = state.bridges.get_mut(&bridge) {
+                            b.sync.sent = Some(revision);
+                        }
+                    }
+                    if !owned {
+                        return answer;
+                    }
+                    (sync, false)
+                }
+                Err(()) => (sync, true),
+            }
+        };
+        let (revision, tree) = {
+            let tree = sync.tree();
+            match hydrate {
+                true => (tree.revision(), tree.hydrate()),
+                false => (tree.revision(), json!(tree.owned())),
+            }
+        };
+        let mut state = self.lock();
+        let Some(b) = state.bridges.get_mut(&bridge) else { return Map::new() };
+        b.sync.owned_sent = true;
+        if hydrate {
+            // Optimistic: a hydrate that fails leaves the old map, so the next patch fails and asks again.
+            (b.sync.at, b.sync.sent) = (Some(revision), None);
+            answer.insert("hydrate".into(), tree.get("children").cloned().unwrap_or_else(|| json!([])));
+        } else {
+            answer.insert("owned".into(), tree);
+        }
+        answer
+    }
+
+    /// Whether a bridge that sends its Studio's edits back should: its target syncs with two-way
+    /// sync on, and it is not choosing a side. None for a bridge that does not send them.
+    fn writeback_for(&self, bridge: u64) -> Option<bool> {
+        let state = self.lock();
+        let watches =
+            |b: &&Bridge| b.context == Context::Edit && b.status.bridge.is_some_and(|v| v >= WRITEBACK_BRIDGE);
+        let b = state.bridges.get(&bridge).filter(watches)?;
+        let target = state.targets.get(b.target.as_ref()?)?;
+        // A Studio locked out in Team Create stops watching too.
+        Some(target.writeback && target.hangar.is_some() && b.locked_by.is_none() && !b.sync.choosing)
+    }
+
+    /// What the widget shows of its connection, in every poll answer: the host, the target, its
+    /// revision and the one this Studio applied while it takes file changes, and the counts to
+    /// choose on while it chooses a side.
+    fn connection_answer(&self, bridge: u64) -> Map<String, Value> {
+        let mut answer = Map::new();
+        answer.insert("host".into(), json!(self.host.name()));
+        let (target, revision, pending) = {
+            let state = self.lock();
+            let Some(b) = state.bridges.get(&bridge) else { return answer };
+            let Some((id, target)) = b.target.as_ref().and_then(|id| Some((id.clone(), state.targets.get(id)?)))
+            else {
+                return answer;
+            };
+            let takes = target.hangar.is_some() && b.takes_sync(target);
+            let revision = takes.then_some((target.revision, b.sync.at));
+            let count = |kind: DivergenceKind| b.diverged.iter().filter(|d| d.kind == kind).count();
+            let pending = b.sync.choosing.then(|| {
+                json!({ "differs": count(DivergenceKind::Differs), "filesOnly": count(DivergenceKind::FilesOnly),
+                    "studioOnly": count(DivergenceKind::StudioOnly) })
+            });
+            (id, revision, pending)
+        };
+        answer.insert("project".into(), json!(self.host.label(&target)));
+        if let Some((revision, applied)) = revision {
+            answer.insert("revision".into(), json!(revision));
+            answer.insert("applied".into(), json!(applied));
+        }
+        if let Some(pending) = pending {
+            answer.insert("pending".into(), pending);
+        }
+        answer
+    }
+
+    /// Edits made in a bridge's Studio (POST /changes): write them to the target's files and queue
+    /// the change for its other Studios. Answers the bridge with the new ids of what it renamed,
+    /// moved and added, and what was not written.
+    pub(crate) fn studio_changes(&self, bridge: u64, body: Changes) -> Value {
+        let refused = |why: String| json!({ "remap": [], "adopted": [], "skipped": [why] });
+        let found = {
+            let state = self.lock();
+            let b = state.bridges.get(&bridge).filter(|b| b.writes());
+            match b.and_then(|b| Some((b, b.target.clone()?))) {
+                None => Err("This Studio is not syncing with Hangar".to_string()),
+                Some((b, id)) => match state.targets.get(&id) {
+                    Some(t) if !t.writeback => Err(format!("Two-way sync is off for {id}")),
+                    Some(_) if b.sync.choosing => {
+                        Err("This Studio has not picked Use files or Keep Studio yet".to_string())
+                    }
+                    Some(t) if t.hangar.is_some() => {
+                        let protected = t.protected;
+                        // What this Studio has not applied yet: there the files win.
+                        let at = body.synced.or(b.sync.at);
+                        let pending: HashSet<String> = t
+                            .patches
+                            .iter()
+                            .filter(|q| q.origin != Some(bridge) && at.is_none_or(|at| q.revision > at))
+                            .flat_map(|q| q.touched.iter().cloned())
+                            .collect();
+                        let differs: HashSet<String> = b
+                            .diverged
+                            .iter()
+                            .filter(|d| d.kind == DivergenceKind::Differs)
+                            .filter_map(|d| d.key.split_once(':').map(|(_, id)| id.to_string()))
+                            .collect();
+                        Ok((id.clone(), t.hangar.clone().expect("checked"), pending, differs, protected))
+                    }
+                    _ => Err(format!("{id} does not sync with Hangar right now")),
+                },
+            }
+        };
+        let (id, sync, pending, differs, protected) = match found {
+            Ok(found) => found,
+            Err(why) => return refused(why),
+        };
+        // The changes to write, with their places in what the bridge sent: it matches new ids to
+        // its changes by position.
+        let (mut changes, mut positions, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+        {
+            let tree = sync.tree();
+            let named = |id: &str| tree.instance_path(id).unwrap_or_else(|| id.to_string());
+            for (index, value) in body.changes.iter().enumerate() {
+                match Change::from_json(value) {
+                    // An addition under a parent the files removed meanwhile fails on its own.
+                    Ok(change) if !matches!(change, Change::Added { .. }) && pending.contains(change.id()) => {
+                        skipped.push(match protected {
+                            true => format!(
+                                "{}: its file changed after this Studio matched it, and the place is protected, so \
+                                 neither side wins on its own; reopen the Studio to match again",
+                                named(change.id())
+                            ),
+                            false => {
+                                format!("{}: its file changed meanwhile, so Studio gets the file's version", named(change.id()))
+                            }
+                        })
+                    }
+                    Ok(change) if differs.contains(change.id()) => skipped
+                        .push(format!("{}: Studio and the files disagree here; resolve it first", named(change.id()))),
+                    Ok(change) => {
+                        changes.push(change);
+                        positions.push(index);
+                    }
+                    Err(error) => skipped.push(format!("A change Studio sent: {error}")),
+                }
+            }
+        }
+        let mut done = self.write_changes(&id, &sync, &changes, Some(bridge), skipped.clone());
+        for (change, _) in &mut done.adopted {
+            *change = positions.get(*change).copied().unwrap_or(*change);
+        }
+        let mut reply = done.reply();
+        if let Some(Value::Array(lines)) = reply.get_mut("skipped") {
+            lines.splice(0..0, skipped.into_iter().map(Value::String));
+        }
+        reply
+    }
+
+    /// Write changes made in a Studio (`origin`, its bridge) to the target's files, refresh its
+    /// tree, queue the patch for its Studios, and log what was written. `skipped` are changes
+    /// refused before writing, logged with the rest.
+    fn write_changes(
+        &self,
+        id: &TargetId,
+        sync: &Arc<HangarSync>,
+        changes: &[Change],
+        origin: Option<u64>,
+        skipped: Vec<String>,
+    ) -> WriteBack {
+        let Some((folder, journal)) = self.lock().targets.get(id).map(|t| (t.folder.clone(), self.journal(id, t)))
+        else {
+            return WriteBack::default();
+        };
+        let (done, errors, rebuilt) = {
+            let mut tree = sync.tree();
+            let watcher = sync.watcher.get();
+            let done = tree.write_back(changes, Some(&journal), &|path| {
+                if let Some(watcher) = watcher {
+                    watcher.ignore_next_write(path);
+                }
+            });
+            let rebuilt = done.patch.is_some().then(|| (tree.watched_roots(), tree.sourcemap(false)));
+            (done, tree.errors(), rebuilt)
+        };
+        self.after_refresh(id, sync, done.patch.clone(), errors, rebuilt, origin);
+        let shown = |path: &Path| relative_to(&folder, path);
+        let files: Vec<String> = done
+            .files
+            .iter()
+            .map(|file| match &file.action {
+                FileAction::Wrote => format!("wrote {}", shown(&file.path)),
+                FileAction::Created => format!("created {}", shown(&file.path)),
+                FileAction::Deleted => format!("deleted {}", shown(&file.path)),
+                FileAction::Moved { from } => format!("moved {} to {}", shown(from), shown(&file.path)),
+            })
+            .collect();
+        let skipped: Vec<String> =
+            skipped.into_iter().chain(done.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason))).collect();
+        // "Studio edit: wrote ..." then a "Not written: ..." line per skipped change; the first
+        // line carries the batch.
+        let lines: Vec<String> = (!files.is_empty())
+            .then(|| format!("Studio edit: {}", files.join(", ")))
+            .into_iter()
+            .chain(skipped.iter().map(|line| format!("Not written: {line}")))
+            .collect();
+        let mut write = Some(StudioWrite { files, skipped });
+        for line in &lines {
+            self.log_with(id, line, write.take());
+        }
+        done
+    }
+
+    /// The journal folder for a target's writeback, in the data folder: one per target folder.
+    fn journal(&self, id: &TargetId, target: &Target) -> PathBuf {
+        let key = target.folder.to_string_lossy().to_lowercase().replace('/', "\\");
+        let name = format!("{}-{}", file_stem(&id.to_string()), short_hash(key.trim_end_matches('\\')));
+        self.data_dir.join("journal").join(name)
+    }
+
+    /// Resolve divergences (by `Divergence::key`, see `Status::sync`) in favor of the files,
+    /// pushed to Studio, or of Studio, written to the files. Blocks until Studio has done its part.
+    /// A Studio choosing a side stops choosing: what is left stays listed, its edits held.
+    pub fn resolve(&self, id: &TargetId, keys: &[String], keep: Keep) -> Result<String, String> {
+        let (sync, mut by_bridge) = {
+            let state = self.lock();
+            let target = state.targets.get(id).ok_or_else(|| missing(id))?;
+            let sync = target.hangar.clone().ok_or_else(|| format!("{id} does not sync with Hangar right now"))?;
+            if target.protected && keep == Keep::Files {
+                return Err(format!(
+                    "{id} is protected: files never reach its Studio. Keep Studio, or turn protection off."
+                ));
+            }
+            let keys: Vec<String> = match keys.is_empty() {
+                // No keys: every divergence.
+                true => state
+                    .bridges_of(id, Context::Edit, &self.link)
+                    .iter()
+                    .flat_map(|(_, b)| b.diverged.iter().map(|d| d.key.clone()))
+                    .collect(),
+                false => keys.to_vec(),
+            };
+            let mut by_bridge: BTreeMap<u64, Vec<Divergence>> = BTreeMap::new();
+            for key in &keys {
+                let found = state
+                    .bridges_of(id, Context::Edit, &self.link)
+                    .into_iter()
+                    .find_map(|(bridge, b)| b.diverged.iter().find(|d| d.key == *key).map(|d| (bridge, d.clone())));
+                let (bridge, divergence) = found.ok_or_else(|| format!("{id} has no divergence {key}"))?;
+                by_bridge.entry(bridge).or_default().push(divergence);
+            }
+            (sync, by_bridge)
+        };
+        let local = |d: &Divergence| d.key.split_once(':').map_or(String::new(), |(_, local)| local.to_string());
+        let mut resolved = 0;
+        for (bridge, items) in std::mem::take(&mut by_bridge) {
+            // Its Studio stops choosing first, so the answer carrying the command turns writeback on.
+            if let Some(b) = self.lock().bridges.get_mut(&bridge) {
+                b.sync.choosing = false;
+            }
+            let of = |kind: DivergenceKind| items.iter().filter(move |d| d.kind == kind).map(local);
+            match keep {
+                Keep::Files => {
+                    let args = {
+                        let tree = sync.tree();
+                        let updated: Vec<Value> = of(DivergenceKind::Differs)
+                            .filter_map(|id| Some(json!({ "id": id, "source": tree.source(&id)? })))
+                            .collect();
+                        let added: Vec<Value> =
+                            of(DivergenceKind::FilesOnly).filter_map(|id| Some(tree.subtree(&id)?.to_json())).collect();
+                        let discard: Vec<String> = of(DivergenceKind::StudioOnly).collect();
+                        json!({ "keep": "files", "updated": updated, "added": added, "discard": discard })
+                    };
+                    self.link.run(bridge, "resolve", args, COMMAND_TIMEOUT)?;
+                }
+                Keep::Studio => {
+                    // Off the list first, so the edits Studio sends for them are written.
+                    self.drop_divergences(bridge, &items);
+                    let removed: Vec<Change> = of(DivergenceKind::FilesOnly).map(|id| Change::Removed { id }).collect();
+                    if !removed.is_empty() {
+                        self.write_changes(id, &sync, &removed, None, Vec::new());
+                    }
+                    let send: Vec<String> = of(DivergenceKind::Differs).collect();
+                    let extra: Vec<String> = of(DivergenceKind::StudioOnly).collect();
+                    if !send.is_empty() || !extra.is_empty() {
+                        let args = json!({ "keep": "studio", "send": send, "extra": extra });
+                        self.link.run(bridge, "resolve", args, COMMAND_TIMEOUT)?;
+                    }
+                }
+            }
+            self.drop_divergences(bridge, &items);
+            self.link.nudge(bridge);
+            resolved += items.len();
+        }
+        self.changed(id);
+        let side = if keep == Keep::Files { "the files" } else { "Studio" };
+        Ok(format!("Resolved {resolved} in favor of {side}"))
+    }
+
+    /// Resolve every divergence of one bridge's Studio: the widget's Use files and Keep Studio.
+    pub(crate) fn resolve_bridge(&self, bridge: u64, keep: Keep) -> Result<String, String> {
+        let (target, keys) = {
+            let state = self.lock();
+            let b = state.bridges.get(&bridge).ok_or("This Studio is not connected")?;
+            let target = b.target.clone().ok_or("This Studio's place does not sync")?;
+            (target, b.diverged.iter().map(|d| d.key.clone()).collect::<Vec<_>>())
+        };
+        if keys.is_empty() {
+            return Ok("Nothing to resolve".into());
+        }
+        self.resolve(&target, &keys, keep)
+    }
+
+    fn drop_divergences(&self, bridge: u64, items: &[Divergence]) {
+        if let Some(b) = self.lock().bridges.get_mut(&bridge) {
+            b.diverged.retain(|d| !items.iter().any(|i| i.key == d.key));
+        }
+    }
+
+    /// Flush the target's watcher, then wait (`timeout` at most) until every Studio of a syncing
+    /// target has applied its latest revision. Answers that revision; errors name why a Studio has
+    /// not.
+    pub fn sync_barrier(&self, id: &TargetId, timeout: Duration) -> Result<u64, String> {
+        let Some(sync) = self.lock().targets.get(id).and_then(|t| t.hangar.clone()) else {
+            return self.lock().targets.get(id).map(|t| t.revision).ok_or_else(|| missing(id));
+        };
+        std::thread::sleep(SETTLE);
+        if let Some(watcher) = sync.watcher.get() {
+            watcher.flush();
+        }
+        drop(sync);
+        self.wait_until(timeout, || !matches!(self.synced(id), Ok(false)));
+        let status = self.status(id).ok_or_else(|| missing(id))?;
+        match self.synced(id) {
+            Ok(true) => Ok(status.sync.revision),
+            Err(problem) => Err(problem),
+            Ok(false) => {
+                let behind = status.sync.studios.iter().find(|s| s.applied < Some(status.sync.revision));
+                let at = behind.and_then(|s| s.applied).map_or("none yet".into(), |at| at.to_string());
+                Err(format!(
+                    "{id}'s Studio has not applied revision {} after {} seconds (it has applied {at}). Its Output may \
+                     say why.",
+                    status.sync.revision,
+                    timeout.as_secs()
+                ))
+            }
+        }
+    }
+
+    /// Whether every Studio of a syncing target has applied its latest revision: Ok(true) yes (or
+    /// nothing syncs), Ok(false) not yet, Err why one cannot.
+    pub fn synced(&self, id: &TargetId) -> Result<bool, String> {
+        let status = self.status(id).ok_or_else(|| missing(id))?;
+        if status.protected {
+            return Ok(true); // nothing is sent to wait for
+        }
+        if let Some(problem) = status.sync.studios.iter().find_map(|s| s.problem.as_ref()) {
+            return Err(format!("{id}'s Studio {problem}"));
+        }
+        Ok(status.sync.studios.iter().all(|s| s.applied >= Some(status.sync.revision)))
+    }
+
+    // ------------------------------------------------------------- Studio tools
+
+    /// The target's Edit-mode bridge, if one reports.
+    pub fn edit_bridge(&self, id: &TargetId) -> Result<u64, String> {
+        let state = self.lock();
+        let found = state.bridge(id, Context::Edit, &self.link).map(|(bridge, _)| bridge);
+        found.ok_or_else(|| format!("No Studio with Hangar's bridge is connected for {id}"))
+    }
+
+    /// Whether a command for `bridge` is still running.
+    pub fn busy(&self, bridge: u64) -> bool {
+        self.link.busy(bridge)
+    }
+
+    fn command(&self, id: &TargetId, action: &str, args: Value, timeout: Duration) -> Result<Value, String> {
+        self.link.run(self.edit_bridge(id)?, action, args, timeout)
+    }
+
+    /// The bridge in the server of the playtest running in the target's Studio.
+    fn server_bridge(&self, id: &TargetId) -> Result<u64, String> {
+        let state = self.lock();
+        let found = state.bridge(id, Context::Server, &self.link).map(|(bridge, _)| bridge);
+        found.ok_or_else(|| format!("No playtest is running in {id}'s Studio"))
+    }
+
+    /// Run Luau in the target's Studio with plugin permissions: in Edit mode, once every file change
+    /// has synced (see `sync_barrier`), or in a running playtest's server. Answers {"success",
+    /// "returnValue", "output"}: what it returned and printed.
+    pub fn run_luau(&self, id: &TargetId, code: &str, context: Context) -> Result<Value, String> {
+        let args = json!({ "code": code });
+        match context {
+            Context::Edit => {
+                self.edit_bridge(id)?;
+                self.sync_barrier(id, SYNC_TIMEOUT)?;
+                self.command(id, "luau", args, LUAU_TIMEOUT)
+            }
+            Context::Server => self.link.run(self.server_bridge(id)?, "luau", args, LUAU_TIMEOUT),
+            Context::Client => Err("Luau runs in Edit mode or in a playtest's server, not in a client".into()),
+        }
+    }
+
+    /// Start a playtest in the target's Studio once every file change has synced. Returns once its
+    /// server's bridge reports, so Luau can run there.
+    pub fn start_playtest(&self, id: &TargetId, mode: Playtest) -> Result<(), String> {
+        let args = match mode {
+            Playtest::Play => json!({ "mode": "play" }),
+            Playtest::Run => json!({ "mode": "run" }),
+            Playtest::Multiplayer(players) => json!({ "mode": "multi", "players": players }),
+        };
+        self.edit_bridge(id)?;
+        self.sync_barrier(id, SYNC_TIMEOUT)?;
+        self.command(id, "playtest", args, COMMAND_TIMEOUT)?;
+        let started = self.wait_until(PLAYTEST_TIMEOUT, || self.server_bridge(id).is_ok());
+        started.then_some(()).ok_or_else(|| {
+            format!("The playtest in {id}'s Studio started, but its server did not report within 75 seconds")
+        })
+    }
+
+    /// End the playtest running in the target's Studio, through the bridge in its server. Returns
+    /// once its Studio reports the playtest over.
+    pub fn stop_playtest(&self, id: &TargetId) -> Result<(), String> {
+        let server = self.server_bridge(id)?;
+        self.link.run(server, "stop", json!({}), COMMAND_TIMEOUT)?;
+        // It is ending; a playtest started next must not find it while it still counts as live.
+        self.lock().bridges.remove(&server);
+        let stopped = self.wait_until(COMMAND_TIMEOUT, || self.status(id).is_some_and(|s| s.playtest.is_none()));
+        stopped.then_some(()).ok_or_else(|| format!("The playtest in {id}'s Studio did not stop"))
+    }
+
+    /// The target's Studio Output, oldest first: the newest `count` lines after `since` that are at
+    /// least as severe as `level`, and `next`, the `since` for the next read.
+    pub fn output(&self, id: &TargetId, since: u64, level: Level, count: usize) -> Result<OutputPage, String> {
+        let state = self.lock();
+        let target = state.targets.get(id).ok_or_else(|| missing(id))?;
+        let lines: Vec<&OutputLine> =
+            target.output.iter().filter(|line| line.seq > since && line.level >= level).collect();
+        let next = target.output.back().map_or(since, |line| line.seq.max(since));
+        let lines = lines[lines.len().saturating_sub(count)..].iter().map(|line| (*line).clone()).collect();
+        Ok(OutputPage { lines, next })
+    }
+
+    // ------------------------------------------------------------- Studio places
+
+    /// Studios whose bridge is active, in Edit mode, the most recent first: what `import` reads.
+    pub fn studios(&self) -> Vec<OpenStudio> {
+        let state = self.lock();
+        let mut found: Vec<(&u64, &Bridge)> =
+            state.bridges.iter().filter(|(id, b)| live(**id, b, &self.link) && b.context == Context::Edit).collect();
+        found.sort_by_key(|(_, b)| std::cmp::Reverse(b.seen));
+        let open = |(id, b): (&u64, &Bridge)| OpenStudio {
+            bridge: *id,
+            place_id: b.place.0,
+            universe_id: b.place.1,
+            name: b.place.2.clone(),
+            syncs: b.target.as_ref().map(TargetId::to_string),
+        };
+        found.into_iter().map(open).collect()
+    }
+
+    /// Fails with what to do when a bridge is older than `version`, which `what` needs.
+    fn require(&self, bridge: u64, version: u32, what: &str) -> Result<(), String> {
+        let state = self.lock();
+        let b = state.bridges.get(&bridge).ok_or("That Studio's Hangar bridge is gone")?;
+        match b.status.bridge.unwrap_or(0) {
+            loaded if loaded < version => Err(format!(
+                "{what} needs Hangar bridge {version}; this Studio runs {loaded}. Update the bridge, then reopen the \
+                 Studio."
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// A bridge's large result, posted to /upload (see `run_for_upload`).
+    pub(crate) fn upload(&self, bridge: u64, upload: Value) {
+        self.lock().uploads.insert(bridge, upload);
+    }
+
+    /// Run a command whose result is too large for a poll: the bridge posts it to /upload, then
+    /// answers the command.
+    fn run_for_upload(&self, bridge: u64, action: &str, args: Value) -> Result<Value, String> {
+        self.lock().uploads.remove(&bridge);
+        self.link.run(bridge, action, args, EXPORT_TIMEOUT)?;
+        self.lock().uploads.remove(&bridge).ok_or_else(|| "Studio did not send its result".to_string())
+    }
+
+    /// Make a Rojo project named `name` in `folder` (missing or empty) from the place open in the
+    /// Studio of `bridge` (see `studios`): its containers' children, written as two-way sync
+    /// would write them, and a default.project.json. Terrain and service properties stay in Studio.
+    pub fn import(&self, bridge: u64, folder: &Path, name: &str) -> Result<hangar_sync::Imported, String> {
+        if std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some()) {
+            return Err(format!("{} is not empty; import into an empty folder", folder.display()));
+        }
+        self.require(bridge, PLAYTEST_BRIDGE, "Import place")?;
+        let export = self.run_for_upload(bridge, "export", json!({}))?;
+        let roots = export_roots(&export)?;
+        hangar_sync::import(folder, name, &roots)
+    }
+
+    /// Select in the target's Studio the instances `file` makes (a script, a model file or a
+    /// directory). Answers their paths in the place.
+    pub fn select(&self, id: &TargetId, file: &Path) -> Result<Vec<String>, String> {
+        let sync = self.lock().target(id)?.hangar.clone();
+        let sync = sync.ok_or_else(|| format!("{id} does not sync with Hangar right now"))?;
+        let (ids, paths): (Vec<String>, Vec<String>) = {
+            let tree = sync.tree();
+            tree.made_from(file).into_iter().filter_map(|i| Some((i.clone(), tree.instance_path(&i)?))).unzip()
+        };
+        if ids.is_empty() {
+            return Err(format!("No synced instance comes from {}", file.display()));
+        }
+        let bridge = self.edit_bridge(id)?;
+        self.require(bridge, PLAYTEST_BRIDGE, "Selecting in Studio")?;
+        self.command(id, "select", json!({ "ids": ids }), COMMAND_TIMEOUT)?;
+        Ok(paths)
+    }
+
+    /// Render the target's Studio viewport to a PNG in the data folder's renders (see `render`):
+    /// framed on the part or model at `instance` (its path in the place, "Workspace/Map/Door"), or
+    /// what the camera sees. `width` in pixels, the bridge's default when None.
+    pub fn render(
+        &self,
+        id: &TargetId,
+        instance: Option<&str>,
+        width: Option<u32>,
+    ) -> Result<crate::render::Rendered, String> {
+        let bridge = self.edit_bridge(id)?;
+        self.require(bridge, PLAYTEST_BRIDGE, "Render")?;
+        let path: Option<Vec<&str>> = instance.map(|i| i.split('/').filter(|n| !n.is_empty()).collect());
+        let upload = self.run_for_upload(bridge, "render", json!({ "path": path, "width": width }))?;
+        let last = instance.and_then(|i| i.rsplit('/').find(|n| !n.is_empty())).unwrap_or("view");
+        let name: String =
+            last.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(40).collect();
+        let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
+        crate::render::save(&self.data_dir.join("renders"), &format!("{name}-{at}"), &upload)
+    }
+
+    /// What a bridge says is selected in its Studio, kept with the file each instance comes from.
+    pub(crate) fn report_selection(&self, bridge: u64, selection: Selection) {
+        let found = {
+            let state = self.lock();
+            let target = state.bridges.get(&bridge).and_then(|b| b.target.clone());
+            target.and_then(|t| {
+                let found = state.targets.get(&t)?;
+                Some((found.hangar.clone(), found.folder.clone(), t))
+            })
+        };
+        let Some((sync, folder, target)) = found else { return };
+        let mut selected: Vec<Selected> = Vec::new();
+        if let Some(sync) = sync {
+            let tree = sync.tree();
+            for id in selection.ids.iter().take(MAX_SELECTED) {
+                let Some(instance) = tree.instance_path(id) else { continue };
+                let file = tree.owner(id).map(|path| relative_to(&folder, path));
+                selected.push(Selected { instance, file });
+            }
+        }
+        let room = MAX_SELECTED.saturating_sub(selected.len());
+        let others = selection.others.into_iter().take(room).filter(|path| path.len() <= MAX_PLACE_NAME);
+        selected.extend(others.map(|instance| Selected { instance, file: None }));
+        let changed = {
+            let mut state = self.lock();
+            let Some(b) = state.bridges.get_mut(&bridge) else { return };
+            let changed = b.selection != selected;
+            b.selection = selected;
+            changed
+        };
+        if changed {
+            self.changed(&target);
+        }
+    }
+
+    // ------------------------------------------------------------- the bridge port
+
+    /// A bridge's poll: record what it says, then answer at once with a sync it lacks, or hold it
+    /// until its next command or sync (BRIDGE_HOLD at most). Answers {"command", "sync"|"hydrate",
+    /// "owned", "writeback", "host", "project", "revision", "applied", "pending"}.
+    pub(crate) fn poll_bridge(self: &Arc<Self>, id: u64, mut poll: Poll, connection: Option<Connection>) -> Value {
+        let mut result = poll.result.take().map(|result| {
+            let outcome = match result.ok {
+                true => Ok(result.value),
+                false => Err(result.value.as_str().unwrap_or("The command failed in Studio").to_string()),
+            };
+            (result.id, outcome)
+        });
+        self.report_bridge(id, poll, connection);
+        let deadline = Instant::now() + BRIDGE_HOLD;
+        loop {
+            let mut answer = self.sync_answer(id);
+            let urgent = !answer.is_empty();
+            let hold = if urgent { Duration::ZERO } else { deadline.saturating_duration_since(Instant::now()) };
+            let command = self.link.poll(id, result.take(), hold);
+            // A nudge with nothing new for this bridge (another Studio's patch) holds on.
+            if command.is_some() || urgent || Instant::now() >= deadline {
+                answer.insert("command".into(), json!(command));
+                if let Some(on) = self.writeback_for(id) {
+                    answer.insert("writeback".into(), json!(on));
+                }
+                answer.extend(self.connection_answer(id));
+                return Value::Object(answer);
+            }
+        }
+    }
+
+    /// Record a bridge's poll, with how Hangar sync went in its Studio.
+    pub(crate) fn report_bridge(self: &Arc<Self>, id: u64, poll: Poll, connection: Option<Connection>) {
+        let route = self.host.route(id, &poll, connection);
+        let target = route.target.clone();
+        let place_name = poll.place_name.clone().filter(|name| name.len() <= MAX_PLACE_NAME);
+        // Where its hydrate found Studio and files apart, worked out before the server's lock (the
+        // tree's lock comes first).
+        let diverged = poll.diverged.as_ref().filter(|_| poll.context == Context::Edit).and_then(|diverged| {
+            let (sync, folder) = {
+                let state = self.lock();
+                let t = state.targets.get(target.as_ref()?)?;
+                (t.hangar.clone()?, t.folder.clone())
+            };
+            let tree = sync.tree();
+            Some(divergences(&tree, &folder, id, diverged))
+        });
+        let now = Instant::now();
+        let (changed, logs, events) = {
+            let mut guard = self.lock();
+            let state = &mut *guard;
+            let mut events = self.expire(state);
+            let mut changed: HashSet<TargetId> = events.iter().filter_map(event_target).collect();
+            let before = state.bridges.get(&id);
+            let synced = target.as_ref().and_then(|t| state.targets.get_mut(t)).filter(|t| t.hangar.is_some());
+            let syncs = synced.is_some();
+            let mut logs = Vec::new();
+            let mut sync = match (before.filter(|b| b.target == target), synced) {
+                (_, None) => Applied::default(),
+                (Some(before), Some(t)) => before.sync.clone().report(&poll, t.revision, &mut logs),
+                // New to the server: a Studio opening the host's place file starts at its revision;
+                // any other (a published place, a reloaded plugin, a restarted host) matches first.
+                (None, Some(t)) => {
+                    let fresh = if poll.context == Context::Edit && route.opened { t.fresh.take() } else { None };
+                    Applied { at: fresh, ..Applied::default() }
+                }
+            };
+            let same = before.filter(|b| b.target == target && syncs);
+            let diverged = match (diverged, poll.hydrated) {
+                (Some(diverged), _) => diverged,
+                (None, Some(_)) => Vec::new(),
+                (None, None) => same.map(|b| b.diverged.clone()).unwrap_or_default(),
+            };
+            let protected = target.as_ref().and_then(|t| state.targets.get(t)).is_some_and(|t| t.protected);
+            if poll.hydrated.is_some() {
+                // A bridge with the widget waits for the user to pick a side; older ones list them.
+                let widget = poll.status.bridge.is_some_and(|v| v >= CHOOSE_BRIDGE);
+                sync.choosing = widget && syncs && !protected && !diverged.is_empty();
+                if !diverged.is_empty() {
+                    logs.push(match sync.choosing {
+                        true => format!(
+                            "Studio and the files disagree in {} places; nothing syncs until Use files or Keep Studio \
+                             is picked in Studio",
+                            diverged.len()
+                        ),
+                        false => format!(
+                            "Studio and the files disagree in {} places; Studio edits there are not written until \
+                             each is resolved",
+                            diverged.len()
+                        ),
+                    });
+                }
+            }
+            let selection = before.filter(|b| b.target == target).map(|b| b.selection.clone()).unwrap_or_default();
+            let locked_by = poll.locked_by.clone().filter(|_| poll.context == Context::Edit);
+            if locked_by.is_some() && before.is_none_or(|b| b.locked_by != locked_by) {
+                logs.push(format!(
+                    "Team Create: {} syncs this place, so this Studio does not",
+                    locked_by.as_deref().unwrap_or("")
+                ));
+            }
+            let bridge = Bridge {
+                context: poll.context,
+                status: poll.status,
+                seen: now,
+                pid: route.pid.or(before.and_then(|b| b.pid)),
+                target: target.clone(),
+                sync,
+                diverged,
+                place: (poll.place_id, poll.game_id.unwrap_or(0), place_name.unwrap_or_default()),
+                locked_by,
+                selection,
+            };
+            let before = state.bridges.get(&id);
+            if before.map(Bridge::shown) != Some(bridge.shown()) {
+                changed.extend(before.and_then(|b| b.target.clone()));
+                changed.extend(target.clone());
+            }
+            if before.is_none_or(|b| b.target != target) {
+                events.extend(before.and_then(|b| b.studio_event(false)));
+                events.extend(bridge.studio_event(true));
+            }
+            state.bridges.insert(id, bridge);
+            (changed, target.map(|t| (t, logs)), events)
+        };
+        if let Some((target, logs)) = logs {
+            for line in logs {
+                self.log(&target, &line);
+            }
+        }
+        events.into_iter().for_each(|event| self.host.emit(event));
+        for target in &changed {
+            self.changed(target);
+        }
+    }
+
+    /// Drop the bridges that stopped reporting; answers their `Event::Studio`s.
+    fn expire(&self, state: &mut State) -> Vec<Event> {
+        let mut events = Vec::new();
+        state.bridges.retain(|bridge, b| {
+            let keep = live(*bridge, b, &self.link);
+            if !keep {
+                events.extend(b.studio_event(false));
+            }
+            keep
+        });
+        events
+    }
+
+    /// Drop the bridges that stopped reporting, saying so. Answers how long until the next live one
+    /// would expire, so a host's idle loop sleeps until then (None: no bridge).
+    pub fn prune(&self) -> Option<Duration> {
+        let (events, next) = {
+            let mut state = self.lock();
+            let events = self.expire(&mut state);
+            let next = state.bridges.values().map(|b| BRIDGE_TTL.saturating_sub(b.seen.elapsed())).min();
+            (events, next)
+        };
+        self.after_leaving(events);
+        next
+    }
+
+    /// A bridge whose Studio disconnected from its widget: forget it now.
+    pub(crate) fn disconnect(&self, bridge: u64) {
+        let gone = self.lock().bridges.remove(&bridge);
+        self.after_leaving(gone.and_then(|b| b.studio_event(false)).into_iter().collect());
+    }
+
+    /// Forget the bridges of a Studio process that closed.
+    pub fn forget_process(&self, pid: u32) {
+        let mut events = Vec::new();
+        self.lock().bridges.retain(|_, b| {
+            let gone = b.pid == Some(pid);
+            if gone {
+                events.extend(b.studio_event(false));
+            }
+            !gone
+        });
+        self.after_leaving(events);
+    }
+
+    fn after_leaving(&self, events: Vec<Event>) {
+        let targets: HashSet<TargetId> = events.iter().filter_map(event_target).collect();
+        events.into_iter().for_each(|event| self.host.emit(event));
+        targets.iter().for_each(|target| self.changed(target));
+        if targets.is_empty() {
+            self.bump();
+        }
+    }
+
+    /// Keep a batch of Studio's Output under the target whose Studio printed it.
+    pub(crate) fn report_output(&self, batch: OutputBatch, connection: Option<Connection>) {
+        let Some(id) = self.host.route_output(&batch, connection) else { return };
+        let lines = {
+            let mut guard = self.lock();
+            let state = &mut *guard;
+            let Some(target) = state.targets.get_mut(&id) else { return };
+            let mut added = Vec::new();
+            for line in batch.lines {
+                let mut text = line.text;
+                if let Some((end, _)) = text.char_indices().nth(OUTPUT_TEXT) {
+                    text.truncate(end);
+                }
+                state.output_seq += 1;
+                let line = OutputLine {
+                    seq: state.output_seq,
+                    at: SystemTime::now(),
+                    level: line.kind,
+                    context: batch.context,
+                    text,
+                };
+                if target.output.len() == OUTPUT_CAP {
+                    target.output.pop_front();
+                }
+                target.output.push_back(line.clone());
+                added.push(line);
+            }
+            added.into_iter().map(move |line| Event::Output { target: id.clone(), line }).collect::<Vec<_>>()
+        };
+        for event in lines {
+            self.host.emit(event);
+        }
+    }
+}
+
+/// The target an `Event::Studio` is about.
+fn event_target(event: &Event) -> Option<TargetId> {
+    match event {
+        Event::Studio { target, .. } => Some(target.clone()),
+        _ => None,
+    }
+}
+
+impl Applied {
+    /// Take in what a poll says of sync in a Studio already known: the revision it applied (only
+    /// one of the current tree's, so once its map is known), and an error, after which it matches
+    /// the tree again. Lines for the target's log go to `logs`.
+    fn report(mut self, poll: &Poll, revision: u64, logs: &mut Vec<String>) -> Applied {
+        if let (Some(at), Some(synced)) = (self.at, poll.synced.filter(|synced| *synced <= revision)) {
+            self.at = Some(at.max(synced));
+            if self.error.as_ref().is_some_and(|(failed, _)| *failed < synced) {
+                self.error = None;
+            }
+        }
+        if let Some(error) = &poll.sync_error {
+            let failed = self.sent.or(self.at).unwrap_or(0);
+            logs.push(format!("Studio could not apply revision {failed}: {error}"));
+            // A failed patch was undone whole; match the tree again. A failed hydrate is not retried.
+            if !error.starts_with("Hydrate failed") {
+                self.at = None;
+            }
+            self.error = Some((failed, error.clone()));
+        }
+        if let Some(h) = poll.hydrated {
+            logs.push(format!(
+                "Studio matched {} instances ({} missing, {} only in Studio)",
+                h.matched, h.missing, h.extra
+            ));
+        }
+        self
+    }
+}
+
+/// A hydrate's divergences as the host and agents show them, keyed `<bridge>:<id or extra key>`.
+/// Ids the tree no longer has are left out.
+fn divergences(tree: &Tree, folder: &Path, bridge: u64, diverged: &Diverged) -> Vec<Divergence> {
+    let file = |id: &str| tree.owner(id).map(|path| relative_to(folder, path));
+    let known = |kind: DivergenceKind, ids: &[String]| {
+        ids.iter()
+            .filter_map(|id| {
+                let instance = tree.instance_path(id)?;
+                Some(Divergence { key: format!("{bridge}:{id}"), kind, instance, file: file(id) })
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut out = known(DivergenceKind::Differs, &diverged.differs);
+    out.extend(known(DivergenceKind::FilesOnly, &diverged.missing));
+    out.extend(diverged.extra.iter().filter_map(|extra| {
+        let parent = tree.instance_path(&extra.parent)?;
+        Some(Divergence {
+            key: format!("{bridge}:{}", extra.key),
+            kind: DivergenceKind::StudioOnly,
+            instance: if parent.is_empty() { extra.name.clone() } else { format!("{parent}/{}", extra.name) },
+            file: None,
+        })
+    }));
+    out
+}
+
+/// A file error as the host and agents show it: its path inside the target's folder.
+fn file_error(folder: &Path, path: &Path, message: &str) -> String {
+    format!("{}: {message}", relative_to(folder, path))
+}
+
+/// `path` inside `folder`, with forward slashes, as the host and agents show it.
+fn relative_to(folder: &Path, path: &Path) -> String {
+    path.strip_prefix(folder).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
+/// The containers an export holds: `{"roots": [{"path": ["ReplicatedStorage"], "className",
+/// "children": "<base64 rbxm>"}]}`. Untrusted: it came over the bridge port.
+fn export_roots(export: &Value) -> Result<Vec<ImportRoot>, String> {
+    use base64::Engine as _;
+    let roots = export.get("roots").and_then(Value::as_array).ok_or("Studio's export has no roots")?;
+    roots
+        .iter()
+        .map(|root| {
+            let path: Vec<String> = root
+                .get("path")
+                .and_then(Value::as_array)
+                .map(|names| names.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let class = root.get("className").and_then(Value::as_str).unwrap_or_default().to_string();
+            let fine = |name: &String| !name.is_empty() && name.len() <= 100 && !name.contains(['/', '\\']);
+            if path.is_empty() || path.len() > 2 || !path.iter().all(fine) || class.is_empty() {
+                return Err("Studio's export names a container Hangar does not import".to_string());
+            }
+            let children = match root.get("children").and_then(Value::as_str) {
+                Some(b64) if !b64.is_empty() => base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("{}: the model is not base64: {e}", path.join("/")))?,
+                _ => Vec::new(),
+            };
+            Ok(ImportRoot { path, class, children })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

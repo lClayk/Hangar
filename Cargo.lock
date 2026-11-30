@@ -3043,6 +3043,7 @@ dependencies = [
  "hangar-control",
  "hangar-core",
  "hangar-places",
+ "hangar-server",
  "image",
  "serde",
  "serde_json",
@@ -3098,7 +3099,23 @@ dependencies = [
 name = "hangar-places"
 version = "0.1.0"
 dependencies = [
+ "hangar-core",
+ "hangar-server",
+ "hangar-sync",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
+name = "hangar-server"
+version = "0.1.0"
+dependencies = [
  "base64 0.22.1",
+ "hangar-control",
  "hangar-core",
  "hangar-sync",
  "png 0.18.1",
@@ -3108,9 +3125,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tiny_http",
- "ureq",
- "windows 0.62.2",
- "windows-core 0.62.2",
 ]
 
 [[package]]

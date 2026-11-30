@@ -1,13 +1,16 @@
-//! The bridge port: a tokenless HTTP server on 127.0.0.1:BRIDGE_PORT that Hangar's bridge plugin in
-//! Studio polls. Ported from Rojo Manager's auto-connect server, on its own port so both apps run
-//! side by side. Everything arriving here is untrusted: any local program can send it.
+//! The bridge port: a tokenless HTTP server on 127.0.0.1 that Hangar's bridge plugin in Studio polls,
+//! BRIDGE_PORT unless the host picks another. Ported from Rojo Manager's auto-connect server, on its
+//! own port so both apps run side by side. Everything arriving here is untrusted: any local program
+//! can send it.
 //!
-//! - POST /activate     whether a token from a place file is one Hangar issued (once each)
+//! - POST /activate     whether a token from a place file is one the host issued (once each)
 //! - POST /bridge/<id>  a bridge's poll; held until a command or a sync for it, or BRIDGE_HOLD
 //! - POST /output       new lines of Studio's Output
 //! - POST /changes/<id> edits made in a bridge's Studio, written back to files (see docs/sync.md)
 //! - POST /upload/<id>  a command's large result (an export, a render), kept until taken
 //! - POST /selection/<id> what is selected in a bridge's Studio, when it changes
+//! - POST /resolve/<id> the widget's Use files or Keep Studio, for every divergence of its Studio
+//! - POST /disconnect/<id> the widget's Disconnect: forget the bridge now
 //! - GET  /keep-cursor  whether the playtest asking runs in a hidden Studio
 
 use std::io::{self, Read, Write};
@@ -19,17 +22,11 @@ use std::thread;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::engine::Engine;
+use crate::engine::{Connection, Keep, Server};
 
-/// Fixed so the bridge can find it; Rojo Manager's is 34871. HANGAR_BRIDGE_PORT moves it, for a
-/// second Hangar beside the installed one: Studios it opens find it through their place file, and
-/// the Hangar button still reaches this one.
+/// The bridge's default port, the Hangar app's and hangar-sync serve's alike, so one plugin finds
+/// whichever runs. Rojo Manager's is 34871.
 pub const BRIDGE_PORT: u16 = 34881;
-
-/// The port to serve the bridges on: HANGAR_BRIDGE_PORT, or BRIDGE_PORT.
-pub(crate) fn port() -> u16 {
-    std::env::var("HANGAR_BRIDGE_PORT").ok().and_then(|port| port.parse().ok()).unwrap_or(BRIDGE_PORT)
-}
 /// A poll can carry a command's result, such as the output of agent Luau.
 const MAX_BODY: usize = 1024 * 1024;
 /// Studio's changes can carry models of what was added; the bridge splits batches larger than this.
@@ -56,7 +53,7 @@ pub use hangar_core::Level;
 /// happened in its Studio, and how Hangar sync went (see docs/sync.md).
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Poll {
+pub struct Poll {
     pub place_id: u64,
     #[serde(default)]
     pub place_name: Option<String>,
@@ -101,7 +98,7 @@ pub(crate) struct Selection {
 /// Where a hydrate found Studio and files apart: scripts whose Source differs, Hangar's instances
 /// Studio lacks, and Studio-only instances where files own the children.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
-pub(crate) struct Diverged {
+pub struct Diverged {
     #[serde(default)]
     pub differs: Vec<String>,
     #[serde(default)]
@@ -113,7 +110,7 @@ pub(crate) struct Diverged {
 /// A Studio-only instance, by the key the bridge gave it until its next hydrate.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Extra {
+pub struct Extra {
     pub key: String,
     pub parent: String,
     pub name: String,
@@ -131,7 +128,7 @@ pub(crate) struct Changes {
 
 /// What a bridge says of itself: its version, and the playtest its Studio runs.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
-pub(crate) struct Reported {
+pub struct Reported {
     #[serde(default)]
     pub bridge: Option<u32>,
     /// "play", "run" or "multi".
@@ -144,7 +141,7 @@ pub(crate) struct Reported {
 /// A hydrate's outcome, in subtrees: Hangar's nodes it matched and lacks, and Studio-only children
 /// of matched instances.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub(crate) struct Hydrated {
+pub struct Hydrated {
     pub matched: u64,
     pub missing: u64,
     pub extra: u64,
@@ -156,9 +153,15 @@ struct Activate {
     token: String,
 }
 
+/// The widget's pick for every divergence of its Studio.
+#[derive(Debug, Deserialize)]
+struct Resolve {
+    keep: Keep,
+}
+
 /// A command's outcome: its return value, or the error message when not `ok`.
 #[derive(Debug, Deserialize)]
-pub(crate) struct CommandResult {
+pub struct CommandResult {
     pub id: u64,
     pub ok: bool,
     #[serde(default)]
@@ -168,7 +171,7 @@ pub(crate) struct CommandResult {
 /// New lines of Studio's Output, as a bridge in one DataModel sends them.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct OutputBatch {
+pub struct OutputBatch {
     pub place_id: u64,
     #[serde(default)]
     pub place_name: Option<String>,
@@ -177,7 +180,7 @@ pub(crate) struct OutputBatch {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct ReportedLine {
+pub struct ReportedLine {
     pub text: String,
     pub kind: Level,
 }
@@ -197,7 +200,7 @@ impl Drop for BridgePort {
 }
 
 /// Serve the bridges on 127.0.0.1:`port`. Fails when another program holds the port.
-pub(crate) fn serve(engine: Arc<Engine>, port: u16) -> io::Result<BridgePort> {
+pub(crate) fn serve(engine: Arc<Server>, port: u16) -> io::Result<BridgePort> {
     // std sets no SO_REUSEADDR on Windows, so binding a taken port fails here.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let port = listener.local_addr()?.port();
@@ -216,7 +219,7 @@ pub(crate) fn serve(engine: Arc<Engine>, port: u16) -> io::Result<BridgePort> {
     Ok(BridgePort { server })
 }
 
-fn route(engine: &Arc<Engine>, port: u16, request: &mut tiny_http::Request) -> (u16, Value) {
+fn route(engine: &Arc<Server>, port: u16, request: &mut tiny_http::Request) -> (u16, Value) {
     // Browsers send an Origin; a web page must not reach Studio through here.
     if header(request, "Origin").is_some() {
         return (404, json!({}));
@@ -225,7 +228,7 @@ fn route(engine: &Arc<Engine>, port: u16, request: &mut tiny_http::Request) -> (
     let url = request_path(request).trim_matches('/').to_string();
     let (route, rest) = url.split_once('/').unwrap_or((url.as_str(), ""));
     let id = rest.bytes().all(|b| b.is_ascii_digit()).then(|| rest.parse::<u64>().ok()).flatten();
-    let connection = request.remote_addr().map(|client| (client.port(), port));
+    let connection: Option<Connection> = request.remote_addr().map(|client| (client.port(), port));
     match (post, route, id) {
         (true, "changes", Some(id)) => match parse::<Changes>(request, MAX_CHANGES_BODY) {
             Ok(changes) => (200, engine.studio_changes(id, changes)),
@@ -249,8 +252,19 @@ fn route(engine: &Arc<Engine>, port: u16, request: &mut tiny_http::Request) -> (
             Ok(poll) => (200, engine.poll_bridge(id, poll, connection)),
             Err(error) => (400, json!({ "error": error })),
         },
+        (true, "resolve", Some(id)) => match parse::<Resolve>(request, MAX_BODY) {
+            Ok(resolve) => match engine.resolve_bridge(id, resolve.keep) {
+                Ok(message) => (200, json!({ "ok": true, "message": message })),
+                Err(error) => (200, json!({ "ok": false, "message": error })),
+            },
+            Err(error) => (400, json!({ "error": error })),
+        },
+        (true, "disconnect", Some(id)) => {
+            engine.disconnect(id);
+            (200, json!({}))
+        }
         (true, "activate", None) if rest.is_empty() => match parse::<Activate>(request, MAX_BODY) {
-            Ok(activate) => (200, json!({ "ok": engine.activate(&activate.token) })),
+            Ok(activate) => (200, json!({ "ok": engine.host().activate(&activate.token) })),
             Err(error) => (400, json!({ "error": error })),
         },
         (true, "output", None) if rest.is_empty() => match parse::<OutputBatch>(request, MAX_BODY) {
@@ -260,7 +274,9 @@ fn route(engine: &Arc<Engine>, port: u16, request: &mut tiny_http::Request) -> (
             }
             Err(error) => (400, json!({ "error": error })),
         },
-        (false, "keep-cursor", None) if rest.is_empty() => (200, json!({ "keep": engine.keep_cursor(connection) })),
+        (false, "keep-cursor", None) if rest.is_empty() => {
+            (200, json!({ "keep": engine.host().keep_cursor(connection) }))
+        }
         _ => (404, json!({})),
     }
 }

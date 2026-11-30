@@ -13,6 +13,8 @@ rust-version = "1.90"
 [workspace.dependencies]
 hangar-core = { path = "crates/core" }
 hangar-sync = { path = "crates/sync" }
+hangar-server = { path = "crates/server" }
+hangar-control = { path = "crates/control" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

@@ -316,7 +316,10 @@ impl Hub {
         let hub = self.me.upgrade();
         std::thread::spawn(move || {
             let Some(hub) = hub else { return };
-            let result = install::install_bridge(&install::plugins_dir(), &hub.data);
+            let result = match install::plugins_dir() {
+                Some(plugins) => install::install_bridge(&plugins, &hub.data),
+                None => Err("Studio has no plugins folder here".into()),
+            };
             let fresh = bridge_status(&hub.data);
             hub.lock().bridge = BridgeStatus { last: Some(result), ..fresh };
             (hub.changed)();
@@ -325,7 +328,7 @@ impl Hub {
 
     /// Why a Studio Hangar opens could not reach it, when the bridge plugin is missing.
     fn bridge_missing() -> Option<&'static str> {
-        let installed = install::plugins_dir().join(install::BRIDGE_PLUGIN).is_file();
+        let installed = install::plugins_dir().is_some_and(|dir| dir.join(install::BRIDGE_PLUGIN).is_file());
         (!installed).then_some(NO_BRIDGE)
     }
 
@@ -852,6 +855,7 @@ impl Hub {
                 (self.changed)();
             }
             EngineEvent::Notice(message) => self.notice(message),
+            EngineEvent::Studio { .. } => {}
             // Studio edits two-way sync wrote show in the lane's agents' activity; a place's stay in
             // its sync log.
             EngineEvent::Log { target, wrote: Some(wrote), .. } if target.lane.is_some() => {
@@ -1240,23 +1244,7 @@ impl Handler for Hub {
                 "No playtest is running. Start one with playtest, then run Luau in its server.",
             ));
         }
-        let result = match self.engine.run_luau(&target, &call.code, context) {
-            Ok(reply) => {
-                let printed = reply.get("output").and_then(Value::as_array).cloned().unwrap_or_default();
-                let output = printed
-                    .iter()
-                    .enumerate()
-                    .map(|(seq, line)| hangar_control::OutputLine {
-                        seq: seq as u64 + 1,
-                        level: Level::Output,
-                        text: line.as_str().map_or_else(|| line.to_string(), str::to_string),
-                    })
-                    .collect();
-                let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(true);
-                LuauResult { ok, value: reply.get("returnValue").cloned().unwrap_or(Value::Null), output }
-            }
-            Err(error) => LuauResult { ok: false, value: Value::String(error), output: Vec::new() },
-        };
+        let result = hangar_server::luau_result(self.engine.run_luau(&target, &call.code, context));
         let error = (!result.ok).then(|| match &result.value {
             Value::String(text) => text.clone(),
             other => other.to_string(),
@@ -1480,6 +1468,10 @@ impl Handler for Hub {
                 let target = self.lane_target(session)?;
                 Ok(SyncReply::Owner { file: self.engine.owner(&target, &id).map_err(ControlError::bad)? })
             }
+            SyncCall::Barrier => {
+                let target = self.lane_target(session)?;
+                Ok(SyncReply::Synced { synced: self.engine.barrier(&target).map_err(ControlError::bad)? })
+            }
             // Only the session's own lane: a place's divergences are the user's to settle.
             SyncCall::Resolve { keys, keep } => {
                 let target = self.lane_target(session)?;
@@ -1619,7 +1611,7 @@ fn find(account: &Account, workspace: WorkspaceId, agent: AgentId) -> Option<(us
 
 /// The bridge plugin in Studio's Plugins folder, as Settings shows it. A few file checks.
 fn bridge_status(data: &Path) -> BridgeStatus {
-    let plugins = install::plugins_dir();
+    let plugins = install::plugins_dir().unwrap_or_default();
     BridgeStatus {
         installed: plugins.join(install::BRIDGE_PLUGIN).is_file(),
         version: install::installed_bridge(&plugins, data).map(|b| b.bridge),

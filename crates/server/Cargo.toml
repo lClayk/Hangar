@@ -1,0 +1,25 @@
+[package]
+name = "hangar-server"
+description = "Hangar Sync's server: serves Rojo projects to Studio through the HangarBridge plugin, shared by the Hangar app and the hangar-sync CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hangar-core.workspace = true
+hangar-sync.workspace = true
+hangar-control.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64 = "0.22"
+# Saves renders of Studio's viewport.
+png = "0.18"
+# Plain HTTP/1.1 server for the bridge port.
+tiny_http = "0.12"
+
+[dev-dependencies]
+tempfile = "3"
+# Reads the installed bridge plugin back in a test.
+rbx_binary = "3"
+rbx_dom_weak = "4.2"

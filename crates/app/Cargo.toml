@@ -15,6 +15,7 @@ hangar-core.workspace = true
 hangar-cloud = { path = "../cloud" }
 hangar-control = { path = "../control" }
 hangar-places = { path = "../places" }
+hangar-server.workspace = true
 gpui-kit = "0.9"
 tray-icon = "0.26"
 async-channel = "2.5"

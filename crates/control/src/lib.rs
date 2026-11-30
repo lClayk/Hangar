@@ -1,12 +1,15 @@
-//! The control API between Hangar's host and HangarMCP, the stdio MCP server each agent session runs.
+//! The control API between a host and the agent tools that attach to it: the Hangar app and
+//! HangarMCP, or hangar-sync serve and any process driving its Studios (see docs/sync.md, Attach).
 //!
 //! The host owns every decision. It implements [`Handler`] and starts a [`ControlServer`] at launch:
-//! a token-protected HTTP server on a random 127.0.0.1 port that writes `{port, token, pid}` to
-//! `control.json` in the data dir ([`control_path`]). It calls [`Notifier::notify`] whenever the user
-//! decides an approval or a session ends, so held approval waits look again, and
-//! [`ControlServer::close`] on exit.
+//! a token-protected HTTP server on a random 127.0.0.1 port that writes `{port, token, pid, bridge}`
+//! to its control file in the data dir: `control.json` for the app ([`control_path`]),
+//! `control-<bridge port>.json` for hangar-sync serve ([`bridge_control_path`]). `bridge` is the
+//! Studio bridge port the host owns, so [`Client::for_bridge`] finds whoever owns a port. The app
+//! calls [`Notifier::notify`] whenever the user decides an approval or a session ends, so held
+//! approval waits look again, and every host calls [`ControlServer::close`] on exit.
 //!
-//! HangarMCP uses a [`Client`]: it reads `control.json` on each call and sends typed calls
+//! Agent tools use a [`Client`]: it reads the control file on each call and sends typed calls
 //! ([`protocol`]), each answered with its `Call::Reply`. Nothing secret flows toward the agent: keys
 //! stay in the host, which runs keyed actions itself and replies with their results.
 
@@ -23,9 +26,15 @@ pub use server::{ControlServer, MAX_BODY, Notifier, WAIT};
 
 use std::path::PathBuf;
 
-/// The running host's `control.json`.
+/// The running Hangar app's `control.json`.
 pub fn control_path() -> Option<PathBuf> {
     data_dir().map(|dir| dir.join("control.json"))
+}
+
+/// The control file of a host other than the app (hangar-sync serve) that owns Studio's bridge
+/// port `port`.
+pub fn bridge_control_path(port: u16) -> Option<PathBuf> {
+    data_dir().map(|dir| dir.join(format!("control-{port}.json")))
 }
 
 /// A call the host understood but refused; `status` is the HTTP status it is sent with.

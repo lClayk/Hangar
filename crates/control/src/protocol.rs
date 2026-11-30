@@ -386,7 +386,8 @@ pub struct Lane {
 /// all) for the files or for Studio. `select`: select in the lane's Studio what the file at `path`
 /// makes. `selection`: what is selected there, with the files behind it. `import`: a new project
 /// at `path` (an empty folder inside the working directory) from the place open in the Studio
-/// `studio` (a bridge id from `status`).
+/// `studio` (a bridge id from `status`). `barrier`: wait (10 s at most) until every Studio of the
+/// lane has applied the latest file change; replies with that revision.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum SyncCall {
@@ -415,6 +416,7 @@ pub enum SyncCall {
         #[serde(default)]
         name: Option<String>,
     },
+    Barrier,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -443,6 +445,10 @@ pub enum SyncReply {
         /// Files and folders written, the project file among them.
         files: usize,
         skipped: Vec<String>,
+    },
+    /// Every Studio has applied this revision.
+    Synced {
+        synced: u64,
     },
     /// Last: an untagged reply whose only field may be missing matches anything.
     Owner {
@@ -621,16 +627,22 @@ macro_rules! calls {
             type Reply = $reply;
         })*
 
-        /// What the host implements. Methods run on a thread of their own per call and may
-        /// block (opening Studio, running an allowed action). Errors reach the agent as tool errors.
+        /// What the host implements: the Hangar app all of it, hangar-sync serve the Studio and
+        /// sync calls. Methods run on a thread of their own per call and may block (opening Studio,
+        /// running an allowed action). Errors reach the agent as tool errors; a call the host does
+        /// not offer answers 404.
         pub trait Handler: Send + Sync + 'static {
             /// Opens a session for an agent (see `Register`).
             fn register(&self, call: Register) -> Result<Registered, ControlError>;
             /// Where an approval stands right now. It must not wait for the user: the server holds
             /// waits and asks again after each `Notifier::notify`. It may run the action once the user
             /// allowed it, answering `Done`.
-            fn approval(&self, session: SessionId, approval: ApprovalId) -> Result<ActionReply, ControlError>;
-            $($(#[$doc])* fn $method(&self, session: SessionId, call: $call) -> Result<$reply, ControlError>;)*
+            fn approval(&self, _session: SessionId, _approval: ApprovalId) -> Result<ActionReply, ControlError> {
+                Err(unoffered(WaitApproval::OP))
+            }
+            $($(#[$doc])* fn $method(&self, _session: SessionId, _call: $call) -> Result<$reply, ControlError> {
+                Err(unoffered(stringify!($method)))
+            })*
         }
 
         /// Runs `op` on the handler, or None for an op not listed here.
@@ -669,6 +681,11 @@ calls! {
     ProxyCall => proxy_call -> (), 15;
     /// Ends the session; anything still waiting is denied. Ending an ended session is fine.
     EndSession => end -> (), 15;
+}
+
+/// The error for a call this host does not offer.
+fn unoffered(op: &str) -> ControlError {
+    ControlError::new(format!("This host does not offer {op}"), 404)
 }
 
 /// Parses a call's args, runs it, and serializes its reply.
@@ -732,6 +749,7 @@ mod tests {
             SyncReply::Selected { selected: vec!["Workspace/Door".into()] },
             SyncReply::Selection { selection: vec![selected] },
             SyncReply::Imported { imported: "C:/MyGame/Lobby".into(), files: 3, skipped: vec!["x: y".into()] },
+            SyncReply::Synced { synced: 7 },
         ] {
             assert_eq!(serde_json::from_value::<SyncReply>(serde_json::to_value(&reply).unwrap()).unwrap(), reply);
         }

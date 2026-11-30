@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::protocol::{self, ActionReply, ApprovalId, Call, Handler, Register, SessionId, WaitApproval};
-use crate::{ControlError, control_path};
+use crate::{ControlError, bridge_control_path, control_path};
 
 /// The largest call body, enough for long Luau.
 pub const MAX_BODY: usize = 1024 * 1024;
@@ -60,10 +60,18 @@ pub struct ControlServer {
 }
 
 impl ControlServer {
-    /// Serves `handler`, recording the server in [`control_path`].
-    pub fn start(handler: Arc<dyn Handler>, notifier: Notifier) -> io::Result<ControlServer> {
+    /// Serves the app's `handler`, recording the server in [`control_path`] with the bridge port the
+    /// app owns, if it got one.
+    pub fn start(handler: Arc<dyn Handler>, notifier: Notifier, bridge: Option<u16>) -> io::Result<ControlServer> {
         let path = control_path().ok_or_else(|| io::Error::other("No data folder"))?;
-        Self::start_at(handler, notifier, path, WAIT)
+        Self::serve(handler, notifier, path, WAIT, bridge)
+    }
+
+    /// Serves the `handler` of a host other than the app that owns the bridge port `bridge`,
+    /// recording the server in [`bridge_control_path`].
+    pub fn start_for_bridge(handler: Arc<dyn Handler>, bridge: u16) -> io::Result<ControlServer> {
+        let path = bridge_control_path(bridge).ok_or_else(|| io::Error::other("No data folder"))?;
+        Self::serve(handler, Notifier::default(), path, WAIT, Some(bridge))
     }
 
     /// As `start`, with control.json at `path` and approval waits held up to `wait`; for tests.
@@ -72,6 +80,16 @@ impl ControlServer {
         notifier: Notifier,
         path: PathBuf,
         wait: Duration,
+    ) -> io::Result<ControlServer> {
+        Self::serve(handler, notifier, path, wait, None)
+    }
+
+    fn serve(
+        handler: Arc<dyn Handler>,
+        notifier: Notifier,
+        path: PathBuf,
+        wait: Duration,
+        bridge: Option<u16>,
     ) -> io::Result<ControlServer> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
@@ -97,7 +115,7 @@ impl ControlServer {
                 });
             }
         })?;
-        write_control_file(&path, port, &token)?;
+        write_control_file(&path, port, &token, bridge)?;
         Ok(ControlServer { port, token, path, server })
     }
 
@@ -213,11 +231,12 @@ fn new_token() -> io::Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn write_control_file(path: &std::path::Path, port: u16, token: &str) -> io::Result<()> {
+fn write_control_file(path: &std::path::Path, port: u16, token: &str, bridge: Option<u16>) -> io::Result<()> {
     let dir = path.parent().ok_or_else(|| io::Error::other("Invalid data folder"))?;
     std::fs::create_dir_all(dir)?;
     let mut file = tempfile::Builder::new().prefix("control-").suffix(".tmp").tempfile_in(dir)?;
-    serde_json::to_writer(&mut file, &json!({ "port": port, "token": token, "pid": std::process::id() }))?;
+    let info = json!({ "port": port, "token": token, "pid": std::process::id(), "bridge": bridge });
+    serde_json::to_writer(&mut file, &info)?;
     file.persist(path)?;
     Ok(())
 }

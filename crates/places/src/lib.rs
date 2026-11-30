@@ -1,7 +1,6 @@
-//! Hangar's places engine, ported from Rojo Manager and cut down to Hangar's model: sync for places
-//! and lanes, the Studio windows Hangar opens for them (shown or hidden, muted while hidden, closed
-//! when idle), and Hangar's bridge plugin in Studio, which applies Hangar sync, runs Luau, starts and
-//! stops playtests, and streams Studio's Output. No UI.
+//! Hangar's places engine: sync for places and lanes, and the Studio windows Hangar opens for them
+//! (shown or hidden, muted while hidden, closed when idle). Hangar Sync itself, the bridge port and
+//! the bridge plugin are `hangar_server`'s, shared with the standalone hangar-sync CLI. No UI.
 //!
 //! # Model
 //!
@@ -69,7 +68,7 @@
 //!
 //! // The bridge plugin, built in process: dormant until its Hangar button is clicked, or until Hangar
 //! // confirms the one-time token open_studio writes into a place file it built (POST /activate).
-//! install::install_bridge(&install::plugins_dir(), &data_dir)?;
+//! install::install_bridge(&install::plugins_dir().unwrap(), &data_dir)?;
 //! install::installed_bridge(&plugins_dir, &data_dir);  // Some(BridgeBuild) once installed
 //!
 //! engine.shutdown();                                   // stops every sync; Studios stay open
@@ -88,23 +87,19 @@
 //! to still be Studio, and never ends a process by name. Studios Hangar opened are recorded in
 //! studios.json in the data folder, so a restarted Hangar can still close them.
 
-mod bridge;
 pub mod check;
 mod engine;
 pub mod install;
 pub mod lanes;
-mod link;
 mod procs;
-pub mod render;
 mod studio_process;
 #[cfg(windows)]
 mod studio_sound;
 
-pub use bridge::{BRIDGE_PORT, Context};
-pub use engine::{
-    Divergence, DivergenceKind, Engine, Event, FIRST_PORT, Keep, LogLine, MAX_IDLE_CLOSE, OutputLine, OutputPage,
-    PLAYTEST_BRIDGE, Playtest, SYNC_BRIDGE, Status, StudioPlace, StudioState, StudioWrite, TargetId, WRITEBACK_BRIDGE,
-    place_file,
-};
+pub use engine::{Engine, FIRST_PORT, MAX_IDLE_CLOSE, Status, StudioPlace, StudioState, bridge_port};
 pub use hangar_core::{Level, StudioSync, data_dir};
+pub use hangar_server::{
+    BRIDGE_PORT, CHOOSE_BRIDGE, Context, Divergence, DivergenceKind, Event, Keep, LogLine, OutputLine, OutputPage,
+    PLAYTEST_BRIDGE, Playtest, SYNC_BRIDGE, StudioWrite, TargetId, WRITEBACK_BRIDGE, place_file, render,
+};
 pub use lanes::DiffStats;

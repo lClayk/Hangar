@@ -134,6 +134,7 @@ impl Handler for Fake {
         self.record("sync", Some(session), &call);
         Ok(match call {
             SyncCall::Status => SyncReply::Status { targets: Vec::new(), studios: Vec::new() },
+            SyncCall::Barrier => SyncReply::Synced { synced: 3 },
             SyncCall::Build { path, .. } => SyncReply::Built { built: path },
             SyncCall::Owner { .. } => SyncReply::Owner { file: Some("C:/MyGame/src/main.server.luau".into()) },
             SyncCall::Resolve { keys, .. } => SyncReply::Resolved { resolved: format!("Resolved {}", keys.len()) },
