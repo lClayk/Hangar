@@ -2046,9 +2046,8 @@ fn shortcuts_sheet(cx: &mut Context<Hangar>) -> Div {
                         .text_color(rgb(c().title))
                         .child("Shortcuts"),
                 )
-                .child(kbd("Esc"))
                 .child(
-                    icon_button("shortcuts-close", "x", "Close")
+                    close_button("shortcuts-close")
                         .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
                 ),
         )

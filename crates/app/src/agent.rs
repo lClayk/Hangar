@@ -745,9 +745,8 @@ pub fn diff_sheet(sheet: &DiffSheet, height: f32, cx: &mut Context<Hangar>) -> D
                         .child(file),
                 )
                 .child(open)
-                .child(div().ml(px(4.)).child(kbd("Esc")))
                 .child(
-                    icon_button("diff-close", "x", "Close")
+                    close_button("diff-close")
                         .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
                 ),
         )

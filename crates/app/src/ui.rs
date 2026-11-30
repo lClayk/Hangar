@@ -602,6 +602,11 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str, hint: &'static 
     ghost_icon(id, name, 26., 14., lit).tooltip(tip(hint))
 }
 
+/// The close button of a sheet (diff, sync, shortcuts): an `icon_button` whose tooltip names Esc.
+pub fn close_button(id: impl Into<ElementId>) -> Stateful<Div> {
+    ghost_icon(id, "x", 26., 14., c().title).tooltip(tip_keys("Close", "Esc"))
+}
+
 /// A 28px square ghost button with a 16px icon, for the title bar and top bars.
 pub fn tool_button(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div> {
     ghost_icon(id, name, 28., 16., c().title)

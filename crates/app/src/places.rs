@@ -566,9 +566,8 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
                         .text_color(rgb(c().title))
                         .child(title),
                 )
-                .child(kbd("Esc"))
                 .child(
-                    icon_button("sync-close", "x", "Close")
+                    close_button("sync-close")
                         .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
                 ),
         )
