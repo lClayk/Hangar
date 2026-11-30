@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// The bridge plugin's file in Studio's Plugins folder. Rojo Manager's is RojoManagerRojo.rbxm.
 pub const BRIDGE_PLUGIN: &str = "HangarBridge.rbxm";
 /// The `VERSION` in bridge/HangarBridge.luau; raise both together.
-pub const BRIDGE_VERSION: u32 = 3;
+pub const BRIDGE_VERSION: u32 = 4;
 const BRIDGE_SCRIPT: &str = include_str!("../bridge/HangarBridge.luau");
 const PATCH_SCRIPT: &str = include_str!("../bridge/patch_rojo_plugin.luau");
 const STAMP_SCRIPT: &str = include_str!("../bridge/stamp_token.luau");
