@@ -1,0 +1,339 @@
+//! Menus: the account menu, the agent page's More menu, and right-click menus anchored at the
+//! cursor. One is open at a time (`Hangar::menu`). Up and Down move its one highlight, which the
+//! pointer moves too; Enter picks, Escape or a click outside closes.
+//!
+//! A new menu is a `MenuKind` (where it opens and how wide it is), its rows in `Hangar::menu_rows`
+//! and what each `MenuAction` does in `Hangar::pick`. Open one with `Hangar::open_menu`; for a
+//! right-click menu pass the click's position: `.on_mouse_down(MouseButton::Right, cx.listener(
+//! |this, e: &MouseDownEvent, _, cx| this.open_menu(MenuKind::..., e.position, cx)))`.
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use hangar_core::Command;
+
+use crate::theme::*;
+use crate::ui::*;
+use crate::view::{Hangar, Page, Section, TITLE_BAR, TITLE_INSET, avatar, eid};
+
+/// Which menu is open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MenuKind {
+    /// Under the game name in the title bar.
+    Account,
+    /// The agent page's More menu, for agent `index`.
+    Agent(usize),
+}
+
+impl MenuKind {
+    fn width(self) -> f32 {
+        match self {
+            MenuKind::Account => 250.,
+            MenuKind::Agent(_) => 210.,
+        }
+    }
+}
+
+/// The open menu: what it is, the window point it opens from, and its highlighted item.
+pub struct OpenMenu {
+    pub kind: MenuKind,
+    pub at: Point<Pixels>,
+    /// Which corner of the menu sits at `at`.
+    pub corner: Anchor,
+    /// An index into the menu's items (rows that can be picked), not its rows.
+    pub selected: Option<usize>,
+}
+
+/// What picking a menu item does.
+#[derive(Clone, Copy)]
+pub enum MenuAction {
+    Workspace(usize),
+    NewGame,
+    Settings,
+    Account,
+    Help,
+    SignOut,
+    Rename(usize),
+    CopyGoal(usize),
+    RevokeAllows(usize),
+    RemoveAgent(usize),
+}
+
+/// What leads a menu item.
+pub enum Lead {
+    Icon(&'static str),
+    /// A game's letter mark.
+    Avatar(String),
+}
+
+/// One row of a menu.
+pub enum Row {
+    /// Something to pick. A `danger` item draws in red; `checked` marks the current one; `keys` is
+    /// its shortcut, in faint.
+    Item {
+        lead: Lead,
+        label: SharedString,
+        keys: Option<&'static str>,
+        danger: bool,
+        checked: bool,
+        action: MenuAction,
+    },
+    /// A hairline between groups.
+    Rule,
+    /// A small muted heading over a group.
+    Label(&'static str),
+    /// The account menu's name and email.
+    Profile,
+}
+
+fn item(lead: Lead, label: impl Into<SharedString>, action: MenuAction) -> Row {
+    Row::Item { lead, label: label.into(), keys: None, danger: false, checked: false, action }
+}
+
+impl Hangar {
+    /// Opens `kind` from window point `at`, or closes it when it is the one open.
+    pub fn open_menu(&mut self, kind: MenuKind, at: Point<Pixels>, corner: Anchor, cx: &mut Context<Self>) {
+        self.menu = match &self.menu {
+            Some(open) if open.kind == kind => None,
+            _ => Some(OpenMenu { kind, at, corner, selected: None }),
+        };
+        self.overlay_seq += 1;
+        cx.notify();
+    }
+
+    pub fn close_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// The rows of menu `kind`, as they are now.
+    fn menu_rows(&self, kind: MenuKind) -> Vec<Row> {
+        match kind {
+            MenuKind::Account => {
+                let mut rows = vec![Row::Profile, Row::Rule, Row::Label("Games")];
+                rows.extend(self.account.workspaces.iter().enumerate().map(|(index, workspace)| Row::Item {
+                    lead: Lead::Avatar(workspace.name.clone()),
+                    label: workspace.name.clone().into(),
+                    keys: None,
+                    danger: false,
+                    checked: index == self.current,
+                    action: MenuAction::Workspace(index),
+                }));
+                rows.extend([
+                    item(Lead::Icon("plus"), "New game", MenuAction::NewGame),
+                    Row::Rule,
+                    Row::Item {
+                        lead: Lead::Icon("gear"),
+                        label: "Settings".into(),
+                        keys: Some("Ctrl ,"),
+                        danger: false,
+                        checked: false,
+                        action: MenuAction::Settings,
+                    },
+                    item(Lead::Icon("user"), "Account", MenuAction::Account),
+                    item(Lead::Icon("help"), "Help and feedback", MenuAction::Help),
+                    Row::Rule,
+                    item(Lead::Icon("sign-out"), "Sign out", MenuAction::SignOut),
+                ]);
+                rows
+            }
+            MenuKind::Agent(agent) => {
+                let Some(found) = self.workspace().agents.get(agent) else { return Vec::new() };
+                let mut rows = vec![
+                    item(Lead::Icon("pencil"), "Rename", MenuAction::Rename(agent)),
+                    item(Lead::Icon("copy"), "Copy goal", MenuAction::CopyGoal(agent)),
+                ];
+                if found.live() && !found.session_allows.is_empty() {
+                    rows.push(item(Lead::Icon("shield"), "Revoke session allowances", MenuAction::RevokeAllows(agent)));
+                }
+                if found.removable() {
+                    rows.push(Row::Rule);
+                    rows.push(Row::Item {
+                        lead: Lead::Icon("trash"),
+                        label: "Remove".into(),
+                        keys: None,
+                        danger: true,
+                        checked: false,
+                        action: MenuAction::RemoveAgent(agent),
+                    });
+                }
+                rows
+            }
+        }
+    }
+
+    fn menu_actions(&self, kind: MenuKind) -> Vec<MenuAction> {
+        self.menu_rows(kind)
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Item { action, .. } => Some(action),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Moves the open menu's highlight by `step`, wrapping around.
+    pub fn menu_step(&mut self, step: isize, cx: &mut Context<Self>) {
+        let Some(kind) = self.menu.as_ref().map(|m| m.kind) else { return };
+        let count = self.menu_actions(kind).len() as isize;
+        if let Some(menu) = &mut self.menu
+            && count > 0
+        {
+            let next = match menu.selected {
+                Some(at) => (at as isize + step).rem_euclid(count),
+                None if step > 0 => 0,
+                None => count - 1,
+            };
+            menu.selected = Some(next as usize);
+            cx.notify();
+        }
+    }
+
+    /// Picks the open menu's highlighted item, if any.
+    pub fn menu_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((kind, Some(selected))) = self.menu.as_ref().map(|m| (m.kind, m.selected)) else { return };
+        if let Some(action) = self.menu_actions(kind).get(selected).copied() {
+            self.pick(action, window, cx);
+        }
+    }
+
+    fn pick(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        match action {
+            MenuAction::Workspace(index) => self.switch_workspace(index, cx),
+            MenuAction::NewGame => self.open_workspace(None, window, cx),
+            MenuAction::Settings => self.go(Page::Settings(Section::Appearance), cx),
+            MenuAction::Account => self.go(Page::Settings(Section::Account), cx),
+            MenuAction::Help => cx.open_url("https://github.com/lClayk/Hangar/issues"),
+            MenuAction::SignOut => self.sign_out(cx),
+            MenuAction::Rename(agent) => self.open_rename(agent, window, cx),
+            MenuAction::CopyGoal(agent) => {
+                if let Some(a) = self.workspace().agents.get(agent) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(a.goal.clone()));
+                    self.toast("Goal copied", cx);
+                }
+            }
+            MenuAction::RevokeAllows(agent) => {
+                if let Some(id) = self.workspace().agents.get(agent).map(|a| a.id) {
+                    self.run(Command::RevokeAllows { workspace: self.workspace_id(), agent: id });
+                }
+            }
+            MenuAction::RemoveAgent(agent) => self.confirm(crate::forms::Confirm::RemoveAgent(agent), window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Where the account menu opens: under the game name.
+    pub fn account_menu_at() -> Point<Pixels> {
+        point(px(TITLE_INSET - 6.), px(TITLE_BAR))
+    }
+
+    /// The open menu over a scrim that closes it, or nothing.
+    pub fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.menu.as_ref()?;
+        let mut panel = div()
+            .id("menu")
+            .relative()
+            .w(px(menu.kind.width()))
+            .p(px(4.))
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(c().edge))
+            .bg(rgb(c().pop))
+            .shadow_lg()
+            .occlude();
+        let mut index = 0;
+        for row in self.menu_rows(menu.kind) {
+            panel = match row {
+                Row::Rule => panel.child(rule()),
+                Row::Label(text) => panel.child(meta(text).px(px(8.)).pt(px(6.)).pb(px(2.))),
+                Row::Profile => panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(8.))
+                        .pt(px(8.))
+                        .pb(px(6.))
+                        .child(avatar("Alex Rivera", 28.))
+                        .child(
+                            div()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(c().title))
+                                        .child("Alex Rivera"),
+                                )
+                                .child(meta("alex@example.com")),
+                        ),
+                ),
+                Row::Item { lead, label, keys, danger, checked, action } => {
+                    let at = index;
+                    index += 1;
+                    let color = if danger { c().red } else { c().muted };
+                    let lead = match lead {
+                        Lead::Icon(name) => icon(name, 14., color).into_any_element(),
+                        Lead::Avatar(name) => avatar(&name, 16.).rounded(px(4.)).into_any_element(),
+                    };
+                    panel.child(
+                        menu_item(eid("menu-item", at))
+                            .when(menu.selected == Some(at), |d| d.bg(rgb(c().input)))
+                            .when(danger, |d| d.text_color(rgb(c().red)))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if let (true, Some(menu)) = (*hovered, &mut this.menu)
+                                    && menu.selected != Some(at)
+                                {
+                                    menu.selected = Some(at);
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, window, cx| this.pick(action, window, cx)))
+                            .child(lead)
+                            .child(div().flex_1().min_w_0().truncate().child(label))
+                            .when_some(keys, |d, keys| d.child(time(keys)))
+                            .when(checked, |d| d.child(icon("check", 14., c().muted))),
+                    )
+                }
+            };
+        }
+        let panel = panel
+            .with_animation(eid("menu-in", self.overlay_seq), ease(160), |el, t| el.opacity(t).top(px(-4. * (1. - t))));
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                // Clicking anywhere outside the menu closes it.
+                .child(
+                    div()
+                        .id("menu-scrim")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_menu(cx))),
+                )
+                .child(anchored().position(menu.at).anchor(menu.corner).snap_to_window_with_margin(px(8.)).child(panel))
+                .into_any_element(),
+        )
+    }
+}
+
+/// A menu row; the open menu lights the highlighted one.
+pub fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(9.))
+        .h(px(30.))
+        .px(px(8.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .text_color(rgb(c().text))
+        .active(|s| s.bg(rgb(c().border_2)))
+}
+
+/// A hairline between menu groups.
+pub fn rule() -> Div {
+    div().my(px(4.)).h(px(1.)).bg(rgb(c().border_2))
+}

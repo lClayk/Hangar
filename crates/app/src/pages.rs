@@ -12,9 +12,10 @@ use hangar_core::{
 
 use crate::forms::{Confirm, FolderFor, folder_row};
 use crate::hub::verb;
+use crate::menu::MenuKind;
 use crate::theme::*;
 use crate::ui::*;
-use crate::view::{Hangar, Output, Page, Section, eid};
+use crate::view::{Hangar, Output, Page, Section, TITLE_BAR, eid};
 
 pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
     match view.page {
@@ -175,7 +176,7 @@ fn approval_card(
             .text_color(rgb(c().muted))
             .child(icon("shield", 16., c().orange))
             .child(div().flex_1().min_w_0().child(rich(&title)))
-            .child(div().text_size(TEXT_SM).child(when))
+            .child(meta(when))
             .children(fold)
             .into_any_element()]
         .into_iter()
@@ -190,7 +191,7 @@ fn approval_card(
                     .on_click(decide(Decision::AllowForSession)),
             )
             .child(
-                hint(pill(eid("deny", id), "Deny", Pill::Outline, None), "Ctrl Shift D")
+                hint(pill(eid("deny", id), "Deny", Pill::Danger, None), "Ctrl Shift D")
                     .on_click(decide(Decision::Deny)),
             )
             .child(div().flex_1())
@@ -250,7 +251,7 @@ fn event_view(
                     .child(div().text_color(rgb(c().green)).child(format!("+{added}")))
                     .child(div().text_color(rgb(c().red)).child(format!("-{removed}")))
                     .child(div().flex_1())
-                    .child(muted(ago(event.at, now)))
+                    .child(time(ago(event.at, now)))
                     .into_any_element(),
                 paths.into_any_element(),
             ])
@@ -398,10 +399,10 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
         events = events.child(view.settle(index, event_index, entry));
     }
 
-    let nav = |id: &'static str, name: &'static str, to: usize, hint: &'static str| {
+    let nav = |id: &'static str, name: &'static str, to: usize, hint: &'static str, keys: &'static str| {
         div()
             .id(id)
-            .tooltip(tip(hint))
+            .tooltip(tip_keys(hint, keys))
             .p(px(4.))
             .rounded(px(5.))
             .cursor_pointer()
@@ -418,18 +419,18 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
                 .rounded(px(5.))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(c().input)))
-                .when(view.agent_menu, |d| d.bg(rgb(c().input)))
+                .when(view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Agent(index)), |d| d.bg(rgb(c().input)))
                 .tooltip(tip("More"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.agent_menu = !this.agent_menu;
-                    this.overlay_seq += 1;
-                    cx.notify();
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    // Under the dots, right-aligned with them.
+                    let at = point(window.viewport_size().width - px(138.), px(TITLE_BAR + 40.));
+                    this.open_menu(MenuKind::Agent(index), at, Anchor::TopRight, cx);
                 }))
                 .child(icon("dots", 16., c().muted)),
         )
         .child(div().mx(px(6.)).text_color(rgb(c().muted)).child(format!("{} / {}", position + 1, visible.len())))
-        .child(nav("prev-agent", "arrow-up", view.agent_after(-1).unwrap_or(index), "Previous agent  Alt Up"))
-        .child(nav("next-agent", "arrow-down", view.agent_after(1).unwrap_or(index), "Next agent  Alt Down"));
+        .child(nav("prev-agent", "arrow-up", view.agent_after(-1).unwrap_or(index), "Previous agent", "Alt Up"))
+        .child(nav("next-agent", "arrow-down", view.agent_after(1).unwrap_or(index), "Next agent", "Alt Down"));
 
     let actions = div()
         .flex()
@@ -448,17 +449,15 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
         .when(status == Status::Queued, |d| {
             // What to tell an agent so it takes this task.
             let prompt = format!("Claim Hangar task {}", agent.id.0);
-            let copied = view.copied == Some("prompt");
             d.child(
-                pill("copy-prompt", if copied { "Copied" } else { "Copy prompt" }, Pill::Outline, Some("copy"))
+                pill("copy-prompt", "Copy prompt", Pill::Outline, Some("copy"))
                     .tooltip(tip("Copy a line that hands this task to an agent"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));
-                        this.copied = Some("prompt");
-                        cx.notify();
+                        this.toast("Prompt copied", cx);
                     })),
             )
-            .child(pill("remove-task", "Remove task", Pill::Outline, Some("trash")).on_click(
+            .child(pill("remove-task", "Remove task", Pill::Danger, Some("trash")).on_click(
                 cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemoveAgent(index), window, cx)),
             ))
         })
@@ -479,7 +478,7 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
                 )
             })
             .child(
-                pill("end-session", "End session", Pill::Outline, Some("stop")).on_click(
+                pill("end-session", "End session", Pill::Danger, Some("stop")).on_click(
                     cx.listener(move |this, _, window, cx| this.confirm(Confirm::EndSession(index), window, cx)),
                 ),
             )
@@ -496,7 +495,9 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
             "Place",
             [
                 Some(prop_value(icon("cube", 14., c().muted), place_label(agent))),
-                sync.map(|(sync, mode)| prop_value(sync_dot(sync.state), sync_label(&sync, &mode))),
+                sync.map(|(sync, mode)| {
+                    prop_value(view.sync_dot(&agent.place, agent.lane, sync.state), sync_label(&sync, &mode))
+                }),
             ]
             .into_iter()
             .flatten(),
@@ -660,14 +661,11 @@ fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElem
     );
 
     let mut waiting = column();
-    let pending: Vec<(usize, usize)> = workspace.pending().collect();
-    for (n, &(agent_index, event)) in pending.iter().enumerate() {
-        let title = &workspace.agents[agent_index].title;
-        waiting = waiting.child(approval_card(view, agent_index, event, Some(title), n == 0, now, cx));
-    }
-    if pending.is_empty() {
+    let approvals = approvals(view, now, cx);
+    if approvals.is_empty() {
         waiting = waiting.child(muted("Nothing is waiting on you."));
     }
+    waiting = waiting.children(approvals);
 
     let agents: Vec<AnyElement> = workspace
         .agents
@@ -678,10 +676,10 @@ fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElem
             card_row()
                 .id(eid("overview-agent", index))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(c().hover)))
+                .hover(|s| s.bg(rgb(c().card_hover)))
                 .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(index), cx)))
                 .child(status_glyph(agent.status(), 16.))
-                .child(div().font_weight(FontWeight::MEDIUM).child(agent.title.clone()))
+                .child(row_title(agent.title.clone()))
                 .child(muted(who_where(agent)))
                 .child(div().flex_1())
                 .child(muted(format!("{} · {last}", status_label(agent.status()))))
@@ -719,7 +717,7 @@ fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElem
                     .child(muted(summary).mt(px(4.)))
                     .child(h2("Needs you"))
                     .child(waiting)
-                    .child(h2("Agents"))
+                    .child(h2_count("Agents", workspace.agents.len()))
                     .child(if agents.is_empty() {
                         muted("No agents yet. Point one at Hangar's MCP to start.")
                     } else {
@@ -741,22 +739,41 @@ fn expiry(key: &Key, days: u64, now: SystemTime) -> String {
     }
 }
 
-fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+/// The game's waiting approvals as cards, each entering when it just arrived, with the ones
+/// decided since the last navigation left in place as their one-line result.
+fn approvals(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
     let workspace = view.workspace();
-    let pending: Vec<(usize, usize)> = workspace.pending().collect();
-    let mut list = column();
-    for (n, &(agent_index, event)) in pending.iter().enumerate() {
-        let title = &workspace.agents[agent_index].title;
-        list = list.child(approval_card(view, agent_index, event, Some(title), n == 0, now, cx));
+    let top = view.top_approval();
+    let mut shown = Vec::new();
+    for (agent_index, agent) in workspace.agents.iter().enumerate() {
+        for event in 0..agent.events.len() {
+            let EventKind::Approval(approval) = &agent.events[event].kind else { continue };
+            let title = Some(agent.title.as_str());
+            if approval.state == ApprovalState::Pending {
+                let card = approval_card(view, agent_index, event, title, top == Some((agent_index, event)), now, cx);
+                shown.push(view.enter(agent_index, event, card.into_any_element()));
+            } else if view.motion.decided.contains(&(agent.id, event)) {
+                let line = event_view(view, agent_index, event, title, None, now, cx);
+                shown.push(view.settle(agent_index, event, div().my(px(10.)).child(line).into_any_element()));
+            }
+        }
     }
-    if pending.is_empty() {
+    shown
+}
+
+fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+    let pending = view.workspace().pending().count();
+    let mut list = column();
+    let approvals = approvals(view, now, cx);
+    if approvals.is_empty() {
         list = list.child(muted("You're all caught up. Approvals agents ask for show up here."));
     }
+    list = list.children(approvals);
     div()
         .flex()
         .flex_col()
         .size_full()
-        .child(top_bar(icon("inbox", 16., c().muted), "Inbox", Some(format!("{} waiting", pending.len()))))
+        .child(top_bar(icon("inbox", 16., c().muted), "Inbox", Some(format!("{pending} waiting"))))
         .child(body("inbox").child(list))
         .into_any_element()
 }
@@ -792,7 +809,7 @@ fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElem
 fn places(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
     let rows: Vec<AnyElement> =
-        workspace.places.iter().enumerate().map(|(index, place)| place_row(index, place, cx)).collect();
+        workspace.places.iter().enumerate().map(|(index, place)| place_row(view, index, place, cx)).collect();
     div()
         .flex()
         .flex_col()
@@ -812,7 +829,13 @@ fn places(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                             .mt(px(4.)),
                     )
                     .child(div().mt(px(24.)).child(if rows.is_empty() {
-                        muted("No places yet. Add one to sync it from its project folder.")
+                        empty(
+                            "No places yet. Add one to sync it from its project folder.",
+                            Some(
+                                pill("empty-add-place", "Add place", Pill::Primary, Some("plus"))
+                                    .on_click(cx.listener(|this, _, window, cx| this.open_place(None, window, cx))),
+                            ),
+                        )
                     } else {
                         card(rows)
                     })),
@@ -823,7 +846,7 @@ fn places(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
 
 /// A place: its sync mode, state and folder, what keeps it from syncing, its latest log lines, then
 /// the sync switch, edit and remove.
-fn place_row(index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElement {
+fn place_row(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElement {
     let serving = place.sync.state != SyncState::Off;
     let problem = place.sync.problem.clone().or_else(|| {
         let first = place.sync.errors.first()?;
@@ -847,7 +870,7 @@ fn place_row(index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElemen
         }))
     });
     card_row()
-        .child(sync_dot(place.sync.state))
+        .child(view.sync_dot(&place.name, 0, place.sync.state))
         .child(
             div()
                 .flex()
@@ -954,7 +977,7 @@ fn studio(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
             card_row()
                 .id(eid("tools", index))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(c().hover)))
+                .hover(|s| s.bg(rgb(c().card_hover)))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_studio_tools(tools, cx)))
                 .child(radio(workspace.studio_tools == tools))
                 .child(div().font_weight(FontWeight::MEDIUM).child(tools.label()))
@@ -1076,7 +1099,13 @@ fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                             .mt(px(4.)),
                     )
                     .child(div().mt(px(24.)).child(if rows.is_empty() {
-                        muted("No keys yet. Add one from Creator Hub so agents can use Open Cloud.")
+                        empty(
+                            "No keys yet. Add one from Creator Hub so agents can use Open Cloud.",
+                            Some(
+                                pill("empty-add-key", "Add key", Pill::Primary, Some("plus"))
+                                    .on_click(cx.listener(|this, _, window, cx| this.open_key(None, window, cx))),
+                            ),
+                        )
                     } else {
                         card(rows)
                     }))
@@ -1084,7 +1113,7 @@ fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                     .child(card([setting(
                         "Warn before a key expires",
                         Some("Keys this close to expiring show in Overview."),
-                        choice("expiry", view.settings.expiry_warning, |s, v| s.expiry_warning = v, cx),
+                        choice(view, "expiry", view.settings.expiry_warning, |s, v| s.expiry_warning = v, cx),
                     )
                     .into_any_element()])),
             ),
@@ -1108,15 +1137,19 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
     for (action_index, action) in Action::ALL.into_iter().enumerate() {
         let mut row = card_row().py(px(7.)).min_h(px(40.)).child(div().flex_1().child(action.label()));
         for (env_index, env) in Env::ALL.into_iter().enumerate() {
-            let current = workspace.rules.get(env, action);
-            let mut track = segments();
-            for (rule_index, rule) in Rule::ALL.into_iter().enumerate() {
+            let current = Rule::ALL.iter().position(|r| *r == workspace.rules.get(env, action));
+            let key = format!("rule-{action_index}-{env_index}");
+            let items = Rule::ALL.into_iter().enumerate().map(|(rule_index, rule)| {
                 let id = (action_index * 10 + env_index) * 10 + rule_index;
-                track = track.child(
-                    segment(eid("rule", id), rule.label(), rule == current)
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_rule(env, action, rule, cx))),
-                );
-            }
+                let key = key.clone();
+                segment(eid("rule", id), rule.label(), current == Some(rule_index)).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.slide_from(key.clone(), current);
+                        this.set_rule(env, action, rule, cx)
+                    },
+                ))
+            });
+            let track = segmented(key.clone(), items, current, view.slid(&key));
             row = row.child(div().w(px(176.)).flex().justify_center().child(track));
         }
         rows.push(row.into_any_element());
@@ -1199,10 +1232,10 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         let row = card_row()
             .id(eid("skill", index))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(c().hover)))
+            .hover(|s| s.bg(rgb(c().card_hover)))
             .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Skill(index), cx)))
             .child(icon("book", 16., c().muted))
-            .child(div().font_weight(FontWeight::MEDIUM).child(skill_name(skill)))
+            .child(row_title(skill_name(skill)))
             .child(muted(skill.summary.clone()).flex_1().min_w_0().truncate());
         match &skill.kind {
             SkillKind::General => general.push(row.into_any_element()),
@@ -1252,21 +1285,24 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
     let skill = &view.workspace().skills[index];
     let general = skill.kind == SkillKind::General;
     let top = top_bar(icon("book", 16., c().muted), "Skills", Some(skill_name(skill))).child(div().flex_1()).child(
-        pill("delete-skill", "Delete", Pill::Outline, Some("trash"))
+        pill("delete-skill", "Delete", Pill::Danger, Some("trash"))
             .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteSkill(index), window, cx))),
     );
     let Some(editor) = &view.skill_editor else {
         return div().flex().flex_col().size_full().child(top).into_any_element();
     };
-    let kind = segments()
-        .child(
-            segment("skill-general", "General", general)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_skill_kind(index, true, cx))),
-        )
-        .child(
-            segment("skill-role", "Role", !general)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_skill_kind(index, false, cx))),
-        );
+    let on = Some(usize::from(!general));
+    let kind = segmented(
+        "skill-kind",
+        [("skill-general", "General", true), ("skill-role", "Role", false)].map(|(id, label, to_general)| {
+            segment(id, label, general == to_general).on_click(cx.listener(move |this, _, _, cx| {
+                this.slide_from("skill-kind", on);
+                this.set_skill_kind(index, to_general, cx)
+            }))
+        }),
+        on,
+        view.slid("skill-kind"),
+    );
     div()
         .flex()
         .flex_col()
@@ -1302,7 +1338,7 @@ fn game(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         mono(workspace.experience(env).map_or("Not set".into(), |e| e.universe_id.to_string()))
             .text_color(rgb(c().muted))
     };
-    let delete = pill("delete-workspace", "Delete game", Pill::Outline, Some("trash"));
+    let delete = pill("delete-workspace", "Delete game", Pill::Danger, Some("trash"));
     let delete = if only {
         disabled(delete).tooltip(tip("Your only game can't be deleted"))
     } else {
@@ -1351,21 +1387,23 @@ fn game(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         .into_any_element()
 }
 
-/// A segmented control for a settings choice; picking an option saves it through `set`.
+/// A segmented control for a settings choice; picking an option saves it through `set`, and the
+/// thumb slides to it.
 fn choice<T: Choice>(
+    view: &Hangar,
     id: &'static str,
     current: T,
     set: fn(&mut Settings, T),
     cx: &mut Context<Hangar>,
 ) -> impl IntoElement {
-    let mut track = segments();
-    for (index, &option) in T::ALL.iter().enumerate() {
-        track = track.child(
-            segment(eid(id, index), option.label(), option == current)
-                .on_click(cx.listener(move |this, _, _, cx| this.update_settings(|s| set(s, option), cx))),
-        );
-    }
-    track
+    let on = T::ALL.iter().position(|option| *option == current);
+    let items = T::ALL.iter().enumerate().map(|(index, &option)| {
+        segment(eid(id, index), option.label(), on == Some(index)).on_click(cx.listener(move |this, _, _, cx| {
+            this.slide_from(id, on);
+            this.update_settings(|s| set(s, option), cx)
+        }))
+    });
+    segmented(id, items, on, view.slid(id))
 }
 
 /// A switch for an on/off setting; clicking it saves the flipped value through `set`.
@@ -1487,7 +1525,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                     card_row()
                         .id(eid("theme", theme as usize))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(c().hover)))
+                        .hover(|s| s.bg(rgb(c().card_hover)))
                         .on_click(cx.listener(move |this, _, _, cx| this.update_settings(|s| s.theme = theme, cx)))
                         .child(radio(s.theme == theme))
                         .child(swatch)
@@ -1516,7 +1554,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                     setting(
                         "Close an idle Studio after",
                         Some("Once no agent has used it for this long."),
-                        choice("idle-close", s.idle_close, |s, v| s.idle_close = v, cx),
+                        choice(view, "idle-close", s.idle_close, |s, v| s.idle_close = v, cx),
                     )
                     .into_any_element(),
                 ]))
@@ -1526,7 +1564,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 .child(card([setting(
                     "When nobody answers",
                     Some("An agent still waiting is denied after this long. One no agent waits on stays open."),
-                    choice("unanswered", s.unanswered, |s, v| s.unanswered = v, cx),
+                    choice(view, "unanswered", s.unanswered, |s, v| s.unanswered = v, cx),
                 )
                 .into_any_element()]))
                 .child(h2("Connect an agent"))
@@ -1619,7 +1657,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 setting(
                     "Demo data",
                     Some("Replaces every game, key and agent with the demo."),
-                    pill("reset-demo", "Reset demo data", Pill::Outline, None)
+                    pill("reset-demo", "Reset demo data", Pill::Danger, None)
                         .on_click(cx.listener(|this, _, window, cx| this.confirm(Confirm::ResetDemo, window, cx))),
                 )
                 .into_any_element(),

@@ -1,8 +1,8 @@
 //! What floats over the window: forms that add or edit, a confirm before anything destructive,
-//! the command palette and the agent page's More menu. One overlay is open at a time
-//! (`Hangar::overlay`); Escape closes it and Enter submits (see `Hangar::on_key`), and a form's
-//! problem shows inline. The skill page's fields live here too, written to the skill's file a
-//! moment after the last edit.
+//! and the command palette. One overlay is open at a time (`Hangar::overlay`); Escape closes it,
+//! Enter submits and Tab moves between its fields and buttons (see `Hangar::on_key`), and a form's
+//! problem shows in its footer. The skill page's fields live here too, written to the skill's file
+//! a moment after the last edit.
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -16,7 +16,7 @@ use crate::hub::KeyCheck;
 use crate::ipc::ToHost;
 use crate::theme::*;
 use crate::ui::*;
-use crate::view::{Hangar, Page, Section, TITLE_BAR, eid, menu_item, rule};
+use crate::view::{Hangar, Page, Section, eid};
 
 pub enum Overlay {
     Key(KeyForm),
@@ -124,7 +124,22 @@ pub enum Confirm {
 pub struct Palette {
     query: Entity<InputState>,
     selected: usize,
+    /// The row the highlight slides from, and the slide's number; None snaps it (a new query).
+    from: Option<(usize, usize)>,
+    slides: usize,
+    scroll: ScrollHandle,
     _changes: Subscription,
+}
+
+impl Palette {
+    /// Moves the one highlight to `index`, sliding from where it was.
+    fn select(&mut self, index: usize) {
+        if index != self.selected {
+            self.slides += 1;
+            self.from = Some((self.selected, self.slides));
+            self.selected = index;
+        }
+    }
 }
 
 /// Where a palette hit goes, or what it opens.
@@ -156,6 +171,8 @@ pub struct SkillEditor {
 }
 
 const PALETTE_HITS: usize = 12;
+/// Palette rows are this tall; the list shows nine before it scrolls.
+const HIT: f32 = 34.;
 /// Shorter than any Open Cloud key, so typing the first characters never asks Roblox.
 const MIN_SECRET: usize = 20;
 /// How long after the last edit a skill is written, or a typed secret checked.
@@ -238,8 +255,7 @@ impl Hangar {
         self.overlay = Some(overlay);
         self.overlay_seq += 1;
         self.form_error = None;
-        self.menu_open = false;
-        self.agent_menu = false;
+        self.menu = None;
         window.focus(&focus.unwrap_or_else(|| self.focus.clone()), cx);
         cx.notify();
     }
@@ -352,12 +368,16 @@ impl Hangar {
             if matches!(event, InputEvent::Change) {
                 if let Some(Overlay::Palette(palette)) = &mut this.overlay {
                     palette.selected = 0;
+                    palette.from = None;
+                    palette.scroll.scroll_to_item(0);
                 }
                 cx.notify();
             }
         });
         let focus = query.focus_handle(cx);
-        self.show(Overlay::Palette(Palette { query, selected: 0, _changes: changes }), Some(focus), window, cx);
+        let palette =
+            Palette { query, selected: 0, from: None, slides: 0, scroll: ScrollHandle::new(), _changes: changes };
+        self.show(Overlay::Palette(palette), Some(focus), window, cx);
     }
 
     /// Moves the palette's selection by `step`, wrapping around.
@@ -367,9 +387,33 @@ impl Hangar {
         if let Some(Overlay::Palette(palette)) = &mut self.overlay
             && count > 0
         {
-            palette.selected = (palette.selected as isize + step).rem_euclid(count as isize) as usize;
+            palette.select((palette.selected as isize + step).rem_euclid(count as isize) as usize);
+            // The list's first child is the highlight, so row `i` is child `i + 1`.
+            palette.scroll.scroll_to_item(palette.selected + 1);
             cx.notify();
         }
+    }
+
+    /// Whether keyboard focus is on a dialog button rather than a field (or nowhere), so Enter
+    /// clicks that button instead of submitting.
+    pub fn focus_on_button(&self, window: &Window, cx: &App) -> bool {
+        let Some(focused) = window.focused(cx) else { return false };
+        let fields: Vec<FocusHandle> = match &self.overlay {
+            Some(Overlay::Key(form)) => {
+                [&form.name, &form.secret, &form.owner, &form.expires].into_iter().map(|f| f.focus_handle(cx)).collect()
+            }
+            Some(Overlay::Workspace(form)) => {
+                [&form.name, &form.live, &form.test].into_iter().map(|f| f.focus_handle(cx)).collect()
+            }
+            Some(Overlay::Place(form)) => {
+                [&form.name, &form.live, &form.test, &form.command].into_iter().map(|f| f.focus_handle(cx)).collect()
+            }
+            Some(Overlay::Task(form)) => vec![form.title.focus_handle(cx), form.goal.focus_handle(cx)],
+            Some(Overlay::Rename { title, .. }) => vec![title.focus_handle(cx)],
+            Some(Overlay::Palette(palette)) => vec![palette.query.focus_handle(cx)],
+            Some(Overlay::Confirm(_)) | None => Vec::new(),
+        };
+        focused != self.focus && !fields.contains(&focused)
     }
 
     /// Whether the focused field takes Enter as a new line.
@@ -394,6 +438,7 @@ impl Hangar {
             Err(problem) => {
                 self.overlay = Some(overlay);
                 self.form_error = Some(problem);
+                self.form_error_seq += 1;
                 cx.notify();
             }
         }
@@ -425,6 +470,7 @@ impl Hangar {
                     _ => {
                         self.run(Command::SaveWorkspace { workspace: None, name, live, test, folder });
                         self.switch_workspace(self.account.workspaces.len() - 1, cx);
+                        self.toast("Game created", cx);
                     }
                 }
                 Ok(())
@@ -570,6 +616,9 @@ impl Hangar {
         };
         // The host stores the secret in Credential Manager before it lists the key.
         self.run(Command::SaveKey { key, secret: (!secret.is_empty()).then_some(Secret(secret)) });
+        if form.index.is_none() {
+            self.toast("Key added", cx);
+        }
         Ok(())
     }
 
@@ -589,6 +638,7 @@ impl Hangar {
             }
             Confirm::RemovePlace(index) if index < self.workspace().places.len() => {
                 self.run(Command::RemovePlace { workspace: self.workspace_id(), place: index });
+                self.toast("Place removed", cx);
             }
             Confirm::RemoveAgent(index) => {
                 let found = self.workspace().agents.get(index).filter(|a| a.removable()).map(|a| a.id);
@@ -614,7 +664,7 @@ impl Hangar {
                 self.skill_write = None;
                 self.current = 0;
                 self.back = Page::Overview;
-                self.fresh = None;
+                self.motion.clear();
             }
             _ => {}
         }
@@ -839,8 +889,10 @@ impl Hangar {
         cx.notify();
     }
 
-    /// A floating panel over a scrim; clicking the scrim closes it. It drops in each time it opens.
+    /// A floating panel over a scrim; clicking the scrim closes it. Each time it opens, the panel
+    /// drops in and the scrim fades up with it.
     fn floating(&self, width: f32, panel: Div, cx: &mut Context<Self>) -> AnyElement {
+        let scrim = Hsla::from(rgba(c().scrim));
         div()
             .absolute()
             .inset_0()
@@ -853,12 +905,9 @@ impl Hangar {
                     .id("scrim")
                     .absolute()
                     .inset_0()
-                    .bg(Hsla::from(rgb(c().frame)).opacity(0.6))
                     .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| this.close_overlay(window, cx)),
-                    ),
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_overlay(window, cx)))
+                    .with_animation(eid("scrim-in", self.overlay_seq), ease(120), move |el, t| el.bg(scrim.opacity(t))),
             )
             .child(
                 panel
@@ -880,12 +929,14 @@ impl Hangar {
             .into_any_element()
     }
 
-    /// A dialog: a title, the body, any problem with what was entered, then Cancel and `submit`.
+    /// A dialog: a title, the body, then a footer with any problem with what was entered (fading
+    /// in on each failed submit), Cancel, and `submit` as a `kind` pill.
     fn dialog(
         &self,
         title: impl Into<SharedString>,
         body: impl IntoElement,
         submit: &'static str,
+        kind: Pill,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let panel = div()
@@ -899,24 +950,28 @@ impl Hangar {
                     .child(title.into()),
             )
             .child(div().flex().flex_col().gap(px(14.)).px(px(20.)).pt(px(14.)).pb(px(18.)).child(body))
-            .when_some(self.form_error, |d, problem| {
-                d.child(div().px(px(20.)).pb(px(14.)).text_size(TEXT_SM).text_color(rgb(c().red)).child(problem))
-            })
             .child(
                 div()
                     .flex()
-                    .justify_end()
+                    .items_center()
                     .gap(px(8.))
                     .px(px(20.))
                     .py(px(12.))
                     .border_t_1()
                     .border_color(rgb(c().border_2))
+                    .child(div().flex_1().min_w_0().children(self.form_error.map(|problem| {
+                        div().truncate().text_size(TEXT_SM).text_color(rgb(c().red)).child(problem).with_animation(
+                            eid("form-error", self.form_error_seq),
+                            ease(140),
+                            |el, t| el.opacity(t),
+                        )
+                    })))
                     .child(
-                        pill("dialog-cancel", "Cancel", Pill::Outline, None)
+                        tab_stop(pill("dialog-cancel", "Cancel", Pill::Outline, None))
                             .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
                     )
                     .child(
-                        pill("dialog-submit", submit, Pill::Primary, None)
+                        tab_stop(pill("dialog-submit", submit, kind, None))
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                     ),
             );
@@ -928,7 +983,7 @@ impl Hangar {
         Some(match overlay {
             Overlay::Key(form) => {
                 let (title, submit) = if form.index.is_some() { ("Edit key", "Save") } else { ("Add key", "Add key") };
-                self.dialog(title, self.key_body(form, cx), submit, cx)
+                self.dialog(title, self.key_body(form, cx), submit, Pill::Primary, cx)
             }
             Overlay::Workspace(form) => {
                 let (title, submit) = if form.index.is_some() { ("Edit game", "Save") } else { ("New game", "Create") };
@@ -948,21 +1003,23 @@ impl Hangar {
                         "Game folder",
                         folder_row(form.folder.as_ref(), FolderFor::WorkspaceForm, "None picked", cx),
                     ));
-                self.dialog(title, body, submit, cx)
+                self.dialog(title, body, submit, Pill::Primary, cx)
             }
             Overlay::Place(form) => {
-                let mut modes = segments();
-                for (index, mode) in MODES.iter().enumerate() {
-                    let on = std::mem::discriminant(mode) == std::mem::discriminant(&form.mode);
-                    modes = modes.child(segment(eid("place-mode", index), mode.label(), on).on_click(cx.listener(
-                        move |this, _, _, cx| {
+                let current =
+                    MODES.iter().position(|m| std::mem::discriminant(m) == std::mem::discriminant(&form.mode));
+                let items = (0..MODES.len()).map(|index| {
+                    tab_stop(segment(eid("place-mode", index), MODES[index].label(), current == Some(index))).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.slide_from("place-mode", current);
                             if let Some(Overlay::Place(form)) = &mut this.overlay {
                                 form.mode = MODES[index].clone();
                                 cx.notify();
                             }
-                        },
-                    )));
-                }
+                        }),
+                    )
+                });
+                let modes = segmented("place-mode", items, current, self.slid("place-mode"));
                 let name = match form.index {
                     Some(_) => labeled("Name", div().h(px(30.)).flex().items_center().child(text(&form.name, cx))),
                     None => labeled("Name", field(&form.name)),
@@ -989,13 +1046,18 @@ impl Hangar {
                     });
                 let (title, submit) =
                     if form.index.is_some() { ("Edit place", "Save") } else { ("Add place", "Add place") };
-                self.dialog(title, body, submit, cx)
+                self.dialog(title, body, submit, Pill::Primary, cx)
             }
-            Overlay::Task(form) => self.dialog("New agent task", self.task_body(form, cx), "Create task", cx),
-            Overlay::Rename { title, .. } => self.dialog("Rename", labeled("Title", field(title)), "Save", cx),
+            Overlay::Task(form) => {
+                self.dialog("New agent task", self.task_body(form, cx), "Create task", Pill::Primary, cx)
+            }
+            Overlay::Rename { title, .. } => {
+                self.dialog("Rename", labeled("Title", field(title)), "Save", Pill::Primary, cx)
+            }
+            // Every confirm is for something destructive.
             Overlay::Confirm(confirm) => {
                 let (title, message, submit) = self.confirm_text(*confirm);
-                self.dialog(title, muted(message).line_height(px(20.)), submit, cx)
+                self.dialog(title, muted(message).line_height(px(20.)), submit, Pill::Danger, cx)
             }
             Overlay::Palette(palette) => self.palette(palette, cx),
         })
@@ -1014,7 +1076,7 @@ impl Hangar {
                         .py(px(8.))
                         .min_h(px(36.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(c().hover)))
+                        .hover(|s| s.bg(rgb(c().card_hover)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(Overlay::Key(form)) = &mut this.overlay {
                                 match form.reach.iter().position(|u| *u == universe) {
@@ -1068,31 +1130,43 @@ impl Hangar {
 
     fn task_body(&self, form: &TaskForm, cx: &mut Context<Self>) -> Div {
         let workspace = self.workspace();
-        let mut places = segments().flex_wrap();
-        for (index, place) in workspace.places.iter().enumerate() {
-            places = places.child(segment(eid("task-place", index), place.name.clone(), form.place == index).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    if let Some(Overlay::Task(form)) = &mut this.overlay {
-                        form.place = index;
-                        cx.notify();
-                    }
-                }),
-            ));
-        }
-        let mut roles = segments().flex_wrap();
-        let options = std::iter::once(None).chain(workspace.roles().into_iter().map(Some));
-        for (index, role) in options.enumerate() {
-            let on = form.role == role;
-            let label = role.clone().unwrap_or_else(|| "None".into());
-            roles = roles.child(segment(eid("task-role", index), label, on).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    if let Some(Overlay::Task(form)) = &mut this.overlay {
-                        form.role = role.clone();
-                        cx.notify();
-                    }
-                },
-            )));
-        }
+        let current = form.place;
+        let places = segmented(
+            "task-place",
+            workspace.places.iter().enumerate().map(|(index, place)| {
+                tab_stop(segment(eid("task-place", index), place.name.clone(), current == index)).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.slide_from("task-place", Some(current));
+                        if let Some(Overlay::Task(form)) = &mut this.overlay {
+                            form.place = index;
+                            cx.notify();
+                        }
+                    },
+                ))
+            }),
+            Some(current),
+            self.slid("task-place"),
+        );
+        let options: Vec<Option<String>> =
+            std::iter::once(None).chain(workspace.roles().into_iter().map(Some)).collect();
+        let on_role = options.iter().position(|role| *role == form.role);
+        let roles = segmented(
+            "task-role",
+            options.into_iter().enumerate().map(|(index, role)| {
+                let label = role.clone().unwrap_or_else(|| "None".into());
+                tab_stop(segment(eid("task-role", index), label, on_role == Some(index))).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.slide_from("task-role", on_role);
+                        if let Some(Overlay::Task(form)) = &mut this.overlay {
+                            form.role = role.clone();
+                            cx.notify();
+                        }
+                    },
+                ))
+            }),
+            on_role,
+            self.slid("task-role"),
+        );
         div()
             .flex()
             .flex_col()
@@ -1196,7 +1270,30 @@ impl Hangar {
 
     fn palette(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let hits = self.hits(&text(&palette.query, cx));
-        let mut list = div().flex().flex_col().p(px(4.));
+        // One highlight behind the rows, sliding 120 ms between them; the list's first child.
+        let at = |row: usize| 4. + HIT * row as f32;
+        let highlight = div().absolute().left(px(4.)).right(px(4.)).h(px(HIT)).rounded(px(6.)).bg(rgb(c().input));
+        let highlight = match palette.from {
+            Some((from, seq)) => {
+                let (from, to) = (at(from), at(palette.selected));
+                highlight
+                    .with_animation(eid("palette-slide", seq), ease(120), move |el, t| {
+                        el.top(px(from + (to - from) * t))
+                    })
+                    .into_any_element()
+            }
+            None => highlight.top(px(at(palette.selected))).into_any_element(),
+        };
+        let mut list = div()
+            .id("palette-hits")
+            .relative()
+            .flex()
+            .flex_col()
+            .p(px(4.))
+            .max_h(px(HIT * 9. + 8.))
+            .overflow_y_scroll()
+            .track_scroll(&palette.scroll)
+            .when(!hits.is_empty(), |d| d.child(highlight));
         if hits.is_empty() {
             list = list.child(muted("No matches").px(px(10.)).py(px(8.)));
         }
@@ -1206,17 +1303,17 @@ impl Hangar {
                 div()
                     .id(eid("hit", index))
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(px(10.))
-                    .h(px(34.))
+                    .h(px(HIT))
                     .px(px(10.))
                     .rounded(px(6.))
                     .cursor_pointer()
-                    .when(index == palette.selected, |d| d.bg(rgb(c().input)))
-                    // The pointer moves the one selection, so hover and keys never light two rows.
+                    // The pointer moves the one highlight, so hover and keys never light two rows.
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if let (true, Some(Overlay::Palette(palette))) = (*hovered, &mut this.overlay) {
-                            palette.selected = index;
+                            palette.select(index);
                             cx.notify();
                         }
                     }))
@@ -1226,7 +1323,7 @@ impl Hangar {
                     }))
                     .child(icon(hit.icon, 16., c().muted))
                     .child(div().flex_1().min_w_0().truncate().text_color(rgb(c().text)).child(hit.label))
-                    .child(div().text_size(TEXT_SM).text_color(rgb(c().faint)).child(hit.kind)),
+                    .child(time(hit.kind)),
             );
         }
         let panel = div()
@@ -1244,91 +1341,6 @@ impl Hangar {
             )
             .child(list);
         self.floating(560., panel, cx)
-    }
-
-    /// The agent page's More menu, under its dots button.
-    pub fn render_agent_menu(&self, agent: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let found = self.workspace().agents.get(agent)?;
-        let removable = found.removable();
-        let allowed = found.live() && !found.session_allows.is_empty();
-        let close = cx.listener(|this, _, _, cx| {
-            this.agent_menu = false;
-            cx.notify();
-        });
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .child(
-                    div().id("agent-menu-scrim").absolute().inset_0().occlude().on_mouse_down(MouseButton::Left, close),
-                )
-                .child(
-                    div()
-                        .id("agent-menu")
-                        .absolute()
-                        .top(px(TITLE_BAR + 40.))
-                        .right(px(138.))
-                        .w(px(210.))
-                        .p(px(4.))
-                        .flex()
-                        .flex_col()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(rgb(c().edge))
-                        .bg(rgb(c().pop))
-                        .shadow_lg()
-                        .occlude()
-                        .child(
-                            menu_item("agent-rename")
-                                .on_click(cx.listener(move |this, _, window, cx| this.open_rename(agent, window, cx)))
-                                .child(icon("pencil", 14., c().muted))
-                                .child("Rename"),
-                        )
-                        .child(
-                            menu_item("agent-copy-goal")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(a) = this.workspace().agents.get(agent) {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(a.goal.clone()));
-                                    }
-                                    this.agent_menu = false;
-                                    cx.notify();
-                                }))
-                                .child(icon("copy", 14., c().muted))
-                                .child("Copy goal"),
-                        )
-                        .when(allowed, |d| {
-                            d.child(
-                                menu_item("agent-revoke")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(id) = this.workspace().agents.get(agent).map(|a| a.id) {
-                                            this.run(Command::RevokeAllows {
-                                                workspace: this.workspace_id(),
-                                                agent: id,
-                                            });
-                                        }
-                                        this.agent_menu = false;
-                                        cx.notify();
-                                    }))
-                                    .child(icon("shield", 14., c().muted))
-                                    .child("Revoke session allowances"),
-                            )
-                        })
-                        .when(removable, |d| {
-                            d.child(rule()).child(
-                                menu_item("agent-remove")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.confirm(Confirm::RemoveAgent(agent), window, cx)
-                                    }))
-                                    .child(icon("trash", 14., c().muted))
-                                    .child("Remove"),
-                            )
-                        })
-                        .with_animation(eid("agent-menu-in", self.overlay_seq), ease(160), |el, t| {
-                            el.opacity(t).top(px(TITLE_BAR + 40. - 6. * (1. - t)))
-                        }),
-                )
-                .into_any_element(),
-        )
     }
 }
 
@@ -1349,7 +1361,7 @@ pub fn folder_row(folder: Option<&PathBuf>, target: FolderFor, empty: &'static s
             None => muted(empty).flex_1(),
         })
         .child(
-            pill(id, "Choose", Pill::Outline, Some("folder"))
+            tab_stop(pill(id, "Choose", Pill::Outline, Some("folder")))
                 .on_click(cx.listener(move |this, _, _, cx| this.pick_folder(target, cx))),
         )
 }
