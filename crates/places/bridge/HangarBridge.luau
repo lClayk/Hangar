@@ -87,10 +87,11 @@ local ACTIVE_ATTRIBUTE = "HangarActive"
 -- On ServerStorage beside the token, and on CoreGui and ServerStorage while active: Hangar's port.
 local PORT_ATTRIBUTE = "HangarPort"
 
--- A port from an attribute, if it is one.
+-- A port from an attribute, if it is one. A place file Hangar built holds it as text.
 local function portIn(instance: Instance): number?
-	local port = instance:GetAttribute(PORT_ATTRIBUTE)
-	return if type(port) == "number" and port % 1 == 0 and port > 0 and port < 65536 then port else nil
+	local value = instance:GetAttribute(PORT_ATTRIBUTE)
+	local port = if type(value) == "string" or type(value) == "number" then tonumber(value) else nil
+	return if port and port % 1 == 0 and port > 0 and port < 65536 then port else nil
 end
 
 -- Remember a Hangar place file's name while game.Name still is it, right after Studio opens the
@@ -123,7 +124,7 @@ end
 local playing: string? = nil
 local players = 0
 
--- What the poll reports in its `rojo` field, the name Hangar reads it by.
+-- What the poll reports in its `status` field (bridges before 4 called it `rojo`).
 local function status()
 	return { bridge = VERSION, playtest = playing, players = if playing then players else nil }
 end
@@ -278,7 +279,7 @@ local loaded = true
 
 -- Poll until the plugin unloads. In Edit mode, apply the hydrate and sync an answer carries before
 -- its command, and report how they went with the next poll: `hydrated` once, `syncError` once,
--- and `synced` (the last revision applied) every time.
+-- and `synced` (the last revision applied since the last hydrate) every time.
 local function poll(context: string)
 	local id = Random.new():NextInteger(1, 2 ^ 31 - 1)
 	local edit = context == "edit"
@@ -292,8 +293,7 @@ local function poll(context: string)
 			context = context,
 			placeId = game.PlaceId,
 			placeName = placeName(),
-			port = 0,
-			rojo = status(),
+			status = status(),
 			result = result,
 			idle = math.floor(os.clock() - lastActivity),
 			synced = synced,
@@ -324,7 +324,8 @@ local function poll(context: string)
 		if edit and body and body.hydrate ~= nil then
 			local matched, counts = pcall(Sync.hydrate, body.hydrate)
 			if matched then
-				hydrated = counts
+				-- A new map: revisions applied before it belong to an earlier tree.
+				hydrated, synced = counts, nil
 			else
 				syncError = `Hydrate failed: {counts}`
 			end

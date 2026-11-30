@@ -3098,11 +3098,13 @@ name = "hangar-places"
 version = "0.1.0"
 dependencies = [
  "hangar-core",
+ "hangar-sync",
+ "rbx_binary",
+ "rbx_dom_weak",
  "serde",
  "serde_json",
  "tempfile",
  "tiny_http",
- "ureq",
  "windows 0.62.2",
  "windows-core 0.62.2",
 ]

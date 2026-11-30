@@ -1,6 +1,6 @@
 [package]
 name = "hangar-places"
-description = "Hangar's places engine: Rojo servers for places and lanes, hidden Studio windows, and the Studio bridge"
+description = "Hangar's places engine: sync for places and lanes (Hangar's own or a tool's server), hidden Studio windows, and the Studio bridge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,13 +8,11 @@ rust-version.workspace = true
 
 [dependencies]
 hangar-core.workspace = true
+hangar-sync.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Plain HTTP/1.1 server for the bridge port.
 tiny_http = "0.12"
-# Downloads the official Rojo plugin from GitHub through the system's own TLS (schannel).
-ureq = { version = "3", default-features = false, features = ["native-tls"] }
-tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -37,3 +35,9 @@ windows = { version = "0.62", features = [
 ] }
 # For `#[implement]`, which the audio session callback in studio_sound.rs needs.
 windows-core = "0.62"
+
+[dev-dependencies]
+tempfile = "3"
+# Reads the installed bridge plugin back in a test.
+rbx_binary = "3"
+rbx_dom_weak = "4.2"
