@@ -10,8 +10,8 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Account, Action, Agent, AgentId, Decision, Env, Key, Place, PlaceIds, Rule, Secret, Settings, Studio, StudioTools,
-    SyncMode, Workspace, WorkspaceId,
+    Account, Action, Agent, AgentId, Decision, Env, Key, Place, PlaceIds, Rule, RulePreset, Secret, Settings, Studio,
+    StudioTools, SyncMode, Workspace, WorkspaceId,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,6 +47,11 @@ pub enum Command {
         env: Env,
         action: Action,
         rule: Rule,
+    },
+    /// Sets the workspace's rules to a preset (see `Rules::apply`).
+    SetRules {
+        workspace: WorkspaceId,
+        preset: RulePreset,
     },
     SetStudioTools {
         workspace: WorkspaceId,
@@ -201,6 +206,11 @@ impl Command {
             Command::SetRule { workspace: id, env, action, rule } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 account.workspaces[index].rules.set(*env, *action, *rule);
+                Applied::Account
+            }
+            Command::SetRules { workspace: id, preset } => {
+                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
+                account.workspaces[index].rules.apply(*preset);
                 Applied::Account
             }
             Command::SetStudioTools { workspace: id, tools } => {

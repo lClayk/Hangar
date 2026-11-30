@@ -212,6 +212,13 @@ impl Host {
                             let _ = replies.send(ipc::line(&ToWindow::KeyChecked { id, result }));
                         });
                     }
+                    Ok(ToHost::RecheckKey { key }) => {
+                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
+                        std::thread::spawn(move || {
+                            let result = hub.recheck_key(&key);
+                            let _ = replies.send(ipc::line(&ToWindow::KeyRechecked { key, result }));
+                        });
+                    }
                     Ok(ToHost::Closing) => post(Msg::WindowClosed(window)),
                     // Never echoed: the line may hold a secret.
                     Err(error) => eprintln!("Unreadable message from the window: {error}"),

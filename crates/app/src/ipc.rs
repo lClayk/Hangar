@@ -24,6 +24,11 @@ pub enum ToHost {
         id: u64,
         secret: String,
     },
+    /// Ask Roblox again about the secret stored for key `key` (its id); the host reads the secret
+    /// itself, so it never reaches the window.
+    RecheckKey {
+        key: String,
+    },
     /// The window is closing: a show request from now on opens a new window instead of reaching
     /// this one while its process winds down.
     Closing,
@@ -39,6 +44,10 @@ pub enum ToWindow {
     },
     KeyChecked {
         id: u64,
+        result: Result<KeyCheck, String>,
+    },
+    KeyRechecked {
+        key: String,
         result: Result<KeyCheck, String>,
     },
     /// Come to the front; with `inbox`, on that workspace's Inbox.

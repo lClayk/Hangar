@@ -343,7 +343,18 @@ impl Hub {
 
     /// What Roblox says about a pasted secret. Blocks.
     pub fn check_key(&self, secret: String) -> Result<KeyCheck, String> {
-        let info = self.cloud.introspect(&ApiKey::new(secret)).map_err(|error| error.to_string())?;
+        self.introspect(&ApiKey::new(secret))
+    }
+
+    /// What Roblox says now about the secret stored for key `id`, which never leaves the host. Blocks.
+    pub fn recheck_key(&self, id: &str) -> Result<KeyCheck, String> {
+        let secret =
+            secrets::load(id).map_err(|error| format!("Could not read it from Credential Manager: {error}"))?;
+        self.introspect(&secret.ok_or("Its secret is missing from Credential Manager. Paste it again.")?)
+    }
+
+    fn introspect(&self, secret: &ApiKey) -> Result<KeyCheck, String> {
+        let info = self.cloud.introspect(secret).map_err(|error| error.to_string())?;
         Ok(KeyCheck {
             name: info.name.clone(),
             user: info.authorized_user_id,
