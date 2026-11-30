@@ -96,6 +96,39 @@ fn a_script_edit_rewrites_its_file_and_journals_the_old_one() {
 }
 
 #[test]
+fn files_keep_their_line_endings() {
+    let dir = common::scratch("place");
+    let crlf = |file: &str| {
+        let path = dir.path().join(file);
+        let text = std::fs::read_to_string(&path).unwrap().replace('\n', "\r\n");
+        std::fs::write(path, text).unwrap();
+    };
+    crlf("src/shared/Util.luau");
+    crlf("src/shared/Util.meta.json");
+    let mut tree = open(dir.path());
+    let util = id(&tree, UTIL);
+    let copy = InstanceBuilder::new("ModuleScript")
+        .with_name("Util")
+        .with_property("Attributes", attributes(&[("Version", Variant::Float64(5.0))]))
+        .with_property("Tags", Tags::new());
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![
+            Change::Source { id: util.clone(), source: "local M = {}\nreturn 7\n".into() },
+            Change::Properties { id: util.clone(), model: Some(model(copy)) },
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/shared/Util.luau"), "local M = {}\r\nreturn 7\r\n");
+    let meta = text(dir.path(), "src/shared/Util.meta.json");
+    assert!(meta.contains("\r\n") && !meta.replace("\r\n", "").contains('\n'), "{meta:?}");
+    // The same source again is no change, though Studio sends it with LF.
+    let again = write_back(dir.path(), &mut tree, |_| {
+        vec![Change::Source { id: util, source: "local M = {}\nreturn 7\n".into() }]
+    });
+    assert!(again.files.is_empty(), "{:?}", again.files);
+}
+
+#[test]
 fn properties_go_to_the_meta_file_and_keep_its_other_keys() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());

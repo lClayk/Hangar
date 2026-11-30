@@ -11,7 +11,8 @@ pub fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
-/// A fresh copy of a fixture in a temp folder, to edit.
+/// A fresh copy of a fixture in a temp folder, to edit. Text files get LF line endings, whatever
+/// the checkout gave them, so tests read the same everywhere.
 pub fn scratch(name: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     copy(&fixture(name), dir.path());
@@ -25,7 +26,12 @@ fn copy(from: &Path, to: &Path) {
         if entry.file_type().unwrap().is_dir() {
             copy(&entry.path(), &target);
         } else {
-            std::fs::copy(entry.path(), target).unwrap();
+            let bytes = std::fs::read(entry.path()).unwrap();
+            let bytes = match String::from_utf8(bytes) {
+                Ok(text) => text.replace("\r\n", "\n").into_bytes(),
+                Err(binary) => binary.into_bytes(),
+            };
+            std::fs::write(target, bytes).unwrap();
         }
     }
 }

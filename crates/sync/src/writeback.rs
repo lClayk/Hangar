@@ -480,10 +480,7 @@ impl<'a> Plan<'a> {
                 if !is_lua(&file) {
                     return Err(format!("its source is made from {}, which is not a script file", self.shown(&file)));
                 }
-                // Keep the file's line endings; Studio has only LF.
-                let crlf = std::fs::read(&file).is_ok_and(|b| b.windows(2).any(|w| w == b"\r\n"));
-                let text = if crlf { source.replace("\r\n", "\n").replace('\n', "\r\n") } else { source.to_string() };
-                self.push(CONTENT, Op::Write { path: file, bytes: text.into_bytes() });
+                self.push(CONTENT, Op::Write { path: file, bytes: source.as_bytes().to_vec() });
             }
         }
         Ok(())
@@ -997,6 +994,23 @@ struct Run<'a> {
     touched: Vec<PathBuf>,
 }
 
+/// `bytes` for the text file at `path`, with the line endings its `old` content had: Studio and
+/// serde write LF, so a file checked out with CRLF keeps CRLF. Binary files and new files are
+/// written as they are.
+fn keep_line_endings(path: &Path, old: &[u8], bytes: Vec<u8>) -> Vec<u8> {
+    let text = matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("lua" | "luau" | "json" | "rbxmx" | "txt" | "csv" | "toml" | "md")
+    );
+    if !text || !old.windows(2).any(|w| w == b"\r\n") {
+        return bytes;
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => text.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes(),
+        Err(not_text) => not_text.into_bytes(),
+    }
+}
+
 impl Run<'_> {
     /// Where a planned path is now, after the moves done so far.
     fn now(&self, path: &Path) -> PathBuf {
@@ -1032,7 +1046,12 @@ impl Run<'_> {
         match op {
             Op::Write { path, bytes } => {
                 let path = self.now(&path);
-                let action = match std::fs::read(&path) {
+                let old = std::fs::read(&path);
+                let bytes = match &old {
+                    Ok(old) => keep_line_endings(&path, old, bytes),
+                    Err(_) => bytes,
+                };
+                let action = match old {
                     Ok(old) if old == bytes => return Ok(()),
                     Ok(_) => {
                         self.save(&path)?;
