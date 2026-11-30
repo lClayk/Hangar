@@ -1187,14 +1187,18 @@ impl Engine {
     // ------------------------------------------------------------- Studio
 
     /// Open the target's place in Studio, shown or hidden, starting its sync first. A Studio already
-    /// open is only shown or hidden. Waits for the bridge to report (3 minutes at most), then, in
+    /// open (such as one that outlived a restart of Hangar) is only shown or hidden. Waits for the
+    /// bridge to report (3 minutes at most for a new Studio, 15 s for one already open), then, in
     /// Hangar mode, for the Studio to catch up.
     pub fn open_studio(self: &Arc<Self>, id: &TargetId, hidden: bool) -> Result<Status, String> {
+        self.serve(id)?;
         if self.studio_open(id) {
             self.set_hidden(id, hidden)?;
+            // One that outlived a restart of Hangar reconnects within a few seconds of it.
+            self.wait_until(BRIDGE_TTL, || self.lock().bridge(id, Context::Edit, &self.link).is_some());
+            self.wait_until(CONNECT_TIMEOUT, || !matches!(self.synced(id), Ok(false)));
             return self.status(id).ok_or_else(|| missing(id));
         }
-        self.serve(id)?;
         let place = self.lock().target(id)?.place.clone();
         let link = match &place {
             StudioPlace::Published { place_id, universe_id } => launch_uri(*place_id, *universe_id),
