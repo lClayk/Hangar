@@ -1195,7 +1195,10 @@ impl Handler for Hub {
                     .filter(|out| out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rbxl")))
                     .ok_or_else(|| refused("path must be an .rbxl file inside your working directory."))?;
                 let place = hangar_places::place_file(&folder).map_err(refused)?;
-                std::fs::write(&out, place).map_err(|e| refused(format!("Could not write {}: {e}", out.display())))?;
+                let write = |out: &Path| {
+                    std::fs::create_dir_all(out.parent().unwrap_or(out)).and_then(|()| std::fs::write(out, place))
+                };
+                write(&out).map_err(|e| refused(format!("Could not write {}: {e}", out.display())))?;
                 Ok(SyncReply::Built { built: out })
             }
             SyncCall::Owner { id } => {
