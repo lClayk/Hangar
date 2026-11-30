@@ -62,6 +62,9 @@ pub const CHOOSE_BRIDGE: u32 = 7;
 /// The first bridge version with Hangar MCP's Studio tools (Tools.luau), and whose Luau sends its
 /// edits back before answering, so a reply can say which files they wrote.
 pub const TOOLS_BRIDGE: u32 = 8;
+/// The first bridge with Studio tool batches, `children` in create, `paths` in set and move, and
+/// `unset` (attributes to remove).
+pub const BATCH_BRIDGE: u32 = 9;
 /// How long an export or a render may take in Studio.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -1418,12 +1421,12 @@ impl Server {
         args: Value,
         context: Context,
     ) -> Result<(Value, Option<StudioWrite>), String> {
-        let bridge = self.bridge_for(id, context, TOOLS_BRIDGE, "This Studio tool")?;
         let mut args = match args {
             Value::Object(args) => args,
             Value::Null => Map::new(),
             _ => return Err("A Studio tool's arguments are an object".into()),
         };
+        let bridge = self.bridge_for(id, context, tool_bridge(tool, &args), "This Studio tool")?;
         args.insert("tool".into(), Value::String(tool.into()));
         let (reply, wrote) = self.run_writing(bridge, "tool", Value::Object(args), LUAU_TIMEOUT);
         let mut reply = reply?;
@@ -1931,6 +1934,16 @@ fn divergences(tree: &Tree, folder: &Path, bridge: u64, diverged: &Diverged) -> 
 /// A file error as the host and agents show it: its path inside the target's folder.
 /// Swap each `hangarId` in a Studio tool's result for `file`, the file that synced instance comes
 /// from (nothing while the target does not sync).
+/// The bridge a Studio tool call needs. A bridge 8 would ignore `children`, `paths` and `unset` and
+/// answer as if it had made the whole change, so those calls need bridge 9.
+fn tool_bridge(tool: &str, args: &Map<String, Value>) -> u32 {
+    let several = matches!(tool, "set" | "move") && args.contains_key("paths");
+    match tool == "batch" || args.contains_key("children") || args.contains_key("unset") || several {
+        true => BATCH_BRIDGE,
+        false => TOOLS_BRIDGE,
+    }
+}
+
 fn files_for_ids(value: &mut Value, tree: Option<&Tree>) {
     match value {
         Value::Object(object) => {

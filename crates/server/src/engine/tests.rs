@@ -469,6 +469,13 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
     assert!(refused.starts_with("This Studio tool needs Hangar bridge 8; this Studio runs 4."), "{refused}");
 
     server.report_bridge(1, writer(Some(0), TOOLS_BRIDGE), None);
+    // A bridge 8 would make only part of a batch, a subtree or a change to several paths.
+    for (tool, args) in
+        [("batch", json!({ "ops": [] })), ("create", json!({ "children": [] })), ("set", json!({ "paths": [] }))]
+    {
+        let refused = server.studio(&lane, tool, args, Context::Edit).unwrap_err();
+        assert!(refused.starts_with("This Studio tool needs Hangar bridge 9; this Studio runs 8."), "{refused}");
+    }
     server.sync_answer(1); // owned
     let calling = Arc::clone(&server);
     let target = lane.clone();

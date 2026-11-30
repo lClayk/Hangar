@@ -2,8 +2,8 @@
 -- SPDX-License-Identifier: MPL-2.0
 -- Hangar MCP's Studio tools, run by the bridge's `tool` action (bridge 8) in Edit mode or in a
 -- playtest's server: look at the place (tree, search, inspect, source, selection) and change it
--- (set, create, delete, clone, move, insert, write). Args come from Hangar's port and are
--- validated here.
+-- (set, create, delete, clone, move, insert, write, and since bridge 9 batch: several of those
+-- in one undo step). Args come from Hangar's port and are validated here.
 --
 -- Instances are named by their path of names from the DataModel, "Workspace/Map/Door". Results
 -- carry `hangarId` for instances Hangar syncs; the host swaps it for the file they come from.
@@ -48,7 +48,10 @@ local Tools = {}
 -- The tools by name; `Tools.run` picks one.
 local handlers = {}
 -- The tools that change the place.
-local CHANGES = { set = true, create = true, delete = true, clone = true, move = true, insert = true, write = true }
+local CHANGES =
+	{ set = true, create = true, delete = true, clone = true, move = true, insert = true, write = true, batch = true }
+-- The changes a batch can hold.
+local BATCHED = { set = true, create = true, delete = true, clone = true, move = true, insert = true }
 
 -- ------------------------------------------------------------- paths
 
@@ -287,8 +290,27 @@ local function bounded(value: any, default: number, most: number): number
 	return if type(value) == "number" then math.clamp(math.floor(value), 1, most) else default
 end
 
+-- `children` with siblings of the same name and class together, in order: a path names only the
+-- first of them anyway.
+local function grouped(children: { Instance }): { { first: Instance, count: number } }
+	local groups, byKey = {}, {}
+	for _, child in children do
+		local key = child.Name .. "\0" .. child.ClassName
+		local group = byKey[key]
+		if group then
+			group.count += 1
+		else
+			group = { first = child, count = 1 }
+			byKey[key] = group
+			table.insert(groups, group)
+		end
+	end
+	return groups
+end
+
 -- The tree under `path` (the main services without one), `depth` levels down, at most `limit`
--- nodes. A node whose children are not shown counts them in `more`.
+-- nodes. A node whose children are not shown counts them in `more`. Siblings of the same name and
+-- class show once with their `count`, not opened.
 function handlers.tree(args)
 	local depth = bounded(args.depth, 2, 10)
 	local budget = bounded(args.limit, 200, MAX_NODES)
@@ -303,12 +325,23 @@ function handlers.tree(args)
 			return entry
 		end
 		local shownChildren = {}
-		for index, child in children do
+		local groups = grouped(children)
+		for index, group in groups do
 			if budget <= 0 then
-				entry.more = #children - index + 1
+				local left = 0
+				for rest = index, #groups do
+					left += groups[rest].count
+				end
+				entry.more = left
 				break
 			end
-			table.insert(shownChildren, node(child, level + 1))
+			if group.count > 1 then
+				budget -= 1
+				local first = group.first
+				table.insert(shownChildren, { name = first.Name, class = first.ClassName, count = group.count })
+			else
+				table.insert(shownChildren, node(group.first, level + 1))
+			end
 		end
 		entry.children = if #shownChildren > 0 then shownChildren else nil
 		return entry
@@ -381,19 +414,55 @@ function handlers.search(args)
 	return { results = found, total = total }
 end
 
--- One instance: its class, properties (those named, or what the Properties window shows),
--- attributes, tags and how many children it has; for a script, its line count.
+-- A class's shown properties as a new instance of it has them, encoded; nil for a class Studio
+-- cannot create (a service, Terrain).
+local defaults: { [string]: { [string]: any } | false } = {}
+local function defaultsOf(className: string): { [string]: any }?
+	local known = defaults[className]
+	if type(known) == "table" then
+		return known
+	elseif known == false then
+		return nil
+	end
+	local found: { [string]: any } | false = false
+	local ok, fresh = pcall(Instance.new, className)
+	if ok then
+		local values = {}
+		for _, name in propertyNames(className) do
+			local readable, value = read(fresh, name)
+			if readable then
+				values[name] = encode(value)
+			end
+		end
+		fresh:Destroy()
+		found = values
+	end
+	defaults[className] = found
+	return if type(found) == "table" then found else nil
+end
+
+-- One instance: its class, properties, attributes, tags and how many children it has; for a
+-- script, its line count. Properties are those named, else those the Properties window shows that
+-- differ from a new instance's (`defaults` counts the rest), or all of them for a class Studio
+-- cannot create.
 function handlers.inspect(args)
 	local instance = resolve(args.path)
 	local names = propertyNames(instance.ClassName)
-	if type(args.properties) == "table" and #args.properties > 0 then
+	local named = type(args.properties) == "table" and #args.properties > 0
+	if named then
 		names = args.properties
 	end
-	local properties = {}
+	local fresh = if named then nil else defaultsOf(instance.ClassName)
+	local properties, hidden = {}, 0
 	for _, name in names do
 		if type(name) == "string" then
 			local ok, value = read(instance, name)
-			properties[name] = if ok then encode(value) else `(cannot read: {value})`
+			local shown = if ok then encode(value) else `(cannot read: {value})`
+			if fresh and ok and fresh[name] == shown then
+				hidden += 1
+			else
+				properties[name] = shown
+			end
 		end
 	end
 	local attributes = {}
@@ -402,6 +471,7 @@ function handlers.inspect(args)
 	end
 	local result = brief(instance)
 	result.properties = properties
+	result.defaults = if hidden > 0 then hidden else nil
 	result.attributes = if next(attributes) then attributes else nil
 	local tags = CollectionService:GetTags(instance)
 	result.tags = if #tags > 0 then tags else nil
@@ -484,8 +554,8 @@ local function guardRoot(instance: Instance)
 	end
 end
 
--- Set properties ({Name = value}), attributes ({name = value}, null removes one) and tags (the
--- whole list) on `instance`.
+-- Set properties ({Name = value}), attributes ({name = value}; `unset` names those to remove, as
+-- JSON null does not survive into a table) and tags (the whole list) on `instance`.
 local function apply(instance: Instance, args): { string }
 	local changed = {}
 	if type(args.properties) == "table" then
@@ -519,6 +589,15 @@ local function apply(instance: Instance, args): { string }
 			table.insert(changed, `attribute {name}`)
 		end
 	end
+	if type(args.unset) == "table" then
+		for _, name in args.unset do
+			local ok, problem = pcall(instance.SetAttribute, instance, name, nil)
+			if not ok then
+				error(`Could not remove attribute {name}: {problem}`, 0)
+			end
+			table.insert(changed, `attribute {name}`)
+		end
+	end
 	if type(args.tags) == "table" then
 		local wanted = {}
 		for _, tag in args.tags do
@@ -537,49 +616,83 @@ local function apply(instance: Instance, args): { string }
 	return changed
 end
 
+local function pathsOf(args): { any }
+	return if type(args.paths) == "table" then args.paths else { args.path }
+end
+
+-- Set the same properties, attributes and tags on `path`, or on each of `paths`.
 function handlers.set(args)
-	local instance = resolve(args.path)
-	changeable(instance)
-	local changed = apply(instance, args)
+	local instances = {}
+	for _, path in pathsOf(args) do
+		local instance = resolve(path)
+		changeable(instance)
+		table.insert(instances, instance)
+	end
+	local changed = {}
+	for _, instance in instances do
+		changed = apply(instance, args)
+	end
 	if #changed == 0 then
 		error("set needs properties, attributes or tags", 0)
 	end
 	return function()
-		local result = brief(instance)
+		if #instances > 1 then
+			return { changed = changed, count = #instances }
+		end
+		local result = brief(instances[1])
 		result.changed = changed
 		return result
 	end
 end
 
+-- Make the instance `spec` describes ({class, name, source, children}) with its children, not yet
+-- parented, and add each with its spec to `made`, parents first.
+local function build(spec: any, made: { { instance: Instance, spec: any } }): Instance
+	if type(spec) ~= "table" or type(spec.class) ~= "string" then
+		error("create needs class (and each child too)", 0)
+	end
+	local ok, created = pcall(Instance.new, spec.class)
+	if not ok then
+		error(`Cannot create a {spec.class}: {created}`, 0)
+	end
+	local instance = created :: Instance
+	if type(spec.name) == "string" then
+		instance.Name = spec.name
+	end
+	if type(spec.source) == "string" then
+		if not instance:IsA("LuaSourceContainer") then
+			error(`A {spec.class} has no source`, 0)
+		end
+		(instance :: any).Source = spec.source
+	end
+	table.insert(made, { instance = instance, spec = spec })
+	if type(spec.children) == "table" then
+		for _, child in spec.children do
+			build(child, made).Parent = instance
+		end
+	end
+	return instance
+end
+
+-- Create an instance under `parent`, with `children` (each a spec like this one) inside it.
+-- Properties are set once the whole subtree is in place, so a ref can name an instance in it.
 function handlers.create(args)
 	local parent = resolve(args.parent)
 	changeable(parent, true)
-	if type(args.class) ~= "string" then
-		error("create needs class", 0)
-	end
-	local ok, made = pcall(Instance.new, args.class)
-	if not ok then
-		error(`Cannot create a {args.class}: {made}`, 0)
-	end
-	local instance = made :: Instance
-	if type(args.name) == "string" then
-		instance.Name = args.name
-	end
-	apply(instance, args)
-	if type(args.source) == "string" then
-		if not instance:IsA("LuaSourceContainer") then
-			error(`A {args.class} has no source`, 0)
-		end
-		(instance :: any).Source = args.source
-	end
+	local made = {}
+	local instance = build(args, made)
 	instance.Parent = parent
-	return function()
-		return brief(instance)
+	for _, each in made do
+		local ok, problem = pcall(apply, each.instance, each.spec)
+		if not ok then
+			error(if #made > 1 then `{pathOf(each.instance)}: {problem}` else problem, 0)
+		end
 	end
-end
-
-local function pathsOf(args): { any }
-	return if type(args.paths) == "table" then args.paths else { args.path }
+	return function()
+		local result = brief(instance)
+		result.count = if #made > 1 then #made else nil
+		return result
+	end
 end
 
 -- Removed instances are parented to nil, not destroyed, so undo brings them back.
@@ -617,18 +730,30 @@ function handlers.clone(args)
 	end
 end
 
+-- Move `path`, or each of `paths`, into `parent`.
 function handlers.move(args)
-	local instance = resolve(args.path)
 	local parent = resolve(args.parent)
-	guardRoot(instance)
-	changeable(instance)
 	changeable(parent, true)
-	if parent == instance or parent:IsDescendantOf(instance) then
-		error("An instance cannot move into itself", 0)
+	local moved = {}
+	for _, path in pathsOf(args) do
+		local instance = resolve(path)
+		guardRoot(instance)
+		changeable(instance)
+		if parent == instance or parent:IsDescendantOf(instance) then
+			error("An instance cannot move into itself", 0)
+		end
+		table.insert(moved, instance)
 	end
-	instance.Parent = parent
+	for _, instance in moved do
+		instance.Parent = parent
+	end
 	return function()
-		return brief(instance)
+		if #moved > 1 then
+			local result = brief(parent)
+			result.count = #moved
+			return result
+		end
+		return brief(moved[1])
 	end
 end
 
@@ -675,6 +800,34 @@ function handlers.write(args)
 	end
 	return function()
 		return brief(instance)
+	end
+end
+
+-- Several changes in one undo step: `ops`, each {action, ...} with the args its own tool takes,
+-- applied in order (a later op can name what an earlier one made). All or nothing: when one fails,
+-- the whole step is undone.
+function handlers.batch(args)
+	if type(args.ops) ~= "table" or #args.ops == 0 then
+		error("batch needs ops", 0)
+	end
+	local finishers = {}
+	for index, op: any in args.ops do
+		local action = if type(op) == "table" then op.action else nil
+		if type(action) ~= "string" or not BATCHED[action] then
+			error(`Op {index}: action must be set, create, delete, clone, move or insert`, 0)
+		end
+		local ok, finish = pcall(handlers[action], op)
+		if not ok then
+			error(`Op {index} ({action}) failed, so nothing changed: {finish}`, 0)
+		end
+		table.insert(finishers, finish)
+	end
+	return function()
+		local results = {}
+		for _, finish in finishers do
+			table.insert(results, finish())
+		end
+		return { results = results }
 	end
 end
 

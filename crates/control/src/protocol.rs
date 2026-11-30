@@ -302,7 +302,7 @@ pub struct LuauResult {
     pub wrote: Option<StudioWrite>,
 }
 
-/// Runs one of the bridge's Studio tools (bridge 8, `Tools.luau`) in the session's Studio, in Edit
+/// Runs one of the bridge's Studio tools (bridge 8, batch from 9, `Tools.luau`) in the session's Studio, in Edit
 /// mode after the sync barrier as Luau runs, or in a playtest's server. `args` are the tool's own,
 /// as `Tools.luau` reads them; instances are named by their path ("Workspace/Map/Door").
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -330,6 +330,8 @@ pub enum StudioTool {
     Move,
     Insert,
     Write,
+    /// Several changes in one undo step: `{ "ops": [{ "action": "set", ... }] }`.
+    Batch,
 }
 
 impl StudioTool {
@@ -348,6 +350,7 @@ impl StudioTool {
             StudioTool::Move => "move",
             StudioTool::Insert => "insert",
             StudioTool::Write => "write",
+            StudioTool::Batch => "batch",
         }
     }
 }
