@@ -982,7 +982,8 @@ pub fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEle
         .flex_col()
         .size_full()
         .child(
-            top_bar(icon("inbox", 16., c().muted), "Inbox", Some(format!("{} waiting", items.len())))
+            // Counts what the page lists, approvals and expiring keys, as the sidebar badge does.
+            top_bar(icon("inbox", 16., c().muted), "Inbox", Some(format!("{} waiting", items.len() + keys.len())))
                 .child(div().flex_1())
                 .when(items.len() > 1, |d| {
                     d.child(
