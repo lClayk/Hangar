@@ -982,6 +982,31 @@ function Sync.resolve(args: any): any
 	error("keep must be files or studio", 0)
 end
 
+-- Whether this Studio's edits go back to Hangar right now (two-way sync on, and matched).
+function Sync.isWatching(): boolean
+	return watching and send ~= nil
+end
+
+-- Whether the files own what is under a synced instance, so a new child there becomes a file.
+function Sync.filesOwnChildren(instance: Instance): boolean
+	return idOf[instance] ~= nil and not isOwned(instance)
+end
+
+-- Send pending edits now rather than after BATCH, for an agent's tool that just changed the place:
+-- once the deferred events its change caused have fired, batches go until nothing with an id waits.
+function Sync.flushNow()
+	if not watching then
+		return
+	end
+	task.wait()
+	for _ = 1, 5 do
+		if next(dirty) == nil and next(added) == nil and next(relocated) == nil then
+			return
+		end
+		flush()
+	end
+end
+
 -- The instance named `id`, if this Studio has it.
 function Sync.get(id: string): Instance?
 	return ids[id]

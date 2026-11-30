@@ -1,6 +1,6 @@
 //! Installing Hangar's bridge, HangarBridge.rbxm: built in process from the Luau sources in
-//! bridge/ (MPL-2.0, see bridge/LICENSE), a Script with its Sync module. The Hangar app and
-//! hangar-sync install the same plugin.
+//! bridge/ (MPL-2.0, see bridge/LICENSE), a Script with its Sync and Tools modules. The Hangar app,
+//! hangar-sync and Hangar MCP install the same plugin.
 
 use std::path::{Path, PathBuf};
 
@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 /// The bridge plugin's file in Studio's Plugins folder. Rojo Manager's is RojoManagerRojo.rbxm.
 pub const BRIDGE_PLUGIN: &str = "HangarBridge.rbxm";
 /// The `VERSION` in bridge/HangarBridge.luau; raise both together.
-pub const BRIDGE_VERSION: u32 = 7;
+pub const BRIDGE_VERSION: u32 = 8;
 const BRIDGE_SCRIPT: &str = include_str!("../bridge/HangarBridge.luau");
 const SYNC_MODULE: &str = include_str!("../bridge/Sync.luau");
+const TOOLS_MODULE: &str = include_str!("../bridge/Tools.luau");
 
 /// What an installed bridge was built from, recorded as bridge.json in Hangar's data folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,9 +43,10 @@ pub fn plugins_dir() -> Option<PathBuf> {
     Some(local.join("Roblox").join("Plugins"))
 }
 
-/// The bridge plugin: the HangarBridge Script with its Sync ModuleScript.
+/// The bridge plugin: the HangarBridge Script with its Sync and Tools ModuleScripts.
 pub fn bridge_plugin() -> Vec<u8> {
-    hangar_sync::script_model(("Script", "HangarBridge", BRIDGE_SCRIPT), &[("ModuleScript", "Sync", SYNC_MODULE)])
+    let modules = [("ModuleScript", "Sync", SYNC_MODULE), ("ModuleScript", "Tools", TOOLS_MODULE)];
+    hangar_sync::script_model(("Script", "HangarBridge", BRIDGE_SCRIPT), &modules)
 }
 
 /// The installed bridge's build, if Hangar installed the plugin now in `plugins`.
@@ -82,7 +84,7 @@ mod tests {
     }
 
     #[test]
-    fn the_installed_plugin_is_the_bridge_script_with_its_sync_module() {
+    fn the_installed_plugin_is_the_bridge_script_with_its_modules() {
         let dir = tempfile::tempdir().unwrap();
         let (plugins, data) = (dir.path().join("plugins"), dir.path().join("data"));
         install_bridge(&plugins, &data).unwrap();
@@ -95,10 +97,11 @@ mod tests {
         };
         assert_eq!((script.name.as_str(), script.class.as_str()), ("HangarBridge", "Script"));
         assert_eq!(source(script), BRIDGE_SCRIPT);
-        let sync = dom.get_by_ref(script.children()[0]).unwrap();
+        let modules: Vec<_> = script.children().iter().map(|child| dom.get_by_ref(*child).unwrap()).collect();
+        let modules: Vec<_> = modules.iter().map(|m| (m.name.as_str(), m.class.as_str(), source(m))).collect();
         assert_eq!(
-            (sync.name.as_str(), sync.class.as_str(), source(sync)),
-            ("Sync", "ModuleScript", SYNC_MODULE.into())
+            modules,
+            [("Sync", "ModuleScript", SYNC_MODULE.into()), ("Tools", "ModuleScript", TOOLS_MODULE.into())]
         );
         let built = BridgeBuild { bridge: BRIDGE_VERSION, size: file.len() as u64 };
         assert_eq!(installed_bridge(&plugins, &data), Some(built));

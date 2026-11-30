@@ -1,8 +1,9 @@
 --!strict
 -- SPDX-License-Identifier: MPL-2.0
 -- Hangar bridge: Hangar Sync's Studio plugin, for the Hangar app and the standalone hangar-sync
--- CLI alike (both serve the same bridge port protocol). This is the plugin's top-level Script; its
--- child ModuleScript Sync applies Hangar Sync (Sync.luau).
+-- CLI alike (both serve the same bridge port protocol), and for Hangar MCP hosting the port itself.
+-- This is the plugin's top-level Script; its child ModuleScript Sync applies Hangar Sync
+-- (Sync.luau), and Tools runs Hangar MCP's Studio tools (Tools.luau).
 --
 -- The bridge is dormant until activated, so Studios nobody connected are left alone: no requests,
 -- no loops, only a Hangar toolbar button that opens the Hangar Sync widget. The widget's Connect
@@ -35,6 +36,9 @@
 -- goes back with the next poll too. Everything in an answer comes from Hangar's port and is
 -- validated before use.
 --
+-- Hangar MCP's Studio tools (bridge 8) run in the child ModuleScript Tools: the `tool` action, in
+-- Edit mode or in a playtest's server.
+--
 -- In Edit mode it posts what is selected (synced instances by id) whenever the selection changes,
 -- and large results (an export for Import place, a render of the viewport) to /upload before
 -- answering their command.
@@ -63,8 +67,9 @@ local ServerStorage = game:GetService("ServerStorage")
 local StudioTestService = game:GetService("StudioTestService")
 
 local Sync = require(script.Sync)
+local Tools = require(script.Tools)
 
-local VERSION = 7
+local VERSION = 8
 -- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
@@ -241,6 +246,38 @@ local function compile(code: string): (...any) -> ...any
 	error(tostring(result), 0)
 end
 
+-- A `require` for agent code in Edit mode that runs ModuleScripts from their Source, each once per
+-- run: Studio keeps a module's first result for as long as the plugin runs, so Roblox's `require`
+-- would miss edits synced since. Anything else (an asset id) goes to Roblox's.
+local function freshRequire(): (any) -> any
+	local loaded: { [Instance]: any } = {}
+	local LOADING = {}
+	local function load(module: any): any
+		if typeof(module) ~= "Instance" or not module:IsA("ModuleScript") then
+			return require(module)
+		end
+		if loaded[module] == LOADING then
+			error(`{module:GetFullName()} requires itself`, 2)
+		elseif loaded[module] ~= nil then
+			return loaded[module]
+		end
+		local chunk, problem = loadstring(module.Source, "=" .. module:GetFullName())
+		if not chunk then
+			error(problem, 2)
+		end
+		setfenv(chunk, setmetatable({ script = module, require = load }, { __index = getfenv() }) :: any)
+		loaded[module] = LOADING
+		local results = table.pack(chunk())
+		if results.n ~= 1 then
+			loaded[module] = nil
+			error(`{module:GetFullName()} did not return exactly one value`, 2)
+		end
+		loaded[module] = results[1]
+		return results[1]
+	end
+	return load
+end
+
 -- Run args.code with plugin permissions. Returns what it printed and returned.
 local function luau(args)
 	local chunk = compile(args.code)
@@ -255,6 +292,9 @@ local function luau(args)
 		end
 	end
 	local env = setmetatable({ print = capture(""), warn = capture("warning: ") }, { __index = getfenv() })
+	if RunService:IsEdit() then
+		env.require = freshRequire()
+	end
 	setfenv(chunk, env :: any)
 	local results = table.pack(pcall(chunk))
 	if not results[1] then
@@ -265,6 +305,8 @@ local function luau(args)
 	for index = 2, results.n do
 		returned[index - 1] = encodable(results[index])
 	end
+	-- Its edits to synced instances reach Hangar first, so Hangar can say which files they wrote.
+	Sync.flushNow()
 	return { success = true, returnValue = if results.n <= 2 then returned[1] else returned, output = output }
 end
 
@@ -526,6 +568,8 @@ end
 local actions = {
 	status = status,
 	luau = luau,
+	-- Hangar MCP's Studio tools (Tools.luau).
+	tool = Tools.run,
 	export = export,
 	select = selectIds,
 	render = render,
@@ -570,6 +614,7 @@ local actions = {
 -- What Hangar can ask of a playtest server's bridge.
 local serverActions = {
 	luau = luau,
+	tool = Tools.run,
 	-- End this playtest, after the answer is on its way.
 	stop = function()
 		task.delay(STOP_DELAY, function()
@@ -715,6 +760,8 @@ local function poll(context: string, mine: number)
 		end
 		if edit then
 			showAnswer(body, report.lockedBy)
+			-- Only a host that syncs this Studio makes its synced instances the files'.
+			Tools.setHostSyncs(body ~= nil and body.revision ~= nil)
 		end
 		if body and type(body.command) == "table" then
 			result = run(if edit then actions else serverActions, body.command)
