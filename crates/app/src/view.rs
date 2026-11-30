@@ -889,7 +889,7 @@ impl Hangar {
                         )
                         .child(
                             tool_button("compose", "compose")
-                                .tooltip(tip_keys("New agent task", "C"))
+                                .tooltip(tip_keys("New task", "C"))
                                 .on_click(cx.listener(|this, _, window, cx| this.open_task(window, cx))),
                         ),
                 ),
@@ -1263,7 +1263,7 @@ fn chord_key(page: Page) -> Option<(&'static str, &'static str)> {
 pub fn shortcuts() -> Vec<(&'static str, &'static str)> {
     let mut all = vec![
         ("Ctrl K", "Search"),
-        ("C", "New agent task"),
+        ("C", "New task"),
         ("[  ]", "Previous or next agent"),
         ("J  K", "Move between approvals in the Inbox"),
         ("Ctrl Shift A", "Allow the approval in focus"),

@@ -1406,7 +1406,7 @@ impl Hangar {
                             }),
                         )
                     });
-                let (title, submit) = if editing { ("Edit task", "Save") } else { ("New agent task", "Create task") };
+                let (title, submit) = if editing { ("Edit task", "Save") } else { ("New task", "Create task") };
                 let dialog = Dialog::new(title, submit)
                     .describe("It waits in the queue until an agent connects and claims it.")
                     .width(LARGE)

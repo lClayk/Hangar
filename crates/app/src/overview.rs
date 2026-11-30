@@ -509,7 +509,7 @@ fn context(view: &Hangar, w: usize, agent: &Agent) -> String {
     }
 }
 
-/// Keys about to expire as rows with Renew, which opens the key to give it a new secret.
+/// Keys about to expire as rows with Rotate, which opens the key at its secret, as Keys does.
 fn expiring_rows(view: &Hangar, keys: &[usize], now: SystemTime, cx: &mut Context<Hangar>) -> Option<Div> {
     if keys.is_empty() {
         return None;
@@ -523,8 +523,9 @@ fn expiring_rows(view: &Hangar, keys: &[usize], now: SystemTime, cx: &mut Contex
             .child(meta(view.reach(key)).flex_1().min_w_0().truncate())
             .child(meta(expiry(key, days, now)))
             .child(
-                button(eid("renew-key", index), "Renew", Tone::Secondary, None)
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_key(Some(index), window, cx))),
+                button(eid("rotate-key", index), "Rotate", Tone::Secondary, None)
+                    .tooltip(tip("Paste a new secret for this key"))
+                    .on_click(cx.listener(move |this, _, window, cx| this.rotate_key(index, window, cx))),
             )
             .into_any_element()
     });
