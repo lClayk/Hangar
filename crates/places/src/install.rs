@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-pub use hangar_server::plugin::{BRIDGE_PLUGIN, BRIDGE_VERSION, BridgeBuild, bridge_plugin, install_bridge, installed_bridge, plugins_dir};
+pub use hangar_server::plugin::{
+    BRIDGE_PLUGIN, BRIDGE_VERSION, BridgeBuild, bridge_plugin, install_bridge, installed_bridge, plugins_dir,
+};
 
 /// A tool by its executable name ("rojo"): Rokit's bin first (it may be newer than this process's
 /// PATH), then PATH.

@@ -1062,8 +1062,7 @@ impl Server {
         let (target, revision, pending) = {
             let state = self.lock();
             let Some(b) = state.bridges.get(&bridge) else { return answer };
-            let Some((id, target)) = b.target.as_ref().and_then(|id| Some((id.clone(), state.targets.get(id)?)))
-            else {
+            let Some((id, target)) = b.target.as_ref().and_then(|id| Some((id.clone(), state.targets.get(id)?))) else {
                 return answer;
             };
             let takes = target.hangar.is_some() && b.takes_sync(target);
@@ -1136,18 +1135,20 @@ impl Server {
             for (index, value) in body.changes.iter().enumerate() {
                 match Change::from_json(value) {
                     // An addition under a parent the files removed meanwhile fails on its own.
-                    Ok(change) if !matches!(change, Change::Added { .. }) && pending.contains(change.id()) => {
-                        skipped.push(match protected {
+                    Ok(change) if !matches!(change, Change::Added { .. }) && pending.contains(change.id()) => skipped
+                        .push(match protected {
                             true => format!(
                                 "{}: its file changed after this Studio matched it, and the place is protected, so \
                                  neither side wins on its own; reopen the Studio to match again",
                                 named(change.id())
                             ),
                             false => {
-                                format!("{}: its file changed meanwhile, so Studio gets the file's version", named(change.id()))
+                                format!(
+                                    "{}: its file changed meanwhile, so Studio gets the file's version",
+                                    named(change.id())
+                                )
                             }
-                        })
-                    }
+                        }),
                     Ok(change) if differs.contains(change.id()) => skipped
                         .push(format!("{}: Studio and the files disagree here; resolve it first", named(change.id()))),
                     Ok(change) => {

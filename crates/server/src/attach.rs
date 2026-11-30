@@ -131,7 +131,9 @@ impl Handler for Attach {
             SyncCall::Resolve { keys, keep } => {
                 Ok(SyncReply::Resolved { resolved: server.resolve(target, &keys, keep).map_err(ControlError::bad)? })
             }
-            SyncCall::Owner { id } => Ok(SyncReply::Owner { file: server.owner(target, &id).map_err(ControlError::bad)? }),
+            SyncCall::Owner { id } => {
+                Ok(SyncReply::Owner { file: server.owner(target, &id).map_err(ControlError::bad)? })
+            }
             SyncCall::Select { path } => {
                 let selected = server.select(target, &self.path(&path)?).map_err(ControlError::bad)?;
                 Ok(SyncReply::Selected { selected })

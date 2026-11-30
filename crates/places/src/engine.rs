@@ -981,7 +981,13 @@ impl Engine {
 
     /// The target's Studio Output, oldest first: the newest `count` lines after `since` that are at
     /// least as severe as `level`, and `next`, the `since` for the next read.
-    pub fn output(&self, id: &TargetId, since: u64, level: hangar_core::Level, count: usize) -> Result<OutputPage, String> {
+    pub fn output(
+        &self,
+        id: &TargetId,
+        since: u64,
+        level: hangar_core::Level,
+        count: usize,
+    ) -> Result<OutputPage, String> {
         self.server.output(id, since, level, count)
     }
 

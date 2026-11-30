@@ -322,7 +322,8 @@ pub fn run() {
             post(Msg::Changed);
         }
     });
-    let bridge = hub.engine().listen().inspect_err(|error| hub.notice(format!("Studio's bridge cannot reach Hangar: {error}")));
+    let bridge =
+        hub.engine().listen().inspect_err(|error| hub.notice(format!("Studio's bridge cannot reach Hangar: {error}")));
     let handler: Arc<dyn Handler> = hub.clone();
     let control = ControlServer::start(handler, hub.notifier(), bridge.ok())
         .inspect_err(|error| hub.notice(format!("Agents cannot reach Hangar: {error}")))
