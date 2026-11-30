@@ -182,14 +182,80 @@ bridge's next hydrate or when it goes away.
 take the place's setting); `Status::writeback` shows it. Off, bridges stop watching and Hangar
 skips anything sent.
 
+## Bridge 6
+
+Polls also report `gameId` (the universe, for Import place) and `lockedBy` (see Team Create). New:
+
+- `updated` entries can carry `materialColors` (`{"Grass": [r, g, b], ...}`, every material) for
+  Terrain; the bridge applies it with `Terrain:SetMaterialColor`. `Terrain` under Workspace in a
+  project file is a Terrain without `$className`, so its `MaterialColors` property reaches builds
+  and patches.
+- `POST /selection/<bridgeId>` with `{ "ids": ["id"], "others": ["Workspace/Spare"] }`, sent 0.25 s
+  after Studio's selection changes (50 instances at most). Hangar keeps it with the file each synced
+  instance comes from (`SyncStatus::selection`). The `select` action (`{ "ids": [...] }`) selects
+  synced instances; `Engine::select(target, file)` picks the outermost instances the file or folder
+  makes (`Tree::made_from`).
+- `POST /upload/<bridgeId>` (32 MB at most) carries a command's large result before the command
+  answers: the `export` action posts `{ "roots": [{ "path": ["Workspace"], "className", "children":
+  "<base64 rbxm>" }] }` (each exported service's children, serialized one child at a time when the
+  whole fails; Terrain, Camera and StarterPlayer's script folders apart), and `render` posts `{
+  "width", "height", "rgba": "<base64>" }`.
+
+### Playtest sync
+
+Per place, off by default (`Place::playtest_sync`, lanes follow their place). On, a playtest's
+server bridge (bridge 6) gets `hydrate` and `sync` like an Edit Studio, so file edits reach the
+running game. Patches apply without undo recordings. A running script does not restart when its
+Source changes. Writeback stays Edit-only.
+
+### Protected places
+
+`Place::protected`, on by default, takes effect when the place opens its live place (its published
+place is the live experience's): Hangar never sends that Studio files (no `sync`, resolve keeping
+files refused), and its barrier passes at once. Studio's edits still come back as file changes,
+since they only change files and the journal keeps what they overwrite. Lanes open local place
+files, so they are never protected. Agents cannot sync places or change place settings.
+
+### Team Create
+
+Only one Studio syncs a place in Team Create: the first to take the lock, an unsaved ObjectValue
+`__Hangar_SyncLock` in ServerStorage naming its user (as Rojo does with `__Rojo_SessionLock`).
+Others report `lockedBy` and get no patches and no writeback; `SyncStatus::locked_by` shows who
+syncs. The lock goes when its Studio closes.
+
+### Import place
+
+`Engine::import(bridge, folder, name)` asks a Studio's bridge to `export`, then
+`hangar_sync::import` writes a project in `folder`, which must be missing or empty: a
+`default.project.json` declaring each exported service (`$path: "src/<name>"` when it has
+children, Workspace with `$ignoreUnknownInstances`) and the children as files, by the writeback
+rules. Service properties and Terrain stay in Studio. Rules do not gate it: it reads a Studio and
+writes only inside the session's working directory, like build.
+
+### Check
+
+`Engine::check(target, files)` runs the luau-lsp that Rokit or PATH finds (`luau-lsp analyze
+--formatter=plain`) in the target's folder, with its live `sourcemap.json` (or one built into
+`<data>/luau-lsp/`), Roblox's definitions (luau-lsp's `globalTypes.d.luau`, downloaded weekly into
+`<data>/luau-lsp/`) and Wally packages ignored. Hangar never bundles luau-lsp. Diagnostics come back
+as `{ file, line, column, kind, message }`, 200 at most.
+
+### Render
+
+`Engine::render(target, instance, width)` asks the Edit Studio to `render`: it frames the camera
+on the part or model at `instance` (from the front and above, selection cleared), captures the
+viewport with `CaptureService:CaptureScreenshot`, reads it with an `EditableImage`, scales it to
+`width` (768 by default), and puts the camera and selection back. Hangar saves a PNG in
+`<data>/renders/` and keeps the newest 20. It works in hidden Studios too.
+
 ## Phases
 
 1. Files to Studio: project loader, tree, diff, build, sourcemap, bridge apply, barrier, sync modes
    (Hangar, Rojo, Argon, Custom, None). Places and lanes sync with Hangar by default. Checked against
    `rojo build` on real projects (built by both, trees compared).
 2. Studio to files: bridge watcher, writeback, journal of overwritten files, divergence list on
-   connect, Studio edits in the session timeline. Engine and bridge done (bridge 5); the window and
-   MCP surfaces are next.
-
-3. Files win on hydrate; protected places; Import place; playtest sync; luau-lsp check;
-   render instance; Team Create lock; Terrain.MaterialColors; select in Studio from a file.
+   connect, Studio edits in the session timeline. Engine, bridge 5, core and MCP done; the window
+   is next.
+3. Protected places, Import place, playtest sync, luau-lsp check, render, Team Create lock,
+   Terrain.MaterialColors, select in Studio from a file and the Studio selection. Engine, bridge 6,
+   core and MCP done; the window is next. Still open: files win on hydrate.
