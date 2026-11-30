@@ -17,71 +17,95 @@ pub struct Palette {
     pub card: u32,
     /// Floating panels and menus.
     pub pop: u32,
+    /// Raised controls on a surface: the active segment, a focused or hovered pill, menu hover.
     pub input: u32,
+    /// The current sidebar row.
     pub nav_on: u32,
+    /// Hover on the frame: sidebar and title bar rows.
     pub hover: u32,
+    /// Hover on card rows.
+    pub card_hover: u32,
+    /// Hairlines between rows inside a card; `border` is for outer edges.
+    pub divider: u32,
     pub border: u32,
     pub border_2: u32,
     /// The lighter edge of floating panels.
     pub edge: u32,
+    /// The border of a focused field or a keyboard-focused control.
+    pub focus: u32,
     pub title: u32,
     pub text: u32,
     pub nav: u32,
     pub muted: u32,
+    /// Hints and timestamps only, never something to click.
     pub faint: u32,
     pub yellow: u32,
     pub orange: u32,
     pub green: u32,
     pub red: u32,
     pub violet: u32,
+    /// Behind dialogs: true black at this alpha, 0xRRGGBBAA.
+    pub scrim: u32,
+    /// Selected text, 0xRRGGBBAA.
+    pub selection: u32,
 }
 
 /// True black and white, with grays only between them.
 pub static OBSIDIAN: Palette = Palette {
     frame: 0x000000,
-    panel: 0x0a0a0a,
-    card: 0x111111,
-    pop: 0x141414,
-    input: 0x1f1f1f,
-    nav_on: 0x1a1a1a,
-    hover: 0x141414,
+    panel: 0x0b0b0b,
+    card: 0x131313,
+    pop: 0x1b1b1b,
+    input: 0x262626,
+    nav_on: 0x1c1c1c,
+    hover: 0x111111,
+    card_hover: 0x1a1a1a,
+    divider: 0x1a1a1a,
     border: 0x1f1f1f,
-    border_2: 0x2a2a2a,
-    edge: 0x333333,
+    border_2: 0x2e2e2e,
+    edge: 0x3c3c3c,
+    focus: 0x5e5e5e,
     title: 0xffffff,
-    text: 0xededed,
-    nav: 0xe4e4e4,
-    muted: 0xa0a0a0,
-    faint: 0x6e6e6e,
-    yellow: 0xf5c94c,
-    orange: 0xff9f4d,
-    green: 0x4fc98a,
-    red: 0xf26363,
-    violet: 0x7a84f0,
+    text: 0xe5e5e5,
+    nav: 0xb8b8b8,
+    muted: 0x9e9e9e,
+    faint: 0x838383,
+    yellow: 0xedd15a,
+    orange: 0xeb863b,
+    green: 0x42c48c,
+    red: 0xeb636b,
+    violet: 0x8a93f5,
+    scrim: 0x000000a6,
+    selection: 0xffffff2e,
 };
 
 /// Soft neutral grays, after Linear's dark theme.
 pub static GRAPHITE: Palette = Palette {
-    frame: 0x141516,
-    panel: 0x171819,
-    card: 0x1b1b1d,
-    pop: 0x1b1c1e,
-    input: 0x232425,
-    nav_on: 0x1f2022,
-    hover: 0x1c1d1f,
-    border: 0x252627,
-    border_2: 0x2c2d2e,
-    edge: 0x353638,
-    title: 0xe2e4e9,
-    text: 0xd0d2d8,
-    nav: 0xc2c4cb,
-    muted: 0x7d828a,
-    faint: 0x5d6068,
-    yellow: 0xf2c94c,
-    orange: 0xf2994a,
-    green: 0x4cb782,
-    red: 0xeb5757,
-    violet: 0x5e6ad2,
+    frame: 0x121315,
+    panel: 0x181a1d,
+    card: 0x1f2125,
+    pop: 0x26292e,
+    input: 0x30343b,
+    nav_on: 0x23262b,
+    hover: 0x1a1c20,
+    card_hover: 0x26292e,
+    divider: 0x25282d,
+    border: 0x292c32,
+    border_2: 0x373b44,
+    edge: 0x484d59,
+    focus: 0x6f7687,
+    title: 0xf0f1f4,
+    text: 0xd8dbe1,
+    nav: 0xb4b8c2,
+    muted: 0x9ca1ad,
+    faint: 0x8a8f9b,
+    yellow: 0xebd058,
+    orange: 0xea853a,
+    green: 0x46c28b,
+    red: 0xee6971,
+    violet: 0x8c95f5,
+    scrim: 0x0000008c,
+    selection: 0xd8dbe130,
 };
 
 pub fn palette(theme: Theme) -> &'static Palette {
@@ -128,7 +152,7 @@ pub fn apply(theme: Theme, cx: &mut App) {
     colors.foreground = hsla(p.text);
     colors.muted_foreground = hsla(p.faint);
     colors.input = hsla(p.border_2);
-    colors.ring = hsla(p.edge);
+    colors.ring = hsla(p.focus);
     colors.caret = hsla(p.title);
     colors.border = hsla(p.border);
     colors.title_bar = hsla(p.frame);
@@ -137,13 +161,13 @@ pub fn apply(theme: Theme, cx: &mut App) {
     colors.secondary_hover = hsla(p.input);
     colors.secondary_active = hsla(p.border_2);
     colors.secondary_foreground = hsla(p.title);
-    colors.danger = hsla(0xc42b1c);
-    colors.danger_active = hsla(0xa52517);
-    colors.danger_foreground = hsla(0xffffff);
+    colors.danger = hsla(p.red);
+    colors.danger_active = hsla(p.red);
+    colors.danger_foreground = hsla(p.title);
     colors.popover = hsla(p.pop);
     colors.popover_foreground = hsla(p.text);
     colors.scrollbar = Hsla::transparent_black();
     colors.scrollbar_thumb = hsla(p.border_2);
     colors.scrollbar_thumb_hover = hsla(p.edge);
-    colors.selection = rgba(0x7a84f066).into();
+    colors.selection = rgba(p.selection).into();
 }

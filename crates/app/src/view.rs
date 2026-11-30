@@ -1,19 +1,22 @@
 //! The window: title bar with the account menu, the sidebar, and the main panel the pages draw in.
 
 use std::collections::HashSet;
+use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
     Account, Action, AgentId, BridgeStatus, Command, Decision, Env, Key, LaneStudio, Rule, Settings, Snapshot, Status,
-    Studio, StudioTools, Workspace, WorkspaceId, after_removal,
+    Studio, StudioTools, SyncState, Workspace, WorkspaceId, after_removal,
 };
 
 use crate::forms::{Overlay, SkillEditor};
 use crate::ipc::{Link, ToHost, ToWindow};
+use crate::menu::{MenuKind, OpenMenu};
+use crate::motion::{Motion, SyncKey, diff};
 use crate::pages;
 use crate::theme;
 use crate::theme::*;
@@ -30,7 +33,7 @@ pub enum Page {
     Skills,
     /// One skill, edited in place.
     Skill(usize),
-    /// The workspace's game: its name and experiences.
+    /// The game itself: its experiences and folder.
     Game,
     /// The account's keys, shared by every workspace.
     Keys,
@@ -43,7 +46,6 @@ pub enum Page {
 pub enum Section {
     Appearance,
     Agents,
-    Keys,
     Notifications,
     Privacy,
     Account,
@@ -51,10 +53,9 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 6] = [
         Section::Appearance,
         Section::Agents,
-        Section::Keys,
         Section::Notifications,
         Section::Privacy,
         Section::Account,
@@ -65,7 +66,6 @@ impl Section {
         match self {
             Section::Appearance => "Appearance",
             Section::Agents => "Agents",
-            Section::Keys => "Keys",
             Section::Notifications => "Notifications",
             Section::Privacy => "Privacy",
             Section::Account => "Account",
@@ -77,7 +77,6 @@ impl Section {
         match self {
             Section::Appearance => "contrast",
             Section::Agents => "bot",
-            Section::Keys => "key",
             Section::Notifications => "bell",
             Section::Privacy => "lock",
             Section::Account => "user",
@@ -115,15 +114,16 @@ pub struct Hangar {
     pub settings: Settings,
     /// Where Settings' Back returns to.
     pub back: Page,
-    pub menu_open: bool,
-    /// The agent page's More menu.
-    pub agent_menu: bool,
+    /// The open menu, if any (see `menu.rs`).
+    pub menu: Option<OpenMenu>,
     /// The dialog or palette floating over the window.
     pub overlay: Option<Overlay>,
     /// Counts overlays and menus opening, so each drops in once.
     pub overlay_seq: usize,
     /// What is wrong with what the open form holds.
     pub form_error: Option<&'static str>,
+    /// Counts failed submits, so each one's problem fades in.
+    pub form_error_seq: usize,
     pub skill_editor: Option<SkillEditor>,
     /// The open skill's pending write to its file, a short while after the last edit.
     pub skill_write: Option<Task<()>>,
@@ -131,18 +131,25 @@ pub struct Hangar {
     signed_out: bool,
     /// The setup line the user just copied, so its button says so.
     pub copied: Option<&'static str>,
-    /// The approval or session end the user just caused, as (agent, event), so it settles in
-    /// with a short animation; cleared on navigation.
-    pub fresh: Option<(usize, usize)>,
-    fresh_seq: usize,
+    /// What the user, agents and the host just changed, settling in once; cleared on navigation.
+    pub motion: Motion,
     /// The settings switch the user just flipped, so its knob slides.
     pub flipped: Option<&'static str>,
+    /// The segmented control the user just moved, as (key, from, seq), so its thumb slides.
+    slid: Option<(SharedString, usize, usize)>,
+    slide_seq: usize,
+    /// The quiet confirmation at the bottom, and the timer that sends it away.
+    toast: Option<Toast>,
+    toast_timer: Option<Task<()>>,
+    toast_seq: usize,
     /// The sidebar row under the pointer, and the one it just left, for hover fades.
     hover: Option<SharedString>,
     hover_prev: Option<SharedString>,
     hover_seq: usize,
-    /// Counts groups unfolding, so their items fade in once.
+    /// Counts groups folding or unfolding, so their items fade in and the chevron turns once.
     unfolds: usize,
+    /// The group the user last folded or unfolded.
+    last_fold: Option<Group>,
     /// Sidebar groups the user folded away.
     collapsed: Vec<Group>,
     pub focus: FocusHandle,
@@ -152,11 +159,20 @@ pub struct Hangar {
     _activation: Subscription,
 }
 
+/// A quiet success note at the bottom of the window (see `Hangar::toast`).
+struct Toast {
+    text: SharedString,
+    seq: usize,
+    leaving: bool,
+}
+
+/// How long a toast stays before it fades.
+const TOAST: Duration = Duration::from_millis(2000);
+
 const SIDEBAR: f32 = 242.;
 pub const TITLE_BAR: f32 = 40.;
 /// Space before the title bar's content, past the traffic lights on macOS.
-const TITLE_INSET: f32 = if cfg!(target_os = "macos") { 84. } else { 18. };
-const WORKSPACE_COLORS: [u32; 4] = [0x5e6ad2, 0x4cb782, 0xf2994a, 0x4ea7fc];
+pub const TITLE_INSET: f32 = if cfg!(target_os = "macos") { 84. } else { 18. };
 
 /// A numbered element id, for rows built from lists.
 pub fn eid(name: &'static str, index: usize) -> ElementId {
@@ -197,9 +213,14 @@ impl Hangar {
             skill_write: None,
             _activation: activation,
             collapsed: Vec::new(),
-            fresh: None,
-            fresh_seq: 0,
+            motion: Motion::default(),
             flipped: None,
+            slid: None,
+            slide_seq: 0,
+            toast: None,
+            toast_timer: None,
+            toast_seq: 0,
+            last_fold: None,
             hover: None,
             hover_prev: None,
             hover_seq: 0,
@@ -207,11 +228,11 @@ impl Hangar {
             current: 0,
             page: Page::Overview,
             output: Output::Open,
-            menu_open: false,
-            agent_menu: false,
+            menu: None,
             overlay: None,
             overlay_seq: 0,
             form_error: None,
+            form_error_seq: 0,
             skill_editor: None,
             signed_out: false,
             copied: None,
@@ -227,19 +248,35 @@ impl Hangar {
     fn on_key(&mut self, keys: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         let ctrl = keys.modifiers.control || keys.modifiers.platform;
         let palette = matches!(self.overlay, Some(Overlay::Palette(_)));
+        // Shortcuts that act on the page, while nothing floats over it.
+        let free = self.overlay.is_none() && !self.signed_out;
+        let ctrl_shift = ctrl && keys.modifiers.shift;
+        let menu = self.menu.is_some() && self.overlay.is_none();
         match keys.key.as_str() {
             "escape" if self.overlay.is_some() => self.close_overlay(window, cx),
-            "escape" if self.agent_menu || self.menu_open => {
-                self.agent_menu = false;
-                self.menu_open = false;
-                cx.notify();
-            }
+            "escape" if self.menu.is_some() => self.close_menu(cx),
             "escape" if matches!(self.page, Page::Settings(_)) => self.go(self.back, cx),
+            "up" if menu => self.menu_step(-1, cx),
+            "down" if menu => self.menu_step(1, cx),
+            "enter" if menu => self.menu_enter(window, cx),
+            // A dialog button with keyboard focus takes Enter itself.
+            "enter" if self.overlay.is_some() && self.focus_on_button(window, cx) => return,
             "enter" if self.overlay.is_some() && (ctrl || !self.typing_lines(window, cx)) => self.submit(window, cx),
+            "tab" if self.overlay.is_some() && !palette => {
+                if keys.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            }
             "up" if palette => self.palette_step(-1, cx),
             "down" if palette => self.palette_step(1, cx),
             "k" if ctrl && !self.signed_out => self.open_palette(window, cx),
             "," if ctrl && !self.signed_out => self.go(Page::Settings(Section::Appearance), cx),
+            "a" if free && ctrl_shift => self.decide_top(Decision::Allow, cx),
+            "d" if free && ctrl_shift => self.decide_top(Decision::Deny, cx),
+            "up" if free && keys.modifiers.alt => self.step_agent(-1, cx),
+            "down" if free && keys.modifiers.alt => self.step_agent(1, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -254,24 +291,111 @@ impl Hangar {
     }
 
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+        let page = match (self.drop_blank_skill(), page) {
+            (Some(dropped), Page::Skill(index)) if index > dropped => Page::Skill(index - 1),
+            (_, page) => page,
+        };
         if !matches!(self.page, Page::Settings(_)) {
             self.back = self.page;
         }
         self.page = page;
-        self.fresh = None;
+        self.motion.clear();
         self.flipped = None;
+        self.slid = None;
         self.copied = None;
-        self.menu_open = false;
-        self.agent_menu = false;
+        self.menu = None;
         cx.notify();
     }
 
+    /// Notes that the user is moving segmented control `key` off segment `from`, so its thumb
+    /// slides to the new one (see `ui::segmented`).
+    pub fn slide_from(&mut self, key: impl Into<SharedString>, from: Option<usize>) {
+        self.slide_seq += 1;
+        self.slid = from.map(|from| (key.into(), from, self.slide_seq));
+    }
+
+    /// The segment control `key` is sliding from, and the slide's number; for `ui::segmented`.
+    pub fn slid(&self, key: &str) -> Option<(usize, usize)> {
+        self.slid.as_ref().filter(|(k, ..)| k == key).map(|(_, from, seq)| (*from, *seq))
+    }
+
+    /// Shows a quiet success note at the bottom for a moment, replacing any still showing. Only
+    /// for confirmations; problems go to the notice banner.
+    pub fn toast(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.toast_seq += 1;
+        let seq = self.toast_seq;
+        self.toast = Some(Toast { text: text.into(), seq, leaving: false });
+        // One timer per toast; the next toast drops this one, which cancels it.
+        self.toast_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST).await;
+            this.update(cx, |this, cx| {
+                if let Some(toast) = this.toast.as_mut().filter(|t| t.seq == seq) {
+                    toast.leaving = true;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// The agents the sidebar lists: all of them, or, with "Hide finished agents" on, those still
+    /// going and the one open.
+    pub fn visible_agents(&self) -> Vec<usize> {
+        let hide = self.settings.hide_finished;
+        let agents = &self.workspace().agents;
+        (0..agents.len())
+            .filter(|&i| {
+                !hide || !matches!(agents[i].status(), Status::Done | Status::Ended) || self.page == Page::Agent(i)
+            })
+            .collect()
+    }
+
+    /// The visible agent `step` places from the open one, wrapping around; from any other page,
+    /// the first or last.
+    pub fn agent_after(&self, step: isize) -> Option<usize> {
+        let visible = self.visible_agents();
+        let count = visible.len() as isize;
+        let at = match self.page {
+            Page::Agent(index) => visible.iter().position(|&i| i == index),
+            _ => None,
+        };
+        let next = match at {
+            Some(at) => (at as isize + step).rem_euclid(count),
+            None if step > 0 => 0,
+            None => count - 1,
+        };
+        visible.get(usize::try_from(next).ok()?).copied()
+    }
+
+    fn step_agent(&mut self, step: isize, cx: &mut Context<Self>) {
+        if let Some(agent) = self.agent_after(step) {
+            self.go(Page::Agent(agent), cx);
+        }
+    }
+
+    /// The approval the shortcuts answer: the open agent's oldest, or else the game's.
+    pub fn top_approval(&self) -> Option<(usize, usize)> {
+        let mut pending = self.workspace().pending();
+        match self.page {
+            Page::Agent(agent) => pending.find(|&(a, _)| a == agent),
+            _ => pending.next(),
+        }
+    }
+
+    fn decide_top(&mut self, decision: Decision, cx: &mut Context<Self>) {
+        if let Some((agent, event)) = self.top_approval() {
+            self.decide(agent, event, decision, cx);
+        }
+    }
+
     pub fn switch_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.drop_blank_skill();
         self.flush_skill();
         self.current = index;
         self.page = Page::Overview;
-        self.fresh = None;
-        self.menu_open = false;
+        self.motion.clear();
+        self.menu = None;
         self.workspace_mut().reload_skills();
         cx.notify();
     }
@@ -314,6 +438,7 @@ impl Hangar {
                 None => workspace.reload_skills(),
             }
         }
+        self.motion.add(diff(&self.account, &self.studios, &account, &snapshot.studios));
         self.account = account;
         self.studios = snapshot.studios;
         self.notice = snapshot.notice;
@@ -331,7 +456,7 @@ impl Hangar {
     pub fn decide(&mut self, agent: usize, event: usize, decision: Decision, cx: &mut Context<Self>) {
         if let Some(id) = self.workspace().agents.get(agent).map(|a| a.id) {
             self.run(Command::Decide { workspace: self.workspace_id(), agent: id, event, decision });
-            self.mark_fresh(agent, event);
+            self.motion.decide(id, event);
         }
         cx.notify();
     }
@@ -367,7 +492,7 @@ impl Hangar {
         cx.notify();
     }
 
-    /// Points pages and `fresh` past agent `removed`, which was just taken out.
+    /// Points pages past agent `removed`, which was just taken out, and closes its menu.
     pub fn agent_removed(&mut self, removed: usize) {
         let fix = |page: Page| match page {
             Page::Agent(index) => after_removal(removed, index).map_or(Page::Overview, Page::Agent),
@@ -375,36 +500,82 @@ impl Hangar {
         };
         self.page = fix(self.page);
         self.back = fix(self.back);
-        self.fresh = self.fresh.and_then(|(agent, event)| after_removal(removed, agent).map(|agent| (agent, event)));
+        self.menu = None;
     }
 
+    /// Marks event `event` of agent `agent` as just made by the user, so it and the agent's status
+    /// settle in.
     pub fn mark_fresh(&mut self, agent: usize, event: usize) {
-        self.fresh = Some((agent, event));
-        self.fresh_seq += 1;
-    }
-
-    /// The agent's status glyph, fading in when the user just changed its status.
-    pub fn glyph(&self, agent: usize, status: Status, size: f32) -> AnyElement {
-        let glyph = status_glyph(status, size);
-        if self.fresh.is_some_and(|(a, _)| a == agent) {
-            glyph
-                .with_animation(eid("status-in", self.fresh_seq), ease(520), |el, t| el.opacity(0.1 + 0.9 * t))
-                .into_any_element()
-        } else {
-            glyph.into_any_element()
+        if let Some(id) = self.workspace().agents.get(agent).map(|a| a.id) {
+            self.motion.mark(id, event);
         }
     }
 
-    /// Fades an activity entry in and lifts it into place when the user just caused it.
+    /// The motion number of event `event` of agent `agent`, when it just appeared or changed.
+    fn event_seq(&self, agent: usize, event: usize) -> Option<usize> {
+        self.workspace().agents.get(agent).and_then(|a| self.motion.event(a.id, event))
+    }
+
+    /// The agent's status glyph. When its status just changed, by the user or not, the new glyph
+    /// swaps in: it grows from 70% and fades up over 260 ms.
+    pub fn glyph(&self, agent: usize, status: Status, size: f32) -> AnyElement {
+        let seq = self.workspace().agents.get(agent).and_then(|a| self.motion.status(a.id));
+        match seq {
+            Some(seq) => div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .size(px(size))
+                .child(div().relative().size(px(size)).child(status_fill(status, size)).with_animation(
+                    eid("status-in", seq),
+                    ease(260),
+                    move |el, t| el.size(px(size * (0.7 + 0.3 * t))).opacity(0.1 + 0.9 * t),
+                ))
+                .into_any_element(),
+            None => status_glyph(status, size).into_any_element(),
+        }
+    }
+
+    /// Fades an activity entry in and lifts it into place when it just appeared or changed.
     pub fn settle(&self, agent: usize, event: usize, entry: AnyElement) -> AnyElement {
-        if self.fresh == Some((agent, event)) {
-            div()
+        match self.event_seq(agent, event) {
+            Some(seq) => div()
                 .relative()
                 .child(entry)
-                .with_animation(eid("settle", self.fresh_seq), ease(360), |el, t| el.opacity(t).top(px(6. * (1. - t))))
-                .into_any_element()
-        } else {
-            entry
+                .with_animation(eid("settle", seq * 1000 + event), ease(360), |el, t| {
+                    el.opacity(t).top(px(6. * (1. - t)))
+                })
+                .into_any_element(),
+            None => entry,
+        }
+    }
+
+    /// Brings a new approval card in on Overview and Inbox: it fades up from 8 px below.
+    pub fn enter(&self, agent: usize, event: usize, card: AnyElement) -> AnyElement {
+        match self.event_seq(agent, event) {
+            Some(seq) => div()
+                .relative()
+                .child(card)
+                .with_animation(eid("enter", seq * 1000 + event), ease(240), |el, t| {
+                    el.opacity(t).top(px(8. * (1. - t)))
+                })
+                .into_any_element(),
+            None => card,
+        }
+    }
+
+    /// The sync dot of lane `lane` (0 for the place's own) of `place` in this game, fading in
+    /// when its state just changed.
+    pub fn sync_dot(&self, place: &str, lane: u8, state: SyncState) -> AnyElement {
+        let key: SyncKey = (self.workspace_id(), place.to_string(), lane);
+        let dot = sync_dot(state);
+        match self.motion.sync(&key) {
+            Some(seq) => {
+                let id = ElementId::NamedInteger(format!("sync-{place}-{lane}").into(), seq as u64);
+                dot.with_animation(id, ease(200), |el, t| el.opacity(t)).into_any_element()
+            }
+            None => dot.into_any_element(),
         }
     }
 
@@ -470,12 +641,11 @@ impl Hangar {
 
     fn toggle_group(&mut self, group: Group, cx: &mut Context<Self>) {
         match self.collapsed.iter().position(|g| *g == group) {
-            Some(index) => {
-                self.collapsed.remove(index);
-                self.unfolds += 1;
-            }
+            Some(index) => _ = self.collapsed.remove(index),
             None => self.collapsed.push(group),
         }
+        self.unfolds += 1;
+        self.last_fold = Some(group);
         cx.notify();
     }
 
@@ -503,10 +673,23 @@ impl Hangar {
             .hover(|s| s.text_color(rgb(c().text)))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(group, cx)))
             .child(match group {
-                Group::Workspace => "Workspace",
+                Group::Workspace => "Game",
                 Group::Agents => "Agents",
             })
-            .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., c().muted))
+            .child({
+                // The chevron points right while folded and turns down to open, over 140 ms.
+                let chevron = icon("chevron-right", 12., c().muted);
+                let (from, to) = if open { (0., FRAC_PI_2) } else { (FRAC_PI_2, 0.) };
+                if self.last_fold == Some(group) {
+                    chevron
+                        .with_animation(eid("fold-turn", self.unfolds), ease(140), move |svg, t| {
+                            svg.with_transformation(Transformation::rotate(radians(from + (to - from) * t)))
+                        })
+                        .into_any_element()
+                } else {
+                    chevron.with_transformation(Transformation::rotate(radians(to))).into_any_element()
+                }
+            })
     }
 
     pub fn set_studio_tools(&mut self, tools: StudioTools, cx: &mut Context<Self>) {
@@ -536,7 +719,6 @@ impl Hangar {
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let name = self.workspace().name.clone();
-        let color = WORKSPACE_COLORS[self.current % WORKSPACE_COLORS.len()];
         TitleBar::new().h(px(TITLE_BAR)).child(
             div()
                 .flex()
@@ -558,13 +740,15 @@ impl Hangar {
                         .rounded(px(6.))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(c().hover)))
+                        .when(self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Account), |d| {
+                            d.bg(rgb(c().nav_on))
+                        })
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.menu_open = !this.menu_open;
-                            cx.notify();
+                            this.open_menu(MenuKind::Account, Hangar::account_menu_at(), Anchor::TopLeft, cx)
                         }))
-                        .child(avatar(&name, color, 20.).rounded(px(5.)))
+                        .child(avatar(&name, 20.).rounded(px(5.)))
                         .child(
                             div()
                                 .text_size(px(14.))
@@ -583,7 +767,7 @@ impl Hangar {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             round("search", "search", false)
-                                .tooltip(tip("Search  Ctrl K"))
+                                .tooltip(tip_keys("Search", "Ctrl K"))
                                 .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
                         )
                         .child(
@@ -619,7 +803,7 @@ impl Hangar {
         for (index, section) in Section::ALL.into_iter().enumerate() {
             sidebar = sidebar.child(self.nav(
                 format!("nav-section-{index}"),
-                icon(section.icon(), 16., c().nav).into_any_element(),
+                NavLead::Icon(section.icon()),
                 section.label(),
                 Page::Settings(section),
                 None,
@@ -636,21 +820,15 @@ impl Hangar {
         let workspace = self.workspace();
         let pending = workspace.pending().count();
         let mut agents = div().flex().flex_col();
-        let hide_finished = self.settings.hide_finished;
         if workspace.agents.is_empty() {
             agents =
                 agents.child(div().h(px(30.)).flex().items_center().text_color(rgb(c().faint)).child("No agents yet"));
         }
-        for (index, agent) in workspace.agents.iter().enumerate() {
-            if hide_finished
-                && matches!(agent.status(), Status::Done | Status::Ended)
-                && self.page != Page::Agent(index)
-            {
-                continue;
-            }
+        for index in self.visible_agents() {
+            let agent = &workspace.agents[index];
             agents = agents.child(self.nav(
                 format!("nav-agent-{index}"),
-                self.glyph(index, agent.status(), 16.),
+                NavLead::Glyph(self.glyph(index, agent.status(), 16.)),
                 agent.title.clone(),
                 Page::Agent(index),
                 None,
@@ -658,31 +836,17 @@ impl Hangar {
             ));
         }
         sidebar_frame()
-            .child(self.nav(
-                "nav-overview",
-                icon("home", 16., c().nav).into_any_element(),
-                "Overview",
-                Page::Overview,
-                None,
-                cx,
-            ))
+            .child(self.nav("nav-overview", NavLead::Icon("home"), "Overview", Page::Overview, None, cx))
             .child(self.nav(
                 "nav-inbox",
-                icon("inbox", 16., c().nav).into_any_element(),
+                NavLead::Icon("inbox"),
                 "Inbox",
                 Page::Inbox,
                 (pending > 0).then_some(pending),
                 cx,
             ))
-            .child(self.nav(
-                "nav-activity",
-                icon("pulse", 16., c().nav).into_any_element(),
-                "Activity",
-                Page::Activity,
-                None,
-                cx,
-            ))
-            .child(self.nav("nav-keys", icon("key", 16., c().nav).into_any_element(), "Keys", Page::Keys, None, cx))
+            .child(self.nav("nav-activity", NavLead::Icon("pulse"), "Activity", Page::Activity, None, cx))
+            .child(self.nav("nav-keys", NavLead::Icon("key"), "Keys", Page::Keys, None, cx))
             .child(self.group(Group::Workspace, cx))
             .when(!self.collapsed.contains(&Group::Workspace), |d| {
                 d.child(div().flex().flex_col().children(self.workspace_nav(cx)).with_animation(
@@ -698,19 +862,24 @@ impl Hangar {
     }
 
     fn workspace_nav(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        vec![
-            self.nav("nav-game", icon("gamepad", 16., c().nav).into_any_element(), "Game", Page::Game, None, cx),
-            self.nav("nav-places", icon("cube", 16., c().nav).into_any_element(), "Places", Page::Places, None, cx),
-            self.nav("nav-studio", icon("window", 16., c().nav).into_any_element(), "Studio", Page::Studio, None, cx),
-            self.nav("nav-rules", icon("shield", 16., c().nav).into_any_element(), "Rules", Page::Rules, None, cx),
-            self.nav("nav-skills", icon("book", 16., c().nav).into_any_element(), "Skills", Page::Skills, None, cx),
+        [
+            ("nav-game", "gamepad", "Game", Page::Game),
+            ("nav-places", "cube", "Places", Page::Places),
+            ("nav-studio", "window", "Studio", Page::Studio),
+            ("nav-rules", "shield", "Rules", Page::Rules),
+            ("nav-skills", "book", "Skills", Page::Skills),
         ]
+        .into_iter()
+        .map(|(key, name, label, page)| self.nav(key, NavLead::Icon(name), label, page, None, cx))
+        .collect()
     }
 
+    /// A sidebar row. Its label is `nav` and its icon muted, both `title` while its page is open;
+    /// `badge` is the Inbox count, in orange, rising in when it grows.
     fn nav(
         &self,
         key: impl Into<SharedString>,
-        lead: AnyElement,
+        lead: NavLead,
         label: impl Into<SharedString>,
         page: Page,
         badge: Option<usize>,
@@ -718,6 +887,11 @@ impl Hangar {
     ) -> AnyElement {
         let key: SharedString = key.into();
         let on = self.page == page || (page == Page::Skills && matches!(self.page, Page::Skill(_)));
+        let lead = match lead {
+            NavLead::Icon(name) => icon(name, 16., if on { c().title } else { c().muted }).into_any_element(),
+            NavLead::Glyph(glyph) => glyph,
+        };
+        let grew = self.motion.inbox(self.workspace_id());
         let row = div()
             .id(key.clone())
             .flex()
@@ -737,133 +911,29 @@ impl Hangar {
             .child(lead)
             .child(div().flex_1().min_w_0().truncate().child(label.into()))
             .when_some(badge, |d, count| {
-                d.child(div().text_size(TEXT_SM).text_color(rgb(c().muted)).child(count.to_string()))
+                let badge = div()
+                    .relative()
+                    .min_w(px(16.))
+                    .flex()
+                    .justify_end()
+                    .text_size(TEXT_SM)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(c().orange))
+                    .child(count.to_string());
+                d.child(match grew {
+                    Some(seq) => badge
+                        .with_animation(eid("badge-in", seq), ease(200), |el, t| el.opacity(t).top(px(4. * (1. - t))))
+                        .into_any_element(),
+                    None => badge.into_any_element(),
+                })
             });
         if on { row.into_any_element() } else { self.hover_fade(key, row, c().hover, cx) }
     }
 
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.signed_out = true;
-        self.menu_open = false;
+        self.menu = None;
         cx.notify();
-    }
-
-    fn render_account_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut workspaces = div().flex().flex_col();
-        for (index, workspace) in self.account.workspaces.iter().enumerate() {
-            let color = WORKSPACE_COLORS[index % WORKSPACE_COLORS.len()];
-            workspaces = workspaces.child(
-                menu_item(eid("menu-workspace", index))
-                    .on_click(cx.listener(move |this, _, _, cx| this.switch_workspace(index, cx)))
-                    .child(avatar(&workspace.name, color, 16.).rounded(px(4.)))
-                    .child(div().flex_1().child(workspace.name.clone()))
-                    .when(index == self.current, |d| d.child(icon("check", 14., c().muted))),
-            );
-        }
-        div()
-            .absolute()
-            .inset_0()
-            .child(
-                // Clicking anywhere outside the menu closes it.
-                div().id("menu-scrim").absolute().inset_0().occlude().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.menu_open = false;
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                div()
-                    .id("account-menu")
-                    .absolute()
-                    .top(px(TITLE_BAR))
-                    .left(px(TITLE_INSET - 6.))
-                    .w(px(250.))
-                    .p(px(4.))
-                    .flex()
-                    .flex_col()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(c().edge))
-                    .bg(rgb(c().pop))
-                    .shadow_lg()
-                    .occlude()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .px(px(8.))
-                            .pt(px(8.))
-                            .pb(px(6.))
-                            .child(avatar("Alex Rivera", 0x52525b, 28.))
-                            .child(
-                                div()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(c().title))
-                                            .child("Alex Rivera"),
-                                    )
-                                    .child(
-                                        div().text_size(TEXT_SM).text_color(rgb(c().muted)).child("alex@example.com"),
-                                    ),
-                            ),
-                    )
-                    .child(rule())
-                    .child(
-                        div()
-                            .px(px(8.))
-                            .pt(px(6.))
-                            .pb(px(2.))
-                            .text_size(TEXT_SM)
-                            .text_color(rgb(c().muted))
-                            .child("Workspaces"),
-                    )
-                    .child(workspaces)
-                    .child(
-                        menu_item("menu-new")
-                            .on_click(cx.listener(|this, _, window, cx| this.open_workspace(None, window, cx)))
-                            .child(icon("plus", 14., c().muted))
-                            .child("New workspace"),
-                    )
-                    .child(rule())
-                    .child(
-                        menu_item("menu-settings")
-                            .on_click(cx.listener(|this, _, _, cx| this.go(Page::Settings(Section::Appearance), cx)))
-                            .child(icon("gear", 14., c().muted))
-                            .child(div().flex_1().child("Settings"))
-                            .child(div().text_size(TEXT_SM).text_color(rgb(c().faint)).child("Ctrl ,")),
-                    )
-                    .child(
-                        menu_item("menu-account")
-                            .on_click(cx.listener(|this, _, _, cx| this.go(Page::Settings(Section::Account), cx)))
-                            .child(icon("user", 14., c().muted))
-                            .child("Account"),
-                    )
-                    .child(
-                        menu_item("menu-help")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.menu_open = false;
-                                cx.open_url("https://github.com/lClayk/Hangar/issues");
-                                cx.notify();
-                            }))
-                            .child(icon("help", 14., c().muted))
-                            .child("Help and feedback"),
-                    )
-                    .child(rule())
-                    .child(
-                        menu_item("menu-sign-out")
-                            .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx)))
-                            .child(icon("sign-out", 14., c().muted))
-                            .child("Sign out"),
-                    )
-                    // The menu drops in and fades, starting over each time it opens.
-                    .with_animation("account-menu-in", ease(160), |el, t| {
-                        el.opacity(t).top(px(TITLE_BAR - 6. * (1. - t)))
-                    }),
-            )
     }
 }
 
@@ -874,10 +944,6 @@ impl Render for Hangar {
         }
         self.sync_skill_editor(window, cx);
         let now = SystemTime::now();
-        let agent_menu = match self.page {
-            Page::Agent(agent) if self.agent_menu => self.render_agent_menu(agent, cx),
-            _ => None,
-        };
         div()
             .id("root")
             .track_focus(&self.focus)
@@ -907,9 +973,9 @@ impl Render for Hangar {
                         .child(pages::render(self, now, cx)),
                 ),
             )
-            .when(self.menu_open, |d| d.child(self.render_account_menu(cx)))
-            .children(agent_menu)
+            .children(self.render_menu(cx))
             .children(self.render_overlay(cx))
+            .children(self.toast.as_ref().map(|t| toast(t.text.clone(), t.seq, t.leaving)))
             .into_any_element()
     }
 }
@@ -949,8 +1015,8 @@ impl Hangar {
     }
 }
 
-/// A round letter mark for a person or workspace.
-fn avatar(name: &str, color: u32, size: f32) -> Div {
+/// A round gray letter mark for a person or game.
+pub fn avatar(name: &str, size: f32) -> Div {
     let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
     div()
         .size(px(size))
@@ -959,10 +1025,10 @@ fn avatar(name: &str, color: u32, size: f32) -> Div {
         .items_center()
         .justify_center()
         .rounded_full()
-        .bg(rgb(color))
+        .bg(rgb(c().border_2))
         .text_size(px(size * 0.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0xffffff))
+        .text_color(rgb(c().title))
         .child(letter)
 }
 
@@ -987,21 +1053,8 @@ enum Group {
     Agents,
 }
 
-pub fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(9.))
-        .h(px(30.))
-        .px(px(8.))
-        .rounded(px(5.))
-        .cursor_pointer()
-        .text_color(rgb(c().text))
-        .hover(|s| s.bg(rgb(c().input)))
-        .active(|s| s.bg(rgb(c().border_2)))
-}
-
-pub fn rule() -> Div {
-    div().my(px(4.)).h(px(1.)).bg(rgb(c().border_2))
+/// What leads a sidebar row: an icon the row colors, or an agent's status glyph.
+enum NavLead {
+    Icon(&'static str),
+    Glyph(AnyElement),
 }

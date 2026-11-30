@@ -11,6 +11,8 @@ mod host;
 mod hub;
 mod instance;
 mod ipc;
+mod menu;
+mod motion;
 mod pages;
 mod platform;
 mod theme;
