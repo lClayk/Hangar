@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub use hangar_core::{Action, Env, Level, Studio, SyncMode, SyncState};
+pub use hangar_core::{Action, Env, Level, PlaceIds, Studio, SyncMode, SyncState};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -102,6 +102,7 @@ pub struct ClaimTask {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct StartTask {
     pub title: String,
+    #[serde(default)]
     pub goal: String,
     #[serde(default)]
     pub place: Option<String>,
@@ -121,11 +122,12 @@ pub struct Task {
 }
 
 /// Asks to run a gated action: `{"action", "env", "target", "params"}` on the wire. `target` is
-/// what the agent says it touches; the host should show what `call` actually touches, since agents
-/// are untrusted.
+/// what the agent says it touches, optional and never shown: the host shows what `call` actually
+/// touches, since agents are untrusted.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct ActionRequest {
     pub env: Env,
+    #[serde(default)]
     pub target: String,
     #[serde(flatten)]
     pub call: CloudCall,
@@ -179,7 +181,7 @@ pub enum CloudCall {
         /// A place version; the latest when absent.
         #[serde(default)]
         version: Option<u64>,
-        /// The script's own limit; Roblox's default (5 min) when absent.
+        /// The script's own limit, at most 5 min; Roblox's default (5 min) when absent.
         #[serde(default)]
         timeout_secs: Option<u64>,
     },
@@ -340,7 +342,8 @@ pub struct ListPlaces;
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct PlaceInfo {
     pub name: String,
-    pub place_id: u64,
+    /// The place's ID in the live and test experience; publish and execute_luau use the env's.
+    pub ids: PlaceIds,
     /// The project folder it syncs from.
     pub folder: PathBuf,
     /// How its files reach Studio; its lanes sync the same way.
@@ -484,24 +487,28 @@ impl Call for Register {
     type Reply = Registered;
 }
 
+/// How long a client waits on a call that may run an Open Cloud action: longer than the slowest
+/// (Luau: a 5 min script plus 2 min queued; uploads: 5 min processing) plus a held wait, so a
+/// retry never runs it twice.
+const CLOUD_TIMEOUT: u64 = 600;
+
 impl Call for WaitApproval {
     const OP: &'static str = "wait";
-    // Longer than the server holds a wait, plus an allowed action running once it settles.
-    const TIMEOUT: Duration = Duration::from_secs(120);
+    const TIMEOUT: Duration = Duration::from_secs(CLOUD_TIMEOUT);
     type Reply = ActionReply;
 }
 
 /// The calls that go straight to one `Handler` method each: `Call` type => method -> reply, client
 /// timeout in seconds. Generates the `Call` impls, the `Handler` trait and the server's dispatch.
 macro_rules! calls {
-    ($($(#[$doc:meta])* $call:ty => $method:ident -> $reply:ty, $secs:literal;)*) => {
+    ($($(#[$doc:meta])* $call:ty => $method:ident -> $reply:ty, $secs:expr;)*) => {
         $(impl Call for $call {
             const OP: &'static str = stringify!($method);
             const TIMEOUT: Duration = Duration::from_secs($secs);
             type Reply = $reply;
         })*
 
-        /// What the host implements. Methods run on the control server's worker threads and may
+        /// What the host implements. Methods run on a thread of their own per call and may
         /// block (opening Studio, running an allowed action). Errors reach the agent as tool errors.
         pub trait Handler: Send + Sync + 'static {
             /// Opens a session for an agent (see `Register`).
@@ -533,7 +540,7 @@ calls! {
     ClaimTask => claim_task -> Task, 30;
     StartTask => start_task -> Task, 30;
     /// Applies the game's rule: runs an allowed action and answers `Done`, or `Denied`, or `Pending`.
-    ActionRequest => request -> ActionReply, 120;
+    ActionRequest => request -> ActionReply, CLOUD_TIMEOUT;
     RunLuau => run_luau -> LuauResult, 90;
     Playtest => playtest -> PlaytestStatus, 90;
     ReadOutput => output -> Output, 15;
@@ -587,7 +594,7 @@ mod tests {
 
         let place = PlaceInfo {
             name: "Lobby".into(),
-            place_id: 1,
+            ids: PlaceIds { live: Some(1), test: None },
             folder: "C:/MyGame".into(),
             mode: SyncMode::Custom { command: "tool serve {project}".into() },
             sync: SyncState::Serving,

@@ -12,7 +12,7 @@ use ureq::http::Method;
 use crate::client::{Error, enc};
 use crate::{ApiKey, Client};
 
-/// Roblox's default script timeout when none is given.
+/// Roblox's default script timeout when none is given, and the longest it takes.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Extra time the task may spend queued before we stop polling.
 const QUEUE_ALLOWANCE: Duration = Duration::from_secs(120);
@@ -70,7 +70,7 @@ struct LogChunk {
 
 impl Client {
     /// Runs `script` in a place (its latest version, or `version`) and waits for it to finish.
-    /// `timeout` is the script's own limit; Roblox defaults to 5 minutes.
+    /// `timeout` is the script's own limit, 1 s to 5 min; Roblox defaults to 5 minutes.
     pub fn run_luau(
         &self,
         key: &ApiKey,
@@ -80,13 +80,13 @@ impl Client {
         script: &str,
         timeout: Option<Duration>,
     ) -> Result<LuauRun, Error> {
-        let timeout = timeout.unwrap_or(DEFAULT_TIMEOUT);
+        let timeout = timeout.unwrap_or(DEFAULT_TIMEOUT).clamp(Duration::from_secs(1), DEFAULT_TIMEOUT);
         let mut path = format!("/cloud/v2/universes/{universe_id}/places/{place_id}");
         if let Some(version) = version {
             path.push_str(&format!("/versions/{version}"));
         }
         path.push_str("/luau-execution-session-tasks");
-        let body = CreateTask { script, timeout: format!("{}s", timeout.as_secs().max(1)) };
+        let body = CreateTask { script, timeout: format!("{}s", timeout.as_secs()) };
         let created: Task = self.send_json(key, Method::POST, &path, &body)?;
 
         // The task's own path (`universes/../tasks/..`) is where its state and logs live.

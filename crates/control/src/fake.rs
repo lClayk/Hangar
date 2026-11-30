@@ -112,7 +112,7 @@ impl Handler for Fake {
         self.record("places", Some(session), call);
         Ok(vec![PlaceInfo {
             name: "Lobby".into(),
-            place_id: 123456,
+            ids: PlaceIds { live: Some(123456), test: None },
             folder: "C:/MyGame".into(),
             mode: SyncMode::Hangar,
             sync: SyncState::Off,

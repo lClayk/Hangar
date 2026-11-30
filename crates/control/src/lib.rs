@@ -36,6 +36,10 @@ pub struct ControlError {
 }
 
 impl ControlError {
+    /// The status for a session the host does not know, as after it restarted: HangarMCP
+    /// registers again. Ended sessions get 410 instead and stay ended.
+    pub const UNKNOWN_SESSION: u16 = 440;
+
     pub fn new(message: impl Into<String>, status: u16) -> Self {
         ControlError { message: message.into(), status }
     }

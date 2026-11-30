@@ -19,8 +19,6 @@ pub const MAX_BODY: usize = 1024 * 1024;
 /// How long the server holds an approval wait before answering "still waiting". Under the 60 s
 /// tool timeout some MCP clients use, with room for the call around it.
 pub const WAIT: Duration = Duration::from_secs(45);
-/// Each held wait or slow call (opening Studio, a playtest) holds a worker; idle ones only wait.
-const WORKERS: usize = 32;
 
 /// Wakes held approval waits. The host makes one, gives a clone to its handler state, and calls
 /// `notify` after the user decides an approval or a session ends.
@@ -80,11 +78,15 @@ impl ControlServer {
         let server = Arc::new(tiny_http::Server::from_listener(listener, None).map_err(io::Error::other)?);
         let token = new_token()?;
         let route = Arc::new(Route { handler, notifier, token: token.clone(), wait });
-        for _ in 0..WORKERS {
-            let (server, route) = (server.clone(), route.clone());
-            thread::Builder::new().name("control".into()).spawn(move || {
-                while let Ok(mut request) = server.recv() {
-                    // A panicking handler fails its call, not the worker.
+        // A thread per call: held approval waits and slow calls (opening Studio, a playtest, an
+        // Open Cloud action) never keep quick ones such as register waiting. Callers are local
+        // agents with the token, a handful at a time.
+        let accept = server.clone();
+        thread::Builder::new().name("control".into()).spawn(move || {
+            while let Ok(mut request) = accept.recv() {
+                let route = route.clone();
+                thread::spawn(move || {
+                    // A panicking handler fails its call, not the server.
                     let answered = panic::catch_unwind(AssertUnwindSafe(|| route.answer(&mut request)));
                     let (status, body) = match answered {
                         Ok(Ok(reply)) => (200, reply),
@@ -92,9 +94,9 @@ impl ControlServer {
                         Err(_) => (500, json!({ "error": "Internal error" })),
                     };
                     reply(request, status, &body);
-                }
-            })?;
-        }
+                });
+            }
+        })?;
         write_control_file(&path, port, &token)?;
         Ok(ControlServer { port, token, path, server })
     }
@@ -102,9 +104,7 @@ impl ControlServer {
     /// Stops serving (calls in progress still finish), then removes control.json unless another
     /// host has taken it over since.
     pub fn close(self) {
-        for _ in 0..WORKERS {
-            self.server.unblock();
-        }
+        self.server.unblock();
         let stored = std::fs::read(&self.path).ok().and_then(|data| serde_json::from_slice::<Value>(&data).ok());
         if stored.is_some_and(|info| info.get("token").and_then(Value::as_str) == Some(self.token.as_str())) {
             let _ = std::fs::remove_file(&self.path);
