@@ -566,7 +566,7 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
         .collect();
     let log = sheet.log.clone().unwrap_or_else(|| sync.log.clone());
     div()
-        .pb(px(14.))
+        .pb(px(20.))
         .child(
             div()
                 .flex()
