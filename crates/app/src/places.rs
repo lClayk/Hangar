@@ -464,6 +464,15 @@ fn lane_rows(view: &Hangar, lane: &LaneStudio, mode: &SyncMode, cx: &mut Context
             )
             .children(playtest.map(tag))
             .child(div().flex_1())
+            .children(lane.sync.journal.clone().map(|journal| {
+                link(eid("lane-journal", key), "Journal")
+                    .text_size(TEXT_SM)
+                    .tooltip(tip("Copies of the files two-way sync overwrote or deleted in this lane"))
+                    .on_click(move |_, _, cx| {
+                        let _ = std::fs::create_dir_all(&journal);
+                        cx.open_with_system(&journal);
+                    })
+            }))
             .child(
                 icon_button(eid("lane-folder", key), "folder", "Open folder")
                     .on_click(move |_, _, cx| cx.open_with_system(&folder)),
