@@ -1,0 +1,192 @@
+//! Import place: a new Rojo project made from a place open in Studio. The project file declares
+//! each container (a service, or StarterPlayerScripts and StarterCharacterScripts) with a `$path`
+//! of its own under `src/`, then every child Studio sent is written there as a Studio addition
+//! would be (`Tree::write_back`), so imported files follow the same ownership rules as two-way sync.
+
+use std::path::{Path, PathBuf};
+
+use rbx_dom_weak::types::Ref;
+use serde_json::{Map, json};
+
+use crate::{Change, FileChange, Skipped, Tree, dom};
+
+/// One container of the place, as the bridge sends it.
+#[derive(Debug, Clone)]
+pub struct ImportRoot {
+    /// Its names from below the DataModel: `["ReplicatedStorage"]`,
+    /// `["StarterPlayer", "StarterPlayerScripts"]`.
+    pub path: Vec<String>,
+    pub class: String,
+    /// An rbxm with one root per child Studio could serialize; empty for none.
+    pub children: Vec<u8>,
+}
+
+/// What `import` wrote, and what it could not.
+#[derive(Debug, Default)]
+pub struct Imported {
+    pub project_file: PathBuf,
+    pub files: Vec<FileChange>,
+    pub skipped: Vec<Skipped>,
+}
+
+/// Write a project named `name` into `folder`, which must be missing or empty: its
+/// `default.project.json`, then each container's children under `src/<container>`. Workspace keeps
+/// Studio's own children (Terrain, Camera) by `$ignoreUnknownInstances`.
+pub fn import(folder: &Path, name: &str, roots: &[ImportRoot]) -> Result<Imported, String> {
+    if std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some()) {
+        return Err(format!("{} is not empty; import into an empty folder", folder.display()));
+    }
+    let mut doms = Vec::new();
+    for root in roots.iter().filter(|r| !r.children.is_empty()) {
+        let dom = rbx_binary::from_reader(root.children.as_slice())
+            .map_err(|e| format!("{}: Studio's model could not be read: {e}", root.path.join("/")))?;
+        doms.push((root, dom));
+    }
+    let mut tree = Map::new();
+    tree.insert("$className".into(), json!("DataModel"));
+    for root in roots {
+        let has_children = doms.iter().any(|(r, _)| std::ptr::eq(*r, root));
+        let mut node = tree.entry(root.path[0].clone()).or_insert_with(|| json!({}));
+        for name in &root.path[1..] {
+            node = node.as_object_mut().expect("nodes are objects").entry(name.clone()).or_insert_with(|| json!({}));
+        }
+        let node = node.as_object_mut().expect("nodes are objects");
+        node.insert("$className".into(), json!(root.class));
+        if has_children {
+            node.insert("$path".into(), json!(source_dir(root)));
+        }
+        if root.class == "Workspace" {
+            node.insert("$ignoreUnknownInstances".into(), json!(true));
+        }
+    }
+    let project = json!({ "name": name, "tree": tree });
+    std::fs::create_dir_all(folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
+    let project_file = folder.join("default.project.json");
+    let text = serde_json::to_string_pretty(&project).map_err(|e| e.to_string())?;
+    std::fs::write(&project_file, text + "\n").map_err(|e| format!("Could not write default.project.json: {e}"))?;
+    for (root, _) in &doms {
+        let dir = folder.join(source_dir(root));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not make {}: {e}", dir.display()))?;
+    }
+
+    let mut tree = Tree::open(&project_file)?;
+    let mut changes = Vec::new();
+    let mut skipped = Vec::new();
+    for (root, dom) in &doms {
+        let Some(parent) = tree.find(&root.path) else {
+            skipped.push(Skipped { instance: root.path.join("/"), reason: "it did not load from the project".into() });
+            continue;
+        };
+        let children: Vec<Ref> = dom.root().children().to_vec();
+        for child in children {
+            match dom::write(dom, &[child]) {
+                Ok(model) => changes.push(Change::Added { parent: parent.clone(), model }),
+                Err(error) => {
+                    let name = dom.get_by_ref(child).map_or_else(String::new, |i| i.name.clone());
+                    skipped.push(Skipped { instance: format!("{}/{name}", root.path.join("/")), reason: error });
+                }
+            }
+        }
+    }
+    let done = tree.write_back(&changes, None, &|_| {});
+    skipped.extend(done.skipped);
+    let mut files = vec![FileChange { path: project_file.clone(), action: crate::FileAction::Created }];
+    files.extend(done.files);
+    Ok(Imported { project_file, files, skipped })
+}
+
+/// Where a container's files go, relative to the project folder: `src/<its own name>`, so
+/// StarterPlayer's own children and StarterPlayerScripts never share a folder.
+fn source_dir(root: &ImportRoot) -> String {
+    format!("src/{}", root.path.last().map_or("", String::as_str))
+}
+
+impl Tree {
+    /// The id of the node at `path`, names from below the root.
+    pub(crate) fn find(&self, path: &[String]) -> Option<String> {
+        let mut id = crate::diff::ROOT_ID.to_string();
+        for name in path {
+            let node = self.node(&id)?;
+            let ids = crate::diff::child_ids(&id, &node.children);
+            id = node.children.iter().zip(ids).find(|(child, _)| &child.name == name).map(|(_, id)| id)?;
+        }
+        Some(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rbx_dom_weak::types::Variant;
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    use super::*;
+
+    /// An rbxm with one root per instance, as the bridge sends a container's children.
+    fn children(instances: Vec<InstanceBuilder>) -> Vec<u8> {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let refs: Vec<Ref> = instances.into_iter().map(|i| dom.insert(root, i)).collect();
+        let mut out = Vec::new();
+        rbx_binary::to_writer(&mut out, &dom, &refs).unwrap();
+        out
+    }
+
+    fn script(class: &str, name: &str, source: &str) -> InstanceBuilder {
+        InstanceBuilder::new(class).with_name(name).with_property("Source", Variant::String(source.into()))
+    }
+
+    #[test]
+    fn a_studio_place_becomes_a_project_that_loads_back_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("MyGame");
+        let shared = InstanceBuilder::new("Folder").with_name("Shared").with_child(script(
+            "ModuleScript",
+            "Util",
+            "return 1",
+        ));
+        let roots = vec![
+            ImportRoot {
+                path: vec!["ReplicatedStorage".into()],
+                class: "ReplicatedStorage".into(),
+                children: children(vec![shared]),
+            },
+            ImportRoot {
+                path: vec!["ServerScriptService".into()],
+                class: "ServerScriptService".into(),
+                children: children(vec![script("Script", "Main", "print(1)")]),
+            },
+            ImportRoot {
+                path: vec!["StarterPlayer".into(), "StarterPlayerScripts".into()],
+                class: "StarterPlayerScripts".into(),
+                children: children(vec![script("LocalScript", "Input", "print(2)")]),
+            },
+            ImportRoot {
+                path: vec!["Workspace".into()],
+                class: "Workspace".into(),
+                children: children(vec![InstanceBuilder::new("Part").with_name("Door")]),
+            },
+            ImportRoot { path: vec!["Lighting".into()], class: "Lighting".into(), children: Vec::new() },
+        ];
+        let imported = import(&folder, "MyGame", &roots).unwrap();
+        assert!(imported.skipped.is_empty(), "{:?}", imported.skipped);
+        let read = |path: &str| std::fs::read_to_string(folder.join(path)).unwrap();
+        assert_eq!(read("src/ReplicatedStorage/Shared/Util.luau"), "return 1");
+        assert_eq!(read("src/ServerScriptService/Main.server.luau"), "print(1)");
+        assert_eq!(read("src/StarterPlayerScripts/Input.client.luau"), "print(2)");
+        assert!(folder.join("src/Workspace/Door.model.json").is_file());
+        let project: serde_json::Value = serde_json::from_str(&read("default.project.json")).unwrap();
+        assert_eq!(project["tree"]["Workspace"]["$ignoreUnknownInstances"], true);
+        assert!(project["tree"]["Lighting"].get("$path").is_none(), "an empty service has no folder");
+
+        // It loads back as the same place.
+        let tree = Tree::open(&imported.project_file).unwrap();
+        assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+        let path = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let util = tree.find(&path(&["ReplicatedStorage", "Shared", "Util"])).unwrap();
+        assert_eq!(tree.source(&util), Some("return 1"));
+        assert!(tree.find(&path(&["StarterPlayer", "StarterPlayerScripts", "Input"])).is_some());
+
+        // A folder with anything in it is refused.
+        assert!(import(&folder, "MyGame", &roots).unwrap_err().contains("not empty"));
+    }
+}

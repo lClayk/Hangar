@@ -4,7 +4,7 @@
 
 use rbx_dom_weak::types::{
     Attributes, BinaryString, CFrame, Color3, Color3uint8, Content, ContentId, Enum, Font, FontStyle, FontWeight,
-    Matrix3, NumberRange, Rect, Tags, UDim, UDim2, Variant, VariantType, Vector2, Vector2int16, Vector3, Vector3int16,
+    MaterialColors, Matrix3, NumberRange, Rect, Tags, UDim, UDim2, Variant, VariantType, Vector2, Vector2int16, Vector3, Vector3int16,
 };
 use rbx_reflection::DataType;
 use serde_json::Value;
@@ -161,6 +161,10 @@ fn implicit(ty: &DataType, value: &Value) -> Option<Variant> {
             let mut font = Font::new(family, weight, style);
             font.cached_face_id = map.get("cachedFaceId").and_then(Value::as_str).map(str::to_string);
             font.into()
+        }
+        // Rojo's form: {"Grass": [10, 20, 30], ...}.
+        VariantType::MaterialColors => {
+            Variant::MaterialColors(serde_json::from_value::<MaterialColors>(value.clone()).ok()?)
         }
         VariantType::Attributes => {
             let mut attrs = Attributes::new();

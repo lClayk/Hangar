@@ -43,9 +43,28 @@ fn make_id(parent: &str, name: &str, class: &str, n: u32) -> Id {
     format!("{hash:016x}")
 }
 
-fn same_except_source(a: &Node, b: &Node) -> bool {
-    let not_source = |(k, _): &(&String, &Variant)| *k != "Source";
-    a.props.iter().filter(not_source).eq(b.props.iter().filter(not_source))
+/// Properties that travel apart from an update's model.
+const APART: [&str; 2] = ["Source", "MaterialColors"];
+
+fn same_except_apart(a: &Node, b: &Node) -> bool {
+    let kept = |(k, _): &(&String, &Variant)| !APART.contains(&k.as_str());
+    a.props.iter().filter(kept).eq(b.props.iter().filter(kept))
+}
+
+/// Terrain's colors for every material, when they changed: a material left out of the project
+/// file is its default color.
+fn material_colors(old: &Node, new: &Node) -> Option<serde_json::Value> {
+    let (before, after) = (old.props.get("MaterialColors"), new.props.get("MaterialColors"));
+    if before == after {
+        return None;
+    }
+    let colors = match after {
+        Some(Variant::MaterialColors(colors)) => colors.clone(),
+        _ => Default::default(),
+    };
+    // Decoding the encoded colors names every material, defaults included.
+    let full = rbx_dom_weak::types::MaterialColors::decode(&colors.encode()).ok()?;
+    serde_json::to_value(full).ok()
 }
 
 /// Diffs `old` against `new`, two versions of the node `id`, into `patch`. Errors are models that
@@ -55,13 +74,14 @@ pub(crate) fn diff(old: &Node, new: &Node, id: &str, patch: &mut Patch, errors: 
         Some(Variant::String(s)) if old.props.get("Source") != new.props.get("Source") => Some(s.clone()),
         _ => None,
     };
-    let model = if same_except_source(old, new) {
+    let model = if same_except_apart(old, new) {
         None
     } else {
         dom::model(new, None, false).map_err(|e| errors.push(format!("{}: {e}", new.name))).ok()
     };
-    if source.is_some() || model.is_some() {
-        patch.updated.push(Updated { id: id.to_string(), name: None, source, model });
+    let material_colors = material_colors(old, new);
+    if source.is_some() || model.is_some() || material_colors.is_some() {
+        patch.updated.push(Updated { id: id.to_string(), name: None, source, model, material_colors });
     }
 
     let old_ids = child_ids(id, &old.children);

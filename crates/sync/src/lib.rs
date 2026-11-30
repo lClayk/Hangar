@@ -24,6 +24,7 @@
 
 mod diff;
 mod dom;
+mod import;
 mod journal;
 mod lua;
 mod project;
@@ -46,6 +47,7 @@ use snapshot::{Builder, Node};
 use vfs::{Vfs, normalize};
 
 pub use dom::{ID_ATTRIBUTE, source_hash};
+pub use import::{ImportRoot, Imported, import};
 pub use journal::JOURNAL_ENTRIES;
 pub use watch::Watcher;
 pub use writeback::{Change, FileAction, FileChange, Skipped, WriteBack};
@@ -83,6 +85,10 @@ pub struct Updated {
     /// rbxm of the instance alone (no children, no `HangarId`), when properties other than its name
     /// and source changed: attributes and tags included.
     pub model: Option<Vec<u8>>,
+    /// Terrain's `MaterialColors`, every material's color as `{"Grass": [r, g, b], ...}`, when it
+    /// changed. Studio has no property for them (only `Terrain:SetMaterialColor`), so they travel
+    /// apart from `model`.
+    pub material_colors: Option<Value>,
 }
 
 impl Added {
@@ -115,6 +121,9 @@ impl Patch {
                 }
                 if let Some(model) = &u.model {
                     map.insert("model".into(), json!(b64(model)));
+                }
+                if let Some(colors) = &u.material_colors {
+                    map.insert("materialColors".into(), colors.clone());
                 }
                 Value::Object(map)
             })
@@ -354,6 +363,28 @@ impl Tree {
     /// The file (or directory) a node comes from.
     pub fn owner(&self, id: &str) -> Option<&Path> {
         self.node(id)?.owner.as_deref()
+    }
+
+    /// The instances `path` makes (a script or model file, or a directory), outermost only: a
+    /// model file's root, not everything inside it. A directory with an init file counts as that
+    /// file's.
+    pub fn made_from(&self, path: &Path) -> Vec<Id> {
+        fn walk(tree: &Tree, node: &Node, id: &str, path: &Path, out: &mut Vec<Id>) {
+            let owner = node.owner.as_deref();
+            let init_of = owner.filter(|o| o.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                snapshot::INIT_FILES.contains(&n)
+            }));
+            if owner == Some(path) || init_of.and_then(Path::parent) == Some(path) {
+                out.push(id.to_string());
+                return;
+            }
+            for (child, child_id) in node.children.iter().zip(diff::child_ids(id, &node.children)) {
+                walk(tree, child, &child_id, path, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &self.root, diff::ROOT_ID, &normalize(path), &mut out);
+        out
     }
 
     /// A node's path in the place, names joined by `/` from below the root:

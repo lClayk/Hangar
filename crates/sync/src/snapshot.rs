@@ -611,6 +611,7 @@ fn inferred_class(name: &str, parent_class: Option<&str>) -> bool {
     match parent_class {
         Some("DataModel") => value::is_service(name),
         Some("StarterPlayer") => matches!(name, "StarterPlayerScripts" | "StarterCharacterScripts"),
+        Some("Workspace") => name == "Terrain",
         _ => false,
     }
 }

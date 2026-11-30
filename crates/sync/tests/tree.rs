@@ -222,6 +222,7 @@ fn patches_serialize_to_the_bridge_shape() {
             name: None,
             source: Some("print(1)".into()),
             model: None,
+            material_colors: None,
         }],
     };
     assert_eq!(
@@ -325,4 +326,45 @@ fn watched_roots_cover_projects_and_paths() {
         assert!(roots.contains(&absolute(expected)), "{expected} in {roots:?}");
     }
     let _: Vec<PathBuf> = roots;
+}
+
+#[test]
+fn terrain_material_colors_come_from_the_project_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    let with = |grass: &str| {
+        format!(
+            r#"{{"name": "Game", "tree": {{"$className": "DataModel", "Workspace": {{"$className": "Workspace",
+                "Terrain": {{"$properties": {{"MaterialColors": {{"Grass": {grass}}}}}}}}}}}}}"#
+        )
+    };
+    write(&project, &with("[10, 20, 30]"));
+    let mut tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    // Built into the place: Terrain is inferred under Workspace, with the colors.
+    let dom = common::read(&tree.place_file(&[]).unwrap());
+    let terrain = dom.descendants().find(|i| i.class == "Terrain").expect("a Terrain");
+    let Some(Variant::MaterialColors(colors)) = terrain.properties.get(&"MaterialColors".into()) else { panic!() };
+    let grass = rbx_dom_weak::types::TerrainMaterials::Grass;
+    assert_eq!(colors.get_color(grass), rbx_dom_weak::types::Color3uint8::new(10, 20, 30));
+
+    // A change goes to Studio as every material's color, apart from the model.
+    write(&project, &with("[1, 2, 3]"));
+    let patch = tree.refresh(std::slice::from_ref(&project)).unwrap();
+    let update = &patch.updated[0];
+    assert_eq!(update.id, id(&tree, "Workspace/Terrain"));
+    assert!(update.model.is_none());
+    let sent = update.material_colors.as_ref().unwrap();
+    assert_eq!(sent["Grass"], serde_json::json!([1, 2, 3]));
+    assert!(sent["Mud"].is_array(), "defaults are named too: {sent}");
+    assert_eq!(patch.to_json()["updated"][0]["materialColors"], *sent);
+}
+
+#[test]
+fn a_file_names_the_instances_it_makes() {
+    let dir = common::scratch("place");
+    let tree = open(dir.path());
+    assert_eq!(tree.made_from(&dir.path().join("src/shared/Util.luau")), vec![id(&tree, UTIL)]);
+    assert_eq!(tree.made_from(&dir.path().join("src/shared")), vec![id(&tree, "ReplicatedStorage/Shared")]);
+    assert!(tree.made_from(&dir.path().join("src/missing.luau")).is_empty());
 }
