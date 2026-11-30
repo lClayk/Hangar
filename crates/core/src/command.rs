@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Account, Action, Agent, AgentId, Decision, Env, Keep, Key, Phase, Place, PlaceFlag, PlaceIds, Rule, RulePreset,
-    Secret, Settings, Studio, StudioTools, SyncMode, Workspace, WorkspaceId,
+    Secret, Settings, Studio, SyncMode, Workspace, WorkspaceId,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -52,10 +52,6 @@ pub enum Command {
     SetRules {
         workspace: WorkspaceId,
         preset: RulePreset,
-    },
-    SetStudioTools {
-        workspace: WorkspaceId,
-        tools: StudioTools,
     },
     /// A place whose name the workspace already has is not added.
     AddPlace {
@@ -248,11 +244,6 @@ impl Command {
             Command::SetRules { workspace: id, preset } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 account.workspaces[index].rules.apply(*preset);
-                Applied::Account
-            }
-            Command::SetStudioTools { workspace: id, tools } => {
-                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
-                account.workspaces[index].studio_tools = *tools;
                 Applied::Account
             }
             Command::AddPlace { workspace: id, name, ids, folder, mode } => {

@@ -16,7 +16,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use hangar_core::{OpenStudio, SyncMode, SyncState, SyncStatus};
+use hangar_core::{OpenStudio, StudioWrite, SyncMode, SyncState, SyncStatus};
 use hangar_server::{
     BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Event, Host, Keep, LogLine, MAX_PLACE_NAME, OutputBatch, OutputPage,
     Playtest, Poll, Route, SYNC_TIMEOUT, Server, TargetId, file_stem, project_file, short_hash,
@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::procs::{self, Job};
-use crate::{install, studio_process};
+use crate::studio_process;
 
 /// Tool servers take the first free port from here. Rojo Manager numbers its projects up from 34872.
 pub const FIRST_PORT: u16 = 34900;
@@ -249,7 +249,7 @@ fn launch_uri(place_id: u64, universe_id: u64) -> String {
 /// the tool listens on that port (a custom command without `{port}` may not).
 fn serve_command(mode: &SyncMode, folder: &Path, project: &str, port: u16) -> Result<(Command, String, bool), String> {
     let tool = |name: &str, label: &str, repo: &str| {
-        let exe = install::find_tool(name)
+        let exe = hangar_core::find_tool(name)
             .ok_or_else(|| format!("{label} is not installed. Install it with Rokit: rokit add --global {repo}"))?;
         let mut command = Command::new(exe);
         command.arg("serve").arg(folder.join(project)).arg("--port").arg(port.to_string());
@@ -561,11 +561,6 @@ impl Engine {
     /// The target's recent sync log, oldest first.
     pub fn logs(&self, id: &TargetId) -> Vec<LogLine> {
         self.server.logs(id)
-    }
-
-    /// The file a synced instance comes from, by its Hangar id, while the target syncs in Hangar mode.
-    pub fn owner(&self, id: &TargetId, instance: &str) -> Result<Option<PathBuf>, String> {
-        self.server.owner(id, instance)
     }
 
     // ------------------------------------------------------------- sync
@@ -966,6 +961,18 @@ impl Engine {
         self.server.run_luau(id, code, context)
     }
 
+    /// Run one of Hangar MCP's Studio tools in the target's Studio (see `Server::studio`).
+    pub fn studio_tool(
+        &self,
+        id: &TargetId,
+        tool: &str,
+        args: Value,
+        context: Context,
+    ) -> Result<(Value, Option<StudioWrite>), String> {
+        self.touch(id);
+        self.server.studio(id, tool, args, context)
+    }
+
     /// Start a playtest in the target's Studio once every file change has synced. Returns once its
     /// server's bridge reports, so Luau can run there.
     pub fn start_playtest(&self, id: &TargetId, mode: Playtest) -> Result<(), String> {
@@ -1017,34 +1024,6 @@ impl Engine {
     ) -> Result<hangar_server::render::Rendered, String> {
         self.touch(id);
         self.server.render(id, instance, width)
-    }
-
-    /// Type check the target's files with luau-lsp (see `check`): `files` relative to its folder,
-    /// none for all of it. Uses the live sourcemap while it syncs with Hangar, else one built now.
-    /// Blocks while luau-lsp runs.
-    pub fn check(&self, id: &TargetId, files: &[PathBuf]) -> Result<crate::check::Checked, String> {
-        let (folder, project) = {
-            let mut state = self.lock();
-            let target = state.target(id)?;
-            (target.folder.clone(), target.folder.join(&target.project_file))
-        };
-        let sourcemap = match self.server.syncing(id) && folder.join("sourcemap.json").is_file() {
-            true => folder.join("sourcemap.json"),
-            false => {
-                let map = hangar_sync::Tree::open(&project)?.sourcemap(false);
-                let key = folder.to_string_lossy().to_lowercase();
-                let path = self.data_dir.join("luau-lsp").join(format!("{}-sourcemap.json", short_hash(&key)));
-                std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| e.to_string())?;
-                std::fs::write(&path, map.to_string()).map_err(|e| format!("Could not write the sourcemap: {e}"))?;
-                path
-            }
-        };
-        let definitions = crate::check::definitions(&self.data_dir);
-        let mut checked = crate::check::check(&folder, &sourcemap, definitions.as_deref().ok(), files)?;
-        if let Err(error) = definitions {
-            checked.note = Some(format!("{error}. {}", checked.note.unwrap_or_default()).trim().to_string());
-        }
-        Ok(checked)
     }
 
     // ------------------------------------------------------------- the bridges, for the server

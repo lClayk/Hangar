@@ -22,6 +22,7 @@
 //! server.run_luau(&id, code, Context::Edit)?;          // after the barrier
 //! server.start_playtest(&id, Playtest::Play)?;  server.stop_playtest(&id)?;
 //! server.output(&id, since, Level::Warning, 100)?;
+//! server.studio(&id, "tree", json!({ "path": "Workspace" }), Context::Edit)?;  // Tools.luau, bridge 8
 //! server.resolve(&id, &keys, Keep::Files)?;            // divergences, see Status::sync
 //! server.import(bridge, folder, "MyGame")?;  server.select(&id, file)?;  server.render(&id, None, None)?;
 //! server.set_writeback(&id, false)?;  server.set_protected(&id, true)?;  server.set_playtest_sync(&id, true)?;
@@ -44,11 +45,11 @@ mod link;
 pub mod plugin;
 pub mod render;
 
-pub use attach::{Attach, luau_result};
+pub use attach::{Attach, context, luau_result};
 pub use bridge::{BRIDGE_PORT, Context, OutputBatch, Poll};
 pub use engine::{
     BRIDGE_TTL, CHOOSE_BRIDGE, Connection, Divergence, DivergenceKind, Event, Host, Keep, LogLine, MAX_PLACE_NAME,
     OutputLine, OutputPage, PLAYTEST_BRIDGE, Playtest, Route, SYNC_BRIDGE, SYNC_TIMEOUT, Server, Status, StudioWrite,
-    TargetId, WRITEBACK_BRIDGE, file_stem, place_file, project_file, short_hash,
+    TOOLS_BRIDGE, TargetId, WRITEBACK_BRIDGE, file_stem, place_file, project_file, short_hash,
 };
 pub use hangar_core::{Level, StudioSync, data_dir};

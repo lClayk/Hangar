@@ -459,3 +459,28 @@ fn a_studio_only_target_takes_studios_without_syncing() {
     assert_eq!(server.sync_barrier(&studio, Duration::from_secs(5)), Ok(0), "the barrier passes at once");
     assert!(!server.connection_answer(1).contains_key("revision"));
 }
+
+#[test]
+fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote() {
+    let (dir, server, _host, lane) = hangar_lane();
+    let main = main_id(&server, &lane);
+    server.report_bridge(1, writer(Some(0), SYNC_BRIDGE), None);
+    let refused = server.studio(&lane, "tree", json!({}), Context::Edit).unwrap_err();
+    assert!(refused.starts_with("This Studio tool needs Hangar bridge 8; this Studio runs 4."), "{refused}");
+
+    server.report_bridge(1, writer(Some(0), TOOLS_BRIDGE), None);
+    server.sync_answer(1); // owned
+    let calling = Arc::clone(&server);
+    let target = lane.clone();
+    let call = std::thread::spawn(move || calling.studio(&target, "write", json!({ "path": "x" }), Context::Edit));
+    // The bridge takes the command, sends its edit back before answering, then answers.
+    let command = server.link.poll(1, None, Duration::from_secs(5)).unwrap();
+    assert_eq!((command.action.as_str(), &command.args["tool"]), ("tool", &json!("write")));
+    server.studio_changes(1, source_change(&main, "print(2)", Some(0)));
+    let answer = json!({ "path": "ServerScriptService/Main", "hangarId": main });
+    server.link.poll(1, Some((command.id, Ok(answer))), Duration::ZERO);
+    let (result, wrote) = call.join().unwrap().unwrap();
+    let file = dir.path().join("game").join("src").join("main.server.luau");
+    assert_eq!(result, json!({ "path": "ServerScriptService/Main", "file": file.to_string_lossy() }));
+    assert_eq!(wrote.unwrap().files, ["wrote src/main.server.luau"]);
+}

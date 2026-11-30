@@ -1,6 +1,6 @@
 [package]
 name = "hangar-mcp"
-description = "HangarMCP: the stdio MCP server an agent session runs, talking only to the Hangar host"
+description = "Hangar MCP: the stdio MCP server for Roblox Studio, through the Hangar app, hangar-sync serve, or a bridge it hosts itself"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,10 +11,13 @@ name = "HangarMCP"
 path = "src/main.rs"
 
 [dependencies]
-hangar-control = { path = "../control" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+hangar-control.workspace = true
+hangar-core.workspace = true
+hangar-server.workspace = true
+hangar-sync.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-hangar-control = { path = "../control", features = ["fake"] }
+hangar-control = { workspace = true, features = ["fake"] }
 tempfile = "3"

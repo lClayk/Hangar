@@ -215,7 +215,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{Action, Ask, Decision, Env, EventKind, Outcome, Rule, Status, StudioTools};
+    use crate::{Action, Ask, Decision, Env, EventKind, Outcome, Rule, Status};
 
     #[test]
     fn the_account_round_trips() {
@@ -227,7 +227,6 @@ mod tests {
         let mut account = store.load_or_seed(now).unwrap();
         let game = &mut account.workspaces[1];
         game.rules.set(Env::Test, Action::Publish, Rule::Deny);
-        game.studio_tools = StudioTools::Community;
         game.places[0].sync.state = crate::SyncState::Serving;
         game.places[0].mode = crate::SyncMode::Custom { command: "tool serve {project}".into() };
         store.save(&account).unwrap();
@@ -239,7 +238,6 @@ mod tests {
         let game = &loaded.workspaces[1];
         assert_eq!(game.rules.get(Env::Test, Action::Publish), Rule::Deny);
         assert_eq!(game.rules.get(Env::Live, Action::Publish), Rule::Ask, "untouched rules keep their default");
-        assert_eq!(game.studio_tools, StudioTools::Community);
         assert_eq!(game.places[0].sync.state, crate::SyncState::Off, "sync is the engine's to report, never saved");
         assert_eq!(game.places[0].mode, account.workspaces[1].places[0].mode);
         assert_eq!(game.folder, account.workspaces[1].folder);

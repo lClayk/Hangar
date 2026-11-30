@@ -15,16 +15,16 @@ use std::time::{Duration, Instant, SystemTime};
 
 use hangar_cloud::{ApiKey, Reach, secrets};
 use hangar_control::{
-    ActionReply, ActionRequest, ApprovalId, AssetType, Check, Checked, ClaimTask, ClientInfo, CloudCall, ControlError,
-    EndReason, EndSession, GetSkill, Handler, Lane, LaneCall, ListPlaces, ListSkills, ListTasks, LuauContext,
-    LuauResult, Notifier, Output, PlaceInfo, Playtest, PlaytestStatus, ProxyCall, QueuedTask, ReadOutput, Register,
-    Registered, Render, Rendered, RunLuau, SessionId, Skill as SkillReply, SkillSummary, StartTask, StudioMcp,
+    ActionReply, ActionRequest, ApprovalId, AssetType, ClaimTask, ClientInfo, CloudCall, ControlError, EndReason,
+    EndSession, GetSkill, Handler, HostKind, Lane, LaneCall, ListPlaces, ListSkills, ListTasks, LuauContext,
+    LuauResult, Notifier, Output, PlaceInfo, Playtest, PlaytestStatus, QueuedTask, ReadOutput, Register, Registered,
+    Render, Rendered, RunLuau, SessionId, Skill as SkillReply, SkillSummary, StartTask, StudioCall, StudioReply,
     SyncCall, SyncReply, TargetSync, Task, TaskId, VersionType,
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, Command, Decision, Env, Event, EventKind,
     Finish, IdleClose, Keep, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds, Settings, Snapshot,
-    Store, Studio, StudioTools, SyncMode, SyncStatus, Unanswered, WorkspaceId, pick_key_for, skills,
+    Store, Studio, SyncMode, SyncStatus, Unanswered, WorkspaceId, pick_key_for, skills,
 };
 use hangar_places::{Engine, Event as EngineEvent, StudioState, TargetId, install, lanes};
 use serde::{Deserialize, Serialize};
@@ -898,6 +898,19 @@ impl Hub {
         lane.ok_or_else(|| ControlError::bad("Open a lane first: lane action=open."))
     }
 
+    /// The session's lane target for Luau or a Studio tool in `context`; a playtest's server needs
+    /// one running.
+    fn playing_target(&self, session: SessionId, context: LuauContext) -> Result<TargetId, ControlError> {
+        let target = self.lane_target(session)?;
+        let playing = self.engine.status(&target).is_some_and(|s| s.playtest.is_some());
+        if context == LuauContext::Server && !playing {
+            return Err(ControlError::bad(
+                "No playtest is running. Start one with playtest, then use its server (context server).",
+            ));
+        }
+        Ok(target)
+    }
+
     /// Records what the session changed in its working copy, as its agent's latest Changed event.
     /// A run of changes with nothing between updates one event instead of adding more.
     fn refresh_diff(&self, session: SessionId) {
@@ -1061,7 +1074,7 @@ impl Handler for Hub {
                 workspace: w.name.clone(),
                 tasks: queued(&w.agents),
                 skills: all.iter().filter(|s| s.kind == hangar_core::SkillKind::General).map(summary).collect(),
-                studio_mcp: studio_mcp(w.studio_tools),
+                host: HostKind::App,
             };
             let workspace = w.id;
             let session_state =
@@ -1233,17 +1246,8 @@ impl Handler for Hub {
 
     fn run_luau(&self, session: SessionId, call: RunLuau) -> Result<LuauResult, ControlError> {
         self.refresh_diff(session);
-        let target = self.lane_target(session)?;
-        let context = match call.context {
-            LuauContext::Edit => hangar_places::Context::Edit,
-            LuauContext::Server => hangar_places::Context::Server,
-        };
-        let playing = self.engine.status(&target).is_some_and(|s| s.playtest.is_some());
-        if context == hangar_places::Context::Server && !playing {
-            return Err(ControlError::bad(
-                "No playtest is running. Start one with playtest, then run Luau in its server.",
-            ));
-        }
+        let target = self.playing_target(session, call.context)?;
+        let context = hangar_server::context(call.context);
         let result = hangar_server::luau_result(self.engine.run_luau(&target, &call.code, context));
         let error = (!result.ok).then(|| match &result.value {
             Value::String(text) => text.clone(),
@@ -1251,6 +1255,16 @@ impl Handler for Hub {
         });
         self.record(session, EventKind::RanLuau { code: call.code, error });
         Ok(result)
+    }
+
+    fn studio(&self, session: SessionId, call: StudioCall) -> Result<StudioReply, ControlError> {
+        self.refresh_diff(session);
+        let target = self.playing_target(session, call.context)?;
+        let tool = call.tool.name();
+        let ran = self.engine.studio_tool(&target, tool, call.args, hangar_server::context(call.context));
+        self.record(session, EventKind::StudioTool { tool: tool.into() });
+        let (result, wrote) = ran.map_err(ControlError::bad)?;
+        Ok(StudioReply { result, wrote })
     }
 
     fn playtest(&self, session: SessionId, call: Playtest) -> Result<PlaytestStatus, ControlError> {
@@ -1464,10 +1478,6 @@ impl Handler for Hub {
                 write(&out).map_err(|e| ControlError::bad(format!("Could not write {}: {e}", out.display())))?;
                 Ok(SyncReply::Built { built: out })
             }
-            SyncCall::Owner { id } => {
-                let target = self.lane_target(session)?;
-                Ok(SyncReply::Owner { file: self.engine.owner(&target, &id).map_err(ControlError::bad)? })
-            }
             SyncCall::Barrier => {
                 let target = self.lane_target(session)?;
                 Ok(SyncReply::Synced { synced: self.engine.barrier(&target).map_err(ControlError::bad)? })
@@ -1489,11 +1499,6 @@ impl Handler for Hub {
                 })?;
                 Ok(SyncReply::Selected { selected: self.engine.select(&target, &file).map_err(ControlError::bad)? })
             }
-            SyncCall::Selection => {
-                let target = self.lane_target(session)?;
-                let selection = self.engine.status(&target).map(|s| s.sync.selection).unwrap_or_default();
-                Ok(SyncReply::Selection { selection })
-            }
             // Reads a Studio and writes only inside the session's working directory, like build, so
             // no rule gates it: rules gate keyed Open Cloud actions.
             SyncCall::Import { studio, path, name } => {
@@ -1512,20 +1517,6 @@ impl Handler for Hub {
                 })
             }
         }
-    }
-
-    fn check(&self, session: SessionId, call: Check) -> Result<Checked, ControlError> {
-        let target = self.lane_target(session)?;
-        let folder = self.engine.status(&target).map(|s| s.folder).unwrap_or_default();
-        let files = call
-            .files
-            .iter()
-            .map(|file| {
-                inside(&folder, file).ok_or_else(|| ControlError::bad("files must be inside your lane's folder."))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let checked = self.engine.check(&target, &files).map_err(ControlError::bad)?;
-        Ok(Checked { diagnostics: checked.diagnostics, total: checked.total, note: checked.note })
     }
 
     fn render(&self, session: SessionId, call: Render) -> Result<Rendered, ControlError> {
@@ -1553,13 +1544,6 @@ impl Handler for Hub {
         });
         let source = skill.source.map(|source| source.url);
         Ok(SkillReply { name: skill.name, summary: skill.summary, body: skill.body, source, update })
-    }
-
-    fn proxy_call(&self, session: SessionId, call: ProxyCall) -> Result<(), ControlError> {
-        self.refresh_diff(session);
-        Self::session(&self.lock(), session)?;
-        self.record(session, EventKind::StudioTool { tool: call.tool });
-        Ok(())
     }
 
     fn end(&self, session: SessionId, call: EndSession) -> Result<(), ControlError> {
@@ -1634,6 +1618,7 @@ fn target_sync(target: String, status: hangar_places::Status) -> TargetSync {
     let hangar = status.mode == SyncMode::Hangar;
     TargetSync {
         target,
+        folder: status.folder,
         mode: status.mode,
         state: status.sync.state,
         port: status.sync.port,
@@ -1726,22 +1711,6 @@ fn client_label(client: &ClientInfo) -> String {
         ("", _) => "Agent".into(),
         (name, "") => name.into(),
         (name, version) => format!("{name} {version}"),
-    }
-}
-
-/// The outside Studio MCP HangarMCP runs for the game, if it uses one.
-fn studio_mcp(tools: StudioTools) -> Option<StudioMcp> {
-    match tools {
-        StudioTools::Hangar => None,
-        StudioTools::StudioMcp => {
-            let roblox = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Roblox").join("mcp.bat");
-            Some(StudioMcp { name: "studio".into(), program: roblox.display().to_string(), args: Vec::new() })
-        }
-        StudioTools::Community => Some(StudioMcp {
-            name: "robloxstudio".into(),
-            program: if cfg!(windows) { "npx.cmd" } else { "npx" }.into(),
-            args: vec!["-y".into(), "robloxstudio-mcp@latest".into()],
-        }),
     }
 }
 
@@ -2146,7 +2115,8 @@ mod tests {
         hub.command(Command::EndSession { workspace, agent: asked.agent });
         let refused = hub.request(session, read("live")).unwrap_err();
         assert_eq!(refused.status, 410);
-        assert!(hub.proxy_call(session, ProxyCall { tool: "run_code".into(), arguments: json!({}) }).is_err());
+        let tree: StudioCall = serde_json::from_value(json!({"tool": "tree"})).unwrap();
+        assert_eq!(hub.studio(session, tree).unwrap_err().status, 410);
     }
 
     fn request(action: &str, env: &str, params: Value) -> ActionRequest {

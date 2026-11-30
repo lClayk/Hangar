@@ -1,18 +1,19 @@
 //! The control API for one target of a server (see docs/sync.md, Attach): what hangar-sync serve
-//! answers on its control port, and what an agent tool that hosts the bridge itself, with a
-//! Studio-only target, can answer in process. It offers `register`, `run_luau`, `playtest`,
-//! `output`, `render` and `sync` (status, barrier, resolve, owner, select, selection, import,
-//! build); tasks, Open Cloud, lanes and skills are the Hangar app's.
+//! answers on its control port, and what Hangar MCP answers when it hosts the bridge itself, with a
+//! Studio-only target. It offers `register`, `run_luau`, `studio`, `playtest`, `output`, `render`
+//! and `sync` (status, barrier, resolve, select, import, build); tasks, Open Cloud, lanes and
+//! skills are the Hangar app's.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hangar_control::{
-    ControlError, Handler, LuauContext, LuauResult, Output, Playtest as PlaytestCall, PlaytestStatus, ReadOutput,
-    Register, Registered, Render, Rendered, RunLuau, SessionId, SyncCall, SyncMode, SyncReply, TargetSync,
+    ControlError, Handler, HostKind, LuauContext, LuauResult, Output, Playtest as PlaytestCall, PlaytestStatus,
+    ReadOutput, Register, Registered, Render, Rendered, RunLuau, SessionId, StudioCall, StudioReply, SyncCall,
+    SyncMode, SyncReply, TargetSync,
 };
-use hangar_core::Level;
+use hangar_core::{Level, StudioWrite, SyncState};
 use serde_json::Value;
 
 use crate::{Context, Playtest, SYNC_TIMEOUT, Server, Status, TargetId};
@@ -39,7 +40,8 @@ impl Attach {
     }
 }
 
-/// What run_luau answers: the bridge's {"success", "returnValue", "output"}, or the error.
+/// What run_luau answers: the bridge's {"success", "returnValue", "output"} and the server's
+/// `wrote`, or the error.
 pub fn luau_result(result: Result<Value, String>) -> LuauResult {
     match result {
         Ok(reply) => {
@@ -54,9 +56,10 @@ pub fn luau_result(result: Result<Value, String>) -> LuauResult {
                 })
                 .collect();
             let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(true);
-            LuauResult { ok, value: reply.get("returnValue").cloned().unwrap_or(Value::Null), output }
+            let wrote = reply.get("wrote").and_then(|wrote| serde_json::from_value::<StudioWrite>(wrote.clone()).ok());
+            LuauResult { ok, value: reply.get("returnValue").cloned().unwrap_or(Value::Null), output, wrote }
         }
-        Err(error) => LuauResult { ok: false, value: Value::String(error), output: Vec::new() },
+        Err(error) => LuauResult { ok: false, value: Value::String(error), output: Vec::new(), wrote: None },
     }
 }
 
@@ -64,15 +67,23 @@ impl Handler for Attach {
     fn register(&self, _: Register) -> Result<Registered, ControlError> {
         let session = SessionId(self.sessions.fetch_add(1, Ordering::Relaxed) + 1);
         let workspace = self.server.host().label(&self.target);
-        Ok(Registered { session, workspace, tasks: Vec::new(), skills: Vec::new(), studio_mcp: None })
+        let host = match self.status()?.sync.state {
+            SyncState::Off => HostKind::Studio,
+            _ => HostKind::Sync,
+        };
+        Ok(Registered { session, workspace, tasks: Vec::new(), skills: Vec::new(), host })
     }
 
     fn run_luau(&self, _: SessionId, call: RunLuau) -> Result<LuauResult, ControlError> {
-        let context = match call.context {
-            LuauContext::Edit => Context::Edit,
-            LuauContext::Server => Context::Server,
-        };
-        Ok(luau_result(self.server.run_luau(&self.target, &call.code, context)))
+        Ok(luau_result(self.server.run_luau(&self.target, &call.code, context(call.context))))
+    }
+
+    fn studio(&self, _: SessionId, call: StudioCall) -> Result<StudioReply, ControlError> {
+        let (result, wrote) = self
+            .server
+            .studio(&self.target, call.tool.name(), call.args, context(call.context))
+            .map_err(ControlError::bad)?;
+        Ok(StudioReply { result, wrote })
     }
 
     fn playtest(&self, _: SessionId, call: PlaytestCall) -> Result<PlaytestStatus, ControlError> {
@@ -131,14 +142,10 @@ impl Handler for Attach {
             SyncCall::Resolve { keys, keep } => {
                 Ok(SyncReply::Resolved { resolved: server.resolve(target, &keys, keep).map_err(ControlError::bad)? })
             }
-            SyncCall::Owner { id } => {
-                Ok(SyncReply::Owner { file: server.owner(target, &id).map_err(ControlError::bad)? })
-            }
             SyncCall::Select { path } => {
                 let selected = server.select(target, &self.path(&path)?).map_err(ControlError::bad)?;
                 Ok(SyncReply::Selected { selected })
             }
-            SyncCall::Selection => Ok(SyncReply::Selection { selection: self.status()?.sync.selection }),
             SyncCall::Import { studio, path, name } => {
                 let folder = self.path(&path)?;
                 let name = name
@@ -162,6 +169,14 @@ impl Handler for Attach {
     }
 }
 
+/// Where Luau and Studio tools run.
+pub fn context(context: LuauContext) -> Context {
+    match context {
+        LuauContext::Edit => Context::Edit,
+        LuauContext::Server => Context::Server,
+    }
+}
+
 /// The target's sync as an agent reads it.
 fn target_sync(target: String, status: Status) -> TargetSync {
     let studios = status
@@ -173,6 +188,7 @@ fn target_sync(target: String, status: Status) -> TargetSync {
     let hangar = status.sync.state != hangar_core::SyncState::Off;
     TargetSync {
         target,
+        folder: status.folder,
         mode: if hangar { SyncMode::Hangar } else { SyncMode::None },
         state: status.sync.state,
         port: None,

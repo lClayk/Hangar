@@ -189,7 +189,6 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
             skill("Building", "Maps, props and lighting through Studio tools", SkillKind::Role("Building".into())),
         ],
         agents: vec![shop, lobby_ui, migration],
-        studio_tools: StudioTools::Hangar,
     }
 }
 
@@ -207,6 +206,5 @@ fn obby(folder: &Path) -> Workspace {
             SkillKind::General,
         )],
         agents: vec![],
-        studio_tools: StudioTools::StudioMcp,
     }
 }

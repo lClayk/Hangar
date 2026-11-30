@@ -11,8 +11,10 @@ use crate::protocol::*;
 pub struct Fake {
     /// Calls as `[op, session, args]`, in order.
     pub calls: Mutex<Vec<Value>>,
-    /// What `register` gives as the outside Studio MCP.
-    pub studio_mcp: Option<StudioMcp>,
+    /// The host `register` says it is.
+    pub host: HostKind,
+    /// The file the `source` Studio tool says its script comes from.
+    pub script_file: String,
     /// What `request` answers.
     pub request: ActionReply,
     /// What `approval` answers; None is still pending.
@@ -23,7 +25,8 @@ impl Default for Fake {
     fn default() -> Self {
         Fake {
             calls: Mutex::default(),
-            studio_mcp: None,
+            host: HostKind::App,
+            script_file: "C:/MyGame/src/Main.server.luau".into(),
             request: ActionReply::Done { result: json!({"value": 1}) },
             decided: Mutex::default(),
         }
@@ -60,7 +63,7 @@ impl Handler for Fake {
             workspace: "MyGame".into(),
             tasks: vec![queued()],
             skills: vec![skill()],
-            studio_mcp: self.studio_mcp.clone(),
+            host: self.host,
         })
     }
 
@@ -95,7 +98,21 @@ impl Handler for Fake {
 
     fn run_luau(&self, session: SessionId, call: RunLuau) -> Result<LuauResult, ControlError> {
         self.record("run_luau", Some(session), &call);
-        Ok(LuauResult { ok: true, value: json!(2), output: Vec::new() })
+        Ok(LuauResult { ok: true, value: json!(2), output: Vec::new(), wrote: None })
+    }
+
+    fn studio(&self, session: SessionId, call: StudioCall) -> Result<StudioReply, ControlError> {
+        self.record("studio", Some(session), &call);
+        let result = match call.tool {
+            StudioTool::Source => json!({"path": "ServerScriptService/Main", "class": "Script",
+                "source": "print(1)\nprint(2)\n", "file": self.script_file}),
+            StudioTool::Set => json!({"path": "Workspace/Door", "class": "Part", "changed": ["Anchored"]}),
+            _ => json!({"roots": [{"name": "Workspace", "class": "Workspace", "children": [
+                {"name": "Door", "class": "Part", "file": "C:/MyGame/src/Door.model.json"}], "more": 2}]}),
+        };
+        let wrote = (call.tool == StudioTool::Set)
+            .then(|| StudioWrite { files: vec!["wrote src/Door.model.json".into()], skipped: Vec::new() });
+        Ok(StudioReply { result, wrote })
     }
 
     fn playtest(&self, session: SessionId, call: Playtest) -> Result<PlaytestStatus, ControlError> {
@@ -136,17 +153,10 @@ impl Handler for Fake {
             SyncCall::Status => SyncReply::Status { targets: Vec::new(), studios: Vec::new() },
             SyncCall::Barrier => SyncReply::Synced { synced: 3 },
             SyncCall::Build { path, .. } => SyncReply::Built { built: path },
-            SyncCall::Owner { .. } => SyncReply::Owner { file: Some("C:/MyGame/src/main.server.luau".into()) },
             SyncCall::Resolve { keys, .. } => SyncReply::Resolved { resolved: format!("Resolved {}", keys.len()) },
             SyncCall::Select { .. } => SyncReply::Selected { selected: vec!["Workspace/Door".into()] },
-            SyncCall::Selection => SyncReply::Selection { selection: Vec::new() },
             SyncCall::Import { path, .. } => SyncReply::Imported { imported: path, files: 1, skipped: Vec::new() },
         })
-    }
-
-    fn check(&self, session: SessionId, call: Check) -> Result<Checked, ControlError> {
-        self.record("check", Some(session), &call);
-        Ok(Checked { diagnostics: Vec::new(), total: 0, note: None })
     }
 
     fn render(&self, session: SessionId, call: Render) -> Result<Rendered, ControlError> {
@@ -172,11 +182,6 @@ impl Handler for Fake {
             }),
             false => Err(ControlError::new(format!("No skill named {}", call.name), 404)),
         }
-    }
-
-    fn proxy_call(&self, session: SessionId, call: ProxyCall) -> Result<(), ControlError> {
-        self.record("proxy_call", Some(session), &call);
-        Ok(())
     }
 
     fn end(&self, session: SessionId, call: EndSession) -> Result<(), ControlError> {

@@ -112,8 +112,6 @@ pub struct Workspace {
     pub skills: Vec<Skill>,
     #[serde(skip)]
     pub agents: Vec<Agent>,
-    #[serde(default)]
-    pub studio_tools: StudioTools,
 }
 
 /// A Roblox experience (universe) of the game, either the live one players use or a test copy.
@@ -153,7 +151,6 @@ impl Workspace {
             places: Vec::new(),
             skills: Vec::new(),
             agents: Vec::new(),
-            studio_tools: StudioTools::Hangar,
         };
         workspace.set_experience(Env::Live, live);
         workspace.set_experience(Env::Test, test);
@@ -637,28 +634,36 @@ pub struct Selected {
     pub file: Option<String>,
 }
 
-/// Which MCP gives agents their Studio tools. Hangar's own replaces outside ones as it covers them.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StudioTools {
-    #[default]
-    Hangar,
-    /// The Studio MCP built into Roblox Studio.
-    StudioMcp,
-    /// The community robloxstudio-mcp.
-    Community,
+/// What two-way sync wrote for one batch of edits made in a Studio.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudioWrite {
+    /// One line per file, relative to the target's folder: "wrote src/shared/Util.luau",
+    /// "created src/shared/Ui/Hud.client.luau", "deleted ...", "moved a to b".
+    pub files: Vec<String>,
+    /// Changes not written, with why: "Workspace/Baseplate: it is declared in
+    /// default.project.json; change it there".
+    pub skipped: Vec<String>,
 }
 
-impl StudioTools {
-    pub const ALL: [StudioTools; 3] = [StudioTools::Hangar, StudioTools::StudioMcp, StudioTools::Community];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            StudioTools::Hangar => "Hangar",
-            StudioTools::StudioMcp => "Roblox Studio MCP",
-            StudioTools::Community => "robloxstudio-mcp",
-        }
+/// A tool by its executable name ("rojo", "luau-lsp"): Rokit's bin first (it may be newer than
+/// this process's PATH), then PATH.
+pub fn find_tool(executable: &str) -> Option<PathBuf> {
+    let file = format!("{executable}{}", std::env::consts::EXE_SUFFIX);
+    let rokit = std::env::home_dir().map(|home| home.join(".rokit").join("bin").join(&file));
+    if let Some(candidate) = rokit.filter(|candidate| candidate.is_file()) {
+        return Some(candidate);
     }
+    let path = std::env::var_os("PATH")?;
+    let extensions: Vec<String> = match cfg!(windows) {
+        true => {
+            let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+            pathext.split(';').filter(|ext| !ext.is_empty()).map(str::to_ascii_lowercase).collect()
+        }
+        false => vec![String::new()],
+    };
+    std::env::split_paths(&path)
+        .flat_map(|folder| extensions.iter().map(move |ext| folder.join(format!("{executable}{ext}"))))
+        .find(|candidate| candidate.is_file())
 }
 
 /// What agents do with Open Cloud. Each game sets a rule per action and environment. The serde
@@ -1252,7 +1257,6 @@ mod tests {
                 cwd: None,
                 output: vec![],
             }],
-            studio_tools: StudioTools::Hangar,
         }
     }
 

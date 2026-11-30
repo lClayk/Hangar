@@ -29,7 +29,6 @@
 //! engine.remove_place("Lobby")?;
 //! lanes::diff_stats(working_copy)?;                    // DiffStats { files, added, removed } against HEAD
 //! engine.targets(); engine.status(&id); engine.logs(&id);
-//! engine.owner(&id, instance_id)?;                     // the file a Hangar-synced instance comes from
 //! place_file(folder)?;                                 // an rbxl built in process, for publishing
 //!
 //! // Sync (blocking: call off the UI thread)
@@ -64,7 +63,7 @@
 //!                                                      // server and clients, Studios of their own
 //! engine.stop_playtest(&id)?;
 //! engine.output(&id, since, Level::Warning, 100)?;     // OutputPage { lines, next }; also Event::Output
-//! engine.check(&id, &files)?;                         // luau-lsp analyze with the live sourcemap
+//! engine.studio_tool(&id, "tree", args, Context::Edit)?;  // Hangar MCP's Studio tools (bridge 8)
 //!
 //! // The bridge plugin, built in process: dormant until its Hangar button is clicked, or until Hangar
 //! // confirms the one-time token open_studio writes into a place file it built (POST /activate).
@@ -87,7 +86,6 @@
 //! to still be Studio, and never ends a process by name. Studios Hangar opened are recorded in
 //! studios.json in the data folder, so a restarted Hangar can still close them.
 
-pub mod check;
 mod engine;
 pub mod install;
 pub mod lanes;

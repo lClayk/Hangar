@@ -1,30 +1,36 @@
-//! This process's agent session with the host. It registers at MCP initialize, or on the first tool
-//! call when Hangar was closed then, registers again when the host no longer knows it (Hangar
-//! restarted), and ends with the end tool or when stdin closes. An outside Studio MCP the game
-//! uses starts on a thread of its own (`rpc` runs `start_outside`), so initialize never waits on it.
+//! This process's session with whoever owns Studio's bridge port, found when the client
+//! initializes (or on the first tool call, if that failed):
+//!
+//! - The Hangar app, or `hangar-sync serve`: the control file naming the port
+//!   (`Client::for_bridge`). Registering says which kind of host it is (`HostKind`).
+//! - Nothing, on a machine that uses the Hangar app (its account.json exists): the app's control
+//!   file, so its sessions say "Hangar is not running" instead of taking the app's port.
+//! - Nothing else: this process hosts the bridge itself, with a Studio-only target in the working
+//!   directory and the control API on the port (`Hosted`), and registers with it like any agent
+//!   tool. Other sessions then attach to it.
+//!
+//! A host that goes away is looked for again on the next call (unless it was the app, which the
+//! user restarts), and a host that no longer knows the session (it restarted) gets a new
+//! registration. The session ends with the end tool or when stdin closes.
 
-use std::io;
-use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hangar_control::{
-    Call, Client, ClientError, ClientInfo, ControlError, EndReason, EndSession, ProxyCall, Register, Registered,
-    SessionId, StudioMcp,
+    Call, Client, ClientError, ClientInfo, ControlError, ControlServer, EndReason, EndSession, HostKind, Register,
+    Registered, SessionId,
 };
-use serde_json::Value;
-
-use crate::proxy::Proxy;
-
-/// Starts the outside Studio MCP; tests swap in a fake.
-pub type Spawn = fn(&StudioMcp) -> io::Result<Proxy>;
+use hangar_server::{Attach, Connection, Event, Host, OutputBatch, Poll, Route, Server, TargetId};
 
 pub struct Session {
-    client: Client,
+    port: u16,
     cwd: PathBuf,
-    spawn: Spawn,
+    /// A host to use instead of finding one (tests).
+    fixed: Option<Client>,
     state: Mutex<State>,
-    /// Wakes tool calls waiting for the outside Studio MCP to finish starting.
-    started: Condvar,
+    /// Set when the host kind changed, so the client hears that the tool list did.
+    changed: AtomicBool,
 }
 
 struct State {
@@ -40,58 +46,76 @@ enum Phase {
 }
 
 struct Live {
+    client: Client,
     registered: Registered,
-    outside: Outside,
+    /// Set while this process hosts the bridge.
+    hosted: Option<Hosted>,
 }
 
-/// The game's outside Studio MCP, as far as it has come.
-enum Outside {
-    /// The game uses Hangar's own Studio tools.
-    None,
-    /// Named at registration, not started yet (see `Session::take_outside`).
-    Named(StudioMcp),
-    Starting,
-    Ready(Arc<Proxy>),
-    /// It would not start; its tools stay away.
-    Failed,
+/// What a call needs from the live session.
+type Found = (Client, SessionId, HostKind);
+
+impl Live {
+    fn found(&self) -> Found {
+        (self.client.clone(), self.registered.session, self.registered.host)
+    }
 }
 
 impl Session {
-    pub fn new(client: Client, cwd: PathBuf, spawn: Spawn) -> Session {
+    pub fn new(port: u16, cwd: PathBuf) -> Session {
         let info = ClientInfo { name: "unknown".into(), version: String::new() };
         let state = Mutex::new(State { info, phase: Phase::New(None) });
-        Session { client, cwd, spawn, state, started: Condvar::new() }
+        Session { port, cwd, fixed: None, state, changed: AtomicBool::new(false) }
+    }
+
+    /// A session with the host behind `client`, never hosting the bridge itself.
+    #[cfg(test)]
+    pub fn with_client(client: Client, cwd: PathBuf) -> Session {
+        Session { fixed: Some(client), ..Session::new(hangar_server::BRIDGE_PORT, cwd) }
+    }
+
+    fn connect(&self, info: &ClientInfo) -> Result<Live, String> {
+        match &self.fixed {
+            Some(client) => {
+                let register = Register { client: info.clone(), cwd: self.cwd.clone(), pid: std::process::id() };
+                let registered = client.call(None, &register).map_err(|error| error.to_string())?;
+                Ok(Live { client: client.clone(), registered, hosted: None })
+            }
+            None => connect(self.port, &self.cwd, info),
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records the MCP client and registers. Failure is kept for the instructions; tools retry.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// Records the MCP client and connects. Failure is kept for the instructions; tools retry.
     pub fn initialize(&self, info: ClientInfo) {
         self.state().info = info;
-        let _ = self.id();
+        let _ = self.live();
     }
 
-    fn register(&self, state: &State) -> Result<Registered, String> {
-        let call = Register { client: state.info.clone(), cwd: self.cwd.clone(), pid: std::process::id() };
-        self.client.call(None, &call).map_err(|error| error.to_string())
-    }
-
-    /// The session's id, registering first if needed.
-    pub fn id(&self) -> Result<SessionId, String> {
+    /// The host to call, the session's id with it, and its kind; connecting first if needed.
+    fn live(&self) -> Result<Found, String> {
         let mut state = self.state();
         match &state.phase {
-            Phase::Live(live) => return Ok(live.registered.session),
+            Phase::Live(live) => return Ok(live.found()),
             Phase::Ended => return Err("This session has ended.".into()),
             Phase::New(_) => {}
         }
-        match self.register(&state) {
-            Ok(registered) => {
-                let id = registered.session;
-                let outside = registered.studio_mcp.clone().map_or(Outside::None, Outside::Named);
-                state.phase = Phase::Live(Live { registered, outside });
-                Ok(id)
+        match self.connect(&state.info) {
+            Ok(live) => {
+                let found = live.found();
+                state.phase = Phase::Live(live);
+                Ok(found)
             }
             Err(message) => {
                 state.phase = Phase::New(Some(message.clone()));
@@ -100,34 +124,36 @@ impl Session {
         }
     }
 
-    /// Registers again after the host answered that it does not know session `stale`, keeping the
-    /// outside Studio MCP. Another call may have done it first; then that id is used.
-    fn reregister(&self, stale: SessionId) -> Result<SessionId, String> {
+    /// Connects again after the host answered that it does not know session `stale`, or went away.
+    /// Another call may have done it first; then that registration is used.
+    fn reconnect(&self, stale: SessionId) -> Result<Found, String> {
         let mut state = self.state();
-        match &state.phase {
-            Phase::Live(live) if live.registered.session != stale => return Ok(live.registered.session),
-            Phase::Live(_) => {}
+        let before = match &state.phase {
+            Phase::Live(live) if live.registered.session != stale => return Ok(live.found()),
+            Phase::Live(live) => live.registered.host,
             _ => return Err("This session has ended.".into()),
+        };
+        let live = self.connect(&state.info)?;
+        let found = live.found();
+        if found.2 != before {
+            self.changed.store(true, Ordering::Relaxed);
         }
-        let registered = self.register(&state)?;
-        let id = registered.session;
-        if let Phase::Live(live) = &mut state.phase {
-            live.registered = registered;
-        }
-        Ok(id)
+        state.phase = Phase::Live(live);
+        Ok(found)
     }
 
     /// Calls the host for this session. A host that restarted no longer knows it: register again
-    /// and call once more, which is safe since the host ran nothing for the unknown session.
+    /// and call once more, which is safe since the host ran nothing for the unknown session. A
+    /// host other than the app that went away is looked for again the same way.
     pub fn call<C: Call>(&self, call: &C) -> Result<C::Reply, String> {
-        let id = self.id()?;
-        match self.client.call(Some(id), call) {
-            Err(ClientError::Refused(error)) if error.status == ControlError::UNKNOWN_SESSION => {
-                let id = self.reregister(id)?;
-                self.client.call(Some(id), call).map_err(|error| error.to_string())
-            }
-            reply => reply.map_err(|error| error.to_string()),
+        let (client, id, host) = self.live()?;
+        match client.call(Some(id), call) {
+            Err(ClientError::Refused(error)) if error.status == ControlError::UNKNOWN_SESSION => {}
+            Err(ClientError::NotRunning) if host != HostKind::App => {}
+            reply => return reply.map_err(|error| error.to_string()),
         }
+        let (client, id, _) = self.reconnect(id)?;
+        client.call(Some(id), call).map_err(|error| error.to_string())
     }
 
     /// What the host told us at registration, while live.
@@ -138,7 +164,17 @@ impl Session {
         }
     }
 
-    /// Why registering failed, while not registered.
+    /// The kind of host the session has; the app's until it has one, as that offers every tool.
+    pub fn host(&self) -> HostKind {
+        self.registered().map_or(HostKind::App, |registered| registered.host)
+    }
+
+    /// Whether this process hosts the bridge itself.
+    pub fn hosting(&self) -> bool {
+        matches!(&self.state().phase, Phase::Live(Live { hosted: Some(_), .. }))
+    }
+
+    /// Why connecting failed, while not connected.
     pub fn error(&self) -> Option<String> {
         match &self.state().phase {
             Phase::New(error) => error.clone(),
@@ -146,78 +182,107 @@ impl Session {
         }
     }
 
-    /// The outside Studio MCP to start, handed out once: its caller runs `start_outside` with it.
-    pub fn take_outside(&self) -> Option<StudioMcp> {
-        let mut state = self.state();
-        let Phase::Live(live) = &mut state.phase else { return None };
-        let Outside::Named(mcp) = &live.outside else { return None };
-        let mcp = mcp.clone();
-        live.outside = Outside::Starting;
-        Some(mcp)
+    /// Whether the tool list changed since this was last asked.
+    pub fn take_changed(&self) -> bool {
+        self.changed.swap(false, Ordering::Relaxed)
     }
 
-    /// Starts the outside Studio MCP. Answers whether its tools are now offered; a session that
-    /// ended meanwhile stops it again.
-    pub fn start_outside(&self, mcp: &StudioMcp) -> bool {
-        let started = (self.spawn)(mcp)
-            .inspect_err(|error| {
-                // MCP clients keep stderr in their logs.
-                eprintln!("Could not start the outside Studio MCP {}: {error}", mcp.name);
-            })
-            .ok();
-        let mut state = self.state();
-        let ready = match &mut state.phase {
-            Phase::Live(live) => {
-                live.outside = started.map_or(Outside::Failed, |proxy| Outside::Ready(Arc::new(proxy)));
-                matches!(live.outside, Outside::Ready(_))
-            }
-            _ => false,
-        };
-        self.started.notify_all();
-        ready
-    }
-
-    /// Whether the game takes its Studio tools from an outside MCP, started or not.
-    pub fn outside_studio(&self) -> bool {
-        self.registered().is_some_and(|r| r.studio_mcp.is_some())
-    }
-
-    /// The outside Studio MCP once started, without waiting.
-    pub fn proxy(&self) -> Option<Arc<Proxy>> {
-        match &self.state().phase {
-            Phase::Live(Live { outside: Outside::Ready(proxy), .. }) => Some(proxy.clone()),
-            _ => None,
-        }
-    }
-
-    /// The outside Studio MCP, waiting while it starts, for a tool call that may be one of its.
-    pub fn proxy_for_call(&self) -> Option<Arc<Proxy>> {
-        let mut state = self.state();
-        loop {
-            match &state.phase {
-                Phase::Live(Live { outside: Outside::Starting, .. }) => {
-                    state = self.started.wait(state).unwrap_or_else(PoisonError::into_inner);
-                }
-                Phase::Live(Live { outside: Outside::Ready(proxy), .. }) => return Some(proxy.clone()),
-                _ => return None,
-            }
-        }
-    }
-
-    /// Reports a call to the outside Studio MCP, then forwards it unless the host refused.
-    pub fn forward(&self, proxy: &Proxy, tool: &str, arguments: Value) -> Result<Value, String> {
-        self.call(&ProxyCall { tool: tool.into(), arguments: arguments.clone() })?;
-        proxy.call(tool, arguments)
-    }
-
-    /// Ends the session once and stops the outside Studio MCP. Nothing to end before registering.
+    /// Ends the session once. The app hears of it; other hosts keep nothing per session. A bridge
+    /// this process hosts closes with it.
     pub fn end(&self, reason: EndReason, summary: Option<String>) -> Result<(), String> {
         let mut state = self.state();
         let Phase::Live(live) = std::mem::replace(&mut state.phase, Phase::Ended) else {
             return Ok(());
         };
-        self.started.notify_all();
+        if live.registered.host != HostKind::App {
+            return Ok(());
+        }
         let call = EndSession { reason, summary };
-        self.client.call(Some(live.registered.session), &call).map_err(|error| error.to_string())
+        live.client.call(Some(live.registered.session), &call).map_err(|error| error.to_string())
+    }
+}
+
+/// Finds the bridge port's owner, or hosts the bridge, and registers (see the module docs).
+fn connect(port: u16, cwd: &Path, info: &ClientInfo) -> Result<Live, String> {
+    let register = Register { client: info.clone(), cwd: cwd.to_path_buf(), pid: std::process::id() };
+    if let Some(client) = Client::for_bridge(port) {
+        match client.call(None, &register) {
+            Ok(registered) => return Ok(Live { client, registered, hosted: None }),
+            Err(ClientError::NotRunning) => {} // a control file left by a host that crashed
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let data = hangar_core::data_dir().ok_or("No data folder found; set HANGAR_DATA_DIR")?;
+    if data.join("account.json").is_file() {
+        let client = Client::locate();
+        let registered = client.call(None, &register).map_err(|error| error.to_string())?;
+        return Ok(Live { client, registered, hosted: None });
+    }
+    let hosted = Hosted::start(port, cwd, data)?;
+    let client = Client::for_bridge(port).ok_or("The bridge this process hosts has no control file")?;
+    let registered = client.call(None, &register).map_err(|error| error.to_string())?;
+    Ok(Live { client, registered, hosted: Some(hosted) })
+}
+
+/// The bridge port served by this process: a Hangar Sync server whose one target is the working
+/// directory without a project (Studio tools only), answered over the control API by `Attach`.
+struct Hosted {
+    server: Arc<Server>,
+    control: Option<ControlServer>,
+}
+
+/// Every Studio that connects belongs to the one target.
+struct McpHost {
+    target: TargetId,
+}
+
+impl Host for McpHost {
+    fn name(&self) -> String {
+        format!("Hangar MCP {}", env!("CARGO_PKG_VERSION"))
+    }
+
+    fn emit(&self, _: Event) {}
+
+    fn route(&self, _: u64, _: &Poll, _: Option<Connection>) -> Route {
+        Route { target: Some(self.target.clone()), ..Route::default() }
+    }
+
+    fn route_output(&self, _: &OutputBatch, _: Option<Connection>) -> Option<TargetId> {
+        Some(self.target.clone())
+    }
+}
+
+impl Hosted {
+    fn start(port: u16, cwd: &Path, data: PathBuf) -> Result<Hosted, String> {
+        let name = cwd.file_name().map_or_else(|| "Studio".into(), |name| name.to_string_lossy().into_owned());
+        let target = TargetId::place(&name);
+        let server = Server::new(data, McpHost { target: target.clone() });
+        server.listen(port).map_err(|error| {
+            format!("Port {port} is taken by another program ({error}). Give Hangar MCP another with --port.")
+        })?;
+        server.add_target(&target, cwd, None);
+        let attach = Arc::new(Attach::new(Arc::clone(&server), target));
+        let control = ControlServer::start_for_bridge(attach, port)
+            .map_err(|error| format!("Could not start the control API: {error}"))?;
+        // Forgets Studios that went quiet, as hangar-sync serve does; sleeps until one is due or
+        // something changes. A Hosted lives as long as the process.
+        let pruning = Arc::clone(&server);
+        std::thread::spawn(move || {
+            loop {
+                let next = pruning.prune();
+                pruning.wait_change(next);
+            }
+        });
+        Ok(Hosted { server, control: Some(control) })
+    }
+}
+
+impl Drop for Hosted {
+    /// Removes the control file, so no one finds a bridge that is gone, and frees the port.
+    fn drop(&mut self) {
+        if let Some(control) = self.control.take() {
+            control.close();
+        }
+        self.server.shutdown();
     }
 }

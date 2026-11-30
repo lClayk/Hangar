@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
     Account, Action, AgentId, BridgeStatus, Command, Decision, Env, Key, LaneStudio, Level, OpenStudio, Rule, Settings,
-    Snapshot, Status, Studio, StudioTools, SyncState, Workspace, WorkspaceId, after_removal,
+    Snapshot, Status, Studio, SyncState, Workspace, WorkspaceId, after_removal,
 };
 
 use crate::forms::{Field, Overlay, SkillEditor};
@@ -806,11 +806,6 @@ impl Hangar {
                     chevron.with_transformation(Transformation::rotate(radians(to))).into_any_element()
                 }
             })
-    }
-
-    pub fn set_studio_tools(&mut self, tools: StudioTools, cx: &mut Context<Self>) {
-        self.run(Command::SetStudioTools { workspace: self.workspace_id(), tools });
-        cx.notify();
     }
 
     /// Changes settings, saves them for the next launch, and tells the host, which acts on some

@@ -38,6 +38,7 @@ impl std::error::Error for ClientError {}
 
 /// Calls the host recorded in a control.json. It is read on every call, so a host that restarted
 /// on a new port is found again.
+#[derive(Clone)]
 pub struct Client {
     path: Option<PathBuf>,
 }

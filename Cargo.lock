@@ -3102,6 +3102,9 @@ name = "hangar-mcp"
 version = "0.1.0"
 dependencies = [
  "hangar-control",
+ "hangar-core",
+ "hangar-server",
+ "hangar-sync",
  "serde",
  "serde_json",
  "tempfile",
@@ -3117,7 +3120,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "ureq",
  "windows 0.62.2",
  "windows-core 0.62.2",
 ]

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-pub use hangar_core::{Divergence, DivergenceKind, Keep};
+pub use hangar_core::{Divergence, DivergenceKind, Keep, StudioWrite};
 use hangar_core::{OpenStudio, Selected, StudioSync, SyncState, SyncStatus};
 use hangar_sync::{Change, FileAction, FileError, ImportRoot, Patch, Tree, Watcher, WriteBack};
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,9 @@ pub const PLAYTEST_BRIDGE: u32 = 6;
 /// The first bridge version with the connect widget: after a hydrate that finds Studio and the
 /// files apart, its Studio waits for the user to pick a side before anything syncs.
 pub const CHOOSE_BRIDGE: u32 = 7;
+/// The first bridge version with Hangar MCP's Studio tools (Tools.luau), and whose Luau sends its
+/// edits back before answering, so a reply can say which files they wrote.
+pub const TOOLS_BRIDGE: u32 = 8;
 /// How long an export or a render may take in Studio.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -120,17 +123,6 @@ pub struct Status {
     pub playtest_sync: bool,
     /// The bridge of its Edit-mode Studio that syncs (not locked out in Team Create), if one reports.
     pub edit_bridge: Option<u64>,
-}
-
-/// What the server wrote for one batch of edits made in a Studio.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct StudioWrite {
-    /// One line per file, relative to the target's folder: "wrote src/shared/Util.luau",
-    /// "created src/shared/Ui/Hud.client.luau", "deleted ...", "moved a to b".
-    pub files: Vec<String>,
-    /// Changes not written, with why: "Workspace/Baseplate: it is declared in
-    /// default.project.json; change it there".
-    pub skipped: Vec<String>,
 }
 
 /// One line of a target's sync log, numbered within the target.
@@ -410,6 +402,8 @@ struct State {
     closing: bool,
     /// What a bridge last posted to /upload (an export, a render), until taken.
     uploads: HashMap<u64, Value>,
+    /// What two-way sync wrote for the edits of a command running in a bridge's Studio.
+    writes: HashMap<u64, StudioWrite>,
 }
 
 impl State {
@@ -785,13 +779,6 @@ impl Server {
     /// The target's recent sync log, oldest first.
     pub fn logs(&self, id: &TargetId) -> Vec<LogLine> {
         self.lock().targets.get(id).map(|t| t.logs.iter().cloned().collect()).unwrap_or_default()
-    }
-
-    /// The file a synced instance comes from, by its Hangar id, while the target syncs.
-    pub fn owner(&self, id: &TargetId, instance: &str) -> Result<Option<PathBuf>, String> {
-        let sync = self.lock().target(id)?.hangar.clone();
-        let sync = sync.ok_or_else(|| format!("{id} does not sync with Hangar right now"))?;
-        Ok(sync.tree().owner(instance).map(Path::to_path_buf))
     }
 
     // ------------------------------------------------------------- sync
@@ -1217,7 +1204,15 @@ impl Server {
             .into_iter()
             .chain(skipped.iter().map(|line| format!("Not written: {line}")))
             .collect();
-        let mut write = Some(StudioWrite { files, skipped });
+        let write = StudioWrite { files, skipped };
+        // A command collecting what its edits wrote (see `run_writing`).
+        if let Some(bridge) = origin
+            && let Some(collected) = self.lock().writes.get_mut(&bridge)
+        {
+            collected.files.extend(write.files.iter().cloned());
+            collected.skipped.extend(write.skipped.iter().cloned());
+        }
+        let mut write = Some(write);
         for line in &lines {
             self.log_with(id, line, write.take());
         }
@@ -1400,18 +1395,72 @@ impl Server {
 
     /// Run Luau in the target's Studio with plugin permissions: in Edit mode, once every file change
     /// has synced (see `sync_barrier`), or in a running playtest's server. Answers {"success",
-    /// "returnValue", "output"}: what it returned and printed.
+    /// "returnValue", "output"}: what it returned and printed, and `wrote` (a `StudioWrite`) when
+    /// two-way sync wrote files for its edits.
     pub fn run_luau(&self, id: &TargetId, code: &str, context: Context) -> Result<Value, String> {
-        let args = json!({ "code": code });
-        match context {
-            Context::Edit => {
-                self.edit_bridge(id)?;
-                self.sync_barrier(id, SYNC_TIMEOUT)?;
-                self.command(id, "luau", args, LUAU_TIMEOUT)
-            }
-            Context::Server => self.link.run(self.server_bridge(id)?, "luau", args, LUAU_TIMEOUT),
-            Context::Client => Err("Luau runs in Edit mode or in a playtest's server, not in a client".into()),
+        let bridge = self.bridge_for(id, context, 0, "Luau")?;
+        let (reply, wrote) = self.run_writing(bridge, "luau", json!({ "code": code }), LUAU_TIMEOUT);
+        let mut reply = reply?;
+        if let (Some(wrote), Some(object)) = (wrote, reply.as_object_mut()) {
+            object.insert("wrote".into(), json!(wrote));
         }
+        Ok(reply)
+    }
+
+    /// Run one of Hangar MCP's Studio tools (Tools.luau, bridge 8) in the target's Studio, as
+    /// `run_luau` runs Luau: `tool` names it, `args` are its arguments. Answers its result, with
+    /// each synced instance's `id` swapped for the file it comes from, and what two-way sync wrote
+    /// for its edits.
+    pub fn studio(
+        &self,
+        id: &TargetId,
+        tool: &str,
+        args: Value,
+        context: Context,
+    ) -> Result<(Value, Option<StudioWrite>), String> {
+        let bridge = self.bridge_for(id, context, TOOLS_BRIDGE, "This Studio tool")?;
+        let mut args = match args {
+            Value::Object(args) => args,
+            Value::Null => Map::new(),
+            _ => return Err("A Studio tool's arguments are an object".into()),
+        };
+        args.insert("tool".into(), Value::String(tool.into()));
+        let (reply, wrote) = self.run_writing(bridge, "tool", Value::Object(args), LUAU_TIMEOUT);
+        let mut reply = reply?;
+        let sync = self.lock().targets.get(id).and_then(|t| t.hangar.clone());
+        files_for_ids(&mut reply, sync.as_ref().map(|sync| sync.tree()).as_deref());
+        Ok((reply, wrote))
+    }
+
+    /// The bridge Luau and Studio tools run on: the target's Edit Studio, once every file change has
+    /// synced, or the server of the playtest running in it. Fails at once when that bridge is older
+    /// than `version`, which `what` needs.
+    fn bridge_for(&self, id: &TargetId, context: Context, version: u32, what: &str) -> Result<u64, String> {
+        let bridge = match context {
+            Context::Edit => self.edit_bridge(id)?,
+            Context::Server => self.server_bridge(id)?,
+            Context::Client => return Err("This runs in Edit mode or in a playtest's server, not in a client".into()),
+        };
+        self.require(bridge, version, what)?;
+        if context == Context::Edit {
+            self.sync_barrier(id, SYNC_TIMEOUT)?;
+        }
+        Ok(bridge)
+    }
+
+    /// Run a command on `bridge`, with what two-way sync wrote for the edits it made. A bridge 8
+    /// sends its edits before it answers.
+    fn run_writing(
+        &self,
+        bridge: u64,
+        action: &str,
+        args: Value,
+        timeout: Duration,
+    ) -> (Result<Value, String>, Option<StudioWrite>) {
+        self.lock().writes.insert(bridge, StudioWrite::default());
+        let reply = self.link.run(bridge, action, args, timeout);
+        let wrote = self.lock().writes.remove(&bridge).filter(|w| !w.files.is_empty() || !w.skipped.is_empty());
+        (reply, wrote)
     }
 
     /// Start a playtest in the target's Studio once every file change has synced. Returns once its
@@ -1478,8 +1527,8 @@ impl Server {
         let b = state.bridges.get(&bridge).ok_or("That Studio's Hangar bridge is gone")?;
         match b.status.bridge.unwrap_or(0) {
             loaded if loaded < version => Err(format!(
-                "{what} needs Hangar bridge {version}; this Studio runs {loaded}. Update the bridge, then reopen the \
-                 Studio."
+                "{what} needs Hangar bridge {version}; this Studio runs {loaded}. Update the Hangar plugin (Settings > \
+                 Agents in Hangar, or plugin install with hangar-sync or HangarMCP), then restart that Studio."
             )),
             _ => Ok(()),
         }
@@ -1880,6 +1929,23 @@ fn divergences(tree: &Tree, folder: &Path, bridge: u64, diverged: &Diverged) -> 
 }
 
 /// A file error as the host and agents show it: its path inside the target's folder.
+/// Swap each `hangarId` in a Studio tool's result for `file`, the file that synced instance comes
+/// from (nothing while the target does not sync).
+fn files_for_ids(value: &mut Value, tree: Option<&Tree>) {
+    match value {
+        Value::Object(object) => {
+            if let Some(Value::String(id)) = object.remove("hangarId")
+                && let Some(file) = tree.and_then(|tree| tree.owner(&id))
+            {
+                object.insert("file".into(), Value::String(file.to_string_lossy().into_owned()));
+            }
+            object.values_mut().for_each(|value| files_for_ids(value, tree));
+        }
+        Value::Array(items) => items.iter_mut().for_each(|value| files_for_ids(value, tree)),
+        _ => {}
+    }
+}
+
 fn file_error(folder: &Path, path: &Path, message: &str) -> String {
     format!("{}: {message}", relative_to(folder, path))
 }

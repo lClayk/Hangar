@@ -7,8 +7,7 @@ use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path, PathBuf};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Command, Divergence, DivergenceKind, Keep, LaneStudio, Place, PlaceFlag, Studio, StudioTools, SyncMode, SyncState,
-    SyncStatus,
+    Command, Divergence, DivergenceKind, Keep, LaneStudio, Place, PlaceFlag, Studio, SyncMode, SyncState, SyncStatus,
 };
 
 use crate::forms::Confirm;
@@ -111,7 +110,6 @@ pub fn render(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                 ),
             )
         };
-    list = list.child(h2("Studio tools for agents")).child(tools(view, cx));
     page(top, body("places").child(list))
 }
 
@@ -509,24 +507,6 @@ fn place_ids(place: &Place) -> String {
         .into_iter()
         .filter_map(|env| Some(format!("{} {}", env.label().to_lowercase(), place.ids.get(env)?)));
     ids.collect::<Vec<_>>().join(" · ")
-}
-
-/// Which MCP gives agents their Studio tools.
-fn tools(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
-    let current = view.workspace().studio_tools;
-    list_card(StudioTools::ALL.into_iter().enumerate().map(|(index, tools)| {
-        let note = match tools {
-            StudioTools::Hangar => "Built in. Grows to cover every Studio job.",
-            StudioTools::StudioMcp => "Studio's built-in MCP, for jobs Hangar doesn't cover yet.",
-            StudioTools::Community => "The community Studio MCP.",
-        };
-        link_row(eid("tools", index))
-            .on_click(cx.listener(move |this, _, _, cx| this.set_studio_tools(tools, cx)))
-            .child(radio(current == tools))
-            .child(row_title(tools.label()))
-            .child(meta(note))
-            .into_any_element()
-    }))
 }
 
 /// The sync diagnostics sheet: each Studio's applied revision against the target's, every file

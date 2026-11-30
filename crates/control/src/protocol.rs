@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub use hangar_core::{
-    Action, Diagnostic, Divergence, DivergenceKind, Env, Keep, Level, OpenStudio, PlaceIds, Selected, Studio, SyncMode,
+    Action, Divergence, DivergenceKind, Env, Keep, Level, OpenStudio, PlaceIds, Studio, StudioWrite, SyncMode,
     SyncState,
 };
 use serde::de::DeserializeOwned;
@@ -65,19 +65,23 @@ pub struct Registered {
     pub tasks: Vec<QueuedTask>,
     /// The skills index before a task picks a role: the general skills.
     pub skills: Vec<SkillSummary>,
-    /// Set when the game takes its Studio tools from an outside MCP instead of Hangar's.
+    /// What kind of host answered, so an agent tool offers only the calls it serves.
     #[serde(default)]
-    pub studio_mcp: Option<StudioMcp>,
+    pub host: HostKind,
 }
 
-/// An outside Studio MCP, run by HangarMCP as a child process and offered with a prefix.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct StudioMcp {
-    /// A short name such as "robloxstudio"; its tools are offered as `<name>_<tool>`.
-    pub name: String,
-    /// The executable, with its extension (a `.cmd` needs it on Windows).
-    pub program: String,
-    pub args: Vec<String>,
+/// The kinds of host that answer the control API.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostKind {
+    /// The Hangar app: every call.
+    #[default]
+    App,
+    /// hangar-sync serve (Attach with a project): Studio and sync calls.
+    Sync,
+    /// A bridge hosted without a project (Attach, as Hangar MCP hosts it): Studio calls, and sync
+    /// status and import.
+    Studio,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -293,6 +297,68 @@ pub struct LuauResult {
     pub value: Value,
     /// Output printed while it ran.
     pub output: Vec<OutputLine>,
+    /// What two-way sync wrote to files for the edits it made in Studio.
+    #[serde(default)]
+    pub wrote: Option<StudioWrite>,
+}
+
+/// Runs one of the bridge's Studio tools (bridge 8, `Tools.luau`) in the session's Studio, in Edit
+/// mode after the sync barrier as Luau runs, or in a playtest's server. `args` are the tool's own,
+/// as `Tools.luau` reads them; instances are named by their path ("Workspace/Map/Door").
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct StudioCall {
+    pub tool: StudioTool,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub context: LuauContext,
+}
+
+/// The bridge's Studio tools.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudioTool {
+    Tree,
+    Search,
+    Inspect,
+    Source,
+    Selection,
+    Set,
+    Create,
+    Delete,
+    Clone,
+    Move,
+    Insert,
+    Write,
+}
+
+impl StudioTool {
+    /// Its name on the wire, as activity shows it.
+    pub fn name(self) -> &'static str {
+        match self {
+            StudioTool::Tree => "tree",
+            StudioTool::Search => "search",
+            StudioTool::Inspect => "inspect",
+            StudioTool::Source => "source",
+            StudioTool::Selection => "selection",
+            StudioTool::Set => "set",
+            StudioTool::Create => "create",
+            StudioTool::Delete => "delete",
+            StudioTool::Clone => "clone",
+            StudioTool::Move => "move",
+            StudioTool::Insert => "insert",
+            StudioTool::Write => "write",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct StudioReply {
+    /// The tool's result; a synced instance carries `file`, the file it comes from.
+    pub result: Value,
+    /// What two-way sync wrote to files for the edits it made.
+    #[serde(default)]
+    pub wrote: Option<StudioWrite>,
 }
 
 /// Starts or stops a playtest in the session's Studio.
@@ -381,13 +447,12 @@ pub struct Lane {
 
 /// Hangar sync for the session. `status`: its lane and the game's syncing places, and the Studios
 /// `import` can read. `build`: a place file of `place` (default: the lane's place) from the
-/// session's working copy, written to `path` inside it. `owner`: the file an instance in the lane's
-/// Studio comes from, by its Hangar id. `resolve`: settle the lane's divergences (`keys`, none for
-/// all) for the files or for Studio. `select`: select in the lane's Studio what the file at `path`
-/// makes. `selection`: what is selected there, with the files behind it. `import`: a new project
-/// at `path` (an empty folder inside the working directory) from the place open in the Studio
-/// `studio` (a bridge id from `status`). `barrier`: wait (10 s at most) until every Studio of the
-/// lane has applied the latest file change; replies with that revision.
+/// session's working copy, written to `path` inside it. `resolve`: settle the lane's divergences
+/// (`keys`, none for all) for the files or for Studio. `select`: select in the lane's Studio what
+/// the file at `path` makes. `import`: a new project at `path` (an empty folder inside the working
+/// directory) from the place open in the Studio `studio` (a bridge id from `status`). `barrier`:
+/// wait (10 s at most) until every Studio of the lane has applied the latest file change; replies
+/// with that revision.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum SyncCall {
@@ -397,9 +462,6 @@ pub enum SyncCall {
         #[serde(default)]
         place: Option<String>,
     },
-    Owner {
-        id: String,
-    },
     Resolve {
         #[serde(default)]
         keys: Vec<String>,
@@ -408,7 +470,6 @@ pub enum SyncCall {
     Select {
         path: PathBuf,
     },
-    Selection,
     Import {
         studio: u64,
         path: PathBuf,
@@ -437,9 +498,6 @@ pub enum SyncReply {
     Selected {
         selected: Vec<String>,
     },
-    Selection {
-        selection: Vec<Selected>,
-    },
     Imported {
         imported: PathBuf,
         /// Files and folders written, the project file among them.
@@ -450,10 +508,6 @@ pub enum SyncReply {
     Synced {
         synced: u64,
     },
-    /// Last: an untagged reply whose only field may be missing matches anything.
-    Owner {
-        file: Option<PathBuf>,
-    },
 }
 
 /// One place's or lane's sync.
@@ -461,6 +515,9 @@ pub enum SyncReply {
 pub struct TargetSync {
     /// "Lobby", or "Lobby lane 2".
     pub target: String,
+    /// The project folder it syncs from.
+    #[serde(default)]
+    pub folder: PathBuf,
     pub mode: SyncMode,
     pub state: SyncState,
     /// A tool server's port.
@@ -495,25 +552,6 @@ pub struct TargetSync {
     /// Team Create: the user whose Studio syncs this place instead.
     #[serde(default)]
     pub locked_by: Option<String>,
-}
-
-/// Type checks the session's lane with luau-lsp: `files` relative to the lane's folder, none for
-/// all of it.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct Check {
-    #[serde(default)]
-    pub files: Vec<PathBuf>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct Checked {
-    /// The first few hundred, file paths relative to the lane's folder.
-    pub diagnostics: Vec<Diagnostic>,
-    /// How many there were in all.
-    pub total: usize,
-    /// What the check ran without, when something was missing.
-    #[serde(default)]
-    pub note: Option<String>,
 }
 
 /// A PNG of the session's lane's Studio viewport: framed on the part or model at `instance` (its
@@ -572,15 +610,6 @@ pub struct Skill {
     /// Whether the last update check found a newer version there; None when never checked.
     #[serde(default)]
     pub update: Option<bool>,
-}
-
-/// Reports a call HangarMCP is about to forward to the outside Studio MCP, so it shows in
-/// Activity. Refusing it (an ended session) stops the call.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-pub struct ProxyCall {
-    /// The outside MCP's own tool name, without the prefix.
-    pub tool: String,
-    pub arguments: Value,
 }
 
 /// Ends the session: its tools are revoked and its Studio and lane closed.
@@ -667,6 +696,7 @@ calls! {
     /// Applies the game's rule: runs an allowed action and answers `Done`, or `Denied`, or `Pending`.
     ActionRequest => request -> ActionReply, CLOUD_TIMEOUT;
     RunLuau => run_luau -> LuauResult, 90;
+    StudioCall => studio -> StudioReply, 90;
     Playtest => playtest -> PlaytestStatus, 90;
     ReadOutput => output -> Output, 15;
     ListPlaces => places -> Vec<PlaceInfo>, 15;
@@ -674,11 +704,9 @@ calls! {
     LaneCall => lane -> Option<Lane>, 180;
     /// Import and resolve may wait on Studio for a minute.
     SyncCall => sync -> SyncReply, 120;
-    Check => check -> Checked, 180;
     Render => render -> Rendered, 90;
     ListSkills => skills -> Vec<SkillSummary>, 15;
     GetSkill => skill -> Skill, 15;
-    ProxyCall => proxy_call -> (), 15;
     /// Ends the session; anything still waiting is denied. Ending an ended session is fine.
     EndSession => end -> (), 15;
 }
@@ -740,14 +768,11 @@ mod tests {
         );
         // Each sync reply comes back as itself.
         let open = OpenStudio { bridge: 7, place_id: 0, universe_id: 0, name: "Lobby.rbxl".into(), syncs: None };
-        let selected = Selected { instance: "Workspace/Door".into(), file: Some("src/Door.model.json".into()) };
         for reply in [
             SyncReply::Status { targets: Vec::new(), studios: vec![open] },
             SyncReply::Built { built: "C:/MyGame/out.rbxl".into() },
-            SyncReply::Owner { file: None },
             SyncReply::Resolved { resolved: "Resolved 2 in favor of Studio".into() },
             SyncReply::Selected { selected: vec!["Workspace/Door".into()] },
-            SyncReply::Selection { selection: vec![selected] },
             SyncReply::Imported { imported: "C:/MyGame/Lobby".into(), files: 3, skipped: vec!["x: y".into()] },
             SyncReply::Synced { synced: 7 },
         ] {
