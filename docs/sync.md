@@ -263,9 +263,9 @@ viewport with `CaptureService:CaptureScreenshot`, reads it with an `EditableImag
 
 The Hangar button in the Plugins tab opens the Hangar Sync widget. Not connected, it shows a port
 (remembered in the plugin's settings, 34881 by default, the app's) and Connect. Connected, it shows
-the project, the host (`Hangar` or `hangar-sync 0.1.0`), the port, and the sync state (`Synced at
-revision 12`, `Syncing to revision 12`, the Team Create holder, or Studio tools only), with
-Disconnect. It changes only when what it shows changes; nothing animates. A Studio the app opened
+the project, the host (`Hangar` or `hangar-sync 0.1.0`), the port, and the sync state (synced,
+syncing, the Team Create holder, or Studio tools only), with Disconnect (bridge 9 draws it in
+Studio's theme, see below). It changes only when what it shows changes; nothing animates. A Studio the app opened
 with a token still connects on its own; the bridge stays dormant everywhere else until Connect.
 
 Every poll answer now carries `host`, `project` (the host's label for the target), and while the
@@ -307,6 +307,32 @@ first required them.
 `Server::studio` needs bridge 8 and passes the barrier first, like `run_luau`; an older bridge gets
 "This Studio tool needs Hangar bridge 8; this Studio runs N. Update the Hangar plugin ...".
 
+## Bridge 9: batches and a themed widget
+
+- The widget (`Widget.luau`, a module beside `Sync` and `Tools`) draws in Studio's theme
+  (`settings().Studio.Theme`, repainted on `ThemeChanged`): a status dot (green synced or tools
+  only, amber connecting, syncing, a lost host or a choice, red a failed patch or a bad port, gray
+  not connected), the project, what the connection is doing, and the host, port and revision. The
+  first-connect choice names its counts ("2 changed · 1 only in Studio") above Use files and Keep
+  Studio. Hover and press shade buttons; nothing animates.
+- `batch` (`{ "ops": [{ "action": "set", ... }] }`) runs `set`, `create`, `delete`, `clone`, `move`
+  and `insert` in order in one ChangeHistory recording; a later op can name what an earlier one
+  made. When an op fails the recording is cancelled, so nothing changed, and the error names the op.
+  The result is `{ results: [...] }`, one per op. The bridge flushes its watcher once, so the
+  writeback of the whole batch lands in one `/changes` post.
+- `create` takes `children`, each a spec of the same shape (`class`, `name`, `properties`,
+  `attributes`, `tags`, `source`, `children`). The subtree is built, parented, then given its
+  properties, so a ref can name an instance inside it (`PrimaryPart`). It reaches the files as one
+  `added` change.
+- `set` and `move` take `paths` (the same change to each); `unset` lists attributes to remove, since
+  a JSON null does not survive into a Luau table (Hangar MCP turns `"Name": null` into it).
+- `inspect` without `properties` leaves out properties equal to a new instance's of the class
+  (`defaults` counts them); a class Studio cannot create shows them all. `tree` shows siblings with
+  the same name and class once with their `count`, not opened: a path names only the first anyway.
+
+`Server::studio` needs bridge 9 for `batch`, `children`, `unset`, and `paths` on set and move, since a
+bridge 8 would ignore them and answer as if it had made the whole change.
+
 ## Attach
 
 Whichever process owns a bridge port, the Hangar app or `hangar-sync serve`, answers the control API
@@ -333,7 +359,7 @@ Calls: `POST http://127.0.0.1:<port>/call` with `Authorization: Bearer <token>` 
 | `sync` | `import` (`studio`, `path`, `name`), `select` (`path`), `build` (`path`) | as in the app |
 | `studio` | `{ "tool": "tree" \| "set" \| ..., "args", "context" }` | `{ result, wrote }`, see Bridge 8 |
 | `playtest` | `{ "action": "start", "players": 1 }` or `{ "action": "stop" }` | `{ running, players }` |
-| `output` | `{ "after", "limit" }` | `{ lines: [{ seq, level, text }] }` |
+| `output` | `{ "after", "limit" }` | `{ lines: [{ seq, level, text }] }`; Hangar MCP's `studio_output` keeps `after` per session |
 | `render` | `{ "instance", "width" }` | `{ path, width, height }` |
 
 The app answers these for the session's lane and everything else it offers; `hangar-sync serve`
@@ -387,3 +413,6 @@ with no `windows` crate in its tree.
    with the first-connect choice (the files no longer silently lose on hydrate), and Attach.
 5. Hangar MCP: Studio tools in bridge 8 with their writes landing in files, one MCP binary for the
    app, `hangar-sync serve` or no host, luau-lsp check in the MCP.
+6. Smaller agent context: batches, subtrees and multi-path changes in bridge 9, non-default
+   inspect, collapsed trees, an Output cursor, one-call playtest runs, inline renders, shorter tool
+   schemas; the widget in Studio's theme.
