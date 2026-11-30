@@ -1,5 +1,5 @@
 //! Menus: the account menu, the agent menu (the agent page's More, and right-click on an agent),
-//! Activity's agent filter, and right-click menus anchored at the cursor. One is open at a time (`Hangar::menu`). Up and Down move its one highlight, which the
+//! Activity's agent filter, a place's menu, and right-click menus anchored at the cursor. One is open at a time (`Hangar::menu`). Up and Down move its one highlight, which the
 //! pointer moves too; Enter picks, Escape or a click outside closes.
 //!
 //! A new menu is a `MenuKind` (where it opens and how wide it is), its rows in `Hangar::menu_rows`
@@ -28,6 +28,8 @@ pub enum MenuKind {
     Key(usize),
     /// The Rules page's Presets.
     RulePresets,
+    /// What can be done with place `index`: its More, or right-click on its row.
+    Place(usize),
 }
 
 impl MenuKind {
@@ -36,7 +38,7 @@ impl MenuKind {
             MenuKind::Account => 250.,
             MenuKind::Agent(_) | MenuKind::RulePresets => 210.,
             MenuKind::ActivityAgent => 230.,
-            MenuKind::Key(_) => 190.,
+            MenuKind::Key(_) | MenuKind::Place(_) => 190.,
         }
     }
 }
@@ -72,6 +74,12 @@ pub enum MenuAction {
     RecheckKey(usize),
     RemoveKey(usize),
     RulePreset(RulePreset),
+    /// Starts or stops place `index`'s sync.
+    SyncPlace(usize, bool),
+    EditPlace(usize),
+    ImportPlace,
+    OpenPlaceFolder(usize),
+    RemovePlace(usize),
 }
 
 /// What leads a menu item.
@@ -227,6 +235,21 @@ impl Hangar {
                     action: MenuAction::RemoveKey(key),
                 },
             ],
+            MenuKind::Place(index) => {
+                let Some(place) = self.workspace().places.get(index) else { return Vec::new() };
+                let mut rows = Vec::new();
+                if place.mode != hangar_core::SyncMode::None {
+                    let on = place.sync.state != hangar_core::SyncState::Off;
+                    let (glyph, label) = if on { ("stop", "Stop sync") } else { ("play", "Start sync") };
+                    rows.push(item(Lead::Icon(glyph), label, MenuAction::SyncPlace(index, !on)));
+                }
+                rows.push(item(Lead::Icon("pencil"), "Edit", MenuAction::EditPlace(index)));
+                rows.push(item(Lead::Icon("arrow-down"), "Import place", MenuAction::ImportPlace));
+                rows.push(item(Lead::Icon("folder"), "Open folder", MenuAction::OpenPlaceFolder(index)));
+                rows.push(Row::Rule);
+                rows.push(danger("trash", "Remove", MenuAction::RemovePlace(index)));
+                rows
+            }
             MenuKind::RulePresets => RulePreset::ALL
                 .into_iter()
                 .map(|preset| item(Lead::Icon("shield"), preset.label(), MenuAction::RulePreset(preset)))
@@ -302,6 +325,11 @@ impl Hangar {
             MenuAction::EditKey(key) => self.open_key(Some(key), window, cx),
             MenuAction::RecheckKey(key) => self.recheck_key(key, cx),
             MenuAction::RemoveKey(key) => self.confirm(crate::forms::Confirm::RemoveKey(key), window, cx),
+            MenuAction::SyncPlace(place, on) => self.run(Command::Sync { workspace: self.workspace_id(), place, on }),
+            MenuAction::EditPlace(place) => self.open_place(Some(place), window, cx),
+            MenuAction::ImportPlace => self.open_import(window, cx),
+            MenuAction::OpenPlaceFolder(place) => self.open_place_folder(place, cx),
+            MenuAction::RemovePlace(place) => self.remove_place(place, window, cx),
             MenuAction::RulePreset(preset) => {
                 self.run(Command::SetRules { workspace: self.workspace_id(), preset });
                 self.toast(format!("Rules set to {}", preset.label().to_lowercase()), cx);

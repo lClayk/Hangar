@@ -1,5 +1,5 @@
 //! What floats over the window: forms that add or edit, a confirm before anything destructive,
-//! the command palette, a changed file's diff, and the shortcut cheat sheet. One overlay is open at a time (`Hangar::overlay`); Escape closes it,
+//! the command palette, a changed file's diff, a sync's diagnostics, and the shortcut cheat sheet. One overlay is open at a time (`Hangar::overlay`); Escape closes it,
 //! Enter submits and Tab moves between its fields and buttons (see `Hangar::on_key`), and a form's
 //! problem shows in its footer. The skill page's fields live here too, written to the skill's file
 //! a moment after the last edit.
@@ -10,11 +10,12 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{AgentId, Command, Env, Key, PlaceIds, Secret, SkillKind, SyncMode, after_removal, skills};
+use hangar_core::{AgentId, Command, Env, Key, PlaceIds, Secret, SkillKind, SyncMode, after_removal, discover, skills};
 
 use crate::agent::{DiffSheet, diff_sheet};
 use crate::hub::KeyCheck;
 use crate::ipc::ToHost;
+use crate::places::{SyncSheet, short_path, sync_sheet};
 use crate::theme::*;
 use crate::ui::*;
 use crate::view::{Hangar, Page, Section, SkillSave, eid};
@@ -28,6 +29,8 @@ pub enum Overlay {
     Confirm(Confirm),
     Palette(Palette),
     Diff(DiffSheet),
+    Sync(SyncSheet),
+    Import(ImportForm),
     Shortcuts,
 }
 
@@ -84,6 +87,17 @@ pub struct WorkspaceForm {
     live: Entity<InputState>,
     test: Entity<InputState>,
     folder: Option<PathBuf>,
+    /// A new game's place folders found in its folder, with what each suggests and whether the
+    /// user keeps it ticked to add.
+    found: Vec<(PathBuf, discover::Found, bool)>,
+}
+
+/// Makes a project in an empty folder from a place open in Studio, then adds it as a place.
+pub struct ImportForm {
+    /// The bridge id of the picked Studio (see `Snapshot::open`).
+    studio: Option<u64>,
+    name: Entity<InputState>,
+    folder: Option<PathBuf>,
 }
 
 /// What a picked folder is for.
@@ -91,6 +105,7 @@ pub struct WorkspaceForm {
 pub enum FolderFor {
     Place,
     WorkspaceForm,
+    Import,
     /// The current workspace's game folder, set straight from the Game page.
     Game,
 }
@@ -106,6 +121,8 @@ pub struct PlaceForm {
     /// The picked sync mode; a Custom one takes its command from `command` on submit.
     mode: SyncMode,
     command: Entity<InputState>,
+    /// The toolchain file the mode was suggested from, when the picked folder had one.
+    suggested: Option<&'static str>,
 }
 
 /// The sync modes a place can pick, in the order the form shows them.
@@ -265,7 +282,7 @@ fn days_until(at: SystemTime, now: SystemTime) -> String {
 
 impl Hangar {
     /// Opens `overlay` and focuses `focus` (its first field), or the window for a confirm.
-    fn show(&mut self, overlay: Overlay, focus: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show(&mut self, overlay: Overlay, focus: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = Some(overlay);
         self.overlay_seq += 1;
         self.form_error = None;
@@ -372,9 +389,19 @@ impl Hangar {
             live: input("Optional", live, window, cx),
             test: input("Optional", test, window, cx),
             folder: workspace.and_then(|w| w.folder.clone()),
+            found: Vec::new(),
         };
         let focus = form.name.focus_handle(cx);
         self.show(Overlay::Workspace(form), Some(focus), window, cx);
+    }
+
+    /// Opens Import place, with the Studio picked when only one is open.
+    pub fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let only = (self.open.len() == 1).then(|| &self.open[0]);
+        let name = only.map(|s| studio_name(&s.name)).unwrap_or_default();
+        let form = ImportForm { studio: only.map(|s| s.bridge), name: input("Lobby", name, window, cx), folder: None };
+        let focus = form.name.focus_handle(cx);
+        self.show(Overlay::Import(form), Some(focus), window, cx);
     }
 
     pub fn open_place(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -394,6 +421,7 @@ impl Hangar {
             folder,
             mode,
             command: input("tool serve {project} --port {port}", command, window, cx),
+            suggested: None,
         };
         let focus = if index.is_some() { &form.live } else { &form.name }.focus_handle(cx);
         self.show(Overlay::Place(form), Some(focus), window, cx);
@@ -437,7 +465,7 @@ impl Hangar {
         cx: &mut Context<Self>,
     ) {
         let Some(agent) = self.workspace().agents.get(index).map(|a| a.id) else { return };
-        let sheet = DiffSheet { agent, files, selected, request: 0, diff: None };
+        let sheet = DiffSheet { agent, files, selected, request: 0, diff: None, path: None };
         self.show(Overlay::Diff(sheet), None, window, cx);
         self.select_diff(selected, cx);
     }
@@ -448,18 +476,24 @@ impl Hangar {
         let (id, workspace) = (self.diff_seq, self.workspace_id());
         let Some(Overlay::Diff(sheet)) = &mut self.overlay else { return };
         let Some(file) = sheet.files.get(index).cloned() else { return };
-        (sheet.selected, sheet.request, sheet.diff) = (index, id, None);
+        (sheet.selected, sheet.request, sheet.diff, sheet.path) = (index, id, None, None);
         let agent = sheet.agent;
         self.link.send(&ToHost::Diff { id, workspace, agent, file });
         cx.notify();
     }
 
     /// The host's answer to diff request `id`; one for a file no longer shown is dropped.
-    pub fn diff_answer(&mut self, id: u64, result: Result<String, String>, cx: &mut Context<Self>) {
+    pub fn diff_answer(
+        &mut self,
+        id: u64,
+        result: Result<String, String>,
+        path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(Overlay::Diff(sheet)) = &mut self.overlay
             && sheet.request == id
         {
-            sheet.diff = Some(result);
+            (sheet.diff, sheet.path) = (Some(result), path);
             cx.notify();
         }
     }
@@ -526,9 +560,10 @@ impl Hangar {
                 [&form.name, &form.live, &form.test, &form.command].into_iter().map(|f| f.focus_handle(cx)).collect()
             }
             Some(Overlay::Task(form)) => vec![form.title.focus_handle(cx), form.goal.focus_handle(cx)],
+            Some(Overlay::Import(form)) => vec![form.name.focus_handle(cx)],
             Some(Overlay::Rename { title, .. }) => vec![title.focus_handle(cx)],
             Some(Overlay::Palette(palette)) => vec![palette.query.focus_handle(cx)],
-            Some(Overlay::Confirm(_) | Overlay::Diff(_) | Overlay::Shortcuts) | None => Vec::new(),
+            Some(Overlay::Confirm(_) | Overlay::Diff(_) | Overlay::Sync(_) | Overlay::Shortcuts) | None => Vec::new(),
         };
         focused != self.focus && !fields.contains(&focused)
     }
@@ -587,6 +622,21 @@ impl Hangar {
                     _ => {
                         self.run(Command::SaveWorkspace { workspace: None, name, live, test, folder });
                         self.switch_workspace(self.account.workspaces.len() - 1, cx);
+                        // The place folders the user kept ticked, named by their project files.
+                        let workspace = self.workspace_id();
+                        for (folder, found, on) in &form.found {
+                            let name = found
+                                .name
+                                .clone()
+                                .or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned()));
+                            let Some(name) = name.filter(|_| *on) else { continue };
+                            if self.workspace().places.iter().any(|p| p.name == name) {
+                                continue;
+                            }
+                            let mode = found.mode.clone().map(|(mode, _)| mode).unwrap_or_default();
+                            let (ids, folder) = (PlaceIds::default(), folder.clone());
+                            self.run(Command::AddPlace { workspace, name, ids, folder, mode });
+                        }
                         self.toast("Game created", cx);
                     }
                 }
@@ -659,7 +709,23 @@ impl Hangar {
                 Ok(())
             }
             // `submit` handles the palette before it gets here; the rest only close.
-            Overlay::Palette(_) | Overlay::Diff(_) | Overlay::Shortcuts => Ok(()),
+            Overlay::Import(form) => {
+                let Some(studio) = form.studio.filter(|id| self.open.iter().any(|s| s.bridge == *id)) else {
+                    return Err("Pick the Studio to import from.");
+                };
+                let name = text(&form.name, cx);
+                if name.is_empty() {
+                    return Err("Give the place a name.");
+                }
+                if self.workspace().places.iter().any(|p| p.name == name) {
+                    return Err("A place with this name exists.");
+                }
+                let Some(folder) = form.folder.clone() else { return Err("Pick an empty folder for the project.") };
+                self.run(Command::ImportPlace { workspace: self.workspace_id(), studio, name, folder });
+                self.toast("Importing the place", cx);
+                Ok(())
+            }
+            Overlay::Palette(_) | Overlay::Diff(_) | Overlay::Sync(_) | Overlay::Shortcuts => Ok(()),
         }
     }
 
@@ -818,7 +884,6 @@ impl Hangar {
             ("Keys", "key", Page::Keys),
             ("Game", "gamepad", Page::Game),
             ("Places", "cube", Page::Places),
-            ("Studio", "window", Page::Studio),
             ("Rules", "shield", Page::Rules),
             ("Skills", "book", Page::Skills),
         ];
@@ -1151,7 +1216,8 @@ impl Hangar {
                     .child(labeled(
                         "Game folder",
                         folder_row(form.folder.as_ref(), FolderFor::WorkspaceForm, "None picked", cx),
-                    ));
+                    ))
+                    .when(!form.found.is_empty(), |body| body.child(labeled("Places found", found_places(form, cx))));
                 self.dialog(title, body, submit, Pill::Primary, cx)
             }
             Overlay::Place(form) => {
@@ -1189,7 +1255,12 @@ impl Hangar {
                         "Project folder",
                         folder_row(form.folder.as_ref(), FolderFor::Place, "None picked", cx),
                     ))
-                    .child(labeled("Sync", div().flex().child(modes)))
+                    .child(labeled(
+                        "Sync",
+                        div().flex().items_center().gap(px(10.)).child(modes).when_some(form.suggested, |d, file| {
+                            d.child(meta(format!("From {file}")).text_color(rgb(c().faint)))
+                        }),
+                    ))
                     .when(matches!(form.mode, SyncMode::Custom { .. }), |body| {
                         body.child(labeled("Command, with {project} and {port}", field(&form.command)))
                     });
@@ -1212,6 +1283,10 @@ impl Hangar {
             }
             Overlay::Palette(palette) => self.palette(palette, cx),
             Overlay::Diff(sheet) => self.floating(820., diff_sheet(sheet, cx), cx),
+            Overlay::Sync(sheet) => self.floating(640., sync_sheet(self, sheet, cx), cx),
+            Overlay::Import(form) => {
+                self.dialog("Import place", self.import_body(form, cx), "Import", Pill::Primary, cx)
+            }
             Overlay::Shortcuts => self.floating(440., shortcuts_sheet(), cx),
         })
     }
@@ -1392,22 +1467,105 @@ impl Hangar {
         }
     }
 
+    /// Import place: the open Studios to pick from, the place's name and the empty folder.
+    fn import_body(&self, form: &ImportForm, cx: &mut Context<Self>) -> Div {
+        let studios: Vec<AnyElement> = self
+            .open
+            .iter()
+            .enumerate()
+            .map(|(i, studio)| {
+                let (id, name) = (studio.bridge, studio_name(&studio.name));
+                let what = match (studio.place_id, &studio.syncs) {
+                    (_, Some(syncs)) => format!("Syncs {syncs}"),
+                    (0, None) => "Place file".to_string(),
+                    (place, None) => format!("Place {place}"),
+                };
+                div()
+                    .id(eid("import-studio", i))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(32.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(c().card_hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let Some(Overlay::Import(form)) = &mut this.overlay else { return };
+                        form.studio = Some(id);
+                        if text(&form.name, cx).is_empty() {
+                            let name = name.clone();
+                            form.name.update(cx, |state, cx| state.set_value(name, window, cx));
+                        }
+                        cx.notify();
+                    }))
+                    .child(radio(form.studio == Some(id)))
+                    .child(
+                        div().flex_1().min_w_0().truncate().text_color(rgb(c().text)).child(studio_name(&studio.name)),
+                    )
+                    .child(meta(what).text_color(rgb(c().faint)))
+                    .into_any_element()
+            })
+            .collect();
+        let studios = if studios.is_empty() {
+            muted("Open the place in Studio first. Studios with Hangar's bridge, in Edit mode, show here.")
+                .text_size(TEXT_SM)
+        } else {
+            div().flex().flex_col().children(studios)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(labeled("Studio", studios))
+            .child(labeled("Name", field(&form.name)))
+            .child(labeled(
+                "Project folder",
+                folder_row(form.folder.as_ref(), FolderFor::Import, "An empty folder", cx),
+            ))
+    }
+
     /// Asks Windows for a folder, for `target`.
-    pub fn pick_folder(&mut self, target: FolderFor, cx: &mut Context<Self>) {
+    pub fn pick_folder(&mut self, target: FolderFor, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Use folder".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = picked.await
                 && let Some(folder) = paths.pop()
             {
-                this.update(cx, |this, cx| {
+                this.update_in(cx, |this, window, cx| {
+                    let game = this.workspace().folder.clone();
                     match (target, &mut this.overlay) {
-                        (FolderFor::Place, Some(Overlay::Place(form))) => form.folder = Some(folder),
-                        (FolderFor::WorkspaceForm, Some(Overlay::Workspace(form))) => form.folder = Some(folder),
+                        // A new place fills itself in from what the folder holds.
+                        (FolderFor::Place, Some(Overlay::Place(form))) => {
+                            if form.index.is_none() {
+                                let found = discover::project(&folder, game.as_deref());
+                                if let Some(name) = found.name.filter(|_| text(&form.name, cx).is_empty()) {
+                                    form.name.update(cx, |state, cx| state.set_value(name, window, cx));
+                                }
+                                if let Some((mode, file)) = found.mode.filter(|_| form.mode == SyncMode::Hangar) {
+                                    (form.mode, form.suggested) = (mode, Some(file));
+                                }
+                            }
+                            form.folder = Some(folder);
+                        }
+                        (FolderFor::WorkspaceForm, Some(Overlay::Workspace(form))) => {
+                            if form.index.is_none() {
+                                form.found = discover::place_folders(&folder)
+                                    .into_iter()
+                                    .map(|f| {
+                                        let found = discover::project(&f, Some(&folder));
+                                        (f, found, true)
+                                    })
+                                    .collect();
+                            }
+                            form.folder = Some(folder);
+                        }
+                        (FolderFor::Import, Some(Overlay::Import(form))) => form.folder = Some(folder),
                         (FolderFor::Game, _) => this.set_game_folder(folder, cx),
                         _ => {}
                     }
@@ -1522,6 +1680,7 @@ pub fn folder_row(folder: Option<&PathBuf>, target: FolderFor, empty: &'static s
     let id = match target {
         FolderFor::Place => "pick-place-folder",
         FolderFor::WorkspaceForm => "pick-workspace-folder",
+        FolderFor::Import => "pick-import-folder",
         FolderFor::Game => "pick-game-folder",
     };
     div()
@@ -1535,8 +1694,49 @@ pub fn folder_row(folder: Option<&PathBuf>, target: FolderFor, empty: &'static s
         })
         .child(
             tab_stop(pill(id, "Choose", Pill::Outline, Some("folder")))
-                .on_click(cx.listener(move |this, _, _, cx| this.pick_folder(target, cx))),
+                .on_click(cx.listener(move |this, _, window, cx| this.pick_folder(target, window, cx))),
         )
+}
+
+/// A Studio's place name without a place file's extension.
+fn studio_name(name: &str) -> String {
+    name.trim_end_matches(".rbxlx").trim_end_matches(".rbxl").to_string()
+}
+
+/// New game's place folders found in the picked folder, each ticked to add: its name, where it is
+/// and the sync it suggests.
+fn found_places(form: &WorkspaceForm, cx: &mut Context<Hangar>) -> Div {
+    let game = form.folder.as_deref();
+    div().flex().flex_col().children(form.found.iter().enumerate().map(|(i, (folder, found, on))| {
+        let name = found
+            .name
+            .clone()
+            .or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let mode = found.mode.as_ref().map(|(mode, _)| mode.label()).unwrap_or(SyncMode::Hangar.label());
+        div()
+            .id(eid("found-place", i))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(30.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(c().card_hover)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(Overlay::Workspace(form)) = &mut this.overlay
+                    && let Some(found) = form.found.get_mut(i)
+                {
+                    found.2 = !found.2;
+                    cx.notify();
+                }
+            }))
+            .child(check(*on))
+            .child(div().text_color(rgb(c().text)).child(name))
+            .child(mono(short_path(game, folder)).flex_1().min_w_0().truncate().text_color(rgb(c().faint)))
+            .child(tag(mode))
+    }))
 }
 
 /// The `?` cheat sheet: every shortcut, its keys in faint.

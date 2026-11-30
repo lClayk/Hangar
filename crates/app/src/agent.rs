@@ -2,6 +2,7 @@
 //! properties, session allowances, actions and Studio's Output; and the read-only diff sheet its
 //! changed files open.
 
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::prelude::FluentBuilder as _;
@@ -25,6 +26,8 @@ pub struct DiffSheet {
     pub request: u64,
     /// The diff once the host answered, or why it could not.
     pub diff: Option<Result<String, String>>,
+    /// The file on disk, from the host's answer, for Open in editor.
+    pub path: Option<PathBuf>,
 }
 
 /// "14 min", "2 h 5 min": how long something took.
@@ -225,7 +228,7 @@ fn prop_row(label: &'static str, value: impl IntoElement) -> Div {
 }
 
 /// A 22px outlined button for a property row, such as Studio's Show.
-fn small(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+pub fn small(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -709,6 +712,10 @@ pub fn diff_sheet(sheet: &DiffSheet, cx: &mut Context<Hangar>) -> Div {
                 .pb(px(10.))
                 .child(icon("file", 16., c().muted))
                 .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_color(rgb(c().title)).child(file))
+                .children(sheet.path.clone().map(|path| {
+                    pill("diff-open", "Open in editor", Pill::Outline, Some("pencil"))
+                        .on_click(move |_, _, cx| cx.open_with_system(&path))
+                }))
                 .child(time("Esc"))
                 .child(
                     icon_button("diff-close", "x", "Close")

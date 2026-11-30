@@ -9,8 +9,8 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Account, Action, AgentId, BridgeStatus, Command, Decision, Env, Key, LaneStudio, Level, Rule, Settings, Snapshot,
-    Status, Studio, StudioTools, SyncState, Workspace, WorkspaceId, after_removal,
+    Account, Action, AgentId, BridgeStatus, Command, Decision, Env, Key, LaneStudio, Level, OpenStudio, Rule, Settings,
+    Snapshot, Status, Studio, StudioTools, SyncState, Workspace, WorkspaceId, after_removal,
 };
 
 use crate::forms::{Overlay, SkillEditor};
@@ -28,8 +28,8 @@ pub enum Page {
     Overview,
     Inbox,
     Activity,
+    /// The game's places, with the lanes (Studios) agents work in.
     Places,
-    Studio,
     Rules,
     Skills,
     /// One skill, edited in place.
@@ -93,6 +93,8 @@ pub struct Hangar {
     pub link: Arc<Link>,
     /// The lane Studios the host's engine runs.
     pub studios: Vec<LaneStudio>,
+    /// Studios with an active Hangar bridge in Edit mode, which Import place reads from.
+    pub open: Vec<OpenStudio>,
     /// The last thing that went wrong, in the host or here; a banner until dismissed.
     pub notice: Option<String>,
     /// Approvals whose whole call the user unfolded, as (agent, event).
@@ -108,8 +110,6 @@ pub struct Hangar {
     pub width: Pixels,
     /// Overview lists finished agents too, under their fold.
     pub show_finished: bool,
-    /// Games whose setup checklist the user put away for now.
-    pub setup_hidden: HashSet<WorkspaceId>,
     /// The Inbox lists every game's approvals, not only this game's.
     pub inbox_all: bool,
     /// The Inbox card J and K move to, which the approval shortcuts answer.
@@ -157,8 +157,8 @@ pub struct Hangar {
     pub skill_save_seq: usize,
     /// What the user, agents and the host just changed, settling in once; cleared on navigation.
     pub motion: Motion,
-    /// The settings switch the user just flipped, so its knob slides.
-    pub flipped: Option<&'static str>,
+    /// The switch the user just flipped (a setting, a place's), so its knob slides.
+    pub flipped: Option<SharedString>,
     /// The segmented control the user just moved, as (key, from, seq), so its thumb slides.
     slid: Option<(SharedString, usize, usize)>,
     slide_seq: usize,
@@ -239,6 +239,7 @@ impl Hangar {
             account,
             link,
             studios: snapshot.studios,
+            open: snapshot.open,
             notice: snapshot.notice,
             details: HashSet::new(),
             bridge: snapshot.bridge,
@@ -262,7 +263,6 @@ impl Hangar {
             page: Page::Overview,
             width: px(0.),
             show_finished: false,
-            setup_hidden: HashSet::new(),
             inbox_all: false,
             inbox_focus: 0,
             decided_open: false,
@@ -515,7 +515,8 @@ impl Hangar {
                 Err(error) => eprintln!("Unreadable state from Hangar: {error}"),
             },
             ToWindow::KeyChecked { id, result } => self.key_checked(id, result, window, cx),
-            ToWindow::Diff { id, result } => self.diff_answer(id, result, cx),
+            ToWindow::Diff { id, result, path } => self.diff_answer(id, result, path, cx),
+            ToWindow::SyncLog { id, lines } => self.sync_log_answer(id, lines, cx),
             ToWindow::KeyRechecked { key, result } => self.key_rechecked(key, result, cx),
             ToWindow::Show { inbox } => {
                 window.activate_window();
@@ -547,6 +548,7 @@ impl Hangar {
         };
         self.account = account;
         self.studios = snapshot.studios;
+        self.open = snapshot.open;
         self.notice = snapshot.notice;
         self.bridge = snapshot.bridge;
         let found = current.and_then(|id| self.account.workspaces.iter().position(|w| w.id == id));
@@ -557,6 +559,7 @@ impl Hangar {
         {
             self.output_scroll.scroll_to_bottom();
         }
+        self.refresh_sync_log();
         cx.notify();
     }
 
@@ -720,6 +723,14 @@ impl Hangar {
 
     /// Shows, hides or closes the Studio of lane `lane` of `place` in this workspace. The host's
     /// engine does it, and the change comes back in a snapshot.
+    /// Installs or updates the bridge plugin; Settings and Places follow it in snapshots.
+    pub fn install_bridge(&mut self, cx: &mut Context<Self>) {
+        self.bridge.installing = true;
+        self.bridge.last = None;
+        self.run(Command::InstallBridge);
+        cx.notify();
+    }
+
     pub fn set_studio(&mut self, place: String, lane: u8, studio: Studio, cx: &mut Context<Self>) {
         self.run(Command::Studio { workspace: self.workspace_id(), place, lane, studio });
         cx.notify();
@@ -1009,7 +1020,6 @@ impl Hangar {
         [
             ("nav-game", "gamepad", "Game", Page::Game),
             ("nav-places", "cube", "Places", Page::Places),
-            ("nav-studio", "window", "Studio", Page::Studio),
             ("nav-rules", "shield", "Rules", Page::Rules),
             ("nav-skills", "book", "Skills", Page::Skills),
         ]
@@ -1232,8 +1242,8 @@ fn short_ago(at: SystemTime, now: SystemTime) -> String {
 }
 
 /// The pages G then a key opens, with each one's name and shortcut for tooltips and the cheat
-/// sheet. Lanes (L) are on the Studio page.
-const CHORDS: [(&str, Page, &str, &str); 8] = [
+/// sheet. Lanes are on Places (P).
+const CHORDS: [(&str, Page, &str, &str); 7] = [
     ("o", Page::Overview, "Overview", "G O"),
     ("i", Page::Inbox, "Inbox", "G I"),
     ("a", Page::Activity, "Activity", "G A"),
@@ -1241,7 +1251,6 @@ const CHORDS: [(&str, Page, &str, &str); 8] = [
     ("p", Page::Places, "Places", "G P"),
     ("s", Page::Skills, "Skills", "G S"),
     ("r", Page::Rules, "Rules", "G R"),
-    ("l", Page::Studio, "Studio lanes", "G L"),
 ];
 
 /// The page G then `key` opens.

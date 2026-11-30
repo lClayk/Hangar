@@ -251,6 +251,11 @@ impl Hub {
                 .iter()
                 .any(|s| s.workspace == session.workspace && s.place == lane.place && s.lane == lane.number);
             if let Some(studio) = open.filter(|_| !known) {
+                let playtest = status.as_ref().and_then(|s| s.playtest).map(|p| match p {
+                    hangar_places::Playtest::Play => 1,
+                    hangar_places::Playtest::Run => 0,
+                    hangar_places::Playtest::Multiplayer(players) => players,
+                });
                 studios.push(LaneStudio {
                     workspace: session.workspace,
                     place: lane.place.clone(),
@@ -258,6 +263,7 @@ impl Hub {
                     folder: lane.folder.clone(),
                     studio,
                     sync: sync_status(status),
+                    playtest,
                 });
             }
         }
@@ -380,14 +386,22 @@ impl Hub {
 
     /// The diff of `file` in the agent's working copy: its session's while it works, else the
     /// game's folder, where most agents work. Runs git; call it off the main thread.
-    pub fn file_diff(&self, workspace: WorkspaceId, agent: AgentId, file: &str) -> Result<String, String> {
+    pub fn file_diff(
+        &self,
+        workspace: WorkspaceId,
+        agent: AgentId,
+        file: &str,
+    ) -> (Result<String, String>, Option<PathBuf>) {
         let folder = {
             let state = self.lock();
-            let session = state.sessions.values().find(|s| s.agent == Some(agent)).map(|s| s.cwd.clone());
-            let game = state.account.workspaces.iter().find(|w| w.id == workspace).and_then(|w| w.folder.clone());
-            session.or(game)
+            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
+            let cwd = w.and_then(|w| w.agents.iter().find(|a| a.id == agent)).and_then(|a| a.cwd.clone());
+            cwd.or_else(|| w.and_then(|w| w.folder.clone()))
         };
-        lanes::file_diff(&folder.ok_or("This game has no folder to read the diff from.")?, file)
+        match folder {
+            Some(folder) => (lanes::file_diff(&folder, file), Some(folder.join(file))),
+            None => (Err("This game has no folder to read the diff from.".into()), None),
+        }
     }
 
     /// Applies a command from the window, saves what it changed, and makes its side effects.
@@ -695,6 +709,21 @@ impl Hub {
             Some(error) => self.notice(error),
             None => (self.changed)(),
         }
+    }
+
+    /// The whole sync log of a place (`lane` 0) or one of its lanes, for the window's sync
+    /// diagnostics; snapshots carry only its newest lines.
+    pub fn sync_log(&self, workspace: WorkspaceId, place: &str, lane: u8) -> Vec<String> {
+        let target = {
+            let state = self.lock();
+            match lane {
+                0 => Some(TargetId::place(&place_key(workspace, place))),
+                _ => state.sessions.values().filter(|s| s.workspace == workspace).find_map(|s| {
+                    s.lane.as_ref().filter(|l| l.place == place && l.number == lane).map(|l| l.target.clone())
+                }),
+            }
+        };
+        target.map(|t| self.engine.logs(&t).into_iter().map(|line| line.text).collect()).unwrap_or_default()
     }
 
     /// Shows, hides or closes a lane's Studio from the window; showing a closed one opens it.
@@ -1086,9 +1115,11 @@ impl Handler for Hub {
             else {
                 return Err(ControlError::new(format!("No queued task {}. See task action=list.", call.task.0), 404));
             };
+            let cwd = s.cwd.clone();
             let task = &mut state.account.workspaces[w].agents[a];
             task.phase = Phase::Running;
             task.client = client;
+            task.cwd = Some(cwd);
             task.events.push(Event { at: SystemTime::now(), kind: EventKind::Started });
             state.sessions.get_mut(&session).expect("checked above").agent = Some(agent);
             self.save_agent(&state, workspace, agent);
@@ -1105,7 +1136,7 @@ impl Handler for Hub {
             if s.agent.is_some() {
                 return Err(ControlError::bad("This session already has a task. End it to take another."));
             }
-            let (workspace, client) = (s.workspace, client_label(&s.client));
+            let (workspace, client, cwd) = (s.workspace, client_label(&s.client), s.cwd.clone());
             let w = state.account.workspaces.iter_mut().find(|w| w.id == workspace);
             let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
             let place = match call.place {
@@ -1119,6 +1150,7 @@ impl Handler for Hub {
             let now = SystemTime::now();
             let mut new = Agent::queued(agent, call.title, call.goal, place, client, w.skills_for(None), now);
             new.phase = Phase::Running;
+            new.cwd = Some(cwd);
             new.events = vec![Event { at: now, kind: EventKind::Started }];
             w.agents.push(new);
             state.sessions.get_mut(&session).expect("checked above").agent = Some(agent);
@@ -1581,7 +1613,7 @@ fn sync_status(status: Option<hangar_places::Status>) -> SyncStatus {
 /// A target's sync as an agent reads it.
 fn target_sync(target: String, status: hangar_places::Status) -> TargetSync {
     let studios =
-        status.studios.into_iter().map(|s| hangar_control::StudioSync { applied: s.applied, problem: s.problem });
+        status.sync.studios.into_iter().map(|s| hangar_control::StudioSync { applied: s.applied, problem: s.problem });
     // Only Hangar's own sync writes Studio's edits back and syncs into playtests.
     let hangar = status.mode == SyncMode::Hangar;
     TargetSync {
@@ -2040,7 +2072,8 @@ mod tests {
             place: "Lobby".into(),
             skills: vec![],
         });
-        let registered = register(&hub, &folder(&hub, 0)).unwrap();
+        let cwd = folder(&hub, 0);
+        let registered = register(&hub, &cwd).unwrap();
         let task = registered.tasks.iter().find(|t| t.title == "Fix the door").unwrap().id;
         let claimed = hub.claim_task(registered.session, ClaimTask { task }).unwrap();
         assert_eq!((claimed.id, claimed.goal.as_str()), (task, "It opens"));
@@ -2048,6 +2081,7 @@ mod tests {
         let state = hub.lock();
         let agent = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == task.0).unwrap();
         assert_eq!((agent.phase, agent.client.as_str()), (Phase::Running, "codex 1.0"));
+        assert_eq!(agent.cwd, Some(cwd), "its diffs read where it worked");
         assert!(queued(&state.account.workspaces[0].agents).iter().all(|t| t.id != task));
         drop(state);
         let again = hub.claim_task(registered.session, ClaimTask { task }).unwrap_err();

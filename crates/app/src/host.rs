@@ -215,8 +215,15 @@ impl Host {
                     Ok(ToHost::Diff { id, workspace, agent, file }) => {
                         let (hub, replies) = (Arc::clone(&hub), replies.clone());
                         std::thread::spawn(move || {
-                            let result = hub.file_diff(workspace, agent, &file);
-                            let _ = replies.send(ipc::line(&ToWindow::Diff { id, result }));
+                            let (result, path) = hub.file_diff(workspace, agent, &file);
+                            let _ = replies.send(ipc::line(&ToWindow::Diff { id, result, path }));
+                        });
+                    }
+                    Ok(ToHost::SyncLog { id, workspace, place, lane }) => {
+                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
+                        std::thread::spawn(move || {
+                            let lines = hub.sync_log(workspace, &place, lane);
+                            let _ = replies.send(ipc::line(&ToWindow::SyncLog { id, lines }));
                         });
                     }
                     Ok(ToHost::RecheckKey { key }) => {

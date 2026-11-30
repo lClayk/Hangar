@@ -5,8 +5,7 @@ use std::time::SystemTime;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Action, Choice, Command, Env, Key, Place, Rule, Settings, Skill, SkillKind, Studio, StudioTools, SyncMode,
-    SyncState, Theme, ago, pick_key, pick_key_for, skills,
+    Action, Choice, Env, Key, Rule, Settings, Skill, SkillKind, Theme, ago, pick_key, pick_key_for, skills,
 };
 
 use crate::forms::{Confirm, FolderFor, folder_row};
@@ -23,8 +22,7 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
         Page::Agent(_) | Page::Overview => overview::overview(view, now, cx),
         Page::Inbox => overview::inbox(view, now, cx),
         Page::Activity => overview::activity(view, now, cx),
-        Page::Places => places(view, cx),
-        Page::Studio => studio(view, cx),
+        Page::Places => crate::places::render(view, cx),
         Page::Keys => keys(view, now, cx),
         Page::Rules => rules(view, now, cx),
         Page::Skill(index) if index < view.workspace().skills.len() => skill(view, index, cx),
@@ -57,7 +55,7 @@ pub fn top_bar(lead: impl IntoElement, title: impl Into<SharedString>, note: Opt
 }
 
 /// A page: its top bar over its body.
-fn page(top: Div, body: impl IntoElement) -> AnyElement {
+pub fn page(top: Div, body: impl IntoElement) -> AnyElement {
     div().flex().flex_col().size_full().child(top).child(body).into_any_element()
 }
 
@@ -110,207 +108,6 @@ pub fn expiry(key: &Key, days: u64, now: SystemTime) -> String {
         1 => "Expires tomorrow".into(),
         days => format!("Expires in {days} days"),
     }
-}
-
-fn places(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
-    let workspace = view.workspace();
-    let rows: Vec<AnyElement> =
-        workspace.places.iter().enumerate().map(|(index, place)| place_row(view, index, place, cx)).collect();
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .child(
-            top_bar(icon("cube", 16., c().muted), "Places", None).child(div().flex_1()).child(
-                pill("add-place", "Add place", Pill::Outline, Some("plus"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_place(None, window, cx))),
-            ),
-        )
-        .child(
-            body("places").child(
-                column()
-                    .child(h1("Places"))
-                    .child(
-                        muted("Each place syncs from its files. Each agent works in a lane: the place's folder in its own working copy.")
-                            .mt(px(4.)),
-                    )
-                    .child(div().mt(px(24.)).child(if rows.is_empty() {
-                        empty(
-                            "No places yet. Add one to sync it from its project folder.",
-                            Some(
-                                pill("empty-add-place", "Add place", Pill::Primary, Some("plus"))
-                                    .on_click(cx.listener(|this, _, window, cx| this.open_place(None, window, cx))),
-                            ),
-                        )
-                    } else {
-                        card(rows)
-                    })),
-            ),
-        )
-        .into_any_element()
-}
-
-/// A place: its sync mode, state and folder, what keeps it from syncing, its latest log lines, then
-/// the sync switch, edit and remove.
-fn place_row(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElement {
-    let serving = place.sync.state != SyncState::Off;
-    let problem = place.sync.problem.clone().or_else(|| {
-        let first = place.sync.errors.first()?;
-        Some(match place.sync.errors.len() {
-            1 => first.clone(),
-            n => format!("{first} (and {} more)", n - 1),
-        })
-    });
-    let log =
-        place.sync.log.iter().filter(|_| serving).map(|line| mono(line.clone()).text_color(rgb(c().faint)).truncate());
-    let switch = (place.mode != SyncMode::None).then(|| {
-        pill(
-            eid("sync", index),
-            if serving { "Stop" } else { "Start" },
-            Pill::Outline,
-            Some(if serving { "stop" } else { "play" }),
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.run(Command::Sync { workspace: this.workspace_id(), place: index, on: !serving });
-            cx.notify();
-        }))
-    });
-    card_row()
-        .child(view.sync_dot(&place.name, 0, place.sync.state))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(
-                            div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child(place.name.clone()),
-                        )
-                        .child(mono(place_ids(place)).text_color(rgb(c().muted)))
-                        .child(muted(place.mode.label()).text_size(TEXT_SM)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .text_size(TEXT_SM)
-                        .text_color(rgb(c().muted))
-                        .child(sync_label(&place.sync, &place.mode))
-                        .child(mono(place.folder.display().to_string()).min_w_0().truncate()),
-                )
-                .children(problem.map(|problem| div().text_size(TEXT_SM).text_color(rgb(c().red)).child(problem)))
-                .children(log),
-        )
-        .child(div().w(px(84.)).flex().justify_end().children(switch))
-        .child(
-            icon_button(eid("edit-place", index), "pencil", "Edit place")
-                .on_click(cx.listener(move |this, _, window, cx| this.open_place(Some(index), window, cx))),
-        )
-        .child(
-            icon_button(eid("remove-place", index), "trash", "Remove place").on_click(
-                cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemovePlace(index), window, cx)),
-            ),
-        )
-        .into_any_element()
-}
-
-/// "live 123456 · test 654321", leaving out an environment without one.
-fn place_ids(place: &Place) -> String {
-    let ids =
-        Env::ALL.into_iter().filter_map(|env| Some(format!("{} {}", env.label().to_lowercase(), place.ids.get(env)?)));
-    ids.collect::<Vec<_>>().join(" · ")
-}
-
-fn studio(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
-    let workspace = view.workspace();
-    // The engine's real Studios, one per lane, with the agents working in each.
-    let windows: Vec<AnyElement> = view
-        .studios
-        .iter()
-        .filter(|s| s.workspace == workspace.id)
-        .enumerate()
-        .map(|(index, lane)| {
-            let studio = lane.studio;
-            let agents: Vec<&str> = workspace
-                .agents
-                .iter()
-                .filter(|a| a.live() && a.place == lane.place && a.lane == lane.lane)
-                .map(|a| a.title.as_str())
-                .collect();
-            let (place, number) = (lane.place.clone(), lane.lane);
-            let close = place.clone();
-            card_row()
-                .child(icon("window", 16., c().muted))
-                .child(div().font_weight(FontWeight::MEDIUM).child(format!("{}, lane {}", lane.place, lane.lane)))
-                .child(muted({
-                    let shown = if studio == Studio::Hidden { "Hidden" } else { "Shown" };
-                    if agents.is_empty() { shown.to_string() } else { format!("{shown} · {}", agents.join(", ")) }
-                }))
-                .child(mono(lane.folder.display().to_string()).min_w_0().truncate().text_color(rgb(c().faint)))
-                .child(div().flex_1())
-                .child(
-                    pill(
-                        eid("studio-toggle", index),
-                        if studio == Studio::Hidden { "Show" } else { "Hide" },
-                        Pill::Outline,
-                        None,
-                    )
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.set_studio(place.clone(), number, studio.toggled(), cx)),
-                    ),
-                )
-                .child(pill(eid("studio-close", index), "Close", Pill::Outline, None).on_click(
-                    cx.listener(move |this, _, _, cx| this.set_studio(close.clone(), number, Studio::Closed, cx)),
-                ))
-                .into_any_element()
-        })
-        .collect();
-
-    let tools: Vec<AnyElement> = StudioTools::ALL
-        .into_iter()
-        .enumerate()
-        .map(|(index, tools)| {
-            let note = match tools {
-                StudioTools::Hangar => "Built in. Grows to cover every Studio job.",
-                StudioTools::StudioMcp => "Studio's built-in MCP, for jobs Hangar doesn't cover yet.",
-                StudioTools::Community => "The community Studio MCP.",
-            };
-            card_row()
-                .id(eid("tools", index))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(c().card_hover)))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_studio_tools(tools, cx)))
-                .child(radio(workspace.studio_tools == tools))
-                .child(div().font_weight(FontWeight::MEDIUM).child(tools.label()))
-                .child(muted(note))
-                .into_any_element()
-        })
-        .collect();
-
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .child(top_bar(icon("window", 16., c().muted), "Studio", None))
-        .child(
-            body("studio").child(
-                column()
-                    .child(h1("Studio"))
-                    .child(muted("Every agent gets its own Studio in its lane, hidden unless you show it.").mt(px(4.)))
-                    // Without the bridge plugin no Studio reaches Hangar, so say so here too.
-                    .when(!view.bridge.installed, |d| d.child(div().mt(px(16.)).child(bridge(view, cx))))
-                    .child(h2("Open windows"))
-                    .child(if windows.is_empty() { muted("No Studio is open.") } else { card(windows) })
-                    .child(h2("Studio tools for agents"))
-                    .child(card(tools)),
-            ),
-        )
-        .into_any_element()
 }
 
 /// Widths of the Keys table's fixed columns; Reaches takes the rest.
@@ -946,10 +743,10 @@ fn toggle(
         .id(id)
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.flipped = Some(id);
+            this.flipped = Some(id.into());
             this.update_settings(|s| set(s, !on), cx)
         }))
-        .child(switch(on, (view.flipped == Some(id)).then(|| eid("switch-slide", on as usize))))
+        .child(switch(on, (view.flipped.as_deref() == Some(id)).then(|| eid("switch-slide", on as usize))))
 }
 
 /// The lines that add Hangar's MCP server to Claude Code and Codex, each with a Copy button.
@@ -986,7 +783,7 @@ fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
 
 /// The Studio bridge card: what is installed against what this Hangar carries, Install or Update,
 /// and how the last one went.
-fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
+pub fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let b = &view.bridge;
     let state = match b.version.filter(|_| b.installed) {
         _ if !b.installed => "Not installed. Studio cannot reach Hangar without it.".to_string(),
@@ -1003,12 +800,7 @@ fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let button = pill("install-bridge", label, if b.current() { Pill::Outline } else { Pill::Primary }, None);
     let button = match b.installing {
         true => disabled(button),
-        false => button.on_click(cx.listener(|this, _, _, cx| {
-            this.bridge.installing = true;
-            this.bridge.last = None;
-            this.run(Command::InstallBridge);
-            cx.notify();
-        })),
+        false => button.on_click(cx.listener(|this, _, _, cx| this.install_bridge(cx))),
     };
     let note = |glyph: &'static str, color: u32, text: String| {
         card_row().child(icon(glyph, 14., color)).child(muted(text).text_size(TEXT_SM)).into_any_element()

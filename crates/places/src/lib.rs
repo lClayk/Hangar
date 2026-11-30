@@ -103,8 +103,8 @@ mod studio_sound;
 pub use bridge::{BRIDGE_PORT, Context};
 pub use engine::{
     Divergence, DivergenceKind, Engine, Event, FIRST_PORT, Keep, LogLine, MAX_IDLE_CLOSE, OutputLine, OutputPage,
-    PLAYTEST_BRIDGE, Playtest, SYNC_BRIDGE, Status, StudioPlace, StudioState, StudioSync, StudioWrite, TargetId,
-    WRITEBACK_BRIDGE, place_file,
+    PLAYTEST_BRIDGE, Playtest, SYNC_BRIDGE, Status, StudioPlace, StudioState, StudioWrite, TargetId, WRITEBACK_BRIDGE,
+    place_file,
 };
-pub use hangar_core::{Level, data_dir};
+pub use hangar_core::{Level, StudioSync, data_dir};
 pub use lanes::DiffStats;

@@ -624,7 +624,7 @@ fn checklist(view: &Hangar, steps: [(Step, bool); 5], cx: &mut Context<Hangar>) 
                 "Set the game folder".into(),
                 Some(
                     pill("setup-folder", "Set folder", Pill::Outline, Some("folder"))
-                        .on_click(cx.listener(|this, _, _, cx| this.pick_folder(FolderFor::Game, cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.pick_folder(FolderFor::Game, window, cx))),
                 ),
             ),
             Step::Places => (
@@ -664,10 +664,9 @@ fn checklist(view: &Hangar, steps: [(Step, bool); 5], cx: &mut Context<Hangar>) 
     });
     div()
         .child(h2("Set up this game").flex().items_center().child(div().flex_1()).child(
-            icon_button("setup-dismiss", "x", "Hide until next time").on_click(cx.listener(|this, _, _, cx| {
+            icon_button("setup-dismiss", "x", "Hide").on_click(cx.listener(|this, _, _, cx| {
                 let id = this.workspace_id();
-                this.setup_hidden.insert(id);
-                cx.notify();
+                this.update_settings(|s| s.setup_hidden.push(id), cx);
             })),
         ))
         .child(card(rows))
@@ -695,8 +694,7 @@ fn chips(steps: [(Step, bool); 5], cx: &mut Context<Hangar>) -> Div {
                 .when(left, |d| {
                     d.cursor_pointer().hover(|s| s.bg(rgb(c().card_hover))).on_click(cx.listener(|this, _, _, cx| {
                         let id = this.workspace_id();
-                        this.setup_hidden.remove(&id);
-                        cx.notify();
+                        this.update_settings(|s| s.setup_hidden.retain(|w| *w != id), cx);
                     }))
                 })
                 .child(if done {
@@ -816,7 +814,7 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
     let workspace = view.workspace();
     let steps = steps(view, now);
     let incomplete = steps.iter().any(|(_, done)| !done);
-    let show_list = incomplete && !view.setup_hidden.contains(&workspace.id);
+    let show_list = incomplete && !view.settings.setup_hidden.contains(&workspace.id);
 
     let items = pending_in(view, false);
     let waiting = approvals(view, &items, false, now, cx);

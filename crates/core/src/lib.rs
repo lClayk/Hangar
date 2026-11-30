@@ -10,6 +10,7 @@
 
 mod command;
 pub mod demo;
+pub mod discover;
 mod settings;
 pub mod skills;
 mod snapshot;
@@ -564,6 +565,19 @@ pub struct SyncStatus {
     /// What is selected in its Studio: each synced instance and the file it comes from.
     #[serde(default)]
     pub selection: Vec<Selected>,
+    /// Hangar sync: each of its Studios and the revision it applied, against `revision`.
+    #[serde(default)]
+    pub studios: Vec<StudioSync>,
+}
+
+/// One Studio of a Hangar-synced place or lane.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct StudioSync {
+    pub pid: Option<u32>,
+    /// The revision it last applied; None until known.
+    pub applied: Option<u64>,
+    /// Why it cannot sync, worded to follow "Studio ".
+    pub problem: Option<String>,
 }
 
 /// One place where a Studio and the files disagree, found when Hangar matched a Studio it did not
@@ -828,6 +842,10 @@ pub struct Agent {
     /// Actions the user allowed for the rest of this session, per environment.
     #[serde(default)]
     pub session_allows: Vec<(Action, Env)>,
+    /// The folder its session worked in (its MCP client's working directory), from when it took
+    /// the task; the diff sheet reads its changes there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
     /// Studio's Output from the agent's lane, oldest first. Runtime only, never saved.
     #[serde(skip)]
     pub output: Vec<OutputLine>,
@@ -1041,6 +1059,7 @@ impl Agent {
             phase: Phase::Queued,
             events: vec![Event { at: now, kind: EventKind::Queued }],
             session_allows: Vec::new(),
+            cwd: None,
             output: Vec::new(),
         }
     }
@@ -1226,6 +1245,7 @@ mod tests {
                 phase: Phase::Running,
                 events: vec![],
                 session_allows: vec![],
+                cwd: None,
                 output: vec![],
             }],
             studio_tools: StudioTools::Hangar,

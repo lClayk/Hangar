@@ -66,6 +66,9 @@ pub struct LaneStudio {
     pub studio: Studio,
     /// The lane's own sync.
     pub sync: SyncStatus,
+    /// The players of a playtest running in its Studio (0 for a server-only Run).
+    #[serde(default)]
+    pub playtest: Option<u8>,
 }
 
 #[derive(Serialize)]
@@ -183,6 +186,7 @@ mod tests {
             folder: "C:/MyGame/Lobby".into(),
             studio: Studio::Hidden,
             sync: connected(),
+            playtest: Some(2),
         };
         let bridge = BridgeStatus { installed: true, version: Some(2), bundled: 3, ..BridgeStatus::default() };
         let open = OpenStudio { bridge: 7, place_id: 0, universe_id: 0, name: "Lobby.rbxl".into(), syncs: None };

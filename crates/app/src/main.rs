@@ -16,6 +16,7 @@ mod menu;
 mod motion;
 mod overview;
 mod pages;
+mod places;
 mod platform;
 mod theme;
 mod tray;

@@ -4,6 +4,7 @@
 //! changes; the window sends one `Command` per change the user makes.
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
 use hangar_core::{AgentId, Command, WorkspaceId};
@@ -30,6 +31,13 @@ pub enum ToHost {
         workspace: WorkspaceId,
         agent: AgentId,
         file: String,
+    },
+    /// The whole sync log of place `place` (`lane` 0) or its lane; the answer carries `id`.
+    SyncLog {
+        id: u64,
+        workspace: WorkspaceId,
+        place: String,
+        lane: u8,
     },
     /// Ask Roblox again about the secret stored for key `key` (its id); the host reads the secret
     /// itself, so it never reaches the window.
@@ -64,6 +72,13 @@ pub enum ToWindow {
     Diff {
         id: u64,
         result: Result<String, String>,
+        /// The file itself, for Open in editor.
+        #[serde(default)]
+        path: Option<PathBuf>,
+    },
+    SyncLog {
+        id: u64,
+        lines: Vec<String>,
     },
 }
 

@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 pub use hangar_core::{Divergence, DivergenceKind, Keep};
-use hangar_core::{OpenStudio, Selected, SyncMode, SyncState, SyncStatus};
+use hangar_core::{OpenStudio, Selected, StudioSync, SyncMode, SyncState, SyncStatus};
 use hangar_sync::{Change, FileAction, FileError, ImportRoot, Patch, Tree, Watcher, WriteBack};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -157,9 +157,8 @@ pub struct Status {
     pub folder: PathBuf,
     pub place: StudioPlace,
     pub mode: SyncMode,
+    /// Its sync, with each Studio of a Hangar-synced target and the revision it applied.
     pub sync: SyncStatus,
-    /// Hangar sync: each Studio of the target, and the revision it applied.
-    pub studios: Vec<StudioSync>,
     pub studio: StudioState,
     pub playtest: Option<Playtest>,
     /// Minutes of nothing happening in its Studio after which Hangar closes it.
@@ -184,16 +183,6 @@ pub struct StudioWrite {
     /// Changes not written, with why: "Workspace/Baseplate: it is declared in
     /// default.project.json; change it there".
     pub skipped: Vec<String>,
-}
-
-/// One Studio of a Hangar-synced target.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct StudioSync {
-    pub pid: Option<u32>,
-    /// The revision it last applied, or matched with a hydrate; None until known.
-    pub applied: Option<u64>,
-    /// Why it cannot sync, worded to follow "Studio ": an old bridge, or a change it failed to apply.
-    pub problem: Option<String>,
 }
 
 /// One line of a target's sync log, numbered within the target.
@@ -531,8 +520,8 @@ impl State {
                 journal: journal.filter(|_| hangar),
                 locked_by,
                 selection,
+                studios,
             },
-            studios,
             studio,
             playtest: match reported.and_then(|r| r.playtest.as_deref()) {
                 Some("play") => Some(Playtest::Play),
@@ -1510,7 +1499,7 @@ impl Engine {
             Err(problem) => Err(problem),
             Ok(false) => {
                 let status = self.status(id).ok_or_else(|| missing(id))?;
-                let behind = status.studios.iter().find(|s| s.applied < Some(status.sync.revision));
+                let behind = status.sync.studios.iter().find(|s| s.applied < Some(status.sync.revision));
                 let at = behind.and_then(|s| s.applied).map_or("none yet".into(), |at| at.to_string());
                 Err(format!(
                     "{id}'s Studio has not applied revision {} after {} seconds (it has applied {at}). Its Output may \
@@ -1529,10 +1518,10 @@ impl Engine {
         if status.protected {
             return Ok(true); // nothing is sent to wait for
         }
-        if let Some(problem) = status.studios.iter().find_map(|s| s.problem.as_ref()) {
+        if let Some(problem) = status.sync.studios.iter().find_map(|s| s.problem.as_ref()) {
             return Err(format!("{id}'s Studio {problem}"));
         }
-        Ok(status.studios.iter().all(|s| s.applied >= Some(status.sync.revision)))
+        Ok(status.sync.studios.iter().all(|s| s.applied >= Some(status.sync.revision)))
     }
 
     /// Spawn the tool's server in a kill-on-close job and read its output on a thread of its own.
@@ -2925,12 +2914,12 @@ mod tests {
         assert!(engine.sync_answer(1).is_empty());
         let status = engine.status(&lane).unwrap();
         assert_eq!(status.sync.locked_by.as_deref(), Some("Alex Rivera"));
-        assert!(status.studios.is_empty(), "it is not one of the lane's syncing Studios");
+        assert!(status.sync.studios.is_empty(), "it is not one of the lane's syncing Studios");
         assert_eq!(engine.synced(&lane), Ok(true));
         // Once it holds the lock, it syncs.
         engine.report_bridge(1, bridge6(0, Some(&file), Context::Edit), None);
         assert_eq!(engine.status(&lane).unwrap().sync.locked_by, None);
-        assert_eq!(engine.status(&lane).unwrap().studios.len(), 1);
+        assert_eq!(engine.status(&lane).unwrap().sync.studios.len(), 1);
     }
 
     #[test]
