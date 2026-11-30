@@ -1,14 +1,26 @@
 --!strict
 -- SPDX-License-Identifier: MPL-2.0
--- Applies Hangar Sync to an Edit-mode Studio (docs/sync.md). The bridge calls it; nothing here
--- talks to Hangar or runs on its own.
+-- Hangar Sync in an Edit-mode Studio (docs/sync.md). The bridge calls it; it reaches Hangar only
+-- through the `send` function the bridge hands Sync.watch.
 --
--- Hangar names every synced instance by an id. This module keeps the id -> Instance map:
+-- Hangar names every synced instance by an id. This module keeps the id <-> Instance map:
 -- - Sync.collect, once on activation: a place file Hangar built stamps each synced instance with
 --   the HangarId attribute; record and remove them all, so they are never saved or published.
--- - Sync.hydrate: a Studio that did not open Hangar's build matches Hangar's tree by name and class.
+-- - Sync.hydrate: a Studio that did not open Hangar's build matches Hangar's tree by name and class,
+--   and finds where it and the files disagree.
 -- - Sync.apply: a patch (removed, added, updated) in one undo step.
 -- Patches and trees come from Hangar's poll answer and are validated as untrusted input.
+--
+-- Two-way sync (Sync.watch): edits the user makes to synced instances go back to Hangar, which
+-- writes them to files. Watched are the instances in the map, and what is added under those whose
+-- children the files own; subtrees Studio owns (ignoreUnknownInstances) are never watched. Each
+-- watched instance has a Changed, an AttributeChanged and (where files own its children) a
+-- ChildAdded connection, plus one pair of connections per tag; nothing runs per frame. Edits are
+-- batched for BATCH seconds, then sent: Source and Name as text, properties, attributes and tags as
+-- a copy of the instance alone, additions and moves as models, removals by id. Hangar answers the
+-- new ids of what was renamed, moved and added. Changes Hangar makes here (patches) are never sent
+-- back: see quietly. Watching changes nothing in the place, so undo works as always, and an undo is
+-- an edit like any other.
 
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local CollectionService = game:GetService("CollectionService")
@@ -17,13 +29,59 @@ local ReflectionService = game:GetService("ReflectionService")
 local SerializationService = game:GetService("SerializationService")
 
 local ID_ATTRIBUTE = "HangarId"
+-- How long edits wait to be sent together.
+local BATCH = 0.3
 
 export type Counts = { matched: number, missing: number, extra: number }
+export type Diverged = { differs: { string }, missing: { string }, extra: { any } }
 
 local Sync = {}
 
--- The instances Hangar synced, by id.
+-- The instances Hangar synced, by id, and each one's id.
 local ids: { [string]: Instance } = {}
+local idOf: { [Instance]: string } = {}
+-- Ids whose Studio-only children Studio owns (ignoreUnknownInstances); nil until Hangar says.
+local owned: { [string]: boolean }? = nil
+-- Studio-only instances the last hydrate found where files own the children, by key, until resolved.
+local extras: { [string]: Instance } = {}
+
+-- Above zero while Hangar changes the place, and through the deferred events that causes.
+local applying = 0
+
+local function setId(id: string, instance: Instance)
+	local before = ids[id]
+	if before and before ~= instance then
+		idOf[before] = nil
+	end
+	local old = idOf[instance]
+	if old and old ~= id then
+		ids[old] = nil
+	end
+	ids[id] = instance
+	idOf[instance] = id
+end
+
+local function dropId(id: string)
+	local instance = ids[id]
+	if instance then
+		idOf[instance] = nil
+		ids[id] = nil
+	end
+end
+
+-- Run `f` with Hangar's own changes kept from being sent back. Events it causes may be deferred
+-- to the end of the frame (Workspace.SignalBehavior), so the guard lifts in a deferred thread
+-- queued after them.
+local function quietly(f: () -> ())
+	applying += 1
+	local ok, problem = pcall(f)
+	task.defer(function()
+		applying -= 1
+	end)
+	if not ok then
+		error(problem, 0)
+	end
+end
 
 -- Record and remove the HangarId of `root` and everything in it.
 local function take(root: Instance)
@@ -32,7 +90,7 @@ local function take(root: Instance)
 		if id ~= nil then
 			instance:SetAttribute(ID_ATTRIBUTE, nil)
 			if type(id) == "string" then
-				ids[id] = instance
+				setId(id, instance)
 			end
 		end
 	end
@@ -44,9 +102,11 @@ end
 
 -- Record the HangarIds of a place file Hangar built. Called once, when the bridge activates.
 function Sync.collect()
-	for _, service in game:GetChildren() do
-		pcall(take, service) -- a service a plugin cannot read is skipped, not fatal
-	end
+	quietly(function()
+		for _, service in game:GetChildren() do
+			pcall(take, service) -- a service a plugin cannot read is skipped, not fatal
+		end
+	end)
 end
 
 -- How many instances the map holds.
@@ -58,17 +118,534 @@ function Sync.count(): number
 	return count
 end
 
+-- A script Source's hash, as Hangar computes it for the files (djb2 over its bytes, mod 2^32).
+local function sourceHash(source: string): number
+	local hash = 5381
+	local length = #source
+	for start = 1, length, 4096 do
+		for _, byte in { string.byte(source, start, math.min(start + 4095, length)) } do
+			hash = (hash * 33 + byte) % 4294967296
+		end
+	end
+	return hash
+end
+
+-- ------------------------------------------------------------- watching
+
+type Dirty = { name: boolean?, source: boolean?, props: boolean? }
+
+local watching = false
+local send: ((changes: { any }) -> any?)? = nil
+local connections: { [Instance]: { RBXScriptConnection } } = {}
+local tagConnections: { RBXScriptConnection } = {}
+-- Each watched instance's parent when last sent, to tell a move from a no-op.
+local parentAt: { [Instance]: Instance? } = {}
+local dirty: { [Instance]: Dirty } = {}
+local relocated: { [Instance]: boolean } = {}
+-- New instances under synced ones, not sent yet.
+local added: { [Instance]: boolean } = {}
+local scheduled = false
+local flush: () -> ()
+
+local function isOwned(instance: Instance): boolean
+	local id = idOf[instance]
+	return id ~= nil and owned ~= nil and owned[id] == true
+end
+
+local function schedule()
+	if not scheduled then
+		scheduled = true
+		task.delay(BATCH, function()
+			flush()
+		end)
+	end
+end
+
+local function mark(instance: Instance, what: string)
+	if applying > 0 or not watching then
+		return
+	end
+	local entry = dirty[instance]
+	if not entry then
+		entry = {}
+		dirty[instance] = entry
+	end
+	(entry :: any)[what] = true
+	schedule()
+end
+
+type Properties = { writable: { string }, fixed: { string }, tracked: { [string]: boolean } }
+local classes: { [string]: Properties } = {}
+
+-- A class's properties: writable ones to copy (not Parent), and saved read-only ones (MeshContent,
+-- Script.RunContext) that only a new instance can change. Computed read-only properties
+-- (AssemblyMass, AbsoluteSize) are left out: they differ on an unparented copy, and their changes
+-- are not edits.
+local function propertiesOf(className: string): Properties
+	local cached = classes[className]
+	if cached then
+		return cached
+	end
+	local properties: Properties = { writable = {}, fixed = {}, tracked = {} }
+	for _, property in ReflectionService:GetPropertiesOfClass(className) do
+		local permits = property.Permits
+		if permits and permits.Read ~= nil and property.Name ~= "Parent" then
+			if permits.Write ~= nil then
+				table.insert(properties.writable, property.Name)
+				properties.tracked[property.Name] = true
+			elseif property.Serialized then
+				table.insert(properties.fixed, property.Name)
+				properties.tracked[property.Name] = true
+			end
+		end
+	end
+	classes[className] = properties
+	return properties
+end
+
+local function moved(instance: Instance)
+	if applying > 0 or not watching then
+		return
+	end
+	relocated[instance] = true
+	schedule()
+end
+
+local watchOne: (instance: Instance) -> ()
+
+-- A child appeared under a watched instance whose children the files own.
+local function childAdded(child: Instance)
+	if applying > 0 or not watching or idOf[child] or connections[child] or not child.Archivable then
+		return
+	end
+	added[child] = true
+	watchOne(child)
+	for _, descendant in child:GetDescendants() do
+		if descendant.Archivable then
+			watchOne(descendant)
+		end
+	end
+	schedule()
+end
+
+watchOne = function(instance: Instance)
+	if connections[instance] then
+		return
+	end
+	local list = {}
+	parentAt[instance] = instance.Parent
+	if instance:IsA("ValueBase") then
+		-- A ValueBase's Changed fires only for Value.
+		table.insert(
+			list,
+			instance.Changed:Connect(function()
+				mark(instance, "props")
+			end)
+		)
+		table.insert(
+			list,
+			instance:GetPropertyChangedSignal("Name"):Connect(function()
+				mark(instance, "name")
+			end)
+		)
+		table.insert(
+			list,
+			instance.AncestryChanged:Connect(function(child)
+				if child == instance then
+					moved(instance)
+				end
+			end)
+		)
+	else
+		local tracked = propertiesOf(instance.ClassName).tracked
+		table.insert(
+			list,
+			instance.Changed:Connect(function(property: string)
+				if property == "Name" then
+					mark(instance, "name")
+				elseif property == "Parent" then
+					moved(instance)
+				elseif property == "Source" then
+					mark(instance, "source")
+				elseif tracked[property] then
+					mark(instance, "props")
+				end
+			end)
+		)
+	end
+	table.insert(
+		list,
+		instance.AttributeChanged:Connect(function(name: string)
+			if name ~= ID_ATTRIBUTE then
+				mark(instance, "props")
+			end
+		end)
+	)
+	if not isOwned(instance) then
+		table.insert(list, instance.ChildAdded:Connect(childAdded))
+	end
+	connections[instance] = list
+end
+
+local function unwatchOne(instance: Instance)
+	local list = connections[instance]
+	if list then
+		for _, connection in list do
+			connection:Disconnect()
+		end
+	end
+	connections[instance] = nil
+	parentAt[instance] = nil
+	dirty[instance] = nil
+	relocated[instance] = nil
+	added[instance] = nil
+end
+
+-- Watch `root` and the synced instances in it.
+local function watchTree(root: Instance)
+	if not watching then
+		return
+	end
+	if idOf[root] then
+		watchOne(root)
+	end
+	for _, instance in root:GetDescendants() do
+		if idOf[instance] then
+			watchOne(instance)
+		end
+	end
+end
+
+-- Forget `root` and everything in it: unmapped and unwatched.
+local function forget(root: Instance)
+	local function one(instance: Instance)
+		local id = idOf[instance]
+		if id then
+			dropId(id)
+		end
+		unwatchOne(instance)
+	end
+	one(root)
+	for _, instance in root:GetDescendants() do
+		one(instance)
+	end
+end
+
+-- An instance and its descendants as a serializer keeps them, depth first: the order Hangar
+-- answers new ids in.
+local function preorder(root: Instance): { Instance }
+	local out = {}
+	local function walk(instance: Instance)
+		table.insert(out, instance)
+		for _, child in instance:GetChildren() do
+			if child.Archivable then
+				walk(child)
+			end
+		end
+	end
+	walk(root)
+	return out
+end
+
+local function encode(instances: { Instance }): string?
+	local ok, result = pcall(function()
+		local data = SerializationService:SerializeInstancesAsync(instances)
+		return buffer.tostring(EncodingService:Base64Encode(data))
+	end)
+	return if ok then result else nil
+end
+
+local function read(instance: Instance, name: string): (boolean, any)
+	return pcall(function()
+		return (instance :: any)[name]
+	end)
+end
+
+local function copyAttributesAndTags(from: Instance, to: Instance)
+	for name, value in from:GetAttributes() do
+		to:SetAttribute(name, value)
+	end
+	for _, tag in CollectionService:GetTags(from) do
+		CollectionService:AddTag(to, tag)
+	end
+end
+
+-- A model of `instance` alone, with its properties, attributes and tags: a new instance of its
+-- class with them copied, or for a class with saved read-only properties (a MeshPart), a clone
+-- without its children. nil when neither can be made (a service).
+local function propertyModel(instance: Instance): string?
+	local properties = propertiesOf(instance.ClassName)
+	local copy: Instance? = nil
+	if #properties.fixed > 0 then
+		local ok, clone = pcall(instance.Clone, instance)
+		if ok and clone then
+			for _, child in clone:GetChildren() do
+				child:Destroy()
+			end
+			copy = clone
+		end
+	else
+		local ok, fresh = pcall(Instance.new, instance.ClassName :: any)
+		if ok and fresh then
+			-- Twice: an alias set later (BrickColor after Color) overwrites what it aliases, and
+			-- the second pass sets that back.
+			for pass = 1, 2 do
+				for _, name in properties.writable do
+					local okRead, value = read(instance, name)
+					if okRead and typeof(value) ~= "Instance" and value ~= nil then
+						local _, now = read(fresh, name)
+						if pass == 1 or now ~= value then
+							pcall(function()
+								(fresh :: any)[name] = value
+							end)
+						end
+					end
+				end
+			end
+			fresh.Name = instance.Name
+			copyAttributesAndTags(instance, fresh)
+			copy = fresh
+		end
+	end
+	if not copy then
+		return nil
+	end
+	local model = encode({ copy })
+	copy:Destroy()
+	return model
+end
+
+-- Whether an added instance is inside another one waiting to be sent, so it goes with that.
+local function insideAdded(instance: Instance): boolean
+	local parent = instance.Parent
+	while parent do
+		if added[parent] then
+			return true
+		end
+		if idOf[parent] then
+			return false
+		end
+		parent = parent.Parent
+	end
+	return false
+end
+
+-- Take in Hangar's answer: new ids for what was renamed and moved, and for what changes brought.
+local function adopt(reply: any, instancesOf: { [number]: { Instance } })
+	if type(reply) ~= "table" then
+		return
+	end
+	if type(reply.remap) == "table" then
+		local moving: { [string]: Instance } = {}
+		for _, pair in reply.remap do
+			if type(pair) == "table" and type(pair[1]) == "string" and type(pair[2]) == "string" then
+				local instance = ids[pair[1]]
+				if instance then
+					moving[pair[2]] = instance
+					if owned and owned[pair[1]] then
+						owned[pair[2]] = true
+					end
+					dropId(pair[1])
+				end
+			end
+		end
+		for id, instance in moving do
+			setId(id, instance)
+			parentAt[instance] = instance.Parent
+		end
+	end
+	if type(reply.adopted) == "table" then
+		for _, entry in reply.adopted do
+			local list = if type(entry) == "table" then instancesOf[entry.change] else nil
+			if list and type(entry.ids) == "table" then
+				for index = 1, #list do
+					local id = entry.ids[index]
+					local instance = list[index]
+					if type(id) == "string" then
+						setId(id, instance)
+						watchOne(instance)
+						parentAt[instance] = instance.Parent
+					elseif not idOf[instance] then
+						unwatchOne(instance) -- not synced: Studio keeps it
+					end
+				end
+			end
+		end
+	end
+	if type(reply.skipped) == "table" then
+		for _, line in reply.skipped do
+			if type(line) == "string" then
+				warn(`Hangar did not write {line}`)
+			end
+		end
+	end
+end
+
+-- Send what changed since the last batch.
+flush = function()
+	scheduled = false
+	local sender = send
+	if not watching or not sender then
+		return
+	end
+	local changes = {}
+	local instancesOf: { [number]: { Instance } } = {}
+	for instance in relocated do
+		relocated[instance] = nil
+		local id = idOf[instance]
+		local parent = instance.Parent
+		if id and parent ~= parentAt[instance] then
+			local parentId = if parent then idOf[parent] else nil
+			local model = if parentId
+					and connections[parent :: Instance]
+					and not (owned and owned[parentId])
+				then encode({ instance })
+				else nil
+			if parentId and model then
+				table.insert(changes, { kind = "moved", id = id, parent = parentId, model = model })
+				instancesOf[#changes] = preorder(instance)
+				parentAt[instance] = parent
+			else
+				-- Deleted, or moved out of what the files own.
+				table.insert(changes, { kind = "removed", id = id })
+				forget(instance)
+			end
+		end
+	end
+	for instance in added do
+		if not added[instance] or insideAdded(instance) then
+			continue
+		end
+		local parent = instance.Parent
+		local parentId = if parent then idOf[parent] else nil
+		if parent == nil or (parentId and owned and owned[parentId]) then
+			forget(instance)
+		elseif parentId then
+			local model = encode({ instance })
+			if model then
+				table.insert(changes, { kind = "added", parent = parentId, model = model })
+				local list = preorder(instance)
+				instancesOf[#changes] = list
+				for _, each in list do
+					added[each] = nil
+					dirty[each] = nil
+				end
+			end
+		end
+		-- With no parent id yet, it waits for its parent's.
+	end
+	for instance, what in dirty do
+		local id = idOf[instance]
+		if id then
+			dirty[instance] = nil
+			if what.name then
+				table.insert(changes, { kind = "name", id = id, name = instance.Name })
+			end
+			if what.source and instance:IsA("LuaSourceContainer") then
+				table.insert(changes, { kind = "source", id = id, source = (instance :: any).Source })
+			end
+			if what.props then
+				table.insert(changes, { kind = "properties", id = id, model = propertyModel(instance) })
+			end
+		end
+	end
+	if #changes == 0 then
+		return
+	end
+	adopt(sender(changes), instancesOf)
+	-- What waited on an id it now has goes in the next batch.
+	for instance in added do
+		if instance.Parent and idOf[instance.Parent] then
+			schedule()
+			break
+		end
+	end
+	for instance in dirty do
+		if idOf[instance] then
+			schedule()
+			break
+		end
+	end
+end
+
+local function onTag(instance: Instance)
+	if connections[instance] then
+		mark(instance, "props")
+	end
+end
+
+local function watchTag(tag: string)
+	table.insert(tagConnections, CollectionService:GetInstanceAddedSignal(tag):Connect(onTag))
+	table.insert(tagConnections, CollectionService:GetInstanceRemovedSignal(tag):Connect(onTag))
+end
+
+-- Whether Hangar has said which subtrees Studio owns, so watching can start.
+function Sync.ready(): boolean
+	return owned ~= nil
+end
+
+-- The ids whose Studio-only children Studio owns, for a Studio that opened Hangar's place file.
+function Sync.setOwned(list: any)
+	if type(list) ~= "table" then
+		return
+	end
+	local set = {}
+	for _, id in list do
+		if type(id) == "string" then
+			set[id] = true
+		end
+	end
+	owned = set
+end
+
+-- Start sending this Studio's edits through `sender`, which posts them to Hangar and answers its
+-- reply (or nil).
+function Sync.watch(sender: (changes: { any }) -> any?)
+	send = sender
+	if watching then
+		return
+	end
+	watching = true
+	for _, instance in ids do
+		watchOne(instance)
+	end
+	for _, tag in CollectionService:GetAllTags() do
+		watchTag(tag)
+	end
+	table.insert(tagConnections, CollectionService.TagAdded:Connect(watchTag))
+end
+
+-- Stop sending edits, and drop every connection.
+function Sync.unwatch()
+	watching = false
+	for instance in connections do
+		unwatchOne(instance)
+	end
+	for _, connection in tagConnections do
+		connection:Disconnect()
+	end
+	tagConnections = {}
+	dirty, relocated, added = {}, {}, {}
+end
+
+-- ------------------------------------------------------------- hydrate
+
 -- Match Hangar's tree to this Studio, children by name and class in order, and make it the map.
--- `roots` are services as { id, name, className, children }. Counts subtrees, not instances:
--- missing are Hangar's nodes this Studio lacks, extra are Studio-only children of matched
--- instances. Changes nothing in the place.
-function Sync.hydrate(roots: any): Counts
+-- `roots` are services as { id, name, className, children, ignoreUnknownInstances?, hash? }.
+-- Counts subtrees, not instances: missing are Hangar's nodes this Studio lacks, extra are
+-- Studio-only children of matched instances. Also lists where Studio and the files disagree:
+-- scripts whose Source hash differs, missing nodes, and extra children where the files own the
+-- children (each extra keyed for resolving). Changes nothing in the place.
+function Sync.hydrate(roots: any): (Counts, Diverged)
 	if type(roots) ~= "table" then
 		error("hydrate must be a list of services", 0)
 	end
 	local found: { [string]: Instance } = {}
+	local ownedFound: { [string]: boolean } = {}
 	local counts = { matched = 0, missing = 0, extra = 0 }
-	local function match(nodes: any, children: { Instance }, isRoot: boolean)
+	local diverged: Diverged = { differs = {}, missing = {}, extra = {} }
+	local foundExtras: { [string]: Instance } = {}
+	local function match(nodes: any, children: { Instance }, parent: any)
 		if type(nodes) ~= "table" then
 			error("children must be a list", 0)
 		end
@@ -88,25 +665,55 @@ function Sync.hydrate(roots: any): Counts
 				claimed[hit] = true
 				found[node.id] = hit
 				counts.matched += 1
+				if node.ignoreUnknownInstances == true then
+					ownedFound[node.id] = true
+				end
+				if type(node.hash) == "number" and hit:IsA("LuaSourceContainer") then
+					local ok, source = pcall(function()
+						return (hit :: any).Source
+					end)
+					if ok and type(source) == "string" and sourceHash(source) ~= node.hash then
+						table.insert(diverged.differs, node.id)
+					end
+				end
 				local ok, inside = pcall(hit.GetChildren, hit)
-				match(node.children or {}, if ok then inside else {}, false)
+				match(node.children or {}, if ok then inside else {}, node)
 			else
 				counts.missing += 1
+				table.insert(diverged.missing, node.id)
 			end
 		end
 		-- Services Hangar does not sync are not Studio-only instances.
-		if not isRoot then
+		if parent then
 			for _, child in children do
 				if not claimed[child] then
 					counts.extra += 1
+					if parent.ignoreUnknownInstances ~= true and child.Archivable then
+						local key = `x{#diverged.extra + 1}`
+						foundExtras[key] = child
+						table.insert(
+							diverged.extra,
+							{ key = key, parent = parent.id, name = child.Name, className = child.ClassName }
+						)
+					end
 				end
 			end
 		end
 	end
-	match(roots, game:GetChildren(), true)
-	ids = found
-	return counts
+	match(roots, game:GetChildren(), nil)
+	local wasWatching, sender = watching, send
+	Sync.unwatch()
+	ids, idOf, owned, extras = {}, {}, ownedFound, foundExtras
+	for id, instance in found do
+		setId(id, instance)
+	end
+	if wasWatching and sender then
+		Sync.watch(sender)
+	end
+	return counts, diverged
 end
+
+-- ------------------------------------------------------------- applying
 
 -- The instances in a base64 binary model.
 local function instancesIn(model: any): { Instance }
@@ -122,38 +729,6 @@ local function lookup(id: any): Instance
 		error(`Unknown instance id {id}`, 0)
 	end
 	return instance
-end
-
-type Properties = { writable: { string }, fixed: { string } }
-local classes: { [string]: Properties } = {}
-
--- A class's properties: writable ones to copy (not Parent), and saved read-only ones (MeshContent,
--- Script.RunContext) that only a new instance can change. Computed read-only properties
--- (AssemblyMass, AbsoluteSize) are left out: they differ on an unparented copy.
-local function propertiesOf(className: string): Properties
-	local cached = classes[className]
-	if cached then
-		return cached
-	end
-	local properties: Properties = { writable = {}, fixed = {} }
-	for _, property in ReflectionService:GetPropertiesOfClass(className) do
-		local permits = property.Permits
-		if permits and permits.Read ~= nil and property.Name ~= "Parent" then
-			if permits.Write ~= nil then
-				table.insert(properties.writable, property.Name)
-			elseif property.Serialized then
-				table.insert(properties.fixed, property.Name)
-			end
-		end
-	end
-	classes[className] = properties
-	return properties
-end
-
-local function read(instance: Instance, name: string): (boolean, any)
-	return pcall(function()
-		return (instance :: any)[name]
-	end)
 end
 
 -- Whether `copy` has a saved read-only property that differs from `live`, or another class.
@@ -226,9 +801,14 @@ local function replace(id: string, live: Instance, copy: Instance)
 	copy.Parent = live.Parent
 	for _, child in live:GetChildren() do
 		child.Parent = copy
+		if parentAt[child] then
+			parentAt[child] = copy
+		end
 	end
 	live.Parent = nil -- not Destroy: undo cannot bring a destroyed instance back
-	ids[id] = copy
+	unwatchOne(live)
+	setId(id, copy)
+	watchTree(copy)
 end
 
 local function update(change: any)
@@ -260,23 +840,36 @@ local function update(change: any)
 	end
 end
 
+-- Add a model under the instance named `parent`, recording its ids and the owned ones among them.
+local function add(addition: any)
+	if type(addition) ~= "table" then
+		error("each addition must be a table", 0)
+	end
+	local parent = lookup(addition.parent)
+	if owned and type(addition.owned) == "table" then
+		for _, id in addition.owned do
+			if type(id) == "string" then
+				owned[id] = true
+			end
+		end
+	end
+	for _, root in instancesIn(addition.model) do
+		take(root)
+		root.Parent = parent
+		watchTree(root)
+	end
+end
+
 local function applyPatch(patch: any): number
 	for _, id in ipairs(patch.removed or {}) do
 		local instance = if type(id) == "string" then ids[id] else nil
 		if instance then -- already gone is fine
-			ids[id] = nil
+			forget(instance)
 			instance.Parent = nil -- not Destroy, so undo brings it back
 		end
 	end
 	for _, addition in ipairs(patch.added or {}) do
-		if type(addition) ~= "table" then
-			error("each addition must be a table", 0)
-		end
-		local parent = lookup(addition.parent)
-		for _, root in instancesIn(addition.model) do
-			take(root)
-			root.Parent = parent
-		end
+		add(addition)
 	end
 	for _, change in ipairs(patch.updated or {}) do
 		update(change)
@@ -284,16 +877,12 @@ local function applyPatch(patch: any): number
 	return patch.revision
 end
 
--- Apply one patch, removed then added then updated, as one undo step ("Hangar sync"). Studio keeps
--- script Source out of undo, so undo leaves Source edits. A patch that fails is undone whole, the
--- map included, and its error raised. Returns its revision.
-function Sync.apply(patch: any): number
-	if type(patch) ~= "table" or type(patch.revision) ~= "number" then
-		error("sync needs a revision", 0)
-	end
-	local before = table.clone(ids)
-	local recording = ChangeHistoryService:TryBeginRecording("Hangar sync")
-	local ok, outcome = pcall(applyPatch, patch)
+-- Run `f` as one undo step named `label`, quietly; if it fails, undo it whole, the map included,
+-- and raise its error.
+local function recorded(label: string, f: () -> ())
+	local before, beforeOf = table.clone(ids), table.clone(idOf)
+	local recording = ChangeHistoryService:TryBeginRecording(label)
+	local ok, problem = pcall(quietly, f)
 	if recording then
 		ChangeHistoryService:FinishRecording(
 			recording,
@@ -301,13 +890,83 @@ function Sync.apply(patch: any): number
 		)
 	end
 	if not ok then
-		ids = before
-		error(outcome, 0)
+		ids, idOf = before, beforeOf
+		error(problem, 0)
 	end
-	return outcome
 end
 
--- The instance named `id`, for tests and later writeback.
+-- Apply one patch, removed then added then updated, as one undo step ("Hangar sync"). Studio keeps
+-- script Source out of undo, so undo leaves Source edits. A patch that fails is undone whole, the
+-- map included, and its error raised. Returns its revision. An empty patch (the revision of this
+-- Studio's own edit, written back) records nothing, so the user's redo stays.
+function Sync.apply(patch: any): number
+	if type(patch) ~= "table" or type(patch.revision) ~= "number" then
+		error("sync needs a revision", 0)
+	end
+	if next(patch.removed or {}) == nil and next(patch.added or {}) == nil and next(patch.updated or {}) == nil then
+		return patch.revision
+	end
+	local revision = 0
+	recorded("Hangar sync", function()
+		revision = applyPatch(patch)
+	end)
+	return revision
+end
+
+-- Resolve divergences in favor of the files (`args.keep` "files"): set scripts' Source
+-- (`updated`), add what Studio lacks (`added`), and remove Studio-only instances by key
+-- (`discard`), as one undo step. Or of Studio ("studio"): send scripts (`send`, ids) and
+-- Studio-only instances (`extra`, keys) to Hangar as edits, now.
+function Sync.resolve(args: any): any
+	if type(args) ~= "table" then
+		error("resolve needs arguments", 0)
+	end
+	if args.keep == "files" then
+		recorded("Hangar: keep files", function()
+			for _, change in ipairs(if type(args.updated) == "table" then args.updated else {}) do
+				update(change)
+			end
+			for _, addition in ipairs(if type(args.added) == "table" then args.added else {}) do
+				add(addition)
+			end
+			for _, key in ipairs(if type(args.discard) == "table" then args.discard else {}) do
+				local instance = if type(key) == "string" then extras[key] else nil
+				if instance then
+					extras[key] = nil
+					instance.Parent = nil -- not Destroy, so undo brings it back
+				end
+			end
+		end)
+		return { kept = "files" }
+	elseif args.keep == "studio" then
+		if not watching then
+			error("Two-way sync is not running in this Studio", 0)
+		end
+		for _, id in ipairs(if type(args.send) == "table" then args.send else {}) do
+			local instance = if type(id) == "string" then ids[id] else nil
+			if instance then
+				local entry = dirty[instance] or {}
+				entry.source = true
+				dirty[instance] = entry
+			end
+		end
+		for _, key in ipairs(if type(args.extra) == "table" then args.extra else {}) do
+			local instance = if type(key) == "string" then extras[key] else nil
+			if instance and instance.Parent then
+				extras[key] = nil
+				added[instance] = true
+				for _, each in preorder(instance) do
+					watchOne(each)
+				end
+			end
+		end
+		flush()
+		return { kept = "studio" }
+	end
+	error("keep must be files or studio", 0)
+end
+
+-- The instance named `id`, for tests.
 function Sync.get(id: string): Instance?
 	return ids[id]
 end
