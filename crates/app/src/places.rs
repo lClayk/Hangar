@@ -522,6 +522,20 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
         })
         .collect();
     let log = sheet.log.clone().unwrap_or_else(|| sync.log.clone());
+    // A stopped place's sheet offers the one thing to do next.
+    let start = workspace
+        .places
+        .iter()
+        .position(|p| p.name == sheet.place)
+        .filter(|_| sheet.lane == 0 && sync.state == SyncState::Off && mode != SyncMode::None)
+        .map(|place| {
+            button("sync-start", "Start sync", Tone::Secondary, Some("play")).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.run(Command::Sync { workspace: this.workspace_id(), place, on: true });
+                    cx.notify();
+                },
+            ))
+        });
     div()
         .pb(px(20.))
         .child(
@@ -542,6 +556,7 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
                         .text_color(rgb(c().title))
                         .child(title),
                 )
+                .children(start)
                 .child(
                     close_button("sync-close")
                         .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
@@ -564,7 +579,7 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
                     .children(sync.errors.iter().map(|e| mono(e.clone()).px(px(20.)).text_color(rgb(c().red)))),
             )
         })
-        .child(section(format!("Log {}", log.len())))
+        .child(section(if log.is_empty() { "Log".into() } else { format!("Log {}", log.len()) }))
         .child(
             div()
                 .id("sync-log")
