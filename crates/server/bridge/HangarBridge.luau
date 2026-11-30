@@ -2,8 +2,9 @@
 -- SPDX-License-Identifier: MPL-2.0
 -- Hangar bridge: Hangar Sync's Studio plugin, for the Hangar app and the standalone hangar-sync
 -- CLI alike (both serve the same bridge port protocol), and for Hangar MCP hosting the port itself.
--- This is the plugin's top-level Script; its child ModuleScript Sync applies Hangar Sync
--- (Sync.luau), and Tools runs Hangar MCP's Studio tools (Tools.luau).
+-- This is the plugin's top-level Script; its child ModuleScripts are Sync, which applies Hangar
+-- Sync (Sync.luau), Tools, which runs Hangar MCP's Studio tools (Tools.luau), and Widget, which
+-- draws the Hangar Sync widget (Widget.luau).
 --
 -- The bridge is dormant until activated, so Studios nobody connected are left alone: no requests,
 -- no loops, only a Hangar toolbar button that opens the Hangar Sync widget. The widget's Connect
@@ -68,8 +69,9 @@ local StudioTestService = game:GetService("StudioTestService")
 
 local Sync = require(script.Sync)
 local Tools = require(script.Tools)
+local Widget = require(script.Widget)
 
-local VERSION = 8
+local VERSION = 9
 -- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
@@ -641,6 +643,8 @@ local session = 0
 -- Shows a poll's answer (nil: the host did not answer) in the widget, set up once it exists, with
 -- who holds the Team Create sync lock.
 local showAnswer: (body: any?, lockedBy: string?) -> () = function() end
+-- Why the last hydrate or patch failed, for the widget, until a later one works.
+local syncProblem: string? = nil
 
 -- Post a batch of this Studio's edits to Hangar and answer its reply: new ids for what was renamed,
 -- moved and added, and what was not written. A batch too large to send goes edit by edit.
@@ -737,9 +741,10 @@ local function poll(context: string, mine: number)
 			local matched, counts, found = pcall(Sync.hydrate, body.hydrate)
 			if matched then
 				-- A new map: revisions applied before it belong to an earlier tree.
-				hydrated, synced, diverged = counts, nil, found
+				hydrated, synced, diverged, syncProblem = counts, nil, found, nil
 			else
 				syncError = `Hydrate failed: {counts}`
+				syncProblem = syncError
 			end
 		end
 		if edit and body and body.owned ~= nil then
@@ -748,9 +753,10 @@ local function poll(context: string, mine: number)
 		if syncing and body and body.sync ~= nil then
 			local applied, revision = pcall(Sync.apply, body.sync)
 			if applied then
-				synced = revision
+				synced, syncProblem = revision, nil
 			else
 				syncError = tostring(revision)
+				syncProblem = syncError
 			end
 		end
 		if edit and body and body.writeback == true and Sync.ready() then
@@ -1078,168 +1084,182 @@ local function savedPort(): number
 end
 
 local active = false
--- The last poll's answer (nil until the host answers), who holds the Team Create sync lock, and
--- whether a Use files / Keep Studio choice is on its way.
+-- The last poll's answer (nil until the host answers), who holds the Team Create sync lock,
+-- whether a Use files / Keep Studio choice is on its way, the host and project of the last answer
+-- (so a host that stops answering is named), and a port that was not one.
 local answer: { [string]: any }? = nil
 local lockedBy: string? = nil
 local choosing = false
-
--- The Hangar Sync widget: Connect with a port, or the connection with Disconnect. Static: it
--- changes only when something it shows does.
-local BLACK, WHITE, DIM, FIELD =
-	Color3.new(0, 0, 0), Color3.new(1, 1, 1), Color3.fromRGB(150, 150, 150), Color3.fromRGB(38, 38, 38)
-local REGULAR = Font.new("rbxasset://fonts/families/BuilderSans.json")
-local BOLD = Font.new("rbxasset://fonts/families/BuilderSans.json", Enum.FontWeight.Bold)
-
-local widget = plugin:CreateDockWidgetPluginGuiAsync(
-	"HangarSync",
-	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 300, 170, 240, 140)
-)
-widget.Title = "Hangar Sync"
-widget.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-
-local root = Instance.new("Frame")
-root.Size = UDim2.fromScale(1, 1)
-root.BackgroundColor3 = BLACK
-root.BorderSizePixel = 0
-root.Parent = widget
-local padding = Instance.new("UIPadding")
-padding.PaddingTop, padding.PaddingBottom = UDim.new(0, 12), UDim.new(0, 12)
-padding.PaddingLeft, padding.PaddingRight = UDim.new(0, 12), UDim.new(0, 12)
-padding.Parent = root
-local list = Instance.new("UIListLayout")
-list.Padding = UDim.new(0, 8)
-list.SortOrder = Enum.SortOrder.LayoutOrder
-list.Parent = root
-
-local function text(class: "TextLabel" | "TextBox" | "TextButton", parent: Instance, font: Font, size: number): any
-	local item = Instance.new(class) :: any
-	item.BackgroundTransparency = 1
-	item.BorderSizePixel = 0
-	item.FontFace = font
-	item.TextSize = size
-	item.TextColor3 = WHITE
-	item.Parent = parent
-	return item
-end
-
-local function line(order: number, font: Font, size: number, color: Color3): TextLabel
-	local label = text("TextLabel", root, font, size)
-	label.LayoutOrder = order
-	label.Size = UDim2.new(1, 0, 0, 0)
-	label.AutomaticSize = Enum.AutomaticSize.Y
-	label.TextColor3 = color
-	label.TextXAlignment = Enum.TextXAlignment.Left
-	label.TextWrapped = true
-	return label
-end
-
-local function row(order: number): Frame
-	local frame = Instance.new("Frame")
-	frame.LayoutOrder = order
-	frame.Size = UDim2.new(1, 0, 0, 28)
-	frame.BackgroundTransparency = 1
-	frame.Parent = root
-	local layout = Instance.new("UIListLayout")
-	layout.FillDirection = Enum.FillDirection.Horizontal
-	layout.VerticalAlignment = Enum.VerticalAlignment.Center
-	layout.Padding = UDim.new(0, 8)
-	layout.SortOrder = Enum.SortOrder.LayoutOrder
-	layout.Parent = frame
-	return frame
-end
-
-local title = line(1, BOLD, 18, WHITE)
-local detail = line(2, REGULAR, 14, DIM)
-
-local portRow = row(3)
-local portLabel = text("TextLabel", portRow, REGULAR, 14)
-portLabel.Size = UDim2.new(0, 32, 1, 0)
-portLabel.Text = "Port"
-portLabel.TextXAlignment = Enum.TextXAlignment.Left
-local portBox: TextBox = text("TextBox", portRow, REGULAR, 14)
-portBox.Size = UDim2.new(0, 80, 1, 0)
-portBox.BackgroundTransparency = 0
-portBox.BackgroundColor3 = FIELD
-portBox.ClearTextOnFocus = false
-
-local buttons = row(4)
-local function button(label: string, order: number): TextButton
-	local item: TextButton = text("TextButton", buttons, BOLD, 14)
-	item.LayoutOrder = order
-	item.Size = UDim2.fromScale(0, 1)
-	item.AutomaticSize = Enum.AutomaticSize.X
-	item.BackgroundTransparency = 0
-	item.BackgroundColor3 = FIELD
-	item.AutoButtonColor = true
-	item.Text = label
-	local inset = Instance.new("UIPadding")
-	inset.PaddingLeft, inset.PaddingRight = UDim.new(0, 12), UDim.new(0, 12)
-	inset.Parent = item
-	return item
-end
-local connectButton = button("Connect", 1)
-local filesButton = button("Use files", 2)
-local studioButton = button("Keep Studio", 3)
-local disconnectButton = button("Disconnect", 4)
+local lastHost: string?, lastProject: string? = nil, nil
+local portProblem: string? = nil
 
 local function count(value: any): number
 	return if type(value) == "number" then value else 0
 end
 
-local function refresh()
-	local pending = if active and answer and type(answer.pending) == "table" then answer.pending else nil
-	portRow.Visible = not active
-	connectButton.Visible = not active
-	disconnectButton.Visible = active
-	filesButton.Visible = pending ~= nil and not choosing
-	studioButton.Visible = pending ~= nil and not choosing
+-- "3 changed · 1 only in Studio": the first-connect differences, leaving out what is none.
+local function differences(pending: { [string]: any }): string
+	local parts = {}
+	local kinds = {
+		{ pending.differs, "changed" },
+		{ pending.filesOnly, "only in files" },
+		{ pending.studioOnly, "only in Studio" },
+	}
+	for _, part in kinds do
+		if count(part[1]) > 0 then
+			table.insert(parts, `{count(part[1])} {part[2]}`)
+		end
+	end
+	return table.concat(parts, " · ")
+end
+
+-- The first line of `text`, at most `most` characters.
+local function firstLine(text: string, most: number): string
+	local line = string.match(text, "^[^\n]*") or text
+	local cut = utf8.offset(line, most + 1)
+	return if cut then string.sub(line, 1, cut - 1) .. "..." else line
+end
+
+-- What the widget shows for the connection as it is now.
+local function view(): Widget.View
 	if not active then
-		title.Text = "Not connected"
-		detail.Text = "Run hangar-sync serve in a project folder, or open Hangar, then Connect."
-		return
+		return {
+			tone = if portProblem then "error" else "off",
+			title = "Not connected",
+			state = portProblem or "Open Hangar or hangar-sync serve first.",
+			controls = "connect",
+		}
 	end
 	if answer == nil then
-		title.Text = "Connecting"
-		detail.Text = `Nothing answers on port {hangarPort} yet. Trying again every few seconds.`
-		return
+		if lastHost then
+			return {
+				tone = "busy",
+				title = lastProject or lastHost,
+				state = `{lastHost} stopped answering. Retrying.`,
+				detail = `port {hangarPort}`,
+				controls = "stop",
+			}
+		end
+		return {
+			tone = "busy",
+			title = "Connecting",
+			state = "Waiting for Hangar or hangar-sync.",
+			detail = `port {hangarPort}`,
+			controls = "stop",
+			stop = "Cancel",
+		}
 	end
 	local host = if type(answer.host) == "string" then answer.host else "Hangar"
 	local project = if type(answer.project) == "string" then answer.project else nil
 	local revision = if type(answer.revision) == "number" then answer.revision else nil
 	local applied = if type(answer.applied) == "number" then answer.applied else synced
-	local state
-	if pending and choosing then
-		state = "Applying your choice."
-	elseif pending then
-		state = `Studio and the files differ: {count(pending.differs)} changed, {count(pending.filesOnly)} only in files, {count(
-			pending.studioOnly
-		)} only in Studio. Nothing changes until you pick.`
+	local pending = if type(answer.pending) == "table" then answer.pending else nil
+	local title = project or host
+	local detail = if revision and revision > 0
+		then `{host} · port {hangarPort} · revision {revision}`
+		else `{host} · port {hangarPort}`
+	if pending then
+		return {
+			tone = "busy",
+			title = title,
+			state = if choosing then "Applying your choice." else "Studio and the files differ.",
+			detail = differences(pending),
+			controls = if choosing then "stop" else "choose",
+		}
+	elseif syncProblem then
+		return {
+			tone = "error",
+			title = title,
+			state = `Sync failed: {firstLine(syncProblem, 140)}`,
+			detail = detail,
+			controls = "stop",
+		}
 	elseif lockedBy then
-		state = `Team Create: {lockedBy} syncs this place, so this Studio does not.`
+		return {
+			tone = "busy",
+			title = title,
+			state = `{lockedBy} syncs this place in Team Create.`,
+			detail = detail,
+			controls = "stop",
+		}
 	elseif revision and applied == revision then
-		state = `Synced at revision {revision}`
+		return {
+			tone = "ok",
+			title = title,
+			state = "Synced with the files.",
+			detail = detail,
+			controls = "stop",
+		}
 	elseif revision then
-		state = `Syncing to revision {revision}`
+		return {
+			tone = "busy",
+			title = title,
+			state = "Syncing the latest file changes.",
+			detail = detail,
+			controls = "stop",
+		}
 	elseif project then
-		state = "Studio tools only, no file sync"
-	else
-		state = "This place is not one this host serves"
+		return {
+			tone = "ok",
+			title = title,
+			state = "Connected for Studio tools. No files sync.",
+			detail = detail,
+			controls = "stop",
+		}
 	end
-	title.Text = project or "No project"
-	detail.Text = `{host} on port {hangarPort}\n{state}`
+	return {
+		tone = "error",
+		title = title,
+		state = "This host does not serve this place.",
+		detail = detail,
+		controls = "stop",
+	}
+end
+
+local activate: () -> ()
+local disconnect: () -> ()
+local choose: (keep: "files" | "studio") -> ()
+local refresh: () -> ()
+
+local widget = Widget.new(plugin, {
+	connect = function(text: string)
+		local port = tonumber(text)
+		if not port or port % 1 ~= 0 or port < 1 or port > 65535 then
+			portProblem = "The port is a whole number from 1 to 65535."
+			refresh()
+			return
+		end
+		portProblem = nil
+		plugin:SetSetting(PORT_SETTING, port)
+		hangarPort = port
+		activate()
+	end,
+	choose = function(keep)
+		choose(keep)
+	end,
+	stop = function()
+		disconnect()
+	end,
+})
+
+refresh = function()
+	widget.show(view())
 end
 
 showAnswer = function(body: any?, locked: string?)
 	answer, lockedBy = body, locked
+	if body then
+		lastHost = if type(body.host) == "string" then body.host else "Hangar"
+		lastProject = if type(body.project) == "string" then body.project else nil
+	end
 	refresh()
 end
 
-local function activate()
+activate = function()
 	if active then
 		return
 	end
-	active, answer = true, nil
+	active, answer, lastHost, lastProject = true, nil, nil, nil
 	session += 1
 	coreGui:SetAttribute(ACTIVE_ATTRIBUTE, true)
 	storage:SetAttribute(ACTIVE_ATTRIBUTE, true)
@@ -1252,11 +1272,11 @@ local function activate()
 end
 
 -- Stop polling and syncing, and tell the host this Studio left.
-local function disconnect()
+disconnect = function()
 	if not active then
 		return
 	end
-	active, answer, lockedBy, choosing = false, nil, nil, false
+	active, answer, lockedBy, choosing, syncProblem = false, nil, nil, false, nil
 	session += 1
 	Sync.unwatch()
 	pcall(releaseLock)
@@ -1275,7 +1295,7 @@ end
 
 -- Settle every divergence the first match found, for the files or for Studio. The host answers
 -- once Studio has applied it; until then nothing else syncs.
-local function choose(keep: string)
+choose = function(keep)
 	choosing = true
 	refresh()
 	local mine = session
@@ -1292,32 +1312,14 @@ local function choose(keep: string)
 	end)
 end
 
-connectButton.Activated:Connect(function()
-	local port = tonumber(portBox.Text)
-	if not port or port % 1 ~= 0 or port < 1 or port > 65535 then
-		detail.Text = "The port is a whole number from 1 to 65535."
-		return
-	end
-	plugin:SetSetting(PORT_SETTING, port)
-	hangarPort = port
-	activate()
-end)
-disconnectButton.Activated:Connect(disconnect)
-filesButton.Activated:Connect(function()
-	choose("files")
-end)
-studioButton.Activated:Connect(function()
-	choose("studio")
-end)
-
 local toolbarButton = plugin:CreateToolbar("Hangar"):CreateButton("Hangar", "Show Hangar Sync", "")
 toolbarButton.ClickableWhenViewportHidden = true
-toolbarButton:SetActive(widget.Enabled)
+toolbarButton:SetActive(widget.gui.Enabled)
 toolbarButton.Click:Connect(function()
-	widget.Enabled = not widget.Enabled
+	widget.gui.Enabled = not widget.gui.Enabled
 end)
-widget:GetPropertyChangedSignal("Enabled"):Connect(function()
-	toolbarButton:SetActive(widget.Enabled)
+widget.gui:GetPropertyChangedSignal("Enabled"):Connect(function()
+	toolbarButton:SetActive(widget.gui.Enabled)
 end)
 
 if remembered or (token and confirmed(token)) then
@@ -1325,5 +1327,5 @@ if remembered or (token and confirmed(token)) then
 else
 	hangarPort = savedPort()
 end
-portBox.Text = tostring(hangarPort)
+widget.setPort(hangarPort)
 refresh()

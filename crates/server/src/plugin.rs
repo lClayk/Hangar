@@ -1,5 +1,5 @@
 //! Installing Hangar's bridge, HangarBridge.rbxm: built in process from the Luau sources in
-//! bridge/ (MPL-2.0, see bridge/LICENSE), a Script with its Sync and Tools modules. The Hangar app,
+//! bridge/ (MPL-2.0, see bridge/LICENSE), a Script with its Sync, Tools and Widget modules. The Hangar app,
 //! hangar-sync and Hangar MCP install the same plugin.
 
 use std::path::{Path, PathBuf};
@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 /// The bridge plugin's file in Studio's Plugins folder. Rojo Manager's is RojoManagerRojo.rbxm.
 pub const BRIDGE_PLUGIN: &str = "HangarBridge.rbxm";
 /// The `VERSION` in bridge/HangarBridge.luau; raise both together.
-pub const BRIDGE_VERSION: u32 = 8;
+pub const BRIDGE_VERSION: u32 = 9;
 const BRIDGE_SCRIPT: &str = include_str!("../bridge/HangarBridge.luau");
 const SYNC_MODULE: &str = include_str!("../bridge/Sync.luau");
 const TOOLS_MODULE: &str = include_str!("../bridge/Tools.luau");
+const WIDGET_MODULE: &str = include_str!("../bridge/Widget.luau");
 
 /// What an installed bridge was built from, recorded as bridge.json in Hangar's data folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,9 +44,13 @@ pub fn plugins_dir() -> Option<PathBuf> {
     Some(local.join("Roblox").join("Plugins"))
 }
 
-/// The bridge plugin: the HangarBridge Script with its Sync and Tools ModuleScripts.
+/// The bridge plugin: the HangarBridge Script with its Sync, Tools and Widget ModuleScripts.
 pub fn bridge_plugin() -> Vec<u8> {
-    let modules = [("ModuleScript", "Sync", SYNC_MODULE), ("ModuleScript", "Tools", TOOLS_MODULE)];
+    let modules = [
+        ("ModuleScript", "Sync", SYNC_MODULE),
+        ("ModuleScript", "Tools", TOOLS_MODULE),
+        ("ModuleScript", "Widget", WIDGET_MODULE),
+    ];
     hangar_sync::script_model(("Script", "HangarBridge", BRIDGE_SCRIPT), &modules)
 }
 
@@ -101,7 +106,11 @@ mod tests {
         let modules: Vec<_> = modules.iter().map(|m| (m.name.as_str(), m.class.as_str(), source(m))).collect();
         assert_eq!(
             modules,
-            [("Sync", "ModuleScript", SYNC_MODULE.into()), ("Tools", "ModuleScript", TOOLS_MODULE.into())]
+            [
+                ("Sync", "ModuleScript", SYNC_MODULE.into()),
+                ("Tools", "ModuleScript", TOOLS_MODULE.into()),
+                ("Widget", "ModuleScript", WIDGET_MODULE.into())
+            ]
         );
         let built = BridgeBuild { bridge: BRIDGE_VERSION, size: file.len() as u64 };
         assert_eq!(installed_bridge(&plugins, &data), Some(built));
