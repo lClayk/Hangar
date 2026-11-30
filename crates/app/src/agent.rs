@@ -74,7 +74,8 @@ fn span(duration: Duration) -> String {
 }
 
 /// What the agent did in a line of numbers: files changed with lines added and removed (its latest
-/// change counts, as its working copy's diff), playtests, and how long it has worked.
+/// change counts, as its working copy's diff), playtests, and how long it has worked. Counts that
+/// are zero are left out.
 fn summary(agent: &Agent, now: SystemTime) -> Option<Div> {
     let started = agent.events.iter().find(|e| matches!(e.kind, EventKind::Started))?.at;
     let end = if agent.live() { now } else { agent.events.last().map_or(now, |e| e.at) };
@@ -86,7 +87,7 @@ fn summary(agent: &Agent, now: SystemTime) -> Option<Div> {
     let stat = |value: String, label: &'static str| {
         div().flex().items_baseline().gap(px(5.)).child(row_title(value)).child(meta(label))
     };
-    let (files, added, removed) = changed.unwrap_or_default();
+    // Only what happened: no "0 files" or "0 playtests".
     Some(
         div()
             .flex()
@@ -95,9 +96,8 @@ fn summary(agent: &Agent, now: SystemTime) -> Option<Div> {
             .gap_x(px(20.))
             .gap_y(px(6.))
             .mt(px(16.))
-            .child(stat(files.to_string(), if files == 1 { "file" } else { "files" }))
-            .when(changed.is_some(), |d| {
-                d.child(
+            .when_some(changed, |d, (files, added, removed)| {
+                d.child(stat(files.to_string(), if files == 1 { "file" } else { "files" })).child(
                     div()
                         .flex()
                         .gap(px(6.))
@@ -105,7 +105,9 @@ fn summary(agent: &Agent, now: SystemTime) -> Option<Div> {
                         .child(div().text_color(rgb(c().red)).child(format!("-{removed}"))),
                 )
             })
-            .child(stat(playtests.to_string(), if playtests == 1 { "playtest" } else { "playtests" }))
+            .when(playtests > 0, |d| {
+                d.child(stat(playtests.to_string(), if playtests == 1 { "playtest" } else { "playtests" }))
+            })
             .child(stat(span(end.duration_since(started).unwrap_or_default()), "working")),
     )
 }
@@ -316,27 +318,34 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         ));
     }
     let (studio, lane, place_name) = (agent.studio, agent.lane, agent.place.clone());
-    props = props.child(prop_row(
-        "Studio",
-        div()
-            .flex()
-            .flex_1()
-            .items_center()
-            .child(div().flex_1().child(match studio {
-                Studio::Closed => "Closed",
-                Studio::Hidden => "Hidden",
-                Studio::Shown => "Shown",
-            }))
-            // Only a working lane has a Studio of its own to show.
-            .when(live && lane > 0, |d| {
-                d.child(
-                    button_sm("toggle-studio", if studio == Studio::Shown { "Hide" } else { "Show" }, Tone::Secondary)
+    // A task no agent has claimed has no Studio yet.
+    props = props.when(status != Status::Queued, |props| {
+        props.child(prop_row(
+            "Studio",
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .child(div().flex_1().child(match studio {
+                    Studio::Closed => "Closed",
+                    Studio::Hidden => "Hidden",
+                    Studio::Shown => "Shown",
+                }))
+                // Only a working lane has a Studio of its own to show.
+                .when(live && lane > 0, |d| {
+                    d.child(
+                        button_sm(
+                            "toggle-studio",
+                            if studio == Studio::Shown { "Hide" } else { "Show" },
+                            Tone::Secondary,
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_studio(place_name.clone(), lane, studio.toggled(), cx)
                         })),
-                )
-            }),
-    ));
+                    )
+                }),
+        ))
+    });
     let skills = agent.skills.iter().enumerate().map(|(i, name)| {
         let found = workspace.skills.iter().position(|s| &s.name == name);
         let label = if i + 1 < agent.skills.len() { format!("{name},") } else { name.clone() };
@@ -602,14 +611,14 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
             .tooltip(tip_keys(hint, keys))
             .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(to), cx)))
     };
+    let open = view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Agent(index));
     let top = top_bar(view.glyph(index, status, 16.), agent.title.clone(), None)
         .child(div().flex_1())
         .child(
             tool_button("agent-more", "dots")
-                .when(view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Agent(index)), |d| {
-                    d.bg(rgba(c().lift_hover))
-                })
-                .tooltip(tip("More"))
+                // While its menu is open, the tooltip would sit on top of it.
+                .when(open, |d| d.bg(rgba(c().lift_hover)))
+                .when(!open, |d| d.tooltip(tip("More")))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     // Under the dots, right-aligned with them.
                     let at = point(window.viewport_size().width - px(138.), px(TITLE_BAR + 40.));
