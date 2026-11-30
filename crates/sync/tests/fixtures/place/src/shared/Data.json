@@ -1,0 +1,1 @@
+{ "name": "Sword", "damage": 10.5, "count": 3, "tags": ["a", "b"], "nested": { "ok": true, "none": null }, "empty": [], "weird key": "x\"y\n" }

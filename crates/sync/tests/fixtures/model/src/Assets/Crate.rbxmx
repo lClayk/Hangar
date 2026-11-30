@@ -1,0 +1,22 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+  <Item class="Model" referent="RBX0">
+    <Properties>
+      <string name="Name">Ignored</string>
+      <Ref name="PrimaryPart">RBX1</Ref>
+    </Properties>
+    <Item class="Part" referent="RBX1">
+      <Properties>
+        <string name="Name">Base</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size"><X>4</X><Y>1</Y><Z>4</Z></Vector3>
+      </Properties>
+    </Item>
+    <Item class="WeldConstraint" referent="RBX2">
+      <Properties>
+        <string name="Name">Weld</string>
+        <Ref name="Part0">RBX1</Ref>
+        <Ref name="Part1">null</Ref>
+      </Properties>
+    </Item>
+  </Item>
+</roblox>

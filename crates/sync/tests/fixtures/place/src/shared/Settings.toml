@@ -1,0 +1,6 @@
+title = "Game"
+rate = 0.25
+max = 4
+[server]
+region = "eu"
+ports = [1, 2]

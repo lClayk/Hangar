@@ -1,0 +1,11 @@
+{
+  "name": "MyPlugin",
+  "emitLegacyScripts": false,
+  "globIgnorePaths": ["src/**/*.draft.luau"],
+  "syncRules": [{ "pattern": "*.notes", "use": "text", "suffix": ".notes" }],
+  "tree": {
+    "$path": "src",
+    "$properties": { "Archivable": true },
+    "Settings": { "$className": "Configuration", "$ignoreUnknownInstances": false, "Volume": { "$className": "NumberValue", "$properties": { "Value": 0.5 } } }
+  }
+}

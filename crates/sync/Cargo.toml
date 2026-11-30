@@ -1,0 +1,27 @@
+[package]
+name = "hangar-sync"
+description = "Hangar's sync engine: loads Rojo projects into an instance tree, diffs it into patches, builds place and model files and sourcemaps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+rbx_dom_weak = "4.2"
+rbx_binary = "3"
+rbx_xml = "3"
+rbx_types = { version = "3.1", features = ["serde"] }
+rbx_reflection = "7"
+rbx_reflection_database = "3"
+base64 = "0.22"
+globset = "0.4"
+jsonc-parser = { version = "0.34", features = ["serde"] }
+toml = "0.9"
+yaml-rust2 = "0.13"
+csv = "1.4"
+notify = "8"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,8 @@
+{
+  "className": "Model",
+  "attributes": { "Rojo_Target_PrimaryPart": "thing-root" },
+  "children": [
+    { "name": "Root", "className": "Part", "id": "thing-root", "properties": { "Anchored": true, "Size": [2, 2, 2] }, "tags": ["Spawn"] },
+    { "name": "Light", "className": "PointLight", "properties": { "Brightness": 2, "Range": 12 } }
+  ]
+}

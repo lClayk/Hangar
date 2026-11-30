@@ -1,0 +1,50 @@
+{
+  // Comments and trailing commas are allowed (jsonc).
+  "name": "MyGame",
+  "globIgnorePaths": ["**/*.spec.luau"],
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "Shared": { "$path": "src/shared" },
+      "Lib": { "$path": "lib" },
+      "Config": {
+        "$className": "Configuration",
+        "$attributes": { "Speed": 16, "Label": "fast", "Enabled": true, "Offset": { "Vector3": [1, 2, 3] } },
+        "MaxPlayers": { "$className": "IntValue", "$properties": { "Value": 12 } },
+      },
+    },
+    "ServerScriptService": { "$path": "src/server" },
+    "StarterPlayer": {
+      "StarterPlayerScripts": { "$path": "src/client" },
+    },
+    "Lighting": { "$properties": { "Ambient": [0.1, 0.2, 0.3], "ClockTime": 14.5, "Technology": "Future" } },
+    "Workspace": {
+      "$properties": { "Gravity": 100 },
+      "Baseplate": {
+        "$className": "Part",
+        "$properties": {
+          "Size": [64, 1, 64],
+          "Anchored": true,
+          "Color": [0.2, 0.4, 0.6],
+          "Material": "Grass",
+          "CFrame": [0, -0.5, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+        },
+      },
+      "Sign": {
+        "$className": "Part",
+        "Gui": {
+          "$className": "SurfaceGui",
+          "Title": {
+            "$className": "TextLabel",
+            "$properties": {
+              "Size": { "UDim2": [[1, 0], [0.5, 10]] },
+              "Text": "Hello",
+              "FontFace": { "family": "rbxasset://fonts/families/GothamSSm.json", "weight": "Bold", "style": "Normal" },
+              "TextColor3": [1, 0.5, 0],
+            },
+          },
+        },
+      },
+    },
+  },
+}

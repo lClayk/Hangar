@@ -1,0 +1,8 @@
+{
+  "name": "Scripts",
+  "globIgnorePaths": ["src/skip/**", "!src/skip/keep.luau"],
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": { "$path": "src" }
+  }
+}

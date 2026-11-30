@@ -1,0 +1,173 @@
+//! Rojo's file formats that describe instances: project files, `.meta.json` and `.model.json`.
+
+use serde_json::{Map, Value};
+
+/// Parses JSON the way Rojo does: comments and trailing commas allowed.
+pub(crate) fn parse_json(text: &str) -> Result<Value, String> {
+    let options = jsonc_parser::ParseOptions::default();
+    let value: Option<Value> = jsonc_parser::parse_to_serde_value(text, &options).map_err(|e| e.to_string())?;
+    value.ok_or_else(|| "file contains no JSON value".to_string())
+}
+
+/// A `*.project.json` file.
+#[derive(Debug)]
+pub(crate) struct Project {
+    pub name: String,
+    pub tree: ProjectNode,
+    pub glob_ignore_paths: Vec<String>,
+    pub sync_rules: Vec<SyncRule>,
+    pub emit_legacy_scripts: Option<bool>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SyncRule {
+    pub pattern: String,
+    pub exclude: Option<String>,
+    pub use_: String,
+    pub suffix: Option<String>,
+}
+
+/// One node of a project's `tree`. Children are sorted by name, as Rojo orders them.
+#[derive(Debug, Default)]
+pub(crate) struct ProjectNode {
+    pub class_name: Option<String>,
+    /// `$path`, and whether it was `{"optional": ...}`.
+    pub path: Option<(String, bool)>,
+    pub properties: Map<String, Value>,
+    pub attributes: Map<String, Value>,
+    pub ignore_unknown_instances: Option<bool>,
+    pub id: Option<String>,
+    pub children: Vec<(String, ProjectNode)>,
+}
+
+fn string(value: &Value, what: &str) -> Result<String, String> {
+    value.as_str().map(str::to_string).ok_or_else(|| format!("{what} must be a string"))
+}
+
+fn object(value: &Value, what: &str) -> Result<Map<String, Value>, String> {
+    value.as_object().cloned().ok_or_else(|| format!("{what} must be an object"))
+}
+
+impl Project {
+    pub fn parse(text: &str) -> Result<Project, String> {
+        let value = parse_json(text)?;
+        let map = value.as_object().ok_or("a project must be a JSON object")?;
+        let name = string(map.get("name").ok_or("the project has no \"name\"")?, "name")?;
+        let tree = ProjectNode::parse(map.get("tree").ok_or("the project has no \"tree\"")?, "tree")?;
+        let glob_ignore_paths = match map.get("globIgnorePaths") {
+            Some(Value::Array(items)) => {
+                items.iter().map(|v| string(v, "globIgnorePaths entries")).collect::<Result<_, _>>()?
+            }
+            Some(_) => return Err("globIgnorePaths must be an array".into()),
+            None => Vec::new(),
+        };
+        let sync_rules = match map.get("syncRules") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|rule| {
+                    let field = |key: &str| rule.get(key).map(|v| string(v, &format!("syncRules {key}"))).transpose();
+                    Ok(SyncRule {
+                        pattern: field("pattern")?.ok_or("a sync rule has no \"pattern\"")?,
+                        exclude: field("exclude")?,
+                        use_: field("use")?.ok_or("a sync rule has no \"use\"")?,
+                        suffix: field("suffix")?,
+                    })
+                })
+                .collect::<Result<_, String>>()?,
+            Some(_) => return Err("syncRules must be an array".into()),
+            None => Vec::new(),
+        };
+        let emit_legacy_scripts = map.get("emitLegacyScripts").and_then(Value::as_bool);
+        Ok(Project { name, tree, glob_ignore_paths, sync_rules, emit_legacy_scripts })
+    }
+}
+
+impl ProjectNode {
+    fn parse(value: &Value, at: &str) -> Result<ProjectNode, String> {
+        let map = value.as_object().ok_or_else(|| format!("{at} must be an object"))?;
+        let mut node = ProjectNode::default();
+        for (key, value) in map {
+            match key.as_str() {
+                "$className" => node.class_name = Some(string(value, &format!("{at}.$className"))?),
+                "$path" => {
+                    node.path = Some(match value {
+                        Value::String(s) => (s.clone(), false),
+                        Value::Object(o) => {
+                            (string(o.get("optional").unwrap_or(&Value::Null), "$path.optional")?, true)
+                        }
+                        _ => return Err(format!("{at}.$path must be a string")),
+                    })
+                }
+                "$properties" => node.properties = object(value, &format!("{at}.$properties"))?,
+                "$attributes" => node.attributes = object(value, &format!("{at}.$attributes"))?,
+                "$ignoreUnknownInstances" => node.ignore_unknown_instances = value.as_bool(),
+                "$id" => node.id = Some(string(value, &format!("{at}.$id"))?),
+                key if key.starts_with('$') => {} // Rojo ignores unknown `$` keys too
+                name => node.children.push((name.to_string(), ProjectNode::parse(value, &format!("{at}.{name}"))?)),
+            }
+        }
+        node.children.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(node)
+    }
+}
+
+/// An `X.meta.json` or `init.meta.json` file.
+#[derive(Debug, Default)]
+pub(crate) struct Meta {
+    pub class_name: Option<String>,
+    pub properties: Map<String, Value>,
+    pub attributes: Map<String, Value>,
+    pub ignore_unknown_instances: Option<bool>,
+    pub id: Option<String>,
+}
+
+impl Meta {
+    pub fn parse(text: &str) -> Result<Meta, String> {
+        let value = parse_json(text)?;
+        let map = value.as_object().ok_or("a meta file must be a JSON object")?;
+        Ok(Meta {
+            class_name: map.get("className").map(|v| string(v, "className")).transpose()?,
+            properties: map.get("properties").map(|v| object(v, "properties")).transpose()?.unwrap_or_default(),
+            attributes: map.get("attributes").map(|v| object(v, "attributes")).transpose()?.unwrap_or_default(),
+            ignore_unknown_instances: map.get("ignoreUnknownInstances").and_then(Value::as_bool),
+            id: map.get("id").map(|v| string(v, "id")).transpose()?,
+        })
+    }
+}
+
+/// One instance of a `.model.json` file (the root's name comes from the file name).
+#[derive(Debug)]
+pub(crate) struct JsonModel {
+    pub name: Option<String>,
+    pub class_name: String,
+    pub properties: Map<String, Value>,
+    pub attributes: Map<String, Value>,
+    pub children: Vec<JsonModel>,
+}
+
+impl JsonModel {
+    pub fn parse(text: &str) -> Result<JsonModel, String> {
+        Self::from_value(&parse_json(text)?)
+    }
+
+    /// Rojo accepts both camelCase and the older PascalCase keys (except for attributes).
+    fn from_value(value: &Value) -> Result<JsonModel, String> {
+        let map = value.as_object().ok_or("a model must be a JSON object")?;
+        let get = |a: &str, b: &str| map.get(a).or_else(|| map.get(b));
+        Ok(JsonModel {
+            name: get("name", "Name").map(|v| string(v, "name")).transpose()?,
+            class_name: string(get("className", "ClassName").ok_or("a model has no \"className\"")?, "className")?,
+            properties: get("properties", "Properties")
+                .map(|v| object(v, "properties"))
+                .transpose()?
+                .unwrap_or_default(),
+            // Rojo has no PascalCase spelling for attributes and ignores "Attributes".
+            attributes: map.get("attributes").map(|v| object(v, "attributes")).transpose()?.unwrap_or_default(),
+            children: match get("children", "Children") {
+                Some(Value::Array(items)) => items.iter().map(JsonModel::from_value).collect::<Result<_, _>>()?,
+                Some(_) => return Err("children must be an array".into()),
+                None => Vec::new(),
+            },
+        })
+    }
+}

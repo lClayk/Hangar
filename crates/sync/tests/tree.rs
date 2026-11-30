@@ -1,0 +1,323 @@
+//! Loading projects and turning file changes into patches.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use hangar_sync::{ID_ATTRIBUTE, Patch, Tree};
+use rbx_dom_weak::WeakDom;
+use rbx_dom_weak::types::Variant;
+use serde_json::Value;
+
+/// The id of the node at `path` ("ReplicatedStorage/Shared/Util"), from the hydrate tree.
+fn id(tree: &Tree, path: &str) -> String {
+    let mut node = tree.hydrate();
+    for name in path.split('/') {
+        node = node["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} in {path}"))
+            .clone();
+    }
+    node["id"].as_str().unwrap().to_string()
+}
+
+fn has(tree: &Tree, path: &str) -> bool {
+    let mut node = tree.hydrate();
+    for name in path.split('/') {
+        match node["children"].as_array().unwrap().iter().find(|c| c["name"] == name) {
+            Some(child) => node = child.clone(),
+            None => return false,
+        }
+    }
+    true
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+}
+
+fn attribute(dom: &WeakDom, r: rbx_dom_weak::types::Ref, key: &str) -> Option<Variant> {
+    // String attributes read back from a binary file as BinaryStrings.
+    match dom.get_by_ref(r)?.properties.get(&"Attributes".into())? {
+        Variant::Attributes(a) => a.get(key).cloned().map(|v| match v {
+            Variant::BinaryString(b) => Variant::String(String::from_utf8(b.into_vec()).unwrap()),
+            other => other,
+        }),
+        _ => None,
+    }
+}
+
+fn open(dir: &Path) -> Tree {
+    Tree::open(&dir.join("default.project.json")).unwrap()
+}
+
+const UTIL: &str = "ReplicatedStorage/Shared/Util";
+
+#[test]
+fn editing_a_script_sends_its_source() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let util = dir.path().join("src/shared/Util.luau");
+    write(&util, "return 42\n");
+    let patch = tree.refresh(std::slice::from_ref(&util)).unwrap();
+    assert_eq!(patch.revision, 1);
+    assert_eq!(tree.revision(), 1);
+    assert!(patch.removed.is_empty() && patch.added.is_empty());
+    assert_eq!(patch.updated.len(), 1);
+    let update = &patch.updated[0];
+    assert_eq!(update.id, id(&tree, UTIL));
+    assert_eq!((update.name.as_deref(), update.source.as_deref()), (None, Some("return 42\n")));
+    assert!(update.model.is_none());
+}
+
+#[test]
+fn a_new_file_arrives_as_a_stamped_subtree() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let shared = id(&tree, "ReplicatedStorage/Shared");
+    std::fs::create_dir(dir.path().join("src/shared/Tools")).unwrap();
+    write(&dir.path().join("src/shared/Tools/Hammer.luau"), "return 'hammer'\n");
+    let patch = tree.refresh(&[dir.path().join("src/shared/Tools")]).unwrap();
+    assert_eq!(patch.added.len(), 1);
+    assert_eq!(patch.added[0].parent, shared);
+    let dom = common::read(&patch.added[0].model);
+    let [folder] = dom.root().children() else { panic!("one root") };
+    let hammer = dom.get_by_ref(*folder).unwrap().children()[0];
+    assert_eq!(dom.get_by_ref(hammer).unwrap().name, "Hammer");
+    assert_eq!(
+        attribute(&dom, *folder, ID_ATTRIBUTE),
+        Some(Variant::String(id(&tree, "ReplicatedStorage/Shared/Tools")))
+    );
+    assert_eq!(
+        attribute(&dom, hammer, ID_ATTRIBUTE),
+        Some(Variant::String(id(&tree, "ReplicatedStorage/Shared/Tools/Hammer")))
+    );
+}
+
+#[test]
+fn ids_are_stable_across_runs_and_a_rename_is_a_new_instance() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let before = id(&tree, "ReplicatedStorage/Shared/Greeting");
+    assert_eq!(id(&open(dir.path()), "ReplicatedStorage/Shared/Greeting"), before);
+    let (old, new) = (dir.path().join("src/shared/Greeting.txt"), dir.path().join("src/shared/Welcome.txt"));
+    std::fs::rename(&old, &new).unwrap();
+    let patch = tree.refresh(&[old, new]).unwrap();
+    assert_eq!(patch.removed, vec![before.clone()]);
+    assert_eq!(patch.added.len(), 1);
+    assert_ne!(id(&tree, "ReplicatedStorage/Shared/Welcome"), before);
+}
+
+#[test]
+fn deleting_a_directory_removes_only_its_root() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let module = id(&tree, "ReplicatedStorage/Shared/Module");
+    let child = id(&tree, "ReplicatedStorage/Shared/Module/Child");
+    std::fs::remove_dir_all(dir.path().join("src/shared/Module")).unwrap();
+    let patch = tree.refresh(&[dir.path().join("src/shared/Module")]).unwrap();
+    assert_eq!(patch.removed, vec![module]);
+    assert!(tree.owner(&child).is_none());
+}
+
+#[test]
+fn editing_a_meta_file_sends_the_instance_model() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let meta = dir.path().join("src/shared/Util.meta.json");
+    write(&meta, r#"{ "attributes": { "Version": 4 }, "properties": { "Tags": ["Core"] } }"#);
+    let patch = tree.refresh(&[meta]).unwrap();
+    let update = &patch.updated[0];
+    assert_eq!((update.id.as_str(), update.source.as_deref()), (id(&tree, UTIL).as_str(), None));
+    let dom = common::read(update.model.as_ref().unwrap());
+    let util = dom.root().children()[0];
+    assert!(dom.get_by_ref(util).unwrap().children().is_empty());
+    assert_eq!(attribute(&dom, util, "Version"), Some(Variant::Float64(4.0)));
+    assert_eq!(attribute(&dom, util, ID_ATTRIBUTE), None);
+}
+
+#[test]
+fn editing_the_project_file_reloads_it() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let project = dir.path().join("default.project.json");
+    let text = std::fs::read_to_string(&project).unwrap();
+    let text = text
+        .replace(r#""Gravity": 100"#, r#""Gravity": 50"#)
+        .replace(r#""Lib": { "$path": "lib" },"#, r#""Lib": { "$path": "lib" }, "Extra": { "$className": "Folder" },"#);
+    write(&project, &text);
+    let patch = tree.refresh(&[project]).unwrap();
+    assert_eq!(patch.added.len(), 1);
+    assert_eq!(patch.added[0].parent, id(&tree, "ReplicatedStorage"));
+    let workspace = patch.updated.iter().find(|u| u.id == id(&tree, "Workspace")).unwrap();
+    let dom = common::read(workspace.model.as_ref().unwrap());
+    let gravity = dom.get_by_ref(dom.root().children()[0]).unwrap().properties.get(&"Gravity".into()).cloned();
+    assert_eq!(gravity, Some(Variant::Float32(50.0)));
+}
+
+#[test]
+fn a_nested_project_reloads_with_its_own_rules() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let helper = id(&tree, "ReplicatedStorage/Lib/Helper");
+    let nested = dir.path().join("lib/default.project.json");
+    write(&nested, r#"{ "name": "Lib", "globIgnorePaths": ["src/Helper.luau"], "tree": { "$path": "src" } }"#);
+    let patch = tree.refresh(&[nested]).unwrap();
+    assert_eq!(patch.removed, vec![helper]);
+}
+
+#[test]
+fn a_bad_file_keeps_its_last_good_content() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let data = dir.path().join("src/shared/Data.json");
+    let good = std::fs::read_to_string(&data).unwrap();
+    write(&data, "{ not json");
+    assert_eq!(tree.refresh(std::slice::from_ref(&data)), None);
+    assert!(has(&tree, "ReplicatedStorage/Shared/Data"));
+    let errors = tree.errors();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].path, std::path::absolute(&data).unwrap());
+
+    write(&data, &good.replace("Sword", "Axe"));
+    let patch = tree.refresh(std::slice::from_ref(&data)).unwrap();
+    assert!(patch.updated[0].source.as_deref().unwrap().contains("\"Axe\""));
+    assert!(tree.errors().is_empty());
+}
+
+#[test]
+fn a_broken_project_file_keeps_the_tree() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let project = dir.path().join("default.project.json");
+    write(&project, "{");
+    assert_eq!(tree.refresh(std::slice::from_ref(&project)), None);
+    assert!(has(&tree, UTIL));
+    assert_eq!(tree.errors().len(), 1);
+}
+
+#[test]
+fn unrelated_changes_are_skipped() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let elsewhere = dir.path().join("notes.md");
+    write(&elsewhere, "hi");
+    assert_eq!(tree.refresh(&[elsewhere]), None);
+    let same = dir.path().join("src/shared/Util.luau");
+    assert_eq!(tree.refresh(&[same]), None, "rewriting a file with the same content changes nothing");
+    assert_eq!(tree.revision(), 0);
+}
+
+#[test]
+fn patches_serialize_to_the_bridge_shape() {
+    let patch = Patch {
+        revision: 7,
+        removed: vec!["3".into()],
+        added: vec![hangar_sync::Added { parent: "1".into(), model: vec![1, 2, 3] }],
+        updated: vec![hangar_sync::Updated {
+            id: "4".into(),
+            name: None,
+            source: Some("print(1)".into()),
+            model: None,
+        }],
+    };
+    assert_eq!(
+        patch.to_json(),
+        serde_json::json!({
+            "revision": 7,
+            "removed": ["3"],
+            "added": [{ "parent": "1", "model": "AQID" }],
+            "updated": [{ "id": "4", "source": "print(1)" }],
+        })
+    );
+}
+
+#[test]
+fn owners_point_at_the_file_behind_each_node() {
+    let dir = common::fixture("place");
+    let tree = open(&dir);
+    let owner = |path: &str| tree.owner(&id(&tree, path)).map(Path::to_path_buf);
+    let absolute = |rel: &str| std::path::absolute(dir.join(rel)).unwrap();
+    assert_eq!(owner(UTIL), Some(absolute("src/shared/Util.luau")));
+    assert_eq!(owner("ReplicatedStorage/Lib"), Some(absolute("lib/src/init.luau")));
+    assert_eq!(owner("ReplicatedStorage/Shared/Thing/Root"), Some(absolute("src/shared/Thing.model.json")));
+    assert_eq!(owner("ReplicatedStorage/Config"), Some(absolute("default.project.json")));
+    assert_eq!(owner("ReplicatedStorage/Shared"), Some(absolute("src/shared")));
+    assert!(tree.ignores_unknown(&id(&tree, "ReplicatedStorage/Config")));
+    assert!(!tree.ignores_unknown(&id(&tree, "ReplicatedStorage/Shared")));
+}
+
+#[test]
+fn script_sync_names_and_negated_ignores() {
+    let tree = open(&common::fixture("scripts"));
+    let class = |path: &str| {
+        let mut node = tree.hydrate();
+        for name in path.split('/') {
+            node = node["children"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap().clone();
+        }
+        node["className"].as_str().unwrap().to_string()
+    };
+    assert_eq!(class("ReplicatedStorage/Input"), "LocalScript");
+    assert_eq!(class("ReplicatedStorage/Old"), "Script");
+    assert_eq!(class("ReplicatedStorage/Run"), "LocalScript", "emitLegacyScripts defaults to true, as in Rojo");
+    assert!(has(&tree, "ReplicatedStorage/skip/keep"));
+    assert!(!has(&tree, "ReplicatedStorage/skip/drop"));
+    // Broken.json never parsed: left out and reported.
+    assert!(!has(&tree, "ReplicatedStorage/Broken"));
+    assert_eq!(tree.errors().len(), 1);
+    assert!(tree.errors()[0].path.ends_with("Broken.json"));
+}
+
+#[test]
+fn the_sourcemap_lists_scripts_with_their_files() {
+    let tree = open(&common::fixture("place"));
+    let map = tree.sourcemap();
+    assert_eq!(map["className"], "DataModel");
+    assert_eq!(map["filePaths"], serde_json::json!(["default.project.json"]));
+    let find = |node: &Value, name: &str| -> Value {
+        node["children"].as_array().unwrap().iter().find(|c| c["name"] == name).cloned().unwrap_or(Value::Null)
+    };
+    let shared = find(&find(&map, "ReplicatedStorage"), "Shared");
+    assert_eq!(
+        find(&shared, "Util")["filePaths"],
+        serde_json::json!(["src/shared/Util.luau", "src/shared/Util.meta.json"])
+    );
+    assert_eq!(find(&shared, "Greeting"), Value::Null, "non-scripts without scripts inside are left out");
+    assert_eq!(find(&find(&map, "ReplicatedStorage"), "Config"), Value::Null);
+}
+
+#[test]
+fn place_files_carry_ids_and_server_storage_attributes() {
+    let tree = open(&common::fixture("place"));
+    let place = tree.place_file(&[("HangarToken", "abc"), ("HangarPort", "34881")]).unwrap();
+    let dom = common::read(&place);
+    let storage =
+        dom.root().children().iter().copied().find(|r| dom.get_by_ref(*r).unwrap().class == "ServerStorage").unwrap();
+    assert_eq!(attribute(&dom, storage, "HangarToken"), Some(Variant::String("abc".into())));
+    assert_eq!(attribute(&dom, storage, "HangarPort"), Some(Variant::String("34881".into())));
+    let workspace = dom.root().children().iter().copied().find(|r| dom.get_by_ref(*r).unwrap().name == "Workspace");
+    assert_eq!(attribute(&dom, workspace.unwrap(), ID_ATTRIBUTE), Some(Variant::String(id(&tree, "Workspace"))));
+    assert!(tree.model_file().is_err());
+}
+
+#[test]
+fn script_models_hold_one_script() {
+    let dom = common::read(&hangar_sync::script_model("Script", "HangarBridge", "print(1)"));
+    let script = dom.get_by_ref(dom.root().children()[0]).unwrap();
+    assert_eq!((script.name.as_str(), script.class.as_str()), ("HangarBridge", "Script"));
+    assert_eq!(script.properties.get(&"Source".into()), Some(&Variant::String("print(1)".into())));
+}
+
+#[test]
+fn watched_roots_cover_projects_and_paths() {
+    let dir = common::fixture("place");
+    let roots = open(&dir).watched_roots();
+    let absolute = |rel: &str| std::path::absolute(dir.join(rel)).unwrap();
+    for expected in ["default.project.json", "src/shared", "lib", "lib/default.project.json", "lib/src"] {
+        assert!(roots.contains(&absolute(expected)), "{expected} in {roots:?}");
+    }
+    let _: Vec<PathBuf> = roots;
+}

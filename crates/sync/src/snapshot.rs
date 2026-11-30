@@ -1,0 +1,742 @@
+//! Builds the instance tree from a Rojo project and the files it points at, following Rojo's rules
+//! for which file becomes which instance.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use globset::{Glob, GlobMatcher};
+use rbx_dom_weak::types::{Attributes, Enum, Variant};
+use rbx_dom_weak::{WeakDom, types::Ref};
+
+use crate::lua;
+use crate::project::{JsonModel, Meta, Project, ProjectNode, parse_json};
+use crate::value;
+use crate::vfs::{Kind, Parsed, Vfs, normalize};
+
+/// One instance in the synced tree. Children are shared, so a file that did not change hands the
+/// same subtree to every build and the diff skips it by pointer. Ids are not stored: they follow
+/// from a node's place in the tree (see `diff::child_ids`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Node {
+    pub name: String,
+    pub class: String,
+    /// Every property except `Name`, including `Source`, `Attributes` and `Tags`.
+    pub props: BTreeMap<String, Variant>,
+    /// Ref properties of instances from a model file, pointing at another instance of that file by
+    /// its [`Node::file_index`].
+    pub refs: BTreeMap<String, u32>,
+    pub file_index: Option<u32>,
+    /// The id Rojo references resolve against (`$id`, a meta file's `id`).
+    pub rojo_id: Option<String>,
+    pub ignore_unknown: bool,
+    /// The file (or directory) this instance comes from.
+    pub owner: Option<PathBuf>,
+    /// The files that describe it, for the sourcemap.
+    pub paths: Vec<PathBuf>,
+    pub children: Vec<Arc<Node>>,
+}
+
+impl Node {
+    pub fn new(name: &str, class: &str) -> Node {
+        Node { name: name.to_string(), class: class.to_string(), ..Node::default() }
+    }
+
+    pub fn attributes_mut(&mut self) -> &mut Attributes {
+        let slot = self.props.entry("Attributes".into()).or_insert_with(|| Variant::Attributes(Attributes::new()));
+        if !matches!(slot, Variant::Attributes(_)) {
+            *slot = Variant::Attributes(Attributes::new());
+        }
+        match slot {
+            Variant::Attributes(a) => a,
+            _ => unreachable!(),
+        }
+    }
+
+    /// The id Rojo references point at: `$id` or a meta `id`, else a `Rojo_Id` attribute.
+    pub fn reference_id(&self) -> Option<&str> {
+        self.rojo_id.as_deref().or_else(|| match self.props.get("Attributes") {
+            Some(Variant::Attributes(a)) => attribute_text(a.get("Rojo_Id")?),
+            _ => None,
+        })
+    }
+
+    /// Sets the owner of a freshly parsed subtree (its children are not shared yet).
+    fn set_owner(&mut self, owner: &Path) {
+        self.owner = Some(owner.to_path_buf());
+        self.children.iter_mut().for_each(|c| Arc::make_mut(c).set_owner(owner));
+    }
+}
+
+/// A string attribute's text (string attributes read back from binary files are BinaryStrings).
+pub(crate) fn attribute_text(value: &Variant) -> Option<&str> {
+    match value {
+        Variant::String(s) => Some(s),
+        Variant::BinaryString(b) => std::str::from_utf8(b.as_ref()).ok(),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ScriptKind {
+    Server,
+    Client,
+    Plugin,
+    Module,
+    /// `.local.luau`, as Roblox's Script Sync names a LocalScript.
+    Local,
+    /// `.legacy.luau`, Script Sync's legacy Script.
+    Legacy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Middleware {
+    Script(ScriptKind),
+    Project,
+    JsonModel,
+    Json,
+    Toml,
+    Yaml,
+    Csv,
+    Text,
+    Rbxm,
+    Rbxmx,
+    Ignore,
+}
+
+impl Middleware {
+    fn parse(name: &str) -> Option<Middleware> {
+        use ScriptKind::*;
+        Some(match name {
+            "serverScript" => Middleware::Script(Server),
+            "clientScript" => Middleware::Script(Client),
+            "pluginScript" => Middleware::Script(Plugin),
+            "moduleScript" => Middleware::Script(Module),
+            "localScript" => Middleware::Script(Local),
+            "legacyScript" => Middleware::Script(Legacy),
+            "project" => Middleware::Project,
+            "jsonModel" => Middleware::JsonModel,
+            "json" => Middleware::Json,
+            "toml" => Middleware::Toml,
+            "yaml" => Middleware::Yaml,
+            "csv" => Middleware::Csv,
+            "text" => Middleware::Text,
+            "rbxm" => Middleware::Rbxm,
+            "rbxmx" => Middleware::Rbxmx,
+            "ignore" => Middleware::Ignore,
+            _ => return None,
+        })
+    }
+
+    /// Whether an `X.meta.json` beside the file applies to it.
+    fn takes_meta(self) -> bool {
+        matches!(
+            self,
+            Middleware::Script(_)
+                | Middleware::Json
+                | Middleware::Toml
+                | Middleware::Yaml
+                | Middleware::Csv
+                | Middleware::Text
+        )
+    }
+}
+
+/// Maps file paths to a middleware. User rules match the path relative to their project's folder;
+/// the built-in ones match the file name.
+struct Rule {
+    glob: GlobMatcher,
+    exclude: Option<GlobMatcher>,
+    middleware: Middleware,
+    /// Stripped from the file name to get the instance name; without it the last extension is.
+    suffix: Option<String>,
+    base: Option<PathBuf>,
+}
+
+const DEFAULT_RULES: &[(&str, Middleware, &str)] = {
+    use Middleware::*;
+    use ScriptKind::*;
+    &[
+        ("*.server.luau", Script(Server), ".server.luau"),
+        ("*.server.lua", Script(Server), ".server.lua"),
+        ("*.client.luau", Script(Client), ".client.luau"),
+        ("*.client.lua", Script(Client), ".client.lua"),
+        ("*.plugin.luau", Script(Plugin), ".plugin.luau"),
+        ("*.plugin.lua", Script(Plugin), ".plugin.lua"),
+        ("*.local.luau", Script(Local), ".local.luau"),
+        ("*.local.lua", Script(Local), ".local.lua"),
+        ("*.legacy.luau", Script(Legacy), ".legacy.luau"),
+        ("*.legacy.lua", Script(Legacy), ".legacy.lua"),
+        ("*.luau", Script(Module), ".luau"),
+        ("*.lua", Script(Module), ".lua"),
+        ("*.project.json", Project, ".project.json"),
+        ("*.model.json", JsonModel, ".model.json"),
+        ("*.meta.json", Ignore, ".meta.json"),
+        ("*.json", Json, ".json"),
+        ("*.toml", Toml, ".toml"),
+        ("*.csv", Csv, ".csv"),
+        ("*.txt", Text, ".txt"),
+        ("*.rbxmx", Rbxmx, ".rbxmx"),
+        ("*.rbxm", Rbxm, ".rbxm"),
+        ("*.yaml", Yaml, ".yaml"),
+        ("*.yml", Yaml, ".yml"),
+    ]
+};
+
+/// Files that turn their directory into the instance they describe, in order of preference.
+const INIT_FILES: &[&str] = &[
+    "init.server.luau",
+    "init.server.lua",
+    "init.client.luau",
+    "init.client.lua",
+    "init.plugin.luau",
+    "init.plugin.lua",
+    "init.local.luau",
+    "init.local.lua",
+    "init.legacy.luau",
+    "init.legacy.lua",
+    "init.luau",
+    "init.lua",
+    "init.csv",
+];
+
+/// `globIgnorePaths` of one project: the last matching pattern wins, `!` re-includes.
+struct Ignore {
+    base: PathBuf,
+    globs: Vec<(GlobMatcher, bool)>,
+}
+
+/// What applies while snapshotting inside a project (nested projects add to it).
+#[derive(Clone)]
+struct Ctx {
+    rules: Arc<Vec<Rule>>,
+    ignores: Arc<Vec<Ignore>>,
+    legacy: bool,
+}
+
+impl Ctx {
+    fn root() -> Ctx {
+        let rules = DEFAULT_RULES
+            .iter()
+            .map(|(pattern, middleware, suffix)| Rule {
+                glob: Glob::new(pattern).expect("built-in globs are valid").compile_matcher(),
+                exclude: None,
+                middleware: *middleware,
+                suffix: Some(suffix.to_string()),
+                base: None,
+            })
+            .collect();
+        // Rojo 7 emits Script/LocalScript unless a project says otherwise.
+        Ctx { rules: Arc::new(rules), ignores: Arc::new(Vec::new()), legacy: true }
+    }
+
+    /// The context inside `project`, whose folder is `dir`.
+    fn enter(&self, project: &Project, dir: &Path) -> Result<Ctx, String> {
+        let glob = |pattern: &str| Glob::new(pattern).map(|g| g.compile_matcher()).map_err(|e| e.to_string());
+        let mut rules = Vec::new();
+        for rule in &project.sync_rules {
+            rules.push(Rule {
+                glob: glob(&rule.pattern)?,
+                exclude: rule.exclude.as_deref().map(glob).transpose()?,
+                middleware: Middleware::parse(&rule.use_)
+                    .ok_or_else(|| format!("unknown sync rule \"use\": {}", rule.use_))?,
+                suffix: rule.suffix.clone(),
+                base: Some(dir.to_path_buf()),
+            });
+        }
+        let ctx_rules = if rules.is_empty() {
+            self.rules.clone()
+        } else {
+            rules.extend(self.rules.iter().map(|r| Rule {
+                glob: r.glob.clone(),
+                exclude: r.exclude.clone(),
+                middleware: r.middleware,
+                suffix: r.suffix.clone(),
+                base: r.base.clone(),
+            }));
+            Arc::new(rules)
+        };
+        let ignores = if project.glob_ignore_paths.is_empty() {
+            self.ignores.clone()
+        } else {
+            let globs = project
+                .glob_ignore_paths
+                .iter()
+                .map(|p| match p.strip_prefix('!') {
+                    Some(rest) => Ok((glob(rest)?, true)),
+                    None => Ok((glob(p)?, false)),
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let mut all: Vec<Ignore> =
+                self.ignores.iter().map(|i| Ignore { base: i.base.clone(), globs: i.globs.clone() }).collect();
+            all.push(Ignore { base: dir.to_path_buf(), globs });
+            Arc::new(all)
+        };
+        Ok(Ctx { rules: ctx_rules, ignores, legacy: project.emit_legacy_scripts.unwrap_or(self.legacy) })
+    }
+
+    fn ignored(&self, path: &Path) -> bool {
+        self.ignores.iter().any(|ignore| {
+            let Ok(relative) = path.strip_prefix(&ignore.base) else { return false };
+            let mut ignored = false;
+            for (glob, negated) in &ignore.globs {
+                if glob.is_match(relative) {
+                    ignored = !negated;
+                }
+            }
+            ignored
+        })
+    }
+
+    fn rule(&self, path: &Path) -> Option<&Rule> {
+        let file_name = Path::new(path.file_name()?);
+        self.rules.iter().find(|rule| {
+            let subject = match &rule.base {
+                Some(base) => path.strip_prefix(base).unwrap_or(path),
+                None => file_name,
+            };
+            rule.glob.is_match(subject) && !rule.exclude.as_ref().is_some_and(|e| e.is_match(subject))
+        })
+    }
+}
+
+/// One build of the tree. Collects errors that are not a file failing to parse, and every path the
+/// tree depends on, for the watcher.
+pub(crate) struct Builder<'a> {
+    pub vfs: &'a mut Vfs,
+    pub errors: Vec<(PathBuf, String)>,
+    pub roots: Vec<PathBuf>,
+    loading: Vec<PathBuf>,
+}
+
+impl<'a> Builder<'a> {
+    pub fn new(vfs: &'a mut Vfs) -> Self {
+        Builder { vfs, errors: Vec::new(), roots: Vec::new(), loading: Vec::new() }
+    }
+
+    fn error(&mut self, path: &Path, message: impl Into<String>) {
+        self.errors.push((path.to_path_buf(), message.into()));
+    }
+
+    /// The root project's tree, or `None` when it never loaded.
+    pub fn build(&mut self, project_file: &Path) -> Option<Node> {
+        self.project(&Ctx::root(), project_file)
+    }
+
+    /// A project's tree, named after the project.
+    fn project(&mut self, ctx: &Ctx, file: &Path) -> Option<Node> {
+        if self.loading.iter().any(|p| p == file) {
+            self.error(file, "the project includes itself");
+            return None;
+        }
+        self.roots.push(file.to_path_buf());
+        let parsed = self.vfs.load(file, |bytes| Ok(Parsed::Project(Project::parse(text(bytes)?)?)))?;
+        let Parsed::Project(project) = &*parsed else { return None };
+        let dir = file.parent()?.to_path_buf();
+        let ctx = match ctx.enter(project, &dir) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                self.error(file, e);
+                ctx.clone()
+            }
+        };
+        self.loading.push(file.to_path_buf());
+        let node = self.project_node(&ctx, file, &dir, &project.name, &project.tree, None);
+        self.loading.pop();
+        node.map(|mut node| {
+            node.paths.insert(0, file.to_path_buf());
+            node
+        })
+    }
+
+    fn project_node(
+        &mut self,
+        ctx: &Ctx,
+        file: &Path,
+        dir: &Path,
+        name: &str,
+        spec: &ProjectNode,
+        parent_class: Option<&str>,
+    ) -> Option<Node> {
+        let mut base = None;
+        if let Some((relative, optional)) = &spec.path {
+            let full = normalize(&dir.join(relative));
+            self.roots.push(full.clone());
+            match self.vfs.kind(&full) {
+                None if *optional => return None,
+                None => self.error(file, format!("{name}: $path {relative} does not exist")),
+                Some(_) => {
+                    base = self.path(ctx, &full);
+                    if base.is_none() && !ctx.ignored(&full) {
+                        self.error(file, format!("{name}: $path {relative} is not a file type Rojo syncs"));
+                    }
+                }
+            }
+        }
+        let class = match (&spec.class_name, &base) {
+            (Some(class), Some(b)) if b.class != "Folder" && &b.class != class => {
+                self.error(
+                    file,
+                    format!(
+                        "{name}: $className is {class} but $path is a {}; with both, $path must be a Folder",
+                        b.class
+                    ),
+                );
+                b.class.clone()
+            }
+            (Some(class), _) => class.clone(),
+            // A node named after a service is that service, unless its $path says otherwise.
+            (None, Some(b)) if b.class != "Folder" => b.class.clone(),
+            (None, _) if inferred_class(name, parent_class) => name.to_string(),
+            (None, Some(b)) => b.class.clone(),
+            (None, None) => {
+                if spec.path.is_none() {
+                    self.error(file, format!("{name} has neither $className nor $path"));
+                }
+                "Folder".to_string()
+            }
+        };
+        let from_path = base.is_some();
+        let mut node = base.unwrap_or_default();
+        node.name = name.to_string();
+        node.class = class;
+        if !from_path {
+            node.owner = Some(file.to_path_buf());
+        }
+        for (key, value) in &spec.properties {
+            match value::property(&node.class, key, value) {
+                Ok(v) => {
+                    node.props.insert(key.clone(), v);
+                }
+                Err(e) => self.error(file, format!("{name}: {e}")),
+            }
+        }
+        let mut errors = Vec::new();
+        if !spec.attributes.is_empty() {
+            value::attributes(node.attributes_mut(), &spec.attributes, &mut errors);
+        }
+        for e in errors {
+            self.error(file, format!("{name}: {e}"));
+        }
+        node.ignore_unknown =
+            spec.ignore_unknown_instances.unwrap_or(if spec.path.is_some() { node.ignore_unknown } else { true });
+        if let Some(id) = &spec.id {
+            node.rojo_id = Some(id.clone());
+        }
+        for (child_name, child) in &spec.children {
+            if let Some(child) = self.project_node(ctx, file, dir, child_name, child, Some(&node.class.clone())) {
+                node.children.push(Arc::new(child));
+            }
+        }
+        Some(node)
+    }
+
+    fn path(&mut self, ctx: &Ctx, path: &Path) -> Option<Node> {
+        if ctx.ignored(path) {
+            return None;
+        }
+        match self.vfs.kind(path)? {
+            Kind::Dir => self.dir(ctx, path),
+            Kind::File => {
+                let middleware = ctx.rule(path)?.middleware;
+                self.file(ctx, path, middleware)
+            }
+        }
+    }
+
+    fn dir(&mut self, ctx: &Ctx, dir: &Path) -> Option<Node> {
+        let list = self.vfs.list(dir);
+        let has = |name: &str| list.iter().any(|(n, k)| n == name && *k == Kind::File);
+        if has("default.project.json") {
+            return self.project(ctx, &dir.join("default.project.json"));
+        }
+        let name = dir.file_name()?.to_str()?.to_string();
+        let init = INIT_FILES
+            .iter()
+            .map(|f| dir.join(f))
+            .find(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(has) && !ctx.ignored(f));
+        let mut node = init
+            .and_then(|file| {
+                let middleware = ctx.rule(&file)?.middleware;
+                self.file(ctx, &file, middleware)
+            })
+            .unwrap_or_else(|| {
+                let mut node = Node::new(&name, "Folder");
+                node.owner = Some(dir.to_path_buf());
+                let meta = dir.join("init.meta.json");
+                if has("init.meta.json") {
+                    self.apply_meta(&mut node, &meta);
+                }
+                node
+            });
+        node.name = name;
+        for (entry, _) in list.iter() {
+            if INIT_FILES.contains(&entry.as_str()) || entry == "init.meta.json" {
+                continue;
+            }
+            if let Some(child) = self.path(ctx, &dir.join(entry)) {
+                node.children.push(Arc::new(child));
+            }
+        }
+        Some(node)
+    }
+
+    fn file(&mut self, ctx: &Ctx, path: &Path, middleware: Middleware) -> Option<Node> {
+        let file_name = path.file_name()?.to_str()?;
+        let rule_suffix = ctx.rule(path).and_then(|r| r.suffix.clone());
+        let name = match rule_suffix.as_deref().and_then(|s| file_name.strip_suffix(s)) {
+            Some(stem) if !stem.is_empty() => stem.to_string(),
+            _ => Path::new(file_name).file_stem()?.to_str()?.to_string(),
+        };
+        let mut node = match middleware {
+            Middleware::Ignore => return None,
+            Middleware::Project => return self.project(ctx, path),
+            Middleware::Script(kind) => {
+                // Rojo turns CRLF line endings into LF in scripts (only there).
+                let source = self.text(path)?.replace("\r\n", "\n");
+                script(kind, ctx.legacy, source)
+            }
+            Middleware::Text => {
+                let mut node = Node::new("", "StringValue");
+                node.props.insert("Value".into(), Variant::String(self.text(path)?));
+                node
+            }
+            Middleware::Json => self.parsed(path, |t| Ok(data_module(lua::from_json(&parse_json(t)?))))?,
+            Middleware::Toml => self.parsed(path, |t| {
+                let table: toml::Table = t.parse().map_err(|e: toml::de::Error| e.to_string())?;
+                Ok(data_module(lua::from_toml(&toml::Value::Table(table))))
+            })?,
+            Middleware::Yaml => self.parsed(path, |t| {
+                let docs = yaml_rust2::YamlLoader::load_from_str(t).map_err(|e| e.to_string())?;
+                Ok(data_module(docs.first().map(lua::from_yaml).unwrap_or(lua::Data::Nil)))
+            })?,
+            Middleware::Csv => self.parsed(path, localization_table)?,
+            Middleware::JsonModel => self.parsed(path, |t| json_model(&JsonModel::parse(t)?, true))?,
+            Middleware::Rbxm => self.binary(path, |b| rbx_binary::from_reader(b).map_err(|e| e.to_string()))?,
+            Middleware::Rbxmx => self.binary(path, |b| rbx_xml::from_reader_default(b).map_err(|e| e.to_string()))?,
+        };
+        node.name = name.clone();
+        node.owner = Some(path.to_path_buf());
+        node.paths = vec![path.to_path_buf()];
+        if middleware.takes_meta() {
+            let meta = path.with_file_name(format!("{name}.meta.json"));
+            if self.vfs.kind(&meta) == Some(Kind::File) {
+                self.apply_meta(&mut node, &meta);
+            }
+        }
+        Some(node)
+    }
+
+    fn text(&mut self, path: &Path) -> Option<String> {
+        match &*self.vfs.load(path, |b| Ok(Parsed::Text(text(b)?.to_string())))? {
+            Parsed::Text(t) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    fn parsed(&mut self, path: &Path, parse: impl FnOnce(&str) -> Result<Node, String>) -> Option<Node> {
+        let owned = |mut node: Node| {
+            node.set_owner(path);
+            Parsed::Node(node)
+        };
+        match &*self.vfs.load(path, |b| Ok(owned(parse(text(b)?)?)))? {
+            Parsed::Node(n) => Some(n.clone()),
+            _ => None,
+        }
+    }
+
+    fn binary(&mut self, path: &Path, read: impl FnOnce(&[u8]) -> Result<WeakDom, String>) -> Option<Node> {
+        let owned = |mut node: Node| {
+            node.set_owner(path);
+            Parsed::Node(node)
+        };
+        match &*self.vfs.load(path, |b| Ok(owned(from_dom(&read(b)?)?)))? {
+            Parsed::Node(n) => Some(n.clone()),
+            _ => None,
+        }
+    }
+
+    fn apply_meta(&mut self, node: &mut Node, path: &Path) {
+        let Some(parsed) = self.vfs.load(path, |b| Ok(Parsed::Meta(Meta::parse(text(b)?)?))) else { return };
+        let Parsed::Meta(meta) = &*parsed else { return };
+        node.paths.push(path.to_path_buf());
+        if let Some(class) = &meta.class_name {
+            if node.class == "Folder" {
+                node.class = class.clone();
+            } else {
+                self.error(path, "className only applies to a directory without an init script");
+            }
+        }
+        for (key, value) in &meta.properties {
+            match value::property(&node.class, key, value) {
+                Ok(v) => {
+                    node.props.insert(key.clone(), v);
+                }
+                Err(e) => self.error(path, e),
+            }
+        }
+        let mut errors = Vec::new();
+        if !meta.attributes.is_empty() {
+            value::attributes(node.attributes_mut(), &meta.attributes, &mut errors);
+        }
+        for e in errors {
+            self.error(path, e);
+        }
+        if let Some(ignore) = meta.ignore_unknown_instances {
+            node.ignore_unknown = ignore;
+        }
+        if let Some(id) = &meta.id {
+            node.rojo_id = Some(id.clone());
+        }
+    }
+}
+
+/// Whether a project node without `$className` takes its name as its class, as in Rojo: services
+/// (only directly under the DataModel, so a `Packages` folder stays a Folder even though newer
+/// Roblox versions have a Packages service), and StarterPlayer's script folders.
+fn inferred_class(name: &str, parent_class: Option<&str>) -> bool {
+    match parent_class {
+        Some("DataModel") => value::is_service(name),
+        Some("StarterPlayer") => matches!(name, "StarterPlayerScripts" | "StarterCharacterScripts"),
+        _ => false,
+    }
+}
+
+fn text(bytes: &[u8]) -> Result<&str, String> {
+    std::str::from_utf8(bytes).map_err(|_| "the file is not valid UTF-8".to_string())
+}
+
+fn enum_item(enum_name: &str, item: &str) -> Variant {
+    let value = value::database().enums.get(enum_name).and_then(|e| e.items.get(item)).copied().unwrap_or(0);
+    Variant::Enum(Enum::from_u32(value))
+}
+
+fn script(kind: ScriptKind, legacy: bool, source: String) -> Node {
+    use ScriptKind::*;
+    let (class, run_context) = match (kind, legacy) {
+        (Server, true) | (Legacy, _) => ("Script", None),
+        (Server, false) => ("Script", Some("Server")),
+        (Client, true) | (Local, _) => ("LocalScript", None),
+        (Client, false) => ("Script", Some("Client")),
+        (Plugin, _) => ("Script", Some("Plugin")),
+        (Module, _) => ("ModuleScript", None),
+    };
+    let mut node = Node::new("", class);
+    node.props.insert("Source".into(), Variant::String(source));
+    if let Some(context) = run_context {
+        node.props.insert("RunContext".into(), enum_item("RunContext", context));
+    }
+    node
+}
+
+fn data_module(data: lua::Data) -> Node {
+    let mut node = Node::new("", "ModuleScript");
+    node.props.insert("Source".into(), Variant::String(lua::module_source(&data)));
+    node
+}
+
+/// A `.csv` file as a LocalizationTable: columns Key, Source, Context and Example, then one per locale.
+fn localization_table(text: &str) -> Result<Node, String> {
+    #[derive(serde::Serialize)]
+    struct Entry<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        key: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        context: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        example: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<&'a str>,
+        values: BTreeMap<&'a str, &'a str>,
+    }
+    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(text.as_bytes());
+    let headers = reader.headers().map_err(|e| e.to_string())?.clone();
+    let records = reader.records().collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    let entries: Vec<Entry> = records
+        .iter()
+        .map(|record| {
+            let mut entry = Entry { key: None, context: None, example: None, source: None, values: BTreeMap::new() };
+            for (header, value) in headers.iter().zip(record.iter()) {
+                if value.is_empty() {
+                    continue;
+                }
+                match header {
+                    "Key" => entry.key = Some(value),
+                    "Context" => entry.context = Some(value),
+                    "Example" => entry.example = Some(value),
+                    "Source" => entry.source = Some(value),
+                    locale => {
+                        entry.values.insert(locale, value);
+                    }
+                }
+            }
+            entry
+        })
+        .collect();
+    let mut node = Node::new("", "LocalizationTable");
+    node.props.insert("Contents".into(), Variant::String(serde_json::to_string(&entries).map_err(|e| e.to_string())?));
+    Ok(node)
+}
+
+/// A `.model.json` instance. Property errors fail the whole file, so it keeps its last good content.
+fn json_model(model: &JsonModel, root: bool) -> Result<Node, String> {
+    let name = match (&model.name, root) {
+        (_, true) => "",
+        (Some(name), false) => name,
+        (None, false) => return Err("a child in the model has no \"name\"".into()),
+    };
+    let mut node = Node::new(name, &model.class_name);
+    for (key, value) in &model.properties {
+        node.props.insert(key.clone(), value::property(&model.class_name, key, value)?);
+    }
+    if !model.attributes.is_empty() {
+        let mut errors = Vec::new();
+        value::attributes(node.attributes_mut(), &model.attributes, &mut errors);
+        if let Some(e) = errors.into_iter().next() {
+            return Err(e);
+        }
+    }
+    for child in &model.children {
+        node.children.push(Arc::new(json_model(child, false)?));
+    }
+    Ok(node)
+}
+
+/// The single top-level instance of an `.rbxm`/`.rbxmx` file. Refs inside the file are kept as
+/// indexes into it, so re-reading the same file gives the same tree.
+fn from_dom(dom: &WeakDom) -> Result<Node, String> {
+    let [root] = dom.root().children() else {
+        return Err(format!(
+            "a model file must hold exactly one top-level instance, this one has {}",
+            dom.root().children().len()
+        ));
+    };
+    let mut indexes = std::collections::HashMap::new();
+    for (i, instance) in dom.descendants_of(*root).enumerate() {
+        indexes.insert(instance.referent(), i as u32);
+    }
+    fn convert(dom: &WeakDom, referent: Ref, indexes: &std::collections::HashMap<Ref, u32>) -> Node {
+        let instance = dom.get_by_ref(referent).expect("children exist");
+        let mut node = Node::new(&instance.name, instance.class.as_str());
+        node.file_index = indexes.get(&referent).copied();
+        for (key, value) in &instance.properties {
+            match value {
+                // A ref to outside the file can't be kept; it is nil, as a nil ref is.
+                Variant::Ref(target) => match indexes.get(target) {
+                    Some(index) => {
+                        node.refs.insert(key.to_string(), *index);
+                    }
+                    None => {
+                        node.props.insert(key.to_string(), Variant::Ref(Ref::none()));
+                    }
+                },
+                value => {
+                    node.props.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+        node.children = instance.children().iter().map(|c| Arc::new(convert(dom, *c, indexes))).collect();
+        node
+    }
+    Ok(convert(dom, *root, &indexes))
+}

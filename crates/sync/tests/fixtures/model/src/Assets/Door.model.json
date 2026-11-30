@@ -1,0 +1,8 @@
+{
+  "className": "Model",
+  "attributes": { "Rojo_Target_PrimaryPart": "door-frame" },
+  "children": [
+    { "name": "Frame", "className": "Part", "attributes": { "Rojo_Id": "door-frame" }, "properties": { "Transparency": 0.5, "Tags": ["Door"] } },
+    { "name": "Hinge", "className": "HingeConstraint", "attributes": { "Rojo_Target_Attachment0": "door-frame" } }
+  ]
+}
