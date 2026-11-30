@@ -545,11 +545,19 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
         .pt(px(28.))
         .pb(px(24.))
         .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(c().title)).child(
-            Input::new(&editor.name).appearance(false).px_0().h(px(36.)).text_size(px(24.)).line_height(px(32.)),
+            Input::new(&editor.name).appearance(false).px_0().py_0().h(px(36.)).text_size(px(24.)).line_height(px(32.)),
         ))
-        .child(div().text_color(rgb(c().muted)).child(
-            Input::new(&editor.summary).appearance(false).px_0().h(px(26.)).text_size(px(14.)).line_height(px(22.)),
-        ))
+        .child(
+            div().text_color(rgb(c().muted)).child(
+                Input::new(&editor.summary)
+                    .appearance(false)
+                    .px_0()
+                    .py_0()
+                    .h(px(26.))
+                    .text_size(px(14.))
+                    .line_height(px(22.)),
+            ),
+        )
         .child(div().h(px(1.)).my(px(16.)).bg(rgb(c().divider)))
         .child(
             div().flex_1().min_h_0().mx(px(-10.)).child(
