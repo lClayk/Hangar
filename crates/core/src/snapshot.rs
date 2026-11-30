@@ -15,6 +15,22 @@ pub struct Snapshot {
     /// The last thing that went wrong in the host, such as a server that would not start.
     pub notice: Option<String>,
     pub bridge: BridgeStatus,
+    /// Studios whose Hangar bridge is active, in Edit mode: what Import place can read from.
+    pub open: Vec<OpenStudio>,
+}
+
+/// A Studio with an active Hangar bridge, in Edit mode.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct OpenStudio {
+    /// The bridge's id, which Import place names it by.
+    pub bridge: u64,
+    /// Its PlaceId and GameId; 0 for a place file.
+    pub place_id: u64,
+    pub universe_id: u64,
+    /// The place's name in Studio (a place file's name for an unpublished place).
+    pub name: String,
+    /// The place or lane it syncs, as "Lobby" or "Lobby lane 2"; none when it is no target's.
+    pub syncs: Option<String>,
 }
 
 /// Hangar's Studio bridge plugin, as Settings shows it. The host reads it when it starts a window
@@ -59,6 +75,7 @@ struct Out<'a> {
     studios: &'a [LaneStudio],
     notice: Option<&'a str>,
     bridge: &'a BridgeStatus,
+    open: &'a [OpenStudio],
 }
 
 #[derive(Serialize)]
@@ -82,6 +99,8 @@ struct In {
     studios: Vec<LaneStudio>,
     notice: Option<String>,
     bridge: BridgeStatus,
+    #[serde(default)]
+    open: Vec<OpenStudio>,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +124,7 @@ impl Snapshot {
         studios: &[LaneStudio],
         notice: Option<&str>,
         bridge: &BridgeStatus,
+        open: &[OpenStudio],
     ) -> serde_json::Value {
         let live = account
             .workspaces
@@ -118,11 +138,11 @@ impl Snapshot {
                 sync: w.places.iter().map(|p| &p.sync).collect(),
             })
             .collect();
-        serde_json::to_value(Out { account, live, studios, notice, bridge }).expect("snapshots serialize")
+        serde_json::to_value(Out { account, live, studios, notice, bridge, open }).expect("snapshots serialize")
     }
 
     pub fn decode(value: serde_json::Value) -> serde_json::Result<Snapshot> {
-        let In { mut account, live, studios, notice, bridge } = serde_json::from_value(value)?;
+        let In { mut account, live, studios, notice, bridge, open } = serde_json::from_value(value)?;
         for (workspace, live) in account.workspaces.iter_mut().zip(live) {
             workspace.agents = live
                 .agents
@@ -137,7 +157,7 @@ impl Snapshot {
                 place.sync = sync;
             }
         }
-        Ok(Snapshot { account, studios, notice, bridge })
+        Ok(Snapshot { account, studios, notice, bridge, open })
     }
 }
 
@@ -165,7 +185,14 @@ mod tests {
             sync: connected(),
         };
         let bridge = BridgeStatus { installed: true, version: Some(2), bundled: 3, ..BridgeStatus::default() };
-        let value = Snapshot::encode(&account, std::slice::from_ref(&studio), Some("Rojo is not installed"), &bridge);
+        let open = OpenStudio { bridge: 7, place_id: 0, universe_id: 0, name: "Lobby.rbxl".into(), syncs: None };
+        let value = Snapshot::encode(
+            &account,
+            std::slice::from_ref(&studio),
+            Some("Rojo is not installed"),
+            &bridge,
+            std::slice::from_ref(&open),
+        );
         // Through text, as the pipe carries it.
         let back = Snapshot::decode(serde_json::from_str(&value.to_string()).unwrap()).unwrap();
         let (sent, got) = (&account.workspaces[0], &back.account.workspaces[0]);
@@ -175,6 +202,6 @@ mod tests {
         assert_eq!(got.agents[0].output.len(), sent.agents[0].output.len());
         assert_eq!(got.pending().count(), 1, "the demo's approval still waits");
         assert_eq!((back.studios, back.notice.as_deref()), (vec![studio], Some("Rojo is not installed")));
-        assert_eq!(back.bridge, bridge);
+        assert_eq!((back.bridge, back.open), (bridge, vec![open]));
     }
 }

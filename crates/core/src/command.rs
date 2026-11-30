@@ -10,8 +10,8 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Account, Action, Agent, AgentId, Decision, Env, Key, Place, PlaceIds, Rule, Secret, Settings, Studio, StudioTools,
-    SyncMode, Workspace, WorkspaceId,
+    Account, Action, Agent, AgentId, Decision, Env, Keep, Key, Place, PlaceFlag, PlaceIds, Rule, Secret, Settings,
+    Studio, StudioTools, SyncMode, Workspace, WorkspaceId,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -71,6 +71,32 @@ pub enum Command {
     RemovePlace {
         workspace: WorkspaceId,
         place: usize,
+    },
+    /// Turns one of a place's switches on or off (two-way sync, protected, playtest sync); the
+    /// host passes it on to the engine, for the place and its lanes.
+    SetPlaceFlag {
+        workspace: WorkspaceId,
+        place: usize,
+        flag: PlaceFlag,
+        on: bool,
+    },
+    /// Settles where a place's (or one of its lanes') Studio and files disagree, by
+    /// `Divergence::key`; no keys settles every one. The host's engine only.
+    Resolve {
+        workspace: WorkspaceId,
+        place: String,
+        lane: Option<u8>,
+        keys: Vec<String>,
+        keep: Keep,
+    },
+    /// Makes a project in `folder` (missing or empty) from the place open in the Studio whose
+    /// bridge is `studio` (see `Snapshot::open`), then adds it as the place `name`. The host only;
+    /// it adds the place once the files are written.
+    ImportPlace {
+        workspace: WorkspaceId,
+        studio: u64,
+        name: String,
+        folder: PathBuf,
     },
     /// Starts or stops the place's sync. The host's engine only; its state comes back in snapshots.
     Sync {
@@ -232,6 +258,12 @@ impl Command {
                 places.remove(*place);
                 Applied::Account
             }
+            Command::SetPlaceFlag { workspace: id, place, flag, on } => {
+                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
+                let Some(p) = account.workspaces[index].places.get_mut(*place) else { return Applied::Nothing };
+                p.set_flag(*flag, *on);
+                Applied::Account
+            }
             Command::QueueTask { workspace: id, title, goal, place, skills } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 let agent = AgentId(account.next_id());
@@ -272,6 +304,8 @@ impl Command {
             }),
             Command::RevokeAllows { workspace: id, agent } => with_agent(account, *id, *agent, Agent::revoke_allows),
             Command::Sync { .. }
+            | Command::Resolve { .. }
+            | Command::ImportPlace { .. }
             | Command::ClearNotice
             | Command::Notice { .. }
             | Command::Studio { .. }

@@ -17,7 +17,7 @@ mod store;
 
 pub use command::{Applied, Command};
 pub use settings::{Choice, ExpiryWarning, IdleClose, Notify, Settings, Theme, Unanswered, data_dir};
-pub use snapshot::{BridgeStatus, LaneStudio, Snapshot};
+pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, Snapshot};
 pub use store::Store;
 
 use std::collections::BTreeMap;
@@ -224,7 +224,19 @@ impl Workspace {
     /// The published place Studio opens for `place`'s sync, as (place id, universe id): its live
     /// one, else its test one. None builds a place file instead.
     pub fn published(&self, place: &Place) -> Option<(u64, u64)> {
-        Env::ALL.into_iter().find_map(|env| Some((place.ids.get(env)?, self.experience(env)?.universe_id)))
+        let env = self.published_env(place)?;
+        Some((place.ids.get(env)?, self.experience(env)?.universe_id))
+    }
+
+    /// Which experience's place `published` opens: live when it has a live ID, else test.
+    pub fn published_env(&self, place: &Place) -> Option<Env> {
+        Env::ALL.into_iter().find(|env| place.ids.get(*env).is_some() && self.experience(*env).is_some())
+    }
+
+    /// Whether native sync must never send files into `place`'s Studio: the place is protected
+    /// and its sync opens the live place. Studio's edits still come back to the files.
+    pub fn protects(&self, place: &Place) -> bool {
+        place.protected && self.published_env(place) == Some(Env::Live)
     }
 
     /// Whether `key` reaches any of this game's experiences.
@@ -358,6 +370,16 @@ pub struct Place {
     /// How its files reach Studio; its lanes sync the same way.
     #[serde(default)]
     pub mode: SyncMode,
+    /// Two-way sync: edits made in its Studio, and its lanes', are written to its files.
+    #[serde(default = "yes")]
+    pub two_way: bool,
+    /// Files never reach the Studio of its live place (see `Workspace::protects`); Studio's edits
+    /// still come back. On by default.
+    #[serde(default = "yes")]
+    pub protected: bool,
+    /// File edits also reach the server of a playtest running in its Studio, and its lanes'.
+    #[serde(default)]
+    pub playtest_sync: bool,
     /// Runtime state from the places engine, never saved: every place starts off.
     #[serde(skip)]
     pub sync: SyncStatus,
@@ -365,8 +387,47 @@ pub struct Place {
 
 impl Place {
     pub fn new(name: String, ids: PlaceIds, folder: PathBuf, mode: SyncMode) -> Place {
-        Place { name, ids, legacy_id: None, folder, mode, sync: SyncStatus::default() }
+        Place {
+            name,
+            ids,
+            legacy_id: None,
+            folder,
+            mode,
+            two_way: true,
+            protected: true,
+            playtest_sync: false,
+            sync: SyncStatus::default(),
+        }
     }
+
+    pub fn flag(&self, flag: PlaceFlag) -> bool {
+        match flag {
+            PlaceFlag::TwoWay => self.two_way,
+            PlaceFlag::Protected => self.protected,
+            PlaceFlag::PlaytestSync => self.playtest_sync,
+        }
+    }
+
+    pub fn set_flag(&mut self, flag: PlaceFlag, on: bool) {
+        match flag {
+            PlaceFlag::TwoWay => self.two_way = on,
+            PlaceFlag::Protected => self.protected = on,
+            PlaceFlag::PlaytestSync => self.playtest_sync = on,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A place's switches the window and the engine act on (see the `Place` fields of the same names).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceFlag {
+    TwoWay,
+    Protected,
+    PlaytestSync,
 }
 
 /// A place's ID in the game's live and test experience; either may be unset.
@@ -447,6 +508,77 @@ pub struct SyncStatus {
     pub errors: Vec<String>,
     /// The newest lines of its log: changes synced, or the tool server's output.
     pub log: Vec<String>,
+    /// Two-way sync is on, but a Studio's bridge is older than 5, so its edits stay in Studio.
+    #[serde(default)]
+    pub one_way: bool,
+    /// Hangar sync: where a Studio and the files disagree. Studio's edits there wait until each is
+    /// resolved (keep the files or keep Studio).
+    #[serde(default)]
+    pub diverged: Vec<Divergence>,
+    /// Hangar sync: the folder holding copies of the files two-way sync overwrote or deleted.
+    #[serde(default)]
+    pub journal: Option<PathBuf>,
+    /// Team Create: the user whose Studio holds the sync lock, when it is not this one.
+    #[serde(default)]
+    pub locked_by: Option<String>,
+    /// What is selected in its Studio: each synced instance and the file it comes from.
+    #[serde(default)]
+    pub selection: Vec<Selected>,
+}
+
+/// One place where a Studio and the files disagree, found when Hangar matched a Studio it did not
+/// open (see docs/sync.md, "Divergence").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Divergence {
+    /// What resolving takes.
+    pub key: String,
+    pub kind: DivergenceKind,
+    /// The instance's path in the place: "ReplicatedStorage/Shared/Util".
+    pub instance: String,
+    /// The file behind it, relative to the project folder; none for a Studio-only instance.
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DivergenceKind {
+    /// A script whose Source in Studio is not its file's.
+    Differs,
+    /// In the files, missing from Studio.
+    FilesOnly,
+    /// In Studio where the files own the children, missing from the files.
+    StudioOnly,
+}
+
+/// Which side wins when resolving a divergence: the files (sent to Studio) or Studio (written to
+/// the files).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Keep {
+    Files,
+    Studio,
+}
+
+/// One problem luau-lsp found in a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    /// Relative to the folder checked, with forward slashes.
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    /// TypeError, LocalUnused, SyntaxError, ...
+    pub kind: String,
+    pub message: String,
+}
+
+/// An instance selected in a Studio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Selected {
+    /// Its path in the place: "Workspace/Door".
+    pub instance: String,
+    /// The file it comes from, relative to the project folder; none when it is not synced.
+    pub file: Option<String>,
 }
 
 /// Which MCP gives agents their Studio tools. Hangar's own replaces outside ones as it covers them.
@@ -768,6 +900,14 @@ pub enum EventKind {
         #[serde(default)]
         error: Option<String>,
     },
+    /// Two-way sync wrote edits made in the agent's lane Studio to its files: one line per file
+    /// ("wrote src/shared/Util.luau", "created ...", "deleted ...", "moved a to b"), and the edits
+    /// it did not write, with why.
+    StudioWrote {
+        files: Vec<String>,
+        #[serde(default)]
+        skipped: Vec<String>,
+    },
     /// The agent opened (`open`) or closed its lane `lane` of `place`.
     Lane {
         place: String,
@@ -995,6 +1135,18 @@ mod tests {
         assert!(game.place_in("Arena", Env::Live).unwrap_err().contains("No place named Arena"));
         assert_eq!(game.published(&game.places[0]), Some((10, 1)));
         assert_eq!(account.workspaces[1].published(&account.workspaces[1].places[0]), Some((30, 4)));
+
+        // Places saved before the switches are two-way and protected. Protection only holds back
+        // files from a live place's Studio.
+        let lobby = &game.places[0];
+        assert!(lobby.two_way && lobby.protected && !lobby.playtest_sync);
+        assert!(game.protects(lobby));
+        let test_only = &account.workspaces[1];
+        assert!(!test_only.protects(&test_only.places[0]), "a test place is never protected");
+        let mut arena = old(r#"{"name": "Arena", "ids": {"live": 11}, "folder": "C:/MyGame", "protected": false}"#);
+        assert!(!game.protects(&arena), "the user turned it off");
+        arena.set_flag(PlaceFlag::Protected, true);
+        assert!(game.protects(&arena));
     }
 
     fn game(name: &str, live: u64, test: u64) -> Workspace {
