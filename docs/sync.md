@@ -244,11 +244,12 @@ writes only inside the session's working directory, like build.
 
 ### Check
 
-`Engine::check(target, files)` runs the luau-lsp that Rokit or PATH finds (`luau-lsp analyze
---formatter=plain`) in the target's folder, with its live `sourcemap.json` (or one built into
-`<data>/luau-lsp/`), Roblox's definitions (luau-lsp's `globalTypes.d.luau`, downloaded weekly into
-`<data>/luau-lsp/`) and Wally packages ignored. Hangar never bundles luau-lsp. Diagnostics come back
-as `{ file, line, column, kind, message }`, 200 at most.
+Hangar MCP's `check` (`crates/mcp/src/check.rs`) runs the luau-lsp that Rokit or PATH finds
+(`luau-lsp analyze --formatter=plain`) in the session's own process, in the target's folder, with its
+live `sourcemap.json` (or one built into `<data>/luau-lsp/`), Roblox's definitions (luau-lsp's
+`globalTypes.d.luau`, fetched weekly with curl into `<data>/luau-lsp/`) and Wally packages ignored.
+Hangar never bundles luau-lsp, and the tool is only listed when one is found. Diagnostics come back
+as `file:line:column kind: message`, 200 at most.
 
 ### Render
 
@@ -283,6 +284,29 @@ Studio has applied it. With no divergence it just connects. A protected place ne
 divergences are listed as before. Older bridges keep the list-and-resolve behavior, and a bridge 7
 talking to an older Hangar shows `Hangar` with no choice.
 
+## Bridge 8: Studio tools
+
+`Tools.luau` (a module beside `Sync`) answers the `tool` action, `{ "tool", ...args }`, in Edit Studios
+and a playtest's server: `tree`, `search`, `inspect`, `source`, `selection`, and the changes `set`,
+`create`, `delete` (parented to nil, so undo brings it back), `clone`, `move`, `insert` (an asset id,
+through `game:GetObjects`) and `write` (a script's Source). Instances are named by their path of
+names, `Workspace/Map/Door`; a wrong path answers with the children that are there. Values come back
+encoded so `set` takes them as they are (`"#FF8800"`, enum item names, `"Vector3(1, 2, 3)"`).
+Results carry `hangarId` for synced instances, which the host swaps for the file they come from
+(`file`, relative to the project).
+
+Each change is one ChangeHistory recording, so undo takes it back in one step. Before answering, the
+bridge flushes its watcher (`Sync.flushNow`), so the writeback of the change happens during the
+command: `Server::studio` collects what was written for that Studio while the command ran and
+answers `{ result, wrote: { files, skipped } }`. `run_luau` does the same. When the host syncs this
+Studio but two-way sync is off, a change to a synced instance is refused rather than left only in
+Studio; a host that does not sync (Hangar MCP on its own) never refuses. In Edit mode, `require` in
+`run_luau` runs ModuleScripts from their Source, once per run, so it sees files synced since Studio
+first required them.
+
+`Server::studio` needs bridge 8 and passes the barrier first, like `run_luau`; an older bridge gets
+"This Studio tool needs Hangar bridge 8; this Studio runs N. Update the Hangar plugin ...".
+
 ## Attach
 
 Whichever process owns a bridge port, the Hangar app or `hangar-sync serve`, answers the control API
@@ -297,7 +321,8 @@ answers `NotRunning`. `<data>` is `HANGAR_DATA_DIR`, else `%LOCALAPPDATA%\Hangar
 
 Calls: `POST http://127.0.0.1:<port>/call` with `Authorization: Bearer <token>` and `{ "op",
 "session", "args" }`; the reply is the call's JSON, or `{ "error" }` with a status. Start with
-`register` (`{ client: { name, version }, cwd, pid }`), which answers `{ session, workspace }`, then:
+`register` (`{ client: { name, version }, cwd, pid }`), which answers `{ session, workspace, host }`
+(`app`, `sync`, or `studio` for a host with nothing to sync), then:
 
 | op | args | reply |
 | --- | --- | --- |
@@ -305,21 +330,25 @@ Calls: `POST http://127.0.0.1:<port>/call` with `Authorization: Bearer <token>` 
 | `sync` | `{ "action": "barrier" }` | `{ synced }` once every Studio applied the latest file change (10 s at most) |
 | `sync` | `{ "action": "status" }` | `{ targets: [{ state, revision, studios, diverged, journal, ... }], studios }` |
 | `sync` | `{ "action": "resolve", "keys": [], "keep": "files" \| "studio" }` | `{ resolved }`; no keys resolves every divergence |
-| `sync` | `import` (`studio`, `path`, `name`), `select` (`path`), `selection`, `owner` (`id`), `build` (`path`) | as in the app |
+| `sync` | `import` (`studio`, `path`, `name`), `select` (`path`), `build` (`path`) | as in the app |
+| `studio` | `{ "tool": "tree" \| "set" \| ..., "args", "context" }` | `{ result, wrote }`, see Bridge 8 |
 | `playtest` | `{ "action": "start", "players": 1 }` or `{ "action": "stop" }` | `{ running, players }` |
 | `output` | `{ "after", "limit" }` | `{ lines: [{ seq, level, text }] }` |
 | `render` | `{ "instance", "width" }` | `{ path, width, height }` |
 
 The app answers these for the session's lane and everything else it offers; `hangar-sync serve`
 answers them for its one project (`Attach`) and refuses the app's other calls (tasks, Open Cloud,
-lanes, skills, check) with 404 "This host does not offer ...". Rust callers use `Client::call` with
+lanes, skills) with 404 "This host does not offer ...". Rust callers use `Client::call` with
 the typed calls (`RunLuau`, `SyncCall::Barrier`, ...).
 
-When no process owns the port, an agent tool can host the bridge itself with sync off: a `Server`
-with its own `Host`, `listen(port)`, and a target added with no project file
-(`add_target(&id, folder, None)`), answered in process by `Attach::new(server, id)`. Its Studios
-connect with the widget and run Luau, playtests, Output and import; there is nothing to sync, so the
-barrier passes at once.
+When no process owns the port, Hangar MCP hosts the bridge itself with sync off: a `Server` with
+its own `Host`, `listen(port)`, and a target added with no project file
+(`add_target(&id, folder, None)`), answered by `Attach::new(server, id)` behind its own control API
+(`control-<port>.json`), which the session then calls like any other host. Other sessions on that
+port register with it; when it ends, the next call of another session finds no host and hosts the
+port itself. Its Studios connect with the widget and get the Studio tools, Luau, playtests, Output
+and import; there is nothing to sync, so the barrier passes at once. A machine with the app
+(`account.json` in the data folder) never hosts this way: the session waits for the app.
 
 ## hangar-sync
 
@@ -356,3 +385,5 @@ with no `windows` crate in its tree.
    core and MCP done; the window is next.
 4. Standalone: the server split out of places (`crates/server`), `hangar-sync`, the bridge 7 widget
    with the first-connect choice (the files no longer silently lose on hydrate), and Attach.
+5. Hangar MCP: Studio tools in bridge 8 with their writes landing in files, one MCP binary for the
+   app, `hangar-sync serve` or no host, luau-lsp check in the MCP.
