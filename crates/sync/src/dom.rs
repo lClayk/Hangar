@@ -115,6 +115,17 @@ pub(crate) fn model(node: &Node, id: Option<&str>, children: bool) -> Result<Vec
     write(&builder.resolve_refs(), &[referent])
 }
 
+/// An rbxmx (XML model) of `node`'s whole subtree, for rewriting an `.rbxmx` file.
+pub(crate) fn model_xml(node: &Node) -> Result<Vec<u8>, String> {
+    let mut builder = DomBuilder::new(InstanceBuilder::new("DataModel"));
+    let root = builder.dom.root_ref();
+    let referent = builder.insert(root, node, None, true);
+    let dom = builder.resolve_refs();
+    let mut out = Vec::new();
+    rbx_xml::to_writer_default(&mut out, &dom, &[referent]).map_err(|e| format!("could not write the model: {e}"))?;
+    Ok(out)
+}
+
 /// Which instances the sourcemap lists: scripts, and anything holding one, as Rojo does by default.
 fn is_script(class: &str) -> bool {
     matches!(class, "Script" | "LocalScript" | "ModuleScript")
@@ -155,7 +166,14 @@ fn relative(path: &Path, base: &Path) -> String {
     relative.to_string_lossy().replace('\\', "/")
 }
 
-/// `{ id, name, className, children }`, with `ignoreUnknownInstances` where it is set.
+/// A script Source's hash for telling a Studio's copy apart from the file's: djb2 over its UTF-8
+/// bytes, modulo 2^32, which the bridge computes the same way in Luau.
+pub fn source_hash(source: &str) -> u32 {
+    source.bytes().fold(5381u32, |hash, byte| hash.wrapping_mul(33).wrapping_add(u32::from(byte)))
+}
+
+/// `{ id, name, className, children }`, with `ignoreUnknownInstances` where it is set and `hash`
+/// (see [`source_hash`]) on scripts.
 pub(crate) fn hydrate(node: &Node, id: &str) -> Value {
     let mut map = serde_json::Map::new();
     map.insert("id".into(), json!(id));
@@ -163,6 +181,9 @@ pub(crate) fn hydrate(node: &Node, id: &str) -> Value {
     map.insert("className".into(), json!(node.class));
     if node.ignore_unknown {
         map.insert("ignoreUnknownInstances".into(), json!(true));
+    }
+    if let Some(Variant::String(source)) = node.props.get("Source") {
+        map.insert("hash".into(), json!(source_hash(source)));
     }
     let ids = child_ids(id, &node.children);
     let children = node.children.iter().zip(&ids).map(|(c, id)| hydrate(c, id)).collect();

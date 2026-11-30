@@ -19,7 +19,7 @@ pub(crate) fn is_service(class: &str) -> bool {
 }
 
 /// The type of `class.property`, looked up through its superclasses.
-fn property_type(class: &str, property: &str) -> Option<DataType<'static>> {
+pub(crate) fn property_type(class: &str, property: &str) -> Option<DataType<'static>> {
     let db = database();
     let mut current = db.classes.get(class);
     while let Some(descriptor) = current {

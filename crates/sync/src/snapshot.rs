@@ -30,6 +30,11 @@ pub(crate) struct Node {
     /// The id Rojo references resolve against (`$id`, a meta file's `id`).
     pub rojo_id: Option<String>,
     pub ignore_unknown: bool,
+    /// Declared in a project file, so its name (and with no `$path`, its properties) live there.
+    pub declared: bool,
+    /// What its project node sets itself: `$properties` keys, and "Attributes" for `$attributes`.
+    /// These stay in the project file even when the rest comes from its `$path`.
+    pub project_props: Vec<String>,
     /// The file (or directory) this instance comes from.
     pub owner: Option<PathBuf>,
     /// The files that describe it, for the sourcemap.
@@ -78,7 +83,7 @@ pub(crate) fn attribute_text(value: &Variant) -> Option<&str> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ScriptKind {
+pub(crate) enum ScriptKind {
     Server,
     Client,
     Plugin,
@@ -90,7 +95,7 @@ enum ScriptKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Middleware {
+pub(crate) enum Middleware {
     Script(ScriptKind),
     Project,
     JsonModel,
@@ -153,7 +158,7 @@ struct Rule {
     base: Option<PathBuf>,
 }
 
-const DEFAULT_RULES: &[(&str, Middleware, &str)] = {
+pub(crate) const DEFAULT_RULES: &[(&str, Middleware, &str)] = {
     use Middleware::*;
     use ScriptKind::*;
     &[
@@ -184,7 +189,7 @@ const DEFAULT_RULES: &[(&str, Middleware, &str)] = {
 };
 
 /// Files that turn their directory into the instance they describe, in order of preference.
-const INIT_FILES: &[&str] = &[
+pub(crate) const INIT_FILES: &[&str] = &[
     "init.server.luau",
     "init.server.lua",
     "init.client.luau",
@@ -306,12 +311,14 @@ pub(crate) struct Builder<'a> {
     pub vfs: &'a mut Vfs,
     pub errors: Vec<(PathBuf, String)>,
     pub roots: Vec<PathBuf>,
+    /// The root project's `emitLegacyScripts`, for naming script files Studio adds.
+    pub legacy: bool,
     loading: Vec<PathBuf>,
 }
 
 impl<'a> Builder<'a> {
     pub fn new(vfs: &'a mut Vfs) -> Self {
-        Builder { vfs, errors: Vec::new(), roots: Vec::new(), loading: Vec::new() }
+        Builder { vfs, errors: Vec::new(), roots: Vec::new(), legacy: true, loading: Vec::new() }
     }
 
     fn error(&mut self, path: &Path, message: impl Into<String>) {
@@ -340,6 +347,9 @@ impl<'a> Builder<'a> {
                 ctx.clone()
             }
         };
+        if self.loading.is_empty() {
+            self.legacy = ctx.legacy;
+        }
         self.loading.push(file.to_path_buf());
         let node = self.project_node(&ctx, file, &dir, &project.name, &project.tree, None);
         self.loading.pop();
@@ -400,6 +410,7 @@ impl<'a> Builder<'a> {
         let mut node = base.unwrap_or_default();
         node.name = name.to_string();
         node.class = class;
+        node.declared = true;
         if !from_path {
             node.owner = Some(file.to_path_buf());
         }
@@ -411,9 +422,11 @@ impl<'a> Builder<'a> {
                 Err(e) => self.error(file, format!("{name}: {e}")),
             }
         }
+        node.project_props = spec.properties.keys().cloned().collect();
         let mut errors = Vec::new();
         if !spec.attributes.is_empty() {
             value::attributes(node.attributes_mut(), &spec.attributes, &mut errors);
+            node.project_props.push("Attributes".into());
         }
         for e in errors {
             self.error(file, format!("{name}: {e}"));
@@ -606,7 +619,7 @@ fn text(bytes: &[u8]) -> Result<&str, String> {
     std::str::from_utf8(bytes).map_err(|_| "the file is not valid UTF-8".to_string())
 }
 
-fn enum_item(enum_name: &str, item: &str) -> Variant {
+pub(crate) fn enum_item(enum_name: &str, item: &str) -> Variant {
     let value = value::database().enums.get(enum_name).and_then(|e| e.items.get(item)).copied().unwrap_or(0);
     Variant::Enum(Enum::from_u32(value))
 }
@@ -704,7 +717,7 @@ fn json_model(model: &JsonModel, root: bool) -> Result<Node, String> {
 
 /// The single top-level instance of an `.rbxm`/`.rbxmx` file. Refs inside the file are kept as
 /// indexes into it, so re-reading the same file gives the same tree.
-fn from_dom(dom: &WeakDom) -> Result<Node, String> {
+pub(crate) fn from_dom(dom: &WeakDom) -> Result<Node, String> {
     let [root] = dom.root().children() else {
         return Err(format!(
             "a model file must hold exactly one top-level instance, this one has {}",

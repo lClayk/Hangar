@@ -74,9 +74,24 @@ pub(crate) fn diff(old: &Node, new: &Node, id: &str, patch: &mut Patch, errors: 
             Some(before) if Arc::ptr_eq(before, child) => {}
             Some(before) => diff(before, child, child_id, patch, errors),
             None => match dom::model(child, Some(child_id), true) {
-                Ok(model) => patch.added.push(Added { parent: id.to_string(), model }),
+                Ok(model) => {
+                    let mut owned = Vec::new();
+                    owned_ids(child, child_id, &mut owned);
+                    patch.added.push(Added { parent: id.to_string(), model, owned });
+                }
                 Err(e) => errors.push(format!("{}: {e}", child.name)),
             },
         }
+    }
+}
+
+/// The ids in `node`'s subtree whose Studio-only children Studio owns (`$ignoreUnknownInstances`),
+/// so the bridge never sends changes from inside them.
+pub(crate) fn owned_ids(node: &Node, id: &str, out: &mut Vec<Id>) {
+    if node.ignore_unknown {
+        out.push(id.to_string());
+    }
+    for (child, child_id) in node.children.iter().zip(child_ids(id, &node.children)) {
+        owned_ids(child, &child_id, out);
     }
 }
