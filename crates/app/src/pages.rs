@@ -6,8 +6,8 @@ use std::time::SystemTime;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Action, Agent, Approval, ApprovalState, Choice, Command, Decision, Env, Event, EventKind, Finish, Level, Place,
-    Rule, Settings, Skill, SkillKind, Status, Studio, StudioTools, SyncMode, SyncState, Theme, ago, pick_key,
+    Action, Agent, ApprovalState, Choice, Command, Decision, Env, Event, EventKind, Finish, Level, Place, Rule,
+    Settings, Skill, SkillKind, Status, Studio, StudioTools, SyncMode, SyncState, Theme, ago, pick_key,
 };
 
 use crate::forms::{Confirm, FolderFor, folder_row};
@@ -87,6 +87,37 @@ fn place_label(agent: &Agent) -> String {
     if agent.lane == 0 { agent.place.clone() } else { format!("{}, lane {}", agent.place, agent.lane) }
 }
 
+/// "Codex in Lobby, lane 2"; just the place for a task no agent has claimed yet.
+fn who_where(agent: &Agent) -> String {
+    match agent.client.as_str() {
+        "" => place_label(agent),
+        client => format!("{client} in {}", place_label(agent)),
+    }
+}
+
+/// The host's last problem, across the top of every page until dismissed.
+pub fn notice_banner(view: &Hangar, cx: &mut Context<Hangar>) -> Option<Div> {
+    let notice = view.notice.clone()?;
+    Some(
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(9.))
+            .min_h(px(36.))
+            .pl(px(22.))
+            .pr(px(14.))
+            .border_b_1()
+            .border_color(rgb(c().border))
+            .child(icon("status-alert", 14., c().red))
+            .child(div().flex_1().min_w_0().py(px(8.)).text_color(rgb(c().text)).child(notice))
+            .child(
+                icon_button("dismiss-notice", "x", "Dismiss")
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_notice(cx))),
+            ),
+    )
+}
+
 /// A single-line activity entry: an icon and a sentence.
 fn event_line(name: &'static str, color: u32, text: StyledText) -> Div {
     div()
@@ -99,16 +130,20 @@ fn event_line(name: &'static str, color: u32, text: StyledText) -> Div {
         .child(div().flex_1().min_w_0().child(text))
 }
 
-/// The card for an approval still waiting: what the agent wants, and Allow, Allow for session, Deny.
+/// The card for the approval at event `event` of agent `agent_index`, still waiting: what the agent
+/// wants, the whole call folded under Show when there is more to it, and Allow, Allow for session,
+/// Deny.
 fn approval_card(
+    view: &Hangar,
     agent_index: usize,
     event: usize,
-    approval: &Approval,
-    at: SystemTime,
     context: Option<&str>,
     now: SystemTime,
     cx: &mut Context<Hangar>,
 ) -> Div {
+    let agent = &view.workspace().agents[agent_index];
+    let Event { at, kind: EventKind::Approval(approval) } = &agent.events[event] else { return div() };
+    let (at, shown) = (*at, view.details.contains(&(agent.id, event)));
     let id = agent_index * 1000 + event;
     let decide = |decision: Decision| {
         cx.listener(move |this: &mut Hangar, _: &ClickEvent, _, cx| this.decide(agent_index, event, decision, cx))
@@ -122,14 +157,33 @@ fn approval_card(
     let env = approval.env.label().to_lowercase();
     title.extend([(" on ", false), (env.as_str(), true)]);
     let when = format!("with {} · {}", approval.key, ago(at, now));
-    card([
-        card_row()
+    let fold = approval.detail.as_ref().map(|_| {
+        pill(eid("approval-detail", id), if shown { "Hide" } else { "Show" }, Pill::Outline, None)
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_detail(agent_index, event, cx)))
+    });
+    let detail = approval.detail.clone().filter(|_| shown).map(|detail| {
+        div()
+            .id(eid("approval-detail-text", id))
+            .max_h(px(260.))
+            .overflow_y_scroll()
+            .px(px(14.))
+            .py(px(10.))
+            .text_color(rgb(c().text))
+            // Tabs draw as nothing; code keeps its indent as spaces.
+            .child(mono(detail.replace('\t', "    ")))
+            .into_any_element()
+    });
+    card(
+        [card_row()
             .text_color(rgb(c().muted))
             .child(icon("shield", 16., c().orange))
             .child(div().flex_1().min_w_0().child(rich(&title)))
             .child(div().text_size(TEXT_SM).child(when))
-            .into_any_element(),
-        card_row()
+            .children(fold)
+            .into_any_element()]
+        .into_iter()
+        .chain(detail)
+        .chain([card_row()
             .child(pill(eid("allow", id), "Allow", Pill::Primary, None).on_click(decide(Decision::Allow)))
             .child(
                 pill(eid("allow-session", id), "Allow for session", Pill::Outline, None)
@@ -138,21 +192,23 @@ fn approval_card(
             .child(pill(eid("deny", id), "Deny", Pill::Outline, None).on_click(decide(Decision::Deny)))
             .child(div().flex_1())
             .child(muted(format!("{} on {env} is set to Ask", approval.action.label())).text_size(TEXT_SM))
-            .into_any_element(),
-    ])
+            .into_any_element()]),
+    )
     .my(px(10.))
 }
 
-/// One activity entry for an agent's event; `context` names the agent when shown across agents.
+/// Event `index` of agent `agent_index` as an activity entry; `context` names the agent when shown
+/// across agents.
 fn event_view(
+    view: &Hangar,
     agent_index: usize,
-    agent: &Agent,
     index: usize,
-    event: &Event,
     context: Option<&str>,
     now: SystemTime,
     cx: &mut Context<Hangar>,
 ) -> AnyElement {
+    let agent = &view.workspace().agents[agent_index];
+    let event = &agent.events[index];
     let when = format!(" · {}", ago(event.at, now));
     let place = place_label(agent);
     let prefix: Vec<(&str, bool)> = context.map(|c| vec![(c, true), (" · ", false)]).unwrap_or_default();
@@ -163,16 +219,9 @@ fn event_view(
         event_line(name, color, rich(&all)).into_any_element()
     };
     match &event.kind {
-        EventKind::Queued => line(
-            "compose",
-            c().muted,
-            &[
-                ("You created this task for ", false),
-                (agent.client.as_str(), true),
-                (" in ", false),
-                (place.as_str(), true),
-            ],
-        ),
+        EventKind::Queued => {
+            line("compose", c().muted, &[("You created this task in ", false), (place.as_str(), true)])
+        }
         EventKind::Started => line("bot", c().muted, &[(agent.client.as_str(), true), (" took the task", false)]),
         EventKind::ReadData { store, env } => {
             let env = env.label().to_lowercase();
@@ -213,9 +262,7 @@ fn event_view(
             line("play", c().muted, &[(players.as_str(), false), (result.as_str(), true)])
         }
         EventKind::Approval(approval) => match approval.state {
-            ApprovalState::Pending => {
-                approval_card(agent_index, index, approval, event.at, context, now, cx).into_any_element()
-            }
+            ApprovalState::Pending => approval_card(view, agent_index, index, context, now, cx).into_any_element(),
             ApprovalState::NoKey => {
                 let env = approval.env.label().to_lowercase();
                 line(
@@ -273,6 +320,31 @@ fn event_view(
         EventKind::StudioTool { tool } => {
             line("window", c().muted, &[("Used Studio tool ", false), (tool.as_str(), true)])
         }
+        EventKind::RanLuau { code, error } => {
+            let first = code.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+            let mut short: String = first.chars().take(80).collect();
+            if short.len() < first.len() || code.trim().lines().count() > 1 {
+                short.push_str("...");
+            }
+            match error {
+                None => line("terminal", c().muted, &[("Ran Luau in Studio: ", false), (short.as_str(), true)]),
+                Some(error) => line(
+                    "terminal",
+                    c().red,
+                    &[
+                        ("Luau failed in Studio: ", false),
+                        (short.as_str(), true),
+                        (": ", false),
+                        (error.as_str(), false),
+                    ],
+                ),
+            }
+        }
+        EventKind::Lane { place, lane, open } => {
+            let lane = format!("{place}, lane {lane}");
+            let word = if *open { "Opened " } else { "Closed " };
+            line("cube", c().muted, &[(word, false), (lane.as_str(), true)])
+        }
         EventKind::Ended => {
             line("stop", c().muted, &[("You ended the session. Its tools are revoked and its Studio closed", false)])
         }
@@ -312,9 +384,9 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
         .flex()
         .flex_col()
         .child(div().absolute().left(px(6.5)).top(px(15.)).bottom(px(15.)).w(px(1.)).bg(rgb(c().border_2)));
-    for (event_index, event) in agent.events.iter().enumerate() {
-        events =
-            events.child(view.settle(index, event_index, event_view(index, agent, event_index, event, None, now, cx)));
+    for event_index in 0..agent.events.len() {
+        let entry = event_view(view, index, event_index, None, now, cx);
+        events = events.child(view.settle(index, event_index, entry));
     }
 
     let nav = |id: &'static str, name: &'static str, to: usize, hint: &'static str| {
@@ -328,31 +400,27 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
             .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(to), cx)))
             .child(icon(name, 16., c().muted))
     };
-    let top = top_bar(
-        view.glyph(index, status, 16.),
-        agent.title.clone(),
-        Some(format!("{} in {}", agent.client, place_label(agent))),
-    )
-    .child(div().flex_1())
-    .child(
-        div()
-            .id("agent-more")
-            .p(px(4.))
-            .rounded(px(5.))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(c().input)))
-            .when(view.agent_menu, |d| d.bg(rgb(c().input)))
-            .tooltip(tip("More"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.agent_menu = !this.agent_menu;
-                this.overlay_seq += 1;
-                cx.notify();
-            }))
-            .child(icon("dots", 16., c().muted)),
-    )
-    .child(div().mx(px(6.)).text_color(rgb(c().muted)).child(format!("{} / {count}", index + 1)))
-    .child(nav("prev-agent", "arrow-up", (index + count - 1) % count, "Previous agent"))
-    .child(nav("next-agent", "arrow-down", (index + 1) % count, "Next agent"));
+    let top = top_bar(view.glyph(index, status, 16.), agent.title.clone(), Some(who_where(agent)))
+        .child(div().flex_1())
+        .child(
+            div()
+                .id("agent-more")
+                .p(px(4.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(c().input)))
+                .when(view.agent_menu, |d| d.bg(rgb(c().input)))
+                .tooltip(tip("More"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.agent_menu = !this.agent_menu;
+                    this.overlay_seq += 1;
+                    cx.notify();
+                }))
+                .child(icon("dots", 16., c().muted)),
+        )
+        .child(div().mx(px(6.)).text_color(rgb(c().muted)).child(format!("{} / {count}", index + 1)))
+        .child(nav("prev-agent", "arrow-up", (index + count - 1) % count, "Previous agent"))
+        .child(nav("next-agent", "arrow-down", (index + 1) % count, "Next agent"));
 
     let actions = div()
         .flex()
@@ -390,8 +458,9 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
                 )
             })
             .child(
-                pill("end-session", "End session", Pill::Outline, Some("stop"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.end_session(index, cx))),
+                pill("end-session", "End session", Pill::Outline, Some("stop")).on_click(
+                    cx.listener(move |this, _, window, cx| this.confirm(Confirm::EndSession(index), window, cx)),
+                ),
             )
         });
 
@@ -423,7 +492,13 @@ fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>)
             )],
         ))
         .child(prop("Skills", [prop_value(icon("book", 14., c().muted), skills)]))
-        .child(prop("Agent", [prop_value(icon("bot", 14., c().muted), agent.client.clone())]));
+        .child(prop(
+            "Agent",
+            [prop_value(
+                icon("bot", 14., c().muted),
+                if agent.client.is_empty() { "Not claimed yet".into() } else { agent.client.clone() },
+            )],
+        ));
 
     let output = (view.output != Output::Closed && !agent.output.is_empty()).then(|| output_panel(view, agent, cx));
 
@@ -566,18 +641,8 @@ fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElem
     let mut waiting = column();
     let pending: Vec<(usize, usize)> = workspace.pending().collect();
     for &(agent_index, event) in &pending {
-        let agent = &workspace.agents[agent_index];
-        if let EventKind::Approval(approval) = &agent.events[event].kind {
-            waiting = waiting.child(approval_card(
-                agent_index,
-                event,
-                approval,
-                agent.events[event].at,
-                Some(&agent.title),
-                now,
-                cx,
-            ));
-        }
+        let title = &workspace.agents[agent_index].title;
+        waiting = waiting.child(approval_card(view, agent_index, event, Some(title), now, cx));
     }
     if pending.is_empty() {
         waiting = waiting.child(muted("Nothing is waiting on you."));
@@ -596,7 +661,7 @@ fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElem
                 .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(index), cx)))
                 .child(status_glyph(agent.status(), 16.))
                 .child(div().font_weight(FontWeight::MEDIUM).child(agent.title.clone()))
-                .child(muted(format!("{} in {}", agent.client, place_label(agent))))
+                .child(muted(who_where(agent)))
                 .child(div().flex_1())
                 .child(muted(format!("{} · {last}", status_label(agent.status()))))
                 .into_any_element()
@@ -658,18 +723,8 @@ fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
     let pending: Vec<(usize, usize)> = workspace.pending().collect();
     let mut list = column();
     for &(agent_index, event) in &pending {
-        let agent = &workspace.agents[agent_index];
-        if let EventKind::Approval(approval) = &agent.events[event].kind {
-            list = list.child(approval_card(
-                agent_index,
-                event,
-                approval,
-                agent.events[event].at,
-                Some(&agent.title),
-                now,
-                cx,
-            ));
-        }
+        let title = &workspace.agents[agent_index].title;
+        list = list.child(approval_card(view, agent_index, event, Some(title), now, cx));
     }
     if pending.is_empty() {
         list = list.child(muted("You're all caught up. Approvals agents ask for show up here."));
@@ -697,12 +752,8 @@ fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElem
         list = list.child(muted("Nothing yet. What agents do here shows up as they work."));
     }
     for (agent_index, event) in all {
-        let agent = &workspace.agents[agent_index];
-        list = list.child(view.settle(
-            agent_index,
-            event,
-            event_view(agent_index, agent, event, &agent.events[event], Some(&agent.title), now, cx),
-        ));
+        let title = &workspace.agents[agent_index].title;
+        list = list.child(view.settle(agent_index, event, event_view(view, agent_index, event, Some(title), now, cx)));
     }
     div()
         .flex()
@@ -739,7 +790,6 @@ fn places(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                         muted("Each place syncs from its files. Each agent works in a lane: the place's folder in its own working copy.")
                             .mt(px(4.)),
                     )
-                    .children(notice(view))
                     .child(div().mt(px(24.)).child(if rows.is_empty() {
                         muted("No places yet. Add one to sync it from its project folder.")
                     } else {
@@ -791,7 +841,7 @@ fn place_row(index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElemen
                         .child(
                             div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child(place.name.clone()),
                         )
-                        .child(mono(place.place_id.to_string()).text_color(rgb(c().muted)))
+                        .child(mono(place_ids(place)).text_color(rgb(c().muted)))
                         .child(muted(place.mode.label()).text_size(TEXT_SM)),
                 )
                 .child(
@@ -819,9 +869,11 @@ fn place_row(index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElemen
         .into_any_element()
 }
 
-/// The problem the host last ran into, such as a server that would not start.
-fn notice(view: &Hangar) -> Option<Div> {
-    view.notice.as_ref().map(|notice| div().mt(px(12.)).text_color(rgb(c().red)).child(notice.clone()))
+/// "live 123456 · test 654321", leaving out an environment without one.
+fn place_ids(place: &Place) -> String {
+    let ids =
+        Env::ALL.into_iter().filter_map(|env| Some(format!("{} {}", env.label().to_lowercase(), place.ids.get(env)?)));
+    ids.collect::<Vec<_>>().join(" · ")
 }
 
 fn studio(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
@@ -901,7 +953,6 @@ fn studio(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                 column()
                     .child(h1("Studio"))
                     .child(muted("Every agent gets its own Studio in its lane, hidden unless you show it.").mt(px(4.)))
-                    .children(notice(view))
                     .child(h2("Open windows"))
                     .child(if windows.is_empty() { muted("No Studio is open.") } else { card(windows) })
                     .child(h2("Studio tools for agents"))
@@ -1445,7 +1496,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 .child(h2("Approvals"))
                 .child(card([setting(
                     "When nobody answers",
-                    Some("The agent waits while an approval is open."),
+                    Some("An agent still waiting is denied after this long. One no agent waits on stays open."),
                     choice("unanswered", s.unanswered, |s, v| s.unanswered = v, cx),
                 )
                 .into_any_element()]))

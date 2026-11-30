@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Command, Env, Key, SkillKind, SyncMode, after_removal, skills};
+use hangar_core::{Command, Env, Key, PlaceIds, Secret, SkillKind, SyncMode, after_removal, skills};
 
 use crate::hub::KeyCheck;
 use crate::ipc::ToHost;
@@ -85,7 +85,9 @@ pub enum FolderFor {
 pub struct PlaceForm {
     index: Option<usize>,
     name: Entity<InputState>,
-    place_id: Entity<InputState>,
+    /// The place's ID in the live and the test experience; at least one.
+    live: Entity<InputState>,
+    test: Entity<InputState>,
     folder: Option<PathBuf>,
     /// The picked sync mode; a Custom one takes its command from `command` on submit.
     mode: SyncMode,
@@ -97,33 +99,14 @@ const MODES: [SyncMode; 5] =
     [SyncMode::Hangar, SyncMode::Rojo, SyncMode::Argon, SyncMode::Custom { command: String::new() }, SyncMode::None];
 
 /// A new agent task: it waits, queued, until an agent connects and takes it.
+/// A new agent task: it waits, queued, until an agent connects and takes it. Whichever MCP client
+/// claims it is its client.
 pub struct TaskForm {
     title: Entity<InputState>,
     goal: Entity<TextareaState>,
     /// Index into the workspace's places.
     place: usize,
     role: Option<String>,
-    client: Client,
-}
-
-/// The MCP clients a task can be meant for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Client {
-    Codex,
-    ClaudeCode,
-    Other,
-}
-
-impl Client {
-    const ALL: [Client; 3] = [Client::Codex, Client::ClaudeCode, Client::Other];
-
-    fn label(self) -> &'static str {
-        match self {
-            Client::Codex => "Codex",
-            Client::ClaudeCode => "Claude Code",
-            Client::Other => "Other",
-        }
-    }
 }
 
 /// A destructive action waiting for the user to confirm it.
@@ -133,6 +116,7 @@ pub enum Confirm {
     DeleteWorkspace(usize),
     RemovePlace(usize),
     RemoveAgent(usize),
+    EndSession(usize),
     DeleteSkill(usize),
     ResetDemo,
 }
@@ -319,7 +303,7 @@ impl Hangar {
     pub fn open_place(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let place = index.and_then(|i| self.workspace().places.get(i));
         let name = place.map(|p| p.name.clone()).unwrap_or_default();
-        let place_id = place.map(|p| p.place_id.to_string()).unwrap_or_default();
+        let id = |env| place.and_then(|p| p.ids.get(env)).map(|id| id.to_string()).unwrap_or_default();
         let (folder, mode) = (place.map(|p| p.folder.clone()), place.map(|p| p.mode.clone()).unwrap_or_default());
         let command = match &mode {
             SyncMode::Custom { command } => command.clone(),
@@ -328,12 +312,13 @@ impl Hangar {
         let form = PlaceForm {
             index,
             name: input("Lobby", name, window, cx),
-            place_id: input("123456", place_id, window, cx),
+            live: input("123456", id(Env::Live), window, cx),
+            test: input("Optional", id(Env::Test), window, cx),
             folder,
             mode,
             command: input("tool serve {project} --port {port}", command, window, cx),
         };
-        let focus = if index.is_some() { &form.place_id } else { &form.name }.focus_handle(cx);
+        let focus = if index.is_some() { &form.live } else { &form.name }.focus_handle(cx);
         self.show(Overlay::Place(form), Some(focus), window, cx);
     }
 
@@ -341,13 +326,7 @@ impl Hangar {
         let goal = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("What should the agent do, and how will it know it's done?")
         });
-        let form = TaskForm {
-            title: input("Fix the shop purchase", "", window, cx),
-            goal,
-            place: 0,
-            role: None,
-            client: Client::Codex,
-        };
+        let form = TaskForm { title: input("Fix the shop purchase", "", window, cx), goal, place: 0, role: None };
         let focus = form.title.focus_handle(cx);
         self.show(Overlay::Task(form), Some(focus), window, cx);
     }
@@ -442,9 +421,12 @@ impl Hangar {
                 if name.is_empty() {
                     return Err("Give the place a name.");
                 }
-                let Some(place_id) = number(&form.place_id, "The place ID is a number.", cx)? else {
-                    return Err("Enter the place ID.");
-                };
+                let live = number(&form.live, "Place IDs are numbers.", cx)?;
+                let test = number(&form.test, "Place IDs are numbers.", cx)?;
+                if live.is_none() && test.is_none() {
+                    return Err("Enter the place's live or test ID.");
+                }
+                let ids = PlaceIds { live, test };
                 let Some(folder) = form.folder.clone() else { return Err("Pick the project folder.") };
                 let mode = match &form.mode {
                     SyncMode::Custom { .. } => match text(&form.command, cx) {
@@ -455,11 +437,11 @@ impl Hangar {
                 };
                 let workspace = self.workspace_id();
                 match form.index {
-                    Some(place) => self.run(Command::EditPlace { workspace, place, place_id, folder, mode }),
+                    Some(place) => self.run(Command::EditPlace { workspace, place, ids, folder, mode }),
                     None if self.workspace().places.iter().any(|p| p.name == name) => {
                         return Err("A place with this name exists.");
                     }
-                    None => self.run(Command::AddPlace { workspace, name, place_id, folder, mode }),
+                    None => self.run(Command::AddPlace { workspace, name, ids, folder, mode }),
                 }
                 Ok(())
             }
@@ -475,8 +457,7 @@ impl Hangar {
                 };
                 let skills = workspace.skills_for(form.role.as_deref());
                 let place = place.name.clone();
-                let client = form.client.label().into();
-                self.run(Command::QueueTask { workspace: self.workspace_id(), title, goal, place, client, skills });
+                self.run(Command::QueueTask { workspace: self.workspace_id(), title, goal, place, skills });
                 let index = self.workspace().agents.len() - 1;
                 self.go(Page::Agent(index), cx);
                 self.mark_fresh(index, 0);
@@ -580,7 +561,7 @@ impl Hangar {
             last_used: None,
         };
         // The host stores the secret in Credential Manager before it lists the key.
-        self.run(Command::SaveKey { key, secret: (!secret.is_empty()).then_some(secret) });
+        self.run(Command::SaveKey { key, secret: (!secret.is_empty()).then_some(Secret(secret)) });
         Ok(())
     }
 
@@ -608,13 +589,14 @@ impl Hangar {
                     self.agent_removed(index);
                 }
             }
+            Confirm::EndSession(index) => self.end_session(index, cx),
             Confirm::DeleteSkill(index) if index < self.workspace().skills.len() => {
                 self.skill_write = None;
                 let skill = self.workspace_mut().skills.remove(index);
-                if let Some(folder) = &self.workspace().folder
-                    && let Err(error) = skills::delete(folder, &skill)
+                if let Some(folder) = self.workspace().folder.clone()
+                    && let Err(error) = skills::delete(&folder, &skill)
                 {
-                    eprintln!("Could not delete the skill's file: {error}");
+                    self.show_notice(format!("Could not delete {}'s file: {error}", skill.name));
                 }
                 self.go(Page::Skills, cx);
             }
@@ -768,7 +750,8 @@ impl Hangar {
         if let (Some(folder), Some(skill)) = (&workspace.folder, workspace.skills.get_mut(index))
             && let Err(error) = skills::save(folder, skill)
         {
-            eprintln!("Could not write skill {}: {error}", skill.name);
+            let message = format!("Could not write skill {}: {error}", skill.name);
+            self.show_notice(message);
         }
     }
 
@@ -940,12 +923,13 @@ impl Hangar {
                     .flex()
                     .flex_col()
                     .gap(px(14.))
+                    .child(name)
                     .child(
                         div()
                             .flex()
                             .gap(px(12.))
-                            .child(name.flex_1())
-                            .child(labeled("Place ID", field(&form.place_id)).w(px(150.))),
+                            .child(labeled("Live place ID", field(&form.live)).flex_1())
+                            .child(labeled("Test place ID", field(&form.test)).flex_1()),
                     )
                     .child(labeled(
                         "Project folder",
@@ -1061,18 +1045,6 @@ impl Hangar {
                 },
             )));
         }
-        let mut clients = segments();
-        for (index, client) in Client::ALL.into_iter().enumerate() {
-            clients =
-                clients.child(segment(eid("task-client", index), client.label(), form.client == client).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        if let Some(Overlay::Task(form)) = &mut this.overlay {
-                            form.client = client;
-                            cx.notify();
-                        }
-                    }),
-                ));
-        }
         div()
             .flex()
             .flex_col()
@@ -1088,7 +1060,6 @@ impl Hangar {
                 },
             ))
             .child(labeled("Role", div().flex().child(roles)))
-            .child(labeled("Client", div().flex().child(clients)))
     }
 
     fn confirm_text(&self, confirm: Confirm) -> (&'static str, String, &'static str) {
@@ -1123,6 +1094,14 @@ impl Hangar {
                 "Remove agent",
                 format!("{} and its activity leave this workspace.", name(workspace.agents.get(i).map(|a| &a.title))),
                 "Remove",
+            ),
+            Confirm::EndSession(i) => (
+                "End session",
+                format!(
+                    "{} loses its tools, anything it waits on is denied, and its Studio closes.",
+                    name(workspace.agents.get(i).map(|a| &a.title))
+                ),
+                "End session",
             ),
             Confirm::DeleteSkill(i) => (
                 "Delete skill",
@@ -1215,7 +1194,9 @@ impl Hangar {
 
     /// The agent page's More menu, under its dots button.
     pub fn render_agent_menu(&self, agent: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let removable = self.workspace().agents.get(agent)?.removable();
+        let found = self.workspace().agents.get(agent)?;
+        let removable = found.removable();
+        let allowed = found.live() && !found.session_allows.is_empty();
         let close = cx.listener(|this, _, _, cx| {
             this.agent_menu = false;
             cx.notify();
@@ -1233,7 +1214,7 @@ impl Hangar {
                         .absolute()
                         .top(px(TITLE_BAR + 40.))
                         .right(px(138.))
-                        .w(px(190.))
+                        .w(px(210.))
                         .p(px(4.))
                         .flex()
                         .flex_col()
@@ -1261,6 +1242,23 @@ impl Hangar {
                                 .child(icon("copy", 14., c().muted))
                                 .child("Copy goal"),
                         )
+                        .when(allowed, |d| {
+                            d.child(
+                                menu_item("agent-revoke")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(id) = this.workspace().agents.get(agent).map(|a| a.id) {
+                                            this.run(Command::RevokeAllows {
+                                                workspace: this.workspace_id(),
+                                                agent: id,
+                                            });
+                                        }
+                                        this.agent_menu = false;
+                                        cx.notify();
+                                    }))
+                                    .child(icon("shield", 14., c().muted))
+                                    .child("Revoke session allowances"),
+                            )
+                        })
                         .when(removable, |d| {
                             d.child(rule()).child(
                                 menu_item("agent-remove")

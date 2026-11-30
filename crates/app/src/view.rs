@@ -1,5 +1,6 @@
 //! The window: title bar with the account menu, the sidebar, and the main panel the pages draw in.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -7,8 +8,8 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Account, Action, BridgeStatus, Command, Decision, Env, Key, LaneStudio, Rule, Settings, Snapshot, Status, Studio,
-    StudioTools, Workspace, WorkspaceId, after_removal,
+    Account, Action, AgentId, BridgeStatus, Command, Decision, Env, Key, LaneStudio, Rule, Settings, Snapshot, Status,
+    Studio, StudioTools, Workspace, WorkspaceId, after_removal,
 };
 
 use crate::forms::{Overlay, SkillEditor};
@@ -100,8 +101,10 @@ pub struct Hangar {
     pub link: Arc<Link>,
     /// The lane Studios the host's engine runs.
     pub studios: Vec<LaneStudio>,
-    /// The last thing that went wrong in the host.
+    /// The last thing that went wrong, in the host or here; a banner until dismissed.
     pub notice: Option<String>,
+    /// Approvals whose whole call the user unfolded, as (agent, event).
+    pub details: HashSet<(AgentId, usize)>,
     /// Hangar's Studio bridge plugin, for Settings.
     pub bridge: BridgeStatus,
     /// Numbers key checks, so a late answer for an older secret is ignored.
@@ -188,6 +191,7 @@ impl Hangar {
             link,
             studios: snapshot.studios,
             notice: snapshot.notice,
+            details: HashSet::new(),
             bridge: snapshot.bridge,
             key_check: 0,
             skill_write: None,
@@ -329,6 +333,28 @@ impl Hangar {
             self.run(Command::Decide { workspace: self.workspace_id(), agent: id, event, decision });
             self.mark_fresh(agent, event);
         }
+        cx.notify();
+    }
+
+    /// Unfolds or folds the whole call of the approval at `event` of agent `agent`.
+    pub fn toggle_detail(&mut self, agent: usize, event: usize, cx: &mut Context<Self>) {
+        if let Some(id) = self.workspace().agents.get(agent).map(|a| a.id)
+            && !self.details.remove(&(id, event))
+        {
+            self.details.insert((id, event));
+        }
+        cx.notify();
+    }
+
+    /// Shows a problem the window ran into in the banner; the host keeps it like its own.
+    pub fn show_notice(&mut self, message: String) {
+        self.notice = Some(message.clone());
+        self.link.send(&ToHost::Command { command: Command::Notice { message } });
+    }
+
+    pub fn clear_notice(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.run(Command::ClearNotice);
         cx.notify();
     }
 
@@ -877,6 +903,7 @@ impl Render for Hangar {
                         .border_color(rgb(c().border))
                         .bg(rgb(c().panel))
                         .overflow_hidden()
+                        .children(pages::notice_banner(self, cx))
                         .child(pages::render(self, now, cx)),
                 ),
             )
