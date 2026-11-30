@@ -6,13 +6,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
     Action, Choice, Command, Env, Key, Place, Rule, Settings, Skill, SkillKind, Studio, StudioTools, SyncMode,
-    SyncState, Theme, ago, pick_key,
+    SyncState, Theme, ago, pick_key, pick_key_for, skills,
 };
 
 use crate::forms::{Confirm, FolderFor, folder_row};
+use crate::menu::MenuKind;
+use crate::overview::rich;
 use crate::theme::*;
 use crate::ui::*;
-use crate::view::{Hangar, Page, Section, eid};
+use crate::view::{Hangar, Page, Section, SkillSave, eid};
 use crate::{agent, overview};
 
 pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
@@ -27,13 +29,13 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
         Page::Rules => rules(view, now, cx),
         Page::Skill(index) if index < view.workspace().skills.len() => skill(view, index, cx),
         Page::Skill(_) | Page::Skills => skills(view, cx),
-        Page::Game => game(view, cx),
+        Page::Game => game(view, now, cx),
         Page::Settings(section) => settings(view, section, cx),
     }
 }
 
-/// The 46px bar across the panel's top: a lead icon, the title, a muted note, and actions.
-pub fn top_bar(lead: impl IntoElement, title: impl Into<SharedString>, note: Option<String>) -> Div {
+/// The 46px bar across the panel's top, empty; `top_bar` fills it the usual way.
+fn bar() -> Div {
     div()
         .flex()
         .flex_shrink_0()
@@ -44,9 +46,24 @@ pub fn top_bar(lead: impl IntoElement, title: impl Into<SharedString>, note: Opt
         .pr(px(14.))
         .border_b_1()
         .border_color(rgb(c().border))
+}
+
+/// The top bar: a lead icon, the title, a muted note, and actions.
+pub fn top_bar(lead: impl IntoElement, title: impl Into<SharedString>, note: Option<String>) -> Div {
+    bar()
         .child(lead)
         .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child(title.into()))
         .when_some(note, |d, note| d.child(muted(note)))
+}
+
+/// A page: its top bar over its body.
+fn page(top: Div, body: impl IntoElement) -> AnyElement {
+    div().flex().flex_col().size_full().child(top).child(body).into_any_element()
+}
+
+/// A faint info glyph for the top bar, explaining the page on hover instead of a paragraph on it.
+fn info(id: &'static str, text: &'static str) -> Stateful<Div> {
+    div().id(id).p(px(3.)).tooltip(tip(text)).child(icon("info", 14., c().faint))
 }
 
 /// A scrolling page body with a centered reading column.
@@ -58,6 +75,10 @@ pub fn column() -> Div {
     div().flex().flex_col().w_full().max_w(px(760.)).mx_auto()
 }
 
+/// The wider column of table pages, such as Keys.
+fn wide_column() -> Div {
+    column().max_w(px(960.))
+}
 /// The host's last problem, across the top of every page until dismissed.
 pub fn notice_banner(view: &Hangar, cx: &mut Context<Hangar>) -> Option<Div> {
     let notice = view.notice.clone()?;
@@ -292,224 +313,301 @@ fn studio(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         .into_any_element()
 }
 
-/// The account's keys: credentials that reach experiences across games.
+/// Widths of the Keys table's fixed columns; Reaches takes the rest.
+const KEY_NAME: f32 = 190.;
+const KEY_USED: f32 = 96.;
+const KEY_EXPIRES: f32 = 104.;
+const KEY_ACTIONS: f32 = 150.;
+
+/// The account's keys as a table: credentials that reach experiences across games.
 fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
-    let warn = view.settings.expiry_warning.days();
-    let rows: Vec<AnyElement> =
-        view.account
-            .keys
-            .iter()
-            .enumerate()
-            .map(|(index, key)| {
-                let days = key.days_left(now);
-                let expiry_color = match days {
-                    Some(0..=3) => c().red,
-                    Some(days) if days < warn => c().orange,
-                    _ => c().muted,
-                };
-                let used = key.last_used.map_or("Never used".to_string(), |at| format!("Used {}", ago(at, now)));
-                card_row()
-                    .items_start()
-                    .child(div().pt(px(2.)).child(icon("key", 16., c().muted)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(c().title))
-                                            .child(key.name.clone()),
-                                    )
-                                    .child(muted(key.owner.clone())),
-                            )
-                            .child(muted(format!("Reaches {}", view.reach(key))).text_size(TEXT_SM))
-                            .when(!key.scopes.is_empty(), |d| {
-                                let scopes: Vec<String> = key
-                                    .scopes
-                                    .iter()
-                                    .map(|s| format!("{} {}", s.name, s.operations.join(", ")).trim().to_string())
-                                    .collect();
-                                d.child(muted(scopes.join(" · ")).text_size(TEXT_SM).truncate())
-                            }),
-                    )
-                    .child(muted(used))
-                    .child(
-                        div()
-                            .w(px(130.))
-                            .flex()
-                            .justify_end()
-                            .text_color(rgb(expiry_color))
-                            .child(days.map_or("No expiry".into(), |days| expiry(key, days, now))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(2.))
-                            .child(icon_button(eid("edit-key", index), "pencil", "Edit").on_click(
-                                cx.listener(move |this, _, window, cx| this.open_key(Some(index), window, cx)),
-                            ))
-                            .child(icon_button(eid("remove-key", index), "trash", "Remove").on_click(cx.listener(
-                                move |this, _, window, cx| this.confirm(Confirm::RemoveKey(index), window, cx),
-                            ))),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .child(
-            top_bar(icon("key", 16., c().muted), "Keys", Some("Shared by all your games".into()))
-                .child(div().flex_1())
-                .child(
-                    pill("add-key", "Add key", Pill::Outline, Some("plus"))
-                        .on_click(cx.listener(|this, _, window, cx| this.open_key(None, window, cx))),
-                ),
-        )
-        .child(
-            body("keys").child(
-                column()
-                    .child(h1("Keys"))
-                    .child(
-                        muted("Open Cloud keys are only credentials. One key can reach many games, and each game's Rules decide what agents may do with it. Agents never see a key.")
-                            .mt(px(4.)),
-                    )
-                    .child(div().mt(px(24.)).child(if rows.is_empty() {
-                        empty(
-                            "No keys yet. Add one from Creator Hub so agents can use Open Cloud.",
-                            Some(
-                                pill("empty-add-key", "Add key", Pill::Primary, Some("plus"))
-                                    .on_click(cx.listener(|this, _, window, cx| this.open_key(None, window, cx))),
-                            ),
-                        )
-                    } else {
-                        card(rows)
-                    }))
-                    .child(h2("Expiry"))
-                    .child(card([setting(
-                        "Warn before a key expires",
-                        Some("Keys this close to expiring show in Overview."),
-                        choice(view, "expiry", view.settings.expiry_warning, |s, v| s.expiry_warning = v, cx),
-                    )
-                    .into_any_element()])),
+    let header = card_row()
+        .py(px(8.))
+        .min_h(px(36.))
+        .text_size(TEXT_SM)
+        .text_color(rgb(c().muted))
+        .child(div().w(px(KEY_NAME)).flex_shrink_0().child("Name"))
+        .child(div().flex_1().child("Reaches"))
+        .child(div().w(px(KEY_USED)).flex_shrink_0().flex().justify_end().child("Last used"))
+        .child(div().w(px(KEY_EXPIRES)).flex_shrink_0().flex().justify_end().child("Expires"))
+        .child(div().w(px(KEY_ACTIONS)).flex_shrink_0());
+    let mut rows = vec![header.into_any_element()];
+    for (index, key) in view.account.keys.iter().enumerate() {
+        rows.push(key_row(view, index, key, now, cx));
+    }
+    let table = if view.account.keys.is_empty() {
+        empty(
+            "No keys yet. Add one from Creator Hub so agents can use Open Cloud. Agents never see it.",
+            Some(
+                pill("empty-add-key", "Add key", Pill::Primary, Some("plus"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_key(None, window, cx))),
             ),
         )
+    } else {
+        card(rows)
+    };
+    let top = top_bar(icon("key", 16., c().muted), "Keys", Some("Shared by all your games".into()))
+        .child(info(
+            "keys-info",
+            "Open Cloud keys are only credentials. One key can reach many games, and each game's Rules decide what agents may do with it. Agents never see a key.",
+        ))
+        .child(div().flex_1())
+        .child(
+            pill("add-key", "Add key", Pill::Outline, Some("plus"))
+                .on_click(cx.listener(|this, _, window, cx| this.open_key(None, window, cx))),
+        );
+    page(
+        top,
+        body("keys").child(
+            wide_column().child(table).child(h2("Expiry")).child(card([setting(
+                "Warn before a key expires",
+                Some("Keys this close to expiring show in Overview."),
+                choice(view, "expiry", view.settings.expiry_warning, |s, v| s.expiry_warning = v, cx),
+            )
+            .into_any_element()])),
+        ),
+    )
+}
+
+/// A key's row: its name and what it can do, what it reaches (this game first), when it was last
+/// used and when it expires, then Rotate (once it expires soon), Re-check, Edit and Remove.
+/// Right-click opens the same actions as a menu.
+fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+    let days = key.days_left(now);
+    let expired = key.expired(now);
+    let expiring = expired || days.is_some_and(|days| days < view.settings.expiry_warning.days());
+    let expiry_color = match days {
+        _ if expired => c().red,
+        Some(0..=3) => c().red,
+        _ if expiring => c().orange,
+        _ => c().muted,
+    };
+    let expires = match days {
+        None => "Never".to_string(),
+        Some(_) if expired => "Expired".into(),
+        Some(0) => "Today".into(),
+        Some(1) => "Tomorrow".into(),
+        Some(days) => format!("In {days} days"),
+    };
+    let used = key.last_used.map_or("Never".to_string(), |at| ago(at, now));
+    let recheck = if view.rechecking.contains(&key.id) {
+        div().id(eid("rechecking-key", index)).p(px(5.)).tooltip(tip("Checking with Roblox")).child(icon(
+            "status-queued",
+            14.,
+            c().faint,
+        ))
+    } else {
+        icon_button(eid("recheck-key", index), "refresh", "Re-check with Roblox")
+            .on_click(cx.listener(move |this, _, _, cx| this.recheck_key(index, cx)))
+    };
+    let actions = div()
+        .w(px(KEY_ACTIONS))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(2.))
+        .when(expiring, |d| {
+            d.child(
+                pill(eid("rotate-key", index), "Rotate", Pill::Outline, None)
+                    .h(px(24.))
+                    .px(px(9.))
+                    .mr(px(4.))
+                    .text_size(TEXT_SM)
+                    .tooltip(tip("Paste a new secret for this key"))
+                    .on_click(cx.listener(move |this, _, window, cx| this.rotate_key(index, window, cx))),
+            )
+        })
+        .child(recheck)
+        .child(
+            icon_button(eid("edit-key", index), "pencil", "Edit")
+                .on_click(cx.listener(move |this, _, window, cx| this.open_key(Some(index), window, cx))),
+        )
+        .child(
+            icon_button(eid("remove-key", index), "trash", "Remove")
+                .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemoveKey(index), window, cx))),
+        );
+    let line = div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .child(
+            div()
+                .w(px(KEY_NAME))
+                .flex_shrink_0()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(icon("key", 14., c().muted))
+                .child(row_title(key.name.clone()).min_w_0().truncate()),
+        )
+        .child(div().flex_1().min_w_0().child(reach_text(view, key)))
+        .child(time(used).w(px(KEY_USED)).flex().justify_end())
+        .child(
+            div().w(px(KEY_EXPIRES)).flex_shrink_0().flex().justify_end().text_color(rgb(expiry_color)).child(expires),
+        )
+        .child(actions);
+    div()
+        .id(eid("key-row", index))
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .px(px(16.))
+        .py(px(10.))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                this.open_menu(MenuKind::Key(index), e.position, Anchor::TopLeft, cx)
+            }),
+        )
+        .child(line)
+        .child(div().pl(px(22.)).child(capabilities(index, key)))
         .into_any_element()
 }
 
-/// The game's rules: what agents may do to its live and test experience, and the key Hangar uses for each.
+/// The experiences a key reaches, by game, this game's first and brighter: "MyGame live, Obby live".
+fn reach_text(view: &Hangar, key: &Key) -> AnyElement {
+    let mut order: Vec<usize> = (0..view.account.workspaces.len()).collect();
+    order.sort_by_key(|&index| index != view.current);
+    let mut parts: Vec<(String, bool)> = Vec::new();
+    for index in order {
+        let workspace = &view.account.workspaces[index];
+        for experience in workspace.experiences.iter().filter(|e| key.universes.contains(&e.universe_id)) {
+            if !parts.is_empty() {
+                parts.push((", ".into(), false));
+            }
+            let name = format!("{} {}", workspace.name, experience.env.label().to_lowercase());
+            parts.push((name, index == view.current));
+        }
+    }
+    if parts.is_empty() {
+        return muted("None of your games").into_any_element();
+    }
+    div().text_color(rgb(c().muted)).truncate().child(rich(&parts)).into_any_element()
+}
+
+/// What a key can do, as the Hangar actions its scopes cover, with its raw scopes on hover.
+fn capabilities(index: usize, key: &Key) -> AnyElement {
+    if key.scopes.is_empty() {
+        return time("Scopes unknown. Re-check to read them from Roblox.").into_any_element();
+    }
+    let raw: Vec<String> =
+        key.scopes.iter().map(|s| format!("{} {}", s.name, s.operations.join(", ")).trim().to_string()).collect();
+    let actions: Vec<Action> = Action::ALL.into_iter().filter(|action| key.covers(*action) == Some(true)).collect();
+    div()
+        .id(eid("key-scopes", index))
+        .flex()
+        .flex_wrap()
+        .gap(px(4.))
+        .when(actions.is_empty(), |d| d.child(time("No scopes Hangar uses")))
+        .children(actions.into_iter().map(|action| tag(action.label())))
+        .tooltip(tip_text(raw.join("\n")))
+        .into_any_element()
+}
+
+/// Width of a rule cell: the Allow, Ask, Deny track with room for the scope dot.
+const RULE_CELL: f32 = 200.;
+
+/// The game's rules: what agents may do to its live and test experience. An Allow on live shows
+/// in orange; an orange dot marks a cell whose key lacks the scope for its action.
 fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
-    let mut rows = vec![
-        card_row()
-            .py(px(8.))
-            .min_h(px(36.))
-            .text_size(TEXT_SM)
-            .text_color(rgb(c().muted))
-            .child(div().flex_1().child("Action"))
-            .children(Env::ALL.map(|env| div().w(px(176.)).flex().justify_center().child(env.label())))
-            .into_any_element(),
-    ];
+    let header = card_row()
+        .py(px(8.))
+        .min_h(px(44.))
+        .text_size(TEXT_SM)
+        .text_color(rgb(c().muted))
+        .child(div().flex_1().child("Action"))
+        .children(Env::ALL.map(|env| {
+            let universe = workspace.experience(env).map_or("Not set".to_string(), |e| e.universe_id.to_string());
+            div()
+                .w(px(RULE_CELL))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(env.label())
+                .child(mono(universe).text_size(px(11.)).text_color(rgb(c().faint)))
+        }));
+    let mut rows = vec![header.into_any_element()];
     for (action_index, action) in Action::ALL.into_iter().enumerate() {
         let mut row = card_row().py(px(7.)).min_h(px(40.)).child(div().flex_1().child(action.label()));
         for (env_index, env) in Env::ALL.into_iter().enumerate() {
-            let current = Rule::ALL.iter().position(|r| *r == workspace.rules.get(env, action));
+            let rule_now = workspace.rules.get(env, action);
+            let current = Rule::ALL.iter().position(|r| *r == rule_now);
             let key = format!("rule-{action_index}-{env_index}");
             let items = Rule::ALL.into_iter().enumerate().map(|(rule_index, rule)| {
                 let id = (action_index * 10 + env_index) * 10 + rule_index;
                 let key = key.clone();
-                segment(eid("rule", id), rule.label(), current == Some(rule_index)).on_click(cx.listener(
-                    move |this, _, _, cx| {
+                let on = current == Some(rule_index);
+                // Allowing an action on live is the one setting worth a second look.
+                segment(eid("rule", id), rule.label(), on)
+                    .when(on && env == Env::Live && rule == Rule::Allow, |d| d.text_color(rgb(c().orange)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.slide_from(key.clone(), current);
                         this.set_rule(env, action, rule, cx)
-                    },
-                ))
+                    }))
             });
             let track = segmented(key.clone(), items, current, view.slid(&key));
-            row = row.child(div().w(px(176.)).flex().justify_center().child(track));
+            let lacking = workspace
+                .experience(env)
+                .filter(|_| rule_now != Rule::Deny)
+                .and_then(|e| pick_key_for(&view.account.keys, e.universe_id, action, now))
+                .filter(|key| key.covers(action) == Some(false));
+            let dot = lacking.map(|key| {
+                div()
+                    .id(eid("lacks", action_index * 10 + env_index))
+                    .p(px(3.))
+                    .cursor_pointer()
+                    .tooltip(tip_text(format!(
+                        "{} lacks the scope for {}. Click to open Keys.",
+                        key.name,
+                        action.label()
+                    )))
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::Keys, cx)))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(c().orange)))
+            });
+            row = row.child(
+                div()
+                    .w(px(RULE_CELL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.))
+                    .child(div().w(px(12.)))
+                    .child(track)
+                    .child(div().w(px(12.)).flex().justify_center().children(dot)),
+            );
         }
         rows.push(row.into_any_element());
     }
-
-    let used: Vec<AnyElement> = Env::ALL
-        .into_iter()
-        .map(|env| {
-            let experience = workspace.experience(env);
-            let key = experience.and_then(|e| pick_key(&view.account.keys, e.universe_id, now));
-            card_row()
-                .child(div().w(px(60.)).font_weight(FontWeight::MEDIUM).child(env.label()))
-                .child(
-                    mono(experience.map_or("Not set".into(), |e| e.universe_id.to_string())).text_color(rgb(c().muted)),
-                )
-                .child(div().flex_1())
-                .child(match key {
-                    Some(key) => div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(icon("key", 14., c().muted))
-                        .child(key.name.clone()),
-                    None => div().text_color(rgb(c().red)).child("No key reaches it"),
-                })
-                .into_any_element()
-        })
-        .collect();
-
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .child(top_bar(icon("shield", 16., c().muted), "Rules", Some(workspace.name.clone())))
+    let top = top_bar(icon("shield", 16., c().muted), "Rules", None)
+        .child(info(
+            "rules-info",
+            "What agents may do to this game. Ask puts an approval in your Inbox; you can allow once or for the session.",
+        ))
+        .child(div().flex_1())
         .child(
-            body("rules").child(
-                column()
-                    .child(h1("Rules"))
-                    .child(
-                        muted("What agents may do to this game. Ask puts an approval in your Inbox; you can allow once or for the session.")
-                            .mt(px(4.)),
-                    )
-                    .child(div().mt(px(24.)).child(card(rows)))
-                    .child(h2("Keys used"))
-                    .child(card(used)),
+            pill("rule-presets", "Presets", Pill::Outline, None).child(icon("chevron-down", 12., c().muted)).on_click(
+                cx.listener(|this, e: &ClickEvent, _, cx| {
+                    this.open_menu(MenuKind::RulePresets, e.position(), Anchor::TopRight, cx)
+                }),
             ),
-        )
-        .into_any_element()
+        );
+    page(top, body("rules").child(column().child(card(rows))))
 }
 
 fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
+    let top = top_bar(icon("book", 16., c().muted), "Skills", None).child(info(
+        "skills-info",
+        "General skills go to every agent, role skills to agents working in that role. Each is a file in the game's .hangar/skills.",
+    ));
     if workspace.folder.is_none() {
-        return div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .child(top_bar(icon("book", 16., c().muted), "Skills", None))
-            .child(
-                body("skills").child(
-                    column()
-                        .child(h1("Skills"))
-                        .child(
-                            muted("Skills live in the game's repo, in .hangar/skills. Set the game folder first.")
-                                .mt(px(4.)),
-                        )
-                        .child(
-                            div().mt(px(16.)).flex().child(
-                                pill("skills-game", "Set game folder", Pill::Outline, Some("folder"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::Game, cx))),
-                            ),
-                        ),
-                ),
-            )
-            .into_any_element();
+        let set = pill("skills-game", "Set game folder", Pill::Primary, Some("folder"))
+            .on_click(cx.listener(|this, _, _, cx| this.go(Page::Game, cx)));
+        let line = "Skills live in the game's repo, in .hangar/skills. Set the game folder first.";
+        return page(top, body("skills").child(column().child(empty(line, Some(set)))));
     }
     let mut general = Vec::new();
     let mut roles = Vec::new();
@@ -525,56 +623,108 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         match &skill.kind {
             SkillKind::General => general.push(row.into_any_element()),
             SkillKind::Role(role) => {
-                let role = if role.is_empty() { "No role".to_string() } else { role.clone() };
-                roles.push(row.child(tag(role)).into_any_element());
+                // A UI skill for the UI role needs no tag saying so.
+                let shown = match role.as_str() {
+                    "" => Some("No role".to_string()),
+                    role if role.eq_ignore_ascii_case(&skill.name) => None,
+                    role => Some(role.to_string()),
+                };
+                roles
+                    .push(row.child(div().w(px(80.)).flex().justify_end().children(shown.map(tag))).into_any_element());
             }
         }
     }
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .child(top_bar(icon("book", 16., c().muted), "Skills", None).child(div().flex_1()).child(
-            pill("add-skill", "Add skill", Pill::Outline, Some("plus")).on_click(cx.listener(|this, _, _, cx| {
-                let skills = &mut this.workspace_mut().skills;
-                skills.push(Skill {
-                    file: String::new(),
-                    name: String::new(),
-                    summary: String::new(),
-                    kind: SkillKind::General,
-                    body: String::new(),
-                });
-                let index = skills.len() - 1;
-                this.go(Page::Skill(index), cx);
-            })),
-        ))
-        .child(
-            body("skills").child(
-                column()
-                    .child(h1("Skills"))
-                    .child(
-                        muted("General skills go to every agent. Role skills go to agents working in that role. Each is a file in the game's .hangar/skills.")
-                            .mt(px(4.)),
-                    )
-                    .child(h2("General"))
-                    .child(if general.is_empty() { muted("No general skills.") } else { card(general) })
-                    .child(h2("Roles"))
-                    .child(if roles.is_empty() { muted("No role skills.") } else { card(roles) }),
-            ),
-        )
-        .into_any_element()
+    let top = top.child(div().flex_1()).child(pill("add-skill", "Add skill", Pill::Outline, Some("plus")).on_click(
+        cx.listener(|this, _, _, cx| {
+            let skills = &mut this.workspace_mut().skills;
+            skills.push(Skill {
+                file: String::new(),
+                name: String::new(),
+                summary: String::new(),
+                kind: SkillKind::General,
+                body: String::new(),
+            });
+            let index = skills.len() - 1;
+            this.go(Page::Skill(index), cx);
+        }),
+    ));
+    let (general_count, role_count) = (general.len(), roles.len());
+    page(
+        top,
+        body("skills").child(
+            column()
+                .child(h2_count("General", general_count).mt_0())
+                .child(if general.is_empty() {
+                    empty("No general skills. Every agent gets these.", None)
+                } else {
+                    card(general)
+                })
+                .child(h2_count("Roles", role_count))
+                .child(if roles.is_empty() {
+                    empty("No role skills. Agents working in a role get its skills.", None)
+                } else {
+                    card(roles)
+                }),
+        ),
+    )
 }
 
-/// One skill, edited in place; every change saves as it is typed.
+/// One skill, edited in place; every change saves as it is typed. Its instructions fill the page.
 fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
-    let skill = &view.workspace().skills[index];
+    let workspace = view.workspace();
+    let skill = &workspace.skills[index];
     let general = skill.kind == SkillKind::General;
-    let top = top_bar(icon("book", 16., c().muted), "Skills", Some(skill_name(skill))).child(div().flex_1()).child(
-        pill("delete-skill", "Delete", Pill::Danger, Some("trash"))
-            .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteSkill(index), window, cx))),
-    );
+    let file = workspace
+        .folder
+        .as_ref()
+        .filter(|_| !skill.file.is_empty())
+        .map(|folder| (folder.clone(), skills::dir(folder).join(format!("{}.md", skill.file))));
+    let save = view.skill_save.as_ref().map(|(save, seq)| {
+        let (text, color) = match save {
+            SkillSave::Pending => ("Saving".to_string(), c().faint),
+            SkillSave::Saved => ("Saved".to_string(), c().muted),
+            SkillSave::Failed(error) => (format!("Not saved: {error}"), c().red),
+        };
+        div().max_w(px(320.)).truncate().text_size(TEXT_SM).text_color(rgb(color)).child(text).with_animation(
+            eid("skill-save", *seq),
+            ease(140),
+            |el, t| el.opacity(t),
+        )
+    });
+    let open = pill("open-skill", "Open file", Pill::Outline, Some("file"));
+    let open = match file.clone() {
+        Some((_, path)) => open.on_click(move |_, _, cx| cx.open_with_system(&path)),
+        None => disabled(open).tooltip(tip("The file is written once the skill has a name")),
+    };
+    let top =
+        bar()
+            .child(icon("book", 16., c().muted))
+            .child(
+                div()
+                    .id("crumb-skills")
+                    .cursor_pointer()
+                    .text_color(rgb(c().muted))
+                    .hover(|s| s.text_color(rgb(c().title)))
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::Skills, cx)))
+                    .child("Skills"),
+            )
+            .child(div().text_color(rgb(c().faint)).child("/"))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(c().title))
+                    .child(skill_name(skill)),
+            )
+            .child(div().flex_1())
+            .children(save)
+            .child(open)
+            .child(pill("delete-skill", "Delete", Pill::Danger, Some("trash")).on_click(
+                cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteSkill(index), window, cx)),
+            ));
     let Some(editor) = &view.skill_editor else {
-        return div().flex().flex_col().size_full().child(top).into_any_element();
+        return page(top, div());
     };
     let on = Some(usize::from(!general));
     let kind = segmented(
@@ -588,41 +738,142 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
         on,
         view.slid("skill-kind"),
     );
-    div()
+    // The game's roles, one click away under the Role field.
+    let role_now = match &skill.kind {
+        SkillKind::Role(role) => Some(role.as_str()),
+        SkillKind::General => None,
+    };
+    let chips: Vec<Stateful<Div>> = workspace
+        .roles()
+        .into_iter()
+        .enumerate()
+        .map(|(chip, role)| {
+            let on = role_now == Some(role.as_str());
+            div()
+                .id(eid("role-chip", chip))
+                .h(px(22.))
+                .px(px(9.))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(if on { c().edge } else { c().border_2 }))
+                .when(on, |d| d.bg(rgb(c().input)))
+                .text_size(TEXT_SM)
+                .text_color(rgb(if on { c().title } else { c().muted }))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(c().input)).text_color(rgb(c().text)))
+                .child(role.clone())
+                .on_click(cx.listener(move |this, _, window, cx| this.pick_role(index, role.clone(), window, cx)))
+        })
+        .collect();
+    // Its file, roughly what it costs an agent to read (four characters a token), and who has it.
+    let path = match &file {
+        Some((folder, path)) => path.strip_prefix(folder).unwrap_or(path).display().to_string(),
+        None => "Not saved yet".into(),
+    };
+    let tokens = (skill.name.len() + skill.summary.len() + skill.body.len()).div_ceil(4);
+    let users: Vec<(usize, String)> = workspace
+        .agents
+        .iter()
+        .enumerate()
+        .filter(|(_, agent)| agent.skills.contains(&skill.name))
+        .map(|(agent, a)| (agent, a.title.clone()))
+        .collect();
+    let last = users.len().saturating_sub(1);
+    let footer = div()
         .flex()
-        .flex_col()
-        .size_full()
-        .child(top)
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .text_size(TEXT_SM)
+        .text_color(rgb(c().faint))
+        .child(mono(path))
+        .child("·")
+        .child(format!("~{tokens} tokens"))
+        .child("·")
+        .child(if users.is_empty() { "No agent has it yet" } else { "Used by" })
+        .children(users.into_iter().enumerate().map(|(n, (agent, title))| {
+            div()
+                .id(eid("skill-user", agent))
+                .cursor_pointer()
+                .text_color(rgb(c().muted))
+                .hover(|s| s.text_color(rgb(c().title)))
+                .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(agent), cx)))
+                .child(if n < last { format!("{title},") } else { title })
+        }));
+    let editor_body = column()
+        .flex_1()
+        .min_h_0()
+        .gap(px(18.))
         .child(
-            body("skill").child(
-                column()
-                    .gap(px(18.))
-                    .child(labeled("Name", field(&editor.name)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_end()
-                            .gap(px(12.))
-                            .child(labeled("Given to", kind))
-                            .when(!general, |d| d.child(labeled("Role", field(&editor.role)).flex_1())),
-                    )
-                    .child(labeled("Summary", field(&editor.summary)))
-                    .child(labeled("Instructions", text_area(&editor.body, 320.)))
-                    .child(muted("Saved to the game's repo as you type.").text_size(TEXT_SM)),
-            ),
+            div()
+                .flex()
+                .gap(px(12.))
+                .child(labeled("Name", field(&editor.name)).w(px(240.)).flex_shrink_0())
+                .child(labeled("Summary", field(&editor.summary)).flex_1().min_w_0()),
         )
-        .into_any_element()
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(12.))
+                .child(labeled("Given to", kind))
+                .when(!general, |d| d.child(labeled("Role", field(&editor.role)).flex_1())),
+        )
+        .when(!general && !chips.is_empty(), |d| {
+            d.child(div().flex().flex_wrap().gap(px(6.)).mt(px(-8.)).children(chips))
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(320.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(meta("Instructions"))
+                .child(div().flex_1().min_h_0().child(text_area(&editor.body, relative(1.)))),
+        )
+        .child(footer);
+    page(top, div().flex_1().min_h_0().flex().flex_col().px(px(72.)).pt(px(28.)).pb(px(24.)).child(editor_body))
 }
 
-/// The game: its live and test experiences, its folder, and a way to delete it.
-fn game(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
+/// The game: its live and test experiences with the key that reaches each, its folder, and a way
+/// to delete it.
+fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
     let current = view.current;
     let only = view.account.workspaces.len() == 1;
-    let universe = |env: Env| {
-        mono(workspace.experience(env).map_or("Not set".into(), |e| e.universe_id.to_string()))
-            .text_color(rgb(c().muted))
+    let universe = |env: Env, hint: &'static str| {
+        let control = match workspace.experience(env) {
+            None => muted("Not set").into_any_element(),
+            Some(experience) => div()
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .child(mono(experience.universe_id.to_string()).text_color(rgb(c().muted)))
+                .child(match pick_key(&view.account.keys, experience.universe_id, now) {
+                    Some(key) => div()
+                        .id(eid("game-key", usize::from(env == Env::Test)))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .text_color(rgb(c().text))
+                        .hover(|s| s.text_color(rgb(c().title)))
+                        .tooltip(tip("The key Hangar uses here. Click to open Keys."))
+                        .on_click(cx.listener(|this, _, _, cx| this.go(Page::Keys, cx)))
+                        .child(icon("key", 14., c().muted))
+                        .child(key.name.clone())
+                        .into_any_element(),
+                    None => div().text_color(rgb(c().red)).child("No key reaches it").into_any_element(),
+                })
+                .into_any_element(),
+        };
+        setting(format!("{} universe", env.label()), Some(hint), control).into_any_element()
     };
+    let rows =
+        [universe(Env::Live, "The experience players use."), universe(Env::Test, "A copy agents can work on freely.")];
     let delete = pill("delete-workspace", "Delete game", Pill::Danger, Some("trash"));
     let delete = if only {
         disabled(delete).tooltip(tip("Your only game can't be deleted"))
@@ -631,45 +882,37 @@ fn game(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
             cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteWorkspace(current), window, cx)),
         )
     };
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .child(
-            top_bar(icon("gamepad", 16., c().muted), "Game", None).child(div().flex_1()).child(
-                pill("edit-game", "Edit", Pill::Outline, Some("pencil"))
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_workspace(Some(current), window, cx))),
-            ),
-        )
-        .child(
-            body("game").child(
-                column()
-                    .child(h1(workspace.name.clone()))
-                    .child(
-                        muted("The live experience players use, and a test copy agents can work on freely.").mt(px(4.)),
+    let top = top_bar(icon("gamepad", 16., c().muted), "Game", None).child(div().flex_1()).child(
+        pill("edit-game", "Edit", Pill::Outline, Some("pencil"))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_workspace(Some(current), window, cx))),
+    );
+    page(
+        top,
+        body("game").child(
+            column()
+                .child(h1(workspace.name.clone()))
+                .child(
+                    div().mt(px(24.)).child(card(rows.into_iter().chain([setting(
+                        "Game folder",
+                        Some("The game's repo. Skills live in its .hangar/skills."),
+                        folder_row(workspace.folder.as_ref(), FolderFor::Game, "Not set", cx).max_w(px(420.)),
                     )
-                    .child(
-                        div().mt(px(24.)).child(card([
-                            setting("Live universe", None, universe(Env::Live)).into_any_element(),
-                            setting("Test universe", None, universe(Env::Test)).into_any_element(),
-                            setting(
-                                "Game folder",
-                                Some("The game's repo. Skills live in its .hangar/skills."),
-                                folder_row(workspace.folder.as_ref(), FolderFor::Game, "Not set", cx).max_w(px(420.)),
-                            )
-                            .into_any_element(),
-                        ])),
-                    )
-                    .child(h2("Delete"))
-                    .child(card([setting(
-                        "Delete this game",
-                        Some("Its places, rules, skills and agents leave Hangar. Nothing changes on Roblox."),
-                        delete,
-                    )
-                    .into_any_element()])),
-            ),
-        )
-        .into_any_element()
+                    .into_any_element()]))),
+                )
+                .child(
+                    div()
+                        .mt(px(40.))
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .child(
+                            meta("Deleting the game takes its places, rules, skills and agents out of Hangar. Nothing changes on Roblox.")
+                                .flex_1(),
+                        )
+                        .child(delete),
+                ),
+        ),
+    )
 }
 
 /// A segmented control for a settings choice; picking an option saves it through `set`, and the
@@ -718,18 +961,24 @@ fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     // The whole line wraps, so a long install path is never cut off.
     let rows = [("Claude Code", "claude"), ("Codex", "codex")].map(|(client, cli)| {
         let line = format!("{cli} mcp add hangar -- \"{server}\"");
-        let copied = view.copied == Some(client);
+        // The copy icon swaps to a check for the line just copied.
+        let lead = match view.copied.filter(|(copied, _)| *copied == client) {
+            Some((_, seq)) => icon("check", 14., c().green)
+                .with_animation(eid("copied", seq), ease(160), |el, t| el.opacity(t))
+                .into_any_element(),
+            None => icon("copy", 14., c().muted).into_any_element(),
+        };
         card_row()
             .child(div().w(px(96.)).flex_shrink_0().font_weight(FontWeight::MEDIUM).child(client))
             .child(mono(line.clone()).flex_1().min_w_0().text_color(rgb(c().muted)))
-            .child(
-                pill(eid("copy-setup", cli.len()), if copied { "Copied" } else { "Copy" }, Pill::Outline, Some("copy"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
-                        this.copied = Some(client);
-                        cx.notify();
-                    })),
-            )
+            .child(pill_with(eid("copy-setup", cli.len()), "Copy", Pill::Outline, Some(lead)).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
+                    this.copy_seq += 1;
+                    this.copied = Some((client, this.copy_seq));
+                    this.toast(format!("{client} setup copied"), cx);
+                },
+            )))
             .into_any_element()
     });
     card(rows)
@@ -775,7 +1024,8 @@ fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
 
 fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyElement {
     let s = &view.settings;
-    let mut page = column().child(h1(section.label()));
+    // The top bar names the section, so each starts at its first group.
+    let mut page = column();
     match section {
         Section::Appearance => {
             let themes: Vec<AnyElement> = Theme::ALL
@@ -819,7 +1069,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                         .into_any_element()
                 })
                 .collect();
-            page = page.child(h2("Theme")).child(card(themes)).child(h2("Sidebar")).child(card([setting(
+            page = page.child(h2("Theme").mt_0()).child(card(themes)).child(h2("Sidebar")).child(card([setting(
                 "Hide finished agents",
                 Some("Done and ended agents leave the sidebar. They stay in Overview and Activity."),
                 toggle(view, "hide-finished", s.hide_finished, |s, on| s.hide_finished = on, cx),
@@ -828,6 +1078,10 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
         }
         Section::Agents => {
             page = page
+                .child(h2("Connect an agent").mt_0())
+                .child(connect(view, cx))
+                .child(h2("Studio bridge"))
+                .child(bridge(view, cx))
                 .child(h2("Studio"))
                 .child(card([
                     setting(
@@ -843,52 +1097,45 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                     )
                     .into_any_element(),
                 ]))
-                .child(h2("Studio bridge"))
-                .child(bridge(view, cx))
                 .child(h2("Approvals"))
                 .child(card([setting(
                     "When nobody answers",
                     Some("An agent still waiting is denied after this long. One no agent waits on stays open."),
                     choice(view, "unanswered", s.unanswered, |s, v| s.unanswered = v, cx),
                 )
-                .into_any_element()]))
-                .child(h2("Connect an agent"))
-                .child(connect(view, cx));
+                .into_any_element()]));
         }
         Section::Notifications => {
             let n = &s.notify;
-            page = page
-                .child(muted("Windows notifications, shown while Hangar is not in front.").mt(px(4.)))
-                .child(h2("Notify me when"))
-                .child(card([
-                    setting(
-                        "An agent asks for approval",
-                        None,
-                        toggle(view, "notify-approvals", n.approvals, |s, on| s.notify.approvals = on, cx),
-                    )
-                    .into_any_element(),
-                    setting(
-                        "An agent finishes",
-                        None,
-                        toggle(view, "notify-finished", n.finished, |s, on| s.notify.finished = on, cx),
-                    )
-                    .into_any_element(),
-                    setting(
-                        "An agent fails",
-                        None,
-                        toggle(view, "notify-failed", n.failed, |s, on| s.notify.failed = on, cx),
-                    )
-                    .into_any_element(),
-                    setting(
-                        "A key is about to expire",
-                        None,
-                        toggle(view, "notify-expiring", n.expiring, |s, on| s.notify.expiring = on, cx),
-                    )
-                    .into_any_element(),
-                ]));
+            page = page.child(h2("Notify me when").mt_0()).child(card([
+                setting(
+                    "An agent asks for approval",
+                    Some("Windows notifications, shown while Hangar is not in front."),
+                    toggle(view, "notify-approvals", n.approvals, |s, on| s.notify.approvals = on, cx),
+                )
+                .into_any_element(),
+                setting(
+                    "An agent finishes",
+                    None,
+                    toggle(view, "notify-finished", n.finished, |s, on| s.notify.finished = on, cx),
+                )
+                .into_any_element(),
+                setting(
+                    "An agent fails",
+                    None,
+                    toggle(view, "notify-failed", n.failed, |s, on| s.notify.failed = on, cx),
+                )
+                .into_any_element(),
+                setting(
+                    "A key is about to expire",
+                    None,
+                    toggle(view, "notify-expiring", n.expiring, |s, on| s.notify.expiring = on, cx),
+                )
+                .into_any_element(),
+            ]));
         }
         Section::Privacy => {
-            page = page.child(h2("Data")).child(card([
+            page = page.child(h2("Data").mt_0()).child(card([
                 setting(
                     "Share anonymous usage data",
                     Some("Which pages and features get used, to decide what to build. Never project names, code or keys."),
@@ -905,7 +1152,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
         }
         Section::Account => {
             page = page
-                .child(h2("Profile"))
+                .child(h2("Profile").mt_0())
                 .child(card([
                     setting("Name", None, muted("Alex Rivera")).into_any_element(),
                     setting("Email", None, muted("alex@example.com")).into_any_element(),
@@ -920,7 +1167,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
         }
         Section::About => {
             let data = hangar_core::data_dir().map_or("Unknown".to_string(), |dir| dir.display().to_string());
-            page = page.child(h2("Hangar")).child(card([
+            page = page.child(h2("Hangar").mt_0()).child(card([
                 setting("Version", None, muted(env!("CARGO_PKG_VERSION"))).into_any_element(),
                 setting(
                     "Data folder",

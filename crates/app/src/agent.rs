@@ -195,7 +195,9 @@ fn entry(
                     .iter()
                     .map(|f| meta(f.clone()).font_family(MONO).text_color(rgb(c().text)))
                     .chain(skipped.iter().map(|s| meta(s.clone()).text_color(rgb(c().orange))));
-                rows.push(card_row().flex_col().items_start().gap(px(4.)).py(px(8.)).children(lines).into_any_element());
+                rows.push(
+                    card_row().flex_col().items_start().gap(px(4.)).py(px(8.)).children(lines).into_any_element(),
+                );
             }
             event_row(line.icon, line.color, card(rows).my(px(4.)), at)
         }

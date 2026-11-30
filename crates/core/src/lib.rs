@@ -325,6 +325,46 @@ impl Rules {
             Env::Test => self.test[action as usize] = rule,
         }
     }
+
+    /// Sets the rules `preset` names. The live-only presets leave test as it was.
+    pub fn apply(&mut self, preset: RulePreset) {
+        let live = |action| match (preset, action) {
+            (RulePreset::AskLive, _) => Rule::Ask,
+            (RulePreset::LockDownLive, _) => Rule::Deny,
+            (RulePreset::ReadOnlyLive, Action::ReadData) => Rule::Allow,
+            (RulePreset::ReadOnlyLive, _) => Rule::Deny,
+        };
+        for action in Action::ALL {
+            self.set(Env::Live, action, live(action));
+            if preset == RulePreset::AskLive {
+                self.set(Env::Test, action, Rule::Allow);
+            }
+        }
+    }
+}
+
+/// A whole set of rules at once, from the Rules page's Presets menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RulePreset {
+    /// Ask before everything on live, allow everything on test: what a new game starts with.
+    AskLive,
+    /// Deny everything on live.
+    LockDownLive,
+    /// Allow reading DataStores on live, deny the rest.
+    ReadOnlyLive,
+}
+
+impl RulePreset {
+    pub const ALL: [RulePreset; 3] = [RulePreset::AskLive, RulePreset::LockDownLive, RulePreset::ReadOnlyLive];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RulePreset::AskLive => "Ask on live, allow on test",
+            RulePreset::LockDownLive => "Lock down live",
+            RulePreset::ReadOnlyLive => "Read-only live",
+        }
+    }
 }
 
 /// Rules as saved: a rule per action name. Actions missing from the file keep their default.
@@ -1105,6 +1145,18 @@ pub fn ago(at: SystemTime, now: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_presets_leave_test_rules_alone() {
+        let mut rules = Rules::default();
+        rules.set(Env::Test, Action::Publish, Rule::Deny);
+        rules.apply(RulePreset::ReadOnlyLive);
+        assert_eq!(rules.get(Env::Live, Action::ReadData), Rule::Allow);
+        assert_eq!(rules.get(Env::Live, Action::WriteData), Rule::Deny);
+        assert_eq!(rules.get(Env::Test, Action::Publish), Rule::Deny, "test keeps its own rule");
+        rules.apply(RulePreset::AskLive);
+        assert_eq!(rules.get(Env::Test, Action::Publish), Rule::Allow, "the default preset sets both");
+    }
 
     #[test]
     fn places_saved_before_sync_modes_sync_with_hangar() {

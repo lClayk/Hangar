@@ -53,6 +53,7 @@ icons![
     "terminal",
     "minus",
     "x",
+    "refresh",
     "status-alert",
     "chevron-right",
     "chevron-up",

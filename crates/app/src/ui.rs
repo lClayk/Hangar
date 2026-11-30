@@ -25,6 +25,12 @@ pub fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 's
     move |window, cx| Tooltip::new(text).build(window, cx)
 }
 
+/// A tooltip for text built at render time, such as a key's raw scopes.
+pub fn tip_text(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text: SharedString = text.into();
+    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+}
+
 /// A tooltip with its shortcut after the label, in faint: `.tooltip(tip_keys("Search", "Ctrl K"))`.
 pub fn tip_keys(label: &'static str, keys: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |window, cx| {
@@ -285,12 +291,27 @@ pub fn pill(
     kind: Pill,
     lead: Option<&'static str>,
 ) -> Stateful<Div> {
+    let lead_color = match kind {
+        Pill::Outline => c().muted,
+        Pill::Primary => c().frame,
+        Pill::Danger => c().red,
+    };
+    pill_with(id, label, kind, lead.map(|name| icon(name, 14., lead_color).into_any_element()))
+}
+
+/// A `pill` led by any element, such as an icon that swaps in with a fade.
+pub fn pill_with(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    kind: Pill,
+    lead: Option<AnyElement>,
+) -> Stateful<Div> {
     let p = c();
-    // (background, border, text, lead icon, hover background, hover border, pressed background)
-    let (bg, border, fg, lead_color, hover, hover_border, press) = match kind {
-        Pill::Outline => (None, p.border_2, p.text, p.muted, p.input, p.edge, p.border_2),
-        Pill::Primary => (Some(p.title), p.title, p.frame, p.frame, p.text, p.text, p.nav),
-        Pill::Danger => (None, p.border_2, p.red, p.red, p.input, p.edge, p.border_2),
+    // (background, border, text, hover background, hover border, pressed background)
+    let (bg, border, fg, hover, hover_border, press) = match kind {
+        Pill::Outline => (None, p.border_2, p.text, p.input, p.edge, p.border_2),
+        Pill::Primary => (Some(p.title), p.title, p.frame, p.text, p.text, p.nav),
+        Pill::Danger => (None, p.border_2, p.red, p.input, p.edge, p.border_2),
     };
     div()
         .id(id)
@@ -311,7 +332,7 @@ pub fn pill(
         .hover(move |s| s.bg(rgb(hover)).border_color(rgb(hover_border)))
         .active(move |s| s.bg(rgb(press)))
         .focus_visible(move |s| s.border_color(rgb(p.focus)).bg(rgb(if bg.is_some() { p.text } else { p.input })))
-        .when_some(lead, |d, name| d.child(icon(name, 14., lead_color)))
+        .children(lead)
         .child(label.into())
 }
 
@@ -369,9 +390,9 @@ pub fn field(state: &Entity<InputState>) -> Input {
     Input::new(state).bg(rgb(c().panel)).text_size(TEXT_BASE).rounded(px(6.))
 }
 
-/// A multi-line text field, `height` tall.
-pub fn text_area(state: &Entity<TextareaState>, height: f32) -> Textarea {
-    Textarea::new(state).h(px(height)).bg(rgb(c().panel)).text_size(TEXT_BASE).rounded(px(6.))
+/// A multi-line text field, `height` tall: `px(110.)`, or `relative(1.)` to fill its parent.
+pub fn text_area(state: &Entity<TextareaState>, height: impl Into<DefiniteLength>) -> Textarea {
+    Textarea::new(state).h(height).bg(rgb(c().panel)).text_size(TEXT_BASE).rounded(px(6.))
 }
 
 /// A muted label over a form control.
@@ -379,8 +400,8 @@ pub fn labeled(label: &'static str, control: impl IntoElement) -> Div {
     div().flex().flex_col().gap(px(6.)).child(meta(label)).child(control)
 }
 
-/// A round icon button, optionally outlined (the compose button).
-pub fn round(id: impl Into<ElementId>, name: &'static str, outlined: bool) -> Stateful<Div> {
+/// A plain round icon button, as the title bar's search and compose.
+pub fn round(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .size(px(30.))
@@ -390,8 +411,7 @@ pub fn round(id: impl Into<ElementId>, name: &'static str, outlined: bool) -> St
         .justify_center()
         .rounded_full()
         .cursor_pointer()
-        .when(outlined, |d| d.border_1().border_color(rgb(c().border_2)))
-        .hover(|s| s.bg(rgb(c().input)))
+        .hover(|s| s.bg(rgb(c().hover)))
         .active(|s| s.bg(rgb(c().border_2)))
         .child(icon(name, 16., c().nav))
 }

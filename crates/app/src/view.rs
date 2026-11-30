@@ -146,8 +146,15 @@ pub struct Hangar {
     pub skill_write: Option<Task<()>>,
     /// Signed out: the window shows only a way to sign back in.
     signed_out: bool,
-    /// The setup line the user just copied, so its button says so.
-    pub copied: Option<&'static str>,
+    /// The setup line the user just copied, so its button shows a check, and the copy's number,
+    /// so the check fades in once.
+    pub copied: Option<(&'static str, usize)>,
+    pub copy_seq: usize,
+    /// Keys being checked with Roblox again, by id (see `recheck_key`).
+    pub rechecking: HashSet<String>,
+    /// Where writing the open skill's file stands, and the change's number for its fade.
+    pub skill_save: Option<(SkillSave, usize)>,
+    pub skill_save_seq: usize,
     /// What the user, agents and the host just changed, settling in once; cleared on navigation.
     pub motion: Motion,
     /// The settings switch the user just flipped, so its knob slides.
@@ -174,6 +181,15 @@ pub struct Hangar {
     _keys: Subscription,
     /// Skills reload when the window comes back to the front, and save when it leaves.
     _activation: Subscription,
+}
+
+/// Where writing the open skill's file stands, shown in its top bar.
+#[derive(Clone, PartialEq)]
+pub enum SkillSave {
+    /// An edit waits to be written.
+    Pending,
+    Saved,
+    Failed(String),
 }
 
 /// A quiet success note at the bottom of the window (see `Hangar::toast`).
@@ -266,6 +282,10 @@ impl Hangar {
             skill_editor: None,
             signed_out: false,
             copied: None,
+            copy_seq: 0,
+            rechecking: HashSet::new(),
+            skill_save: None,
+            skill_save_seq: 0,
             back: Page::Overview,
             settings,
             focus,
@@ -314,6 +334,7 @@ impl Hangar {
             "up" if palette => self.palette_step(-1, cx),
             "down" if palette => self.palette_step(1, cx),
             "k" if ctrl && !self.signed_out => self.open_palette(window, cx),
+            "n" if ctrl && free => self.open_task(window, cx),
             "," if ctrl && !self.signed_out => self.go(Page::Settings(Section::Appearance), cx),
             "a" if free && ctrl_shift => self.decide_top(Decision::Allow, cx),
             "d" if free && ctrl_shift => self.decide_top(Decision::Deny, cx),
@@ -495,6 +516,7 @@ impl Hangar {
             },
             ToWindow::KeyChecked { id, result } => self.key_checked(id, result, window, cx),
             ToWindow::Diff { id, result } => self.diff_answer(id, result, cx),
+            ToWindow::KeyRechecked { key, result } => self.key_rechecked(key, result, cx),
             ToWindow::Show { inbox } => {
                 window.activate_window();
                 if let Some(index) = inbox.and_then(|id| self.account.workspaces.iter().position(|w| w.id == id)) {
@@ -864,12 +886,12 @@ impl Hangar {
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
-                            round("search", "search", false)
+                            round("search", "search")
                                 .tooltip(tip_keys("Search", "Ctrl K"))
                                 .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
                         )
                         .child(
-                            round("compose", "compose", true)
+                            round("compose", "compose")
                                 .tooltip(tip_keys("New agent task", "C"))
                                 .on_click(cx.listener(|this, _, window, cx| this.open_task(window, cx))),
                         ),
