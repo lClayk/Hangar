@@ -1633,7 +1633,7 @@ impl Server {
             Some(divergences(&tree, &folder, id, diverged))
         });
         let now = Instant::now();
-        let (changed, logs, events) = {
+        let (changed, logs, events, choosing) = {
             let mut guard = self.lock();
             let state = &mut *guard;
             let mut events = self.expire(state);
@@ -1707,9 +1707,14 @@ impl Server {
                 events.extend(before.and_then(|b| b.studio_event(false)));
                 events.extend(bridge.studio_event(true));
             }
+            // A Studio that starts choosing hears so in this poll's answer, not after a hold.
+            let choosing = bridge.sync.choosing && before.is_none_or(|b| !b.sync.choosing);
             state.bridges.insert(id, bridge);
-            (changed, target.map(|t| (t, logs)), events)
+            (changed, target.map(|t| (t, logs)), events, choosing)
         };
+        if choosing {
+            self.link.nudge(id);
+        }
         if let Some((target, logs)) = logs {
             for line in logs {
                 self.log(&target, &line);

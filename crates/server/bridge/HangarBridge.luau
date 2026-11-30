@@ -1165,7 +1165,7 @@ local function refresh()
 	if pending and choosing then
 		state = "Applying your choice."
 	elseif pending then
-		state = `Studio and the files differ: {count(pending.differs)} differ, {count(pending.filesOnly)} only in files, {count(
+		state = `Studio and the files differ: {count(pending.differs)} changed, {count(pending.filesOnly)} only in files, {count(
 			pending.studioOnly
 		)} only in Studio. Nothing changes until you pick.`
 	elseif lockedBy then
