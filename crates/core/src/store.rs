@@ -217,7 +217,8 @@ mod tests {
         let game = &mut account.workspaces[1];
         game.rules.set(Env::Test, Action::Publish, Rule::Deny);
         game.studio_tools = StudioTools::Community;
-        game.places[0].sync = crate::SyncState::Serving;
+        game.places[0].sync.state = crate::SyncState::Serving;
+        game.places[0].mode = crate::SyncMode::Custom { command: "tool serve {project}".into() };
         store.save(&account).unwrap();
 
         let loaded = store.load().unwrap().unwrap();
@@ -228,7 +229,8 @@ mod tests {
         assert_eq!(game.rules.get(Env::Test, Action::Publish), Rule::Deny);
         assert_eq!(game.rules.get(Env::Live, Action::Publish), Rule::Ask, "untouched rules keep their default");
         assert_eq!(game.studio_tools, StudioTools::Community);
-        assert_eq!(game.places[0].sync, crate::SyncState::Off, "sync is the engine's to report, never saved");
+        assert_eq!(game.places[0].sync.state, crate::SyncState::Off, "sync is the engine's to report, never saved");
+        assert_eq!(game.places[0].mode, account.workspaces[1].places[0].mode);
         assert_eq!(game.folder, account.workspaces[1].folder);
         assert_eq!(game.skills, account.workspaces[1].skills, "the demo's skills are files in its folder");
     }

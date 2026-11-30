@@ -309,21 +309,74 @@ pub struct Place {
     pub place_id: u64,
     /// The project folder the place syncs from.
     pub folder: PathBuf,
+    /// How its files reach Studio; its lanes sync the same way.
+    #[serde(default)]
+    pub mode: SyncMode,
     /// Runtime state from the places engine, never saved: every place starts off.
     #[serde(skip)]
-    pub sync: SyncState,
+    pub sync: SyncStatus,
 }
 
+/// How a place's files reach Studio. Hangar syncs them itself; the others run that tool's server,
+/// whose own Studio plugin the user connects.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    #[default]
+    Hangar,
+    /// `rojo serve`.
+    Rojo,
+    /// `argon serve`.
+    Argon,
+    /// Any command, with `{project}` (the project file) and `{port}` filled in.
+    Custom { command: String },
+    /// No sync: Studio opens the place as it is.
+    None,
+}
+
+impl SyncMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            SyncMode::Hangar => "Hangar",
+            SyncMode::Rojo => "Rojo",
+            SyncMode::Argon => "Argon",
+            SyncMode::Custom { .. } => "Custom",
+            SyncMode::None => "None",
+        }
+    }
+}
+
+/// Where a place's or lane's sync stands, as the window and agents see it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncState {
     #[default]
     Off,
-    /// Rojo runs but does not answer yet.
+    /// A tool's server runs but does not answer yet.
     Starting,
-    /// Serving, but no Studio is connected.
+    /// Syncing or serving, with no Studio caught up: none is open, one is catching up, or (for a
+    /// tool's server) Hangar cannot see its plugin.
     Serving,
+    /// Every Studio of the target has applied the latest change.
     Connected,
+    /// A Studio cannot sync: its bridge is too old, or it failed to apply a change.
+    Error,
+}
+
+/// A place's or lane's sync, runtime only.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct SyncStatus {
+    pub state: SyncState,
+    /// The tool server's port.
+    pub port: Option<u16>,
+    /// Hangar sync: changes made since it started.
+    pub revision: u64,
+    /// Why `state` is Error.
+    pub problem: Option<String>,
+    /// Files Hangar sync could not load, as "path: message".
+    pub errors: Vec<String>,
+    /// The newest lines of its log: changes synced, or the tool server's output.
+    pub log: Vec<String>,
 }
 
 /// Which MCP gives agents their Studio tools. Hangar's own replaces outside ones as it covers them.
@@ -771,6 +824,15 @@ pub fn ago(at: SystemTime, now: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_saved_before_sync_modes_sync_with_hangar() {
+        let old: Place = serde_json::from_str(r#"{"name": "Lobby", "place_id": 1, "folder": "C:/MyGame"}"#).unwrap();
+        assert_eq!(old.mode, SyncMode::Hangar);
+        let custom = SyncMode::Custom { command: "tool serve {project} --port {port}".into() };
+        let saved = serde_json::to_string(&Place { mode: custom.clone(), ..old }).unwrap();
+        assert_eq!(serde_json::from_str::<Place>(&saved).unwrap().mode, custom);
+    }
 
     fn game(name: &str, live: u64, test: u64) -> Workspace {
         Workspace {

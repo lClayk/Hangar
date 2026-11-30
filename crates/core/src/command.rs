@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Account, Action, Agent, AgentId, Decision, Env, Key, Place, Rule, Settings, Studio, StudioTools, SyncState,
+    Account, Action, Agent, AgentId, Decision, Env, Key, Place, Rule, Settings, Studio, StudioTools, SyncMode,
     Workspace, WorkspaceId,
 };
 
@@ -58,13 +58,21 @@ pub enum Command {
         name: String,
         place_id: u64,
         folder: PathBuf,
+        mode: SyncMode,
+    },
+    /// Edits a place; its name stays, since lanes and agents know it by name.
+    EditPlace {
+        workspace: WorkspaceId,
+        place: usize,
+        place_id: u64,
+        folder: PathBuf,
+        mode: SyncMode,
     },
     RemovePlace {
         workspace: WorkspaceId,
         place: usize,
     },
-    /// Starts or stops the place's Rojo server. The host's engine only; its state comes back in
-    /// snapshots.
+    /// Starts or stops the place's sync. The host's engine only; its state comes back in snapshots.
     Sync {
         workspace: WorkspaceId,
         place: usize,
@@ -189,15 +197,25 @@ impl Command {
                 account.workspaces[index].studio_tools = *tools;
                 Applied::Account
             }
-            Command::AddPlace { workspace: id, name, place_id, folder } => {
+            Command::AddPlace { workspace: id, name, place_id, folder, mode } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 let places = &mut account.workspaces[index].places;
                 if places.iter().any(|p| &p.name == name) {
                     return Applied::Nothing;
                 }
-                let place =
-                    Place { name: name.clone(), place_id: *place_id, folder: folder.clone(), sync: SyncState::Off };
-                places.push(place);
+                places.push(Place {
+                    name: name.clone(),
+                    place_id: *place_id,
+                    folder: folder.clone(),
+                    mode: mode.clone(),
+                    sync: Default::default(),
+                });
+                Applied::Account
+            }
+            Command::EditPlace { workspace: id, place, place_id, folder, mode } => {
+                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
+                let Some(p) = account.workspaces[index].places.get_mut(*place) else { return Applied::Nothing };
+                (p.place_id, p.folder, p.mode) = (*place_id, folder.clone(), mode.clone());
                 Applied::Account
             }
             Command::RemovePlace { workspace: id, place } => {
@@ -312,7 +330,8 @@ mod tests {
         assert_eq!(rule.apply(&mut account, now), Applied::Nothing);
         assert_eq!(Command::RemoveWorkspace { workspace: second }.apply(&mut account, now), Applied::Nothing);
 
-        let add = Command::AddPlace { workspace: second, name: "Main".into(), place_id: 1, folder: "C:/MyGame".into() };
+        let (folder, mode) = (PathBuf::from("C:/MyGame"), SyncMode::Rojo);
+        let add = Command::AddPlace { workspace: second, name: "Main".into(), place_id: 1, folder, mode };
         assert_eq!(add.apply(&mut account, now), Applied::Nothing, "the workspace has a place named Main");
     }
 

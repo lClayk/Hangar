@@ -23,8 +23,8 @@ fn skill(name: &str, summary: &str, kind: SkillKind) -> Skill {
 }
 
 /// A place whose project folder is inside the game's folder.
-fn place(game: &Path, name: &str, place_id: u64, sync: SyncState) -> Place {
-    Place { name: name.into(), place_id, folder: game.join(name), sync }
+fn place(game: &Path, name: &str, place_id: u64) -> Place {
+    Place { name: name.into(), place_id, folder: game.join(name), mode: SyncMode::Hangar, sync: SyncStatus::default() }
 }
 
 const MY_GAME_LIVE: u64 = 1_111_111;
@@ -165,11 +165,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         experiences: experiences(MY_GAME_LIVE, MY_GAME_TEST),
         folder: Some(folder.into()),
         rules,
-        places: vec![
-            place(folder, "Lobby", 123456, SyncState::Off),
-            place(folder, "Arena", 234567, SyncState::Off),
-            place(folder, "Tutorial", 345678, SyncState::Off),
-        ],
+        places: vec![place(folder, "Lobby", 123456), place(folder, "Arena", 234567), place(folder, "Tutorial", 345678)],
         skills: vec![
             skill("roblox-brain", "Roblox engine, Luau and Rojo basics every agent needs", SkillKind::General),
             skill("house-style", "This game's naming, folder layout and code conventions", SkillKind::General),
@@ -189,7 +185,7 @@ fn obby(folder: &Path) -> Workspace {
         experiences: experiences(OBBY_LIVE, OBBY_TEST),
         folder: Some(folder.into()),
         rules: Rules::default(),
-        places: vec![place(folder, "Main", 456789, SyncState::Off)],
+        places: vec![place(folder, "Main", 456789)],
         skills: vec![skill(
             "roblox-brain",
             "Roblox engine, Luau and Rojo basics every agent needs",

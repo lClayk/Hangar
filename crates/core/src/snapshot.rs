@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Account, Agent, Event, OutputLine, Studio, SyncState, WorkspaceId};
+use crate::{Account, Agent, Event, OutputLine, Studio, SyncStatus, WorkspaceId};
 
 pub struct Snapshot {
     pub account: Account,
@@ -23,14 +23,10 @@ pub struct Snapshot {
 pub struct BridgeStatus {
     /// The plugin file is in Studio's Plugins folder.
     pub installed: bool,
-    /// The installed bridge's version and the Rojo version it was built from, when Hangar recorded
-    /// them.
+    /// The installed bridge's version, when Hangar recorded it.
     pub version: Option<u32>,
-    pub rojo: Option<String>,
     /// The bridge version this Hangar carries.
     pub bundled: u32,
-    /// What the install needs and cannot find ("Rojo", "Lune").
-    pub missing: Vec<String>,
     pub installing: bool,
     /// How the last install went: what it did, or why it failed.
     pub last: Option<Result<String, String>>,
@@ -52,8 +48,8 @@ pub struct LaneStudio {
     pub lane: u8,
     pub folder: PathBuf,
     pub studio: Studio,
-    /// The lane's own Rojo server.
-    pub sync: SyncState,
+    /// The lane's own sync.
+    pub sync: SyncStatus,
 }
 
 #[derive(Serialize)]
@@ -68,7 +64,7 @@ struct Out<'a> {
 #[derive(Serialize)]
 struct LiveOut<'a> {
     agents: Vec<AgentOut<'a>>,
-    sync: Vec<SyncState>,
+    sync: Vec<&'a SyncStatus>,
 }
 
 #[derive(Serialize)]
@@ -91,7 +87,7 @@ struct In {
 #[derive(Deserialize)]
 struct LiveIn {
     agents: Vec<AgentIn>,
-    sync: Vec<SyncState>,
+    sync: Vec<SyncStatus>,
 }
 
 #[derive(Deserialize)]
@@ -119,7 +115,7 @@ impl Snapshot {
                     .iter()
                     .map(|agent| AgentOut { agent, events: &agent.events, output: &agent.output })
                     .collect(),
-                sync: w.places.iter().map(|p| p.sync).collect(),
+                sync: w.places.iter().map(|p| &p.sync).collect(),
             })
             .collect();
         serde_json::to_value(Out { account, live, studios, notice, bridge }).expect("snapshots serialize")
@@ -151,25 +147,29 @@ mod tests {
 
     use super::*;
 
+    fn connected() -> SyncStatus {
+        SyncStatus { state: crate::SyncState::Connected, ..SyncStatus::default() }
+    }
+
     #[test]
     fn snapshots_carry_what_account_json_leaves_out() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let mut account = crate::demo::account(now, &std::env::temp_dir().join("HangarSnapshotTest"));
-        account.workspaces[0].places[0].sync = SyncState::Connected;
+        account.workspaces[0].places[0].sync = SyncStatus { revision: 7, ..connected() };
         let studio = LaneStudio {
             workspace: account.workspaces[0].id,
             place: "Lobby".into(),
             lane: 1,
             folder: "C:/MyGame/Lobby".into(),
             studio: Studio::Hidden,
-            sync: SyncState::Connected,
+            sync: connected(),
         };
         let bridge = BridgeStatus { installed: true, version: Some(2), bundled: 3, ..BridgeStatus::default() };
         let value = Snapshot::encode(&account, std::slice::from_ref(&studio), Some("Rojo is not installed"), &bridge);
         // Through text, as the pipe carries it.
         let back = Snapshot::decode(serde_json::from_str(&value.to_string()).unwrap()).unwrap();
         let (sent, got) = (&account.workspaces[0], &back.account.workspaces[0]);
-        assert_eq!(got.places[0].sync, SyncState::Connected);
+        assert_eq!(got.places[0].sync, SyncStatus { revision: 7, ..connected() });
         assert_eq!(got.agents.len(), sent.agents.len());
         assert_eq!(got.agents[0].events.len(), sent.agents[0].events.len());
         assert_eq!(got.agents[0].output.len(), sent.agents[0].output.len());
