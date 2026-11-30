@@ -3,8 +3,8 @@
 //! One overlay is open at a time (`Hangar::overlay`); Escape closes it, Enter (Ctrl+Enter in a
 //! multi-line field) submits and Tab moves between its fields and buttons (see `Hangar::on_key`).
 //!
-//! Every dialog has the same frame (`Hangar::dialog`): a header with its title, a one-line
-//! description and a close button; the body, its fields labeled above with a line under each for a
+//! Every dialog has the same frame (`Hangar::dialog`): a header with its title and a one-line
+//! description; the body, its fields labeled above with a line under each for a
 //! hint or what is wrong with it (`ui::form_field`); and a footer with a secondary action on the
 //! left and Cancel and the primary action on the right. The skill page's fields live here too,
 //! written to the skill's file a moment after the last edit.
@@ -630,6 +630,11 @@ impl Hangar {
         focused != self.focus && !fields.contains(&focused)
     }
 
+    /// Whether the open dialog has a field that takes Enter as a new line.
+    fn takes_lines(&self) -> bool {
+        matches!(&self.overlay, Some(Overlay::Task(_)))
+    }
+
     /// Whether the focused field takes Enter as a new line.
     pub fn typing_lines(&self, window: &Window, cx: &App) -> bool {
         matches!(&self.overlay, Some(Overlay::Task(form)) if form.goal.focus_handle(cx).is_focused(window))
@@ -1248,20 +1253,15 @@ impl Hangar {
     /// A dialog in the shared frame (see the module doc). A problem about no field fades in on the
     /// footer's left, beside `aside`.
     pub fn dialog(&self, d: Dialog, cx: &mut Context<Self>) -> AnyElement {
+        // No close button: Cancel, with its Esc keycap, is the one way out.
         let header = div()
-            .flex()
-            .items_start()
-            .gap(px(12.))
-            .pl(px(20.))
-            .pr(px(12.))
-            .pt(px(16.))
+            .px(px(20.))
+            .pt(px(19.))
             .pb(px(14.))
             .when(d.body.is_some(), |h| h.border_b_1().border_color(rgb(c().divider)))
             .child(
                 div()
-                    .flex_1()
                     .min_w_0()
-                    .pt(px(3.))
                     .child(
                         div()
                             .text_size(px(15.))
@@ -1278,10 +1278,6 @@ impl Hangar {
                             .text_color(rgb(c().muted))
                             .child(text)
                     })),
-            )
-            .child(
-                icon_button("dialog-close", "x", "Close")
-                    .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
             );
         let problem = self.form_error.clone().filter(|(field, _)| *field == Field::Form).map(|(_, problem)| {
             div().truncate().text_size(TEXT_SM).text_color(rgb(c().red)).child(problem).with_animation(
@@ -1307,7 +1303,9 @@ impl Hangar {
             )
             .child(match d.submit {
                 Some((label, tone)) => {
-                    tab_stop(with_keys(button("dialog-submit", label, tone, None), "Ctrl ↵", tone == Tone::Primary))
+                    // Enter submits, except in a field that takes lines, where Ctrl Enter does.
+                    let keys = if self.takes_lines() { "Ctrl ↵" } else { "↵" };
+                    tab_stop(with_keys(button("dialog-submit", label, tone, None), keys, tone == Tone::Primary))
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                         .into_any_element()
                 }
@@ -1614,11 +1612,7 @@ impl Hangar {
             .flex_col()
             .gap(px(8.))
             .child(form_field("Title", field(&form.title), self.note(Field::Title, None)))
-            .child(form_field(
-                "Goal",
-                text_area(&form.goal, px(120.)).line_height(px(20.)),
-                Note::Hint("Ctrl Enter creates the task".into()),
-            ))
+            .child(form_field("Goal", text_area(&form.goal, px(120.)).line_height(px(20.)), Note::Empty))
             .child(div().flex().gap(px(24.)).child(form_field("Place", place, Note::Empty)).child(form_field(
                 "Role",
                 div().flex().child(roles),
