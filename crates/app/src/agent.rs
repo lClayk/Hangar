@@ -648,7 +648,7 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
                         .flex()
                         .items_center()
                         .gap(px(12.))
-                        .child(view.title_orb(index, status))
+                        .child(view.glyph(index, status, 32.))
                         .child(h1(agent.title.clone())),
                 )
                 .child(

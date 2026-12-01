@@ -6,26 +6,22 @@
 //! GPUI draws no radial gradients, so orbs are shaded here, per pixel in linear light with 4x4
 //! samples, at the device pixel size they show at. Each (status, size, palette) is shaded once and
 //! kept as an image, so a still orb is one cached texture and costs nothing at rest. A status
-//! change plays `arrive` once. The running agent's page title shows the one live orb (`LiveOrb`),
-//! its light turning at `FPS` while it is on screen in the active window.
+//! change plays `arrive` once; otherwise orbs never move. A turning light on the running agent's
+//! title orb was tried and cost about 3% of a core at 15 fps (GPUI redraws the whole window each
+//! frame), so it stays still too.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::mem;
-use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::*;
 use hangar_core::Status;
 use image::{Frame, RgbaImage};
 
 use crate::theme::c;
-
-/// The live orb's frame rate, and the frames in one turn of its light (3.2 s).
-const FPS: u64 = 15;
-const FRAMES: usize = 48;
 
 /// The sphere's radius, the alert ring's span, and the queued ring's span, in a box from -1 to 1.
 const RADIUS: f32 = 0.76;
@@ -131,10 +127,10 @@ fn over(under: Rgba, color: Rgb, alpha: f32) -> Rgba {
 }
 
 /// The sphere's color and coverage at surface normal `n`, `inside` device pixels in from its
-/// edge, its light turned `turn` (0 to 1) for a half orb. Shading stays in the status's own hue,
+/// edge. Shading stays in the status's own hue,
 /// deepening away from the light, like glass: a lit top edge as on Hangar's raised surfaces,
 /// and light gathered on the far inner edge, never a glossy highlight.
-fn shade(look: &Look, base: Rgb, n: [f32; 3], inside: f32, turn: f32) -> (Rgb, f32) {
+fn shade(look: &Look, base: Rgb, n: [f32; 3], inside: f32) -> (Rgb, f32) {
     let white = [1.; 3];
     let above = unit([-0.35, 0.75, 0.55]);
     // A one pixel rim along the top edge, catching light from above.
@@ -154,10 +150,8 @@ fn shade(look: &Look, base: Rgb, n: [f32; 3], inside: f32, turn: f32) -> (Rgb, f
     match look.form {
         Form::Lit => (body(), 1.),
         Form::Half => {
-            // Light from the side, square to the view: the terminator always halves the orb, and
-            // turning the light turns the line, clockwise.
-            let angle = -turn * TAU;
-            let side = n[0] * angle.cos() + n[1] * angle.sin();
+            // Light from the right, square to the view, so the terminator halves the orb.
+            let side = n[0];
             let day = smoothstep(-0.07, 0.07, side);
             let lit = mix(
                 scale(base, 0.5),
@@ -204,7 +198,7 @@ fn inks(mark: Mark, p: [f32; 2]) -> bool {
 
 /// One sample of `layer` at box point `p` (-1 to 1, y down).
 /// `pixel` is one device pixel in box units.
-fn sample(look: &Look, base: Rgb, layer: Layer, p: [f32; 2], pixel: f32, turn: f32) -> Rgba {
+fn sample(look: &Look, base: Rgb, layer: Layer, p: [f32; 2], pixel: f32) -> Rgba {
     let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
     let mut out = [0.; 4];
     match layer {
@@ -220,7 +214,7 @@ fn sample(look: &Look, base: Rgb, layer: Layer, p: [f32; 2], pixel: f32, turn: f
             } else if r < if look.form == Form::Glass { DASHED.0 } else { RADIUS } {
                 let (x, y) = (p[0] / RADIUS, -p[1] / RADIUS);
                 let n = [x, y, (1. - x * x - y * y).max(0.).sqrt()];
-                let (color, alpha) = shade(look, base, n, (RADIUS - r) / pixel, turn);
+                let (color, alpha) = shade(look, base, n, (RADIUS - r) / pixel);
                 out = over(out, color, alpha);
             }
         }
@@ -234,7 +228,7 @@ fn sample(look: &Look, base: Rgb, layer: Layer, p: [f32; 2], pixel: f32, turn: f
 }
 
 /// `layer` of `look`, shaded into a `size` pixel square, straight alpha RGBA.
-fn paint(look: &Look, size: u32, layer: Layer, turn: f32) -> RgbaImage {
+fn paint(look: &Look, size: u32, layer: Layer) -> RgbaImage {
     let base = linear(look.color);
     let count = (SAMPLES * SAMPLES) as f32;
     RgbaImage::from_fn(size, size, |x, y| {
@@ -244,7 +238,7 @@ fn paint(look: &Look, size: u32, layer: Layer, turn: f32) -> RgbaImage {
                 let at = |pixel: u32, sub: u32| {
                     ((pixel as f32 + (sub as f32 + 0.5) / SAMPLES as f32) / size as f32) * 2. - 1.
                 };
-                let s = sample(look, base, layer, [at(x, sx), at(y, sy)], 2. / size as f32, turn);
+                let s = sample(look, base, layer, [at(x, sx), at(y, sy)], 2. / size as f32);
                 for (total, v) in sum.iter_mut().zip(s) {
                     *total += v;
                 }
@@ -263,8 +257,8 @@ fn paint(look: &Look, size: u32, layer: Layer, turn: f32) -> RgbaImage {
     })
 }
 
-/// (status, device pixels, live frame or 0, layer).
-type Key = (u8, u32, u8, Layer);
+/// (status, device pixels, layer).
+type Key = (u8, u32, Layer);
 
 #[derive(Default)]
 struct Cache {
@@ -290,8 +284,8 @@ pub fn begin_frame(window: &mut Window) {
     }
 }
 
-/// `layer` of `status` at `size` px, shaded on first use. `frame` turns a running orb's light.
-fn image(status: Status, size: f32, layer: Layer, frame: usize) -> Arc<RenderImage> {
+/// `layer` of `status` at `size` px, shaded on first use.
+fn image(status: Status, size: f32, layer: Layer) -> Arc<RenderImage> {
     let pixels = (size * SCALE.get()).round().max(1.) as u32;
     let p = c();
     let colors = [p.faint, p.yellow, p.orange, p.violet, p.red];
@@ -301,13 +295,12 @@ fn image(status: Status, size: f32, layer: Layer, frame: usize) -> Arc<RenderIma
             let old = mem::take(&mut cache.images);
             cache.retired.extend(old.into_values());
         }
-        let key = (status as u8, pixels, frame as u8, layer);
-        let turn = frame as f32 / FRAMES as f32;
+        let key = (status as u8, pixels, layer);
         cache
             .images
             .entry(key)
             .or_insert_with(|| {
-                let mut rgba = paint(&look(status), pixels, layer, turn);
+                let mut rgba = paint(&look(status), pixels, layer);
                 // GPUI draws BGRA.
                 for pixel in rgba.pixels_mut() {
                     pixel.0.swap(0, 2);
@@ -322,15 +315,11 @@ fn fill(image: Arc<RenderImage>) -> Img {
     img(image).absolute().top_0().left_0().size_full()
 }
 
-fn frame_of(status: Status, size: f32, frame: usize) -> Div {
-    let body = fill(image(status, size, Layer::Body, frame));
-    let mark = look(status).mark.map(|_| fill(image(status, size, Layer::Mark, 0)));
-    div().relative().flex_shrink_0().size(px(size)).child(body).children(mark)
-}
-
 /// `status`'s orb, `size` px square, still.
 pub fn orb(status: Status, size: f32) -> Div {
-    frame_of(status, size, 0)
+    let body = fill(image(status, size, Layer::Body));
+    let mark = look(status).mark.map(|_| fill(image(status, size, Layer::Mark)));
+    div().relative().flex_shrink_0().size(px(size)).child(body).children(mark)
 }
 
 /// `status`'s orb arriving, once per `seq`: the sphere grows in from 60% as it brightens, then
@@ -342,13 +331,13 @@ pub fn arrive(status: Status, size: f32, seq: usize) -> Div {
         let inset = px(size * (1. - s) / 2.);
         el.size(px(size * s)).top(inset).left(inset)
     };
-    let body = fill(image(status, size, Layer::Body, 0)).with_animation(
+    let body = fill(image(status, size, Layer::Body)).with_animation(
         id("orb-in"),
         Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()),
         move |el, t| grow(el, t, 0.6).opacity(0.15 + 0.85 * t),
     );
     let mark = look(status).mark.map(|_| {
-        fill(image(status, size, Layer::Mark, 0)).with_animation(
+        fill(image(status, size, Layer::Mark)).with_animation(
             id("orb-mark-in"),
             Animation::new(Duration::from_millis(380)),
             move |el, t| {
@@ -359,83 +348,6 @@ pub fn arrive(status: Status, size: f32, seq: usize) -> Div {
         )
     });
     div().relative().flex_shrink_0().size(px(size)).child(body).children(mark)
-}
-
-/// Where the live orb shows: its box and the visible area around it. Hangar clears it each time
-/// it draws, and `live_slot` sets it when the running agent's title is painted.
-pub type Slot = Rc<Cell<Option<(Bounds<Pixels>, Bounds<Pixels>)>>>;
-
-/// The live orb's place in the running agent's page title: an empty `size` px box that tells the
-/// live layer where to draw.
-pub fn live_slot(slot: &Slot, size: f32) -> Div {
-    let slot = slot.clone();
-    let mark = canvas(|_, _, _| (), move |bounds, _, window, _| slot.set(Some((bounds, window.content_mask().bounds))));
-    div().flex_shrink_0().size(px(size)).child(mark.size_full())
-}
-
-/// The live orb: a layer over the cached Hangar view that draws the running agent's orb into its
-/// `Slot`, its light turning at `FPS`. A tick repaints only this layer, never Hangar. It ticks only
-/// while it drew since the last tick: once the agent stops running, the window goes to the back
-/// or the page changes, Hangar draws the still orb and no slot, and the next tick stops.
-pub struct LiveOrb {
-    slot: Slot,
-    size: f32,
-    /// When the light started turning from the still orb's angle.
-    start: Instant,
-    ticking: bool,
-    /// Set when the orb paints inside the visible area, cleared by each tick.
-    drew: Rc<Cell<bool>>,
-}
-
-impl LiveOrb {
-    pub fn new(slot: Slot, size: f32) -> Self {
-        LiveOrb { slot, size, start: Instant::now(), ticking: false, drew: Rc::default() }
-    }
-}
-
-impl Render for LiveOrb {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.ticking {
-            self.ticking = true;
-            self.start = Instant::now();
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_millis(1000 / FPS)).await;
-                    let more = this.update(cx, |this, cx| {
-                        this.ticking = this.drew.replace(false);
-                        if this.ticking {
-                            cx.notify();
-                        }
-                        this.ticking
-                    });
-                    if !matches!(more, Ok(true)) {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
-        let frame = (self.start.elapsed().as_millis() as u64 * FPS / 1000) as usize % FRAMES;
-        let image = image(Status::Running, self.size, Layer::Body, frame);
-        let (slot, drew) = (self.slot.clone(), self.drew.clone());
-        canvas(
-            |_, _, _| (),
-            move |_, _, window, _| {
-                let Some((bounds, visible)) = slot.get() else { return };
-                if !visible.intersects(&bounds) {
-                    return;
-                }
-                drew.set(true);
-                window.with_content_mask(Some(ContentMask { bounds: visible }), |window| {
-                    let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
-                });
-            },
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-    }
 }
 
 #[cfg(test)]
@@ -454,8 +366,8 @@ mod tests {
                 .into_iter()
                 .map(|status| {
                     let look = Look { color: gray, ..look(status) };
-                    let mut alpha = paint(&look, 32, Layer::Body, 0.).pixels().map(|p| p.0[3] / 64).collect::<Vec<_>>();
-                    alpha.extend(paint(&look, 32, Layer::Mark, 0.).pixels().map(|p| p.0[3] / 64));
+                    let mut alpha = paint(&look, 32, Layer::Body).pixels().map(|p| p.0[3] / 64).collect::<Vec<_>>();
+                    alpha.extend(paint(&look, 32, Layer::Mark).pixels().map(|p| p.0[3] / 64));
                     alpha
                 })
                 .collect();

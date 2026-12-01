@@ -199,10 +199,6 @@ pub struct Hangar {
     _keys: Subscription,
     /// Skills reload when the window comes back to the front, and save when it leaves.
     _activation: Subscription,
-    /// The window is in front, so the running agent's orb may move.
-    pub active: bool,
-    /// Where the live orb layer draws (`title_orb`).
-    live: orb::Slot,
 }
 
 /// Where writing the open skill's file stands, shown in its top bar.
@@ -235,13 +231,7 @@ pub fn eid(name: &'static str, index: usize) -> ElementId {
 }
 
 impl Hangar {
-    pub fn new(
-        snapshot: Snapshot,
-        link: Arc<Link>,
-        live: orb::Slot,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(snapshot: Snapshot, link: Arc<Link>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
         let mut account = snapshot.account;
         for workspace in &mut account.workspaces {
@@ -254,8 +244,6 @@ impl Hangar {
             } else {
                 this.flush_skill();
             }
-            this.active = window.is_window_active();
-            cx.notify();
         });
         theme::apply(&settings, cx);
         let focus = cx.focus_handle();
@@ -327,8 +315,6 @@ impl Hangar {
             settings,
             focus,
             _keys: keys,
-            active: window.is_window_active(),
-            live,
         }
     }
 
@@ -685,15 +671,6 @@ impl Hangar {
         match self.workspace().agents.get(agent).and_then(|a| self.motion.status(a.id)) {
             Some(seq) => orb::arrive(status, size, seq).into_any_element(),
             None => orb::orb(status, size).into_any_element(),
-        }
-    }
-
-    /// The orb beside an agent's page title, 32 px: the live one while the agent runs and the
-    /// window is in front with no dialog over it, else the still one.
-    pub fn title_orb(&self, agent: usize, status: Status) -> AnyElement {
-        match status == Status::Running && self.active && self.overlay.is_none() {
-            true => orb::live_slot(&self.live, 32.).into_any_element(),
-            false => self.glyph(agent, status, 32.),
         }
     }
 
@@ -1136,7 +1113,6 @@ impl Render for Hangar {
         }
         self.sync_skill_editor(window, cx);
         orb::begin_frame(window);
-        self.live.set(None);
         self.width = window.viewport_size().width;
         self.height = window.viewport_size().height;
         let now = SystemTime::now();
