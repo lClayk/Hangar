@@ -4,12 +4,12 @@
 //! `studio`.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use hangar_control::{
     ActionReply, ActionRequest, Call, ClaimTask, EndReason, GetSkill, HostKind, LaneCall, ListPlaces, ListSkills,
-    ListTasks, LuauContext, Playtest, PlaytestStatus, Render, RunLuau, StartTask, StudioTool, SyncCall, SyncMode,
-    SyncReply, SyncState, WaitApproval,
+    DivergenceKind, ListTasks, LuauContext, OpenStudio, Playtest, PlaytestStatus, Render, RunLuau, StartTask, StudioTool, SyncCall,
+    SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -503,7 +503,10 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             if !sync_actions(host).contains(&action) {
                 return Err(format!("sync {action} needs a synced project; this session has none."));
             }
-            reply(session, &parse::<SyncCall>(args)?)
+            match session.call(&parse::<SyncCall>(args)?)? {
+                SyncReply::Status { targets, studios } => Ok(sync_status(session.cwd(), &targets, &studios)),
+                reply => serde_json::to_string(&reply).map_err(|error| error.to_string()),
+            }
         }
         "check" => check(session, parse::<CheckArgs>(args)?.files),
         "cloud" => match session.call(&parse::<ActionRequest>(args)?)? {
@@ -539,6 +542,92 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             Ok("Session ended.".into())
         }
         _ => Err(format!("Unknown tool {name}")),
+    }
+}
+
+/// Sync status as an agent reads it: a line per target (its revision and whether every Studio has
+/// it, then only what needs attention: Studios behind, file errors, divergences with the keys
+/// resolve takes), and the Studios import can read. Paths are relative to the working directory
+/// where they can be.
+fn sync_status(cwd: &Path, targets: &[TargetSync], studios: &[OpenStudio]) -> String {
+    let shown = |path: &Path| studio::shown(cwd, &path.to_string_lossy());
+    let mut lines = Vec::new();
+    for t in targets {
+        let mut head = t.target.clone();
+        if t.folder != cwd && !t.folder.as_os_str().is_empty() {
+            let _ = write!(head, " ({})", shown(&t.folder));
+        }
+        let hangar = t.mode == SyncMode::Hangar && t.state != SyncState::Off;
+        let behind = t.studios.iter().any(|s| s.problem.is_some() || s.applied != Some(t.revision));
+        let state = match (&t.mode, t.state) {
+            (SyncMode::None, _) => "no sync".to_string(),
+            (_, SyncState::Off) => "sync off".to_string(),
+            (SyncMode::Hangar, _) if t.studios.is_empty() => format!("revision {}, no Studio connected", t.revision),
+            (SyncMode::Hangar, _) if !behind => format!("revision {}, every Studio has it", t.revision),
+            (SyncMode::Hangar, _) => format!("revision {}", t.revision),
+            (mode, state) => {
+                let tool = match mode {
+                    SyncMode::Rojo => "Rojo",
+                    SyncMode::Argon => "Argon",
+                    _ => "custom",
+                };
+                let port = t.port.map(|p| format!(" on port {p}")).unwrap_or_default();
+                format!("{tool} server {}{port}", format!("{state:?}").to_lowercase())
+            }
+        };
+        let _ = write!(head, ": {state}");
+        let locked = t.locked_by.as_ref().map(|user| format!("Team Create: {user} syncs it"));
+        let flags = [
+            (hangar && !t.writeback).then(|| "two-way off".to_string()),
+            t.one_way.then(|| "one-way: a bridge too old to send edits back".to_string()),
+            t.protected.then(|| "protected".to_string()),
+            t.playtest_sync.then(|| "playtest sync on".to_string()),
+            locked,
+        ];
+        for flag in flags.into_iter().flatten() {
+            let _ = write!(head, ", {flag}");
+        }
+        lines.push(head);
+        if hangar && behind {
+            for studio in &t.studios {
+                lines.push(match (&studio.problem, studio.applied) {
+                    (Some(problem), _) => format!("  Studio {problem}"),
+                    (None, Some(applied)) => format!("  Studio at revision {applied}"),
+                    (None, None) => "  Studio catching up".to_string(),
+                });
+            }
+        }
+        lines.extend(t.errors.iter().map(|error| format!("  Error: {error}")));
+        if !t.diverged.is_empty() {
+            lines.push("  Differs from Studio, edits there held until resolved (key, kind, instance, file):".into());
+            for d in &t.diverged {
+                let kind = match d.kind {
+                    DivergenceKind::Differs => "differs",
+                    DivergenceKind::FilesOnly => "filesOnly",
+                    DivergenceKind::StudioOnly => "studioOnly",
+                };
+                let file = d.file.as_ref().map(|f| format!("  {f}")).unwrap_or_default();
+                lines.push(format!("    {} {kind} {}{file}", d.key, d.instance));
+            }
+        }
+        // The newest log line explains a target that is not caught up.
+        if let Some(last) = t.log.last().filter(|_| t.state != SyncState::Connected || !t.errors.is_empty()) {
+            lines.push(format!("  Last log: {}", last.chars().take(200).collect::<String>()));
+        }
+        if let Some(journal) = t.journal.as_ref().filter(|_| hangar && t.writeback) {
+            lines.push(format!("  Journal (files two-way sync overwrote): {}", shown(journal)));
+        }
+    }
+    if !studios.is_empty() {
+        lines.push("Open Studios (import takes the number):".into());
+        for s in studios {
+            let syncs = s.syncs.as_ref().map(|t| format!(", syncs {t}")).unwrap_or_default();
+            lines.push(format!("  {} {}{syncs}", s.bridge, s.name));
+        }
+    }
+    match lines.is_empty() {
+        true => "Nothing syncs and no Studio is connected.".into(),
+        false => lines.join("\n"),
     }
 }
 
@@ -608,4 +697,68 @@ fn settled(reply: ActionReply) -> Result<String, String> {
 pub fn can_check(session: &Session) -> bool {
     let project = session.host() != HostKind::Studio || hangar_server::project_file(session.cwd()).is_ok();
     project && check::luau_lsp().is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use hangar_control::{Divergence, StudioSync};
+
+    use super::*;
+
+    fn target(revision: u64, applied: &[Option<u64>]) -> TargetSync {
+        TargetSync {
+            target: "Lobby lane 1".into(),
+            folder: PathBuf::from("/work/places/Lobby"),
+            mode: SyncMode::Hangar,
+            state: SyncState::Connected,
+            port: None,
+            revision,
+            studios: applied.iter().map(|&applied| StudioSync { applied, problem: None }).collect(),
+            errors: Vec::new(),
+            log: vec!["Revision 7: 0 removed, 1 added, 0 updated".into()],
+            writeback: true,
+            protected: false,
+            playtest_sync: false,
+            one_way: false,
+            diverged: Vec::new(),
+            journal: Some(PathBuf::from("/data/journal/Lobby-1a2b3c4d")),
+            locked_by: None,
+        }
+    }
+
+    #[test]
+    fn sync_status_is_short_when_every_studio_has_the_revision() {
+        let cwd = Path::new("/work");
+        assert_eq!(
+            sync_status(cwd, &[target(7, &[Some(7)])], &[]),
+            "Lobby lane 1 (places/Lobby): revision 7, every Studio has it\n  \
+             Journal (files two-way sync overwrote): /data/journal/Lobby-1a2b3c4d"
+        );
+    }
+
+    #[test]
+    fn sync_status_names_what_is_behind_and_the_keys_resolve_takes() {
+        let mut t = target(8, &[Some(7)]);
+        t.state = SyncState::Serving;
+        t.writeback = false;
+        t.errors = vec!["src/gui/init.meta.json: unknown property Folder.Nope".into()];
+        t.diverged = vec![Divergence {
+            key: "3:x1".into(),
+            kind: DivergenceKind::StudioOnly,
+            instance: "ReplicatedStorage/Spare".into(),
+            file: None,
+        }];
+        let open = OpenStudio { bridge: 3, place_id: 0, universe_id: 0, name: "Lobby.rbxl".into(), syncs: None };
+        assert_eq!(
+            sync_status(Path::new("/work/places/Lobby"), &[t], &[open]),
+            "Lobby lane 1: revision 8, two-way off\n  \
+             Studio at revision 7\n  \
+             Error: src/gui/init.meta.json: unknown property Folder.Nope\n  \
+             Differs from Studio, edits there held until resolved (key, kind, instance, file):\n    \
+             3:x1 studioOnly ReplicatedStorage/Spare\n  \
+             Last log: Revision 7: 0 removed, 1 added, 0 updated\n\
+             Open Studios (import takes the number):\n  \
+             3 Lobby.rbxl"
+        );
+    }
 }
