@@ -425,6 +425,14 @@ pub struct PlaceInfo {
     pub lanes: u8,
 }
 
+/// Opens one of the game's places in a shown Studio, as the window's Open in Studio does: while it
+/// syncs, Studio syncs as usual (a published place's from its Hangar button); otherwise Studio opens
+/// it as it is. Replies with what happens next, in a sentence.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct OpenPlace {
+    pub place: String,
+}
+
 /// Opens the session's lane on a place (the place's folder in the session's working copy, synced
 /// into a Studio of its own), or closes it. Replies with the lane, None once closed.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -703,6 +711,8 @@ calls! {
     Playtest => playtest -> PlaytestStatus, 90;
     ReadOutput => output -> Output, 15;
     ListPlaces => places -> Vec<PlaceInfo>, 15;
+    /// A local place that syncs waits for its Studio to connect.
+    OpenPlace => open_place -> String, 180;
     /// Opening may create the lane and open its Studio.
     LaneCall => lane -> Option<Lane>, 180;
     /// Import and resolve may wait on Studio for a minute.

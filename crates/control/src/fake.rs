@@ -137,6 +137,11 @@ impl Handler for Fake {
         }])
     }
 
+    fn open_place(&self, session: SessionId, call: OpenPlace) -> Result<String, ControlError> {
+        self.record("open_place", Some(session), &call);
+        Ok(format!("Opening {} in Studio. Connect from its Hangar button.", call.place))
+    }
+
     fn lane(&self, session: SessionId, call: LaneCall) -> Result<Option<Lane>, ControlError> {
         self.record("lane", Some(session), &call);
         Ok(match call {

@@ -17,9 +17,9 @@ use hangar_cloud::{ApiKey, Reach, secrets};
 use hangar_control::{
     ActionReply, ActionRequest, ApprovalId, AssetType, ClaimTask, ClientInfo, CloudCall, ControlError, EndReason,
     EndSession, GetSkill, Handler, HostKind, Lane, LaneCall, ListPlaces, ListSkills, ListTasks, LuauContext,
-    LuauResult, Notifier, Output, PlaceInfo, Playtest, PlaytestStatus, QueuedTask, ReadOutput, Register, Registered,
-    Render, Rendered, RunLuau, SessionId, Skill as SkillReply, SkillSummary, StartTask, StudioCall, StudioReply,
-    SyncCall, SyncReply, TargetSync, Task, TaskId, VersionType,
+    LuauResult, Notifier, OpenPlace, Output, PlaceInfo, Playtest, PlaytestStatus, QueuedTask, ReadOutput, Register,
+    Registered, Render, Rendered, RunLuau, SessionId, Skill as SkillReply, SkillSummary, StartTask, StudioCall,
+    StudioReply, SyncCall, SyncReply, TargetSync, Task, TaskId, VersionType,
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, Command, Decision, Env, Event, EventKind,
@@ -720,6 +720,15 @@ impl Hub {
         }
     }
 
+    /// What opening a place in Studio does next, for the window's toast and agents alike. `connect`:
+    /// it syncs and is published, so Studio connects from its Hangar button.
+    pub(crate) fn opening(name: &str, connect: bool) -> String {
+        match connect {
+            true => format!("Opening {name} in Studio. Connect from its Hangar button."),
+            false => format!("Opening {name} in Studio"),
+        }
+    }
+
     /// Follows an edited place: a new folder or place IDs re-add its engine target (syncing again
     /// if it was), and a new mode switches it and its lanes.
     fn place_edited(&self, workspace: WorkspaceId, name: &str, (ids, folder): (PlaceIds, PathBuf)) {
@@ -1385,6 +1394,24 @@ impl Handler for Hub {
                 }
             })
             .collect())
+    }
+
+    fn open_place(&self, session: SessionId, call: OpenPlace) -> Result<String, ControlError> {
+        let (workspace, published) = {
+            let state = self.lock();
+            let s = Self::session(&state, session)?;
+            let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
+            let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
+            let found = w.places.iter().find(|p| p.name == call.place);
+            let found =
+                found.ok_or_else(|| ControlError::bad(format!("No place named {}. See places.", call.place)))?;
+            (w.id, w.published(found).is_some())
+        };
+        self.place_studio(workspace, &call.place).map_err(ControlError::bad)?;
+        (self.changed)();
+        let id = TargetId::place(&place_key(workspace, &call.place));
+        let syncing = sync_status(self.engine.status(&id)).state != hangar_core::SyncState::Off;
+        Ok(Self::opening(&call.place, syncing && published))
     }
 
     fn lane(&self, session: SessionId, call: LaneCall) -> Result<Option<Lane>, ControlError> {

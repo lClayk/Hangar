@@ -39,6 +39,7 @@ skills. You work on one task in one lane while the user watches and approves in 
 - First take a task: claim one the user queued (task action=claim), or start your own (task action=start).
 - lane open gives you your lane of a place: its folder in your working copy, synced into a Studio of its own, \
 where the Studio tools work. sync status shows what synced and which files failed to load; check type checks them.
+- places open opens a place in a Studio the user sees, when they ask to see it.
 - cloud reaches the game's live or test experience. Its rules may make an action wait for the user; while it \
 says waiting, call wait with its approval. Hangar holds the keys; never ask for one.
 - skill reads a skill by name. Read the ones that fit your task first. A skill imported from GitHub names its \
@@ -259,10 +260,11 @@ mod tests {
                 call(5, "skill", json!({"name": "style"})),
                 call(6, "delete_everything", json!({})),
                 call(7, "run_luau", json!({})),
+                call(8, "places", json!({"action": "open", "place": "Lobby"})),
             ],
         );
         // The client's notification and the blank line get no reply.
-        assert_eq!(replies.len(), 8);
+        assert_eq!(replies.len(), 9);
 
         let initialized = &replies["1"]["result"];
         assert_eq!(initialized["protocolVersion"], "2025-03-26");
@@ -283,6 +285,7 @@ mod tests {
         assert_eq!(replies["6"]["result"]["isError"], true);
         assert_eq!(text(&replies["6"]), "Unknown tool delete_everything");
         assert!(text(&replies["7"]).starts_with("Invalid arguments: missing field `code`"));
+        assert_eq!(text(&replies["8"]), "Opening Lobby in Studio. Connect from its Hangar button.");
         assert_eq!(replies["null"]["error"]["code"], -32700);
 
         let calls = fake.calls.lock().unwrap().clone();
@@ -294,7 +297,7 @@ mod tests {
         assert_eq!(calls.last().unwrap(), &json!(["end", 1, {"reason": "disconnected", "summary": null}]));
         let mut ops = fake.ops();
         ops.sort();
-        assert_eq!(ops, ["approval", "claim_task", "end", "register", "request", "skill"]);
+        assert_eq!(ops, ["approval", "claim_task", "end", "open_place", "register", "request", "skill"]);
     }
 
     #[test]

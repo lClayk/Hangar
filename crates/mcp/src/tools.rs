@@ -7,9 +7,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use hangar_control::{
-    ActionReply, ActionRequest, Call, ClaimTask, EndReason, GetSkill, HostKind, LaneCall, ListPlaces, ListSkills,
-    DivergenceKind, ListTasks, LuauContext, OpenStudio, Playtest, PlaytestStatus, Render, RunLuau, StartTask, StudioTool, SyncCall,
-    SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
+    ActionReply, ActionRequest, Call, ClaimTask, DivergenceKind, EndReason, GetSkill, HostKind, LaneCall, ListPlaces,
+    ListSkills, ListTasks, LuauContext, OpenPlace, OpenStudio, Playtest, PlaytestStatus, Render, RunLuau, StartTask,
+    StudioTool, SyncCall, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -75,8 +75,11 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "places",
                 "description": "The game's places: live and test place IDs, project folder, sync mode and state, \
-                    lanes in use.",
-                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+                    lanes in use. open opens a place in a Studio the user sees, as Open in Studio in Hangar does; \
+                    for your own work, use lane open.",
+                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                    "action": {"type": "string", "enum": ["list", "open"], "description": "Omit to list"},
+                    "place": {"type": "string", "description": "For open"}}},
             }),
         ),
         (
@@ -372,6 +375,19 @@ struct TaskArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
+enum PlacesAction {
+    List,
+    Open,
+}
+
+#[derive(Deserialize)]
+struct PlacesArgs {
+    action: Option<PlacesAction>,
+    place: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Outcome {
     Done,
     Failed,
@@ -457,7 +473,11 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             TaskAction::Claim => reply(session, &parse::<ClaimTask>(args)?),
             TaskAction::Start => reply(session, &parse::<StartTask>(args)?),
         },
-        "places" => reply(session, &ListPlaces),
+        "places" => match parse::<PlacesArgs>(args)? {
+            PlacesArgs { action: Some(PlacesAction::Open), place: Some(place) } => session.call(&OpenPlace { place }),
+            PlacesArgs { action: Some(PlacesAction::Open), place: None } => Err("open needs place".into()),
+            _ => reply(session, &ListPlaces),
+        },
         "lane" => reply(session, &parse::<LaneCall>(args)?),
         "run_luau" => studio::luau(session, session.call(&parse::<RunLuau>(args)?)?),
         "tree" => Ok(studio::tree(cwd, &read(StudioTool::Tree)?)),

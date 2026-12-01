@@ -673,10 +673,7 @@ impl Hangar {
         let workspace = self.workspace();
         let Some(place) = workspace.places.get(index) else { return };
         let connect = place.sync.state != SyncState::Off && workspace.published(place).is_some();
-        let toast = match connect {
-            true => format!("Opening {} in Studio. Connect from its Hangar button.", place.name),
-            false => format!("Opening {} in Studio", place.name),
-        };
+        let toast = crate::hub::Hub::opening(&place.name, connect);
         let place = place.name.clone();
         self.set_studio(place, 0, Studio::Shown, cx);
         self.toast(toast, cx);
