@@ -250,8 +250,9 @@ Hangar MCP's `check` (`crates/mcp/src/check.rs`) runs the luau-lsp that Rokit or
 (`luau-lsp analyze --formatter=plain`) in the session's own process, in the target's folder, with its
 live `sourcemap.json` (or one built into `<data>/luau-lsp/`), Roblox's definitions (luau-lsp's
 `globalTypes.d.luau`, fetched weekly with curl into `<data>/luau-lsp/`) and Wally packages ignored.
-Hangar never bundles luau-lsp, and the tool is only listed when one is found. Diagnostics come back
-as `file:line:column kind: message`, 200 at most.
+Hangar never bundles luau-lsp, and the tool is only listed when one runs in the session's folder
+(Rokit's shim runs there only when a rokit.toml it sees names a version). Diagnostics come back as
+`file:line:column kind: message`, 200 at most.
 
 ### Render
 

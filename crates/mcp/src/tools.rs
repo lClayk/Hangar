@@ -692,11 +692,11 @@ fn settled(reply: ActionReply) -> Result<String, String> {
     }
 }
 
-/// Whether to list the check tool: luau-lsp is there, and a project to check (without a host that
-/// syncs, one in the working directory).
+/// Whether to list the check tool: a project to check (without a host that syncs, one in the
+/// working directory), and a luau-lsp that runs there.
 pub fn can_check(session: &Session) -> bool {
     let project = session.host() != HostKind::Studio || hangar_server::project_file(session.cwd()).is_ok();
-    project && check::luau_lsp().is_some()
+    project && check::runs_in(session.cwd())
 }
 
 #[cfg(test)]

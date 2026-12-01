@@ -1,6 +1,6 @@
 //! Type checks: `luau-lsp analyze` on a project folder with its sourcemap. Hangar never bundles
 //! luau-lsp; it runs the one Rokit or PATH has (Rokit's shim picks the version the game's
-//! rokit.toml names), and the check tool is only offered where one is found. Roblox's API types
+//! rokit.toml names), and the check tool is only offered where it runs. Roblox's API types
 //! come from luau-lsp's own definitions file, downloaded into the data folder and refreshed weekly.
 
 use std::path::{Path, PathBuf};
@@ -31,6 +31,30 @@ pub struct Checked {
 /// The luau-lsp to run, if there is one.
 pub fn luau_lsp() -> Option<PathBuf> {
     hangar_core::find_tool("luau-lsp")
+}
+
+/// Whether the luau-lsp found runs in `folder`. Rokit's shim exists whether or not the game uses
+/// luau-lsp, and answers only where a rokit.toml it can see names a version, so `--version` there
+/// is the probe (about 80 ms). One still running after 2 s, such as Rokit fetching it, counts.
+pub fn runs_in(folder: &Path) -> bool {
+    let Some(exe) = luau_lsp() else { return false };
+    let spawned = Command::new(exe)
+        .arg("--version")
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = spawned else { return false };
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(2) {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 /// Check `files` (relative to `folder`; none checks all of it but Wally packages) in the project
