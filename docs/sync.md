@@ -422,7 +422,7 @@ Calls: `POST http://127.0.0.1:<port>/call` with `Authorization: Bearer <token>` 
 | `render` | `{ "instance", "width" }` | `{ path, width, height }` |
 
 The app answers these for the session's lane and everything else it offers; `hangar-sync serve`
-answers them for its one project (`Attach`) and refuses the app's other calls (tasks, Open Cloud,
+answers them for its one project (`Attach`) and refuses the app's other calls (the task, Open Cloud,
 lanes, skills) with 404 "This host does not offer ...". Rust callers use `Client::call` with
 the typed calls (`RunLuau`, `SyncCall::Barrier`, ...).
 

@@ -1,6 +1,6 @@
-//! The agent page: the task as a document (goal, summary, what it changed in Studio, timeline)
-//! beside a 300px panel of its properties, session allowances, actions and Studio's Output; and the
-//! read-only diff sheet its changed files open.
+//! The agent page: a session's task, or the session until it names one, as a document (goal,
+//! summary, what it changed in Studio, timeline) beside a 300px panel of its properties, session
+//! allowances and Studio's Output; and the read-only diff sheet its changed files open.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -10,13 +10,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::changes::{shown_value, summary as change_summary};
 use hangar_core::{
-    Agent, AgentId, ApprovalState, ChangeOp, Command, EventKind, Level, Status, Studio, StudioChange, SyncState, ago,
+    Agent, AgentId, ApprovalState, ChangeOp, Command, EventKind, Level, Studio, StudioChange, SyncState, ago,
 };
 
 use crate::forms::Confirm;
 use crate::ipc::ToHost;
 use crate::menu::MenuKind;
-use crate::overview::{approval_card, entries, event_row, finished, line_of, link, place_label, plain, rich};
+use crate::overview::{approval_card, entries, event_row, line_of, link, place_label, plain, rich};
 use crate::pages::top_bar;
 use crate::theme::rgb;
 use crate::theme::*;
@@ -435,8 +435,8 @@ pub fn prop_row(label: &'static str, value: impl IntoElement) -> Div {
     )
 }
 
-/// The side panel: properties, what the user allowed for the session, the task's actions, Studio's
-/// Output, and what ends or removes it at the bottom.
+/// The side panel: properties, what the user allowed for the session, Studio's Output, and what
+/// ends or removes it at the bottom.
 fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     let workspace = view.workspace();
     let agent = &workspace.agents[index];
@@ -463,20 +463,18 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
             "Status",
             div().flex().items_center().gap(px(6.)).child(view.glyph(index, status, 14.)).child(status_label(status)),
         ))
-        .child(prop_row(
-            "Agent",
-            if agent.client.is_empty() {
-                meta("Not claimed yet").text_color(rgb(c().faint))
-            } else {
-                div().child(agent.client.clone())
-            },
-        ))
+        .child(prop_row("Agent", div().min_w_0().truncate().child(agent.client.clone())))
         .child(prop_row(
             "Place",
-            link("agent-place", place_label(agent))
-                .text_color(rgb(c().text))
-                .truncate()
-                .on_click(cx.listener(|this, _, _, cx| this.go(Page::Places, cx))),
+            // A session has no place until it opens a lane.
+            match agent.place.is_empty() {
+                true => meta("None yet").text_color(rgb(c().faint)).into_any_element(),
+                false => link("agent-place", place_label(agent))
+                    .text_color(rgb(c().text))
+                    .truncate()
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::Places, cx)))
+                    .into_any_element(),
+            },
         ));
     if let Some((sync, mode)) = sync {
         let label = if sync.state == SyncState::Off { "Sync off".to_string() } else { sync_label(&sync, &mode) };
@@ -492,34 +490,27 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         ));
     }
     let (studio, lane, place_name) = (agent.studio, agent.lane, agent.place.clone());
-    // A task no agent has claimed has no Studio yet.
-    props = props.when(status != Status::Queued, |props| {
-        props.child(prop_row(
-            "Studio",
-            div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .child(div().flex_1().child(match studio {
-                    Studio::Closed => "Closed",
-                    Studio::Hidden => "Hidden",
-                    Studio::Shown => "Shown",
-                }))
-                // Only a working lane has a Studio of its own to show.
-                .when(live && lane > 0, |d| {
-                    d.child(
-                        button_sm(
-                            "toggle-studio",
-                            if studio == Studio::Shown { "Hide" } else { "Show" },
-                            Tone::Secondary,
-                        )
+    props = props.child(prop_row(
+        "Studio",
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .child(div().flex_1().child(match studio {
+                Studio::Closed => "Closed",
+                Studio::Hidden => "Hidden",
+                Studio::Shown => "Shown",
+            }))
+            // Only a working lane has a Studio of its own to show.
+            .when(live && lane > 0, |d| {
+                d.child(
+                    button_sm("toggle-studio", if studio == Studio::Shown { "Hide" } else { "Show" }, Tone::Secondary)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_studio(place_name.clone(), lane, studio.toggled(), cx)
                         })),
-                    )
-                }),
-        ))
-    });
+                )
+            }),
+    ));
     let skills = agent.skills.iter().enumerate().map(|(i, name)| {
         let found = workspace.skills.iter().position(|s| &s.name == name);
         let label = if i + 1 < agent.skills.len() { format!("{name},") } else { name.clone() };
@@ -575,39 +566,6 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
             }))
     });
 
-    let actions = match status {
-        Status::Queued => {
-            // What to tell an agent so it takes this task.
-            let prompt = format!("Claim Hangar task {}", agent.id.0);
-            Some(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .mt(px(16.))
-                    .child(
-                        button("copy-prompt", "Copy prompt", Tone::Secondary, Some("copy"))
-                            .tooltip(tip("Copy a line that hands this task to an agent"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));
-                                this.toast("Prompt copied", cx);
-                            })),
-                    )
-                    .child(button("edit-task", "Edit task", Tone::Secondary, Some("pencil")).on_click(
-                        cx.listener(move |this, _, window, cx| this.open_task_from(index, true, window, cx)),
-                    )),
-            )
-        }
-        status if finished(status) => Some(
-            div().flex().mt(px(16.)).child(
-                button("run-again", "Run again", Tone::Secondary, Some("play"))
-                    .tooltip(tip("A new task with the same goal"))
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_task_from(index, false, window, cx))),
-            ),
-        ),
-        _ => None,
-    };
-
     let output = (!agent.output.is_empty()).then(|| output(view, agent, cx));
     let open = output.is_some() && view.output_open;
     let end = if live {
@@ -615,13 +573,8 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
             .tooltip(tip("Revoke its tools and close its Studio"))
             .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::EndSession(index), window, cx)))
     } else {
-        button(
-            "remove-task",
-            if status == Status::Queued { "Remove task" } else { "Remove" },
-            Tone::Danger,
-            Some("trash"),
-        )
-        .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemoveAgent(index), window, cx)))
+        button("remove-agent", "Remove", Tone::Danger, Some("trash"))
+            .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemoveAgent(index), window, cx)))
     };
     div()
         .w(px(300.))
@@ -637,7 +590,6 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         .pb(px(16.))
         .child(props)
         .children(allows)
-        .children(actions)
         .children(output)
         .when(!open, |d| d.child(div().flex_1()))
         .child(div().flex().mt(px(12.)).pt(px(16.)).border_t_1().border_color(rgb(c().divider)).child(end))

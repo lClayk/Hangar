@@ -7,7 +7,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
-use hangar_control::{ClientInfo, EndReason, HostKind};
+use hangar_control::{ClientInfo, HostKind};
 use serde_json::{Map, Value, json};
 
 use crate::session::Session;
@@ -34,17 +34,15 @@ edits on a synced script go to its file. Read a file again before you edit it af
 the files disagree (sync status lists them with their keys), Studio's edits are held until resolved; sync resolve settles them.";
 
 /// For the Hangar app.
-const APP: &str = "Hangar runs this Roblox game for the user: its places, Studio, Open Cloud access and \
-skills. You work on one task in one lane while the user watches and approves in Hangar.
-- First take a task: claim one the user queued (task action=claim), or start your own (task action=start).
+const APP: &str = "Hangar runs this Roblox game for the user (places, Studio, Open Cloud, skills) and shows \
+them what you do here.
+- When you start something, you may name it with task title; at the end, task outcome with a summary.
 - lane open gives you your lane of a place: its folder in your working copy, synced into a Studio of its own, \
 where the Studio tools work. sync status shows what synced and which files failed to load; check type checks them.
 - places open opens a place in a Studio the user sees, when they ask to see it.
 - cloud reaches the game's live or test experience. Its rules may make an action wait for the user; while it \
 says waiting, call wait with its approval. Hangar holds the keys; never ask for one.
-- skill reads a skill by name. Read the ones that fit your task first. A skill imported from GitHub names its \
-source and says when a newer version is there; only the user updates skills, in Hangar.
-- end when the task is done or you cannot finish it.";
+- skill reads a skill by name; read the ones that fit your work. Only the user updates skills, in Hangar.";
 
 /// Reads requests until `input` closes, then ends the session. Tool calls run on their own threads
 /// so pings and quick calls stay responsive while one waits on the user or Studio; those still
@@ -88,7 +86,7 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session) 
             }
         }
     });
-    let _ = session.end(EndReason::Disconnected, None);
+    let _ = session.end();
 }
 
 /// Response for one JSON-RPC request, or None for notifications.
@@ -127,8 +125,8 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
-/// The guide for the session's host, then what it gave at registration: the game, queued tasks and
-/// the skills index; or why no host could be reached.
+/// The guide for the session's host, then what it gave at registration: the game and the skills
+/// index; or why no host could be reached.
 fn instructions(session: &Session) -> String {
     let Some(registered) = session.registered() else {
         let error = session.error().unwrap_or_default();
@@ -148,12 +146,6 @@ fn instructions(session: &Session) -> String {
         return text;
     }
     let _ = write!(text, "\n\nGame: {}.", registered.workspace);
-    if !registered.tasks.is_empty() {
-        text.push_str("\nQueued tasks:");
-        for task in &registered.tasks {
-            let _ = write!(text, "\n- {}: {}. {}", task.id.0, task.title, task.goal);
-        }
-    }
     if !registered.skills.is_empty() {
         text.push_str("\nSkills:");
         for skill in &registered.skills {
@@ -255,7 +247,7 @@ mod tests {
                 initialize(),
                 json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
                 json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-                call(3, "task", json!({"action": "claim", "task": 3})),
+                call(3, "task", json!({"title": "Fix the shop"})),
                 call(4, "cloud", write),
                 call(5, "skill", json!({"name": "style"})),
                 call(6, "delete_everything", json!({})),
@@ -270,16 +262,16 @@ mod tests {
         assert_eq!(initialized["protocolVersion"], "2025-03-26");
         assert_eq!(initialized["capabilities"]["tools"]["listChanged"], true);
         let instructions = initialized["instructions"].as_str().unwrap();
-        assert!(instructions.contains("Game: MyGame.\nQueued tasks:\n- 3: Fix the shop. Prices show"));
+        assert!(instructions.contains("Game: MyGame.\nSkills:"));
         assert!(instructions.contains("- style: How code is written here"));
 
         let listed = names(&replies["2"]);
         let studio = ["run_luau", "tree", "search", "inspect", "instance", "script", "selection", "render"];
         assert_eq!(listed[..3], ["task", "places", "lane"]);
         assert_eq!(listed[3..11], studio);
-        assert!(listed.ends_with(&["cloud", "wait", "skill", "end"]));
+        assert!(listed.ends_with(&["cloud", "wait", "skill"]));
 
-        assert!(text(&replies["3"]).contains(r#""title":"Fix the shop""#));
+        assert_eq!(text(&replies["3"]), "Task: Fix the shop");
         assert_eq!(text(&replies["4"]), r#""saved""#); // asked, then waited on within the same call
         assert_eq!(text(&replies["5"]), "Use tabs.");
         assert_eq!(replies["6"]["result"]["isError"], true);
@@ -294,10 +286,10 @@ mod tests {
             json!(["register", null, {"client": {"name": "codex", "version": "0.9"},
             "cwd": "C:/MyGame", "pid": std::process::id()}])
         );
-        assert_eq!(calls.last().unwrap(), &json!(["end", 1, {"reason": "disconnected", "summary": null}]));
+        assert_eq!(calls.last().unwrap(), &json!(["end", 1, null]));
         let mut ops = fake.ops();
         ops.sort();
-        assert_eq!(ops, ["approval", "claim_task", "end", "open_place", "register", "request", "skill"]);
+        assert_eq!(ops, ["approval", "end", "open_place", "register", "request", "skill", "task"]);
     }
 
     #[test]
@@ -313,7 +305,7 @@ mod tests {
             &[
                 initialize(),
                 json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-                call(3, "task", json!({"action": "list"})),
+                call(3, "task", json!({"title": "Fix the shop"})),
                 call(4, "tree", json!({"path": "Workspace"})),
                 call(
                     5,
@@ -332,7 +324,7 @@ mod tests {
         assert!(replies["1"]["result"]["instructions"].as_str().unwrap().starts_with("hangar-sync serves MyGame"));
         let listed = names(&replies["2"]);
         assert!(listed.contains(&"sync") && listed.contains(&"studio_output"));
-        assert!(!listed.iter().any(|name| ["task", "lane", "cloud", "end"].contains(name)));
+        assert!(!listed.iter().any(|name| ["task", "lane", "cloud"].contains(name)));
         assert_eq!(text(&replies["3"]), "Unknown tool task");
         assert_eq!(
             text(&replies["4"]),

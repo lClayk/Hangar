@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{AgentId, Command, Env, Key, PlaceIds, Secret, SyncMode, after_removal, discover, skills};
+use hangar_core::{Command, Env, Key, PlaceIds, Secret, SyncMode, after_removal, discover, skills};
 
 use crate::agent::{DiffSheet, FileDiff, diff_sheet};
 use crate::hub::KeyCheck;
@@ -32,7 +32,6 @@ pub enum Overlay {
     Key(KeyForm),
     Workspace(WorkspaceForm),
     Place(PlaceForm),
-    Task(TaskForm),
     Rename {
         agent: usize,
         title: Entity<InputState>,
@@ -171,16 +170,6 @@ pub struct PlaceForm {
 const MODES: [SyncMode; 5] =
     [SyncMode::Hangar, SyncMode::Rojo, SyncMode::Argon, SyncMode::Custom { command: String::new() }, SyncMode::None];
 
-/// A new agent task: it waits, queued, until an agent connects and takes it. Whichever MCP client
-/// claims it is its client. With `edit`, it changes that queued task instead.
-pub struct TaskForm {
-    edit: Option<AgentId>,
-    title: Entity<InputState>,
-    goal: Entity<TextareaState>,
-    /// Index into the workspace's places.
-    place: usize,
-}
-
 /// A destructive action waiting for the user to confirm it.
 #[derive(Clone, Copy)]
 pub enum Confirm {
@@ -219,7 +208,6 @@ impl Palette {
 enum Target {
     Page(Page),
     Workspace(usize),
-    NewTask,
     AddKey,
     AddPlace,
     NewGame,
@@ -468,29 +456,6 @@ impl Hangar {
         self.show(Overlay::Place(form), Some(focus), window, cx);
     }
 
-    pub fn open_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let goal = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder("What should the agent do, and how will it know it's done?")
-        });
-        let form = TaskForm { edit: None, title: input("Fix the shop purchase", "", window, cx), goal, place: 0 };
-        let focus = form.title.focus_handle(cx);
-        self.show(Overlay::Task(form), Some(focus), window, cx);
-    }
-
-    /// The task form filled from agent `index`: to edit it while queued (`edit`), or to run its
-    /// task again as a new one.
-    pub fn open_task_from(&mut self, index: usize, edit: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let workspace = self.workspace();
-        let Some(agent) = workspace.agents.get(index) else { return };
-        let (title, goal, id) = (agent.title.clone(), agent.goal.clone(), agent.id);
-        let place = workspace.places.iter().position(|p| p.name == agent.place).unwrap_or(0);
-        let goal = cx.new(|cx| TextareaState::new(window, cx).default_value(goal));
-        let title = input("Fix the shop purchase", title, window, cx);
-        let form = TaskForm { edit: edit.then_some(id), title, goal, place };
-        let focus = form.title.focus_handle(cx);
-        self.show(Overlay::Task(form), Some(focus), window, cx);
-    }
-
     /// Opens the diff sheet on file `selected` of `files`, which agent `index` changed.
     pub fn open_diff(
         &mut self,
@@ -601,7 +566,6 @@ impl Hangar {
             Some(Overlay::Place(form)) => {
                 [&form.name, &form.live, &form.test, &form.command].into_iter().map(|f| f.focus_handle(cx)).collect()
             }
-            Some(Overlay::Task(form)) => vec![form.title.focus_handle(cx), form.goal.focus_handle(cx)],
             Some(Overlay::Import(form)) => vec![form.name.focus_handle(cx)],
             Some(Overlay::Rename { title, .. }) => vec![title.focus_handle(cx)],
             Some(Overlay::Github(form)) => vec![form.url.focus_handle(cx)],
@@ -617,16 +581,6 @@ impl Hangar {
             | None => Vec::new(),
         };
         focused != self.focus && !fields.contains(&focused)
-    }
-
-    /// Whether the open dialog has a field that takes Enter as a new line.
-    fn takes_lines(&self) -> bool {
-        matches!(&self.overlay, Some(Overlay::Task(_)))
-    }
-
-    /// Whether the focused field takes Enter as a new line.
-    pub fn typing_lines(&self, window: &Window, cx: &App) -> bool {
-        matches!(&self.overlay, Some(Overlay::Task(form)) if form.goal.focus_handle(cx).is_focused(window))
     }
 
     /// Submits the open overlay: it closes once its change is made, or stays open with the problem.
@@ -731,29 +685,6 @@ impl Hangar {
                     }
                     None => self.run(Command::AddPlace { workspace, name, ids, folder, mode }),
                 }
-                Ok(())
-            }
-            Overlay::Task(form) => {
-                let title = text(&form.title, cx);
-                if title.is_empty() {
-                    return Err((Field::Title, "Give the task a title."));
-                }
-                let goal = form.goal.read(cx).value().trim().to_string();
-                let workspace = self.workspace();
-                let Some(place) = workspace.places.get(form.place) else {
-                    return Err((Field::Form, "Add a place to this game first."));
-                };
-                let skills = workspace.skill_names();
-                let place = place.name.clone();
-                if let Some(agent) = form.edit {
-                    self.run(Command::EditTask { workspace: self.workspace_id(), agent, title, goal, place, skills });
-                    self.toast("Task saved", cx);
-                    return Ok(());
-                }
-                self.run(Command::QueueTask { workspace: self.workspace_id(), title, goal, place, skills });
-                let index = self.workspace().agents.len() - 1;
-                self.go(Page::Agent(index), cx);
-                self.mark_fresh(index, 0);
                 Ok(())
             }
             Overlay::Rename { agent, title } => {
@@ -933,7 +864,6 @@ impl Hangar {
         match target {
             Target::Page(page) => self.go(page, cx),
             Target::Workspace(index) => self.switch_workspace(index, cx),
-            Target::NewTask => self.open_task(window, cx),
             Target::AddKey => self.open_key(None, window, cx),
             Target::AddPlace => self.open_place(None, window, cx),
             Target::NewGame => self.open_workspace(None, window, cx),
@@ -956,7 +886,6 @@ impl Hangar {
             ("Skills", "book", Page::Skills),
         ];
         let actions = [
-            ("New task", "compose", Target::NewTask),
             ("Add key", "key", Target::AddKey),
             ("Add place", "cube", Target::AddPlace),
             ("New game", "plus", Target::NewGame),
@@ -1241,9 +1170,7 @@ impl Hangar {
             )
             .child(match d.submit {
                 Some((label, tone)) => {
-                    // Enter submits, except in a field that takes lines, where Ctrl Enter does.
-                    let keys = if self.takes_lines() { "Ctrl ↵" } else { "↵" };
-                    tab_stop(with_keys(button("dialog-submit", label, tone, None), keys, tone == Tone::Primary))
+                    tab_stop(with_keys(button("dialog-submit", label, tone, None), "↵", tone == Tone::Primary))
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                         .into_any_element()
                 }
@@ -1337,23 +1264,6 @@ impl Hangar {
                     "A Roblox place synced from a project folder.".into()
                 };
                 let dialog = Dialog::new(title, submit).describe(description).body(self.place_body(form, cx));
-                self.dialog(Dialog { aside, ..dialog }, cx)
-            }
-            Overlay::Task(form) => {
-                let editing = form.edit.is_some();
-                let aside =
-                    form.edit.and_then(|id| self.workspace().agents.iter().position(|a| a.id == id)).map(|index| {
-                        button("dialog-remove", "Remove task", Tone::Danger, Some("trash")).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.confirm(Confirm::RemoveAgent(index), window, cx)
-                            }),
-                        )
-                    });
-                let (title, submit) = if editing { ("Edit task", "Save") } else { ("New task", "Create task") };
-                let dialog = Dialog::new(title, submit)
-                    .describe("It waits in the queue until an agent connects and claims it.")
-                    .width(LARGE)
-                    .body(self.task_body(form, cx));
                 self.dialog(Dialog { aside, ..dialog }, cx)
             }
             Overlay::Rename { title, .. } => {
@@ -1498,39 +1408,6 @@ impl Hangar {
                     self.note(Field::Command, Some("{project} and {port} are filled in")),
                 ))
             })
-    }
-
-    fn task_body(&self, form: &TaskForm, cx: &mut Context<Self>) -> Div {
-        let workspace = self.workspace();
-        let current = form.place;
-        let places = segmented(
-            "task-place",
-            workspace.places.iter().enumerate().map(|(index, place)| {
-                tab_stop(segment(eid("task-place", index), place.name.clone(), current == index)).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.slide_from("task-place", Some(current));
-                        if let Some(Overlay::Task(form)) = &mut this.overlay {
-                            form.place = index;
-                            cx.notify();
-                        }
-                    },
-                ))
-            }),
-            Some(current),
-            self.slid("task-place"),
-        );
-        let place = if workspace.places.is_empty() {
-            meta("No places yet").h(px(28.)).flex().items_center().into_any_element()
-        } else {
-            div().flex().child(places).into_any_element()
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(form_field("Title", field(&form.title), self.note(Field::Title, None)))
-            .child(form_field("Goal", text_area(&form.goal, px(120.)).line_height(px(20.)), Note::Empty))
-            .child(form_field("Place", place, Note::Empty))
     }
 
     fn confirm_text(&self, confirm: Confirm) -> (&'static str, String, &'static str) {

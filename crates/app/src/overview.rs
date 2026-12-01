@@ -70,11 +70,9 @@ fn changed_files(count: usize) -> String {
 /// page; this is their one-line form for summaries and Activity.
 pub fn line_of(agent: &Agent, event: &Event) -> Line {
     let p = c();
-    let place = place_label(agent);
     let client = if agent.client.is_empty() { "An agent" } else { agent.client.as_str() };
     match &event.kind {
-        EventKind::Queued => line("compose", p.muted, &[("You created this task in ", false), (&place, true)]),
-        EventKind::Started => line("bot", p.muted, &[(client, true), (" took the task", false)]),
+        EventKind::Started => line("bot", p.muted, &[(client, true), (" started", false)]),
         EventKind::ReadData { store, env } => {
             let env = env.label().to_lowercase();
             line("database", p.muted, &[("Read DataStore ", false), (store, true), (" on ", false), (&env, true)])
@@ -197,9 +195,7 @@ pub fn line_of(agent: &Agent, event: &Event) -> Line {
             match finish {
                 Finish::Done => line("status-check", p.violet, &[("Finished", true), (&summary, false)]),
                 Finish::Failed => line("status-x", p.red, &[("Failed", true), (&summary, false)]),
-                Finish::Disconnected => {
-                    line("stop", p.muted, &[(client, true), (" disconnected without ending", false)])
-                }
+                Finish::Disconnected => line("stop", p.muted, &[(client, true), (" disconnected", false)]),
             }
         }
     }
@@ -236,7 +232,7 @@ impl Kind {
             EventKind::Cloud { .. } | EventKind::ReadData { .. } => Some(Kind::Cloud),
             EventKind::Playtest { .. } => Some(Kind::Playtests),
             EventKind::StudioTool { .. } | EventKind::RanLuau { .. } | EventKind::Lane { .. } => Some(Kind::Studio),
-            EventKind::Queued | EventKind::Started | EventKind::Ended | EventKind::Finished { .. } => None,
+            EventKind::Started | EventKind::Ended | EventKind::Finished { .. } => None,
         }
     }
 }
@@ -266,21 +262,20 @@ fn rank(status: Status) -> u8 {
     match status {
         Status::Waiting => 0,
         Status::Running => 1,
-        Status::Queued => 2,
-        Status::Done | Status::Failed | Status::Ended => 3,
+        Status::Done | Status::Failed | Status::Ended => 2,
     }
 }
 
 pub fn finished(status: Status) -> bool {
-    rank(status) == 3
+    rank(status) == 2
 }
 
-/// The agents' indexes as Overview and the sidebar list them: Waiting, Running, Queued, then
-/// finished, each group newest task first. Activity never reorders a group, so a working agent's
+/// The agents' indexes as Overview and the sidebar list them: Waiting, Running, then finished,
+/// each group newest first. Activity never reorders a group, so a working agent's
 /// row stays put under the pointer; only a status change moves it.
 pub fn by_attention(agents: &[Agent]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..agents.len()).collect();
-    // Agents are kept in the order their tasks were made.
+    // Agents are kept in the order they started.
     order.sort_by(|&a, &b| rank(agents[a].status()).cmp(&rank(agents[b].status())).then(b.cmp(&a)));
     order
 }

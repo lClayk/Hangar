@@ -11,15 +11,15 @@
 //!
 //! A host that goes away is looked for again on the next call (unless it was the app, which the
 //! user restarts), and a host that no longer knows the session (it restarted) gets a new
-//! registration. The session ends with the end tool or when stdin closes.
+//! registration. The session ends when stdin closes.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hangar_control::{
-    Call, Client, ClientError, ClientInfo, ControlError, ControlServer, EndReason, EndSession, HostKind, Register,
-    Registered, SessionId,
+    Call, Client, ClientError, ClientInfo, ControlError, ControlServer, EndSession, HostKind, Register, Registered,
+    SessionId,
 };
 use hangar_server::{Attach, Connection, Event, Host, OutputBatch, Poll, Route, Server, TargetId};
 
@@ -207,7 +207,7 @@ impl Session {
 
     /// Ends the session once. The app hears of it; other hosts keep nothing per session. A bridge
     /// this process hosts closes with it.
-    pub fn end(&self, reason: EndReason, summary: Option<String>) -> Result<(), String> {
+    pub fn end(&self) -> Result<(), String> {
         let mut state = self.state();
         let Phase::Live(live) = std::mem::replace(&mut state.phase, Phase::Ended) else {
             return Ok(());
@@ -215,8 +215,7 @@ impl Session {
         if live.registered.host != HostKind::App {
             return Ok(());
         }
-        let call = EndSession { reason, summary };
-        live.client.call(Some(live.registered.session), &call).map_err(|error| error.to_string())
+        live.client.call(Some(live.registered.session), &EndSession).map_err(|error| error.to_string())
     }
 }
 

@@ -1,4 +1,4 @@
-//! A scripted [`Handler`] for tests: workspace MyGame, one queued task, and every call recorded.
+//! A scripted [`Handler`] for tests: workspace MyGame, and every call recorded.
 
 use std::sync::Mutex;
 
@@ -47,24 +47,10 @@ fn skill() -> SkillSummary {
     SkillSummary { name: "style".into(), summary: "How code is written here".into() }
 }
 
-fn queued() -> QueuedTask {
-    QueuedTask { id: TaskId(3), title: "Fix the shop".into(), goal: "Prices show".into(), place: None }
-}
-
-fn task(id: TaskId, title: String, goal: String) -> Task {
-    Task { id, title, goal, place: None, skills: vec![skill()] }
-}
-
 impl Handler for Fake {
     fn register(&self, call: Register) -> Result<Registered, ControlError> {
         self.record("register", None, &call);
-        Ok(Registered {
-            session: SessionId(1),
-            workspace: "MyGame".into(),
-            tasks: vec![queued()],
-            skills: vec![skill()],
-            host: self.host,
-        })
+        Ok(Registered { session: SessionId(1), workspace: "MyGame".into(), skills: vec![skill()], host: self.host })
     }
 
     fn approval(&self, session: SessionId, approval: ApprovalId) -> Result<ActionReply, ControlError> {
@@ -72,23 +58,13 @@ impl Handler for Fake {
         Ok(self.decided.lock().unwrap().clone().unwrap_or(ActionReply::Pending { approval }))
     }
 
-    fn tasks(&self, session: SessionId, call: ListTasks) -> Result<Vec<QueuedTask>, ControlError> {
-        self.record("tasks", Some(session), call);
-        Ok(vec![queued()])
-    }
-
-    fn claim_task(&self, session: SessionId, call: ClaimTask) -> Result<Task, ControlError> {
-        self.record("claim_task", Some(session), &call);
-        let queued = queued();
-        match call.task == queued.id {
-            true => Ok(task(queued.id, queued.title, queued.goal)),
-            false => Err(ControlError::new("No such task", 404)),
-        }
-    }
-
-    fn start_task(&self, session: SessionId, call: StartTask) -> Result<Task, ControlError> {
-        self.record("start_task", Some(session), &call);
-        Ok(task(TaskId(4), call.title, call.goal))
+    fn task(&self, session: SessionId, call: SetTask) -> Result<String, ControlError> {
+        self.record("task", Some(session), &call);
+        Ok(match (call.title, call.outcome) {
+            (_, Some(outcome)) => format!("Marked {outcome:?}"),
+            (Some(title), None) => format!("Task: {title}"),
+            (None, None) => return Err(ControlError::bad("Pass title or outcome")),
+        })
     }
 
     fn request(&self, session: SessionId, call: ActionRequest) -> Result<ActionReply, ControlError> {

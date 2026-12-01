@@ -10,8 +10,8 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Account, Action, Agent, AgentId, Decision, Env, Keep, Key, Phase, Place, PlaceFlag, PlaceIds, Rule, RulePreset,
-    Secret, Settings, Studio, SyncMode, Workspace, WorkspaceId,
+    Account, Action, Agent, AgentId, Decision, Env, Keep, Key, Place, PlaceFlag, PlaceIds, Rule, RulePreset, Secret,
+    Settings, Studio, SyncMode, Workspace, WorkspaceId,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -105,14 +105,6 @@ pub enum Command {
         place: usize,
         on: bool,
     },
-    /// A task for an agent to claim. Its client is whichever claims it.
-    QueueTask {
-        workspace: WorkspaceId,
-        title: String,
-        goal: String,
-        place: String,
-        skills: Vec<String>,
-    },
     RenameAgent {
         workspace: WorkspaceId,
         agent: AgentId,
@@ -140,15 +132,6 @@ pub enum Command {
         agent: AgentId,
         action: Action,
         env: Env,
-    },
-    /// Changes a task no agent has claimed yet; a claimed one stays as it is.
-    EditTask {
-        workspace: WorkspaceId,
-        agent: AgentId,
-        title: String,
-        goal: String,
-        place: String,
-        skills: Vec<String>,
     },
     /// Dismisses the host's notice. The host only.
     ClearNotice,
@@ -277,21 +260,6 @@ impl Command {
                 p.set_flag(*flag, *on);
                 Applied::Account
             }
-            Command::QueueTask { workspace: id, title, goal, place, skills } => {
-                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
-                let agent = AgentId(account.next_id());
-                let task = Agent::queued(
-                    agent,
-                    title.clone(),
-                    goal.clone(),
-                    place.clone(),
-                    String::new(),
-                    skills.clone(),
-                    now,
-                );
-                account.workspaces[index].agents.push(task);
-                Applied::Agent(*id, agent)
-            }
             Command::RenameAgent { workspace: id, agent, title } => with_agent(account, *id, *agent, |a| {
                 a.title = title.clone();
                 true
@@ -317,16 +285,6 @@ impl Command {
             }),
             Command::RevokeAllow { workspace: id, agent, action, env } => {
                 with_agent(account, *id, *agent, |a| a.revoke_allow(*action, *env))
-            }
-            Command::EditTask { workspace: id, agent, title, goal, place, skills } => {
-                with_agent(account, *id, *agent, |a| {
-                    let queued = a.phase == Phase::Queued;
-                    if queued {
-                        (a.title, a.goal, a.place, a.skills) =
-                            (title.clone(), goal.clone(), place.clone(), skills.clone());
-                    }
-                    queued
-                })
             }
             Command::Sync { .. }
             | Command::Resolve { .. }
@@ -364,7 +322,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{ApprovalState, EventKind, Status, demo};
+    use crate::{ApprovalState, EventKind, Phase, demo};
 
     fn account() -> (Account, SystemTime) {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
@@ -375,31 +333,10 @@ mod tests {
     fn commands_name_things_by_id_and_say_what_to_save() {
         let (mut account, now) = account();
         let first = account.workspaces[0].id;
-        let queue = Command::QueueTask {
-            workspace: first,
-            title: "Fix the door".into(),
-            goal: String::new(),
-            place: "Lobby".into(),
-            skills: vec![],
-        };
-        let Applied::Agent(_, task) = queue.apply(&mut account, now) else { panic!() };
-        let agents = &account.workspaces[0].agents;
-        assert_eq!((agents.last().unwrap().id, agents.last().unwrap().status()), (task, Status::Queued));
-
-        // Only a task no agent has claimed can be edited.
-        let edit = |agent| Command::EditTask {
-            workspace: first,
-            agent,
-            title: "Fix the shop door".into(),
-            goal: "It sticks".into(),
-            place: "Arena".into(),
-            skills: vec!["Data".into()],
-        };
-        assert_eq!(edit(task).apply(&mut account, now), Applied::Agent(first, task));
-        let edited = account.workspaces[0].agents.last().unwrap();
-        assert_eq!((edited.title.as_str(), edited.place.as_str()), ("Fix the shop door", "Arena"));
-        let running = account.workspaces[0].agents[0].id;
-        assert_eq!(edit(running).apply(&mut account, now), Applied::Nothing, "a claimed task stays as it is");
+        let agent = account.workspaces[0].agents[0].id;
+        let rename = Command::RenameAgent { workspace: first, agent, title: "Fix the shop door".into() };
+        assert_eq!(rename.apply(&mut account, now), Applied::Agent(first, agent));
+        assert_eq!(account.workspaces[0].agents[0].title, "Fix the shop door");
 
         // A removed workspace's agents go with it, and a command naming it does nothing after.
         let second = account.workspaces[1].id;

@@ -808,8 +808,9 @@ pub struct Skill {
     pub source: Option<skills::Source>,
 }
 
-/// An agent session: one MCP client working on one task in one lane. Saved as the header line of
-/// its jsonl file; its events follow, one per line.
+/// One entry on the agent list: a session's task, or the session itself until it names one (see
+/// `Hub` in the app). A session starts with one entry; each task it names after finishing one is a
+/// new entry. Saved as the header line of its jsonl file; its events follow, one per line.
 #[derive(Serialize, Deserialize)]
 pub struct Agent {
     pub id: AgentId,
@@ -827,8 +828,8 @@ pub struct Agent {
     /// Actions the user allowed for the rest of this session, per environment.
     #[serde(default)]
     pub session_allows: Vec<(Action, Env)>,
-    /// The folder its session worked in (its MCP client's working directory), from when it took
-    /// the task; the diff sheet reads its changes there.
+    /// The folder its session worked in (its MCP client's working directory); the diff sheet reads
+    /// its changes there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
     /// Studio's Output from the agent's lane, oldest first. Runtime only, never saved.
@@ -886,22 +887,20 @@ pub enum Level {
     Error,
 }
 
-/// Where the session is, apart from approvals, which make it Waiting (see `Agent::status`).
+/// Where the entry is, apart from approvals, which make it Waiting (see `Agent::status`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
-    /// The user made the task; no agent has connected to take it yet.
-    Queued,
     Running,
+    /// The agent finished its task (done or failed); its session may go on to another.
     Done,
     Failed,
-    /// The user ended it: its tools are revoked and its Studio and lane closed.
+    /// Its session ended unfinished: the user ended it, or its MCP client went away.
     Ended,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
-    Queued,
     Running,
     Waiting,
     Done,
@@ -920,8 +919,7 @@ pub struct Event {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
-    /// The user made the task.
-    Queued,
+    /// The session started, or started this task after finishing another.
     Started,
     ReadData {
         store: String,
@@ -974,7 +972,7 @@ pub enum EventKind {
     },
     /// The user ended the session.
     Ended,
-    /// The agent ended the session itself, or its MCP client went away.
+    /// The agent finished its task, or its MCP client went away.
     Finished {
         finish: Finish,
         #[serde(default)]
@@ -982,13 +980,13 @@ pub enum EventKind {
     },
 }
 
-/// How an agent's session ended without the user ending it.
+/// How an entry ended without the user ending it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Finish {
     Done,
     Failed,
-    /// The MCP client closed HangarMCP, or it died, without ending.
+    /// The MCP client closed HangarMCP, or it died, before the task finished.
     Disconnected,
 }
 
@@ -1037,13 +1035,12 @@ pub enum Outcome {
 }
 
 impl Agent {
-    /// A task the user made, waiting for an agent to connect and take it.
-    pub fn queued(
+    /// A running entry that starts now, for a session's client working in `cwd`.
+    pub fn start(
         id: AgentId,
-        title: String,
-        goal: String,
-        place: String,
         client: String,
+        title: String,
+        cwd: PathBuf,
         skills: Vec<String>,
         now: SystemTime,
     ) -> Agent {
@@ -1051,17 +1048,22 @@ impl Agent {
             id,
             client,
             title,
-            goal,
-            place,
+            goal: String::new(),
+            place: String::new(),
             lane: 0,
             studio: Studio::Closed,
             skills,
-            phase: Phase::Queued,
-            events: vec![Event { at: now, kind: EventKind::Queued }],
+            phase: Phase::Running,
+            events: vec![Event { at: now, kind: EventKind::Started }],
             session_allows: Vec::new(),
-            cwd: None,
+            cwd: Some(cwd),
             output: Vec::new(),
         }
+    }
+
+    /// Whether the entry recorded nothing but its start.
+    pub fn idle(&self) -> bool {
+        self.events.iter().all(|e| matches!(e.kind, EventKind::Started))
     }
 
     /// Whether an agent is working: running, or waiting on an approval.
@@ -1069,14 +1071,13 @@ impl Agent {
         self.phase == Phase::Running
     }
 
-    /// Only agents not working can be removed: queued, done, failed or ended.
+    /// Only agents not working can be removed: done, failed or ended.
     pub fn removable(&self) -> bool {
         !self.live()
     }
 
     pub fn status(&self) -> Status {
         match self.phase {
-            Phase::Queued => Status::Queued,
             Phase::Running if self.pending().next().is_some() => Status::Waiting,
             Phase::Running => Status::Running,
             Phase::Done => Status::Done,
@@ -1126,8 +1127,9 @@ impl Agent {
         self.close(Phase::Ended, EventKind::Ended, now);
     }
 
-    /// The agent ends the session, or its MCP client went away: done, failed, or ended for a
-    /// disconnect. Anything still waiting is denied.
+    /// The agent finishes its task (done or failed), or its MCP client went away (ended).
+    /// Anything still waiting is denied. A finished task keeps its session's Studio and allowances,
+    /// since the session goes on; a disconnect closes them.
     pub fn finish(&mut self, finish: Finish, summary: Option<String>, now: SystemTime) {
         let phase = match finish {
             Finish::Done => Phase::Done,
@@ -1143,8 +1145,10 @@ impl Agent {
             self.decide(index, Decision::Deny);
         }
         self.phase = phase;
-        self.studio = Studio::Closed;
-        self.session_allows.clear();
+        if phase == Phase::Ended {
+            self.studio = Studio::Closed;
+            self.session_allows.clear();
+        }
         self.events.push(Event { at: now, kind: event });
     }
 }
@@ -1339,9 +1343,10 @@ mod tests {
     fn only_agents_not_working_are_removed() {
         let now = SystemTime::now();
         let mut game = game("First", 1, 2);
-        let next = Agent::queued(AgentId(2), "Next".into(), String::new(), "Lobby".into(), "Codex".into(), vec![], now);
+        let mut next = Agent::start(AgentId(2), "Codex".into(), "Next".into(), "C:/MyGame".into(), vec![], now);
+        next.finish(Finish::Done, Some("Shipped".into()), now);
         game.agents.push(next);
-        assert_eq!(game.agents[1].status(), Status::Queued);
+        assert_eq!(game.agents[1].status(), Status::Done);
         assert!(game.remove_agent(0).is_none(), "a running agent stays");
         assert!(game.remove_agent(1).is_some());
         game.agents[0].end(now);

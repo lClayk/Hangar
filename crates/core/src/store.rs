@@ -76,12 +76,17 @@ impl Store {
         for workspace in &mut account.workspaces {
             workspace.reload_skills();
         }
-        // An agent whose workspace is gone, or whose header is unreadable, is left out.
+        // An agent whose workspace is gone, or whose header is unreadable, is left out. Tasks the
+        // user queued before agents named their own work never ran: their files go.
         for entry in fs::read_dir(self.sessions()).into_iter().flatten().flatten() {
-            if let Some((workspace, agent)) = read_session(&entry.path())
-                && let Some(workspace) = account.workspaces.iter_mut().find(|w| w.id == workspace)
-            {
-                workspace.agents.push(agent);
+            match read_session(&entry.path()) {
+                Some(Saved::Agent(workspace, agent)) => {
+                    if let Some(workspace) = account.workspaces.iter_mut().find(|w| w.id == workspace) {
+                        workspace.agents.push(*agent);
+                    }
+                }
+                Some(Saved::Queued) => fs::remove_file(entry.path())?,
+                None => {}
             }
         }
         for workspace in &mut account.workspaces {
@@ -182,15 +187,27 @@ impl Store {
     }
 }
 
-/// An agent file: the header, then events. A line that does not parse (a write cut short) is skipped.
-fn read_session(path: &Path) -> Option<(WorkspaceId, Agent)> {
+/// What an agent file holds.
+enum Saved {
+    Agent(WorkspaceId, Box<Agent>),
+    /// A task the user queued that no agent took, from before agents named their own work.
+    Queued,
+}
+
+/// An agent file: the header, then events. A line that does not parse (a write cut short, or an
+/// event kind no longer kept, such as the old `queued`) is skipped.
+fn read_session(path: &Path) -> Option<Saved> {
     if path.extension()? != "jsonl" {
         return None;
     }
     let mut lines = BufReader::new(fs::File::open(path).ok()?).lines().map_while(Result::ok);
-    let SavedHeader { workspace, mut agent } = serde_json::from_str(&lines.next()?).ok()?;
+    let header: serde_json::Value = serde_json::from_str(&lines.next()?).ok()?;
+    if header["phase"] == "queued" {
+        return Some(Saved::Queued);
+    }
+    let SavedHeader { workspace, mut agent } = serde_json::from_value(header).ok()?;
     agent.events = lines.filter_map(|line| serde_json::from_str(&line).ok()).collect();
-    Some((workspace, agent))
+    Some(Saved::Agent(workspace, Box::new(agent)))
 }
 
 /// Replaces `path` with `bytes` through a temp file, so a crash never leaves half a file.
@@ -285,5 +302,44 @@ mod tests {
 
         store.remove_agent(id).unwrap();
         assert_eq!(store.load().unwrap().unwrap().workspaces[0].agents.len(), order.len() - 1);
+    }
+
+    #[test]
+    fn agents_saved_with_queued_tasks_still_load() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::new(data.path().into());
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let account = store.load_or_seed(now).unwrap();
+        let (workspace, before) = (account.workspaces[0].id.0, account.workspaces[0].agents.len());
+        // As older versions wrote them: a task nobody claimed, one an agent claimed and finished,
+        // and one the user ended.
+        let header = |id: u64, phase: &str| {
+            format!(
+                r#"{{"workspace":{workspace},"id":{id},"client":"codex 1.0","title":"Fix the door","goal":"It opens","place":"Lobby","lane":1,"studio":"closed","skills":[],"phase":"{phase}"}}"#
+            )
+        };
+        let event =
+            |secs: u64, rest: &str| format!(r#"{{"at":{{"secs_since_epoch":{secs},"nanos_since_epoch":0}},{rest}}}"#);
+        let (queued, started) =
+            (event(1_800_000_000, r#""type":"queued""#), event(1_800_000_060, r#""type":"started""#));
+        let done = event(1_800_000_120, r#""type":"finished","finish":"done","summary":"Fixed""#);
+        let ended = event(1_800_000_120, r#""type":"ended""#);
+        let files = [
+            (90, [header(90, "queued"), queued.clone()].join("\n")),
+            (91, [header(91, "done"), queued, started.clone(), done].join("\n")),
+            (92, [header(92, "ended"), started, ended].join("\n")),
+        ];
+        for (id, text) in &files {
+            fs::write(store.session(AgentId(*id)), text).unwrap();
+        }
+        let loaded = store.load().unwrap().unwrap();
+        let agents = &loaded.workspaces[0].agents;
+        assert_eq!(agents.len(), before + 2, "the queued task is dropped");
+        assert!(!store.session(AgentId(90)).exists(), "and its file goes");
+        let done = agents.iter().find(|a| a.id == AgentId(91)).unwrap();
+        assert_eq!(done.status(), Status::Done);
+        assert!(matches!(done.events[0].kind, EventKind::Started), "the old queued event is skipped");
+        assert!(matches!(&done.events[1].kind, EventKind::Finished { summary: Some(s), .. } if s == "Fixed"));
+        assert_eq!(agents.iter().find(|a| a.id == AgentId(92)).unwrap().status(), Status::Ended);
     }
 }

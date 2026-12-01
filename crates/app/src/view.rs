@@ -354,7 +354,7 @@ impl Hangar {
             "enter" if menu => self.menu_enter(window, cx),
             // A dialog button with keyboard focus takes Enter itself.
             "enter" if self.overlay.is_some() && self.focus_on_button(window, cx) => return,
-            "enter" if self.overlay.is_some() && (ctrl || !self.typing_lines(window, cx)) => self.submit(window, cx),
+            "enter" if self.overlay.is_some() => self.submit(window, cx),
             "tab" if self.overlay.is_some() && !palette => {
                 if keys.modifiers.shift {
                     window.focus_prev(cx);
@@ -365,7 +365,6 @@ impl Hangar {
             "up" if palette => self.palette_step(-1, cx),
             "down" if palette => self.palette_step(1, cx),
             "k" if ctrl && !self.signed_out => self.open_palette(window, cx),
-            "n" if ctrl && free => self.open_task(window, cx),
             "," if ctrl && !self.signed_out => self.go(Page::Settings(Section::Appearance), cx),
             "a" if free && ctrl_shift => self.decide_top(Decision::Allow, cx),
             "d" if free && ctrl_shift => self.decide_top(Decision::Deny, cx),
@@ -376,7 +375,6 @@ impl Hangar {
                 self.chord = true;
                 cx.notify();
             }
-            "c" if plain && !keys.modifiers.shift => self.open_task(window, cx),
             "[" if bare => self.step_agent(-1, cx),
             "]" if bare => self.step_agent(1, cx),
             "j" if plain && self.page == Page::Inbox => self.step_inbox(1, cx),
@@ -901,11 +899,6 @@ impl Hangar {
                             tool_button("search", "search")
                                 .tooltip(tip_keys("Search", "Ctrl K"))
                                 .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
-                        )
-                        .child(
-                            tool_button("compose", "compose")
-                                .tooltip(tip_keys("New task", "C"))
-                                .on_click(cx.listener(|this, _, window, cx| this.open_task(window, cx))),
                         ),
                 ),
         )
@@ -1295,7 +1288,6 @@ fn chord_key(page: Page) -> Option<(&'static str, &'static str)> {
 pub fn shortcuts() -> Vec<(&'static str, &'static str)> {
     let mut all = vec![
         ("Ctrl K", "Search"),
-        ("C", "New task"),
         ("[  ]", "Previous or next agent"),
         ("J  K", "Move between approvals in the Inbox"),
         ("Ctrl Shift A", "Allow the approval in focus"),

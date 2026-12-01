@@ -205,11 +205,11 @@ impl Hangar {
                 if self.lane_folder(agent).is_some() {
                     rows.push(item(Lead::Icon("folder"), "Open lane folder", MenuAction::OpenFolder(agent)));
                 }
-                rows.extend([
-                    item(Lead::Icon("copy"), "Copy goal", MenuAction::CopyGoal(agent)),
-                    item(Lead::Icon("pencil"), "Rename", MenuAction::Rename(agent)),
-                    Row::Rule,
-                ]);
+                // A session that never named its task has no goal to copy.
+                if !found.goal.is_empty() {
+                    rows.push(item(Lead::Icon("copy"), "Copy goal", MenuAction::CopyGoal(agent)));
+                }
+                rows.extend([item(Lead::Icon("pencil"), "Rename", MenuAction::Rename(agent)), Row::Rule]);
                 rows.push(match found.live() {
                     true => danger("stop", "End session", MenuAction::EndSession(agent)),
                     false => danger("trash", "Remove", MenuAction::RemoveAgent(agent)),

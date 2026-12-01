@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -221,7 +221,6 @@ pub fn skill_name(skill: &Skill) -> String {
 
 pub fn status_label(status: Status) -> &'static str {
     match status {
-        Status::Queued => "Waiting for an agent",
         Status::Running => "Running",
         Status::Waiting => "Waiting on you",
         Status::Done => "Done",
@@ -580,11 +579,6 @@ pub fn check(on: bool) -> Div {
 /// `focus` while it has the caret.
 pub fn field(state: &Entity<InputState>) -> Input {
     Input::new(state).h(px(32.)).bg(rgba(c().well)).text_size(TEXT_BASE).rounded(px(6.))
-}
-
-/// A multi-line text field, `height` tall: `px(110.)`, or `relative(1.)` to fill its parent.
-pub fn text_area(state: &Entity<TextareaState>, height: impl Into<DefiniteLength>) -> Textarea {
-    Textarea::new(state).h(height).bg(rgba(c().well)).text_size(TEXT_BASE).rounded(px(6.))
 }
 
 /// What the line under a dialog field says.

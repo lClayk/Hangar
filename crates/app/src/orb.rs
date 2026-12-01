@@ -1,7 +1,7 @@
 //! Agent orbs: each agent's status as a small lit sphere, its mark in the sidebar, lists, menus and
-//! its page title. Every status has its own form, so it reads without its color: Queued is an empty
-//! glass orb in a dashed ring, Running a half-lit orb, Waiting a lit orb with an alert mark inside
-//! a ring, Done a check, Failed a cross, Ended a dash.
+//! its page title. Every status has its own form, so it reads without its color: Running is a
+//! half-lit orb, Waiting a lit orb with an alert mark inside a ring, Done a check, Failed a cross,
+//! Ended a dash.
 //!
 //! GPUI draws no radial gradients, so orbs are shaded here, per pixel in linear light with 4x4
 //! samples, at the device pixel size they show at. Each (status, size, palette) is shaded once and
@@ -12,7 +12,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::f32::consts::TAU;
 use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,18 +22,15 @@ use image::{Frame, RgbaImage};
 
 use crate::theme::c;
 
-/// The sphere's radius, the alert ring's span, and the queued ring's span, in a box from -1 to 1.
+/// The sphere's radius and the alert ring's span, in a box from -1 to 1.
 const RADIUS: f32 = 0.76;
 const RING: (f32, f32) = (0.88, 1.0);
-const DASHED: (f32, f32) = (0.56, 0.76);
 /// Samples per pixel along each axis.
 const SAMPLES: u32 = 4;
 
 /// How a status shades, apart from its color.
 #[derive(Clone, Copy, PartialEq)]
 enum Form {
-    /// An empty glass orb in a dashed ring.
-    Glass,
     /// Lit from one side, the other in shadow.
     Half,
     /// Lit from the upper left.
@@ -67,7 +63,6 @@ fn look(status: Status) -> Look {
     let p = c();
     let lit = |color, mark| Look { color, form: Form::Lit, mark: Some(mark), ring: false };
     match status {
-        Status::Queued => Look { color: p.faint, form: Form::Glass, mark: None, ring: false },
         Status::Running => Look { color: p.yellow, form: Form::Half, mark: None, ring: false },
         Status::Waiting => Look { ring: true, ..lit(p.orange, Mark::Alert) },
         Status::Done => lit(p.violet, Mark::Check),
@@ -163,8 +158,6 @@ fn shade(look: &Look, base: Rgb, n: [f32; 3], inside: f32) -> (Rgb, f32) {
             let color = scale(mix(night, lit, day), 0.8 + 0.2 * smoothstep(0., 1.5, inside));
             (mix(color, white, 0.42 * rim * day), 1.)
         }
-        // Empty: only a breath of the color inside its dashed ring.
-        Form::Glass => (base, 0.08),
     }
 }
 
@@ -206,12 +199,7 @@ fn sample(look: &Look, base: Rgb, layer: Layer, p: [f32; 2], pixel: f32) -> Rgba
             if look.ring && (RING.0..=RING.1).contains(&r) {
                 out = over(out, base, 1.);
             }
-            if look.form == Form::Glass && (DASHED.0..=DASHED.1).contains(&r) {
-                let around = (p[1].atan2(p[0]) / TAU + 1.).fract();
-                if (around * 10.).fract() < 0.6 {
-                    out = over(out, base, 1.);
-                }
-            } else if r < if look.form == Form::Glass { DASHED.0 } else { RADIUS } {
+            if r < RADIUS {
                 let (x, y) = (p[0] / RADIUS, -p[1] / RADIUS);
                 let n = [x, y, (1. - x * x - y * y).max(0.).sqrt()];
                 let (color, alpha) = shade(look, base, n, (RADIUS - r) / pixel);
@@ -361,16 +349,15 @@ mod tests {
     #[test]
     fn statuses_read_without_color() {
         let gray = 0x808080;
-        let shapes: Vec<Vec<u8>> =
-            [Status::Queued, Status::Running, Status::Waiting, Status::Done, Status::Failed, Status::Ended]
-                .into_iter()
-                .map(|status| {
-                    let look = Look { color: gray, ..look(status) };
-                    let mut alpha = paint(&look, 32, Layer::Body).pixels().map(|p| p.0[3] / 64).collect::<Vec<_>>();
-                    alpha.extend(paint(&look, 32, Layer::Mark).pixels().map(|p| p.0[3] / 64));
-                    alpha
-                })
-                .collect();
+        let shapes: Vec<Vec<u8>> = [Status::Running, Status::Waiting, Status::Done, Status::Failed, Status::Ended]
+            .into_iter()
+            .map(|status| {
+                let look = Look { color: gray, ..look(status) };
+                let mut alpha = paint(&look, 32, Layer::Body).pixels().map(|p| p.0[3] / 64).collect::<Vec<_>>();
+                alpha.extend(paint(&look, 32, Layer::Mark).pixels().map(|p| p.0[3] / 64));
+                alpha
+            })
+            .collect();
         for (i, a) in shapes.iter().enumerate() {
             for b in &shapes[i + 1..] {
                 assert_ne!(a, b);

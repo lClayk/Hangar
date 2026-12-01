@@ -7,9 +7,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use hangar_control::{
-    ActionReply, ActionRequest, Call, ClaimTask, DivergenceKind, EndReason, GetSkill, HostKind, LaneCall, ListPlaces,
-    ListSkills, ListTasks, LuauContext, OpenPlace, OpenStudio, Playtest, PlaytestStatus, Render, RunLuau, StartTask,
-    StudioTool, SyncCall, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
+    ActionReply, ActionRequest, Call, DivergenceKind, GetSkill, HostKind, LaneCall, ListPlaces, ListSkills,
+    LuauContext, OpenPlace, OpenStudio, Playtest, PlaytestStatus, Render, RunLuau, SetTask, StudioTool, SyncCall,
+    SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -37,7 +37,7 @@ const MAX_RUN_SECONDS: u64 = 60;
 enum Offered {
     /// Every host: Studio and sync tools (sync offers what the host serves, see `sync_actions`).
     All,
-    /// The app alone: tasks, lanes, Open Cloud, skills.
+    /// The app alone: the task, lanes, Open Cloud, skills.
     App,
 }
 
@@ -60,14 +60,13 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::App,
             json!({
                 "name": "task",
-                "description": "Your task. list: what the user queued. claim: take one. start: begin your own. The \
-                    reply names the game's skills.",
-                "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["list", "claim", "start"]},
-                    "task": {"type": "integer", "description": "For claim"},
-                    "title": {"type": "string", "description": "For start: a few words"},
-                    "goal": {"type": "string", "description": "For start: what done looks like"},
-                    "place": {"type": "string", "description": "For start"}}},
+                "description": "Optional: names your work in Hangar. title names or renames the current task, or \
+                    starts the next once one is finished. outcome finishes it.",
+                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                    "title": {"type": "string", "description": "A few words"},
+                    "goal": {"type": "string", "description": "What done looks like"},
+                    "outcome": {"type": "string", "enum": ["done", "failed"]},
+                    "summary": {"type": "string", "description": "With outcome: what you did, or why it failed"}}},
             }),
         ),
         (
@@ -317,17 +316,6 @@ fn all() -> Vec<(Offered, Value)> {
                     "properties": {"name": {"type": "string"}}},
             }),
         ),
-        (
-            Offered::App,
-            json!({
-                "name": "end",
-                "description": "End your session when the task is done or you cannot finish it. Closes your lane's \
-                    Studio and revokes these tools.",
-                "inputSchema": {"type": "object", "required": ["outcome"], "additionalProperties": false, "properties": {
-                    "outcome": {"type": "string", "enum": ["done", "failed"]},
-                    "summary": {"type": "string", "description": "What you did, or why it failed"}}},
-            }),
-        ),
     ]
 }
 
@@ -362,19 +350,6 @@ pub fn specs(host: HostKind, check: bool) -> Vec<Value> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum TaskAction {
-    List,
-    Claim,
-    Start,
-}
-
-#[derive(Deserialize)]
-struct TaskArgs {
-    action: TaskAction,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
 enum PlacesAction {
     List,
     Open,
@@ -384,20 +359,6 @@ enum PlacesAction {
 struct PlacesArgs {
     action: Option<PlacesAction>,
     place: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Outcome {
-    Done,
-    Failed,
-}
-
-#[derive(Deserialize)]
-struct EndArgs {
-    outcome: Outcome,
-    #[serde(default)]
-    summary: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -468,11 +429,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         studio::call(session, tool, value.clone(), context).map(|reply| reply.result)
     };
     match name {
-        "task" => match parse::<TaskArgs>(args)?.action {
-            TaskAction::List => reply(session, &ListTasks),
-            TaskAction::Claim => reply(session, &parse::<ClaimTask>(args)?),
-            TaskAction::Start => reply(session, &parse::<StartTask>(args)?),
-        },
+        "task" => session.call(&parse::<SetTask>(args)?),
         "places" => match parse::<PlacesArgs>(args)? {
             PlacesArgs { action: Some(PlacesAction::Open), place: Some(place) } => session.call(&OpenPlace { place }),
             PlacesArgs { action: Some(PlacesAction::Open), place: None } => Err("open needs place".into()),
@@ -550,17 +507,6 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             }
             false => reply(session, &ListSkills),
         },
-        "end" => {
-            let args = parse::<EndArgs>(args)?;
-            let reason = match args.outcome {
-                Outcome::Done => EndReason::Done,
-                Outcome::Failed => EndReason::Failed,
-            };
-            // Register first, so the host hears of a session that ends before any other call.
-            session.call(&ListSkills)?;
-            session.end(reason, args.summary)?;
-            Ok("Session ended.".into())
-        }
         _ => Err(format!("Unknown tool {name}")),
     }
 }

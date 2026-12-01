@@ -33,10 +33,6 @@ pub struct SessionId(pub u64);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct TaskId(pub u64);
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
-#[serde(transparent)]
 pub struct ApprovalId(pub u64);
 
 /// The MCP client running the agent, from MCP `initialize`'s clientInfo.
@@ -61,8 +57,6 @@ pub struct Registered {
     pub session: SessionId,
     /// The game's name.
     pub workspace: String,
-    /// Tasks the user queued for an agent to claim.
-    pub tasks: Vec<QueuedTask>,
     /// The skills index: every skill, which every agent gets.
     pub skills: Vec<SkillSummary>,
     /// What kind of host answered, so an agent tool offers only the calls it serves.
@@ -84,44 +78,27 @@ pub enum HostKind {
     Studio,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct QueuedTask {
-    pub id: TaskId,
-    pub title: String,
-    pub goal: String,
+/// Names the session's current task or finishes it; optional, since the host records a session's
+/// work from its first call. `title` names or renames the running task, or starts the next one once
+/// the last finished; `outcome` finishes it, after any rename in the same call. The reply says what
+/// changed.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct SetTask {
     #[serde(default)]
-    pub place: Option<String>,
+    pub title: Option<String>,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub outcome: Option<TaskOutcome>,
+    #[serde(default)]
+    pub summary: Option<String>,
 }
 
-/// The tasks the user queued.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct ListTasks;
-
-/// Takes a task the user queued.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct ClaimTask {
-    pub task: TaskId,
-}
-
-/// Starts the session's own task.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct StartTask {
-    pub title: String,
-    #[serde(default)]
-    pub goal: String,
-    #[serde(default)]
-    pub place: Option<String>,
-}
-
-/// The session's task, with the skills index.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct Task {
-    pub id: TaskId,
-    pub title: String,
-    pub goal: String,
-    #[serde(default)]
-    pub place: Option<String>,
-    pub skills: Vec<SkillSummary>,
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskOutcome {
+    Done,
+    Failed,
 }
 
 /// Asks to run a gated action: `{"action", "env", "target", "params"}` on the wire. `target` is
@@ -588,7 +565,7 @@ pub struct StudioSync {
     pub problem: Option<String>,
 }
 
-/// The skills index for the session: the skills its task was given, or every skill before it has one.
+/// The skills index: every skill of the game.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ListSkills;
 
@@ -616,22 +593,10 @@ pub struct Skill {
     pub update: Option<bool>,
 }
 
-/// Ends the session: its tools are revoked and its Studio and lane closed.
+/// The agent's MCP client closed HangarMCP: the session ends, an unfinished task with it, and its
+/// lane's Studio closes unless another session shares the lane.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct EndSession {
-    pub reason: EndReason,
-    #[serde(default)]
-    pub summary: Option<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EndReason {
-    Done,
-    Failed,
-    /// The agent's MCP client closed HangarMCP without ending.
-    Disconnected,
-}
+pub struct EndSession;
 
 impl Call for Register {
     const OP: &'static str = "register";
@@ -694,9 +659,7 @@ macro_rules! calls {
 }
 
 calls! {
-    ListTasks => tasks -> Vec<QueuedTask>, 15;
-    ClaimTask => claim_task -> Task, 30;
-    StartTask => start_task -> Task, 30;
+    SetTask => task -> String, 15;
     /// Applies the game's rule: runs an allowed action and answers `Done`, or `Denied`, or `Pending`.
     ActionRequest => request -> ActionReply, CLOUD_TIMEOUT;
     RunLuau => run_luau -> LuauResult, 90;
@@ -713,7 +676,7 @@ calls! {
     Render => render -> Rendered, 90;
     ListSkills => skills -> Vec<SkillSummary>, 15;
     GetSkill => skill -> Skill, 15;
-    /// Ends the session; anything still waiting is denied. Ending an ended session is fine.
+    /// Anything still waiting is denied. Ending an ended session is fine.
     EndSession => end -> (), 15;
 }
 
