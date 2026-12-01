@@ -378,3 +378,13 @@ fn a_file_names_the_instances_it_makes() {
     assert_eq!(tree.made_from(&dir.path().join("src/shared")), vec![id(&tree, "ReplicatedStorage/Shared")]);
     assert!(tree.made_from(&dir.path().join("src/missing.luau")).is_empty());
 }
+
+#[test]
+fn a_service_folder_meta_file_without_its_class_says_what_to_add() {
+    let dir = common::scratch("place");
+    let meta = dir.path().join("src/server/init.meta.json");
+    write(&meta, r#"{"properties": {"LoadStringEnabled": true}}"#);
+    let errors = open(dir.path()).errors();
+    let [error] = &errors[..] else { panic!("one error: {errors:?}") };
+    assert!(error.message.contains(r#"add "className": "ServerScriptService""#), "{}", error.message);
+}

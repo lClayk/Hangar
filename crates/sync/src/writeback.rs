@@ -515,19 +515,26 @@ impl<'a> Plan<'a> {
             }
             Where::File(path) => {
                 let meta = path.with_file_name(format!("{}.meta.json", instance_name(&path)));
-                self.meta(id, meta, &node.class, changes)?;
+                self.meta(id, meta, &node.class, false, changes)?;
             }
-            Where::Dir(dir) => self.meta(id, dir.join("init.meta.json"), &node.class, changes)?,
+            Where::Dir(dir) => {
+                // A directory without an init script reads its init.meta.json as a Folder's unless
+                // it names its class, as in Rojo, so a service's `$path` folder gets "className".
+                let names_class = node.class != "Folder" && node.owner.as_deref() == Some(dir.as_path());
+                self.meta(id, dir.join("init.meta.json"), &node.class, names_class, changes)?
+            }
         }
         Ok(())
     }
 
-    /// Apply property changes to a meta file, keeping its other keys.
+    /// Apply property changes to a meta file, keeping its other keys. `names_class` adds the
+    /// class as "className" when the file holds properties and does not name one yet.
     fn meta(
         &mut self,
         id: &str,
         path: PathBuf,
         class: &str,
+        names_class: bool,
         changes: Vec<(String, Option<Variant>)>,
     ) -> Result<(), String> {
         let mut map = match std::fs::read(&path) {
@@ -568,6 +575,9 @@ impl<'a> Plan<'a> {
         }
         if map.get("properties").and_then(Value::as_object).is_some_and(Map::is_empty) {
             map.remove("properties");
+        }
+        if names_class && map.contains_key("properties") && !map.contains_key("className") {
+            map.insert("className".into(), json!(class));
         }
         if map.is_empty() {
             if path.is_file() {

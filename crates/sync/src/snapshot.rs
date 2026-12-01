@@ -314,11 +314,14 @@ pub(crate) struct Builder<'a> {
     /// The root project's `emitLegacyScripts`, for naming script files Studio adds.
     pub legacy: bool,
     loading: Vec<PathBuf>,
+    /// The class a project node gives the `$path` directory being read, so an init.meta.json
+    /// that sets its properties without "className" can be told what to add.
+    class_hint: Option<String>,
 }
 
 impl<'a> Builder<'a> {
     pub fn new(vfs: &'a mut Vfs) -> Self {
-        Builder { vfs, errors: Vec::new(), roots: Vec::new(), legacy: true, loading: Vec::new() }
+        Builder { vfs, errors: Vec::new(), roots: Vec::new(), legacy: true, loading: Vec::new(), class_hint: None }
     }
 
     fn error(&mut self, path: &Path, message: impl Into<String>) {
@@ -376,7 +379,10 @@ impl<'a> Builder<'a> {
                 None if *optional => return None,
                 None => self.error(file, format!("{name}: $path {relative} does not exist")),
                 Some(_) => {
+                    self.class_hint =
+                        spec.class_name.clone().or_else(|| inferred_class(name, parent_class).then(|| name.to_string()));
                     base = self.path(ctx, &full);
+                    self.class_hint = None;
                     if base.is_none() && !ctx.ignored(&full) {
                         self.error(file, format!("{name}: $path {relative} is not a file type Rojo syncs"));
                     }
@@ -458,6 +464,7 @@ impl<'a> Builder<'a> {
     }
 
     fn dir(&mut self, ctx: &Ctx, dir: &Path) -> Option<Node> {
+        let hint = self.class_hint.take();
         let list = self.vfs.list(dir);
         let has = |name: &str| list.iter().any(|(n, k)| n == name && *k == Kind::File);
         if has("default.project.json") {
@@ -478,7 +485,7 @@ impl<'a> Builder<'a> {
                 node.owner = Some(dir.to_path_buf());
                 let meta = dir.join("init.meta.json");
                 if has("init.meta.json") {
-                    self.apply_meta(&mut node, &meta);
+                    self.apply_meta(&mut node, &meta, hint.as_deref());
                 }
                 node
             });
@@ -534,7 +541,7 @@ impl<'a> Builder<'a> {
         if middleware.takes_meta() {
             let meta = path.with_file_name(format!("{name}.meta.json"));
             if self.vfs.kind(&meta) == Some(Kind::File) {
-                self.apply_meta(&mut node, &meta);
+                self.apply_meta(&mut node, &meta, None);
             }
         }
         Some(node)
@@ -569,7 +576,9 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn apply_meta(&mut self, node: &mut Node, path: &Path) {
+    /// Applies a meta file. `hint` is the class a project node gives this directory: as in Rojo,
+    /// its properties still resolve as a Folder's unless the file sets "className".
+    fn apply_meta(&mut self, node: &mut Node, path: &Path, hint: Option<&str>) {
         let Some(parsed) = self.vfs.load(path, |b| Ok(Parsed::Meta(Meta::parse(text(b)?)?))) else { return };
         let Parsed::Meta(meta) = &*parsed else { return };
         node.paths.push(path.to_path_buf());
@@ -585,7 +594,16 @@ impl<'a> Builder<'a> {
                 Ok(v) => {
                     node.props.insert(key.clone(), v);
                 }
-                Err(e) => self.error(path, e),
+                Err(e) => {
+                    let class = hint.filter(|c| node.class == "Folder" && *c != "Folder");
+                    let message = match class.filter(|class| value::property(class, key, value).is_ok()) {
+                        Some(class) => format!(
+                            "{key} is a {class} property, but without \"className\" this file describes a Folder;                              add \"className\": \"{class}\" (Rojo needs it too)"
+                        ),
+                        None => e,
+                    };
+                    self.error(path, message);
+                }
             }
         }
         let mut errors = Vec::new();

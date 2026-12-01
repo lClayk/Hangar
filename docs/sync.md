@@ -146,7 +146,9 @@ Who owns what, and so where an edit goes:
 
 - Script file: its Source and name. `.meta.json` (or a folder's `init.meta.json`): properties,
   attributes and tags of the instance beside it. A project node with a `$path` keeps its properties
-  in that path's meta file too, except the keys its `$properties` or `$attributes` set.
+  in that path's meta file too, except the keys its `$properties` or `$attributes` set. A directory
+  that is not a Folder (a service's `$path` folder) gets `"className"` in its `init.meta.json`, since
+  Rojo, and Hangar with it, reads one without it as a Folder's.
 - `.model.json`, `.rbxm`, `.rbxmx`: the whole subtree inside. A `.model.json` is patched in place,
   keeping keys Hangar does not read; a binary model is rewritten.
 - A new instance under a folder the files own: a new file. Scripts get `.luau` with the suffix their

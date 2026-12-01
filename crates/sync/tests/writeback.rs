@@ -353,3 +353,23 @@ fn declared_and_generated_instances_are_not_written() {
     assert_eq!(skipped[1].0, "Workspace/Wall");
     assert!(skipped[2].1.contains("Data.json"), "{}", skipped[2].1);
 }
+
+#[test]
+fn a_service_folder_meta_file_names_its_class() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    // ServerScriptService comes from src/server; Rojo reads its init.meta.json as a Folder's
+    // unless the file names the class.
+    let service = InstanceBuilder::new("ServerScriptService")
+        .with_name("ServerScriptService")
+        .with_property("LoadStringEnabled", true);
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![Change::Properties { id: id(t, "ServerScriptService"), model: Some(model(service)) }]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(
+        json(dir.path(), "src/server/init.meta.json"),
+        json!({ "className": "ServerScriptService", "properties": { "LoadStringEnabled": true } })
+    );
+    assert!(open(dir.path()).errors().is_empty(), "{:?}", open(dir.path()).errors());
+}
