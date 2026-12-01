@@ -1147,7 +1147,7 @@ impl Hub {
             .into_iter()
             .filter(|skill| match &given {
                 Some(names) => names.contains(&skill.name),
-                None => skill.kind == hangar_core::SkillKind::General,
+                None => true,
             })
             .collect())
     }
@@ -1176,7 +1176,7 @@ impl Handler for Hub {
                 session,
                 workspace: w.name.clone(),
                 tasks: queued(&w.agents),
-                skills: all.iter().filter(|s| s.kind == hangar_core::SkillKind::General).map(summary).collect(),
+                skills: all.iter().map(summary).collect(),
                 host: HostKind::App,
             };
             let workspace = w.id;
@@ -1286,7 +1286,7 @@ impl Handler for Hub {
             // The session's id is its agent's: they are one.
             let agent = AgentId(session.0);
             let now = SystemTime::now();
-            let mut new = Agent::queued(agent, call.title, call.goal, place, client, w.skills_for(None), now);
+            let mut new = Agent::queued(agent, call.title, call.goal, place, client, w.skill_names(), now);
             new.phase = Phase::Running;
             new.cwd = Some(cwd);
             new.events = vec![Event { at: now, kind: EventKind::Started }];
@@ -1704,7 +1704,6 @@ impl Hub {
             title: agent.title.clone(),
             goal: agent.goal.clone(),
             place: Some(agent.place.clone()).filter(|p| !p.is_empty()),
-            role: None,
             skills,
         })
     }
@@ -1816,17 +1815,12 @@ fn queued(agents: &[Agent]) -> Vec<QueuedTask> {
             title: a.title.clone(),
             goal: a.goal.clone(),
             place: Some(a.place.clone()).filter(|p| !p.is_empty()),
-            role: None,
         })
         .collect()
 }
 
 fn summary(skill: &hangar_core::Skill) -> SkillSummary {
-    let role = match &skill.kind {
-        hangar_core::SkillKind::General => None,
-        hangar_core::SkillKind::Role(role) => Some(role.clone()),
-    };
-    SkillSummary { name: skill.name.clone(), summary: skill.summary.clone(), role }
+    SkillSummary { name: skill.name.clone(), summary: skill.summary.clone() }
 }
 
 /// "codex 0.40", as the agent page names the client.

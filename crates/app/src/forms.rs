@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{AgentId, Command, Env, Key, PlaceIds, Secret, SkillKind, SyncMode, after_removal, discover, skills};
+use hangar_core::{AgentId, Command, Env, Key, PlaceIds, Secret, SyncMode, after_removal, discover, skills};
 
 use crate::agent::{DiffSheet, FileDiff, diff_sheet};
 use crate::hub::KeyCheck;
@@ -36,11 +36,6 @@ pub enum Overlay {
     Rename {
         agent: usize,
         title: Entity<InputState>,
-    },
-    /// Names a new role and gives skill `skill` to it.
-    NewRole {
-        skill: usize,
-        name: Entity<InputState>,
     },
     Confirm(Confirm),
     Palette(Palette),
@@ -184,7 +179,6 @@ pub struct TaskForm {
     goal: Entity<TextareaState>,
     /// Index into the workspace's places.
     place: usize,
-    role: Option<String>,
 }
 
 /// A destructive action waiting for the user to confirm it.
@@ -244,8 +238,6 @@ pub struct SkillEditor {
     pub name: Entity<InputState>,
     pub summary: Entity<InputState>,
     pub body: Entity<TextareaState>,
-    /// The role the skill had last, which it gets back when it goes from General to Role.
-    role: String,
     _changes: Vec<Subscription>,
 }
 
@@ -480,8 +472,7 @@ impl Hangar {
         let goal = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("What should the agent do, and how will it know it's done?")
         });
-        let form =
-            TaskForm { edit: None, title: input("Fix the shop purchase", "", window, cx), goal, place: 0, role: None };
+        let form = TaskForm { edit: None, title: input("Fix the shop purchase", "", window, cx), goal, place: 0 };
         let focus = form.title.focus_handle(cx);
         self.show(Overlay::Task(form), Some(focus), window, cx);
     }
@@ -493,13 +484,9 @@ impl Hangar {
         let Some(agent) = workspace.agents.get(index) else { return };
         let (title, goal, id) = (agent.title.clone(), agent.goal.clone(), agent.id);
         let place = workspace.places.iter().position(|p| p.name == agent.place).unwrap_or(0);
-        // The role whose skills the agent got, if any.
-        let role = workspace.roles().into_iter().find(|role| {
-            workspace.skills.iter().any(|s| s.kind == SkillKind::Role(role.clone()) && agent.skills.contains(&s.name))
-        });
         let goal = cx.new(|cx| TextareaState::new(window, cx).default_value(goal));
         let title = input("Fix the shop purchase", title, window, cx);
-        let form = TaskForm { edit: edit.then_some(id), title, goal, place, role };
+        let form = TaskForm { edit: edit.then_some(id), title, goal, place };
         let focus = form.title.focus_handle(cx);
         self.show(Overlay::Task(form), Some(focus), window, cx);
     }
@@ -617,7 +604,6 @@ impl Hangar {
             Some(Overlay::Task(form)) => vec![form.title.focus_handle(cx), form.goal.focus_handle(cx)],
             Some(Overlay::Import(form)) => vec![form.name.focus_handle(cx)],
             Some(Overlay::Rename { title, .. }) => vec![title.focus_handle(cx)],
-            Some(Overlay::NewRole { name, .. }) => vec![name.focus_handle(cx)],
             Some(Overlay::Github(form)) => vec![form.url.focus_handle(cx)],
             Some(Overlay::Palette(palette)) => vec![palette.query.focus_handle(cx)],
             Some(
@@ -757,7 +743,7 @@ impl Hangar {
                 let Some(place) = workspace.places.get(form.place) else {
                     return Err((Field::Form, "Add a place to this game first."));
                 };
-                let skills = workspace.skills_for(form.role.as_deref());
+                let skills = workspace.skill_names();
                 let place = place.name.clone();
                 if let Some(agent) = form.edit {
                     self.run(Command::EditTask { workspace: self.workspace_id(), agent, title, goal, place, skills });
@@ -778,14 +764,6 @@ impl Hangar {
                 if let Some(id) = self.workspace().agents.get(*agent).map(|a| a.id) {
                     self.run(Command::RenameAgent { workspace: self.workspace_id(), agent: id, title });
                 }
-                Ok(())
-            }
-            Overlay::NewRole { skill, name } => {
-                let role = text(name, cx);
-                if role.is_empty() {
-                    return Err((Field::Name, "Give the role a name."));
-                }
-                self.pick_role(*skill, role, cx);
                 Ok(())
             }
             Overlay::Confirm(confirm) => {
@@ -1037,10 +1015,6 @@ impl Hangar {
         let skill = &workspace.skills[index];
         let new = skill.file.is_empty();
         let (name, summary, body) = (skill.name.clone(), skill.summary.clone(), skill.body.clone());
-        let role = match &skill.kind {
-            SkillKind::Role(role) => role.clone(),
-            SkillKind::General => workspace.roles().into_iter().next().unwrap_or_default(),
-        };
         let name = input("Untitled skill", name, window, cx);
         let summary = input("Add a one-line summary", summary, window, cx);
         let body = cx.new(|cx| {
@@ -1054,7 +1028,7 @@ impl Hangar {
         if new {
             window.focus(&name.focus_handle(cx), cx);
         }
-        self.skill_editor = Some(SkillEditor { index, name, summary, body, role, _changes: changes });
+        self.skill_editor = Some(SkillEditor { index, name, summary, body, _changes: changes });
     }
 
     /// Takes out the open skill, and its file if it has one, when it is blank, so leaving it leaves
@@ -1062,11 +1036,7 @@ impl Hangar {
     pub fn drop_blank_skill(&mut self) -> Option<usize> {
         let Page::Skill(index) = self.page else { return None };
         let skill = self.workspace().skills.get(index)?;
-        let no_role = match &skill.kind {
-            SkillKind::General => true,
-            SkillKind::Role(role) => role.is_empty(),
-        };
-        if !(no_role && skill.name.is_empty() && skill.summary.is_empty() && skill.body.trim().is_empty()) {
+        if !(skill.name.is_empty() && skill.summary.is_empty() && skill.body.trim().is_empty()) {
             return None;
         }
         self.skill_write = None;
@@ -1082,25 +1052,6 @@ impl Hangar {
         Some(index)
     }
 
-    /// Gives skill `index` to `role`, making it a role skill: the role menu's pick, or New role.
-    pub fn pick_role(&mut self, index: usize, role: String, cx: &mut Context<Self>) {
-        if let Some(editor) = self.skill_editor.as_mut().filter(|e| e.index == index) {
-            editor.role = role.clone();
-        }
-        if let Some(skill) = self.workspace_mut().skills.get_mut(index) {
-            skill.kind = SkillKind::Role(role);
-        }
-        self.write_skill_soon(cx);
-        cx.notify();
-    }
-
-    /// Opens New role, which names a role for skill `index`.
-    pub fn open_new_role(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let name = input("UI, Data, Building", "", window, cx);
-        let focus = name.focus_handle(cx);
-        self.show(Overlay::NewRole { skill: index, name }, Some(focus), window, cx);
-    }
-
     /// Copies the skill page's fields into the skill, and writes its file once edits settle.
     fn save_skill(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = &self.skill_editor else { return };
@@ -1112,25 +1063,6 @@ impl Hangar {
             skill.name = name;
             skill.summary = summary;
             skill.body = body;
-        }
-        self.write_skill_soon(cx);
-        cx.notify();
-    }
-
-    /// Makes skill `index` general, or a role skill for the role it had last.
-    pub fn set_skill_kind(&mut self, index: usize, general: bool, cx: &mut Context<Self>) {
-        let editor = self.skill_editor.as_mut().filter(|e| e.index == index);
-        let current = self.account.workspaces[self.current].skills.get(index).map(|s| s.kind.clone());
-        let role = match (editor, current) {
-            (Some(editor), Some(SkillKind::Role(role))) => {
-                editor.role = role.clone();
-                role
-            }
-            (Some(editor), _) => editor.role.clone(),
-            (None, _) => String::new(),
-        };
-        if let Some(skill) = self.workspace_mut().skills.get_mut(index) {
-            skill.kind = if general { SkillKind::General } else { SkillKind::Role(role) };
         }
         self.write_skill_soon(cx);
         cx.notify();
@@ -1428,14 +1360,6 @@ impl Hangar {
                 let body = form_field("Title", field(title), self.note(Field::Title, None));
                 self.dialog(Dialog::new("Rename agent", "Save").width(SMALL).body(body), cx)
             }
-            Overlay::NewRole { name, .. } => {
-                let body = form_field("Name", field(name), self.note(Field::Name, None));
-                let dialog = Dialog::new("New role", "Add role")
-                    .describe("Agents working in this role get its skills.")
-                    .width(SMALL)
-                    .body(body);
-                self.dialog(dialog, cx)
-            }
             // Every confirm is for something destructive.
             Overlay::Confirm(confirm) => {
                 let (title, message, submit) = self.confirm_text(*confirm);
@@ -1595,43 +1519,18 @@ impl Hangar {
             Some(current),
             self.slid("task-place"),
         );
-        let options: Vec<Option<String>> =
-            std::iter::once(None).chain(workspace.roles().into_iter().map(Some)).collect();
-        let on_role = options.iter().position(|role| *role == form.role);
-        let roles = segmented(
-            "task-role",
-            options.into_iter().enumerate().map(|(index, role)| {
-                let label = role.clone().unwrap_or_else(|| "None".into());
-                tab_stop(segment(eid("task-role", index), label, on_role == Some(index))).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.slide_from("task-role", on_role);
-                        if let Some(Overlay::Task(form)) = &mut this.overlay {
-                            form.role = role.clone();
-                            cx.notify();
-                        }
-                    },
-                ))
-            }),
-            on_role,
-            self.slid("task-role"),
-        );
         let place = if workspace.places.is_empty() {
             meta("No places yet").h(px(28.)).flex().items_center().into_any_element()
         } else {
             div().flex().child(places).into_any_element()
         };
-        let skills = workspace.skills_for(form.role.as_deref()).len();
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
             .child(form_field("Title", field(&form.title), self.note(Field::Title, None)))
             .child(form_field("Goal", text_area(&form.goal, px(120.)).line_height(px(20.)), Note::Empty))
-            .child(div().flex().gap(px(24.)).child(form_field("Place", place, Note::Empty)).child(form_field(
-                "Role",
-                div().flex().child(roles),
-                Note::Hint(format!("{skills} skill{} given", if skills == 1 { "" } else { "s" }).into()),
-            )))
+            .child(form_field("Place", place, Note::Empty))
     }
 
     fn confirm_text(&self, confirm: Confirm) -> (&'static str, String, &'static str) {

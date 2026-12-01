@@ -5,7 +5,6 @@
 //! ---
 //! name: UI
 //! summary: Building responsive Roblox UI from authored templates
-//! role: UI
 //! source: https://github.com/owner/repo/blob/main/skills/ui/SKILL.md
 //! source_hash: 9f2c4e1a7b3d5c60
 //! ---
@@ -13,8 +12,8 @@
 //! The instructions...
 //! ```
 //!
-//! A `role` line, even an empty one, makes it a role skill; without one it is general. A file with
-//! no front matter is a general skill named after the file. `source` says where on GitHub a skill
+//! Every agent gets every skill. A file with no front matter is a skill named after the file. A
+//! `role` line from older versions is ignored and dropped on the next save. `source` says where on GitHub a skill
 //! was imported from, and `source_hash` is `content_hash` of what it held when last synced from
 //! there, so an update check can tell a remote change from a local edit (see `update`). Other
 //! front matter, such as a SKILL.md's `description`, is read where it maps and otherwise ignored.
@@ -25,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Skill, SkillKind};
+use crate::Skill;
 
 /// Where a skill came from on GitHub.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -101,14 +100,8 @@ fn front_matter(text: &str) -> Option<(Vec<(String, String)>, &str)> {
 /// Reads one skill file's text.
 pub fn parse(file: &str, text: &str) -> Skill {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut skill = Skill {
-        file: file.into(),
-        name: file.into(),
-        summary: String::new(),
-        kind: SkillKind::General,
-        body: text.into(),
-        source: None,
-    };
+    let mut skill =
+        Skill { file: file.into(), name: file.into(), summary: String::new(), body: text.into(), source: None };
     let Some((pairs, body)) = front_matter(text) else { return skill };
     skill.body = body.into();
     let (mut description, mut url, mut hash) = (None, String::new(), String::new());
@@ -118,7 +111,6 @@ pub fn parse(file: &str, text: &str) -> Skill {
             "name" if !value.is_empty() => skill.name = value,
             "summary" => summary = Some(value),
             "description" => description = Some(value),
-            "role" => skill.kind = SkillKind::Role(value),
             "source" => url = value,
             "source_hash" => hash = value,
             _ => {}
@@ -144,9 +136,6 @@ fn unquote(value: &str) -> &str {
 pub fn format(skill: &Skill) -> String {
     let line = |value: &str| value.replace(['\r', '\n'], " ").trim().to_string();
     let mut text = format!("---\nname: {}\nsummary: {}\n", line(&skill.name), line(&skill.summary));
-    if let SkillKind::Role(role) = &skill.kind {
-        text.push_str(&format!("role: {}\n", line(role)));
-    }
     if let Some(source) = &skill.source {
         text.push_str(&format!("source: {}\nsource_hash: {}\n", line(&source.url), line(&source.hash)));
     }
@@ -249,20 +238,18 @@ impl Remote {
         content_hash(&self.summary, &self.body)
     }
 
-    /// A new general skill from this file, linked to it.
+    /// A new skill from this file, linked to it.
     pub fn to_skill(&self) -> Skill {
         Skill {
             file: String::new(),
             name: self.name.clone(),
             summary: self.summary.clone(),
-            kind: SkillKind::General,
             body: self.body.clone(),
             source: Some(Source { url: self.url.clone(), hash: self.hash() }),
         }
     }
 
-    /// Takes this version into `skill`: its name, summary and body, recorded as synced. Its role
-    /// stays the user's.
+    /// Takes this version into `skill`: its name, summary and body, recorded as synced.
     pub fn apply_to(&self, skill: &mut Skill) {
         if !self.name.is_empty() {
             skill.name = self.name.clone();
@@ -427,12 +414,11 @@ pub fn diff(old: &str, new: &str) -> String {
 mod tests {
     use super::*;
 
-    fn skill(name: &str, kind: SkillKind) -> Skill {
+    fn skill(name: &str) -> Skill {
         Skill {
             file: String::new(),
             name: name.into(),
             summary: "What it covers".into(),
-            kind,
             body: "Use tabs.\n".into(),
             source: None,
         }
@@ -440,13 +426,13 @@ mod tests {
 
     #[test]
     fn files_parse_and_write_back() {
-        let ui = skill("UI", SkillKind::Role("UI".into()));
+        let ui = skill("UI");
         let text = format(&ui);
-        assert_eq!(text, "---\nname: UI\nsummary: What it covers\nrole: UI\n---\n\nUse tabs.\n");
+        assert_eq!(text, "---\nname: UI\nsummary: What it covers\n---\n\nUse tabs.\n");
         assert_eq!(parse("", &text), ui);
-        // An empty role is still a role skill, so a half-typed role survives a reload.
-        let empty_role = skill("Data", SkillKind::Role(String::new()));
-        assert_eq!(parse("", &format(&empty_role)).kind, SkillKind::Role(String::new()));
+        // A role line from older versions still loads, as a plain skill, and the next save drops it.
+        let old = parse("", "---\nname: UI\nsummary: What it covers\nrole: UI\n---\n\nUse tabs.\n");
+        assert_eq!((&old, format(&old)), (&ui, text));
 
         let crlf = "---\r\nname: \"House style\"\r\nsummary: Naming\r\n---\r\n\r\nBody\r\n";
         let parsed = parse("house-style", crlf);
@@ -454,14 +440,13 @@ mod tests {
             (parsed.name.as_str(), parsed.summary.as_str(), parsed.body.as_str()),
             ("House style", "Naming", "Body\r\n")
         );
-        assert_eq!(parsed.kind, SkillKind::General);
         let plain = parse("notes", "Just markdown\n---\n");
         assert_eq!((plain.name.as_str(), plain.body.as_str()), ("notes", "Just markdown\n---\n"));
     }
 
     #[test]
     fn a_source_round_trips_and_skill_md_front_matter_maps() {
-        let mut linked = skill("PDF", SkillKind::Role("Docs".into()));
+        let mut linked = skill("PDF");
         let url = "https://github.com/acme/skills/blob/main/pdf/SKILL.md";
         linked.source = Some(Source { url: url.into(), hash: "0123456789abcdef".into() });
         let text = format(&linked);
@@ -538,13 +523,11 @@ mod tests {
         assert!(edited_since_sync(&local));
         assert_eq!(update(&local, &v1), Some(Update::Current), "only the local file changed");
         assert_eq!(update(&local, &v2), Some(Update::Available { local_edited: true }), "both changed");
-        // Updating takes the new version and records it as synced; the role stays.
-        local.kind = SkillKind::Role("Docs".into());
+        // Updating takes the new version and records it as synced.
         let new = Remote { body: "v2\n".into(), ..remote };
         new.apply_to(&mut local);
         assert_eq!((local.body.as_str(), update(&local, &v2)), ("v2\n", Some(Update::Current)));
-        assert_eq!(local.kind, SkillKind::Role("Docs".into()));
-        assert_eq!(update(&skill("Plain", SkillKind::General), &v2), None, "an unlinked skill has no source");
+        assert_eq!(update(&skill("Plain"), &v2), None, "an unlinked skill has no source");
     }
 
     #[test]
@@ -570,10 +553,10 @@ mod tests {
     fn saving_names_the_file_after_the_skill() {
         let folder = tempfile::tempdir().unwrap();
         let folder = folder.path();
-        let mut first = skill("Roblox brain!", SkillKind::General);
+        let mut first = skill("Roblox brain!");
         save(folder, &mut first).unwrap();
         assert_eq!(first.file, "roblox-brain");
-        let mut second = skill("Roblox Brain", SkillKind::General);
+        let mut second = skill("Roblox Brain");
         save(folder, &mut second).unwrap();
         assert_eq!(second.file, "roblox-brain-2", "another skill's file is never overwritten");
 

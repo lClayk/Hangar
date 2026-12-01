@@ -12,7 +12,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::skills::{self, GithubLink, Remote, Update};
-use hangar_core::{Command, Env, PlaceIds, Skill, SkillKind, SyncMode, Workspace};
+use hangar_core::{Command, Env, PlaceIds, Skill, SyncMode, Workspace};
 use serde::Deserialize;
 
 use crate::agent::diff_lines;
@@ -455,16 +455,6 @@ fn legend(sign: &'static str, label: &'static str, color: u32) -> Div {
         .text_size(TEXT_SM)
         .child(div().font_family(MONO).text_color(rgb(color)).child(sign))
         .child(div().text_color(rgb(c().faint)).child(label))
-}
-
-/// Whether a role skill or general skill, as the Skills list tags it.
-pub fn kind_label(skill: &Skill) -> Option<String> {
-    match &skill.kind {
-        SkillKind::General => None,
-        SkillKind::Role(role) if role.is_empty() => Some("No role".into()),
-        SkillKind::Role(role) if role.eq_ignore_ascii_case(&skill.name) => None,
-        SkillKind::Role(role) => Some(role.clone()),
-    }
 }
 
 // ------------------------------------------------------------- Import from Rojo Manager

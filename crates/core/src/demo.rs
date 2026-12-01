@@ -20,12 +20,11 @@ fn line(at: SystemTime, level: Level, text: &str) -> OutputLine {
     OutputLine { at, level, text: text.into(), refs: Vec::new() }
 }
 
-fn skill(name: &str, summary: &str, kind: SkillKind) -> Skill {
+fn skill(name: &str, summary: &str) -> Skill {
     Skill {
         file: String::new(),
         name: name.into(),
         summary: summary.into(),
-        kind,
         body: format!("{summary}.\n"),
         source: None,
     }
@@ -204,11 +203,11 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         rules,
         places: vec![place(folder, "Lobby", 123456), place(folder, "Arena", 234567), place(folder, "Tutorial", 345678)],
         skills: vec![
-            skill("roblox-brain", "Roblox engine, Luau and Rojo basics every agent needs", SkillKind::General),
-            skill("house-style", "This game's naming, folder layout and code conventions", SkillKind::General),
-            skill("UI", "Building responsive Roblox UI from authored templates", SkillKind::Role("UI".into())),
-            skill("Data", "DataStore schemas, session locking and migrations", SkillKind::Role("Data".into())),
-            skill("Building", "Maps, props and lighting through Studio tools", SkillKind::Role("Building".into())),
+            skill("roblox-brain", "Roblox engine, Luau and Rojo basics every agent needs"),
+            skill("house-style", "This game's naming, folder layout and code conventions"),
+            skill("UI", "Building responsive Roblox UI from authored templates"),
+            skill("Data", "DataStore schemas, session locking and migrations"),
+            skill("Building", "Maps, props and lighting through Studio tools"),
         ],
         agents: vec![shop, lobby_ui, migration],
     }
@@ -222,11 +221,7 @@ fn obby(folder: &Path) -> Workspace {
         folder: Some(folder.into()),
         rules: Rules::default(),
         places: vec![place(folder, "Main", 456789)],
-        skills: vec![skill(
-            "roblox-brain",
-            "Roblox engine, Luau and Rojo basics every agent needs",
-            SkillKind::General,
-        )],
+        skills: vec![skill("roblox-brain", "Roblox engine, Luau and Rojo basics every agent needs")],
         agents: vec![],
     }
 }

@@ -185,30 +185,9 @@ impl Workspace {
         self.skills = self.folder.as_deref().map(skills::load).unwrap_or_default();
     }
 
-    /// The skills an agent in `role` gets: every general skill, and the role's own.
-    pub fn skills_for(&self, role: Option<&str>) -> Vec<String> {
-        self.skills
-            .iter()
-            .filter(|s| match &s.kind {
-                SkillKind::General => true,
-                SkillKind::Role(r) => Some(r.as_str()) == role,
-            })
-            .map(|s| s.name.clone())
-            .collect()
-    }
-
-    /// The roles the game's role skills name, in order, each once.
-    pub fn roles(&self) -> Vec<String> {
-        let mut roles: Vec<String> = Vec::new();
-        for skill in &self.skills {
-            if let SkillKind::Role(role) = &skill.kind
-                && !role.is_empty()
-                && !roles.contains(role)
-            {
-                roles.push(role.clone());
-            }
-        }
-        roles
+    /// The names of the game's skills, which every new agent gets.
+    pub fn skill_names(&self) -> Vec<String> {
+        self.skills.iter().map(|s| s.name.clone()).collect()
     }
 
     /// The place named `name` and its ID in the `env` experience, for publishing and Open Cloud
@@ -823,19 +802,10 @@ pub struct Skill {
     pub file: String,
     pub name: String,
     pub summary: String,
-    pub kind: SkillKind,
     /// The instructions agents get.
     pub body: String,
     /// Where it came from on GitHub, for skills imported from there (see `skills::Source`).
     pub source: Option<skills::Source>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum SkillKind {
-    /// Given to every agent.
-    General,
-    /// Given to agents working in this role, such as UI or Data.
-    Role(String),
 }
 
 /// An agent session: one MCP client working on one task in one lane. Saved as the header line of

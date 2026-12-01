@@ -323,7 +323,7 @@ const workPoints: Point[] = [
     title: "Skills in your repo",
     body: (
       <>
-        Instructions live in <Code>.hangar/skills</Code>, versioned with the game, for every agent or one role.
+        Instructions live in <Code>.hangar/skills</Code>, versioned with the game, for every agent.
       </>
     ),
   },

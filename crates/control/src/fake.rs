@@ -44,15 +44,15 @@ impl Fake {
 }
 
 fn skill() -> SkillSummary {
-    SkillSummary { name: "style".into(), summary: "How code is written here".into(), role: None }
+    SkillSummary { name: "style".into(), summary: "How code is written here".into() }
 }
 
 fn queued() -> QueuedTask {
-    QueuedTask { id: TaskId(3), title: "Fix the shop".into(), goal: "Prices show".into(), place: None, role: None }
+    QueuedTask { id: TaskId(3), title: "Fix the shop".into(), goal: "Prices show".into(), place: None }
 }
 
 fn task(id: TaskId, title: String, goal: String) -> Task {
-    Task { id, title, goal, place: None, role: Some("UI".into()), skills: vec![skill()] }
+    Task { id, title, goal, place: None, skills: vec![skill()] }
 }
 
 impl Handler for Fake {

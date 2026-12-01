@@ -1,5 +1,5 @@
 //! Menus: the account menu, the agent menu (the agent page's More, and right-click on an agent),
-//! Activity's agent filter, a place's menu, a skill's role picker, and right-click menus anchored
+//! Activity's agent filter, a place's menu, and right-click menus anchored
 //! at the cursor. One is open at a time (`Hangar::menu`). Up and Down move its one highlight, which the
 //! pointer moves too; Enter picks, Escape or a click outside closes.
 //!
@@ -32,8 +32,6 @@ pub enum MenuKind {
     RulePresets,
     /// What can be done with place `index`, and its switches: its More, or right-click on its row.
     Place(usize),
-    /// The roles skill `index` can be given to, and New role.
-    SkillRole(usize),
 }
 
 impl MenuKind {
@@ -43,7 +41,6 @@ impl MenuKind {
             MenuKind::Agent(_) | MenuKind::RulePresets => 210.,
             MenuKind::ActivityAgent => 230.,
             MenuKind::Key(_) | MenuKind::Place(_) => 190.,
-            MenuKind::SkillRole(_) => 200.,
         }
     }
 }
@@ -90,9 +87,6 @@ pub enum MenuAction {
     /// Opens place `index`'s journal: copies of the files two-way sync overwrote or deleted.
     OpenJournal(usize),
     RemovePlace(usize),
-    /// Gives skill `.0` to the game's role number `.1` (see `Workspace::roles`).
-    PickRole(usize, usize),
-    NewRole(usize),
 }
 
 /// What leads a menu item.
@@ -292,32 +286,6 @@ impl Hangar {
                 rows.push(danger("trash", "Remove", MenuAction::RemovePlace(index)));
                 rows
             }
-            MenuKind::SkillRole(skill) => {
-                let workspace = self.workspace();
-                let current = match workspace.skills.get(skill).map(|s| &s.kind) {
-                    Some(hangar_core::SkillKind::Role(role)) => Some(role.clone()),
-                    _ => None,
-                };
-                let mut rows: Vec<Row> = workspace
-                    .roles()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, role)| Row::Item {
-                        lead: Lead::Icon("user"),
-                        checked: current.as_ref() == Some(&role),
-                        label: role.into(),
-                        keys: None,
-                        danger: false,
-                        badge: 0,
-                        action: MenuAction::PickRole(skill, i),
-                    })
-                    .collect();
-                if !rows.is_empty() {
-                    rows.push(Row::Rule);
-                }
-                rows.push(item(Lead::Icon("plus"), "New role", MenuAction::NewRole(skill)));
-                rows
-            }
             MenuKind::RulePresets => RulePreset::ALL
                 .into_iter()
                 .map(|preset| item(Lead::Icon("shield"), preset.label(), MenuAction::RulePreset(preset)))
@@ -409,12 +377,6 @@ impl Hangar {
                 }
             }
             MenuAction::RemovePlace(place) => self.remove_place(place, window, cx),
-            MenuAction::PickRole(skill, role) => {
-                if let Some(role) = self.workspace().roles().into_iter().nth(role) {
-                    self.pick_role(skill, role, cx);
-                }
-            }
-            MenuAction::NewRole(skill) => self.open_new_role(skill, window, cx),
             MenuAction::RulePreset(preset) => {
                 self.run(Command::SetRules { workspace: self.workspace_id(), preset });
                 self.toast(format!("Rules set to {}", preset.label().to_lowercase()), cx);

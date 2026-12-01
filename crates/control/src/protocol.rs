@@ -63,7 +63,7 @@ pub struct Registered {
     pub workspace: String,
     /// Tasks the user queued for an agent to claim.
     pub tasks: Vec<QueuedTask>,
-    /// The skills index before a task picks a role: the general skills.
+    /// The skills index: every skill, which every agent gets.
     pub skills: Vec<SkillSummary>,
     /// What kind of host answered, so an agent tool offers only the calls it serves.
     #[serde(default)]
@@ -91,8 +91,6 @@ pub struct QueuedTask {
     pub goal: String,
     #[serde(default)]
     pub place: Option<String>,
-    #[serde(default)]
-    pub role: Option<String>,
 }
 
 /// The tasks the user queued.
@@ -115,7 +113,7 @@ pub struct StartTask {
     pub place: Option<String>,
 }
 
-/// The session's task, with the skills index for its role.
+/// The session's task, with the skills index.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub id: TaskId,
@@ -123,8 +121,6 @@ pub struct Task {
     pub goal: String,
     #[serde(default)]
     pub place: Option<String>,
-    #[serde(default)]
-    pub role: Option<String>,
     pub skills: Vec<SkillSummary>,
 }
 
@@ -592,7 +588,7 @@ pub struct StudioSync {
     pub problem: Option<String>,
 }
 
-/// The skills index for the session: general skills, plus its role's once it has a task.
+/// The skills index for the session: the skills its task was given, or every skill before it has one.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ListSkills;
 
@@ -600,9 +596,6 @@ pub struct ListSkills;
 pub struct SkillSummary {
     pub name: String,
     pub summary: String,
-    /// None for a general skill.
-    #[serde(default)]
-    pub role: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

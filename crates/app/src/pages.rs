@@ -5,12 +5,12 @@ use std::time::SystemTime;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Action, Choice, Env, Key, Rule, Settings, Skill, SkillKind, ago, pick_key, pick_key_for, skills};
+use hangar_core::{Action, Choice, Env, Key, Rule, Settings, Skill, ago, pick_key, pick_key_for, skills};
 
 use crate::agent::prop_row;
 use crate::appearance;
 use crate::forms::{Confirm, FolderFor, folder_row};
-use crate::imports::{SourceState, kind_label, short_source, source_repo};
+use crate::imports::{SourceState, short_source, source_repo};
 use crate::ipc::ToHost;
 use crate::menu::MenuKind;
 use crate::overview::{link, rich};
@@ -429,18 +429,15 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
 
 fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
-    let top = top_bar(icon("book", 16., c().muted), "Skills", None).child(info(
-        "skills-info",
-        "General skills go to every agent, role skills to agents working in that role. Each is a file in the game's .hangar/skills.",
-    ));
+    let top = top_bar(icon("book", 16., c().muted), "Skills", None)
+        .child(info("skills-info", "Every agent gets every skill. Each is a file in the game's .hangar/skills."));
     if workspace.folder.is_none() {
         let set = button("skills-game", "Set game folder", Tone::Primary, Some("folder"))
             .on_click(cx.listener(|this, _, _, cx| this.go(Page::Game, cx)));
         let line = "Skills live in the game's repo, in .hangar/skills. Set the game folder first.";
         return page(top, body("skills").child(column().child(empty(line, Some(set)))));
     }
-    let mut general = Vec::new();
-    let mut roles = Vec::new();
+    let mut rows = Vec::new();
     for (index, skill) in workspace.skills.iter().enumerate() {
         let state = view.source_state(skill);
         let update = matches!(state, Some(SourceState::Available { .. }));
@@ -456,12 +453,8 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                     14.,
                     c().faint,
                 )))
-            })
-            .children(kind_label(skill).map(tag));
-        match &skill.kind {
-            SkillKind::General => general.push(row.into_any_element()),
-            SkillKind::Role(_) => roles.push(row.into_any_element()),
-        }
+            });
+        rows.push(row.into_any_element());
     }
     let linked = workspace.skills.iter().any(|s| s.source.is_some());
     let top = top
@@ -484,7 +477,6 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                     file: String::new(),
                     name: String::new(),
                     summary: String::new(),
-                    kind: SkillKind::General,
                     body: String::new(),
                     source: None,
                 });
@@ -492,30 +484,16 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                 this.go(Page::Skill(index), cx);
             },
         )));
-    let (general_count, role_count) = (general.len(), roles.len());
-    page(
-        top,
-        body("skills").child(
-            column()
-                .child(h2_count("General", general_count).mt_0())
-                .child(if general.is_empty() {
-                    empty("No general skills. Every agent gets these.", None)
-                } else {
-                    list_card(general)
-                })
-                .child(h2_count("Roles", role_count))
-                .child(if roles.is_empty() {
-                    empty("No role skills. Agents working in a role get its skills.", None)
-                } else {
-                    list_card(roles)
-                }),
-        ),
-    )
+    let list = match rows.is_empty() {
+        true => empty("No skills yet. Every agent gets the skills added here.", None),
+        false => list_card(rows),
+    };
+    page(top, body("skills").child(column().child(list)))
 }
 
 /// One skill as a document beside its properties, like the agent page: the name as its title, the
 /// summary under it, and the instructions filling the page, every edit saved as it is typed. The
-/// panel says who gets it, where it came from, its file and who has it.
+/// panel says where it came from, its file and who has it.
 fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
     let skill = &workspace.skills[index];
@@ -580,36 +558,11 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
         .into_any_element()
 }
 
-/// The skill page's properties: who gets it, its GitHub source and update state, its file, size,
+/// The skill page's properties: its GitHub source and update state, its file, size,
 /// who has it, whether it is saved, and Delete at the bottom.
 fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     let workspace = view.workspace();
     let skill = &workspace.skills[index];
-    let general = skill.kind == SkillKind::General;
-    let on = Some(usize::from(!general));
-    let kind = segmented(
-        "skill-kind",
-        [("skill-general", "General", true), ("skill-role", "Role", false)].map(|(id, label, to_general)| {
-            segment(id, label, general == to_general).on_click(cx.listener(move |this, _, _, cx| {
-                this.slide_from("skill-kind", on);
-                this.set_skill_kind(index, to_general, cx)
-            }))
-        }),
-        on,
-        view.slid("skill-kind"),
-    );
-    let role = match &skill.kind {
-        SkillKind::Role(role) if !role.is_empty() => Some(role.clone()),
-        _ => None,
-    };
-    let picker = button_sm("skill-role-menu", role.clone().unwrap_or_else(|| "Pick a role".into()), Tone::Secondary)
-        .when(role.is_none(), |b| b.text_color(rgb(c().muted)))
-        .pr(px(6.))
-        .child(icon("chevron-down", 12., c().muted))
-        .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-            this.open_menu(MenuKind::SkillRole(index), e.position(), Anchor::TopLeft, cx)
-        }));
-
     let file = workspace.folder.as_ref().and_then(|folder| Some((folder.clone(), skills::path(folder, skill)?)));
     let path = match file {
         Some((folder, path)) => {
@@ -659,10 +612,10 @@ fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     let props = div()
         .flex()
         .flex_col()
-        .child(prop_row("Given to", kind))
-        .when(!general, |d| d.child(prop_row("Role", picker)))
-        .children(source_props(view, skill, index, cx))
-        .child(div().h(px(1.)).my(px(10.)).bg(rgb(c().divider)))
+        .children(
+            source_props(view, skill, index, cx)
+                .map(|source| source.child(div().h(px(1.)).my(px(10.)).bg(rgb(c().divider)))),
+        )
         .child(prop_row("File", path))
         .child(prop_row(
             "Size",

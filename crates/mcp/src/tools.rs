@@ -61,7 +61,7 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "task",
                 "description": "Your task. list: what the user queued. claim: take one. start: begin your own. The \
-                    reply names the skills for its role.",
+                    reply names the game's skills.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["list", "claim", "start"]},
                     "task": {"type": "integer", "description": "For claim"},
@@ -312,7 +312,7 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::App,
             json!({
                 "name": "skill",
-                "description": "Read a skill by name. Without name: the skills for your task.",
+                "description": "Read a skill by name. Without name: the game's skills.",
                 "inputSchema": {"type": "object", "additionalProperties": false,
                     "properties": {"name": {"type": "string"}}},
             }),
