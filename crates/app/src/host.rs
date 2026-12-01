@@ -20,7 +20,7 @@ use crate::hub::Hub;
 use crate::ipc::{self, ToHost, ToWindow, Unclean};
 use crate::tray::{self, Tray};
 use crate::updates::{self, Updater};
-use crate::{instance, log, platform};
+use crate::{instance, log, platform, startup};
 
 /// What the tray, second launches, the hub and the window process ask of the host.
 pub enum Msg {
@@ -31,15 +31,16 @@ pub enum Msg {
     NotificationClicked,
     /// The taskbar switched between light and dark: redraw the tray glyph to match.
     TaskbarTheme,
-    Quit,
+    /// Quit, and why (for the log): the tray's Quit or `Hangar.exe --quit`.
+    Quit(&'static str),
     /// The window process with this number is closing or gone.
     WindowClosed(u64),
     /// The window process with this number ended without closing its window first.
     WindowLost(u64),
     /// The updater's state changed: send it to the window.
     Updates,
-    /// An update is in place: quit, and start the new Hangar.exe.
-    Restart,
+    /// Quit and start Hangar.exe again, and why: an update is in place, or Settings' Restart.
+    Restart(&'static str),
     /// The hub's state changed: send the window a snapshot, update the tray, maybe notify.
     Changed,
 }
@@ -61,12 +62,12 @@ pub fn post(msg: Msg) {
     }
 }
 
-/// Why the host ends.
+/// Why the host ends, and the reason the log gives.
 #[derive(Clone, Copy)]
 enum Exit {
-    Quit,
-    /// An update was installed; the new Hangar.exe starts once this one is gone.
-    Restart,
+    Quit(&'static str),
+    /// Hangar.exe starts again once this one is gone (an update was installed, or Settings asked).
+    Restart(&'static str),
 }
 
 /// On the main thread, after `post`: handle the queued messages, and quit when one says so.
@@ -76,14 +77,18 @@ fn on_wake() {
         host.shutdown();
     }
     match exit {
-        Exit::Quit => log::exit("Quit"),
-        Exit::Restart => {
-            log::exit("restarting into the update");
+        Exit::Quit(reason) => log::exit(reason),
+        Exit::Restart(reason) => {
+            log::exit(reason);
             // The new host waits for this one to exit, so it can take the single-instance lock.
-            let started = std::env::current_exe()
-                .and_then(|exe| Command::new(exe).arg("--after").arg(std::process::id().to_string()).spawn());
+            let started = std::env::current_exe().and_then(|exe| {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let pid = std::process::id().to_string();
+                Command::new(exe).arg("--after").arg(pid).creation_flags(CREATE_NO_WINDOW).spawn()
+            });
             if let Err(error) = started {
-                log::line(&format!("could not start the updated Hangar: {error}"));
+                log::line(&format!("could not start Hangar again: {error}"));
             }
         }
     }
@@ -129,8 +134,8 @@ impl Host {
                         tray.update_glyph();
                     }
                 }
-                Msg::Quit => return Some(Exit::Quit),
-                Msg::Restart => return Some(Exit::Restart),
+                Msg::Quit(reason) => return Some(Exit::Quit(reason)),
+                Msg::Restart(reason) => return Some(Exit::Restart(reason)),
                 Msg::Updates => self.send(&ToWindow::Updates { state: self.updater.state() }),
                 Msg::WindowLost(id) => {
                     if self.window.as_ref().is_some_and(|(open, _)| *open == id) {
@@ -321,6 +326,7 @@ impl Host {
                         });
                     }
                     Ok(ToHost::CheckUpdates) => updater.check_now(),
+                    Ok(ToHost::Restart) => post(Msg::Restart("Restart from Settings")),
                     Ok(ToHost::InstallUpdate) => updater.install_now(),
                     Ok(ToHost::Closing) => {
                         closing = true;
@@ -362,16 +368,21 @@ fn show_error(text: &str) {
 }
 
 pub fn run() {
-    // Restarted after an update: the old host is still winding down and holds the instance lock.
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--quit") {
+        std::process::exit(instance::quit(Duration::from_secs(30)));
+    }
+    // Restarted: the old host is still winding down and holds the instance lock.
     if let Some(pid) = args.iter().position(|a| a == "--after").and_then(|at| args.get(at + 1)?.parse().ok()) {
         platform::wait_for_exit(pid, Duration::from_secs(30));
     }
     platform::init(on_wake);
     let (tx, inbox) = mpsc::channel();
     let _ = INBOX.set(tx);
+    // A start with Windows goes straight to the tray.
+    let background = args.iter().any(|arg| arg == startup::BACKGROUND);
     // A second launch asks this host to show its window, and exits.
-    if !instance::claim() {
+    if !instance::claim(background) {
         return;
     }
     log::init("host");
@@ -380,6 +391,7 @@ pub fn run() {
     updates::remove_replaced(&app_dir);
     let Some(data) = hangar_core::data_dir() else { return show_error("Hangar has no data folder.") };
     let store = Store::new(data.clone());
+    let first_run = !store.has_account();
     let account = match Hub::load(&store) {
         Ok(account) => account,
         Err(error) => {
@@ -400,6 +412,9 @@ pub fn run() {
     let unclean =
         log::begin_run(&format!("pid {}, parent {parent}, bridge port {port}, {build} build", std::process::id()))
             .map(|_| Unclean::Host);
+    if let Some(what) = startup::on_start(first_run) {
+        log::line(what);
+    }
     let handler: Arc<dyn Handler> = hub.clone();
     let control = ControlServer::start(handler, hub.notifier(), bridge.ok())
         .inspect_err(|error| hub.notice(format!("Agents cannot reach Hangar: {error}")))
@@ -418,7 +433,7 @@ pub fn run() {
         opened: 0,
         sink: Arc::default(),
         control,
-        updater: Updater::start(app_dir, || post(Msg::Updates), || post(Msg::Restart)),
+        updater: Updater::start(app_dir, || post(Msg::Updates), || post(Msg::Restart("restarting into the update"))),
         unclean,
         seen: alerts.waiting.iter().map(|w| (w.agent, w.event)).collect(),
         finished: alerts.finished.into_iter().map(|(agent, ..)| agent).collect(),
@@ -426,7 +441,9 @@ pub fn run() {
         notified: None,
     };
     HOST.with(|slot| *slot.borrow_mut() = Some(host));
-    post(Msg::Show(None));
+    if !background {
+        post(Msg::Show(None));
+    }
     post(Msg::Changed);
     platform::run();
 }

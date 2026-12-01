@@ -73,6 +73,8 @@ pub enum ToHost {
     CheckUpdates,
     /// Install the newest app update and restart.
     InstallUpdate,
+    /// Quit cleanly and start again (Settings > About).
+    Restart,
     /// The window is closing: a show request from now on opens a new window instead of reaching
     /// this one while its process winds down.
     Closing,

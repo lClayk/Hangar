@@ -63,6 +63,11 @@ impl Store {
         self.dir.join("demo")
     }
 
+    /// Whether an account was saved here: false on a brand-new data folder, before its first launch.
+    pub fn has_account(&self) -> bool {
+        self.account_path().exists()
+    }
+
     /// The saved account with its agents and skills, or None when nothing is saved yet.
     pub fn load(&self) -> io::Result<Option<Account>> {
         let bytes = match fs::read(self.account_path()) {

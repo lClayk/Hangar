@@ -147,7 +147,7 @@ pub fn forward_events() {
     MenuEvent::set_event_handler(Some(|event: MenuEvent| match event.id.as_ref() {
         "hangar-open" => host::post(Msg::Show(None)),
         "hangar-waiting" => host::post(Msg::ShowWaiting),
-        "hangar-quit" => host::post(Msg::Quit),
+        "hangar-quit" => host::post(Msg::Quit("Quit")),
         _ => {}
     }));
 }

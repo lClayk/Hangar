@@ -14,6 +14,7 @@ use crate::editor::Status as EditorStatus;
 use crate::forms::{Confirm, FolderFor, folder_row};
 use crate::gh::GhState;
 use crate::imports::{SourceState, short_source, source_repo};
+use crate::ipc::ToHost;
 use crate::menu::MenuKind;
 use crate::overview::{link, rich};
 use crate::theme::rgb;
@@ -1093,6 +1094,42 @@ fn editor_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     )
 }
 
+/// "Start with Windows": a switch over the registry's Run value (`startup.rs`), or a plain note in
+/// an isolated profile, which cannot start with Windows.
+fn startup_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
+    let hint = Some("Hangar starts in the tray when you sign in, so agents can always reach it.");
+    let Some(on) = view.startup else {
+        return setting("Start with Windows", hint, status_line(None, "Unavailable in isolated profiles"));
+    };
+    let id = "start-with-windows";
+    let control = div()
+        .id(id)
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.flipped = Some(id.into());
+            if let Err(error) = crate::startup::set(!on) {
+                this.toast(format!("Could not change Start with Windows: {error}"), cx);
+            }
+            this.startup = crate::startup::enabled();
+            cx.notify();
+        }))
+        .child(switch(on, (view.flipped.as_deref() == Some(id)).then(|| eid("switch-slide", on as usize))));
+    setting("Start with Windows", hint, control)
+}
+
+/// "Restart Hangar": quits the host cleanly and starts it again, window included.
+fn restart_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
+    let button = match view.restarting {
+        true => button("restart-hangar", "Restarting", Tone::Off, None),
+        false => button("restart-hangar", "Restart", Tone::Secondary, None).on_click(cx.listener(|this, _, _, cx| {
+            this.restarting = true;
+            this.link.send(&ToHost::Restart);
+            cx.notify();
+        })),
+    };
+    setting("Restart Hangar", Some("Quits cleanly and starts again."), button)
+}
+
 fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyElement {
     let s = &view.settings;
     // The top bar names the section, so each starts at its first group.
@@ -1142,6 +1179,29 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                     github(view, cx),
                 )
                 .into_any_element()]));
+        }
+        Section::Places => {
+            let new = &s.new_places;
+            page = page.child(h2("New places").mt_0()).child(card([
+                setting(
+                    "Sync with",
+                    Some("A folder with a Rojo or Argon toolchain file picks its own tool."),
+                    choice(view, "new-sync", new.sync, |s, v| s.new_places.sync = v, cx),
+                )
+                .into_any_element(),
+                setting(
+                    "Two-way sync",
+                    Some("Edits made in Studio are written back to the files."),
+                    toggle(view, "new-two-way", new.two_way, |s, on| s.new_places.two_way = on, cx),
+                )
+                .into_any_element(),
+                setting(
+                    "Protect live places",
+                    Some("Files never reach a live place's Studio until you turn Protected off in its menu."),
+                    toggle(view, "new-protected", new.protected, |s, on| s.new_places.protected = on, cx),
+                )
+                .into_any_element(),
+            ]));
         }
         Section::Notifications => {
             let n = &s.notify;
@@ -1209,7 +1269,9 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
             page = page.child(h2("Hangar").mt_0()).child(card([
                 version,
                 beta,
+                startup_row(view, cx).into_any_element(),
                 logs,
+                restart_row(view, cx).into_any_element(),
                 setting(
                     "Data folder",
                     Some("Settings, games and agent history live here."),

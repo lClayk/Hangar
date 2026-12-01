@@ -28,6 +28,7 @@ mod pages;
 mod places;
 mod platform;
 mod sources;
+mod startup;
 mod theme;
 mod tray;
 mod ui;

@@ -53,6 +53,7 @@ pub const ACCOUNTS: bool = true;
 pub enum Section {
     Appearance,
     Agents,
+    Places,
     Notifications,
     Privacy,
     Account,
@@ -60,9 +61,10 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [
+    pub const ALL: [Section; 7] = [
         Section::Appearance,
         Section::Agents,
+        Section::Places,
         Section::Notifications,
         Section::Privacy,
         Section::Account,
@@ -78,6 +80,7 @@ impl Section {
         match self {
             Section::Appearance => "Appearance",
             Section::Agents => "Agents",
+            Section::Places => "Places",
             Section::Notifications => "Notifications",
             Section::Privacy => "Privacy",
             Section::Account => "Account",
@@ -89,6 +92,7 @@ impl Section {
         match self {
             Section::Appearance => "contrast",
             Section::Agents => "bot",
+            Section::Places => "cube",
             Section::Notifications => "bell",
             Section::Privacy => "lock",
             Section::Account => "user",
@@ -184,6 +188,11 @@ pub struct Hangar {
     pub motion: Motion,
     /// The switch the user just flipped (a setting, a place's), so its knob slides.
     pub flipped: Option<SharedString>,
+    /// Whether this Hangar starts with Windows, read from the registry when the window opens and
+    /// after each change; None in an isolated profile, which cannot.
+    pub startup: Option<bool>,
+    /// Settings' Restart Hangar was clicked; the host is on its way out.
+    pub restarting: bool,
     /// The segmented control the user just moved, as (key, from, seq), so its thumb slides.
     slid: Option<(SharedString, usize, usize)>,
     slide_seq: usize,
@@ -275,6 +284,8 @@ impl Hangar {
             collapsed: Vec::new(),
             motion: Motion::default(),
             flipped: None,
+            startup: crate::startup::enabled(),
+            restarting: false,
             slid: None,
             slide_seq: 0,
             updates: Default::default(),
