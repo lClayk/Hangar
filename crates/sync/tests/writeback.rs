@@ -327,6 +327,18 @@ fn renames_and_moves_move_files_and_remap_ids() {
     assert!(dir.path().join("src/shared/Folder/Tools.luau").is_file());
     assert!(dir.path().join("src/shared/Folder/Tools.meta.json").is_file());
     assert_eq!(done.remap, vec![(tools, id(&tree, "ReplicatedStorage/Shared/Folder/Tools"))]);
+
+    // A folder removed while what is in it moves out, as undoing "make a folder and move into it"
+    // does: the moves happen before the folder goes.
+    let folder = id(&tree, "ReplicatedStorage/Shared/Folder");
+    let inside = id(&tree, "ReplicatedStorage/Shared/Folder/Inside");
+    let shared = id(&tree, "ReplicatedStorage/Shared");
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![Change::Removed { id: folder }, Change::Moved { id: inside, parent: shared, model: Vec::new() }]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/shared/Inside.luau"), "return true\n");
+    assert!(!dir.path().join("src/shared/Folder").exists());
 }
 
 #[test]
@@ -381,12 +393,13 @@ fn a_missing_path_folder_is_named_as_missing() {
     std::fs::write(dir.path().join("default.project.json"), project).unwrap();
     let mut tree = open(dir.path());
     let gui = InstanceBuilder::new("ScreenGui").with_name("ShopGui");
-    let done = write_back(dir.path(), &mut tree, |t| {
-        vec![Change::Added { parent: id(t, "StarterGui"), model: model(gui) }]
-    });
+    let done =
+        write_back(dir.path(), &mut tree, |t| vec![Change::Added { parent: id(t, "StarterGui"), model: model(gui) }]);
     let skipped: Vec<String> = done.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
     assert_eq!(
         skipped,
-        ["StarterGui/ShopGui: the folder src/gui does not exist; create it (default.project.json maps StarterGui there)"]
+        [
+            "StarterGui/ShopGui: the folder src/gui does not exist; create it (default.project.json maps StarterGui there)"
+        ]
     );
 }

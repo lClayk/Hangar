@@ -382,8 +382,10 @@ impl<'a> Builder<'a> {
                     missing = Some(full);
                 }
                 Some(_) => {
-                    self.class_hint =
-                        spec.class_name.clone().or_else(|| inferred_class(name, parent_class).then(|| name.to_string()));
+                    self.class_hint = spec
+                        .class_name
+                        .clone()
+                        .or_else(|| inferred_class(name, parent_class).then(|| name.to_string()));
                     base = self.path(ctx, &full);
                     self.class_hint = None;
                     if base.is_none() && !ctx.ignored(&full) {

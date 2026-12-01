@@ -6,7 +6,9 @@
 //! Instances a project file declares are left alone and reported as not written.
 //!
 //! Changes are planned against the tree as it is, then done in an order that keeps every planned
-//! path valid: file contents, additions, removals, moves, then renames (deepest first), then model
+//! path valid: file contents, additions, moves (before removals, so what moves out of a removed
+//! folder, as an undo of "make a folder and move into it" does, moves first), removals, then
+//! renames (deepest first), then model
 //! files. Each overwritten or deleted file is copied to the journal first. Afterwards the tree is
 //! refreshed from what was written, which gives the patch for the target's other Studios.
 
@@ -356,8 +358,8 @@ enum Follow {
 
 const CONTENT: usize = 0;
 const ADD: usize = 1;
-const REMOVE: usize = 2;
-const MOVE: usize = 3;
+const MOVE: usize = 2;
+const REMOVE: usize = 3;
 
 struct Plan<'a> {
     tree: &'a Tree,
