@@ -1,16 +1,23 @@
 //! The host's tray icon: Open Hangar and Quit, an "N waiting" entry while approvals wait, and
 //! Windows notifications. A left click opens the window; clicking a notification or the waiting
-//! entry opens it on the Inbox.
+//! entry opens it on the Inbox. The icon is Hangar's Gate glyph, white on a dark taskbar and black
+//! on a light one.
 
 use std::cell::Cell;
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetSystemMetricsForDpi, SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::Shell::{
     DefSubclassProc, NIF_GUID, NIF_INFO, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_DELETE,
     NIM_MODIFY, NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, SetWindowSubclass, Shell_NotifyIconW,
 };
+use windows::Win32::UI::WindowsAndMessaging::{SM_CXSMICON, WM_SETTINGCHANGE};
+use windows::core::{PCWSTR, w};
 
 use crate::host::{self, Msg};
 
@@ -55,7 +62,7 @@ impl Tray {
             .with_guid(guid)
             .with_tooltip("Hangar")
             .with_menu(Box::new(menu.clone()))
-            .with_icon(tray_icon::Icon::from_rgba(mark(), SIZE, SIZE)?)
+            .with_icon(glyph()?)
             .build()?;
         // SAFETY: tray-icon's window belongs to this thread and outlives the subclass.
         unsafe {
@@ -86,6 +93,13 @@ impl Tray {
         });
     }
 
+    /// Loads the glyph again for the taskbar's theme, after it switched between light and dark.
+    pub fn update_glyph(&self) {
+        if let Err(error) = glyph().and_then(|icon| Ok(self.icon.set_icon(Some(icon))?)) {
+            eprintln!("Could not update the tray icon: {error}");
+        }
+    }
+
     /// A Windows notification. Quiet hours and Focus are respected.
     pub fn notify(&self, title: &str, text: &str) {
         shell_notify(self.guid, Some(&self.icon), NIM_MODIFY, |data| {
@@ -97,7 +111,8 @@ impl Tray {
     }
 }
 
-/// Watches tray-icon's window for clicks on a notification, which it does not report itself.
+/// Watches tray-icon's window for clicks on a notification, which it does not report itself, and
+/// for the taskbar switching between light and dark.
 unsafe extern "system" fn clicks(
     hwnd: HWND,
     message: u32,
@@ -108,6 +123,13 @@ unsafe extern "system" fn clicks(
 ) -> LRESULT {
     if message == WM_TRAY_CALLBACK && lparam.0 as u32 == NIN_BALLOONUSERCLICK {
         host::post(Msg::NotificationClicked);
+    }
+    // SAFETY: WM_SETTINGCHANGE's lparam is null or a NUL-terminated string naming what changed.
+    if message == WM_SETTINGCHANGE
+        && lparam.0 != 0
+        && unsafe { PCWSTR(lparam.0 as *const u16).to_string() }.is_ok_and(|area| area == "ImmersiveColorSet")
+    {
+        host::post(Msg::TaskbarTheme);
     }
     // SAFETY: passes the message on to tray-icon's own procedure.
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
@@ -128,28 +150,42 @@ pub fn forward_events() {
     }));
 }
 
-const SIZE: u32 = 32;
+/// The glyph's icons in Hangar.exe (hangar.rc), each holding every tray size drawn on whole pixels.
+const GLYPH_WHITE: u16 = 2;
+const GLYPH_BLACK: u16 = 3;
 
-/// Hangar's mark, drawn here so the host needs no image files: a white rounded square with a
-/// hangar's arch cut out of it.
-fn mark() -> Vec<u8> {
-    let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            // Rounded square from 2 to 30 with radius 7.
-            let (cx, cy) = (fx.clamp(9., 23.), fy.clamp(9., 23.));
-            let edge = 7. - ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
-            let square = (edge + 0.5).clamp(0., 1.);
-            // The arch: a half disc on a box, open at the bottom.
-            let arch_edge =
-                if fy >= 17. { 7.5 - (fx - 16.).abs() } else { 7.5 - ((fx - 16.).powi(2) + (fy - 17.).powi(2)).sqrt() };
-            let arch = if fy > 26. { 0. } else { (arch_edge + 0.5).clamp(0., 1.) };
-            let alpha = (square * (1. - arch) * 255.) as u8;
-            pixels.extend_from_slice(&[255, 255, 255, alpha]);
-        }
-    }
-    pixels
+/// The glyph for the taskbar's theme, at the size Windows draws tray icons: 16 px at 100% scale,
+/// 24 at 150%, 32 at 200%.
+fn glyph() -> Result<tray_icon::Icon, Box<dyn std::error::Error>> {
+    let id = if light_taskbar() { GLYPH_BLACK } else { GLYPH_WHITE };
+    // SAFETY: plain calls. The host is not DPI aware, so this thread asks as an aware one for a
+    // moment, which gives the real system DPI instead of 96.
+    let size = unsafe {
+        let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+        SetThreadDpiAwarenessContext(previous);
+        u32::try_from(size).unwrap_or(16).max(16)
+    };
+    Ok(tray_icon::Icon::from_resource(id, Some((size, size)))?)
+}
+
+/// Whether the taskbar uses Windows' light theme. Dark when the setting is missing.
+fn light_taskbar() -> bool {
+    let mut light = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `light` and `size` outlive the call, and `size` holds the buffer's length.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut light).cast()),
+            Some(&mut size),
+        )
+    };
+    read.is_ok() && light != 0
 }
 
 /// Shell_NotifyIconW on the icon with this GUID.

@@ -28,6 +28,8 @@ pub enum Msg {
     /// Open the window on the Inbox of the game with the oldest waiting approval.
     ShowWaiting,
     NotificationClicked,
+    /// The taskbar switched between light and dark: redraw the tray glyph to match.
+    TaskbarTheme,
     Quit,
     /// The window process with this number is closing or gone.
     WindowClosed(u64),
@@ -94,6 +96,11 @@ impl Host {
                     self.show(first);
                 }
                 Msg::NotificationClicked => self.show(self.notified),
+                Msg::TaskbarTheme => {
+                    if let Some(tray) = &self.tray {
+                        tray.update_glyph();
+                    }
+                }
                 Msg::Quit => return false,
                 Msg::WindowClosed(id) => {
                     // Sent when the window starts closing and again when its process ends.
