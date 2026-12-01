@@ -65,6 +65,9 @@ pub const TOOLS_BRIDGE: u32 = 8;
 /// The first bridge with Studio tool batches, `children` in create, `paths` in set and move, and
 /// `unset` (attributes to remove).
 pub const BATCH_BRIDGE: u32 = 9;
+/// The first bridge that sets a service's properties from files (`properties` in a patch); an
+/// older one skips them, so its Studio is shown as needing the update.
+pub const PROPERTIES_BRIDGE: u32 = 11;
 /// How long an export or a render may take in Studio.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -393,6 +396,8 @@ struct Applied {
     /// Its hydrate found Studio and the files apart, and it waits for the user to pick a side in its
     /// widget (bridge 7): nothing is sent or written until then.
     choosing: bool,
+    /// It was sent a service's properties its bridge (older than PROPERTIES_BRIDGE) skips.
+    outdated: bool,
 }
 
 #[derive(Default)]
@@ -508,6 +513,10 @@ fn studio_sync(bridge: &Bridge, revision: u64) -> StudioSync {
         )),
         (None, _) => Some("runs an old Hangar bridge, which cannot sync files. Update the bridge.".into()),
         (_, Some((failed, error))) => Some(format!("could not apply revision {failed}: {error}")),
+        (Some(version), _) if bridge.sync.outdated => Some(format!(
+            "runs Hangar bridge {version}, which cannot set a service's properties from files. Update the Hangar \
+             plugin, then restart that Studio."
+        )),
         _ if bridge.sync.choosing => Some(format!(
             "waits for a choice in its Hangar widget, Use files or Keep Studio ({} differences); sync resolve \
              settles it too",
@@ -1032,9 +1041,13 @@ impl Server {
                 Ok(next) => {
                     let next = next.map(|q| (q.revision, q.for_bridge(bridge)));
                     if let Some((revision, patch)) = next {
+                        let properties = patch["updated"]
+                            .as_array()
+                            .is_some_and(|updates| updates.iter().any(|u| u.get("properties").is_some()));
                         answer.insert("sync".into(), patch);
                         if let Some(b) = state.bridges.get_mut(&bridge) {
                             b.sync.sent = Some(revision);
+                            b.sync.outdated |= properties && b.status.bridge.is_some_and(|v| v < PROPERTIES_BRIDGE);
                         }
                     }
                     if !owned {

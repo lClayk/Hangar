@@ -152,10 +152,11 @@ fn editing_the_project_file_reloads_it() {
     let patch = tree.refresh(&[project]).unwrap();
     assert_eq!(patch.added.len(), 1);
     assert_eq!(patch.added[0].parent, id(&tree, "ReplicatedStorage"));
+    // Studio cannot load a service from a model, so its properties go as JSON.
     let workspace = patch.updated.iter().find(|u| u.id == id(&tree, "Workspace")).unwrap();
-    let dom = common::read(workspace.model.as_ref().unwrap());
-    let gravity = dom.get_by_ref(dom.root().children()[0]).unwrap().properties.get(&"Gravity".into()).cloned();
-    assert_eq!(gravity, Some(Variant::Float32(50.0)));
+    assert!(workspace.model.is_none());
+    assert_eq!(workspace.properties, Some(serde_json::json!({ "Gravity": 50 })));
+    assert_eq!(patch.to_json()["updated"][0]["properties"]["Gravity"], 50);
 }
 
 #[test]
@@ -222,6 +223,7 @@ fn patches_serialize_to_the_bridge_shape() {
             name: None,
             source: Some("print(1)".into()),
             model: None,
+            properties: None,
             material_colors: None,
         }],
     };

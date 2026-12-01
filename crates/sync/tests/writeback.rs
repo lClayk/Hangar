@@ -403,3 +403,23 @@ fn a_missing_path_folder_is_named_as_missing() {
         ]
     );
 }
+
+#[test]
+fn a_service_studio_cannot_copy_says_where_its_properties_go() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![
+            Change::Properties { id: id(t, "ReplicatedStorage"), model: None },
+            Change::Properties { id: id(t, "ServerScriptService"), model: None },
+        ]
+    });
+    let skipped: Vec<String> = done.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
+    assert_eq!(
+        skipped,
+        [
+            "ReplicatedStorage: it is declared in default.project.json; change it there",
+            "ServerScriptService: Studio cannot copy a service's properties; set them in src/server/init.meta.json",
+        ]
+    );
+}

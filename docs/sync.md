@@ -160,7 +160,8 @@ Who owns what, and so where an edit goes:
 - Not written, and listed with why: anything declared in the project file (names, and properties of
   nodes without `$path`), anything under `$ignoreUnknownInstances` (Studio owns it), instances made
   from non-script files (`.json`, `.csv`, ...) except a `.txt` StringValue's `Value`, and values JSON
-  cannot hold in a `.meta.json`.
+  cannot hold in a `.meta.json`. A service's own properties are among them: Studio cannot copy a
+  service, so the reason names the `init.meta.json` to set them in.
 
 Values go in the implicit form where the property's type allows (`[1, 2, 3]`), else fully
 qualified; each is read back with the same rules the loader uses, and only kept if it reads back as
@@ -357,8 +358,14 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
 - `render` of a GUI in StarterGui shows the camera's view as it is, since Edit mode draws those
   GUIs over it, instead of failing for not being a part or model.
 
-## Bridge 11: moves into new instances
+## Bridge 11: services, moves into new instances
 
+- A service's properties travel as `properties` on its `updated` entry (`{"ShowDevelopmentGui":
+  false}`, values as a project file writes them, a removed key as the class default) instead of a
+  `model`, since Studio cannot load a service from a model. The bridge reads each value against
+  the type the property has now. An older bridge skips the key and applies the rest; its Studio
+  is shown with "Update the Hangar plugin" (`PROPERTIES_BRIDGE`). Attributes and tags on a service are not sent; the
+  target lists them as errors.
 - A synced instance moved into a new one in the same flush (a batch that creates `Gear` and moves
   `IronSword` into it) is held until the new instance has its id, then sent as a move, so its file
   moves and the journal and an undo treat it as one. Before, it went out inside the new instance's

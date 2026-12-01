@@ -875,6 +875,45 @@ local function replace(id: string, live: Instance, copy: Instance)
 	watchTree(copy)
 end
 
+-- A project file's JSON value as the type `current` has, or nil when it does not fit.
+local function fromJson(current: any, json: any): any
+	local kind = typeof(current)
+	if kind == typeof(json) and (kind == "boolean" or kind == "number" or kind == "string") then
+		return json
+	elseif kind == "EnumItem" then
+		for _, item in current.EnumType:GetEnumItems() do
+			if item.Name == json or item.Value == json then
+				return item
+			end
+		end
+		return nil
+	elseif type(json) ~= "table" then
+		return nil
+	end
+	local n = table.unpack
+	local ok, value = pcall(function(): any
+		if kind == "Color3" then
+			return Color3.new(n(json))
+		elseif kind == "Vector3" then
+			return Vector3.new(n(json))
+		elseif kind == "Vector2" then
+			return Vector2.new(n(json))
+		elseif kind == "UDim" then
+			return UDim.new(n(json))
+		elseif kind == "UDim2" then
+			return UDim2.new(json[1][1], json[1][2], json[2][1], json[2][2])
+		elseif kind == "NumberRange" then
+			return NumberRange.new(n(json))
+		elseif kind == "CFrame" then
+			return CFrame.new(n(json))
+		elseif kind == "Font" then
+			return Font.new(json.family, (Enum.FontWeight :: any)[json.weight], (Enum.FontStyle :: any)[json.style])
+		end
+		return nil
+	end)
+	return if ok then value else nil
+end
+
 local function update(change: any)
 	if type(change) ~= "table" then
 		error("each update must be a table", 0)
@@ -891,6 +930,19 @@ local function update(change: any)
 		else
 			copyOnto(live, copy)
 			copy:Destroy()
+		end
+	end
+	-- A service's properties, written the way a project file holds them (Studio cannot load a
+	-- service from a model). Each value is read against the type the property has now.
+	if type(change.properties) == "table" then
+		for name, json in change.properties do
+			local ok, current = read(live, name)
+			local value = if ok then fromJson(current, json) else nil
+			if value == nil or not pcall(function()
+				(live :: any)[name] = value
+			end) then
+				warn(`[Hangar] Could not set {live.Name}.{name} from files`)
+			end
 		end
 	end
 	if type(change.name) == "string" then

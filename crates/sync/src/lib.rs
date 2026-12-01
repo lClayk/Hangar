@@ -86,6 +86,9 @@ pub struct Updated {
     /// rbxm of the instance alone (no children, no `HangarId`), when properties other than its name
     /// and source changed: attributes and tags included.
     pub model: Option<Vec<u8>>,
+    /// A service's changed properties as `{"Name": json}`, in place of `model`: Studio cannot load
+    /// a service from a model. Values are written the way a project file holds them.
+    pub properties: Option<Value>,
     /// Terrain's `MaterialColors`, every material's color as `{"Grass": [r, g, b], ...}`, when it
     /// changed. Studio has no property for them (only `Terrain:SetMaterialColor`), so they travel
     /// apart from `model`.
@@ -122,6 +125,9 @@ impl Patch {
                 }
                 if let Some(model) = &u.model {
                     map.insert("model".into(), json!(b64(model)));
+                }
+                if let Some(properties) = &u.properties {
+                    map.insert("properties".into(), properties.clone());
                 }
                 if let Some(colors) = &u.material_colors {
                     map.insert("materialColors".into(), colors.clone());

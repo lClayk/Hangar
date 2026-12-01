@@ -500,7 +500,17 @@ impl<'a> Plan<'a> {
 
     fn properties(&mut self, id: &str, model: Option<&[u8]>) -> Result<(), String> {
         let (node, place) = self.locate(id)?;
-        let model = model.ok_or("Studio could not copy its properties")?;
+        // Studio sends no copy of a service: it cannot make one.
+        let Some(model) = model else {
+            return Err(match &place {
+                Where::Project => self.declared(),
+                Where::Dir(dir) if value::is_service(&node.class) => format!(
+                    "Studio cannot copy a service's properties; set them in {}",
+                    self.shown(&dir.join("init.meta.json"))
+                ),
+                _ => "Studio could not copy its properties".into(),
+            });
+        };
         let dom = read_model(model)?;
         let copy = dom.get_by_ref(dom.root().children()[0]).expect("read_model checks");
         if copy.class != node.class.as_str() {
@@ -1172,7 +1182,7 @@ fn written(class: &str, property: &str) -> bool {
     )
 }
 
-fn default(class: &str, property: &str) -> Option<&'static Variant> {
+pub(crate) fn default(class: &str, property: &str) -> Option<&'static Variant> {
     let db = value::database();
     let mut current = db.classes.get(class);
     while let Some(descriptor) = current {
@@ -1358,7 +1368,7 @@ fn enum_name(enum_name: &str, value: &Variant) -> Option<&'static str> {
 /// A property value as a project file holds it, the way Rojo reads it back as the same value:
 /// implicit where it has the property's type (`[1, 2, 3]` for a Vector3), else fully qualified.
 /// None when JSON cannot hold it.
-fn json_value(class: &str, property: &str, value: &Variant) -> Option<Value> {
+pub(crate) fn json_value(class: &str, property: &str, value: &Variant) -> Option<Value> {
     use Variant as V;
     let ty = value::property_type(class, property);
     let value = match (value, &ty) {
