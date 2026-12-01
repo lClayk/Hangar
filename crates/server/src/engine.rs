@@ -904,28 +904,31 @@ impl Server {
         let (patch, errors, rebuilt) = {
             let mut tree = sync.tree();
             let patch = tree.refresh(&paths);
-            let rebuilt = patch.is_some().then(|| (tree.watched_roots(), tree.sourcemap(false)));
-            (patch, tree.errors(), rebuilt)
+            let map = patch.is_some().then(|| tree.sourcemap(false));
+            (patch, tree.errors(), (tree.watched_roots(), map))
         };
         self.after_refresh(id, sync, patch, errors, rebuilt, None);
     }
 
-    /// Take in a refresh of the target's tree: watch its new roots, write its sourcemap, queue the
-    /// patch for its Studios (`origin`, the Studio whose edit it was, already has it), and log
-    /// what changed.
+    /// Take in a refresh of the target's tree: watch its roots (`rebuilt`, with the sourcemap when
+    /// the tree changed), write its sourcemap, queue the patch for its Studios (`origin`, the
+    /// Studio whose edit it was, already has it), and log what changed. Roots can change without
+    /// a patch (a `$path` folder made empty, a meta file that only fails), so they always go to
+    /// the watcher, which only touches what differs.
     fn after_refresh(
         &self,
         id: &TargetId,
         sync: &Arc<HangarSync>,
         patch: Option<Patch>,
         errors: Vec<FileError>,
-        rebuilt: Option<(Vec<PathBuf>, Value)>,
+        rebuilt: (Vec<PathBuf>, Option<Value>),
         origin: Option<u64>,
     ) {
         let mut lines = Vec::new();
-        if let Some((roots, map)) = rebuilt {
-            let watching = sync.watcher.get().map_or(Ok(()), |watcher| watcher.set_roots(roots));
-            lines.extend(watching.err());
+        let (roots, map) = rebuilt;
+        let watching = sync.watcher.get().map_or(Ok(()), |watcher| watcher.set_roots(roots));
+        lines.extend(watching.err());
+        if let Some(map) = map {
             lines.extend(sync.write_sourcemap(&map).err());
         }
         let (bridges, changed) = {
@@ -1183,8 +1186,8 @@ impl Server {
                     watcher.ignore_next_write(path);
                 }
             });
-            let rebuilt = done.patch.is_some().then(|| (tree.watched_roots(), tree.sourcemap(false)));
-            (done, tree.errors(), rebuilt)
+            let map = done.patch.is_some().then(|| tree.sourcemap(false));
+            (done, tree.errors(), (tree.watched_roots(), map))
         };
         self.after_refresh(id, sync, done.patch.clone(), errors, rebuilt, origin);
         let shown = |path: &Path| relative_to(&folder, path);

@@ -491,3 +491,42 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
     assert_eq!(result, json!({ "path": "ServerScriptService/Main", "file": file.to_string_lossy() }));
     assert_eq!(wrote.unwrap().files, ["wrote src/main.server.luau"]);
 }
+
+/// Waits up to 5 s for the target's file errors to satisfy `done`.
+fn wait_for_errors(server: &Arc<Server>, id: &TargetId, done: impl Fn(&[String]) -> bool) -> Vec<String> {
+    let start = std::time::Instant::now();
+    loop {
+        let errors = server.lock().targets[id].file_errors.clone();
+        if done(&errors) || start.elapsed() > Duration::from_secs(5) {
+            return errors;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_path_folder_made_after_the_sync_started_is_watched_inside() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = std::path::absolute(dir.path().join("game")).unwrap();
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel", "StarterGui": {"$path": "src/gui"}}}"#;
+    std::fs::write(folder.join("default.project.json"), project).unwrap();
+    let server = Server::new(dir.path().join("data"), Arc::new(TestHost::default()));
+    let place = TargetId::place("Lobby");
+    server.add_target(&place, &folder, Some("default.project.json".into()));
+    server.start(&place).unwrap();
+
+    // The folder appears with a meta file that only fails, so the tree changes no instance and
+    // makes no patch; the folder must still be watched from then on.
+    let gui = folder.join("src/gui");
+    std::fs::create_dir(&gui).unwrap();
+    let meta = gui.join("init.meta.json");
+    std::fs::write(&meta, r#"{"properties": {"Nope": 1}}"#).unwrap();
+    let errors = wait_for_errors(&server, &place, |e| e.iter().any(|e| e.contains("Nope")));
+    assert!(errors.iter().any(|e| e.starts_with("src/gui/init.meta.json")), "{errors:?}");
+    // Past the folder's own change notices, which a watch on its parent also reports.
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::write(&meta, "{}").unwrap();
+    let errors = wait_for_errors(&server, &place, |e| !e.iter().any(|e| e.contains("Nope")));
+    assert!(!errors.iter().any(|e| e.contains("Nope")), "{errors:?}");
+}
