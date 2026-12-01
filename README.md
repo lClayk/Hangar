@@ -64,7 +64,7 @@ Everything lives in `%LOCALAPPDATA%\Hangar`, or `HANGAR_DATA_DIR` when set:
 - `control.json` - the running app's control API (port, token, bridge port); `control-<port>.json` is a running `hangar-sync serve`'s.
 - `account.json` - keys (never their secrets) and workspaces: name, experiences, game folder, rules, places.
 - `sessions/<id>.jsonl` - one file per agent: a header line, then one line per event. It is the agent's activity history and audit log.
-- `demo/` - the demo games' folders, with their skills.
+- `demo/` - the demo games' folders, with their skills and a small Rojo project per place.
 - `journal/` - copies of files two-way sync overwrote or deleted, the newest 200 batches per place or lane.
 - `renders/` - the newest 20 renders agents asked for.
 - `luau-lsp/` - Roblox's type definitions for checks (refreshed weekly) and sourcemaps for targets not syncing.

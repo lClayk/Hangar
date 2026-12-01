@@ -105,11 +105,12 @@ impl Store {
         }
     }
 
-    /// Writes the demo account: account.json, its agents, and its games' skill files.
+    /// Writes the demo account: account.json, its agents, its games' skill files and place projects.
     pub fn seed(&self, now: SystemTime) -> io::Result<Account> {
         let demo_dir = self.demo_dir();
         remove_dir(&demo_dir)?;
         let mut account = demo::account(now, &demo_dir);
+        demo::write_projects(&account, &demo_dir)?;
         for workspace in &mut account.workspaces {
             let Some(folder) = workspace.folder.clone() else { continue };
             for skill in &mut workspace.skills {
@@ -242,6 +243,9 @@ mod tests {
         assert_eq!(game.places[0].mode, account.workspaces[1].places[0].mode);
         assert_eq!(game.folder, account.workspaces[1].folder);
         assert_eq!(game.skills, account.workspaces[1].skills, "the demo's skills are files in its folder");
+        let mut places = loaded.workspaces.iter().flat_map(|w| &w.places);
+        assert!(places.clone().all(|p| p.folder.join("default.project.json").is_file()), "demo places are projects");
+        assert!(places.all(|p| p.folder.starts_with(data.path())), "inside the data folder");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! A made-up account, seeded on the first launch (see `Store::seed`) and by About's Reset demo
-//! data. Its games' folders sit in the data folder's `demo`, so their skills are real files.
+//! data. Its games' folders sit in the data folder's `demo`, so their skills are real files and each
+//! place has a small real Rojo project (`write_projects`) that syncs as it is.
 
+use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -32,6 +34,26 @@ fn skill(name: &str, summary: &str, kind: SkillKind) -> Skill {
 /// A place whose project folder is inside the game's folder.
 fn place(game: &Path, name: &str, place_id: u64) -> Place {
     Place::new(name.into(), PlaceIds { live: Some(place_id), test: None }, game.join(name), SyncMode::Hangar)
+}
+
+/// Writes a minimal Rojo project into every demo place's folder: a project file and one server
+/// script. Only folders inside `folders` (the data folder's `demo`) are written.
+pub fn write_projects(account: &Account, folders: &Path) -> io::Result<()> {
+    let places = account.workspaces.iter().flat_map(|w| &w.places);
+    for place in places.filter(|p| p.folder.starts_with(folders)) {
+        let scripts = place.folder.join("src").join("server");
+        std::fs::create_dir_all(&scripts)?;
+        let project = serde_json::json!({
+            "name": place.name,
+            "tree": {
+                "$className": "DataModel",
+                "ServerScriptService": {"$className": "ServerScriptService", "Server": {"$path": "src/server"}},
+            },
+        });
+        std::fs::write(place.folder.join("default.project.json"), serde_json::to_string_pretty(&project)?)?;
+        std::fs::write(scripts.join("Main.server.luau"), format!("print(\"{} started\")\n", place.name))?;
+    }
+    Ok(())
 }
 
 const MY_GAME_LIVE: u64 = 1_111_111;
