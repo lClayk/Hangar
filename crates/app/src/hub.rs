@@ -939,11 +939,17 @@ impl Hub {
             }
             EngineEvent::Changed(_) => (self.changed)(),
             EngineEvent::Output { target, line } => {
+                // Errors, warnings and stack lines (info) link to the synced scripts they name.
+                let refs = match line.level {
+                    Level::Output => Vec::new(),
+                    _ => self.engine.script_refs(&target, &line.text),
+                };
                 let mut state = self.lock();
                 for (workspace, agent) in lane_agents(&state, &target) {
                     let Some((w, a)) = find(&state.account, workspace, agent) else { continue };
                     let output = &mut state.account.workspaces[w].agents[a].output;
-                    output.push(OutputLine { at: line.at, level: line.level, text: line.text.clone() });
+                    let (text, refs) = (line.text.clone(), refs.clone());
+                    output.push(OutputLine { at: line.at, level: line.level, text, refs });
                     if output.len() > OUTPUT_KEPT {
                         output.drain(..output.len() - OUTPUT_KEPT);
                     }

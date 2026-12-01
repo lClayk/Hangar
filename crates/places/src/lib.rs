@@ -64,6 +64,7 @@
 //!                                                      // server and clients, Studios of their own
 //! engine.stop_playtest(&id)?;
 //! engine.output(&id, since, Level::Warning, 100)?;     // OutputPage { lines, next }; also Event::Output
+//! engine.script_refs(&id, &line.text);                 // Vec<ScriptRef>: the synced files a line names
 //! engine.studio_tool(&id, "tree", args, Context::Edit)?;  // Hangar MCP's Studio tools (bridge 8)
 //!
 //! // The bridge plugin, built in process: dormant until its Hangar button is clicked, or until Hangar
@@ -90,6 +91,7 @@
 mod engine;
 pub mod install;
 pub mod lanes;
+mod output;
 mod procs;
 mod studio_process;
 #[cfg(windows)]

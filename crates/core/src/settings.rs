@@ -96,6 +96,12 @@ choice!(
 );
 
 choice!(
+    /// Where a script an Output line names opens: Detect picks the first editor found, System
+    /// opens the file without its line.
+    Editor { Detect => "Detect", VsCode => "VS Code", Cursor => "Cursor", Zed => "Zed", Windsurf => "Windsurf", System => "System" }
+);
+
+choice!(
     /// What happens to an approval nobody answers.
     Unanswered { Wait => "Keep waiting", Deny10 => "Deny after 10 min", Deny60 => "Deny after 1 hour" }
 );
@@ -144,6 +150,7 @@ pub struct Settings {
     /// Show a new agent's Studio instead of keeping it hidden.
     pub show_new_studios: bool,
     pub idle_close: IdleClose,
+    pub editor: Editor,
     pub unanswered: Unanswered,
     pub expiry_warning: ExpiryWarning,
     pub notify: Notify,

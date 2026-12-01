@@ -17,7 +17,7 @@ fn days(now: SystemTime, days: u64) -> SystemTime {
 }
 
 fn line(at: SystemTime, level: Level, text: &str) -> OutputLine {
-    OutputLine { at, level, text: text.into() }
+    OutputLine { at, level, text: text.into(), refs: Vec::new() }
 }
 
 fn skill(name: &str, summary: &str, kind: SkillKind) -> Skill {

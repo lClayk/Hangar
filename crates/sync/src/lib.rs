@@ -424,6 +424,18 @@ impl Tree {
         errors
     }
 
+    /// The file (or directory) behind the instance Studio names `full_name` (its GetFullName,
+    /// "ServerScriptService.Shop.Buy"). Names may hold dots, so each way of splitting is tried.
+    pub fn owner_of_full_name(&self, full_name: &str) -> Option<&Path> {
+        fn walk<'a>(node: &'a Node, rest: &str) -> Option<&'a Node> {
+            node.children.iter().find_map(|child| match rest.strip_prefix(child.name.as_str())? {
+                "" => Some(child.as_ref()),
+                more => walk(child, more.strip_prefix('.')?),
+            })
+        }
+        walk(&self.root, full_name)?.owner.as_deref()
+    }
+
     /// The file (or directory) a node comes from.
     pub fn owner(&self, id: &str) -> Option<&Path> {
         self.node(id)?.owner.as_deref()

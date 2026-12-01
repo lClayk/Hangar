@@ -274,6 +274,11 @@ fn owners_point_at_the_file_behind_each_node() {
     assert_eq!(owner("ReplicatedStorage/Shared/Thing/Root"), Some(absolute("src/shared/Thing.model.json")));
     assert_eq!(owner("ReplicatedStorage/Config"), Some(absolute("default.project.json")));
     assert_eq!(owner("ReplicatedStorage/Shared"), Some(absolute("src/shared")));
+    // As Studio's Output names them.
+    let named = |full_name: &str| tree.owner_of_full_name(full_name).map(Path::to_path_buf);
+    assert_eq!(named("ReplicatedStorage.Shared.Util"), Some(absolute("src/shared/Util.luau")));
+    assert_eq!(named("ReplicatedStorage.Lib"), Some(absolute("lib/src/init.luau")));
+    assert_eq!(named("ReplicatedStorage.Shared.Missing"), None);
     assert!(tree.ignores_unknown(&id(&tree, "ReplicatedStorage/Config")));
     assert!(!tree.ignores_unknown(&id(&tree, "ReplicatedStorage/Shared")));
 }

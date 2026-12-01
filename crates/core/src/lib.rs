@@ -20,7 +20,7 @@ mod store;
 pub use changes::{ChangeOp, StudioChange};
 pub use command::{Applied, Command};
 pub use settings::{
-    Choice, ExpiryWarning, IdleClose, Notify, Settings, Theme, Unanswered, custom_background, data_dir,
+    Choice, Editor, ExpiryWarning, IdleClose, Notify, Settings, Theme, Unanswered, custom_background, data_dir,
 };
 pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, Snapshot};
 pub use store::Store;
@@ -569,6 +569,10 @@ pub struct SyncStatus {
     /// Hangar sync: each of its Studios and the revision it applied, against `revision`.
     #[serde(default)]
     pub studios: Vec<StudioSync>,
+    /// The Hangar bridge version its syncing Studio loaded: None with no such Studio, 0 for a
+    /// bridge too old to report one.
+    #[serde(default)]
+    pub bridge: Option<u32>,
 }
 
 /// One Studio of a Hangar-synced place or lane.
@@ -886,6 +890,19 @@ pub struct OutputLine {
     pub at: SystemTime,
     pub level: Level,
     pub text: String,
+    /// The synced scripts the line names (an error's `Script:12:`, a stack line), as the host
+    /// found them; empty for most lines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<ScriptRef>,
+}
+
+/// A script an Output line names, found in the files its lane syncs from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRef {
+    /// The bytes of the line's text that name it, such as `ServerScriptService.Main:12`.
+    pub span: (usize, usize),
+    pub file: PathBuf,
+    pub line: u32,
 }
 
 /// A Studio Output line's MessageType, least severe first.

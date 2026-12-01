@@ -475,6 +475,7 @@ impl State {
                 locked_by,
                 selection,
                 studios,
+                bridge: edits.first().map(|(_, b)| b.status.bridge.unwrap_or(0)),
             },
             playtest: match reported.and_then(|r| r.playtest.as_deref()) {
                 Some("play") => Some(Playtest::Play),
@@ -533,6 +534,18 @@ fn studio_sync(bridge: &Bridge, revision: u64) -> StudioSync {
 /// A bridge polled recently, or is running a command it was handed.
 fn live(id: u64, bridge: &Bridge, link: &Link) -> bool {
     bridge.seen.elapsed() < BRIDGE_TTL || link.busy(id)
+}
+
+/// The fix for a Studio whose bridge is too old. Studio loads plugins only when it starts.
+const UPDATE_BRIDGE: &str = "Update the bridge (Hangar Settings > Agents, or plugin install with hangar-sync or \
+                             HangarMCP), then restart that Studio to load it.";
+
+/// A loaded bridge's version as an error says it: 0 is a bridge too old to report one.
+fn runs(loaded: u32) -> String {
+    match loaded {
+        0 => "0 (too old to report one)".into(),
+        version => version.to_string(),
+    }
 }
 
 fn missing(id: &TargetId) -> String {
@@ -1490,7 +1503,7 @@ impl Server {
         let bridge = self.bridge_for(id, context, tool_bridge(tool, &args), "This Studio tool")?;
         args.insert("tool".into(), Value::String(tool.into()));
         let (reply, wrote) = self.run_writing(bridge, "tool", Value::Object(args), LUAU_TIMEOUT);
-        let mut reply = reply?;
+        let mut reply = reply.map_err(|error| self.unknown_to_old(bridge, error))?;
         let sync = self.lock().targets.get(id).and_then(|t| t.hangar.clone());
         files_for_ids(&mut reply, sync.as_ref().map(|sync| sync.tree()).as_deref());
         Ok((reply, wrote))
@@ -1590,12 +1603,36 @@ impl Server {
         let state = self.lock();
         let b = state.bridges.get(&bridge).ok_or("That Studio's Hangar bridge is gone")?;
         match b.status.bridge.unwrap_or(0) {
-            loaded if loaded < version => Err(format!(
-                "{what} needs Hangar bridge {version}; this Studio runs {loaded}. Update the Hangar plugin (Settings > \
-                 Agents in Hangar, or plugin install with hangar-sync or HangarMCP), then restart that Studio."
-            )),
+            loaded if loaded < version => {
+                Err(format!("{what} needs Hangar bridge {version}; this Studio runs {}. {UPDATE_BRIDGE}", runs(loaded)))
+            }
             _ => Ok(()),
         }
+    }
+
+    /// A command's error, said as the old bridge it is when an older bridge did not know the
+    /// command (a tool added after it).
+    fn unknown_to_old(&self, bridge: u64, error: String) -> String {
+        let loaded = self.lock().bridges.get(&bridge).map(|b| b.status.bridge.unwrap_or(0));
+        let unknown = error.starts_with("Unknown Studio tool") || error.starts_with("Unknown Hangar bridge action");
+        match loaded {
+            Some(loaded) if unknown && loaded < crate::plugin::BRIDGE_VERSION => format!(
+                "This Studio runs Hangar bridge {}, older than {} ({error}). {UPDATE_BRIDGE}",
+                runs(loaded),
+                crate::plugin::BRIDGE_VERSION
+            ),
+            _ => error,
+        }
+    }
+
+    /// The file behind the script Studio names `full_name` in a target's Output, when the target
+    /// syncs and the script comes from a Luau file.
+    pub fn script_file(&self, id: &TargetId, full_name: &str) -> Option<PathBuf> {
+        let sync = self.lock().targets.get(id)?.hangar.clone()?;
+        let tree = sync.tree();
+        let file = tree.owner_of_full_name(full_name)?;
+        let luau = file.extension().is_some_and(|ext| ext == "luau" || ext == "lua");
+        luau.then(|| file.to_path_buf())
     }
 
     /// A bridge's large result, posted to /upload (see `run_for_upload`).

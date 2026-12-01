@@ -16,7 +16,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use hangar_core::{OpenStudio, StudioWrite, SyncMode, SyncState, SyncStatus};
+use hangar_core::{OpenStudio, ScriptRef, StudioWrite, SyncMode, SyncState, SyncStatus};
 use hangar_server::{
     BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Event, Host, Keep, LogLine, MAX_PLACE_NAME, OutputBatch, OutputPage,
     Playtest, Poll, Route, SYNC_TIMEOUT, Server, TargetId, file_stem, project_file, short_hash,
@@ -557,6 +557,21 @@ impl Engine {
             protected: synced.protected,
             playtest_sync: synced.playtest_sync,
         })
+    }
+
+    /// The synced scripts an Output line of the target names, each with its file (see `output`).
+    /// Scripts the target does not sync from a Luau file are left out.
+    pub fn script_refs(&self, id: &TargetId, text: &str) -> Vec<ScriptRef> {
+        let mentions = crate::output::mentions(text);
+        mentions
+            .into_iter()
+            .filter_map(|m| {
+                let file = crate::output::candidates(&m.full_name)
+                    .iter()
+                    .find_map(|name| self.server.script_file(id, name))?;
+                Some(ScriptRef { span: m.span, file, line: m.line })
+            })
+            .collect()
     }
 
     /// The target's recent sync log, oldest first.
