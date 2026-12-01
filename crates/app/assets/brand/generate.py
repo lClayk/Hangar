@@ -40,11 +40,13 @@ APP = {
     48: (2, 12.5, (11, 37, 4, 16.5, 25, 25, 32)),
     64: (2, 17, (14, 50, 6, 22, 33, 33, 43)),
 }
+# The tray glyph's small sizes run heavier than the master (wider jambs, a solid band under the roof's shoulders,
+# taller), so it reads as strongly as the tray's other icons instead of a thin arch.
 TRAY = {
-    16: (1, 15, 2, 5, 9, 9, 12),
-    20: (1, 19, 2, 6, 11, 11, 15),
-    24: (2, 22, 3, 7, 13, 13, 18),
-    32: (2, 30, 4, 10, 18, 18, 24),
+    16: (1, 15, 3, 4, 8, 9, 13),
+    20: (1, 19, 3, 5, 10, 11, 16),
+    24: (2, 22, 4, 6, 12, 13, 19),
+    32: (2, 30, 5, 8, 16, 17, 25),
     40: (3, 37, 5, 12, 22, 22, 30),
     48: (3, 45, 6, 15, 27, 26, 36),
 }
