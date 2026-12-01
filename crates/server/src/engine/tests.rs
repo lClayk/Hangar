@@ -530,3 +530,25 @@ fn a_path_folder_made_after_the_sync_started_is_watched_inside() {
     let errors = wait_for_errors(&server, &place, |e| !e.iter().any(|e| e.contains("Nope")));
     assert!(!errors.iter().any(|e| e.contains("Nope")), "{errors:?}");
 }
+
+#[test]
+fn a_sync_that_cannot_start_says_why_in_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let game = std::path::absolute(dir.path().join("MyGame")).unwrap();
+    std::fs::create_dir_all(&game).unwrap();
+    let folder = game.join("places/Lobby");
+    let server = Server::new(dir.path().join("data"), Arc::new(TestHost::default()));
+    let place = TargetId::place("Lobby");
+    server.add_target(&place, &folder, Some("default.project.json".into()));
+
+    let error = server.start(&place).unwrap_err();
+    assert!(error.contains("the folder places/Lobby does not exist in"), "{error}");
+    assert_eq!(server.logs(&place).last().map(|l| l.text.as_str()), Some(error.as_str()));
+
+    // Once the folder holds a project, under any name, the next start finds it.
+    std::fs::create_dir_all(&folder).unwrap();
+    let project = r#"{"name": "Lobby", "tree": {"$className": "DataModel"}}"#;
+    std::fs::write(folder.join("lobby.project.json"), project).unwrap();
+    server.start(&place).unwrap();
+    assert!(server.syncing(&place));
+}

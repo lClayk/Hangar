@@ -208,7 +208,8 @@ impl Tree {
                 .find(|(path, _)| *path == tree.project_file)
                 .map(|(_, message)| message.to_string())
                 .unwrap_or_else(|| "the file does not exist".into());
-            return Err(format!("Could not load {}: {reason}", tree.project_file.display()));
+            let name = tree.project_file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            return Err(format!("{name} does not load: {reason}"));
         };
         tree.root = root;
         Ok(tree)

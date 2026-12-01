@@ -417,7 +417,8 @@ impl Engine {
         if place.trim().is_empty() {
             return Err("Name the place".into());
         }
-        let project_file = project_file(folder)?;
+        // A folder without a project still adds, so starting its sync can say why in its log.
+        let project_file = project_file(folder).unwrap_or_else(|_| "default.project.json".into());
         let id = TargetId::place(place);
         let studio_place = match published {
             Some((place_id, universe_id)) => StudioPlace::Published { place_id, universe_id },

@@ -557,10 +557,21 @@ pub fn file_stem(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect()
 }
 
-/// The Rojo project file in `folder`: default.project.json, else the first *.project.json.
+/// The Rojo project file in `folder`: default.project.json, else the first *.project.json. Errors
+/// say what is missing in plain words.
 pub fn project_file(folder: &Path) -> Result<String, String> {
-    let mut files: Vec<String> = std::fs::read_dir(folder)
-        .map_err(|e| format!("Could not read {}: {e}", folder.display()))?
+    let entries = std::fs::read_dir(folder).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            // Name the part that is missing, from the deepest folder that exists.
+            let existing = folder.ancestors().skip(1).find(|a| a.is_dir());
+            match existing {
+                Some(base) => format!("the folder {} does not exist in {}", relative_to(base, folder), base.display()),
+                None => format!("the folder {} does not exist", folder.display()),
+            }
+        }
+        _ => format!("could not open the folder {}: {e}", folder.display()),
+    })?;
+    let mut files: Vec<String> = entries
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| name.ends_with(".project.json"))
@@ -568,7 +579,10 @@ pub fn project_file(folder: &Path) -> Result<String, String> {
     files.sort();
     match files.iter().any(|name| name == "default.project.json") {
         true => Ok("default.project.json".into()),
-        false => files.into_iter().next().ok_or_else(|| format!("{} has no Rojo project file", folder.display())),
+        false => files
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("{} has no Rojo project file (default.project.json)", folder.display())),
     }
 }
 
@@ -806,7 +820,24 @@ impl Server {
             let project = target.project_file.clone().ok_or_else(|| format!("{id} has no Rojo project to sync"))?;
             (target.folder.clone(), project)
         };
-        let tree = Tree::open(&folder.join(&project)).inspect_err(|error| self.log(id, error))?;
+        // The folder or its project may have gone or appeared since the target was added: look
+        // again, and say plainly in the log what keeps the sync from starting.
+        let failed = |error: String| {
+            let line = format!("Sync could not start: {error}. Create it or point the place at the right folder.");
+            self.log(id, &line);
+            line
+        };
+        let project = match folder.join(&project).is_file() {
+            true => project,
+            false => {
+                let found = project_file(&folder).map_err(failed)?;
+                self.lock().target(id)?.project_file = Some(found.clone());
+                found
+            }
+        };
+        let tree = Tree::open(&folder.join(&project))
+            .map_err(|error| format!("Sync could not start: {error}"))
+            .inspect_err(|error| self.log(id, error))?;
         let (roots, errors, map) = (tree.watched_roots(), tree.errors(), tree.sourcemap(false));
         let sourcemap = folder.join("sourcemap.json");
         let written = std::fs::read_to_string(&sourcemap).unwrap_or_default();
