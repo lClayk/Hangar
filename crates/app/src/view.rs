@@ -44,10 +44,9 @@ pub enum Page {
     Agent(usize),
 }
 
-/// Accounts (Clerk) and usage data (PostHog) are not wired up yet, so Settings hides Privacy and
-/// Account and the account menu hides the profile, Account and Sign out. Their settings are still
-/// saved. Turn this on once they do something.
-pub const ACCOUNTS: bool = false;
+/// Settings shows Privacy and Account, and the account menu the profile, Account and Sign out.
+/// Off hides them all; their settings are saved either way.
+pub const ACCOUNTS: bool = true;
 
 /// A part of Settings, each with its own page.
 #[derive(Clone, Copy, PartialEq, Eq)]
