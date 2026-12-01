@@ -150,7 +150,14 @@ pub fn line_of(agent: &Agent, event: &Event) -> Line {
                 ),
             }
         }
-        EventKind::StudioTool { tool } => line("window", p.muted, &[("Used Studio tool ", false), (tool, true)]),
+        // A change reads as what it did; a look as the tool's name.
+        EventKind::StudioTool { change: Some(change), .. } => {
+            let what = hangar_core::changes::summary([change]);
+            line("window", p.muted, &[(&what, true), (if change.reverted { ", reverted" } else { "" }, false)])
+        }
+        EventKind::StudioTool { tool, change: None } => {
+            line("window", p.muted, &[("Used Studio tool ", false), (tool, true)])
+        }
         EventKind::StudioWrote { files, skipped } => {
             let wrote = match files.len() {
                 1 => "Studio wrote 1 file".to_string(),
@@ -1178,7 +1185,7 @@ mod tests {
     fn runs_of_studio_calls_fold_into_one_entry() {
         let now = SystemTime::now();
         let event = |kind| Event { at: now, kind };
-        let tool = || event(EventKind::StudioTool { tool: "get_instance".into() });
+        let tool = || event(EventKind::StudioTool { tool: "get_instance".into(), change: None });
         let luau =
             |error: Option<&str>| event(EventKind::RanLuau { code: "print(1)".into(), error: error.map(Into::into) });
         let events =

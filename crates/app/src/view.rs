@@ -545,6 +545,11 @@ impl Hangar {
             ToWindow::KeyChecked { id, result } => self.key_checked(id, result, window, cx),
             ToWindow::Diff { id, result, path } => self.diff_answer(id, result, path, cx),
             ToWindow::SyncLog { id, lines } => self.sync_log_answer(id, lines, cx),
+            ToWindow::Reverted { result: Ok(done) } => self.toast(done, cx),
+            ToWindow::Reverted { result: Err(why) } => {
+                self.show_notice(why);
+                cx.notify();
+            }
             ToWindow::KeyRechecked { key, result } => self.key_rechecked(key, result, cx),
             ToWindow::SkillChecks { checks } => self.skill_checks_answer(checks, cx),
             ToWindow::GithubOffered { id, result } => self.github_offered(id, result, cx),

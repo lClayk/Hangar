@@ -8,6 +8,7 @@
 //! file per agent. Skills are markdown files in the game's repo (`skills.rs`). Key secrets are
 //! never in the model; the host keeps them in Windows Credential Manager under each `Key::id`.
 
+pub mod changes;
 mod command;
 pub mod demo;
 pub mod discover;
@@ -16,6 +17,7 @@ pub mod skills;
 mod snapshot;
 mod store;
 
+pub use changes::{ChangeOp, StudioChange};
 pub use command::{Applied, Command};
 pub use settings::{
     Choice, ExpiryWarning, IdleClose, Notify, Settings, Theme, Unanswered, custom_background, data_dir,
@@ -957,9 +959,11 @@ pub enum EventKind {
         #[serde(default)]
         error: Option<String>,
     },
-    /// A call to the outside Studio MCP, by its tool name.
+    /// A Studio tool call, by its tool name, with what it changed in Studio when it did.
     StudioTool {
         tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change: Option<StudioChange>,
     },
     /// Luau the agent ran in its lane's Studio; `error` when it failed.
     RanLuau {

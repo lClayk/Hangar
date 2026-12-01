@@ -22,9 +22,9 @@ use hangar_control::{
     StudioReply, SyncCall, SyncReply, TargetSync, Task, TaskId, VersionType,
 };
 use hangar_core::{
-    Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, Command, Decision, Env, Event, EventKind,
-    Finish, IdleClose, Keep, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds, Settings, Snapshot,
-    Store, Studio, SyncMode, SyncStatus, Unanswered, WorkspaceId, pick_key_for, skills,
+    Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
+    EventKind, Finish, IdleClose, Keep, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds, Settings,
+    Snapshot, Store, Studio, SyncMode, SyncStatus, Unanswered, WorkspaceId, pick_key_for, skills,
 };
 use hangar_places::{Engine, Event as EngineEvent, StudioState, TargetId, install, lanes};
 use serde::{Deserialize, Serialize};
@@ -423,6 +423,52 @@ impl Hub {
             Some(folder) => (lanes::file_diff(&folder, file), Some(folder.join(file))),
             None => (Err("This game has no folder to read the diff from.".into()), None),
         }
+    }
+
+    /// Reverts the agent's Studio changes `ids` (their bridge ids) in its lane's Studio, newest
+    /// first, as one undo step there; all or none. Answers what to tell the user. Blocks on Studio;
+    /// call it off the main thread.
+    pub fn revert(&self, workspace: WorkspaceId, agent: AgentId, ids: Vec<String>) -> Result<String, String> {
+        let found = {
+            let state = self.lock();
+            let session = state.sessions.values().find(|s| s.workspace == workspace && s.agent == Some(agent));
+            session.and_then(|s| Some((s.id, s.lane.as_ref()?.target.clone())))
+        };
+        let (session, target) =
+            found.ok_or("Its Studio closed with its session, so Hangar can no longer revert these changes.")?;
+        let args = json!({ "ids": ids });
+        let context = hangar_server::context(LuauContext::Edit);
+        self.engine.studio_tool(&target, "revert", args, context).map_err(|e| format!("Nothing reverted: {e}."))?;
+        // Studio's undo does not track an instance put back or a script's source.
+        let mut untracked = false;
+        {
+            let mut state = self.lock();
+            if let Some((w, a)) = find(&state.account, workspace, agent) {
+                for event in &mut state.account.workspaces[w].agents[a].events {
+                    if let EventKind::StudioTool { change: Some(change), .. } = &mut event.kind
+                        && ids.contains(&change.id)
+                    {
+                        change.reverted = true;
+                        untracked |= change
+                            .ops
+                            .iter()
+                            .any(|op| matches!(op, ChangeOp::Removed { .. } | ChangeOp::Source { .. }));
+                    }
+                }
+                self.save_agent(&state, workspace, agent);
+            }
+        }
+        // Two-way sync may have written the revert to files.
+        self.refresh_diff(session);
+        (self.changed)();
+        let what = match ids.len() {
+            1 => "Reverted".to_string(),
+            n => format!("Reverted {n} changes"),
+        };
+        Ok(match untracked {
+            false => format!("{what}. Undo in Studio brings it back."),
+            true => format!("{what}. Undo in Studio brings it back, except removed instances and script edits."),
+        })
     }
 
     /// Applies a command from the window, saves what it changed, and makes its side effects.
@@ -1312,8 +1358,11 @@ impl Handler for Hub {
         self.refresh_diff(session);
         let target = self.playing_target(session, call.context)?;
         let tool = call.tool.name();
-        let ran = self.engine.studio_tool(&target, tool, call.args, hangar_server::context(call.context));
-        self.record(session, EventKind::StudioTool { tool: tool.into() });
+        let mut ran = self.engine.studio_tool(&target, tool, call.args, hangar_server::context(call.context));
+        // What it changed is the window's to show and revert; the agent's reply already says it.
+        let change = ran.as_mut().ok().and_then(|(result, _)| result.as_object_mut()?.remove("change"));
+        let change = change.and_then(|change| serde_json::from_value(change).ok());
+        self.record(session, EventKind::StudioTool { tool: tool.into(), change });
         let (result, wrote) = ran.map_err(ControlError::bad)?;
         Ok(StudioReply { result, wrote })
     }

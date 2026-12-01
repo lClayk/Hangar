@@ -228,6 +228,13 @@ impl Host {
                             let _ = replies.send(ipc::line(&ToWindow::Diff { id, result, path }));
                         });
                     }
+                    Ok(ToHost::Revert { workspace, agent, changes }) => {
+                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
+                        std::thread::spawn(move || {
+                            let result = hub.revert(workspace, agent, changes);
+                            let _ = replies.send(ipc::line(&ToWindow::Reverted { result }));
+                        });
+                    }
                     Ok(ToHost::SyncLog { id, workspace, place, lane }) => {
                         let (hub, replies) = (Arc::clone(&hub), replies.clone());
                         std::thread::spawn(move || {

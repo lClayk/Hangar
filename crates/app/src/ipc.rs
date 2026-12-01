@@ -34,6 +34,12 @@ pub enum ToHost {
         agent: AgentId,
         file: String,
     },
+    /// Revert the agent's Studio changes `changes` (their ids); the answer is `reverted`.
+    Revert {
+        workspace: WorkspaceId,
+        agent: AgentId,
+        changes: Vec<String>,
+    },
     /// The whole sync log of place `place` (`lane` 0) or its lane; the answer carries `id`.
     SyncLog {
         id: u64,
@@ -102,6 +108,10 @@ pub enum ToWindow {
     SyncLog {
         id: u64,
         lines: Vec<String>,
+    },
+    /// How a revert went: what to tell the user, or why nothing was reverted.
+    Reverted {
+        result: Result<String, String>,
     },
     /// What checking linked skills against GitHub found, one per source.
     SkillChecks {

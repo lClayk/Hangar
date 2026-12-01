@@ -1,6 +1,6 @@
-//! The agent page: the task as a document (goal, summary, timeline) beside a 300px panel of its
-//! properties, session allowances, actions and Studio's Output; and the read-only diff sheet its
-//! changed files open.
+//! The agent page: the task as a document (goal, summary, what it changed in Studio, timeline)
+//! beside a 300px panel of its properties, session allowances, actions and Studio's Output; and the
+//! read-only diff sheet its changed files open.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -8,9 +8,13 @@ use std::time::{Duration, SystemTime};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Agent, AgentId, ApprovalState, Command, EventKind, Level, Status, Studio, SyncState, ago};
+use hangar_core::changes::{shown_value, summary as change_summary};
+use hangar_core::{
+    Agent, AgentId, ApprovalState, ChangeOp, Command, EventKind, Level, Status, Studio, StudioChange, SyncState, ago,
+};
 
 use crate::forms::Confirm;
+use crate::ipc::ToHost;
 use crate::menu::MenuKind;
 use crate::overview::{approval_card, entries, event_row, finished, line_of, link, place_label, plain, rich};
 use crate::pages::top_bar;
@@ -112,6 +116,176 @@ fn summary(agent: &Agent, now: SystemTime) -> Option<Div> {
     )
 }
 
+/// Studio changes listed before "Show older" unfolds the rest.
+const RECENT_CHANGES: usize = 10;
+/// The `unfolded` key under an agent that shows all its Studio changes.
+const ALL_CHANGES: usize = usize::MAX;
+
+/// What the agent changed in Studio through its tools: a line summing up what still stands, with
+/// Revert all, then one row per tool call, newest first, unfolding to before and after values, each
+/// revertible while its lane's Studio runs. Luau runs are counted, not listed: Hangar cannot see
+/// what they changed. None when its tools changed nothing.
+fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>) -> Option<Div> {
+    let agent = &view.workspace().agents[index];
+    let changes: Vec<(usize, SystemTime, &StudioChange)> = agent
+        .events
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(i, e)| match &e.kind {
+            EventKind::StudioTool { change: Some(change), .. } => Some((i, e.at, change)),
+            _ => None,
+        })
+        .collect();
+    if changes.is_empty() {
+        return None;
+    }
+    let id = agent.id;
+    let standing: Vec<String> = changes.iter().filter(|(.., c)| !c.reverted).map(|(.., c)| c.id.clone()).collect();
+    let live = agent.live();
+    let luau = agent.events.iter().filter(|e| matches!(e.kind, EventKind::RanLuau { error: None, .. })).count();
+
+    let head = div()
+        .flex()
+        .items_center()
+        .mt(px(32.))
+        .mb(px(4.))
+        .child(h2_count("Studio changes", changes.len()).mt_0().mb_0())
+        .child(div().flex_1())
+        .when(live && standing.len() > 1, |d| {
+            let ids = standing.clone();
+            d.child(
+                button_sm("revert-all", "Revert all", Tone::Secondary)
+                    .tooltip(tip("Take back every change below in one undo step in Studio"))
+                    .on_click(cx.listener(move |this, _, _, _| this.revert_studio(id, ids.clone()))),
+            )
+        });
+    let line = match standing.len() {
+        0 => "All reverted".to_string(),
+        _ => change_summary(changes.iter().filter(|(.., c)| !c.reverted).map(|(.., c)| *c)),
+    };
+
+    let all = view.unfolded.contains(&(id, ALL_CHANGES));
+    let shown = if all { changes.len() } else { changes.len().min(RECENT_CHANGES) };
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for &(event, at, change) in &changes[..shown] {
+        let open = view.unfolded.contains(&(id, event));
+        let action = if change.reverted {
+            tag("Reverted").into_any_element()
+        } else if live {
+            let ids = vec![change.id.clone()];
+            button_sm(eid("revert", event), "Revert", Tone::Ghost)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.revert_studio(id, ids.clone());
+                }))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        let head = card_row()
+            .id(eid("studio-change", event))
+            .min_h(px(38.))
+            .py(px(6.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.unfolded.remove(&(id, event)) {
+                    this.unfolded.insert((id, event));
+                }
+                cx.notify();
+            }))
+            .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(if change.reverted { c().faint } else { c().text }))
+                    .child(change_summary([change])),
+            )
+            .child(time(ago(at, now)))
+            .child(action);
+        rows.push(head.into_any_element());
+        if open {
+            let mut ops = div().flex().flex_col().gap(px(4.)).px(px(16.)).pt(px(2.)).pb(px(10.)).pl(px(40.));
+            for op in &change.ops {
+                ops = ops.child(op_line(op));
+            }
+            if change.more > 0 {
+                ops = ops.child(meta(format!("{} more not listed", change.more)).text_color(rgb(c().faint)));
+            }
+            rows.push(ops.into_any_element());
+        }
+    }
+    if changes.len() > shown {
+        let older = changes.len() - shown;
+        rows.push(
+            card_row()
+                .id("studio-changes-older")
+                .min_h(px(34.))
+                .py(px(6.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.unfolded.insert((id, ALL_CHANGES));
+                    cx.notify();
+                }))
+                .child(meta(format!("Show {older} older")))
+                .into_any_element(),
+        );
+    }
+    let mut notes = Vec::new();
+    if !live && !standing.is_empty() {
+        notes.push("Its Studio closed, so these can no longer be reverted from Hangar.".to_string());
+    }
+    if luau > 0 {
+        let times = if luau == 1 { "once".to_string() } else { format!("{luau} times") };
+        notes.push(format!("It also ran Luau {times}; Hangar can't see what Luau changes, so they aren't listed."));
+    }
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .child(head)
+            .child(meta(line).mb(px(12.)))
+            .child(card(rows))
+            .children(notes.into_iter().map(|note| meta(note).mt(px(8.)).text_color(rgb(c().faint)))),
+    )
+}
+
+/// One thing a change did, as a line under it: what, where, and before and after for a value.
+fn op_line(op: &ChangeOp) -> Div {
+    let (glyph, color, detail) = match op {
+        ChangeOp::Created { class, count, .. } => {
+            let more = if *count > 1 { format!(", {count} instances") } else { String::new() };
+            ("plus", c().green, format!("Created {class}{more}"))
+        }
+        ChangeOp::Removed { class, .. } => ("minus", c().red, format!("Removed {class}")),
+        ChangeOp::Moved { from, .. } => ("pencil", c().muted, format!("Moved from {from}")),
+        ChangeOp::Set { name, before, after, .. } => {
+            ("pencil", c().muted, format!("{name}: {} \u{2192} {}", shown_value(before), shown_value(after)))
+        }
+        ChangeOp::Source { .. } => ("pencil", c().muted, "Edited its source".to_string()),
+    };
+    div().flex().items_start().gap(px(8.)).child(icon(glyph, 12., color).mt(px(3.)).flex_shrink_0()).child(
+        div()
+            .flex()
+            .flex_wrap()
+            .min_w_0()
+            .gap_x(px(8.))
+            .child(mono(op.path().to_string()).text_color(rgb(c().text)))
+            .child(meta(detail)),
+    )
+}
+
+impl Hangar {
+    /// Asks the host to revert the agent's Studio changes `ids`; its answer is a toast, or the
+    /// notice banner saying why nothing was reverted.
+    pub fn revert_studio(&mut self, agent: AgentId, ids: Vec<String>) {
+        let workspace = self.workspace_id();
+        self.link.send(&ToHost::Revert { workspace, agent, changes: ids });
+    }
+}
+
 /// The agent's timeline: each entry on one rail, cards indented to the text, runs of repetitive
 /// events folded until clicked open.
 fn timeline(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>) -> Div {
@@ -134,7 +308,7 @@ fn timeline(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hanga
             };
             let mut tools: Vec<&str> = Vec::new();
             for event in &agent.events[range.clone()] {
-                if let EventKind::StudioTool { tool } = &event.kind
+                if let EventKind::StudioTool { tool, .. } = &event.kind
                     && !tools.contains(&tool.as_str())
                 {
                     tools.push(tool);
@@ -660,6 +834,7 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
                         .child(agent.goal.clone()),
                 )
                 .children(summary(agent, now))
+                .children(studio_changes(view, index, now, cx))
                 .child(h2("Activity"))
                 .child(timeline(view, index, now, cx)),
         );
