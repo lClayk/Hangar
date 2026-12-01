@@ -15,7 +15,7 @@ use hangar_core::{AgentId, Command, PlaceFlag, RulePreset, Studio};
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
-use crate::view::{Hangar, Page, Section, TITLE_BAR, TITLE_INSET, avatar, eid};
+use crate::view::{ACCOUNTS, Hangar, Page, Section, TITLE_BAR, TITLE_INSET, avatar, eid};
 
 /// Which menu is open.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -159,7 +159,11 @@ impl Hangar {
     fn menu_rows(&self, kind: MenuKind) -> Vec<Row> {
         match kind {
             MenuKind::Account => {
-                let mut rows = vec![Row::Profile, Row::Rule, Row::Label("Games")];
+                let mut rows = Vec::new();
+                if ACCOUNTS {
+                    rows.extend([Row::Profile, Row::Rule]);
+                }
+                rows.push(Row::Label("Games"));
                 rows.extend(self.account.workspaces.iter().enumerate().map(|(index, workspace)| Row::Item {
                     lead: Lead::Avatar(workspace.name.clone()),
                     label: workspace.name.clone().into(),
@@ -181,11 +185,14 @@ impl Hangar {
                         badge: 0,
                         action: MenuAction::Settings,
                     },
-                    item(Lead::Icon("user"), "Account", MenuAction::Account),
-                    item(Lead::Icon("help"), "Help and feedback", MenuAction::Help),
-                    Row::Rule,
-                    item(Lead::Icon("sign-out"), "Sign out", MenuAction::SignOut),
                 ]);
+                if ACCOUNTS {
+                    rows.push(item(Lead::Icon("user"), "Account", MenuAction::Account));
+                }
+                rows.push(item(Lead::Icon("help"), "Help and feedback", MenuAction::Help));
+                if ACCOUNTS {
+                    rows.extend([Row::Rule, item(Lead::Icon("sign-out"), "Sign out", MenuAction::SignOut)]);
+                }
                 rows
             }
             MenuKind::Agent(agent) => {

@@ -44,6 +44,11 @@ pub enum Page {
     Agent(usize),
 }
 
+/// Accounts (Clerk) and usage data (PostHog) are not wired up yet, so Settings hides Privacy and
+/// Account and the account menu hides the profile, Account and Sign out. Their settings are still
+/// saved. Turn this on once they do something.
+pub const ACCOUNTS: bool = false;
+
 /// A part of Settings, each with its own page.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -64,6 +69,11 @@ impl Section {
         Section::Account,
         Section::About,
     ];
+
+    /// The sections Settings lists (see `ACCOUNTS`).
+    pub fn shown() -> impl Iterator<Item = Section> {
+        Section::ALL.into_iter().filter(|s| ACCOUNTS || !matches!(s, Section::Privacy | Section::Account))
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -918,7 +928,7 @@ impl Hangar {
                 .child(icon("arrow-left", 16., c().muted))
                 .child("Back to app"),
         );
-        for (index, section) in Section::ALL.into_iter().enumerate() {
+        for (index, section) in Section::shown().enumerate() {
             sidebar = sidebar.child(self.nav(
                 format!("nav-section-{index}"),
                 NavLead::Icon(section.icon()),

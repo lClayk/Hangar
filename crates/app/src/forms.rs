@@ -1005,7 +1005,9 @@ impl Hangar {
                 .enumerate()
                 .map(|(i, w)| hit(w.name.clone(), "Game", "gamepad", Target::Workspace(i))),
         );
-        all.extend(Section::ALL.map(|s| hit(s.label().into(), "Settings", s.icon(), Target::Page(Page::Settings(s)))));
+        all.extend(
+            Section::shown().map(|s| hit(s.label().into(), "Settings", s.icon(), Target::Page(Page::Settings(s)))),
+        );
         let query = query.to_lowercase();
         all.retain(|h| h.label.to_lowercase().contains(&query));
         all.truncate(PALETTE_HITS);
