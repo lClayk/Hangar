@@ -762,22 +762,25 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
                 .flex()
                 .flex_col()
                 .max_w(px(620.))
+                // Agents name their tasks, so a long title wraps under its orb's line.
                 .child(
                     div()
                         .flex()
-                        .items_center()
+                        .items_start()
                         .gap(px(12.))
                         .child(view.glyph(index, status, 32.))
-                        .child(h1(agent.title.clone())),
+                        .child(div().flex_1().min_w_0().child(h1(agent.title.clone()))),
                 )
-                .child(
-                    div()
-                        .mt(px(8.))
-                        .text_size(px(14.))
-                        .line_height(px(22.))
-                        .text_color(rgb(c().text))
-                        .child(agent.goal.clone()),
-                )
+                .when(!agent.goal.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .mt(px(8.))
+                            .text_size(px(14.))
+                            .line_height(px(22.))
+                            .text_color(rgb(c().text))
+                            .child(agent.goal.clone()),
+                    )
+                })
                 .children(summary(agent, now))
                 .children(studio_changes(view, index, now, cx))
                 .child(h2("Activity"))

@@ -78,6 +78,7 @@ struct Session {
     id: SessionId,
     workspace: WorkspaceId,
     cwd: PathBuf,
+    client: ClientInfo,
     /// Its entries, oldest first; the last is the current one, where what it does is recorded.
     agents: Vec<AgentId>,
     /// Whether the current entry was named with the task tool, or still has its client's name.
@@ -996,10 +997,31 @@ impl Hub {
         }
     }
 
-    /// The session's workspace and current entry.
-    fn working(state: &State, session: SessionId) -> Result<(WorkspaceId, AgentId), ControlError> {
+    /// The session's workspace and current entry. If the user removed that entry while the session
+    /// went on, a fresh one under the client's name takes its place, so its work is still recorded.
+    fn working(&self, state: &mut State, session: SessionId) -> Result<(WorkspaceId, AgentId), ControlError> {
         let s = Self::session(state, session)?;
-        Ok((s.workspace, s.agent()))
+        let (workspace, agent) = (s.workspace, s.agent());
+        if find(&state.account, workspace, agent).is_some() {
+            return Ok((workspace, agent));
+        }
+        let (client, title, cwd) = (client_label(&s.client), untitled(&s.client, &s.cwd), s.cwd.clone());
+        let lane = s.lane.as_ref().map(|l| (l.place.clone(), l.number, self.engine.status(&l.target)));
+        let next = AgentId(state.account.next_id());
+        let w = state.account.workspaces.iter_mut().find(|w| w.id == workspace);
+        let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
+        let mut entry = Agent::start(next, client, title, cwd, w.skill_names(), SystemTime::now());
+        if let Some((place, lane, status)) = lane {
+            (entry.place, entry.lane) = (place, lane);
+            entry.studio = status.map_or(Studio::Closed, |s| studio(s.studio));
+        }
+        w.agents.push(entry);
+        let s = state.sessions.get_mut(&session).expect("checked above");
+        s.agents.push(next);
+        s.named = false;
+        self.save(state);
+        self.save_agent(state, workspace, next);
+        Ok((workspace, next))
     }
 
     /// The session's lane target, once it opened one.
@@ -1061,6 +1083,19 @@ impl Hub {
     /// on is denied, and its lane's Studio closes unless another session shares the lane. An entry
     /// that never got a name or recorded anything goes, so clients that only connect leave no trace.
     fn end_session(&self, session: SessionId) {
+        // What it left in its working copy counts, unless the entry goes anyway: a working copy
+        // with changes from before the session is no reason to keep it.
+        let idle = {
+            let state = self.lock();
+            let entry = state.sessions.get(&session).filter(|s| !s.named).and_then(|s| {
+                let (w, a) = find(&state.account, s.workspace, s.agent())?;
+                Some(state.account.workspaces[w].agents[a].idle())
+            });
+            entry.unwrap_or(false)
+        };
+        if !idle {
+            self.refresh_diff(session);
+        }
         let close = {
             let mut state = self.lock();
             let Some(s) = state.sessions.get(&session) else { return };
@@ -1195,6 +1230,7 @@ impl Handler for Hub {
                 id: session,
                 workspace,
                 cwd: call.cwd.clone(),
+                client: call.client,
                 agents: vec![agent],
                 named: false,
                 lane: None,
@@ -1258,7 +1294,7 @@ impl Handler for Hub {
         }
         let reply = {
             let mut state = self.lock();
-            let (workspace, current) = Self::working(&state, session)?;
+            let (workspace, current) = self.working(&mut state, session)?;
             let now = SystemTime::now();
             let (w, a) =
                 find(&state.account, workspace, current).ok_or_else(|| ControlError::bad("The agent is gone"))?;
@@ -1320,7 +1356,7 @@ impl Handler for Hub {
     fn request(&self, session: SessionId, mut call: ActionRequest) -> Result<ActionReply, ControlError> {
         self.refresh_diff(session);
         let mut state = self.lock();
-        let (workspace, agent) = Self::working(&state, session)?;
+        let (workspace, agent) = self.working(&mut state, session)?;
         let (w, a) = find(&state.account, workspace, agent).ok_or_else(|| ControlError::bad("The agent is gone"))?;
         let (action, env) = (call.call.action(), call.env);
         // A file is the agent's, relative to its working directory, never Hangar's.
@@ -1686,7 +1722,6 @@ impl Handler for Hub {
     }
 
     fn end(&self, session: SessionId, _: EndSession) -> Result<(), ControlError> {
-        self.refresh_diff(session);
         self.end_session(session);
         Ok(())
     }
@@ -1696,7 +1731,7 @@ impl Hub {
     /// Adds `kind` to the session's current entry's activity, and tells the window.
     fn record(&self, session: SessionId, kind: EventKind) {
         let mut state = self.lock();
-        if let Ok((workspace, agent)) = Self::working(&state, session) {
+        if let Ok((workspace, agent)) = self.working(&mut state, session) {
             self.push_event(&mut state, workspace, agent, kind);
         }
         drop(state);
@@ -1805,30 +1840,33 @@ fn summary(skill: &hangar_core::Skill) -> SkillSummary {
     SkillSummary { name: skill.name.clone(), summary: skill.summary.clone() }
 }
 
-/// "codex 0.40", as the agent page names the client.
+/// "Codex 0.40", as the agent page names the client.
 fn client_label(client: &ClientInfo) -> String {
-    match (client.name.trim(), client.version.trim()) {
-        ("", _) => "Agent".into(),
-        (name, "") => name.into(),
-        (name, version) => format!("{name} {version}"),
+    match client.version.trim() {
+        "" => client_name(client).into(),
+        version => format!("{} {version}", client_name(client)),
+    }
+}
+
+/// The client as people call it: MCP clients send "claude-code" or "codex-mcp-client".
+fn client_name(client: &ClientInfo) -> &str {
+    let name = client.name.trim();
+    let lower = name.to_lowercase();
+    match () {
+        _ if lower.contains("claude") => "Claude Code",
+        _ if lower.contains("codex") => "Codex",
+        _ if lower.contains("cursor") => "Cursor",
+        _ if name.is_empty() => "Agent",
+        _ => name,
     }
 }
 
 /// A session's entry before it names a task: "Claude Code in MyGame", after its client and the
 /// folder it works in.
 fn untitled(client: &ClientInfo, cwd: &Path) -> String {
-    let name = client.name.trim();
-    let lower = name.to_lowercase();
-    let client = match () {
-        _ if lower.contains("claude") => "Claude Code",
-        _ if lower.contains("codex") => "Codex",
-        _ if lower.contains("cursor") => "Cursor",
-        _ if name.is_empty() => "Agent",
-        _ => name,
-    };
     match cwd.file_name() {
-        Some(folder) => format!("{client} in {}", folder.to_string_lossy()),
-        None => client.to_string(),
+        Some(folder) => format!("{} in {}", client_name(client), folder.to_string_lossy()),
+        None => client_name(client).into(),
     }
 }
 
@@ -2234,6 +2272,21 @@ mod tests {
             phase(AgentId(idle.0)).is_none()
                 && hub.store.load().unwrap().unwrap().workspaces[0].agents.iter().all(|a| a.id.0 != idle.0)
         );
+    }
+
+    #[test]
+    fn an_entry_the_user_removes_is_replaced_while_its_session_goes_on() {
+        let (_dir, hub) = hub();
+        let workspace = hub.lock().account.workspaces[0].id;
+        let session = register(&hub, &folder(&hub, 0)).unwrap().session;
+        hub.task(session, task(Some("Ship"), Some(TaskOutcome::Done))).unwrap();
+        hub.command(Command::RemoveAgent { workspace, agent: AgentId(session.0) });
+        hub.command(Command::SetRule { workspace, env: Env::Live, action: Action::ReadData, rule: Rule::Deny });
+        let read = request("read_datastore", "live", json!({"datastore": "PlayerData", "entry": "1"}));
+        assert!(matches!(hub.request(session, read).unwrap(), ActionReply::Denied { .. }), "cloud still works");
+        let (agent, title, phase) = current(&hub, session);
+        assert!(agent.0 != session.0 && title.starts_with("Codex in ") && phase == Phase::Running);
+        assert_eq!(hub.task(session, task(Some("Ship again"), None)).unwrap(), "Your task is now Ship again.");
     }
 
     #[test]
