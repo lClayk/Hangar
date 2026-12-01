@@ -5,6 +5,11 @@
 -- (set, create, delete, clone, move, insert, write, and since bridge 9 batch: several of those
 -- in one undo step). Args come from Hangar's port and are validated here.
 --
+-- Since bridge 12 each change in Edit mode is recorded: its result carries `change` (see
+-- hangar_core::changes), what it did with values before and after, and the bridge keeps live
+-- references to what it touched (the last MAX_HISTORY changes, for as long as this Studio runs) so
+-- `revert` can take changes back. The host's Revert sends `revert`; agents never do.
+--
 -- Instances are named by their path of names from the DataModel, "Workspace/Map/Door". Results
 -- carry `hangarId` for instances Hangar syncs; the host swaps it for the file they come from.
 --
@@ -15,6 +20,7 @@
 
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local CollectionService = game:GetService("CollectionService")
+local HttpService = game:GetService("HttpService")
 local ReflectionService = game:GetService("ReflectionService")
 local RunService = game:GetService("RunService")
 local ScriptEditorService = game:GetService("ScriptEditorService")
@@ -48,8 +54,17 @@ local Tools = {}
 -- The tools by name; `Tools.run` picks one.
 local handlers = {}
 -- The tools that change the place.
-local CHANGES =
-	{ set = true, create = true, delete = true, clone = true, move = true, insert = true, write = true, batch = true }
+local CHANGES = {
+	set = true,
+	create = true,
+	delete = true,
+	clone = true,
+	move = true,
+	insert = true,
+	write = true,
+	batch = true,
+	revert = true,
+}
 -- The changes a batch can hold.
 local BATCHED = { set = true, create = true, delete = true, clone = true, move = true, insert = true }
 
@@ -642,6 +657,70 @@ function Tools.setHostSyncs(on: boolean)
 	hostSyncs = on
 end
 
+-- ------------------------------------------------------------- recording
+
+-- Changes `revert` can still take back, oldest first, each { id, ops } with the ops holding live
+-- references. Removed instances stay alive here (parented to nil) until their change drops off.
+local MAX_HISTORY = 100
+-- Ops a change's record sends at most; the rest are counted in `more` (revert still has them all).
+local MAX_SENT = 100
+local history: { { id: string, ops: { any } } } = {}
+-- This Studio session's part of every change id, so a change made before a restart is refused.
+local SESSION = string.sub(HttpService:GenerateGUID(false), 1, 8)
+local changeCount = 0
+-- The ops of the change running now, nil when none is recorded (a playtest, a read, a revert).
+local recording: { any }? = nil
+
+local function note(op: { [string]: any })
+	if recording then
+		table.insert(recording, op)
+	end
+end
+
+-- Text values cut for the record, which only shows them.
+local function short(value: any): any
+	if type(value) == "string" and #value > 120 then
+		return string.sub(value, 1, 117) .. "..."
+	end
+	return value
+end
+
+-- One op as the record carries it (hangar_core::ChangeOp).
+local function described(op: any): { [string]: any }
+	local kind = op.kind
+	if kind == "created" then
+		return { op = "created", path = pathOf(op.instance), class = op.instance.ClassName, count = op.count }
+	elseif kind == "removed" then
+		return { op = "removed", path = pathOf(op.parent) .. "/" .. op.instance.Name, class = op.instance.ClassName }
+	elseif kind == "moved" then
+		return { op = "moved", path = pathOf(op.instance), class = op.instance.ClassName, from = pathOf(op.from) }
+	elseif kind == "source" then
+		return { op = "source", path = pathOf(op.instance) }
+	end
+	local name = if kind == "attribute" then `attribute {op.name}` elseif kind == "tags" then "tags" else op.name
+	local before, after = op.before, op.after
+	if kind == "tags" then
+		before, after = table.concat(before, ", "), table.concat(after, ", ")
+	end
+	local path = pathOf(op.instance)
+	return { op = "set", path = path, name = name, before = short(encode(before)), after = short(encode(after)) }
+end
+
+-- Keep the ops recorded for a change and answer its record.
+local function remember(ops: { any }): { [string]: any }
+	changeCount += 1
+	local id = `{SESSION}:{changeCount}`
+	table.insert(history, { id = id, ops = ops })
+	if #history > MAX_HISTORY then
+		table.remove(history, 1)
+	end
+	local sent = {}
+	for index = 1, math.min(#ops, MAX_SENT) do
+		table.insert(sent, described(ops[index]))
+	end
+	return { id = id, ops = sent, more = if #ops > MAX_SENT then #ops - MAX_SENT else nil }
+end
+
 -- Refuse to change `instance` (or, with `children`, what is under it) when that would only live in
 -- Studio: the host syncs it from files and two-way sync is off.
 local function changeable(instance: Instance, children: boolean?)
@@ -687,6 +766,8 @@ local function apply(instance: Instance, args): { string }
 			if not ok then
 				error(`Could not set {name}: {problem}`, 0)
 			end
+			local _, after = read(instance, name)
+			note({ kind = "set", instance = instance, name = name, before = current, after = after })
 			table.insert(changed, name)
 		end
 	end
@@ -697,11 +778,14 @@ local function apply(instance: Instance, args): { string }
 			if not ok then
 				error(`Could not set attribute {name}: {problem}`, 0)
 			end
+			local after = instance:GetAttribute(name)
+			note({ kind = "attribute", instance = instance, name = name, before = current, after = after })
 			table.insert(changed, `attribute {name}`)
 		end
 	end
 	if type(args.unset) == "table" then
 		for _, name in args.unset do
+			note({ kind = "attribute", instance = instance, name = name, before = instance:GetAttribute(name) })
 			local ok, problem = pcall(instance.SetAttribute, instance, name, nil)
 			if not ok then
 				error(`Could not remove attribute {name}: {problem}`, 0)
@@ -710,6 +794,7 @@ local function apply(instance: Instance, args): { string }
 		end
 	end
 	if type(args.tags) == "table" then
+		local before = CollectionService:GetTags(instance)
 		local wanted = {}
 		for _, tag in args.tags do
 			if type(tag) == "string" then
@@ -722,6 +807,7 @@ local function apply(instance: Instance, args): { string }
 				CollectionService:RemoveTag(instance, tag)
 			end
 		end
+		note({ kind = "tags", instance = instance, before = before, after = CollectionService:GetTags(instance) })
 		table.insert(changed, "tags")
 	end
 	return changed
@@ -793,12 +879,18 @@ function handlers.create(args)
 	local made = {}
 	local instance = build(args, made)
 	instance.Parent = parent
+	note({ kind = "created", instance = instance, count = #made })
+	-- A new instance's own properties are part of making it, not changes to record.
+	local outer = recording
+	recording = nil
 	for _, each in made do
 		local ok, problem = pcall(apply, each.instance, each.spec)
 		if not ok then
+			recording = outer
 			error(if #made > 1 then `{pathOf(each.instance)}: {problem}` else problem, 0)
 		end
 	end
+	recording = outer
 	return function()
 		local result = brief(instance)
 		result.count = if #made > 1 then #made else nil
@@ -814,6 +906,7 @@ function handlers.delete(args)
 		guardRoot(instance)
 		changeable(instance)
 		table.insert(removed, pathOf(instance))
+		note({ kind = "removed", instance = instance, parent = instance.Parent })
 		instance.Parent = nil
 	end
 	return function()
@@ -836,6 +929,7 @@ function handlers.clone(args)
 		copy.Name = args.name
 	end
 	copy.Parent = parent
+	note({ kind = "created", instance = copy, count = #copy:GetDescendants() + 1 })
 	return function()
 		return brief(copy)
 	end
@@ -856,6 +950,7 @@ function handlers.move(args)
 		table.insert(moved, instance)
 	end
 	for _, instance in moved do
+		note({ kind = "moved", instance = instance, from = instance.Parent, to = parent })
 		instance.Parent = parent
 	end
 	return function()
@@ -884,6 +979,7 @@ function handlers.insert(args)
 	end
 	for _, object in objects do
 		object.Parent = parent
+		note({ kind = "created", instance = object, count = #object:GetDescendants() + 1 })
 	end
 	return function()
 		local inserted = {}
@@ -894,21 +990,26 @@ function handlers.insert(args)
 	end
 end
 
--- Replace a script's whole source.
-function handlers.write(args)
-	local instance = resolve(args.path)
-	sourceOf(instance) -- fails for what is not a script
-	changeable(instance)
-	if type(args.source) ~= "string" then
-		error("write needs source", 0)
-	end
-	local text = args.source
+-- Write a script's source: through its editor, which keeps an open one in step, else its Source.
+local function writeSource(instance: Instance, text: string)
 	local ok = pcall(ScriptEditorService.UpdateSourceAsync, ScriptEditorService, instance :: LuaSourceContainer, function()
 		return text
 	end)
 	if not ok then
 		(instance :: any).Source = text
 	end
+end
+
+-- Replace a script's whole source.
+function handlers.write(args)
+	local instance = resolve(args.path)
+	local before = sourceOf(instance) -- fails for what is not a script
+	changeable(instance)
+	if type(args.source) ~= "string" then
+		error("write needs source", 0)
+	end
+	writeSource(instance, args.source)
+	note({ kind = "source", instance = instance, before = before, after = sourceOf(instance) })
 	return function()
 		return brief(instance)
 	end
@@ -942,6 +1043,200 @@ function handlers.batch(args)
 	end
 end
 
+-- ------------------------------------------------------------- reverting
+
+local function sameTags(a: { string }, b: { string }): boolean
+	if #a ~= #b then
+		return false
+	end
+	local seen = {}
+	for _, tag in a do
+		seen[tag] = true
+	end
+	for _, tag in b do
+		if not seen[tag] then
+			return false
+		end
+	end
+	return true
+end
+
+-- Take one op back, refusing with why when what it touched changed since. A revert runs its ops
+-- twice: first with `apply` false, which only checks, reading the place as the ops before it would
+-- have left it (`state`), so a refusal changes nothing; then with `apply` true.
+local function undo(op: any, state: { parents: { [Instance]: any }, values: { [Instance]: any } }, apply: boolean)
+	local instance: Instance = op.instance
+	local function parentOf(at: Instance): Instance?
+		local parent = state.parents[at]
+		if parent == nil then
+			return at.Parent
+		end
+		return if parent == false then nil else parent
+	end
+	local function inPlace(at: Instance?): boolean
+		while at and at ~= game do
+			at = parentOf(at)
+		end
+		return at == game
+	end
+	local function setParent(parent: Instance?)
+		if apply then
+			instance.Parent = parent
+		else
+			state.parents[instance] = if parent then parent else false
+		end
+	end
+	-- The value `key` holds now, as `read` gives it, or as an earlier op would have left it.
+	local function now(key: string, read: () -> any): any
+		local set = state.values[instance]
+		if set and set[key] then
+			return set[key].value
+		end
+		return read()
+	end
+	local function set(key: string, value: any, write: () -> ())
+		if apply then
+			write()
+		else
+			state.values[instance] = state.values[instance] or {}
+			state.values[instance][key] = { value = value }
+		end
+	end
+
+	local kind = op.kind
+	if kind == "removed" then
+		if parentOf(instance) ~= nil then
+			error(`{pathOf(instance)} is back in the place already`, 0)
+		elseif not inPlace(op.parent) then
+			error(`{pathOf(op.parent)}, where {instance.Name} was, is no longer in the place`, 0)
+		end
+		changeable(op.parent, true)
+		setParent(op.parent)
+		return
+	end
+	if not inPlace(instance) then
+		error(`{instance.Name} ({instance.ClassName}) is no longer in the place`, 0)
+	end
+	local path = pathOf(instance)
+	changeable(instance)
+	if kind == "created" then
+		setParent(nil)
+	elseif kind == "moved" then
+		if parentOf(instance) ~= op.to then
+			error(`{path} moved since`, 0)
+		elseif not inPlace(op.from) then
+			error(`{pathOf(op.from)}, where {path} came from, is no longer in the place`, 0)
+		end
+		changeable(op.from, true)
+		setParent(op.from)
+	elseif kind == "source" then
+		if now("source", function()
+			return sourceOf(instance)
+		end) ~= op.after then
+			error(`{path}'s source changed since`, 0)
+		end
+		set("source", op.before, function()
+			writeSource(instance, op.before)
+		end)
+	elseif kind == "tags" then
+		local tags = now("tags", function()
+			return CollectionService:GetTags(instance)
+		end)
+		if not sameTags(tags, op.after) then
+			error(`{path}'s tags changed since`, 0)
+		end
+		set("tags", op.before, function()
+			for _, tag in CollectionService:GetTags(instance) do
+				CollectionService:RemoveTag(instance, tag)
+			end
+			for _, tag in op.before do
+				CollectionService:AddTag(instance, tag)
+			end
+		end)
+	elseif kind == "attribute" then
+		local value = now(`attribute {op.name}`, function()
+			return instance:GetAttribute(op.name)
+		end)
+		if value ~= op.after then
+			error(`{path}'s attribute {op.name} changed since ({tostring(encode(value))} now)`, 0)
+		end
+		set(`attribute {op.name}`, op.before, function()
+			instance:SetAttribute(op.name, op.before)
+		end)
+	else
+		local value = now(op.name, function()
+			return select(2, read(instance, op.name))
+		end)
+		if value ~= op.after then
+			error(`{path}'s {op.name} changed since ({tostring(encode(value))} now)`, 0)
+		end
+		set(op.name, op.before, function()
+			local target: any = instance
+			target[op.name] = op.before
+		end)
+	end
+end
+
+-- The history indexes of the changes `ids` names (their records' ids), newest first, once every op
+-- in them checks out; else an error saying why not. Tools.run calls it before a revert's undo step
+-- begins: cancelling a step also drops edits made outside one (by Luau), and a refused revert must
+-- change nothing.
+local function checkedRevert(ids: any): { number }
+	if type(ids) ~= "table" or #ids == 0 then
+		error("revert needs ids", 0)
+	end
+	local picked = {}
+	for _, id in ids do
+		local found = nil
+		for index, change in history do
+			if change.id == id then
+				found = index
+			end
+		end
+		if not found then
+			local earlier = type(id) ~= "string" or string.sub(id, 1, #SESSION + 1) ~= SESSION .. ":"
+			error(
+				if earlier
+					then "That change was made before this Studio last started, so it can no longer be reverted"
+					else `That change is too old to revert; Studio keeps the last {MAX_HISTORY}, or it was reverted already`,
+				0
+			)
+		end
+		table.insert(picked, found)
+	end
+	table.sort(picked, function(a, b)
+		return a > b
+	end)
+	local state = { parents = {}, values = {} }
+	for _, index in picked do
+		local ops = history[index].ops
+		for at = #ops, 1, -1 do
+			undo(ops[at], state, false)
+		end
+	end
+	return picked
+end
+
+-- Take back the changes Tools.run checked (`picked`), newest first, as one undo step, so Studio's
+-- undo brings them back, except instances a revert put back and script sources, which it does not
+-- track.
+function handlers.revert(args)
+	local picked = args.picked
+	local state = { parents = {}, values = {} }
+	for _, index in picked do
+		local ops = history[index].ops
+		for at = #ops, 1, -1 do
+			undo(ops[at], state, true)
+		end
+	end
+	for _, index in picked do
+		table.remove(history, index)
+	end
+	return function()
+		return { reverted = #picked }
+	end
+end
+
 -- ------------------------------------------------------------- running
 
 -- Run the tool `args.tool`. A change is one undo step in Edit mode, cancelled whole when it fails,
@@ -952,18 +1247,29 @@ function Tools.run(args)
 	if not handler then
 		error(`Unknown Studio tool {tostring(tool)}`, 0)
 	end
-	local recording = if edit and CHANGES[tool] then ChangeHistoryService:TryBeginRecording("Hangar MCP") else nil
+	if tool == "revert" then
+		args.picked = checkedRevert(args.ids)
+	end
+	local label = if tool == "revert" then "Hangar revert" else "Hangar MCP"
+	local undoStep = if edit and CHANGES[tool] then ChangeHistoryService:TryBeginRecording(label) else nil
+	recording = if edit and CHANGES[tool] and tool ~= "revert" then {} else nil
 	local ok, result = pcall(handler, args)
-	if recording then
+	local ops = recording
+	recording = nil
+	if undoStep then
 		local operation = if ok then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
-		ChangeHistoryService:FinishRecording(recording, operation)
+		ChangeHistoryService:FinishRecording(undoStep, operation)
 	end
 	if not ok then
 		error(result, 0)
 	end
 	if type(result) == "function" then
 		Sync.flushNow()
-		return result()
+		local answer = result()
+		if ops and #ops > 0 then
+			answer.change = remember(ops)
+		end
+		return answer
 	end
 	return result
 end
