@@ -124,13 +124,30 @@ pub fn run() {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
         crate::theme::load_fonts(cx);
-        let options = WindowOptions {
+        let mut options = WindowOptions {
             titlebar: Some(TitlebarOptions { title: Some("Hangar".into()), ..TitleBar::title_bar_options() }),
             window_bounds: Some(WindowBounds::Maximized(Bounds::centered(None, size(px(1400.), px(860.)), cx))),
             window_min_size: Some(size(px(900.), px(560.))),
             app_id: Some("com.lclayk.hangar".into()),
             ..TitleBar::window_options()
         };
+        // Tests only: HANGAR_WINDOW_BOUNDS=x,y,w,h opens the window there, not maximized and not
+        // activated, so test windows stay on a side monitor. With no display there, it never opens.
+        if let Ok(spec) = std::env::var("HANGAR_WINDOW_BOUNDS") {
+            let parts: Vec<f32> = spec.split(',').filter_map(|part| part.trim().parse().ok()).collect();
+            let [x, y, width, height] = parts[..] else {
+                crate::log::line(&format!("exiting: HANGAR_WINDOW_BOUNDS {spec:?} is not x,y,w,h"));
+                return cx.quit();
+            };
+            let bounds = Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
+            let Some(display) = cx.displays().into_iter().find(|d| d.bounds().contains(&bounds.origin)) else {
+                crate::log::line(&format!("exiting: no display holds HANGAR_WINDOW_BOUNDS {spec:?}"));
+                return cx.quit();
+            };
+            options.display_id = Some(display.id());
+            options.window_bounds = Some(WindowBounds::Windowed(bounds));
+            options.focus = false;
+        }
         let closing = Arc::clone(&link);
         let opened =
             gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| view::Hangar::new(snapshot, link, window, cx)));
