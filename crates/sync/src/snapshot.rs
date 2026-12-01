@@ -602,7 +602,8 @@ impl<'a> Builder<'a> {
                     let class = hint.filter(|c| node.class == "Folder" && *c != "Folder");
                     let message = match class.filter(|class| value::property(class, key, value).is_ok()) {
                         Some(class) => format!(
-                            "{key} is a {class} property, but without \"className\" this file describes a Folder;                              add \"className\": \"{class}\" (Rojo needs it too)"
+                            "{key} is a {class} property, but without \"className\" this file describes a Folder; \
+                             add \"className\": \"{class}\" (Rojo needs it too)"
                         ),
                         None => e,
                     };
