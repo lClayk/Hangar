@@ -12,7 +12,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::skills::{self, GithubLink, Remote, Update};
-use hangar_core::{Command, Env, PlaceIds, Skill, SyncMode, Workspace};
+use hangar_core::{Choice, Command, Env, PlaceIds, Skill, Workspace};
 use serde::Deserialize;
 
 use crate::agent::diff_lines;
@@ -637,7 +637,7 @@ impl Hangar {
         }
         for offer in &picked {
             let (name, ids, folder) = (offer.name.clone(), offer.ids, offer.folder.clone());
-            self.run(Command::AddPlace { workspace, name, ids, folder, mode: SyncMode::Hangar });
+            self.run(self.settings.new_places.add(workspace, name, ids, folder, None));
         }
         let count = picked.len();
         self.toast(if count == 1 { "1 place imported".into() } else { format!("{count} places imported") }, cx);
@@ -667,7 +667,7 @@ impl Hangar {
                         )))
                         .into_any_element(),
                 ),
-                None if offer.ids.live.is_some() => Some(
+                None if offer.ids.live.is_some() && self.settings.new_places.protected => Some(
                     tag("Protected")
                         .id(eid("rm-protected", i))
                         .tooltip(tip(
@@ -726,11 +726,12 @@ impl Hangar {
                 let list = div().id("rm-list").flex().flex_col().max_h(px(360.)).overflow_y_scroll();
                 list.pb(px(12.)).children(rows).into_any_element()
             });
+        let tool = self.settings.new_places.sync.label();
         let description = match form.plan.live {
             Some(live) => format!(
-                "Each ticked project becomes a place synced by Hangar. This game takes experience {live} as its live one."
+                "Each ticked project becomes a place synced by {tool}. This game takes experience {live} as its live one."
             ),
-            None => "Each ticked project becomes a place synced by Hangar. Rojo Manager is left as it is.".into(),
+            None => format!("Each ticked project becomes a place synced by {tool}. Rojo Manager is left as it is."),
         };
         let submit = if on == 1 { "Import 1 place".to_string() } else { format!("Import {on} places") };
         self.dialog(Dialog::new("Import from Rojo Manager", submit).describe(description).width(DEFAULT).body(body), cx)

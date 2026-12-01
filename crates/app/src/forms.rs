@@ -437,7 +437,8 @@ impl Hangar {
         let place = index.and_then(|i| self.workspace().places.get(i));
         let name = place.map(|p| p.name.clone()).unwrap_or_default();
         let id = |env| place.and_then(|p| p.ids.get(env)).map(|id| id.to_string()).unwrap_or_default();
-        let (folder, mode) = (place.map(|p| p.folder.clone()), place.map(|p| p.mode.clone()).unwrap_or_default());
+        let mode = place.map_or_else(|| self.settings.new_places.mode(), |p| p.mode.clone());
+        let folder = place.map(|p| p.folder.clone());
         let command = match &mode {
             SyncMode::Custom { command } => command.clone(),
             _ => String::new(),
@@ -647,9 +648,9 @@ impl Hangar {
                             if self.workspace().places.iter().any(|p| p.name == name) {
                                 continue;
                             }
-                            let mode = found.mode.clone().map(|(mode, _)| mode).unwrap_or_default();
+                            let mode = found.mode.clone().map(|(mode, _)| mode);
                             let (ids, folder) = (PlaceIds::default(), folder.clone());
-                            self.run(Command::AddPlace { workspace, name, ids, folder, mode });
+                            self.run(self.settings.new_places.add(workspace, name, ids, folder, mode));
                         }
                         self.toast("Game created", cx);
                     }
@@ -683,7 +684,7 @@ impl Hangar {
                     None if self.workspace().places.iter().any(|p| p.name == name) => {
                         return Err((Field::Name, "A place with this name exists."));
                     }
-                    None => self.run(Command::AddPlace { workspace, name, ids, folder, mode }),
+                    None => self.run(self.settings.new_places.add(workspace, name, ids, folder, Some(mode))),
                 }
                 Ok(())
             }

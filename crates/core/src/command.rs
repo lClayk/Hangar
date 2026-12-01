@@ -53,13 +53,16 @@ pub enum Command {
         workspace: WorkspaceId,
         preset: RulePreset,
     },
-    /// A place whose name the workspace already has is not added.
+    /// A place whose name the workspace already has is not added. Built by `NewPlaces::add`, so
+    /// its switches come from the user's defaults.
     AddPlace {
         workspace: WorkspaceId,
         name: String,
         ids: PlaceIds,
         folder: PathBuf,
         mode: SyncMode,
+        two_way: bool,
+        protected: bool,
     },
     /// Edits a place; its name stays, since lanes and agents know it by name.
     EditPlace {
@@ -230,13 +233,14 @@ impl Command {
                 account.workspaces[index].rules.apply(*preset);
                 Applied::Account
             }
-            Command::AddPlace { workspace: id, name, ids, folder, mode } => {
+            Command::AddPlace { workspace: id, name, ids, folder, mode, two_way, protected } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 let places = &mut account.workspaces[index].places;
                 if places.iter().any(|p| &p.name == name) {
                     return Applied::Nothing;
                 }
-                places.push(Place::new(name.clone(), *ids, folder.clone(), mode.clone()));
+                let place = Place::new(name.clone(), *ids, folder.clone(), mode.clone());
+                places.push(Place { two_way: *two_way, protected: *protected, ..place });
                 Applied::Account
             }
             Command::EditPlace { workspace: id, place, ids, folder, mode } => {
@@ -322,7 +326,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{ApprovalState, EventKind, Phase, demo};
+    use crate::{ApprovalState, EventKind, NewPlaces, Phase, SyncTool, demo};
 
     fn account() -> (Account, SystemTime) {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
@@ -348,10 +352,36 @@ mod tests {
         assert_eq!(rule.apply(&mut account, now), Applied::Nothing);
         assert_eq!(Command::RemoveWorkspace { workspace: second }.apply(&mut account, now), Applied::Nothing);
 
-        let (folder, mode) = (PathBuf::from("C:/MyGame"), SyncMode::Rojo);
         let ids = PlaceIds { live: Some(1), test: None };
-        let add = Command::AddPlace { workspace: second, name: "Main".into(), ids, folder, mode };
+        let add = NewPlaces::default().add(second, "Main".into(), ids, "C:/MyGame".into(), None);
         assert_eq!(add.apply(&mut account, now), Applied::Nothing, "the workspace has a place named Main");
+    }
+
+    #[test]
+    fn a_new_place_starts_with_the_users_defaults() {
+        let (mut account, now) = account();
+        let workspace = account.workspaces[0].id;
+        let ids = PlaceIds { live: Some(123456), test: None };
+        let mine = NewPlaces { sync: SyncTool::Argon, two_way: false, protected: false };
+        assert_eq!(
+            mine.add(workspace, "Docks".into(), ids, "C:/MyGame/Docks".into(), None).apply(&mut account, now),
+            Applied::Account
+        );
+        let docks = account.workspaces[0].places.last().unwrap();
+        assert_eq!((&docks.mode, docks.two_way, docks.protected), (&SyncMode::Argon, false, false));
+        assert!(!account.workspaces[0].protects(docks), "a live place starts unprotected when the user says so");
+
+        // A tool the folder asked for wins over the default; the switches still come from it.
+        let add = mine.add(workspace, "Harbor".into(), ids, "C:/MyGame/Harbor".into(), Some(SyncMode::Rojo));
+        add.apply(&mut account, now);
+        let harbor = account.workspaces[0].places.last().unwrap();
+        assert_eq!((&harbor.mode, harbor.two_way), (&SyncMode::Rojo, false));
+
+        NewPlaces::default()
+            .add(workspace, "Market".into(), ids, "C:/MyGame/Market".into(), None)
+            .apply(&mut account, now);
+        let market = account.workspaces[0].places.last().unwrap();
+        assert!(market.two_way && market.protected && market.mode == SyncMode::Hangar);
     }
 
     #[test]

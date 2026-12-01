@@ -20,7 +20,8 @@ mod store;
 pub use changes::{ChangeOp, StudioChange};
 pub use command::{Applied, Command};
 pub use settings::{
-    Choice, Editor, ExpiryWarning, IdleClose, Notify, Settings, Theme, Unanswered, custom_background, data_dir,
+    Choice, Editor, ExpiryWarning, IdleClose, NewPlaces, Notify, Settings, SyncTool, Theme, Unanswered,
+    custom_background, data_dir,
 };
 pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, Snapshot};
 pub use store::Store;

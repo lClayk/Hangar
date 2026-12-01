@@ -660,7 +660,7 @@ impl Hub {
             Err(error) => return self.notice(error),
         };
         let open = self.engine.studios().into_iter().find(|s| s.bridge == studio);
-        let ids = {
+        let (ids, new_places) = {
             let state = self.lock();
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);
             let env = w.and_then(|w| {
@@ -668,15 +668,14 @@ impl Hub {
                 Env::ALL.into_iter().find(|env| w.experience(*env).is_some_and(|e| e.universe_id == open.universe_id))
             });
             let place_id = open.map(|o| o.place_id);
-            match env {
+            let ids = match env {
                 Some(Env::Live) => PlaceIds { live: place_id, test: None },
                 Some(Env::Test) => PlaceIds { live: None, test: place_id },
                 None => PlaceIds::default(),
-            }
+            };
+            (ids, state.settings.new_places)
         };
-        let add =
-            Command::AddPlace { workspace, name: name.into(), ids, folder: folder.into(), mode: SyncMode::Hangar };
-        self.command(add);
+        self.command(new_places.add(workspace, name.into(), ids, folder.into(), None));
         if !imported.skipped.is_empty() {
             let lines: Vec<String> =
                 imported.skipped.iter().take(5).map(|s| format!("{}: {}", s.instance, s.reason)).collect();

@@ -6,6 +6,9 @@ use std::{env, fs, io};
 
 use serde::{Deserialize, Serialize};
 
+use crate::command::Command;
+use crate::{PlaceIds, SyncMode, WorkspaceId};
+
 /// A setting with a few named options, shown as a segmented control.
 pub trait Choice: Copy + PartialEq + 'static {
     const ALL: &'static [Self];
@@ -121,6 +124,52 @@ impl ExpiryWarning {
     }
 }
 
+choice!(
+    /// The sync tool a new place starts with.
+    SyncTool { Hangar => "Hangar", Rojo => "Rojo", Argon => "Argon" }
+);
+
+/// What a new place starts with, wherever it is added (Add place, the imports, the places a new
+/// game's folder holds). Places already added keep their own switches.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NewPlaces {
+    pub sync: SyncTool,
+    pub two_way: bool,
+    /// A new live place starts Protected: files never reach its Studio until it is turned off.
+    pub protected: bool,
+}
+
+impl Default for NewPlaces {
+    fn default() -> Self {
+        NewPlaces { sync: SyncTool::Hangar, two_way: true, protected: true }
+    }
+}
+
+impl NewPlaces {
+    pub fn mode(self) -> SyncMode {
+        match self.sync {
+            SyncTool::Hangar => SyncMode::Hangar,
+            SyncTool::Rojo => SyncMode::Rojo,
+            SyncTool::Argon => SyncMode::Argon,
+        }
+    }
+
+    /// The command adding place `name` with these switches, synced in `mode` (None: the default
+    /// tool).
+    pub fn add(
+        self,
+        workspace: WorkspaceId,
+        name: String,
+        ids: PlaceIds,
+        folder: PathBuf,
+        mode: Option<SyncMode>,
+    ) -> Command {
+        let mode = mode.unwrap_or_else(|| self.mode());
+        Command::AddPlace { workspace, name, ids, folder, mode, two_way: self.two_way, protected: self.protected }
+    }
+}
+
 /// Windows notifications, shown while Hangar is not in front.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -154,6 +203,7 @@ pub struct Settings {
     pub unanswered: Unanswered,
     pub expiry_warning: ExpiryWarning,
     pub notify: Notify,
+    pub new_places: NewPlaces,
     /// Anonymous usage analytics. Off until the user opts in.
     pub usage_data: bool,
     pub crash_reports: bool,
