@@ -1,8 +1,14 @@
 import type { ReactNode } from "react";
+import { HeroStage } from "./components/HeroStage";
 import { Logo } from "./components/Logo";
+import { McpStage } from "./components/McpStage";
+import { PlacesStage } from "./components/PlacesStage";
+import { SyncStage } from "./components/SyncStage";
 import { links } from "./config";
+import { useInView } from "./motion";
 
 const nav = [
+  { href: "#places", label: "Places" },
   { href: "#sync", label: "Sync" },
   { href: "#agents", label: "Agents" },
   { href: "#mcp", label: "MCP" },
@@ -34,59 +40,68 @@ export function App() {
 }
 
 function Container({ children, className = "" }: { children: ReactNode; className?: string }) {
-  return <div className={`mx-auto w-full max-w-[1160px] px-4 sm:px-6 lg:px-8 ${className}`}>{children}</div>;
+  return <div className={`mx-auto w-full max-w-[1200px] px-4 sm:px-6 lg:px-8 ${className}`}>{children}</div>;
+}
+
+// The primary action, the same everywhere it appears.
+function DownloadButton({ size = "md" }: { size?: "sm" | "md" }) {
+  const sizes = { sm: "px-3 py-1.5 text-[13px]", md: "px-5 py-2.5 text-[15px]" } as const;
+  return (
+    <a
+      href={links.release ?? "#download"}
+      className={`inline-block rounded-lg bg-white font-medium text-black transition-[background-color,transform] duration-150 ease-[var(--ease-quick)] hover:bg-[#dcdcdc] active:scale-[0.97] ${sizes[size]}`}
+    >
+      {size === "sm" ? "Download" : "Download for Windows"}
+    </a>
+  );
 }
 
 function Header() {
   return (
-    <header className="sticky top-0 z-40 border-b border-divider bg-black/80 backdrop-blur-md">
-      <Container className="flex h-14 items-center gap-8">
+    <header className="sticky top-0 z-40 bg-black/70 backdrop-blur-xl backdrop-saturate-150">
+      <Container className="flex h-16 items-center gap-10">
         <a href="#top" aria-label="Hangar home" className="rounded-sm">
           <Logo />
         </a>
         <nav aria-label="Sections" className="hidden flex-1 md:block">
-          <ul className="flex gap-7 text-[14px] text-muted">
+          <ul className="flex gap-1 text-[13.5px] text-muted">
             {nav.map((item) => (
               <li key={item.href}>
-                <a href={item.href} className="transition-colors duration-150 hover:text-white">
+                <a
+                  href={item.href}
+                  className="rounded-md px-3 py-1.5 transition-colors duration-150 ease-[var(--ease-quick)] hover:bg-white/[0.06] hover:text-white"
+                >
                   {item.label}
                 </a>
               </li>
             ))}
           </ul>
         </nav>
-        <a
-          href={links.release ?? "#download"}
-          className="ml-auto rounded-md bg-white px-3 py-1.5 text-[13.5px] font-medium text-black transition-colors duration-150 hover:bg-[#d9d9d9] md:ml-0"
-        >
-          Download
-        </a>
+        <div className="ml-auto md:ml-0">
+          <DownloadButton size="sm" />
+        </div>
       </Container>
+      <div aria-hidden className="header-line absolute inset-x-0 bottom-0 h-px bg-white/[0.08]" />
     </header>
   );
 }
 
 function Hero() {
   return (
-    <section id="top" aria-labelledby="hero-title" className="pt-20 sm:pt-28">
-      <Container className="rise">
+    <section id="top" aria-labelledby="hero-title" className="relative overflow-x-clip pt-16 sm:pt-28">
+      <Container>
         <h1
           id="hero-title"
-          className="max-w-[15ch] text-balance text-[2.6rem] font-medium leading-[1.04] tracking-[-0.03em] text-title sm:text-[3.75rem] lg:text-[4.5rem]"
+          className="rise max-w-[20ch] text-balance text-[2.75rem] font-[560] leading-[1.02] tracking-[-0.035em] text-title sm:text-[4rem] lg:text-[4.75rem]"
         >
           Run your Roblox game with coding agents.
         </h1>
-        <p className="mt-6 max-w-[34rem] text-[17px] leading-[1.6] text-muted sm:text-[18px]">
-          Hangar keeps your places, Studio and agents in one window. Files and Studio stay in sync both ways, and every
-          agent works inside the rules you set.
+        <p className="rise-2 mt-6 max-w-[34rem] text-[17px] leading-[1.55] text-muted sm:text-[19px]">
+          Your places, Studio and agents in one window. Files and Studio stay in sync both ways, and agents work inside
+          the rules you set.
         </p>
-        <div className="mt-9 flex flex-wrap items-center gap-x-6 gap-y-4">
-          <a
-            href={links.release ?? "#download"}
-            className="rounded-lg bg-white px-5 py-2.5 text-[15px] font-medium text-black transition-colors duration-150 hover:bg-[#d9d9d9]"
-          >
-            Download for Windows
-          </a>
+        <div className="rise-3 mt-9 flex flex-wrap items-center gap-x-7 gap-y-4">
+          <DownloadButton />
           {links.repo ? (
             <a href={links.repo} className="text-[15px] text-text transition-colors duration-150 hover:text-white">
               View source on GitHub
@@ -96,8 +111,15 @@ function Hero() {
           )}
         </div>
       </Container>
-      <Container className="rise-late mt-16 sm:mt-20">
-        <Shot name="overview" priority fade />
+      <Container className="relative mt-14 sm:mt-16">
+        {/* One fixed light behind the window's top edge, so the edge reads against the black. */}
+        <div
+          aria-hidden
+          className="pointer-events-none absolute -top-48 left-1/2 h-96 w-[120%] -translate-x-1/2 bg-[radial-gradient(closest-side,rgba(255,255,255,0.06),transparent)]"
+        />
+        <div className="light-up fade-foot relative">
+          <HeroStage />
+        </div>
       </Container>
     </section>
   );
@@ -106,18 +128,6 @@ function Hero() {
 // The product screenshots in public/shots, captured from a demo profile (made-up names and IDs).
 // Each has a tighter crop (`<name>-sm.webp`) that phones get instead, so the UI stays readable.
 const shots = {
-  overview: {
-    w: 1440,
-    h: 640,
-    sm: { w: 648, h: 405 },
-    alt: "Hangar's Overview for a demo game: an agent asks to publish the Lobby place on live with Allow, Allow for session and Deny, beside the game's agents, places, experiences and keys.",
-  },
-  places: {
-    w: 1190,
-    h: 320,
-    sm: { w: 645, h: 230 },
-    alt: "Hangar's Places page: Lobby, Arena and Tutorial, each syncing with Hangar, protected, with their live place IDs.",
-  },
   agent: {
     w: 1440,
     h: 660,
@@ -132,35 +142,34 @@ const shots = {
   },
 } as const;
 
-// A product screenshot on a lifted layer, the way the app layers its own surfaces.
-function Shot({ name, priority = false, fade = false }: { name: keyof typeof shots; priority?: boolean; fade?: boolean }) {
+// A product screenshot. `bare` drops the frame for shots that carry their own card edge.
+function Shot({ name, bare = false }: { name: keyof typeof shots; bare?: boolean }) {
   const shot = shots[name];
   return (
-    <div className={fade ? "sm:[mask-image:linear-gradient(to_bottom,#000_72%,transparent)]" : undefined}>
-      <picture className="block rounded-[14px] border border-border bg-panel p-1.5 sm:p-2">
-        <source media="(max-width: 639px)" srcSet={`/shots/${name}-sm.webp`} width={shot.sm.w} height={shot.sm.h} />
-        <img
-          src={`/shots/${name}.webp`}
-          alt={shot.alt}
-          width={shot.w}
-          height={shot.h}
-          loading={priority ? "eager" : "lazy"}
-          decoding="async"
-          fetchPriority={priority ? "high" : "auto"}
-          className="block h-auto w-full rounded-[9px] border border-white/[0.06]"
-        />
-      </picture>
+    <picture className={`block overflow-hidden rounded-[14px] ${bare ? "" : "border border-white/[0.09] bg-black"}`}>
+      <source media="(max-width: 639px)" srcSet={`/shots/${name}-sm.webp`} width={shot.sm.w} height={shot.sm.h} />
+      <img src={`/shots/${name}.webp`} alt={shot.alt} width={shot.w} height={shot.h} loading="lazy" decoding="async" className="block h-auto w-full" />
+    </picture>
+  );
+}
+
+// A product picture that lights up the first time it scrolls into view. Copy around it never waits on motion.
+function Stage({ children, className = "" }: { children: ReactNode; className?: string }) {
+  const ref = useInView<HTMLDivElement>(0.2);
+  return (
+    <div ref={ref} className={`stage ${className}`}>
+      {children}
     </div>
   );
 }
 
 function SectionHead({ id, title, children }: { id: string; title: string; children: ReactNode }) {
   return (
-    <div className="max-w-[40rem]">
-      <h2 id={id} className="text-balance text-[2rem] font-medium leading-[1.1] tracking-[-0.03em] text-title sm:text-[2.6rem]">
+    <div className="grid gap-5 lg:grid-cols-2 lg:gap-16">
+      <h2 id={id} className="max-w-[18ch] text-balance text-[2.1rem] font-[560] leading-[1.06] tracking-[-0.03em] text-title sm:text-[2.75rem] lg:text-[3rem]">
         {title}
       </h2>
-      <p className="mt-5 text-[17px] leading-[1.6] text-muted">{children}</p>
+      <p className="max-w-[32rem] text-[17px] leading-[1.6] text-muted lg:pt-2.5 lg:text-[18px]">{children}</p>
     </div>
   );
 }
@@ -174,7 +183,7 @@ function Points({ items, stacked = false }: { items: Point[]; stacked?: boolean 
       {items.map((p) => (
         <div key={p.title}>
           <dt className="text-[15px] font-medium text-title">{p.title}</dt>
-          <dd className="mt-2 text-[15px] leading-[1.6] text-muted">{p.body}</dd>
+          <dd className="mt-1.5 text-[15px] leading-[1.6] text-muted">{p.body}</dd>
         </div>
       ))}
     </dl>
@@ -183,7 +192,7 @@ function Points({ items, stacked = false }: { items: Point[]; stacked?: boolean 
 
 function Section({ id, children, className = "" }: { id?: string; children: ReactNode; className?: string }) {
   return (
-    <section id={id} aria-labelledby={id ? `${id}-title` : undefined} className={`py-20 sm:py-32 ${className}`}>
+    <section id={id} aria-labelledby={id ? `${id}-title` : undefined} className={`py-24 sm:py-36 ${className}`}>
       <Container>{children}</Container>
     </section>
   );
@@ -195,14 +204,14 @@ function Code({ children }: { children: ReactNode }) {
 
 function Places() {
   return (
-    <Section id="places" className="pt-16 sm:pt-20">
+    <Section id="places" className="!pt-16 sm:!pt-24">
       <SectionHead id="places-title" title="One workspace per game.">
-        Each game gets a workspace with its places, Studio windows, rules and skills. Open a place in Studio from its
-        menu and see at a glance what syncs, what changed and what needs you.
+        Each game gets its places, Studio windows, rules and skills. Start a place from its menu and see what syncs, what
+        changed and what needs you.
       </SectionHead>
-      <div className="mt-14">
-        <Shot name="places" />
-      </div>
+      <Stage className="mt-14 sm:mt-20">
+        <PlacesStage />
+      </Stage>
     </Section>
   );
 }
@@ -241,15 +250,22 @@ const syncPoints: Point[] = [
 function Sync() {
   return (
     <Section id="sync" className="border-t border-divider">
-      <div className="grid items-start gap-12 lg:grid-cols-[1fr_minmax(0,30rem)] lg:gap-16">
-        <SectionHead id="sync-title" title="Files and Studio, both ways.">
-          Hangar Sync watches your files and sends each change to Studio, and writes Studio's edits back to your files.
-          No separate server process to run.
-        </SectionHead>
-        <Terminal />
-      </div>
-      <div className="mt-20">
+      <SectionHead id="sync-title" title="Files and Studio, both ways.">
+        Hangar Sync sends each file change to Studio and writes Studio's edits back to your files. No separate server
+        process to run.
+      </SectionHead>
+      <Stage className="mt-14 sm:mt-20">
+        <SyncStage />
+      </Stage>
+      <div className="mt-20 sm:mt-28">
         <Points items={syncPoints} />
+      </div>
+      <div className="mt-20 grid items-start gap-8 border-t border-divider pt-12 sm:mt-28 lg:grid-cols-[minmax(0,22rem)_1fr] lg:gap-16">
+        <div>
+          <h3 className="text-[15px] font-medium text-title">Also a command line tool</h3>
+          <p className="mt-1.5 text-[15px] leading-[1.6] text-muted">The same sync without the app, for Windows, macOS and Linux.</p>
+        </div>
+        <Terminal />
       </div>
     </Section>
   );
@@ -264,23 +280,18 @@ function Terminal() {
     ["hangar-sync import NewGame", "a project from Studio"],
   ];
   return (
-    <figure className="rounded-xl border border-border bg-panel">
-      <figcaption className="border-b border-divider px-4 py-3 text-[13px] text-muted">
-        Also a standalone CLI for Windows, macOS and Linux
-      </figcaption>
-      <pre className="overflow-x-auto px-4 py-4 font-mono text-[13px] leading-[1.9]">
-        {lines.map(([cmd, note]) => (
-          <div key={cmd}>
-            <span className="select-none text-faint">$ </span>
-            <span className="text-title">{cmd}</span>
-            <span className="block pl-4 text-faint sm:inline sm:pl-3">
-              <span className="select-none"># </span>
-              {note}
-            </span>
-          </div>
-        ))}
-      </pre>
-    </figure>
+    <pre className="overflow-x-auto font-mono text-[13px] leading-[2]">
+      {lines.map(([cmd, note]) => (
+        <div key={cmd}>
+          <span className="select-none text-faint">$ </span>
+          <span className="text-title">{cmd}</span>
+          <span className="block pl-4 text-faint sm:inline sm:pl-3">
+            <span className="select-none"># </span>
+            {note}
+          </span>
+        </div>
+      ))}
+    </pre>
   );
 }
 
@@ -325,14 +336,18 @@ function Agents() {
         Agents run in the tools you already use, like Codex and Claude Code, and connect to Hangar over MCP. Hangar never
         starts one on its own, and shows everything each one did.
       </SectionHead>
-      <div className="mt-16">
-        <Shot name="agent" />
-      </div>
-      <div className="mt-16">
+      <Stage className="mt-14 sm:mt-20">
+        <div className="[mask-image:linear-gradient(to_bottom,#000_85%,transparent)]">
+          <Shot name="agent" />
+        </div>
+      </Stage>
+      <div className="mt-14 sm:mt-20">
         <Points items={workPoints} />
       </div>
-      <div className="mt-24 grid items-center gap-12 lg:grid-cols-[minmax(0,1fr)_minmax(0,22rem)] lg:gap-16">
-        <Shot name="rules" />
+      <div className="mt-24 grid items-center gap-12 sm:mt-32 lg:grid-cols-[minmax(0,1fr)_minmax(0,22rem)] lg:gap-16">
+        <Stage>
+          <Shot name="rules" bare />
+        </Stage>
         <Points items={controlPoints} stacked />
       </div>
     </Section>
@@ -353,36 +368,42 @@ const tools: [string, string][] = [
 function Mcp() {
   return (
     <Section id="mcp" className="border-t border-divider">
-      <div className="grid gap-12 lg:grid-cols-[minmax(0,26rem)_1fr] lg:gap-20">
-        <SectionHead id="mcp-title" title="Studio tools that keep replies small.">
-          Hangar MCP gives agents Studio itself, built to take fewer calls and fewer tokens. Values take the forms
-          agents try first, and a wrong one answers with the form it wants.
-        </SectionHead>
+      <div className="grid items-start gap-12 lg:grid-cols-[minmax(0,1fr)_minmax(0,34rem)] lg:gap-16">
         <div>
-          <table className="w-full border-collapse text-left text-[15px]">
-            <caption className="sr-only">Hangar MCP's Studio tools</caption>
-            <thead className="sr-only">
-              <tr>
-                <th scope="col">Tool</th>
-                <th scope="col">What it does</th>
-              </tr>
-            </thead>
-            <tbody>
-              {tools.map(([name, what]) => (
-                <tr key={name} className="border-b border-divider align-baseline first:border-t">
-                  <th scope="row" className="w-[38%] py-3.5 pr-6 font-mono text-[13.5px] font-normal text-title">
-                    {name}
-                  </th>
-                  <td className="py-3.5 leading-[1.55] text-muted">{what}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <p className="mt-6 text-[14px] leading-[1.6] text-faint">
-            Works with the Hangar app, with a running <Code>hangar-sync serve</Code>, or on its own.
+          <h2 id="mcp-title" className="max-w-[16ch] text-balance text-[2.1rem] font-[560] leading-[1.06] tracking-[-0.03em] text-title sm:text-[2.75rem] lg:text-[3rem]">
+            Studio tools that keep replies small.
+          </h2>
+          <p className="mt-6 max-w-[30rem] text-[17px] leading-[1.6] text-muted lg:text-[18px]">
+            Hangar MCP gives agents Studio itself, in fewer calls and fewer tokens. Values take the forms agents try first,
+            and a wrong one answers with the form it wants.
           </p>
         </div>
+        <Stage>
+          <McpStage />
+        </Stage>
       </div>
+      <table className="mt-20 w-full border-collapse text-left text-[15px] sm:mt-28">
+        <caption className="sr-only">Hangar MCP's Studio tools</caption>
+        <thead className="sr-only">
+          <tr>
+            <th scope="col">Tool</th>
+            <th scope="col">What it does</th>
+          </tr>
+        </thead>
+        <tbody className="grid lg:grid-cols-2 lg:gap-x-16">
+          {tools.map(([name, what]) => (
+            <tr key={name} className="flex gap-6 border-t border-divider py-4 align-baseline">
+              <th scope="row" className="w-[38%] shrink-0 font-mono text-[13.5px] font-normal leading-[1.6] text-title">
+                {name}
+              </th>
+              <td className="leading-[1.55] text-muted">{what}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="mt-6 text-[14px] leading-[1.6] text-faint">
+        Works with the Hangar app, with a running <Code>hangar-sync serve</Code>, or on its own.
+      </p>
     </Section>
   );
 }
@@ -400,7 +421,7 @@ function OpenSource() {
         Use Hangar for anything, including games you sell. Change it and share it; what you distribute built on it stays
         open with its source.
       </SectionHead>
-      <ul className="mt-16 grid gap-10 md:grid-cols-3 md:gap-0 md:divide-x md:divide-divider">
+      <ul className="mt-16 grid gap-10 sm:mt-20 md:grid-cols-3 md:gap-0 md:divide-x md:divide-divider">
         {pieces.map((p) => (
           <li key={p.name} className="md:px-8 md:first:pl-0 md:last:pr-0">
             <h3 className="text-[19px] font-medium tracking-[-0.015em] text-title">{p.name}</h3>
@@ -410,7 +431,10 @@ function OpenSource() {
         ))}
       </ul>
       {links.repo && (
-        <a href={links.repo} className="mt-8 inline-block text-[15px] text-text underline decoration-edge underline-offset-4 transition-colors duration-150 hover:text-white hover:decoration-white">
+        <a
+          href={links.repo}
+          className="mt-10 inline-block text-[15px] text-text underline decoration-edge underline-offset-4 transition-colors duration-150 hover:text-white hover:decoration-white"
+        >
           Read the source on GitHub
         </a>
       )}
@@ -420,28 +444,19 @@ function OpenSource() {
 
 function Download() {
   return (
-    <Section id="download" className="border-t border-divider">
-      <div className="flex flex-col gap-10 lg:flex-row lg:items-end lg:justify-between">
-        <div className="max-w-[40rem]">
-          <h2 id="download-title" className="text-balance text-[2rem] font-medium leading-[1.1] tracking-[-0.03em] text-title sm:text-[2.6rem]">
-            {links.release ? "Download Hangar." : "The first release is on its way."}
-          </h2>
-          <p className="mt-5 text-[17px] leading-[1.6] text-muted">
-            {links.release
-              ? "The app for Windows, with hangar-sync and HangarMCP for Windows, macOS and Linux."
-              : "Downloads and source open with the first release."}
-          </p>
-        </div>
-        {links.release ? (
-          <a
-            href={links.release}
-            className="self-start rounded-lg bg-white px-5 py-2.5 text-[15px] font-medium text-black transition-colors duration-150 hover:bg-[#d9d9d9] lg:self-auto"
-          >
-            Download for Windows
-          </a>
-        ) : null}
-      </div>
-    </Section>
+    <section id="download" aria-labelledby="download-title" className="border-t border-divider py-28 sm:py-40">
+      <Container className="flex flex-col items-start gap-8 sm:items-center sm:text-center">
+        <h2 id="download-title" className="text-balance text-[2.4rem] font-[560] leading-[1.04] tracking-[-0.035em] text-title sm:text-[3.5rem]">
+          {links.release ? "Download Hangar." : "The first release is on its way."}
+        </h2>
+        <p className="max-w-[34rem] text-[17px] leading-[1.6] text-muted">
+          {links.release
+            ? "The app for Windows, with hangar-sync and HangarMCP for Windows, macOS and Linux."
+            : "Downloads and source open with the first release."}
+        </p>
+        {links.release && <DownloadButton />}
+      </Container>
+    </section>
   );
 }
 
