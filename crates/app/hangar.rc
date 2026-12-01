@@ -1,0 +1,5 @@
+// Hangar.exe's icons, embedded by build.rs. GPUI loads icon 1 for the window, and Explorer shows it
+// for the exe; tray.rs loads 2 and 3. Rebuild the .ico files with assets/brand/generate.py.
+1 ICON "assets/brand/hangar.ico"
+2 ICON "assets/brand/tray-white.ico"
+3 ICON "assets/brand/tray-black.ico"
