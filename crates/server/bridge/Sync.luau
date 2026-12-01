@@ -278,7 +278,9 @@ watchOne = function(instance: Instance)
 	table.insert(
 		list,
 		instance.AttributeChanged:Connect(function(name: string)
-			if name ~= ID_ATTRIBUTE then
+			-- "__" names are other tools' markers, not edits: robloxstudio-mcp sets and clears
+			-- __MCPTopologyMode on ReplicatedStorage around every playtest.
+			if name ~= ID_ATTRIBUTE and string.sub(name, 1, 2) ~= "__" then
 				mark(instance, "props")
 			end
 		end)
@@ -432,6 +434,55 @@ local function insideAdded(instance: Instance): boolean
 	return false
 end
 
+-- A new instance as a model, and its instances in the order Hangar answers ids in, leaving out the
+-- `held` ones: synced instances moved into it, which move on their own once it has an id, so their
+-- files move rather than being written new. nil when it cannot be serialized.
+local function encodeAdded(root: Instance, held: { [Instance]: boolean }): (string?, { Instance })
+	local list = {}
+	local holds = false
+	local function walk(instance: Instance)
+		table.insert(list, instance)
+		for _, child in instance:GetChildren() do
+			if child.Archivable then
+				if held[child] then
+					holds = true
+				else
+					walk(child)
+				end
+			end
+		end
+	end
+	walk(root)
+	if not holds then
+		return encode({ root }), list
+	end
+	-- A copy without them: Clone keeps the archivable children in order, so both walk together.
+	local ok, copy = pcall(root.Clone, root)
+	if not ok or not copy then
+		return nil, list
+	end
+	local function strip(live: Instance, clone: Instance)
+		local liveChildren = {}
+		for _, child in live:GetChildren() do
+			if child.Archivable then
+				table.insert(liveChildren, child)
+			end
+		end
+		for index, child in clone:GetChildren() do
+			local original = liveChildren[index]
+			if original and held[original] then
+				child:Destroy()
+			elseif original then
+				strip(original, child)
+			end
+		end
+	end
+	strip(root, copy)
+	local model = encode({ copy })
+	copy:Destroy()
+	return model, list
+end
+
 -- Take in Hangar's answer: new ids for what was renamed and moved, and for what changes brought.
 local function adopt(reply: any, instancesOf: { [number]: { Instance } })
 	if type(reply) ~= "table" then
@@ -492,10 +543,16 @@ flush = function()
 	end
 	local changes = {}
 	local instancesOf: { [number]: { Instance } } = {}
+	-- Moved into a new instance not sent yet: kept for the batch after it has an id.
+	local held: { [Instance]: boolean } = {}
 	for instance in relocated do
-		relocated[instance] = nil
 		local id = idOf[instance]
 		local parent = instance.Parent
+		if id and parent and not idOf[parent] and (added[parent] or insideAdded(parent)) then
+			held[instance] = true
+			continue
+		end
+		relocated[instance] = nil
 		if id and parent ~= parentAt[instance] then
 			local parentId = if parent then idOf[parent] else nil
 			local model = if parentId
@@ -523,10 +580,9 @@ flush = function()
 		if parent == nil or (parentId and owned and owned[parentId]) then
 			forget(instance)
 		elseif parentId then
-			local model = encode({ instance })
+			local model, list = encodeAdded(instance, held)
 			if model then
 				table.insert(changes, { kind = "added", parent = parentId, model = model })
-				local list = preorder(instance)
 				instancesOf[#changes] = list
 				for _, each in list do
 					added[each] = nil
@@ -564,6 +620,12 @@ flush = function()
 	end
 	for instance in dirty do
 		if idOf[instance] then
+			schedule()
+			break
+		end
+	end
+	for instance in held do
+		if instance.Parent and idOf[instance.Parent] then
 			schedule()
 			break
 		end

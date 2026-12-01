@@ -357,6 +357,16 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
 - `render` of a GUI in StarterGui shows the camera's view as it is, since Edit mode draws those
   GUIs over it, instead of failing for not being a part or model.
 
+## Bridge 11: moves into new instances
+
+- A synced instance moved into a new one in the same flush (a batch that creates `Gear` and moves
+  `IronSword` into it) is held until the new instance has its id, then sent as a move, so its file
+  moves and the journal and an undo treat it as one. Before, it went out inside the new instance's
+  model and came back as a new file plus a deletion.
+- Attributes whose names start with `__` are other tools' markers and not edits: robloxstudio-mcp
+  sets `__MCPTopology*` on ReplicatedStorage around every playtest, which used to end in "Hangar did
+  not write ReplicatedStorage".
+
 ## Attach
 
 Whichever process owns a bridge port, the Hangar app or `hangar-sync serve`, answers the control API

@@ -71,7 +71,7 @@ local Sync = require(script.Sync)
 local Tools = require(script.Tools)
 local Widget = require(script.Widget)
 
-local VERSION = 10
+local VERSION = 11
 -- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
