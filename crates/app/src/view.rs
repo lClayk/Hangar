@@ -117,6 +117,8 @@ pub struct Hangar {
     pub current: usize,
     pub page: Page,
     pub settings: Settings,
+    /// App updates and the unclean-exit banner (`update_view`).
+    pub updates: crate::update_view::Updates,
     /// The window's width at the last render, for layouts that change with it.
     pub width: Pixels,
     pub height: Pixels,
@@ -273,6 +275,7 @@ impl Hangar {
             flipped: None,
             slid: None,
             slide_seq: 0,
+            updates: Default::default(),
             toast: None,
             toast_timer: None,
             toast_seq: 0,
@@ -342,6 +345,7 @@ impl Hangar {
         match keys.key.as_str() {
             "escape" if self.overlay.is_some() => self.close_overlay(window, cx),
             "escape" if self.menu.is_some() => self.close_menu(cx),
+            "escape" if self.updates.open => self.close_updates(cx),
             "escape" if matches!(self.page, Page::Settings(_)) => self.go(self.back, cx),
             "up" if menu => self.menu_step(-1, cx),
             "down" if menu => self.menu_step(1, cx),
@@ -554,6 +558,14 @@ impl Hangar {
             ToWindow::SkillChecks { checks } => self.skill_checks_answer(checks, cx),
             ToWindow::GithubOffered { id, result } => self.github_offered(id, result, cx),
             ToWindow::GithubFetched { id, result } => self.github_fetched(id, result, window, cx),
+            ToWindow::Updates { state } => {
+                self.updates.state = state;
+                cx.notify();
+            }
+            ToWindow::Unclean { what } => {
+                self.updates.unclean = Some(what);
+                cx.notify();
+            }
             ToWindow::GithubToken { set } => {
                 self.github_token = set;
                 cx.notify();
@@ -1001,7 +1013,21 @@ impl Hangar {
                 .pb(px(2.))
                 .border_t_1()
                 .border_color(rgb(c().divider))
-                .child(self.nav("nav-keys", NavLead::Icon("key"), "Keys", Page::Keys, None, cx)),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(div().flex_1().min_w_0().child(self.nav(
+                            "nav-keys",
+                            NavLead::Icon("key"),
+                            "Keys",
+                            Page::Keys,
+                            None,
+                            cx,
+                        )))
+                        .children(crate::update_view::sidebar_button(self, cx)),
+                ),
         )
     }
 
@@ -1147,11 +1173,13 @@ impl Render for Hangar {
                         .border_color(rgb(c().border))
                         .bg(rgb(c().panel))
                         .overflow_hidden()
+                        .children(crate::update_view::unclean_banner(self, cx))
                         .children(pages::notice_banner(self, cx))
                         .child(pages::render(self, now, cx)),
                 ),
             )
             .children(self.render_menu(cx))
+            .children(crate::update_view::popover(self, cx))
             .children(self.render_overlay(cx))
             .children(self.toast.as_ref().map(|t| toast(t.text.clone(), t.seq, t.leaving)))
             .into_any_element();

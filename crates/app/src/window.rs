@@ -71,6 +71,7 @@ icons![
     "copy",
     "gamepad",
     "status-queued",
+    "update",
 ];
 
 /// Hangar's icons and theme thumbnails first, then the component library's own (window controls).
@@ -90,6 +91,8 @@ impl AssetSource for Assets {
 }
 
 pub fn run() {
+    crate::log::init("window");
+    crate::log::line(&format!("started (loaded at {:#x})", crate::log::base()));
     // The host sends the state first; the window opens with it.
     let mut first = String::new();
     let snapshot =
@@ -113,6 +116,7 @@ pub fn run() {
             }
         }
         // The host is gone.
+        crate::log::line("exiting: the host is gone");
         std::process::exit(0);
     });
     let link = Arc::new(Link::new());
@@ -140,6 +144,7 @@ pub fn run() {
         };
         let _ = handle.update(cx, |_, window, cx| {
             window.on_window_should_close(cx, move |_, _| {
+                crate::log::line("exiting: window closed");
                 closing.send(&ToHost::Closing);
                 true
             });

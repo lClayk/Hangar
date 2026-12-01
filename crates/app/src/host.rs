@@ -10,16 +10,17 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use hangar_cloud::{ApiKey, secrets};
 use hangar_control::{ControlServer, Handler};
 use hangar_core::{AgentId, Settings, Store, WorkspaceId};
 
 use crate::hub::Hub;
-use crate::ipc::{self, ToHost, ToWindow};
+use crate::ipc::{self, ToHost, ToWindow, Unclean};
 use crate::tray::{self, Tray};
-use crate::{instance, platform};
+use crate::updates::{self, Updater};
+use crate::{instance, log, platform};
 
 /// What the tray, second launches, the hub and the window process ask of the host.
 pub enum Msg {
@@ -33,6 +34,12 @@ pub enum Msg {
     Quit,
     /// The window process with this number is closing or gone.
     WindowClosed(u64),
+    /// The window process with this number ended without closing its window first.
+    WindowLost(u64),
+    /// The updater's state changed: send it to the window.
+    Updates,
+    /// An update is in place: quit, and start the new Hangar.exe.
+    Restart,
     /// The hub's state changed: send the window a snapshot, update the tray, maybe notify.
     Changed,
 }
@@ -54,15 +61,33 @@ pub fn post(msg: Msg) {
     }
 }
 
+/// Why the host ends.
+#[derive(Clone, Copy)]
+enum Exit {
+    Quit,
+    /// An update was installed; the new Hangar.exe starts once this one is gone.
+    Restart,
+}
+
 /// On the main thread, after `post`: handle the queued messages, and quit when one says so.
 fn on_wake() {
-    let quit = HOST.with(|host| host.borrow_mut().as_mut().is_some_and(|host| !host.drain()));
-    if quit {
-        if let Some(host) = HOST.with(|host| host.borrow_mut().take()) {
-            host.shutdown();
-        }
-        platform::quit();
+    let Some(exit) = HOST.with(|host| host.borrow_mut().as_mut().and_then(Host::drain)) else { return };
+    if let Some(host) = HOST.with(|host| host.borrow_mut().take()) {
+        host.shutdown();
     }
+    match exit {
+        Exit::Quit => log::exit("Quit"),
+        Exit::Restart => {
+            log::exit("restarting into the update");
+            // The new host waits for this one to exit, so it can take the single-instance lock.
+            let started = std::env::current_exe()
+                .and_then(|exe| Command::new(exe).arg("--after").arg(std::process::id().to_string()).spawn());
+            if let Err(error) = started {
+                log::line(&format!("could not start the updated Hangar: {error}"));
+            }
+        }
+    }
+    platform::quit();
 }
 
 /// Lines for the open window process, if any.
@@ -76,6 +101,9 @@ struct Host {
     opened: u64,
     sink: Sink,
     control: Option<ControlServer>,
+    updater: Arc<Updater>,
+    /// How the last run, or the last window, ended badly; the next window opened says so once.
+    unclean: Option<Unclean>,
     /// Approvals already seen, so each notifies once.
     seen: HashSet<(AgentId, usize)>,
     /// Agents already seen done or failed, and keys already seen expiring, so each notifies once.
@@ -86,8 +114,8 @@ struct Host {
 }
 
 impl Host {
-    /// Handle the queued messages; false once the host should quit.
-    fn drain(&mut self) -> bool {
+    /// Handle the queued messages; how the host ends, once it should.
+    fn drain(&mut self) -> Option<Exit> {
         while let Ok(msg) = self.inbox.try_recv() {
             match msg {
                 Msg::Show(inbox) => self.show(inbox),
@@ -101,17 +129,17 @@ impl Host {
                         tray.update_glyph();
                     }
                 }
-                Msg::Quit => return false,
-                Msg::WindowClosed(id) => {
-                    // Sent when the window starts closing and again when its process ends.
+                Msg::Quit => return Some(Exit::Quit),
+                Msg::Restart => return Some(Exit::Restart),
+                Msg::Updates => self.send(&ToWindow::Updates { state: self.updater.state() }),
+                Msg::WindowLost(id) => {
                     if self.window.as_ref().is_some_and(|(open, _)| *open == id) {
-                        if let Some((_, mut child)) = self.window.take() {
-                            // Reaped once it exits, so closed windows leave no zombie processes.
-                            std::thread::spawn(move || child.wait());
-                        }
-                        *self.sink.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                        log::line("the window process ended without closing its window");
+                        self.unclean = Some(Unclean::Window);
                     }
+                    self.window_closed(id);
                 }
+                Msg::WindowClosed(id) => self.window_closed(id),
                 Msg::Changed => {
                     CHANGED.store(false, Ordering::SeqCst);
                     self.send(&ToWindow::State { snapshot: self.hub.snapshot() });
@@ -119,7 +147,25 @@ impl Host {
                 }
             }
         }
-        true
+        None
+    }
+
+    /// Window process `id` is closing or gone. Sent when the window starts closing and again when
+    /// its process ends.
+    fn window_closed(&mut self, id: u64) {
+        if self.window.as_ref().is_some_and(|(open, _)| *open == id) {
+            if let Some((_, mut child)) = self.window.take() {
+                // Reaped once it exits, so closed windows leave no zombie processes.
+                std::thread::spawn(move || {
+                    if let Ok(status) = child.wait()
+                        && !status.success()
+                    {
+                        log::line(&format!("the window process exited with {status}"));
+                    }
+                });
+            }
+            *self.sink.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
     }
 
     fn send(&self, message: &ToWindow) {
@@ -208,8 +254,13 @@ impl Host {
         self.hub.refresh_bridge();
         let _ = tx.send(ipc::line(&ToWindow::State { snapshot: self.hub.snapshot() }));
         let _ = tx.send(ipc::line(&ToWindow::GithubToken { set: github_token() }));
-        let (hub, replies) = (Arc::clone(&self.hub), tx.clone());
+        let _ = tx.send(ipc::line(&ToWindow::Updates { state: self.updater.state() }));
+        if let Some(what) = self.unclean.take() {
+            let _ = tx.send(ipc::line(&ToWindow::Unclean { what }));
+        }
+        let (hub, replies, updater) = (Arc::clone(&self.hub), tx.clone(), Arc::clone(&self.updater));
         std::thread::spawn(move || {
+            let mut closing = false;
             for line in BufReader::new(output).lines() {
                 let Ok(line) = line else { break };
                 match serde_json::from_str::<ToHost>(&line) {
@@ -281,12 +332,17 @@ impl Host {
                         hub.sources.forget_errors();
                         let _ = replies.send(ipc::line(&ToWindow::GithubToken { set: github_token() }));
                     }
-                    Ok(ToHost::Closing) => post(Msg::WindowClosed(window)),
+                    Ok(ToHost::CheckUpdates) => updater.check_now(),
+                    Ok(ToHost::InstallUpdate) => updater.install_now(),
+                    Ok(ToHost::Closing) => {
+                        closing = true;
+                        post(Msg::WindowClosed(window));
+                    }
                     // Never echoed: the line may hold a secret.
                     Err(error) => eprintln!("Unreadable message from the window: {error}"),
                 }
             }
-            post(Msg::WindowClosed(window));
+            post(if closing { Msg::WindowClosed(window) } else { Msg::WindowLost(window) });
         });
         *self.sink.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
         Ok((window, child))
@@ -318,6 +374,11 @@ fn show_error(text: &str) {
 }
 
 pub fn run() {
+    // Restarted after an update: the old host is still winding down and holds the instance lock.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pid) = args.iter().position(|a| a == "--after").and_then(|at| args.get(at + 1)?.parse().ok()) {
+        platform::wait_for_exit(pid, Duration::from_secs(30));
+    }
     platform::init(on_wake);
     let (tx, inbox) = mpsc::channel();
     let _ = INBOX.set(tx);
@@ -325,11 +386,18 @@ pub fn run() {
     if !instance::claim() {
         return;
     }
+    log::init("host");
+    let app_dir =
+        std::env::current_exe().ok().and_then(|exe| exe.parent().map(std::path::Path::to_path_buf)).unwrap_or_default();
+    updates::remove_replaced(&app_dir);
     let Some(data) = hangar_core::data_dir() else { return show_error("Hangar has no data folder.") };
     let store = Store::new(data.clone());
     let account = match Hub::load(&store) {
         Ok(account) => account,
-        Err(error) => return show_error(&format!("Could not load the account in {}:\n\n{error}", data.display())),
+        Err(error) => {
+            log::line(&format!("could not load the account: {error}"));
+            return show_error(&format!("Could not load the account in {}:\n\n{error}", data.display()));
+        }
     };
     let hub = Hub::new(store, account, Settings::load(), data, || {
         if !CHANGED.swap(true, Ordering::SeqCst) {
@@ -338,6 +406,12 @@ pub fn run() {
     });
     let bridge =
         hub.engine().listen().inspect_err(|error| hub.notice(format!("Studio's bridge cannot reach Hangar: {error}")));
+    let parent = platform::parent().map_or("unknown".into(), |(pid, name)| format!("{name} {pid}"));
+    let port = bridge.as_ref().map_or_else(|error| format!("unavailable, {error}"), u16::to_string);
+    let build = if cfg!(debug_assertions) { "debug" } else { "release" };
+    let unclean =
+        log::begin_run(&format!("pid {}, parent {parent}, bridge port {port}, {build} build", std::process::id()))
+            .map(|_| Unclean::Host);
     let handler: Arc<dyn Handler> = hub.clone();
     let control = ControlServer::start(handler, hub.notifier(), bridge.ok())
         .inspect_err(|error| hub.notice(format!("Agents cannot reach Hangar: {error}")))
@@ -354,6 +428,8 @@ pub fn run() {
         opened: 0,
         sink: Arc::default(),
         control,
+        updater: Updater::start(app_dir, || post(Msg::Updates), || post(Msg::Restart)),
+        unclean,
         seen: alerts.waiting.iter().map(|w| (w.agent, w.event)).collect(),
         finished: alerts.finished.into_iter().map(|(agent, ..)| agent).collect(),
         expiring: HashSet::new(),

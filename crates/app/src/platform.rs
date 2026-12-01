@@ -105,3 +105,41 @@ pub fn wait_for_process(pid: u32) -> bool {
         ended
     }
 }
+
+/// Waits up to `timeout` for process `pid` to exit; at once when it is gone already.
+pub fn wait_for_exit(pid: u32, timeout: std::time::Duration) {
+    // SAFETY: the handle is checked, waited on, and closed here.
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return };
+        let _ = WaitForSingleObject(process, u32::try_from(timeout.as_millis()).unwrap_or(INFINITE));
+        let _ = CloseHandle(process);
+    }
+}
+
+/// This process's parent: its pid and exe name, for the log. A host started from an agent's
+/// shell ends with that shell, which this makes visible.
+pub fn parent() -> Option<(u32, String)> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    let me = std::process::id();
+    let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    let name = |entry: &PROCESSENTRY32W| {
+        let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+        String::from_utf16_lossy(&entry.szExeFile[..len])
+    };
+    // SAFETY: the snapshot handle is closed here, and `entry` carries its size.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut processes = Vec::new();
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            processes.push((entry.th32ProcessID, entry.th32ParentProcessID, name(&entry)));
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+        let parent = processes.iter().find(|(pid, ..)| *pid == me)?.1;
+        let found = processes.iter().find(|(pid, ..)| *pid == parent).map(|(_, _, name)| name.clone());
+        Some((parent, found.unwrap_or_else(|| "gone".into())))
+    }
+}

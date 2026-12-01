@@ -150,6 +150,8 @@ pub struct Settings {
     /// Anonymous usage analytics. Off until the user opts in.
     pub usage_data: bool,
     pub crash_reports: bool,
+    /// App updates also offer pre-releases.
+    pub beta_updates: bool,
     /// Games whose setup checklist on Overview the user put away.
     pub setup_hidden: Vec<crate::WorkspaceId>,
 }

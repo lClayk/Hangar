@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::hub::KeyCheck;
 use crate::sources::{Offered, SourceCheck};
+use crate::updates::UpdateState;
 use hangar_core::skills::Remote;
 
 /// Window to host.
@@ -72,6 +73,10 @@ pub enum ToHost {
     SetGithubToken {
         token: Option<String>,
     },
+    /// Check for an app update now.
+    CheckUpdates,
+    /// Install the newest app update and restart.
+    InstallUpdate,
     /// The window is closing: a show request from now on opens a new window instead of reaching
     /// this one while its process winds down.
     Closing,
@@ -129,6 +134,24 @@ pub enum ToWindow {
     GithubToken {
         set: bool,
     },
+    /// Where app updates stand, when the window opens and whenever it changes.
+    Updates {
+        state: UpdateState,
+    },
+    /// The last run or window ended without a clean exit; sent once, to the next window.
+    Unclean {
+        what: Unclean,
+    },
+}
+
+/// What ended without a clean exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unclean {
+    /// The host's last run.
+    Host,
+    /// The window process, while the host kept running.
+    Window,
 }
 
 pub fn line(message: &impl Serialize) -> String {

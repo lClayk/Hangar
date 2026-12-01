@@ -55,11 +55,16 @@ This builds `Hangar.exe` and `HangarMCP.exe` side by side. Run `Hangar.exe` to s
 
 Before pushing: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 
+### Releases and updates
+
+A release is tagged `vX.Y.Z` on GitHub and carries two assets: `Hangar-X.Y.Z-windows-x64.zip`, with `Hangar.exe`, `HangarMCP.exe` and `hangar-sync.exe` at its root (release builds), and `SHA256SUMS.txt` with the zip's SHA-256 (`<hex>  Hangar-X.Y.Z-windows-x64.zip`). Hangar checks the releases at start and every 6 hours; when a newer one is out, a button at the bottom of the sidebar opens its notes and Restart to update. Updating swaps the three exes in place (running ones are renamed aside, so agents' HangarMCP sessions keep running) and restarts the host. Settings > About has Check for updates and Beta updates, which also offers pre-releases. To test, point `HANGAR_UPDATE_FEED` at a local JSON file shaped like GitHub's releases list, its assets' `browser_download_url` being local paths.
+
 ## Data
 
 Everything lives in `%LOCALAPPDATA%\Hangar`, or `HANGAR_DATA_DIR` when set:
 
 - `settings.json` - app settings.
+- `logs/hangar.log` - starts, exits and their reason, panics and crashes of the host and the window (rolled to `hangar.old.log` past 1 MB); `logs/hangar.live` marks a running host, so the next start can tell the last one did not exit cleanly. Settings > About > Logs opens the folder.
 - `bridge.json` - the version of the installed Studio plugin.
 - `control.json` - the running app's control API (port, token, bridge port); `control-<port>.json` is a running `hangar-sync serve`'s.
 - `account.json` - keys (never their secrets) and workspaces: name, experiences, game folder, rules, places.
@@ -72,7 +77,7 @@ Everything lives in `%LOCALAPPDATA%\Hangar`, or `HANGAR_DATA_DIR` when set:
 ## Layout
 
 - `crates/core` - the model: the account's keys, workspaces with their experiences and rules, agents and approvals. `command.rs` holds every change the window can ask for, `snapshot.rs` the state the host sends it, `store.rs` saves and loads it, `skills.rs` reads and writes skill files, `settings.rs` holds app settings, `demo.rs` the demo account.
-- `crates/app` - `Hangar.exe`. The tray host: `host.rs` (message loop, window process, notifications), `hub.rs` (the account, agent sessions and the places engine; answers HangarMCP), `sources.rs` (checks linked skills on GitHub), `tray.rs`, `instance.rs`, `platform.rs`. The window (`--window`): `window.rs`, `view.rs` (title bar, account menu, sidebar, shortcuts), `pages.rs` (routing and the setup pages), `overview.rs` (Overview, Inbox, Activity), `agent.rs` (an agent's page and diff sheet), `places.rs` (places, lanes and sync diagnostics), `forms.rs` (dialogs, the command palette), `imports.rs` (Add from GitHub and skill updates), `menu.rs` (menus), `ui.rs` (shared pieces), `theme.rs` (the Obsidian and Graphite palettes). `ipc.rs` is the line protocol between them.
+- `crates/app` - `Hangar.exe`. The tray host: `host.rs` (message loop, window process, notifications), `hub.rs` (the account, agent sessions and the places engine; answers HangarMCP), `sources.rs` (checks linked skills on GitHub), `tray.rs`, `instance.rs`, `platform.rs`, `updates.rs` (app updates), `log.rs` (the log, shared with the window). The window (`--window`): `window.rs`, `view.rs` (title bar, account menu, sidebar, shortcuts), `pages.rs` (routing and the setup pages), `overview.rs` (Overview, Inbox, Activity), `agent.rs` (an agent's page and diff sheet), `places.rs` (places, lanes and sync diagnostics), `forms.rs` (dialogs, the command palette), `imports.rs` (Add from GitHub and skill updates), `menu.rs` (menus), `update_view.rs` (the update popover, About's update rows, the unclean-exit banner), `ui.rs` (shared pieces), `theme.rs` (the Obsidian and Graphite palettes). `ipc.rs` is the line protocol between them.
 - `crates/cloud` - Open Cloud calls made with stored keys, key introspection, the secrets in Credential Manager, and reading skills from GitHub (`github.rs`).
 - `crates/control` - the control API between the host and HangarMCP: typed calls, the host's server, the client.
 - `crates/mcp` - `HangarMCP.exe`, Hangar MCP: the stdio MCP server each agent session runs, with the app, a `hangar-sync serve` or on its own. `session.rs` finds or hosts the bridge port's owner, `tools.rs` lists and runs the tools, `studio.rs` the Studio tools and their replies, `check.rs` luau-lsp, `rpc.rs` the protocol and instructions.

@@ -9,14 +9,12 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetSystemMetricsForDpi, SetThreadDpiAwarenessContext,
-};
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     DefSubclassProc, NIF_GUID, NIF_INFO, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_DELETE,
     NIM_MODIFY, NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, SetWindowSubclass, Shell_NotifyIconW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SM_CXSMICON, WM_SETTINGCHANGE};
+use windows::Win32::UI::WindowsAndMessaging::{SM_CXSMICON, WM_ENDSESSION, WM_SETTINGCHANGE};
 use windows::core::{PCWSTR, w};
 
 use crate::host::{self, Msg};
@@ -111,8 +109,9 @@ impl Tray {
     }
 }
 
-/// Watches tray-icon's window for clicks on a notification, which it does not report itself, and
-/// for the taskbar switching between light and dark.
+/// Watches tray-icon's window for clicks on a notification, which it does not report itself, for
+/// the taskbar switching between light and dark, and for Windows ending the session, which ends
+/// the process right after (logged as a clean exit).
 unsafe extern "system" fn clicks(
     hwnd: HWND,
     message: u32,
@@ -130,6 +129,9 @@ unsafe extern "system" fn clicks(
         && unsafe { PCWSTR(lparam.0 as *const u16).to_string() }.is_ok_and(|area| area == "ImmersiveColorSet")
     {
         host::post(Msg::TaskbarTheme);
+    }
+    if message == WM_ENDSESSION && wparam.0 != 0 {
+        crate::log::exit("Windows is ending the session");
     }
     // SAFETY: passes the message on to tray-icon's own procedure.
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
@@ -158,14 +160,10 @@ const GLYPH_BLACK: u16 = 3;
 /// 24 at 150%, 32 at 200%.
 fn glyph() -> Result<tray_icon::Icon, Box<dyn std::error::Error>> {
     let id = if light_taskbar() { GLYPH_BLACK } else { GLYPH_WHITE };
-    // SAFETY: plain calls. The host is not DPI aware, so this thread asks as an aware one for a
-    // moment, which gives the real system DPI instead of 96.
-    let size = unsafe {
-        let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
-        SetThreadDpiAwarenessContext(previous);
-        u32::try_from(size).unwrap_or(16).max(16)
-    };
+    // SAFETY: plain calls. Hangar.exe is per-monitor DPI aware (the manifest GPUI embeds), so
+    // this is the real DPI, not 96.
+    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) };
+    let size = u32::try_from(size).unwrap_or(16).max(16);
     Ok(tray_icon::Icon::from_resource(id, Some((size, size)))?)
 }
 

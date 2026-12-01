@@ -15,6 +15,7 @@ mod hub;
 mod imports;
 mod instance;
 mod ipc;
+mod log;
 mod menu;
 mod motion;
 mod orb;
@@ -26,6 +27,8 @@ mod sources;
 mod theme;
 mod tray;
 mod ui;
+mod update_view;
+mod updates;
 mod view;
 mod window;
 

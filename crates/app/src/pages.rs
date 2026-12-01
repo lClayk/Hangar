@@ -1090,8 +1090,11 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
         }
         Section::About => {
             let data = hangar_core::data_dir().map_or("Unknown".to_string(), |dir| dir.display().to_string());
+            let [version, beta, logs] = crate::update_view::settings_rows(view, cx);
             page = page.child(h2("Hangar").mt_0()).child(card([
-                setting("Version", None, muted(env!("CARGO_PKG_VERSION"))).into_any_element(),
+                version,
+                beta,
+                logs,
                 setting(
                     "Data folder",
                     Some("Settings, games and agent history live here."),
