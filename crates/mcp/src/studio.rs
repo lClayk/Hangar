@@ -290,7 +290,15 @@ pub fn inspect(cwd: &Path, result: &Value) -> String {
     let mut out = line(cwd, text(&result["path"]), result);
     section(&mut out, "Properties", &result["properties"]);
     if let Some(defaults) = result["defaults"].as_u64() {
-        let _ = write!(out, "\n  ({defaults} more at their defaults; name them in properties to read them)");
+        match result["properties"].as_object().is_some_and(|map| !map.is_empty()) {
+            true => {
+                let _ = write!(out, "\n  ({defaults} more at their defaults; name them in properties to read them)");
+            }
+            false => {
+                let _ =
+                    write!(out, "\nProperties: all {defaults} at their defaults; name them in properties to read them");
+            }
+        }
     }
     section(&mut out, "Attributes", &result["attributes"]);
     if let Some(tags) = result["tags"].as_array() {
@@ -298,6 +306,11 @@ pub fn inspect(cwd: &Path, result: &Value) -> String {
         let _ = write!(out, "\nTags: {}", tags.join(", "));
     }
     let _ = write!(out, "\nChildren: {}", result["children"].as_u64().unwrap_or(0));
+    // Bridge 10 names them.
+    if let Some(names) = result["childNames"].as_array() {
+        let names: Vec<&str> = names.iter().map(text).collect();
+        let _ = write!(out, " ({})", names.join(", "));
+    }
     if let Some(lines) = result["lines"].as_u64() {
         let _ = write!(out, "\nLines: {lines} (script read shows them)");
     }
@@ -636,6 +649,17 @@ mod tests {
             tree(Path::new("/game"), &result),
             "ServerScriptService\n  Main [Script]  src/Main\n    Util [ModuleScript]\n  Map [Model]  +12 more\n\
              (Pass a deeper path, or a larger depth or limit, to see more.)"
+        );
+    }
+
+    #[test]
+    fn inspect_names_children_and_says_when_every_property_is_at_its_default() {
+        let result = json!({"path": "Workspace/Crates", "class": "Model", "properties": {}, "defaults": 7,
+            "children": 7, "childNames": ["Crate x6", "Label"]});
+        assert_eq!(
+            inspect(Path::new("/game"), &result),
+            "Workspace/Crates [Model]\nProperties: all 7 at their defaults; name them in properties to read them\n\
+             Children: 7 (Crate x6, Label)"
         );
     }
 

@@ -65,33 +65,68 @@ local function pathOf(instance: Instance): string
 	return if at == game then table.concat(names, "/") else "(not in the place) " .. table.concat(names, "/")
 end
 
--- The instance at `path`. "game" or "" is the DataModel. Fails naming what is there instead.
+-- The error for a path whose next name `name` is not a child of `at`: what is there instead (the
+-- main services at the top).
+local function missing(at: Instance, walked: { string }, name: string): string
+	local names = {}
+	if at == game then
+		for _, service in SERVICES do
+			if game:FindFirstChild(service) then
+				table.insert(names, service)
+			end
+		end
+	else
+		for index, each in at:GetChildren() do
+			if index > NAMED_CHILDREN then
+				table.insert(names, "...")
+				break
+			end
+			table.insert(names, each.Name)
+		end
+	end
+	local where = if #walked == 0 then "The place" else table.concat(walked, "/")
+	local has = if #names == 0 then "nothing" else table.concat(names, ", ")
+	return `{where} has no child named {name}. It has: {has}`
+end
+
+-- The instance at `path`, "Workspace/Map/Door". "game" or "" is the DataModel. A path without a
+-- slash may use dots as Studio writes them in errors and stacks ("Workspace.Map.Door"), and a
+-- service may go by its class name ("RunService"). Fails naming what is there instead.
 local function resolve(path: any): Instance
 	if type(path) ~= "string" then
 		error("path must be a string such as Workspace/Map/Door", 0)
 	end
+	local dotted = not string.find(path, "/", 1, true)
+	local names = {}
+	for name in string.gmatch(path, if dotted then "[^%.]+" else "[^/]+") do
+		table.insert(names, name)
+	end
+	if names[1] == "game" then
+		table.remove(names, 1)
+	end
 	local at: Instance = game
 	local walked = {}
-	for name in string.gmatch(path, "[^/]+") do
-		if #walked == 0 and name == "game" then
-			continue
-		end
-		local child = at:FindFirstChild(name)
-		if not child then
-			local names = {}
-			for index, each in at:GetChildren() do
-				if index > NAMED_CHILDREN then
-					table.insert(names, "...")
-					break
-				end
-				table.insert(names, each.Name)
+	local index = 1
+	while index <= #names do
+		-- A name may hold dots itself, so a dotted path tries the longest run of names first.
+		local child, used = nil, 1
+		for count = if dotted then #names - index + 1 else 1, 1, -1 do
+			child = at:FindFirstChild(table.concat(names, ".", index, index + count - 1))
+			if child then
+				used = count
+				break
 			end
-			local where = if #walked == 0 then "The place" else table.concat(walked, "/")
-			local has = if #names == 0 then "nothing" else table.concat(names, ", ")
-			error(`{where} has no child named {name}. It has: {has}`, 0)
 		end
-		table.insert(walked, name)
+		if not child and at == game then
+			local ok, service = pcall(game.FindService, game, names[index])
+			child = if ok then service else nil
+		end
+		if not child then
+			error(missing(at, walked, names[index]), 0)
+		end
+		table.insert(walked, child.Name)
 		at = child
+		index += used
 	end
 	return at
 end
@@ -123,33 +158,61 @@ local function encode(value: any): any
 		return hex(value)
 	elseif kind == "BrickColor" then
 		return value.Name
+	elseif kind == "Font" then
+		return `Font({value.Family}, {value.Weight.Name}, {value.Style.Name})`
 	end
 	return `{kind}({tostring(value)})`
 end
 
+-- The fields of a value written as an object, in the order its numbers go: {"X": 0.5, "Y": 0},
+-- {"X": {"Scale": 0.5, "Offset": 0}, "Y": ...} for a UDim2, {"Position": [0, 4, 20]} for a CFrame.
+local FIELDS = { "Position", "X", "Y", "Z", "Scale", "Offset", "R", "G", "B", "Min", "Max" }
+
+-- The numbers in `value`, in order: a number, an array of numbers (nested too, as Rojo writes a
+-- UDim2: [[0.5, 0], [0.5, 0]]), an object with FIELDS, or text ("Vector3(1, 2, 3)", "1, 2, 3").
 local function numbers(value: any): { number }
 	local found = {}
-	if type(value) == "table" then
-		for _, each in value do
-			if type(each) ~= "number" then
-				error("expected numbers", 0)
-			end
+	local function add(each: any)
+		if type(each) == "number" then
 			table.insert(found, each)
-		end
-	elseif type(value) == "number" then
-		found = { value }
-	elseif type(value) == "string" then
-		-- "Vector3(1, 2, 3)" as encode writes it: the numbers inside, not the 3 in its name.
-		value = string.match(value, "^%a[%w]*%((.*)%)$") or value
-		for each in string.gmatch(value, "[-+]?%d*%.?%d+[eE]?[-+]?%d*") do
-			local number = tonumber(each)
-			if number then
-				table.insert(found, number)
+		elseif type(each) == "table" and each[1] ~= nil then
+			for _, item in ipairs(each) do
+				add(item)
+			end
+		elseif type(each) == "table" then
+			for _, field in FIELDS do
+				local item = if each[field] ~= nil then each[field] else each[string.lower(field)]
+				if item ~= nil then
+					add(item)
+				end
+			end
+		elseif type(each) == "string" then
+			-- "Vector3(1, 2, 3)" as encode writes it: the numbers inside, not the 3 in its name.
+			local inside = string.match(each, "^%a[%w]*%((.*)%)$") or each
+			for text in string.gmatch(inside, "[-+]?%d*%.?%d+[eE]?[-+]?%d*") do
+				local number = tonumber(text)
+				if number then
+					table.insert(found, number)
+				end
 			end
 		end
 	end
+	add(value)
 	return found
 end
+
+-- How each type is written, for errors.
+local FORMS = {
+	Vector3 = "[x, y, z], such as [4, 1, 2]",
+	Vector2 = "[x, y], such as [0.5, 0.5]",
+	CFrame = "a position [x, y, z], or 12 numbers (position, then the rotation matrix)",
+	UDim2 = "[xScale, xOffset, yScale, yOffset], such as [0.5, 0, 0, 40]",
+	UDim = "[scale, offset], such as [0, 8]",
+	Color3 = '"#FF8800", or [r, g, b] from 0 to 1 or 0 to 255',
+	Rect = "[minX, minY, maxX, maxY]",
+	NumberRange = "[min, max], or one number",
+	NumberSequence = "one number",
+}
 
 local function need(found: { number }, counts: { number }, kind: string): { number }
 	for _, count in counts do
@@ -157,7 +220,7 @@ local function need(found: { number }, counts: { number }, kind: string): { numb
 			return found
 		end
 	end
-	error(`a {kind} takes {table.concat(counts, " or ")} numbers, got {#found}`, 0)
+	error(`a {kind} is {FORMS[kind]}; got {#found} numbers`, 0)
 end
 
 -- A value of each type `decode` builds, for text naming its type ("Vector3(1, 2, 3)") where there
@@ -184,17 +247,21 @@ local function decode(value: any, current: any, refs: boolean?): any
 	elseif named and SAMPLES[named] then
 		return decode(value, SAMPLES[named])
 	elseif kind == "EnumItem" then
-		local name = if type(value) == "string" then string.match(value, "([^%.]+)$") else value
-		for _, item in (current :: EnumItem).EnumType:GetEnumItems() do
-			if item.Name == name or item.Value == name then
+		-- "Neon", "Enum.Material.Neon", any case, or the item's number.
+		local name = if type(value) == "string" then string.lower(string.match(value, "([^%.]+)$") or value) else value
+		local items = (current :: EnumItem).EnumType:GetEnumItems()
+		local names = {}
+		for _, item in items do
+			if string.lower(item.Name) == name or item.Value == name then
 				return item
 			end
+			table.insert(names, item.Name)
 		end
-		error(`{tostring(value)} is not a {tostring((current :: EnumItem).EnumType)}`, 0)
+		error(`{tostring(value)} is not a {tostring((current :: EnumItem).EnumType)}; it takes {table.concat(names, ", ")}`, 0)
 	elseif kind == "Instance" or (refs and current == nil and type(value) == "string") then
 		return resolve(value)
 	elseif kind == "Color3" then
-		if type(value) == "string" and string.match(value, "^#%x%x%x%x%x%x$") then
+		if type(value) == "string" and string.match(value, "^#?%x%x%x%x%x%x$") then
 			return Color3.fromHex(value)
 		end
 		local rgb = need(numbers(value), { 3 }, "Color3")
@@ -209,10 +276,10 @@ local function decode(value: any, current: any, refs: boolean?): any
 		local n = need(numbers(value), { 2 }, "Vector2")
 		return Vector2.new(n[1], n[2])
 	elseif kind == "CFrame" then
-		local n = need(numbers(value), { 3, 12 }, "CFrame (a position, or 12 numbers)")
+		local n = need(numbers(value), { 3, 12 }, "CFrame")
 		return if #n == 3 then CFrame.new(n[1], n[2], n[3]) else CFrame.new(table.unpack(n))
 	elseif kind == "UDim2" then
-		local n = need(numbers(value), { 4 }, "UDim2 (xScale, xOffset, yScale, yOffset)")
+		local n = need(numbers(value), { 4 }, "UDim2")
 		return UDim2.new(n[1], n[2], n[3], n[4])
 	elseif kind == "UDim" then
 		local n = need(numbers(value), { 2 }, "UDim")
@@ -224,10 +291,16 @@ local function decode(value: any, current: any, refs: boolean?): any
 		local n = need(numbers(value), { 1, 2 }, "NumberRange")
 		return NumberRange.new(n[1], n[2] or n[1])
 	elseif kind == "NumberSequence" then
-		return NumberSequence.new(need(numbers(value), { 1 }, "NumberSequence (one value)")[1])
+		return NumberSequence.new(need(numbers(value), { 1 }, "NumberSequence")[1])
 	elseif kind == "ColorSequence" then
 		return ColorSequence.new(decode(value, Color3.new()))
 	elseif kind == "Font" and type(value) == "string" then
+		-- "Font(rbxasset://fonts/families/GothamSSm.json, Bold, Normal)" as encode writes it, a
+		-- family's asset id, or a name ("Gotham").
+		local family, weight, style = string.match(value, "^Font%(%s*([^,]+),%s*(%a+),%s*(%a+)%s*%)$")
+		if family then
+			return Font.new(family, (Enum.FontWeight :: any)[weight], (Enum.FontStyle :: any)[style])
+		end
 		return if string.find(value, "://") then Font.new(value) else Font.fromName(value)
 	elseif kind == "number" and type(value) == "string" then
 		return tonumber(value) or error(`{value} is not a number`, 0)
@@ -441,10 +514,37 @@ local function defaultsOf(className: string): { [string]: any }?
 	return if type(found) == "table" then found else nil
 end
 
+-- Properties that repeat another one shown beside them: the legacy BrickColor and Font forms, and
+-- the name, which the path holds.
+local MIRRORS = {
+	BrickColor = "Color",
+	BackgroundColor = "BackgroundColor3",
+	BorderColor = "BorderColor3",
+	TextColor = "TextColor3",
+	FontFace = "Font",
+}
+
+-- Whether `name` repeats what inspect shows anyway. FontFace shows instead of Font when Font
+-- cannot name it.
+local function mirrored(instance: Instance, name: string): boolean
+	if name == "Name" then
+		return true
+	elseif name == "Font" then
+		local ok, value = read(instance, name)
+		return ok and value == Enum.Font.Unknown
+	end
+	local twin = MIRRORS[name]
+	if not twin then
+		return false
+	end
+	local ok, value = read(instance, twin)
+	return ok and value ~= Enum.Font.Unknown
+end
+
 -- One instance: its class, properties, attributes, tags and how many children it has; for a
 -- script, its line count. Properties are those named, else those the Properties window shows that
 -- differ from a new instance's (`defaults` counts the rest), or all of them for a class Studio
--- cannot create.
+-- cannot create, leaving out the mirrored ones.
 function handlers.inspect(args)
 	local instance = resolve(args.path)
 	local names = propertyNames(instance.ClassName)
@@ -455,7 +555,7 @@ function handlers.inspect(args)
 	local fresh = if named then nil else defaultsOf(instance.ClassName)
 	local properties, hidden = {}, 0
 	for _, name in names do
-		if type(name) == "string" then
+		if type(name) == "string" and (named or not mirrored(instance, name)) then
 			local ok, value = read(instance, name)
 			local shown = if ok then encode(value) else `(cannot read: {value})`
 			if fresh and ok and fresh[name] == shown then
@@ -475,7 +575,18 @@ function handlers.inspect(args)
 	result.attributes = if next(attributes) then attributes else nil
 	local tags = CollectionService:GetTags(instance)
 	result.tags = if #tags > 0 then tags else nil
-	result.children = #instance:GetChildren()
+	local children = instance:GetChildren()
+	result.children = #children
+	-- Their names, same-named siblings once with a count, so a look inside needs no tree.
+	local childNames = {}
+	for index, group in grouped(children) do
+		if index > NAMED_CHILDREN then
+			table.insert(childNames, "...")
+			break
+		end
+		table.insert(childNames, if group.count > 1 then `{group.first.Name} x{group.count}` else group.first.Name)
+	end
+	result.childNames = if #childNames > 0 then childNames else nil
 	if instance:IsA("LuaSourceContainer") then
 		local ok, text = read(instance, "Source")
 		result.lines = if ok and type(text) == "string" then select(2, string.gsub(text, "\n", "")) + 1 else nil

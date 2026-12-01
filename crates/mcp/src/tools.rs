@@ -147,13 +147,12 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "instance",
-                "description": "Change instances in Studio, one undo step per call. set: properties ({\"Anchored\": \
-                    true, \"Color\": \"#FF8800\", \"Size\": [4, 1, 2], \"Material\": \"Neon\"}, refs as paths), \
-                    attributes (null removes) and tags (the whole list) on path or paths. create: class under \
-                    parent, with name, properties, attributes, tags, source and children (each the same shape). \
-                    delete: path or paths. clone: path into parent (its own when omitted). move: path or paths into \
-                    parent. insert: a Creator Store asset under parent. ops: several of these, each {action, ...}, \
-                    in order, all or nothing. Changes to synced instances are written to their files.",
+                "description": "Change instances in Studio, one undo step per call. set: properties, attributes \
+                    (null removes) and tags (the whole list) on path or paths. create: class under parent, with \
+                    name, properties, attributes, tags, source and children (each the same shape). delete: path or \
+                    paths. clone: path into parent (its own when omitted). move: path or paths into parent. insert: \
+                    a Creator Store asset under parent. ops: several of these, each {action, ...}, in order, all or \
+                    nothing. Changes to synced instances are written to their files.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["set", "create", "delete", "clone", "move", "insert"]},
                     "path": {"type": "string"},
@@ -161,7 +160,9 @@ fn all() -> Vec<(Offered, Value)> {
                     "parent": {"type": "string"},
                     "class": {"type": "string"},
                     "name": {"type": "string"},
-                    "properties": {"type": "object"},
+                    "properties": {"type": "object", "description": "{\"Anchored\": true, \"Color\": \"#FF8800\", \
+                        \"Size\": [4, 1, 2], \"Position\": [0.5, 0, 0.5, -20], \"Material\": \"Neon\"}: a UDim2 is \
+                        [xScale, xOffset, yScale, yOffset], a ref is a path; inspect shows each type's form"},
                     "attributes": {"type": "object"},
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "source": {"type": "string"},
@@ -237,7 +238,7 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "studio_output",
                 "description": "Studio's Output (Edit, playtest server and clients) since your last read, oldest \
-                    first; repeated lines once with a count.",
+                    first.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "all": {"type": "boolean", "description": "Everything kept, not just new lines"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Default 200, the newest"}}},

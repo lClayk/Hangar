@@ -333,6 +333,25 @@ first required them.
 `Server::studio` needs bridge 9 for `batch`, `children`, `unset`, and `paths` on set and move, since a
 bridge 8 would ignore them and answer as if it had made the whole change.
 
+## Bridge 10: what agents try first
+
+Cold agents (no prior look at the code) wrote paths and values in forms the tools did not take.
+Bridge 10 takes them, and nothing new needs gating: an older bridge still takes the forms it did.
+
+- A path without a slash may use Studio's dots (`Workspace.Map.Door`, as errors and stack traces
+  print it); a name holding dots still resolves, the longest run of names first. A service may go
+  by its class name (`RunService` for `Run Service`). A wrong first name lists the main services,
+  not the DataModel's first children.
+- Values: nested arrays and objects flatten in order, so a UDim2 may be `[0.5, 0, 0.5, 0]`,
+  `[[0.5, 0], [0.5, 0]]` (Rojo's form) or `{"X": [0.5, 0], "Y": [0.5, 0]}`, and a CFrame
+  `{"Position": [0, 4, 20]}`. Hex colors may skip the `#`, enum names any case. An error names
+  the form with an example ("a UDim2 is [xScale, xOffset, yScale, yOffset], such as [0.5, 0, 0,
+  40]"), and a wrong enum item lists the items.
+- `inspect` leaves out `Name` (the path has it) and the legacy mirrors (`BrickColor` beside
+  `Color`, `BackgroundColor`, `BorderColor`, `TextColor`; `FontFace` while `Font` names the face,
+  else `Font`), and names the children (`childNames`, same-named siblings once with a count). A
+  Font comes back as `Font(<family>, <weight>, <style>)`, which `set` takes.
+
 ## Attach
 
 Whichever process owns a bridge port, the Hangar app or `hangar-sync serve`, answers the control API
@@ -416,3 +435,5 @@ with no `windows` crate in its tree.
 6. Smaller agent context: batches, subtrees and multi-path changes in bridge 9, non-default
    inspect, collapsed trees, an Output cursor, one-call playtest runs, inline renders, shorter tool
    schemas; the widget in Studio's theme.
+7. Tested on cold agents: bridge 10 takes the paths and values they write first, and a playtest
+   run returns what its code printed.
