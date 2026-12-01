@@ -9,6 +9,7 @@
 mod agent;
 mod appearance;
 mod backdrop;
+mod editor;
 mod forms;
 mod host;
 mod hub;

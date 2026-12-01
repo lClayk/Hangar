@@ -4,11 +4,13 @@
 //! opens.
 
 use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path, PathBuf};
+use std::time::SystemTime;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Command, Divergence, DivergenceKind, Keep, LaneStudio, Place, PlaceFlag, Studio, SyncMode, SyncState, SyncStatus,
+    Agent, Command, Divergence, DivergenceKind, Keep, LaneStudio, Level, OutputLine, Place, PlaceFlag, Studio,
+    SyncMode, SyncState, SyncStatus, ago,
 };
 
 use crate::forms::Confirm;
@@ -97,12 +99,16 @@ pub fn render(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     }
     list =
         if workspace.places.is_empty() {
+            let add = button("empty-add-place", "Add place", Tone::Primary, Some("plus"))
+                .on_click(cx.listener(|this, _, window, cx| this.open_place(None, window, cx)));
+            // Someone coming from Rojo Manager brings every project at once.
+            let rojo_manager = crate::imports::rojo_manager_config().map(|_| {
+                button("empty-rojo-manager", "Import from Rojo Manager", Tone::Secondary, Some("arrow-down"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_rojo_manager(window, cx)))
+            });
             list.child(empty(
                 "No places yet. A place syncs a Roblox place from its project folder.",
-                Some(
-                    button("empty-add-place", "Add place", Tone::Primary, Some("plus"))
-                        .on_click(cx.listener(|this, _, window, cx| this.open_place(None, window, cx))),
-                ),
+                Some(div().id("empty-actions").flex().gap(px(8.)).child(add).children(rojo_manager)),
             ))
         } else {
             list.child(
@@ -119,7 +125,6 @@ pub fn render(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
 /// Protected, One-way, Playtest sync.
 fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
-    let game = workspace.folder.as_deref();
     let sync = &place.sync;
     let hangar = place.mode == SyncMode::Hangar;
     let serving = sync.state != SyncState::Off;
@@ -127,6 +132,7 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
     let only_files = hangar && !place.flag(PlaceFlag::TwoWay);
     let playtest = hangar && place.flag(PlaceFlag::PlaytestSync);
     let menu_open = view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Place(index));
+    let old = old_bridge(view, sync, eid("place-bridge", index), cx);
 
     let switch_button = (place.mode != SyncMode::None).then(|| {
         button(
@@ -140,7 +146,6 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
             cx.notify();
         }))
     });
-    let name = place.name.clone();
     let head = card_row()
         .id(eid("place", index))
         .on_mouse_down(
@@ -187,16 +192,7 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
                             d.child(badge("user", format!("Synced by {user}")))
                         }),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .text_size(TEXT_SM)
-                        .child(sync_link(eid("place-sync", index), sync, &place.mode, name.clone(), 0, cx))
-                        .child(mono(place_ids(place)).flex_shrink_0().text_color(rgb(c().muted)))
-                        .child(path_text(eid("place-path", index), game, &place.folder)),
-                ),
+                .child(health(view, index, place, old.is_some(), cx)),
         )
         .children(switch_button)
         .child(
@@ -209,12 +205,7 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
                 })),
         );
     let mut rows = vec![head.into_any_element()];
-    if let Some(problem) = problem(sync) {
-        rows.push(note("status-x", c().red, problem).into_any_element());
-    }
-    if sync.one_way {
-        rows.push(one_way(view, eid("place-bridge", index), cx).into_any_element());
-    }
+    rows.extend(old.map(IntoElement::into_any_element));
     rows.extend(divergences(&place.name, None, &sync.diverged, protects, cx));
     rows.extend(selection(eid("place-selection", index), &place.folder, &sync.selection));
 
@@ -283,18 +274,118 @@ fn note(glyph: &'static str, color: u32, text: impl Into<SharedString>) -> Div {
         .child(meta(text).flex_1().min_w_0().text_color(rgb(color)))
 }
 
-/// Two-way sync is on, but a Studio's bridge is too old to send its edits back.
-fn one_way(view: &Hangar, id: ElementId, cx: &mut Context<Hangar>) -> Div {
+/// A place's status line: its sync in a word (a link to its diagnostics), what went wrong when
+/// something did, when an agent last worked on it, then its IDs and folder. A healthy place reads
+/// calm: "Synced · agent 4 min ago". `old_bridge` says the note under the row covers the problem.
+fn health(view: &Hangar, index: usize, place: &Place, old_bridge: bool, cx: &mut Context<Hangar>) -> Div {
+    let workspace = view.workspace();
+    let sync = &place.sync;
+    let name = place.name.clone();
+    let open = move |this: &mut Hangar, window: &mut Window, cx: &mut Context<Hangar>| {
+        this.open_sync(name.clone(), 0, window, cx)
+    };
+    let word = link(eid("place-sync", index), state_word(sync, &place.mode))
+        .when(sync.state == SyncState::Error, |l| l.text_color(rgb(c().red)))
+        .tooltip(tip("Sync diagnostics"))
+        .on_click(cx.listener({
+            let open = open.clone();
+            move |this, _, window, cx| open(this, window, cx)
+        }));
+    let problem = shown_problem(sync, old_bridge).map(|problem| {
+        div()
+            .id(eid("place-problem", index))
+            .min_w_0()
+            .flex_shrink(1.)
+            .truncate()
+            .cursor_pointer()
+            .text_color(rgb(c().red))
+            .tooltip(tip_text(problem.clone()))
+            .on_click(cx.listener(move |this, _, window, cx| open(this, window, cx)))
+            .child(problem)
+    });
+    let agent = last_agent(workspace, &place.name).map(|(agent, at)| {
+        let when = match ago(at, SystemTime::now()) {
+            now if now == "now" => "agent active now".to_string(),
+            ago => format!("agent {ago}"),
+        };
+        link(eid("place-agent", index), when)
+            .tooltip(tip_text(workspace.agents[agent].title.clone()))
+            .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(agent), cx)))
+    });
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .min_w_0()
+        .text_size(TEXT_SM)
+        .child(word)
+        .children(problem)
+        .children(agent)
+        .children(
+            Some(place_ids(place))
+                .filter(|ids| !ids.is_empty())
+                .map(|ids| mono(ids).flex_shrink_0().text_color(rgb(c().muted))),
+        )
+        .child(path_text(eid("place-path", index), workspace.folder.as_deref(), &place.folder))
+}
+
+/// A sync's state in a word or two, for the status line; the diagnostics sheet says more.
+fn state_word(sync: &SyncStatus, mode: &SyncMode) -> String {
+    match (sync.state, mode) {
+        (_, SyncMode::None) => "No sync".into(),
+        (SyncState::Serving, SyncMode::Hangar) if sync.studios.is_empty() => "No Studio".into(),
+        (SyncState::Serving, SyncMode::Hangar) => "Syncing".into(),
+        (SyncState::Connected, _) => "Synced".into(),
+        (SyncState::Error, _) => "Error".into(),
+        _ => sync_label(sync, mode),
+    }
+}
+
+/// The problem a status line shows: the sync's, unless the old bridge note covers it, when only
+/// file errors are left to say.
+fn shown_problem(sync: &SyncStatus, old_bridge: bool) -> Option<String> {
+    match old_bridge {
+        false => problem(sync),
+        true => problem(&SyncStatus { problem: None, ..sync.clone() }),
+    }
+}
+
+/// The agent that last did something on `place` (by its index) and when.
+fn last_agent(workspace: &hangar_core::Workspace, place: &str) -> Option<(usize, SystemTime)> {
+    let worked = workspace.agents.iter().enumerate().filter(|(_, a)| a.place == place);
+    worked.filter_map(|(i, a)| Some((i, a.events.last()?.at))).max_by_key(|(_, at)| *at)
+}
+
+/// A note when the place's or lane's Studio runs an older bridge than this Hangar ships, with
+/// Update bridge right there. Studio loads plugins only when it starts, so it says to restart; once
+/// the plugin is updated, that is all it says.
+fn old_bridge(view: &Hangar, sync: &SyncStatus, id: ElementId, cx: &mut Context<Hangar>) -> Option<Div> {
+    let loaded = sync.bridge.filter(|loaded| *loaded < view.bridge.bundled)?;
+    let bundled = view.bridge.bundled;
+    let runs = match loaded {
+        0 => "an old bridge".to_string(),
+        loaded => format!("bridge {loaded}"),
+    };
+    if view.bridge.current() {
+        let text = format!("Studio still runs {runs}. Restart it to load bridge {bundled}.");
+        return Some(note("status-alert", c().orange, text));
+    }
+    let failed = match &view.bridge.last {
+        Some(Err(error)) if !view.bridge.installing => Some(error.clone()),
+        _ => None,
+    };
+    let (text, color) = match failed {
+        Some(error) => (format!("Could not update the bridge: {error}"), c().red),
+        None => (
+            format!("Studio runs {runs}; Hangar ships {bundled}. Update it, then restart Studio to load it."),
+            c().orange,
+        ),
+    };
     let installing = view.bridge.installing;
     let button = button_sm(id, if installing { "Installing" } else { "Update bridge" }, Tone::Secondary);
     let button =
         if installing { button } else { button.on_click(cx.listener(|this, _, _, cx| this.install_bridge(cx))) };
-    note(
-        "status-alert",
-        c().orange,
-        "This Studio's bridge is too old to send edits back. Update it, then restart Studio.",
-    )
-    .child(button)
+    Some(note("status-alert", color, text).child(button))
 }
 
 /// Where a place's or lane's Studio and files disagree: one line on what waits, Keep files and
@@ -464,12 +555,11 @@ fn lane_rows(view: &Hangar, lane: &LaneStudio, mode: &SyncMode, cx: &mut Context
             ),
         );
     let mut rows = vec![row.into_any_element()];
-    if let Some(problem) = problem(&lane.sync) {
+    let old = old_bridge(view, &lane.sync, eid("lane-bridge", key), cx);
+    if let Some(problem) = shown_problem(&lane.sync, old.is_some()) {
         rows.push(note("status-x", c().red, problem).pl(px(42.)).into_any_element());
     }
-    if lane.sync.one_way {
-        rows.push(one_way(view, eid("lane-bridge", key), cx).pl(px(42.)).into_any_element());
-    }
+    rows.extend(old.map(|old| old.pl(px(42.)).into_any_element()));
     rows.extend(divergences(&lane.place, Some(lane.lane), &lane.sync.diverged, false, cx));
     rows.extend(selection(eid("lane-selection", key), &lane.folder, &lane.sync.selection));
     rows
@@ -590,6 +680,115 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
                 .when(log.is_empty(), |d| d.child(meta("Nothing logged yet.").px(px(10.))))
                 .children(log.into_iter().map(|line| mono(line).px(px(10.)).text_color(rgb(c().muted)))),
         )
+}
+
+/// Output line `index` of `agent` as the agent page shows it: each synced script it names is a link
+/// that opens the file at its line (Settings picks the editor). An unfolded error or warning adds
+/// Copy for agent, which copies a prompt to fix it.
+pub fn output_text(
+    view: &Hangar,
+    agent: &Agent,
+    index: usize,
+    unfolded: bool,
+    color: u32,
+    cx: &mut Context<Hangar>,
+) -> Div {
+    let line = &agent.output[index];
+    let text = div().min_w_0().text_color(rgb(color)).when(!unfolded, |d| d.truncate());
+    let text = if line.refs.is_empty() {
+        text.child(line.text.clone())
+    } else {
+        let refs = line.refs.clone();
+        let ranges: Vec<std::ops::Range<usize>> = refs.iter().map(|r| r.span.0..r.span.1).collect();
+        let underline = HighlightStyle {
+            underline: Some(UnderlineStyle { thickness: px(1.), color: Some(rgb(color).into()), wavy: false }),
+            ..Default::default()
+        };
+        let styled = StyledText::new(line.text.clone()).with_highlights(ranges.iter().map(|r| (r.clone(), underline)));
+        let editor = view.settings.editor;
+        let cwd = agent.cwd.clone();
+        let tips: Vec<(std::ops::Range<usize>, String)> = refs
+            .iter()
+            .zip(&ranges)
+            .map(|(r, range)| (range.clone(), format!("Open {}:{}", shown_file(cwd.as_deref(), &r.file), r.line)))
+            .collect();
+        text.child(
+            InteractiveText::new(eid("output-text", index), styled)
+                .on_click(ranges, move |at, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(r) = refs.get(at) {
+                        crate::editor::open(editor, &r.file, r.line, cx);
+                    }
+                })
+                .tooltip(move |char, window, cx| {
+                    let (_, tip) = tips.iter().find(|(range, _)| range.contains(&char))?;
+                    Some(tip_text(tip.clone())(window, cx))
+                }),
+        )
+    };
+    let actionable = unfolded && line.level >= Level::Warning;
+    div().flex().flex_col().flex_1().min_w_0().gap(px(4.)).child(text).when(actionable, |d| {
+        let prompt = fix_prompt(agent, index);
+        d.child(
+            // The log is monospace; its buttons are not.
+            div().flex().pb(px(4.)).font_family(FONT).child(
+                button_sm(eid("output-for-agent", index), "Copy for agent", Tone::Secondary)
+                    .tooltip(tip("Copy a prompt with this error, its stack and the code around it"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));
+                        this.toast("Prompt copied", cx);
+                    })),
+            ),
+        )
+    })
+}
+
+/// `file` relative to the agent's working folder when inside it.
+fn shown_file(cwd: Option<&Path>, file: &Path) -> String {
+    cwd.and_then(|cwd| file.strip_prefix(cwd).ok()).unwrap_or(file).display().to_string()
+}
+
+/// A prompt to paste into an agent: Output line `index` (an error or warning), the stack lines
+/// Studio printed after it, and a few lines of each synced script they name around its line.
+pub fn fix_prompt(agent: &Agent, index: usize) -> String {
+    let line = &agent.output[index];
+    let what = if line.level == Level::Error { "error" } else { "warning" };
+    let mut out =
+        format!("Studio printed this {what} in place {}, lane {}:\n\n{}\n", agent.place, agent.lane, line.text);
+    // Studio prints a stack as info lines: Stack Begin, a Script line per frame, Stack End.
+    let stack: Vec<&OutputLine> = agent.output[index + 1..]
+        .iter()
+        .take_while(|l| l.level == Level::Info && (l.text.starts_with("Stack ") || l.text.starts_with("Script '")))
+        .filter(|l| l.text.starts_with("Script '"))
+        .collect();
+    if !stack.is_empty() {
+        out.push_str("\nStack:\n");
+        for l in &stack {
+            out.push_str(&format!("  {}\n", l.text));
+        }
+    }
+    let mut seen = Vec::new();
+    for r in line.refs.iter().chain(stack.iter().flat_map(|l| &l.refs)) {
+        if seen.contains(&(&r.file, r.line)) {
+            continue;
+        }
+        seen.push((&r.file, r.line));
+        out.push_str(&format!("\n{}:{}\n", shown_file(agent.cwd.as_deref(), &r.file), r.line));
+        if let Ok(source) = std::fs::read_to_string(&r.file) {
+            out.push_str(&excerpt(&source, r.line, 3));
+        }
+    }
+    out.push_str("\nFind the cause and fix it.\n");
+    out
+}
+
+/// Lines `line - around` to `line + around` of `source`, numbered, the failing one marked.
+fn excerpt(source: &str, line: u32, around: u32) -> String {
+    let line = line.max(1) as usize;
+    let first = line.saturating_sub(around as usize).max(1);
+    let lines = source.lines().enumerate().skip(first - 1).take(line - first + 1 + around as usize);
+    lines.map(|(i, text)| format!("{} {:>4} | {text}\n", if i + 1 == line { ">" } else { " " }, i + 1)).collect()
 }
 
 impl Hangar {

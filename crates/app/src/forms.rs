@@ -20,7 +20,7 @@ use hangar_core::{AgentId, Command, Env, Key, PlaceIds, Secret, SkillKind, SyncM
 
 use crate::agent::{DiffSheet, FileDiff, diff_sheet};
 use crate::hub::KeyCheck;
-use crate::imports::{GithubForm, SkillUpdate};
+use crate::imports::{GithubForm, RmForm, SkillUpdate};
 use crate::ipc::ToHost;
 use crate::places::{SyncSheet, short_path, sync_sheet};
 use crate::theme::rgb;
@@ -51,6 +51,8 @@ pub enum Overlay {
     Github(GithubForm),
     /// A linked skill's new version on GitHub, against the local one.
     SkillUpdate(SkillUpdate),
+    /// Import from Rojo Manager: its projects, ticked to become places.
+    RojoManager(RmForm),
     Shortcuts,
 }
 
@@ -623,6 +625,7 @@ impl Hangar {
                 | Overlay::Diff(_)
                 | Overlay::Sync(_)
                 | Overlay::SkillUpdate(_)
+                | Overlay::RojoManager(_)
                 | Overlay::Shortcuts,
             )
             | None => Vec::new(),
@@ -790,6 +793,7 @@ impl Hangar {
                 Ok(())
             }
             Overlay::SkillUpdate(update) => self.take_update(update, cx),
+            Overlay::RojoManager(form) => self.import_rojo_manager(form, cx),
             Overlay::Import(form) => {
                 let Some(studio) = form.studio.filter(|id| self.open.iter().any(|s| s.bridge == *id)) else {
                     return Err((Field::Studio, "Pick the Studio to import from."));
@@ -1383,10 +1387,17 @@ impl Hangar {
             }
             Overlay::Place(form) => {
                 let editing = form.index.is_some();
-                let aside = form.index.map(|index| {
-                    button("dialog-remove", "Remove", Tone::Danger, Some("trash"))
-                        .on_click(cx.listener(move |this, _, window, cx| this.remove_place(index, window, cx)))
-                });
+                let aside = match form.index {
+                    Some(index) => Some(
+                        button("dialog-remove", "Remove", Tone::Danger, Some("trash"))
+                            .on_click(cx.listener(move |this, _, window, cx| this.remove_place(index, window, cx))),
+                    ),
+                    // Someone coming from Rojo Manager brings every project at once.
+                    None => crate::imports::rojo_manager_config().map(|_| {
+                        button("dialog-rojo-manager", "Import from Rojo Manager", Tone::Ghost, Some("arrow-down"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_rojo_manager(window, cx)))
+                    }),
+                };
                 let (title, submit) = if editing { ("Edit place", "Save") } else { ("Add place", "Add place") };
                 let description = if editing {
                     format!("{} keeps its name; agents and lanes know it by it.", text(&form.name, cx))
@@ -1449,6 +1460,7 @@ impl Hangar {
             }
             Overlay::Github(form) => self.github_dialog(form, cx),
             Overlay::SkillUpdate(update) => self.update_sheet(update, cx),
+            Overlay::RojoManager(form) => self.rm_dialog(form, cx),
             Overlay::Shortcuts => self.floating(SMALL, shortcuts_sheet(cx), cx),
         })
     }

@@ -761,14 +761,7 @@ fn output(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
                         .text_color(rgb(c().faint))
                         .child(ago(line.at, now).trim_end_matches(" ago").to_string()),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(rgb(color))
-                        .when(!unfolded, |d| d.truncate())
-                        .child(line.text.clone()),
-                ),
+                .child(crate::places::output_text(view, agent, i, unfolded, color, cx)),
         );
     }
     drawer.flex_1().min_h_0().child(div().flex().child(filter)).child(log)

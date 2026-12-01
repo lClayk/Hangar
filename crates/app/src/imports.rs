@@ -2,12 +2,18 @@
 //! sheet. The host does the asking (`sources.rs`); the window writes skill files, as it does for
 //! every skill edit. Checks are asked for when the Skills pages open, when the window comes to the
 //! front, and by Check for updates; the host answers from its last hour when it can.
+//!
+//! Also Import from Rojo Manager: the projects in Rojo Manager's config.json, read and never
+//! written, become this game's places.
+
+use std::path::{Path, PathBuf};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::skills::{self, GithubLink, Remote, Update};
-use hangar_core::{Skill, SkillKind};
+use hangar_core::{Command, Env, PlaceIds, Skill, SkillKind, SyncMode, Workspace};
+use serde::Deserialize;
 
 use crate::agent::diff_lines;
 use crate::forms::{DEFAULT, Dialog, Field, LARGE, Overlay, Problem, choice_row, section};
@@ -458,5 +464,346 @@ pub fn kind_label(skill: &Skill) -> Option<String> {
         SkillKind::Role(role) if role.is_empty() => Some("No role".into()),
         SkillKind::Role(role) if role.eq_ignore_ascii_case(&skill.name) => None,
         SkillKind::Role(role) => Some(role.clone()),
+    }
+}
+
+// ------------------------------------------------------------- Import from Rojo Manager
+
+/// Rojo Manager's config.json, which Import from Rojo Manager reads and never writes: in
+/// `ROJO_MANAGER_DATA_DIR` when set (as Rojo Manager itself reads it; tests and screenshots point
+/// it at a fake config), else in %LOCALAPPDATA%\RojoManager. None when there is none.
+pub fn rojo_manager_config() -> Option<PathBuf> {
+    let dir = match std::env::var_os("ROJO_MANAGER_DATA_DIR").filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("RojoManager"),
+    };
+    Some(dir.join("config.json")).filter(|file| file.is_file())
+}
+
+/// The parts of Rojo Manager's config.json the import reads; the rest is left alone.
+#[derive(Deserialize)]
+struct RmConfig {
+    #[serde(default)]
+    projects: Vec<RmProject>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RmProject {
+    name: String,
+    path: PathBuf,
+    #[serde(default)]
+    project_file: String,
+    #[serde(default)]
+    place: Option<RmPlace>,
+    /// Set on a lane, a temporary copy for one agent; lanes are not imported.
+    #[serde(default)]
+    lane: Option<serde_json::Value>,
+}
+
+/// A published place, or a local place file (which Hangar builds itself, so it brings nothing).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RmPlace {
+    #[serde(rename_all = "camelCase")]
+    Published {
+        place_id: u64,
+        universe_id: u64,
+    },
+    Local {},
+}
+
+/// One Rojo Manager project as the import offers it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RmOffer {
+    /// The place name in Hangar: the project's, numbered when this game already has it.
+    pub name: String,
+    pub folder: PathBuf,
+    pub project_file: String,
+    /// Its linked place and that place's experience (universe), as Rojo Manager has them.
+    pub linked: Option<(u64, u64)>,
+    /// Where the linked place goes in this game. Empty when its experience is another game's.
+    pub ids: PlaceIds,
+    /// Why it is not imported, if it is not.
+    pub skip: Option<RmSkip>,
+    /// Ticked to import; skipped ones never are.
+    pub on: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RmSkip {
+    /// A place of this game already syncs this folder.
+    Added,
+    /// The folder is gone.
+    Missing,
+}
+
+/// What Import from Rojo Manager would do to the current game.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RmPlan {
+    pub offers: Vec<RmOffer>,
+    /// The game has no live experience yet, so it takes this one, the first linked place's.
+    pub live: Option<u64>,
+}
+
+/// What importing Rojo Manager's `config` (its config.json) into `workspace` would add, leaving
+/// out the folders in `added` (every place's, in any game). A linked place goes to the experience
+/// of this game it belongs to (live or test); with no live experience yet, the first one becomes
+/// it. Places of other games come without their place.
+pub fn rm_plan(config: &[u8], workspace: &Workspace, added: &[&Path]) -> Result<RmPlan, String> {
+    let config: RmConfig =
+        serde_json::from_slice(config).map_err(|e| format!("Could not read Rojo Manager's settings: {e}"))?;
+    let universe = |env| workspace.experience(env).map(|e| e.universe_id);
+    let (mut live, test) = (universe(Env::Live), universe(Env::Test));
+    let mut new_live = None;
+    let mut names: Vec<String> = workspace.places.iter().map(|p| p.name.clone()).collect();
+    let mut offers = Vec::new();
+    for project in config.projects.into_iter().filter(|p| p.lane.is_none()) {
+        let linked = match project.place {
+            Some(RmPlace::Published { place_id, universe_id }) => Some((place_id, universe_id)),
+            _ => None,
+        };
+        let skip = if added.iter().any(|folder| same_folder(folder, &project.path)) {
+            Some(RmSkip::Added)
+        } else if !project.path.is_dir() {
+            Some(RmSkip::Missing)
+        } else {
+            None
+        };
+        let mut ids = PlaceIds::default();
+        if let Some((place, universe)) = linked.filter(|_| skip.is_none()) {
+            if live.is_none() && test != Some(universe) {
+                (live, new_live) = (Some(universe), Some(universe));
+            }
+            if live == Some(universe) {
+                ids.live = Some(place);
+            } else if test == Some(universe) {
+                ids.test = Some(place);
+            }
+        }
+        let name = match skip {
+            Some(_) => project.name,
+            None => unique(&project.name, &names),
+        };
+        names.push(name.clone());
+        let project_file = project.project_file;
+        offers.push(RmOffer { name, folder: project.path, project_file, linked, ids, skip, on: skip.is_none() });
+    }
+    Ok(RmPlan { offers, live: new_live })
+}
+
+/// `name`, or "name 2", "name 3"... when `taken` has it.
+fn unique(name: &str, taken: &[String]) -> String {
+    let free = |candidate: &String| !taken.iter().any(|t| t.eq_ignore_ascii_case(candidate));
+    std::iter::once(name.to_string()).chain((2..).map(|n| format!("{name} {n}"))).find(free).unwrap_or_default()
+}
+
+/// Whether two paths name the same folder, as Windows compares them.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let key = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    key(a) == key(b)
+}
+
+/// The Import from Rojo Manager dialog: every project it would bring, ticked, those already here
+/// or gone marked and left out.
+pub struct RmForm {
+    pub plan: RmPlan,
+}
+
+impl Hangar {
+    /// Opens Import from Rojo Manager on what its config would bring to this game. A config that
+    /// can't be read goes to the banner.
+    pub fn open_rojo_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let read = rojo_manager_config()
+            .ok_or_else(|| "Rojo Manager's settings are gone.".to_string())
+            .and_then(|file| std::fs::read(file).map_err(|e| format!("Could not read Rojo Manager's settings: {e}")))
+            .and_then(|config| {
+                let added: Vec<&Path> =
+                    self.account.workspaces.iter().flat_map(|w| &w.places).map(|p| p.folder.as_path()).collect();
+                rm_plan(&config, self.workspace(), &added)
+            });
+        match read {
+            Ok(plan) => self.show(Overlay::RojoManager(RmForm { plan }), None, window, cx),
+            Err(problem) => self.show_notice(problem),
+        }
+    }
+
+    /// Adds the ticked projects as places, and the live experience the plan gives the game.
+    pub fn import_rojo_manager(&mut self, form: &RmForm, cx: &mut Context<Self>) -> Result<(), Problem> {
+        let picked: Vec<&RmOffer> = form.plan.offers.iter().filter(|o| o.on && o.skip.is_none()).collect();
+        if picked.is_empty() {
+            return Err((Field::Form, "Tick a project to import."));
+        }
+        let workspace = self.workspace_id();
+        if let Some(live) = form
+            .plan
+            .live
+            .filter(|live| picked.iter().any(|o| o.ids.live.is_some() && o.linked.is_some_and(|l| l.1 == *live)))
+        {
+            let w = self.workspace();
+            let (name, test, folder) =
+                (w.name.clone(), w.experience(Env::Test).map(|e| e.universe_id), w.folder.clone());
+            self.run(Command::SaveWorkspace { workspace: Some(workspace), name, live: Some(live), test, folder });
+        }
+        for offer in &picked {
+            let (name, ids, folder) = (offer.name.clone(), offer.ids, offer.folder.clone());
+            self.run(Command::AddPlace { workspace, name, ids, folder, mode: SyncMode::Hangar });
+        }
+        let count = picked.len();
+        self.toast(if count == 1 { "1 place imported".into() } else { format!("{count} places imported") }, cx);
+        Ok(())
+    }
+
+    /// The dialog's body: one row per project, ticked to import.
+    pub fn rm_dialog(&self, form: &RmForm, cx: &mut Context<Self>) -> AnyElement {
+        let game = self.workspace().folder.clone();
+        let rows = form.plan.offers.iter().enumerate().map(|(i, offer)| {
+            let place = match (offer.linked, offer.ids) {
+                (None, _) => "No place".to_string(),
+                (Some((place, _)), PlaceIds { live: Some(_), .. }) => format!("live {place}"),
+                (Some((place, _)), PlaceIds { test: Some(_), .. }) => format!("test {place}"),
+                (Some((place, _)), _) => format!("place {place}"),
+            };
+            let other_game = offer.skip.is_none() && offer.linked.is_some() && offer.ids == PlaceIds::default();
+            let mark = match offer.skip {
+                Some(RmSkip::Added) => Some(tag("Added").into_any_element()),
+                Some(RmSkip::Missing) => Some(tag("Folder missing").into_any_element()),
+                None if other_game => Some(
+                    tag("Other game")
+                        .id(eid("rm-other", i))
+                        .tooltip(tip_text(format!(
+                            "Experience {} is not this game's, so it comes without its place",
+                            offer.linked.map_or(0, |l| l.1)
+                        )))
+                        .into_any_element(),
+                ),
+                None if offer.ids.live.is_some() => Some(
+                    tag("Protected")
+                        .id(eid("rm-protected", i))
+                        .tooltip(tip(
+                            "A live place: files never reach its Studio until you turn Protected off in its menu",
+                        ))
+                        .into_any_element(),
+                ),
+                None => None,
+            };
+            let skipped = offer.skip.is_some();
+            let file = offer.folder.join(&offer.project_file);
+            choice_row(eid("rm-project", i))
+                .h_auto()
+                .py(px(6.))
+                .when(!skipped, |row| {
+                    row.on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(Overlay::RojoManager(form)) = &mut this.overlay
+                            && let Some(offer) = form.plan.offers.get_mut(i)
+                        {
+                            offer.on = !offer.on;
+                            cx.notify();
+                        }
+                    }))
+                })
+                .child(check(offer.on))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_color(rgb(if skipped { c().faint } else { c().text }))
+                                .child(offer.name.clone()),
+                        )
+                        .child(
+                            mono(crate::places::short_path(game.as_deref(), &file))
+                                .id(eid("rm-path", i))
+                                .truncate()
+                                .text_size(TEXT_SM)
+                                .text_color(rgb(c().faint))
+                                .tooltip(tip_text(file.display().to_string())),
+                        ),
+                )
+                .child(mono(place).flex_shrink_0().text_size(TEXT_SM).text_color(rgb(c().muted)))
+                .children(mark)
+        });
+        let total = form.plan.offers.len();
+        let on = form.plan.offers.iter().filter(|o| o.on).count();
+        let body =
+            div().flex().flex_col().child(section("Projects", Some(format!("{on} of {total}")))).child(if total == 0 {
+                meta("Rojo Manager has no projects.").pb(px(12.)).into_any_element()
+            } else {
+                let list = div().id("rm-list").flex().flex_col().max_h(px(360.)).overflow_y_scroll();
+                list.pb(px(12.)).children(rows).into_any_element()
+            });
+        let description = match form.plan.live {
+            Some(live) => format!(
+                "Each ticked project becomes a place synced by Hangar. This game takes experience {live} as its live one."
+            ),
+            None => "Each ticked project becomes a place synced by Hangar. Rojo Manager is left as it is.".into(),
+        };
+        let submit = if on == 1 { "Import 1 place".to_string() } else { format!("Import {on} places") };
+        self.dialog(Dialog::new("Import from Rojo Manager", submit).describe(description).width(DEFAULT).body(body), cx)
+    }
+}
+
+#[cfg(test)]
+mod rm_tests {
+    use std::path::Path;
+
+    use hangar_core::{Place, PlaceIds, SyncMode, Workspace};
+
+    // Not `super::*`: gpui's `test` attribute would replace the standard one.
+    use super::{RmSkip, rm_plan};
+
+    /// A Rojo Manager config with fake names and IDs, its folders in `dir`.
+    fn config(dir: &Path) -> Vec<u8> {
+        let project = |name: &str, place: &str, more: &str| {
+            let path = serde_json::to_string(&dir.join(name)).unwrap();
+            format!(
+                r#"{{"name":"{name}","path":{path},"projectFile":"default.project.json","port":34872,"autostart":false,"place":{place}{more}}}"#
+            )
+        };
+        let projects = [
+            project("Lobby", r#"{"placeId":123456,"universeId":111}"#, ""),
+            project("Arena", r#"{"placeId":234567,"universeId":222}"#, ""),
+            project("Sandbox", r#"{"file":"Sandbox-1a2b3c4d.rbxl"}"#, ""),
+            project("Gone", "null", ""),
+            project("Shop", r#"{"placeId":345678,"universeId":111}"#, ""),
+            project("Lobby-lane", "null", r#","lane":{"parent":"Lobby"}"#),
+        ];
+        format!(r#"{{"projects":[{}],"settings":{{"tray":true}}}}"#, projects.join(",")).into_bytes()
+    }
+
+    #[test]
+    fn rojo_manager_projects_become_places_of_this_game() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["Lobby", "Arena", "Sandbox", "Shop", "Lobby-lane"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let game = r#"{"id":1,"name":"MyGame","experiences":[{"universe_id":999,"env":"test"}]}"#;
+        let mut workspace: Workspace = serde_json::from_str(game).unwrap();
+        // Shop is a place already; a place named Sandbox elsewhere makes the new one Sandbox 2.
+        let shop = Place::new("Shop".into(), PlaceIds::default(), dir.path().join("Shop"), SyncMode::Hangar);
+        let other = Place::new("Sandbox".into(), PlaceIds::default(), dir.path().join("elsewhere"), SyncMode::Hangar);
+        workspace.places = vec![shop, other];
+
+        let added: Vec<&Path> = workspace.places.iter().map(|p| p.folder.as_path()).collect();
+        let plan = rm_plan(&config(dir.path()), &workspace, &added).unwrap();
+        let got: Vec<_> = plan.offers.iter().map(|o| (o.name.as_str(), o.ids.live, o.ids.test, o.skip, o.on)).collect();
+        assert_eq!(
+            got,
+            [
+                ("Lobby", Some(123456), None, None, true),
+                // Another game's place comes without it.
+                ("Arena", None, None, None, true),
+                ("Sandbox 2", None, None, None, true),
+                ("Gone", None, None, Some(RmSkip::Missing), false),
+                ("Shop", None, None, Some(RmSkip::Added), false),
+            ],
+            "lanes are left out"
+        );
+        assert_eq!(plan.live, Some(111), "the game had no live experience, so Lobby's becomes it");
+        assert_eq!(plan.offers[1].linked, Some((234567, 222)));
     }
 }

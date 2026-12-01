@@ -1012,6 +1012,12 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                         choice(view, "idle-close", s.idle_close, |s, v| s.idle_close = v, cx),
                     )
                     .into_any_element(),
+                    setting(
+                        "Open files in",
+                        Some(&crate::editor::hint(s.editor)),
+                        choice(view, "editor", s.editor, |s, v| s.editor = v, cx),
+                    )
+                    .into_any_element(),
                 ]))
                 .child(h2("Approvals"))
                 .child(card([setting(
