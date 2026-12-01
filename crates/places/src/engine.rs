@@ -608,6 +608,8 @@ impl Engine {
     /// Spawn the tool's server in a kill-on-close job and read its output on a thread of its own.
     /// Answers its port, the server's id, and whether it listens on that port.
     fn spawn_server(self: &Arc<Self>, id: &TargetId) -> Result<(u16, u64, bool), String> {
+        // A missing folder or project says so, as in Hangar's mode, not as the spawn's OS error.
+        let project = self.server.find_project(id)?;
         let listening = procs::listeners().unwrap_or_default();
         let (port, server, reader, shown, listens) = {
             let mut state = self.lock();
@@ -624,8 +626,8 @@ impl Engine {
                 _ => pick_port(FIRST_PORT, |port| taken.contains(&port) || listening.contains_key(&port))
                     .ok_or("No free port for the sync server")?,
             };
-            let (mut command, shown, listens) =
-                serve_command(&target.mode, &target.folder, &target.project_file, port)?;
+            let (mut command, shown, listens) = serve_command(&target.mode, &target.folder, &project, port)?;
+            target.project_file = project;
             let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
             command
                 .current_dir(&target.folder)
@@ -1233,6 +1235,18 @@ mod tests {
         engine.set_idle_close(&id, Some(30)).unwrap();
         assert_eq!(engine.status(&id).unwrap().idle_close, Some(30));
         assert_eq!(engine.lock().targets[&id].project_file, "game.project.json");
+    }
+
+    #[test]
+    fn a_tool_mode_says_its_folder_is_missing_as_hangars_mode_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(dir.path().join("data"), |_| {});
+        for mode in [SyncMode::Rojo, SyncMode::Argon, SyncMode::Hangar] {
+            let id = engine.add_place(&format!("Lobby {mode:?}"), &dir.path().join("gone"), None, mode).unwrap();
+            let error = engine.serve(&id).unwrap_err();
+            let plain = "the folder gone does not exist in";
+            assert!(error.contains(plain) && error.contains("Create it or point the place"), "{error}");
+        }
     }
 
     #[test]

@@ -814,10 +814,33 @@ impl Server {
         self.lock().targets.get(id).is_some_and(|t| t.hangar.is_some())
     }
 
+    /// The target's project file, looked for again: its folder or project may have gone or appeared
+    /// since the target was added. The error says plainly what is missing and what to do, and goes
+    /// to the log. Hosts call it before starting a tool's server too (Rojo, Argon), so every mode
+    /// fails with the same words instead of the OS error the tool's start would give.
+    pub fn find_project(&self, id: &TargetId) -> Result<String, String> {
+        let (folder, project) = {
+            let mut state = self.lock();
+            let target = state.target(id)?;
+            let project = target.project_file.clone().ok_or_else(|| format!("{id} has no Rojo project to sync"))?;
+            (target.folder.clone(), project)
+        };
+        if folder.join(&project).is_file() {
+            return Ok(project);
+        }
+        let found = project_file(&folder).map_err(|error| {
+            let line = format!("Sync could not start: {error}. Create it or point the place at the right folder.");
+            self.log(id, &line);
+            line
+        })?;
+        self.lock().target(id)?.project_file = Some(found.clone());
+        Ok(found)
+    }
+
     /// Start the target's sync: load its tree, watch its files, and write its sourcemap. A sync
     /// already running is kept. Blocks while the project loads.
     pub fn start(self: &Arc<Self>, id: &TargetId) -> Result<(), String> {
-        let (folder, project) = {
+        let folder = {
             let mut state = self.lock();
             if state.closing {
                 return Err("Hangar is closing".into());
@@ -826,24 +849,9 @@ impl Server {
             if target.hangar.is_some() {
                 return Ok(());
             }
-            let project = target.project_file.clone().ok_or_else(|| format!("{id} has no Rojo project to sync"))?;
-            (target.folder.clone(), project)
+            target.folder.clone()
         };
-        // The folder or its project may have gone or appeared since the target was added: look
-        // again, and say plainly in the log what keeps the sync from starting.
-        let failed = |error: String| {
-            let line = format!("Sync could not start: {error}. Create it or point the place at the right folder.");
-            self.log(id, &line);
-            line
-        };
-        let project = match folder.join(&project).is_file() {
-            true => project,
-            false => {
-                let found = project_file(&folder).map_err(failed)?;
-                self.lock().target(id)?.project_file = Some(found.clone());
-                found
-            }
-        };
+        let project = self.find_project(id)?;
         let tree = Tree::open(&folder.join(&project))
             .map_err(|error| format!("Sync could not start: {error}"))
             .inspect_err(|error| self.log(id, error))?;
