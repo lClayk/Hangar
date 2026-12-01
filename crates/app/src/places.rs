@@ -667,6 +667,21 @@ impl Hangar {
         }
     }
 
+    /// Opens place `index` in a shown Studio: its published place, or a place file built from its
+    /// folder. A place that syncs connects as usual; a published one from Studio's Hangar button.
+    pub fn open_in_studio(&mut self, index: usize, cx: &mut Context<Self>) {
+        let workspace = self.workspace();
+        let Some(place) = workspace.places.get(index) else { return };
+        let connect = place.sync.state != SyncState::Off && workspace.published(place).is_some();
+        let toast = match connect {
+            true => format!("Opening {} in Studio. Connect from its Hangar button.", place.name),
+            false => format!("Opening {} in Studio", place.name),
+        };
+        let place = place.name.clone();
+        self.set_studio(place, 0, Studio::Shown, cx);
+        self.toast(toast, cx);
+    }
+
     pub fn remove_place(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm(Confirm::RemovePlace(index), window, cx);
     }

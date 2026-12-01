@@ -658,33 +658,65 @@ impl Hub {
     /// Starts or stops a place's sync from its own folder, in its mode.
     fn sync(&self, workspace: WorkspaceId, place: usize, on: bool) {
         self.set_notice(None);
-        let found = {
-            let state = self.lock();
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            w.and_then(|w| {
-                let place = w.places.get(place)?;
-                let published = w.published(place);
-                Some((place_key(workspace, &place.name), place.folder.clone(), published, place.mode.clone()))
-            })
-        };
-        let Some((key, folder, published, mode)) = found else { return };
-        let id = TargetId::place(&key);
+        let Some(name) = self.place_name(workspace, place) else { return };
         let result = match on {
             false => {
-                self.engine.stop(&id);
+                self.engine.stop(&TargetId::place(&place_key(workspace, &name)));
                 Ok(())
             }
-            true if self.engine.status(&id).is_none() => {
-                self.engine.add_place(&key, &folder, published, mode).and_then(|_| {
-                    self.apply_flags(workspace, key.split_once(':').map_or(key.as_str(), |(_, name)| name));
-                    self.engine.serve(&id).map(|_| ())
-                })
-            }
-            true => self.engine.serve(&id).map(|_| ()),
+            true => self.place_target(workspace, &name).and_then(|id| self.engine.serve(&id).map(drop)),
         };
         match result {
             Ok(()) => (self.changed)(),
             Err(error) => self.notice(error),
+        }
+    }
+
+    fn place_name(&self, workspace: WorkspaceId, place: usize) -> Option<String> {
+        let state = self.lock();
+        let w = state.account.workspaces.iter().find(|w| w.id == workspace)?;
+        w.places.get(place).map(|p| p.name.clone())
+    }
+
+    /// The engine target of a place, added in its mode with its switches the first time it is needed.
+    fn place_target(&self, workspace: WorkspaceId, name: &str) -> Result<TargetId, String> {
+        let key = place_key(workspace, name);
+        let id = TargetId::place(&key);
+        if self.engine.status(&id).is_some() {
+            return Ok(id);
+        }
+        let found = {
+            let state = self.lock();
+            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
+            w.and_then(|w| {
+                let place = w.places.iter().find(|p| p.name == name)?;
+                Some((place.folder.clone(), w.published(place), place.mode.clone()))
+            })
+        };
+        let (folder, published, mode) = found.ok_or_else(|| format!("{name} is not one of this game's places"))?;
+        self.engine.add_place(&key, &folder, published, mode)?;
+        self.apply_flags(workspace, name);
+        Ok(id)
+    }
+
+    /// Opens a place's own Studio from the window, shown. While its sync runs, Studio syncs as usual:
+    /// a local place's Studio connects on its own, a published one from its Hangar button. Otherwise
+    /// Studio opens the place as it is.
+    fn place_studio(&self, workspace: WorkspaceId, name: &str) -> Result<(), String> {
+        let id = self.place_target(workspace, name)?;
+        let syncing = self.engine.status(&id).is_some_and(|s| s.sync.state != hangar_core::SyncState::Off);
+        let local = {
+            let state = self.lock();
+            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
+            w.and_then(|w| w.places.iter().find(|p| p.name == name).map(|p| w.published(p).is_none()))
+        };
+        match (syncing, Self::bridge_missing()) {
+            (true, Some(missing)) => {
+                self.engine.launch_studio(&id)?;
+                Err(format!("{name}: {missing}"))
+            }
+            (true, None) if local == Some(true) => self.engine.open_studio(&id, false).map(drop),
+            _ => self.engine.launch_studio(&id),
         }
     }
 
@@ -747,9 +779,19 @@ impl Hub {
         target.map(|t| self.engine.logs(&t).into_iter().map(|line| line.text).collect()).unwrap_or_default()
     }
 
-    /// Shows, hides or closes a lane's Studio from the window; showing a closed one opens it.
+    /// Shows, hides or closes a lane's Studio from the window; showing a closed one opens it. Lane 0
+    /// is the place's own Studio, which the window only opens (see `place_studio`).
     fn lane_studio(&self, workspace: WorkspaceId, place: &str, lane: u8, studio: Studio) {
         self.set_notice(None);
+        if lane == 0 {
+            if studio == Studio::Shown {
+                match self.place_studio(workspace, place) {
+                    Ok(()) => (self.changed)(),
+                    Err(error) => self.notice(error),
+                }
+            }
+            return;
+        }
         let target = {
             let state = self.lock();
             state.sessions.values().filter(|s| s.workspace == workspace).find_map(|s| {

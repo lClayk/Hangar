@@ -52,6 +52,7 @@
 //!
 //! // Studio (blocking)
 //! engine.open_studio(&id, hidden)?;                    // syncs first; waits for the bridge and its first sync
+//! engine.launch_studio(&id)?;                          // shown, as it is: no sync, the bridge dormant
 //! engine.set_hidden(&id, hidden)?;
 //! engine.close_studio(&id)?;                           // only a Studio Hangar opened
 //! engine.set_idle_close(&id, Some(minutes))?;          // None turns it off

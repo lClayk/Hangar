@@ -734,27 +734,8 @@ impl Engine {
             self.server.wait_until(CONNECT_TIMEOUT, caught_up);
             return self.status(id).ok_or_else(|| missing(id));
         }
-        let place = self.lock().target(id)?.place.clone();
-        let link = match &place {
-            StudioPlace::Published { place_id, universe_id } => launch_uri(*place_id, *universe_id),
-            StudioPlace::Local { file } => {
-                let path = self.data_dir.join("places").join(file);
-                // The bridge activates only in Studios Hangar opened: it finds this token on load.
-                let token = self.issue_token();
-                self.build_place(id, &path, &token).map_err(|e| format!("Could not build {id}'s place: {e}"))?;
-                // A lock left by a Studio closed by force keeps Studio from opening the file. A
-                // running Studio holds its lock open, so only a stale one goes.
-                let _ = std::fs::remove_file(format!("{}.lock", path.display()));
-                path.to_string_lossy().into_owned()
-            }
-        };
-        let pid = studio_process::open(&link, hidden).map_err(|e| format!("Could not open Roblox Studio: {e}"))?;
-        self.lock().target(id)?.opened = Some(Opened { pid, hidden });
-        self.save_studios();
-        if let Some(pid) = pid {
-            self.watch_exit(pid);
-        }
-        self.changed(id);
+        // The bridge activates only in Studios Hangar opened: it finds this token in the place file.
+        let (place, pid) = self.launch(id, Some(&self.issue_token()), hidden)?;
         if !self.server.wait_until(REPORT_TIMEOUT, reported) {
             // Something there, such as a dialog, may need the user.
             if let Some(pid) = pid.filter(|pid| hidden && procs::is_studio(*pid)) {
@@ -776,6 +757,51 @@ impl Engine {
         self.status(id).ok_or_else(|| missing(id))
     }
 
+    /// Open the target's place in a shown Studio as it is, without starting its sync or waiting:
+    /// its published place, or a place file built from its folder with no token, so Hangar's bridge
+    /// stays dormant there until someone clicks Connect. A Studio already open is shown instead.
+    pub fn launch_studio(self: &Arc<Self>, id: &TargetId) -> Result<(), String> {
+        if self.studio_open(id) {
+            return self.set_hidden(id, false);
+        }
+        self.launch(id, None, false).map(drop)
+    }
+
+    /// Launch Studio on the target's place and record it as opened. A local place's file is built
+    /// first, with `token` for its bridge to activate with when given.
+    fn launch(
+        self: &Arc<Self>,
+        id: &TargetId,
+        token: Option<&str>,
+        hidden: bool,
+    ) -> Result<(StudioPlace, Option<u32>), String> {
+        let place = self.lock().target(id)?.place.clone();
+        let link = match &place {
+            StudioPlace::Published { place_id, universe_id } => launch_uri(*place_id, *universe_id),
+            StudioPlace::Local { file } => {
+                let path = self.data_dir.join("places").join(file);
+                self.build_place(id, &path, token).map_err(|e| format!("Could not build {id}'s place: {e}"))?;
+                // A lock left by a Studio closed by force keeps Studio from opening the file. A
+                // running Studio holds its lock open, so only a stale one goes.
+                let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+                path.to_string_lossy().into_owned()
+            }
+        };
+        let pid = studio_process::open(&link, hidden).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                "Roblox Studio is not installed. Install it from create.roblox.com, then try again.".to_string()
+            }
+            _ => format!("Could not open Roblox Studio: {e}"),
+        })?;
+        self.lock().target(id)?.opened = Some(Opened { pid, hidden });
+        self.save_studios();
+        if let Some(pid) = pid {
+            self.watch_exit(pid);
+        }
+        self.changed(id);
+        Ok((place, pid))
+    }
+
     /// A new one-time token for a Studio about to open, good until it has had time to load.
     fn issue_token(&self) -> String {
         let token = new_token();
@@ -791,10 +817,14 @@ impl Engine {
     }
 
     /// Build the target's place file at `path` in process, with the one-time token its bridge
-    /// activates with and the bridge port that confirms it.
-    fn build_place(&self, id: &TargetId, path: &Path, token: &str) -> Result<(), String> {
+    /// activates with and the bridge port that confirms it, when given.
+    fn build_place(&self, id: &TargetId, path: &Path, token: Option<&str>) -> Result<(), String> {
         let port = bridge_port().to_string();
-        let bytes = self.server.build_for_studio(id, &[("HangarToken", token), ("HangarPort", port.as_str())])?;
+        let attributes = match token {
+            Some(token) => vec![("HangarToken", token), ("HangarPort", port.as_str())],
+            None => Vec::new(),
+        };
+        let bytes = self.server.build_for_studio(id, &attributes)?;
         let places = path.parent().ok_or("Invalid place folder")?;
         std::fs::create_dir_all(places).map_err(|e| format!("Could not make {}: {e}", places.display()))?;
         std::fs::write(path, bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;

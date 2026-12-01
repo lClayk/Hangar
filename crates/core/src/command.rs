@@ -157,7 +157,8 @@ pub enum Command {
     Notice {
         message: String,
     },
-    /// Shows, hides or closes a lane's Studio. The host's engine only.
+    /// Shows, hides or closes a lane's Studio; lane 0 shown opens the place's own. The host's engine
+    /// only.
     Studio {
         workspace: WorkspaceId,
         place: String,

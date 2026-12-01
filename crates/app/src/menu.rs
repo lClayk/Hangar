@@ -82,6 +82,8 @@ pub enum MenuAction {
     /// Starts or stops place `index`'s sync.
     SyncPlace(usize, bool),
     EditPlace(usize),
+    /// Opens place `index` in a shown Studio.
+    OpenInStudio(usize),
     /// Flips one of place `.0`'s switches.
     PlaceFlag(usize, PlaceFlag),
     OpenPlaceFolder(usize),
@@ -261,6 +263,7 @@ impl Hangar {
                     let (glyph, label) = if on { ("stop", "Stop sync") } else { ("play", "Start sync") };
                     rows.push(item(Lead::Icon(glyph), label, MenuAction::SyncPlace(index, !on)));
                 }
+                rows.push(item(Lead::Icon("window"), "Open in Studio", MenuAction::OpenInStudio(index)));
                 rows.push(item(Lead::Icon("pencil"), "Edit", MenuAction::EditPlace(index)));
                 rows.push(item(Lead::Icon("folder"), "Open folder", MenuAction::OpenPlaceFolder(index)));
                 // Hangar sync's switches, checked while on; the place's card tags what they change.
@@ -392,6 +395,7 @@ impl Hangar {
             MenuAction::RemoveKey(key) => self.confirm(crate::forms::Confirm::RemoveKey(key), window, cx),
             MenuAction::SyncPlace(place, on) => self.run(Command::Sync { workspace: self.workspace_id(), place, on }),
             MenuAction::EditPlace(place) => self.open_place(Some(place), window, cx),
+            MenuAction::OpenInStudio(place) => self.open_in_studio(place, cx),
             MenuAction::PlaceFlag(place, flag) => {
                 if let Some(on) = self.workspace().places.get(place).map(|p| p.flag(flag)) {
                     self.run(Command::SetPlaceFlag { workspace: self.workspace_id(), place, flag, on: !on });

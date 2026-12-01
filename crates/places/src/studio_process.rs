@@ -15,7 +15,9 @@ mod platform {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
@@ -308,7 +310,7 @@ mod platform {
     }
 
     /// Open a file or link, without showing its window when `hidden`; answers the process it started,
-    /// if it started one.
+    /// if it started one. Nothing registered to open it (Studio not installed) is `NotFound`.
     pub fn launch(target: &str, hidden: bool) -> io::Result<Option<u32>> {
         let target = HSTRING::from(target);
         let mut info = SHELLEXECUTEINFOW {
@@ -320,7 +322,13 @@ mod platform {
             ..Default::default()
         };
         // SAFETY: `info` is fully set up and its strings outlive the call.
-        unsafe { ShellExecuteExW(&mut info) }.map_err(io::Error::other)?;
+        unsafe { ShellExecuteExW(&mut info) }.map_err(|e| {
+            let missing = [ERROR_NO_ASSOCIATION, ERROR_FILE_NOT_FOUND].map(|code| code.to_hresult());
+            match missing.contains(&e.code()) {
+                true => io::Error::new(io::ErrorKind::NotFound, e),
+                false => io::Error::other(e),
+            }
+        })?;
         if info.hProcess.is_invalid() {
             return Ok(None);
         }
