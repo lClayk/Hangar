@@ -211,7 +211,7 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "render",
                 "description": "An image of Studio's viewport in Edit mode, framed on the part or model at instance, \
-                    or what the camera sees. Also saved as a PNG.",
+                    or what the camera sees, with StarterGui's GUIs over it. Also saved as a PNG.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "instance": {"type": "string"},
                     "width": {"type": "integer", "minimum": 16, "maximum": 1600, "description": "Default 768"}}},

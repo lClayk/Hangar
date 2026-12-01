@@ -457,10 +457,14 @@ local function capture(): EditableImage
 end
 
 -- Render what Studio's camera sees: with args.path, framed on that part or model from the front and
--- above, without the selection outline; the camera and selection come back after. Posts the
--- image, args.width wide, to /upload as base64 RGBA.
+-- above, without the selection outline; the camera and selection come back after. A GUI in
+-- StarterGui shows as it is, since Edit mode draws those over the camera's view. Posts the image,
+-- args.width wide, to /upload as base64 RGBA.
 local function render(args)
 	local target = if type(args.path) == "table" then instanceAt(args.path) else nil
+	if target and target:IsA("GuiBase2d") and target:IsDescendantOf(game:GetService("StarterGui")) then
+		target = nil
+	end
 	local camera = workspace.CurrentCamera
 	local saved, selected = camera.CFrame, Selection:Get()
 	local savedFocus = camera.Focus
@@ -471,7 +475,10 @@ local function render(args)
 		elseif target:IsA("BasePart") then
 			frame, size = target.CFrame, target.Size
 		else
-			error(`Render frames a part or a model; {target:GetFullName()} is a {target.ClassName}`, 0)
+			error(
+				`Render frames a part or a model, or shows a GUI in StarterGui; {target:GetFullName()} is a {target.ClassName}`,
+				0
+			)
 		end
 		local distance = (size.Magnitude / 2) / math.sin(math.rad(camera.FieldOfView / 2))
 		local direction = frame:VectorToWorldSpace(Vector3.new(0.6, 0.5, -1)).Unit

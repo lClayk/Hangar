@@ -351,6 +351,8 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   `Color`, `BackgroundColor`, `BorderColor`, `TextColor`; `FontFace` while `Font` names the face,
   else `Font`), and names the children (`childNames`, same-named siblings once with a count). A
   Font comes back as `Font(<family>, <weight>, <style>)`, which `set` takes.
+- `render` of a GUI in StarterGui shows the camera's view as it is, since Edit mode draws those
+  GUIs over it, instead of failing for not being a part or model.
 
 ## Attach
 

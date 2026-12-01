@@ -243,8 +243,16 @@ pub fn tree(cwd: &Path, result: &Value) -> String {
     }
     let mut out = String::new();
     let mut cut = false;
-    for root in result["roots"].as_array().into_iter().flatten() {
+    let roots = result["roots"].as_array().map(Vec::as_slice).unwrap_or_default();
+    for root in roots {
         node(&mut out, cwd, root, 0, None, &mut cut);
+    }
+    // A path with nothing under it says so, rather than reading like a node not opened.
+    if let [root] = roots
+        && root["children"].is_null()
+        && root["more"].is_null()
+    {
+        out = format!("{}  (empty)", out.trim_end());
     }
     if cut {
         out.push_str("(Pass a deeper path, or a larger depth or limit, to see more.)");
@@ -368,7 +376,11 @@ struct Op {
 }
 
 /// A change to instances in Studio, or several (`ops`) in one undo step.
-pub fn instance(session: &Session, args: Value) -> Result<String, String> {
+pub fn instance(session: &Session, mut args: Value) -> Result<String, String> {
+    // Beside ops, a top-level action means nothing; agents send "set" or "ops" there.
+    if let Some(args) = args.as_object_mut().filter(|args| args.contains_key("ops")) {
+        args.remove("action");
+    }
     let InstanceArgs { action, ops, context } = serde_json::from_value(args.clone()).map_err(invalid)?;
     let (tool, actions) = match (action, ops) {
         (_, Some(ops)) if ops.is_empty() => return Err("ops is empty".into()),
@@ -376,7 +388,6 @@ pub fn instance(session: &Session, args: Value) -> Result<String, String> {
         (Some(action), None) => (action.tool(), vec![action]),
         (None, None) => return Err("instance needs action, or ops".into()),
     };
-    let mut args = args;
     unset_nulls(&mut args);
     let reply = call(session, tool, args, context)?;
     let results = match tool {
@@ -650,6 +661,8 @@ mod tests {
             "ServerScriptService\n  Main [Script]  src/Main\n    Util [ModuleScript]\n  Map [Model]  +12 more\n\
              (Pass a deeper path, or a larger depth or limit, to see more.)"
         );
+        let empty = json!({"roots": [{"name": "StarterGui", "class": "StarterGui", "file": "/game/src/gui"}]});
+        assert_eq!(tree(Path::new("/game"), &empty), "StarterGui  src/gui  (empty)");
     }
 
     #[test]
