@@ -5,13 +5,15 @@ use std::time::SystemTime;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Action, Choice, Env, Key, Rule, Settings, Skill, ago, pick_key, pick_key_for, skills};
+use hangar_core::{Action, Choice, Editor, Env, Key, Rule, Settings, Skill, ago, pick_key, pick_key_for, skills};
 
 use crate::agent::prop_row;
 use crate::appearance;
+use crate::connect::{Client, Hook, Hookup};
+use crate::editor::Status as EditorStatus;
 use crate::forms::{Confirm, FolderFor, folder_row};
+use crate::gh::GhState;
 use crate::imports::{SourceState, short_source, source_repo};
-use crate::ipc::ToHost;
 use crate::menu::MenuKind;
 use crate::overview::{link, rich};
 use crate::theme::rgb;
@@ -839,36 +841,157 @@ fn toggle(
         .child(switch(on, (view.flipped.as_deref() == Some(id)).then(|| eid("switch-slide", on as usize))))
 }
 
-/// The lines that add Hangar's MCP server to Claude Code and Codex, each with a Copy button.
+/// A setting's state beside its control, set apart from its description: a status icon and a
+/// line of small text. `glyph` None draws the text alone.
+fn status_line(glyph: Option<(&'static str, u32)>, text: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .min_w_0()
+        .children(glyph.map(|(name, color)| icon(name, 14., color)))
+        .child(meta(text).truncate())
+}
+
+/// Connect an agent: per client, whether Hangar MCP is in its config and pointing at this Hangar,
+/// with Add, Update or Remove, which run the client's own CLI, and a copy of the add line.
 fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
-    let server = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("HangarMCP.exe")))
-        .map_or("HangarMCP.exe".to_string(), |path| path.display().to_string());
-    // The whole line wraps, so a long install path is never cut off.
-    let rows = [("Claude Code", "claude"), ("Codex", "codex")].map(|(client, cli)| {
-        let line = format!("{cli} mcp add hangar -- \"{server}\"");
-        // The copy icon swaps to a check for the line just copied.
-        let lead = match view.copied.filter(|(copied, _)| *copied == client) {
-            Some((_, seq)) => icon("check", 14., c().green)
-                .with_animation(eid("copied", seq), ease(160), |el, t| el.opacity(t))
-                .into_any_element(),
-            None => icon("copy", 14., c().muted).into_any_element(),
+    let server = crate::connect::server();
+    let rows = Client::ALL.into_iter().zip(&view.hookups).enumerate().map(|(index, (client, row))| {
+        let status = match (&row.error, &row.hookup) {
+            (Some(error), _) => div()
+                .id(eid("hookup-error", index))
+                .min_w_0()
+                .tooltip(tip_text(error.clone()))
+                .child(status_line(Some(("status-x", c().red)), error.clone())),
+            (None, None) => div().id(eid("hookup", index)).child(status_line(None, "Checking")),
+            (None, Some(Hookup::Missing)) => div()
+                .id(eid("hookup", index))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(status_line(None, "Not installed"))
+                .child(
+                    link(eid("hookup-get", index), format!("Get {}", client.label()))
+                        .text_size(TEXT_SM)
+                        .on_click(move |_, _, cx| cx.open_url(client.home())),
+                ),
+            (None, Some(Hookup::NotAdded)) => div().id(eid("hookup", index)).child(status_line(None, "Not added")),
+            (None, Some(Hookup::Added)) => {
+                div().id(eid("hookup", index)).child(status_line(Some(("status-check", c().green)), "Added"))
+            }
+            (None, Some(Hookup::Elsewhere(path))) => div()
+                .id(eid("hookup", index))
+                .min_w_0()
+                .tooltip(tip_text(path.clone()))
+                .child(status_line(Some(("status-alert", c().yellow)), "Points at another HangarMCP.exe")),
         };
-        card_row()
-            .child(row_title(client).w(px(96.)).flex_shrink_0())
-            .child(mono(line.clone()).flex_1().min_w_0().text_color(rgb(c().muted)))
-            .child(button_with(eid("copy-setup", cli.len()), "Copy", Tone::Secondary, Some(lead)).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
-                    this.copy_seq += 1;
-                    this.copied = Some((client, this.copy_seq));
-                    this.toast(format!("{client} setup copied"), cx);
-                }),
-            ))
-            .into_any_element()
+        let hook = match row.hookup {
+            Some(Hookup::NotAdded) => Some((Hook::Add, Tone::Primary)),
+            Some(Hookup::Elsewhere(_)) => Some((Hook::Update, Tone::Primary)),
+            Some(Hookup::Added) => Some((Hook::Remove, Tone::Ghost)),
+            Some(Hookup::Missing) | None => None,
+        };
+        let action = match (row.busy, hook) {
+            (Some(busy), _) => Some(button_sm(eid("hook", index), busy.running(), Tone::Off)),
+            (None, Some((hook, tone))) => Some(
+                button_sm(eid("hook", index), hook.label(), tone)
+                    .on_click(cx.listener(move |this, _, _, cx| this.hook(index, hook, cx))),
+            ),
+            (None, None) => None,
+        };
+        let line = client.command_line(&server);
+        let copied = view.copied.is_some_and(|(copied, _)| copied == client.label());
+        let glyph = if copied { "check" } else { "copy" };
+        let copy = icon_button(eid("copy-setup", index), glyph, format!("Copy {line}")).on_click(cx.listener(
+            move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
+                this.copy_seq += 1;
+                this.copied = Some((client.label(), this.copy_seq));
+                this.toast(format!("{} command copied", client.label()), cx);
+            },
+        ));
+        setting(
+            client.label(),
+            None,
+            div().flex().items_center().justify_end().gap(px(10.)).min_w_0().child(status).children(action).child(copy),
+        )
+        .into_any_element()
     });
     card(rows)
+}
+
+impl Hangar {
+    /// Reads what Settings > Agents shows about other tools: each client's Hangar MCP entry and
+    /// the GitHub CLI's sign-in. Runs when the page opens and when the window comes back to the
+    /// front on it, off the window's thread.
+    pub fn read_agent_setup(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let server = crate::connect::server();
+            let read = cx.background_spawn(async move { Client::ALL.map(|c| crate::connect::hookup(c, &server)) });
+            let hookups = read.await;
+            this.update(cx, |this, cx| {
+                for (row, hookup) in this.hookups.iter_mut().zip(hookups) {
+                    if row.busy.is_none() {
+                        (row.hookup, row.error) = match hookup {
+                            Ok(hookup) => (Some(hookup), None),
+                            Err(error) => (None, Some(error)),
+                        };
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        self.read_gh(cx);
+    }
+
+    /// Asks the GitHub CLI where it stands, for Settings > Agents.
+    fn read_gh(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let state = cx.background_spawn(async move { crate::gh::state() }).await;
+            this.update(cx, |this, cx| {
+                this.gh = Some(state);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Runs `hook` for client `index` with its CLI, then reads its entry again.
+    fn hook(&mut self, index: usize, hook: Hook, cx: &mut Context<Self>) {
+        let client = Client::ALL[index];
+        let row = &mut self.hookups[index];
+        row.busy = Some(hook);
+        row.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let server = crate::connect::server();
+            let done = cx.background_spawn(async move {
+                let result = hook.run(client, &server);
+                (result, crate::connect::hookup(client, &server))
+            });
+            let (result, hookup) = done.await;
+            this.update(cx, |this, cx| {
+                let row = &mut this.hookups[index];
+                row.busy = None;
+                (row.hookup, row.error) = match hookup {
+                    Ok(hookup) => (Some(hookup), None),
+                    Err(error) => (None, Some(error)),
+                };
+                match result {
+                    Ok(()) if hook == Hook::Remove => this.toast(format!("Hangar removed from {}", client.label()), cx),
+                    Ok(()) => this.toast(format!("Hangar added to {}", client.label()), cx),
+                    Err(error) => this.hookups[index].error = Some(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
 }
 
 /// The Studio bridge card: what is installed against what this Hangar carries, Install or Update,
@@ -909,26 +1032,64 @@ pub fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     card(rows)
 }
 
-/// The GitHub token setting: Saved with Remove once one is saved, else a field to paste one.
-fn github_token(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
-    if view.github_token {
-        return div().flex().items_center().gap(px(10.)).child(meta("Saved")).child(
-            button_sm("github-token-remove", "Remove", Tone::Danger).on_click(cx.listener(|this, _, _, cx| {
-                this.link.send(&ToHost::SetGithubToken { token: None });
-                this.toast("GitHub token removed", cx);
-            })),
-        );
+/// The GitHub CLI's state for private skill repos: signed in as someone, signed out with Sign in,
+/// or not installed with where to get it. Check asks again.
+fn github(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
+    let check = button_sm("gh-check", "Check", Tone::Ghost).on_click(cx.listener(|this, _, _, cx| {
+        this.gh = None;
+        this.read_gh(cx);
+        cx.notify();
+    }));
+    let row = div().flex().items_center().justify_end().gap(px(10.)).min_w_0();
+    match &view.gh {
+        None => row.child(status_line(None, "Checking")),
+        Some(GhState::SignedIn(login)) => {
+            row.child(status_line(Some(("status-check", c().green)), format!("Signed in as {login}")))
+        }
+        Some(GhState::SignedOut) => row
+            .child(status_line(Some(("status-alert", c().yellow)), "Not signed in"))
+            .child(button_sm("gh-sign-in", "Sign in", Tone::Secondary).on_click(cx.listener(|this, _, _, cx| {
+                if let Err(error) = crate::gh::sign_in() {
+                    this.toast(error, cx);
+                }
+            })))
+            .child(check),
+        Some(GhState::Missing) => row
+            .child(status_line(None, "Not installed"))
+            .child(
+                link("gh-get", "Get GitHub CLI")
+                    .text_size(TEXT_SM)
+                    .on_click(|_, _, cx| cx.open_url("https://cli.github.com")),
+            )
+            .child(check),
     }
-    div().flex().items_center().gap(px(8.)).child(div().w(px(220.)).child(field(&view.token_field))).child(
-        button("github-token-save", "Save", Tone::Secondary, None).on_click(cx.listener(|this, _, window, cx| {
-            let token = this.token_field.read(cx).value().trim().to_string();
-            if token.is_empty() {
-                return;
-            }
-            this.token_field.update(cx, |state, cx| state.set_value("", window, cx));
-            this.link.send(&ToHost::SetGithubToken { token: Some(token) });
-            this.toast("GitHub token saved", cx);
-        })),
+}
+
+/// "Open files in": the editor picker, with what it finds beside it.
+fn editor_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
+    let editor = view.settings.editor;
+    let warn = Some(("status-alert", c().yellow));
+    let status = match crate::editor::status(editor) {
+        EditorStatus::Found(found) if editor == Editor::Detect => {
+            status_line(Some(("status-check", c().green)), format!("Found {}", found.label()))
+        }
+        EditorStatus::Found(_) => status_line(Some(("status-check", c().green)), "Installed"),
+        EditorStatus::Missing(missing) => {
+            status_line(warn, format!("{} not found, opens without the line", missing.label()))
+        }
+        EditorStatus::NoneFound => status_line(warn, "No editor found, opens without the line"),
+        EditorStatus::System => status_line(None, "Opens without the line"),
+    };
+    let picker = button_sm("editor-menu", editor.label(), Tone::Secondary)
+        .pr(px(6.))
+        .child(icon("chevron-down", 12., c().muted))
+        .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+            this.open_menu(MenuKind::Editor, e.position(), Anchor::TopRight, cx)
+        }));
+    setting(
+        "Open files in",
+        Some("Where script links in Studio Output open."),
+        div().flex().items_center().justify_end().gap(px(10.)).min_w_0().child(status).child(picker),
     )
 }
 
@@ -965,12 +1126,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                         choice(view, "idle-close", s.idle_close, |s, v| s.idle_close = v, cx),
                     )
                     .into_any_element(),
-                    setting(
-                        "Open files in",
-                        Some(&crate::editor::hint(s.editor)),
-                        choice(view, "editor", s.editor, |s, v| s.editor = v, cx),
-                    )
-                    .into_any_element(),
+                    editor_row(view, cx).into_any_element(),
                 ]))
                 .child(h2("Approvals"))
                 .child(card([setting(
@@ -981,9 +1137,9 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 .into_any_element()]))
                 .child(h2("Skills"))
                 .child(card([setting(
-                    "GitHub token",
-                    Some("Optional. Reaches private repositories when importing and checking skills. Kept in Credential Manager."),
-                    github_token(view, cx),
+                    "GitHub",
+                    Some("Private skill repos use your GitHub CLI sign-in. Hangar keeps no token."),
+                    github(view, cx),
                 )
                 .into_any_element()]));
         }

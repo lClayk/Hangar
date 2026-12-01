@@ -475,17 +475,7 @@ pub fn button(
     tone: Tone,
     lead: Option<&'static str>,
 ) -> Stateful<Div> {
-    button_in(id, label, tone, lead.map(Lead::Icon), false)
-}
-
-/// A `button` led by any element, such as an icon that swaps in with a fade.
-pub fn button_with(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    tone: Tone,
-    lead: Option<AnyElement>,
-) -> Stateful<Div> {
-    button_in(id, label, tone, lead.map(Lead::Element), false)
+    button_in(id, label, tone, lead, false)
 }
 
 /// A compact button, 24 tall with 12px text, for property and table rows (Show, Keep files).
@@ -493,16 +483,11 @@ pub fn button_sm(id: impl Into<ElementId>, label: impl Into<SharedString>, tone:
     button_in(id, label, tone, None, true)
 }
 
-enum Lead {
-    Icon(&'static str),
-    Element(AnyElement),
-}
-
 fn button_in(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     tone: Tone,
-    lead: Option<Lead>,
+    lead: Option<&'static str>,
     compact: bool,
 ) -> Stateful<Div> {
     let look = look(tone);
@@ -510,14 +495,8 @@ fn button_in(
     let (el, level) = if tone == Tone::Off { (el, 0.) } else { hot(el) };
     let focus = rgb(c().focus);
     let has_lead = lead.is_some();
-    let lead = lead.map(|lead| match lead {
-        Lead::Icon(name) => svg()
-            .path(format!("icons/{name}.svg"))
-            .size(px(14.))
-            .flex_shrink_0()
-            .text_color(mix(level, look.icon))
-            .into_any_element(),
-        Lead::Element(el) => el,
+    let lead = lead.map(|name| {
+        svg().path(format!("icons/{name}.svg")).size(px(14.)).flex_shrink_0().text_color(mix(level, look.icon))
     });
     el.flex()
         .flex_shrink_0()
@@ -568,9 +547,9 @@ pub fn ghost_icon(id: impl Into<ElementId>, name: &'static str, size: f32, icon_
 
 /// A 26px square ghost button with a 14px icon and a tooltip, for row and sheet actions. Its glyph
 /// brightens on hover, to red for a trash can.
-pub fn icon_button(id: impl Into<ElementId>, name: &'static str, hint: &'static str) -> Stateful<Div> {
+pub fn icon_button(id: impl Into<ElementId>, name: &'static str, hint: impl Into<SharedString>) -> Stateful<Div> {
     let lit = if name == "trash" { c().red } else { c().title };
-    ghost_icon(id, name, 26., 14., lit).tooltip(tip(hint))
+    ghost_icon(id, name, 26., 14., lit).tooltip(tip_text(hint))
 }
 
 /// The close button of a sheet (diff, sync, shortcuts): an `icon_button` whose tooltip names Esc.

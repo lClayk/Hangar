@@ -69,10 +69,6 @@ pub enum ToHost {
         id: u64,
         urls: Vec<String>,
     },
-    /// Save the GitHub token in Credential Manager, or remove it with None. Never logged.
-    SetGithubToken {
-        token: Option<String>,
-    },
     /// Check for an app update now.
     CheckUpdates,
     /// Install the newest app update and restart.
@@ -129,10 +125,6 @@ pub enum ToWindow {
     GithubFetched {
         id: u64,
         result: Result<Vec<Remote>, String>,
-    },
-    /// Whether a GitHub token is saved, when the window opens and after it changes.
-    GithubToken {
-        set: bool,
     },
     /// Where app updates stand, when the window opens and whenever it changes.
     Updates {

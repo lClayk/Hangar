@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use gpui_kit::App;
-use hangar_core::{Choice, Editor};
+use hangar_core::Editor;
+
+use crate::cli::{self, on_path};
 
 /// The editors Detect tries, in order.
 const DETECTED: [Editor; 4] = [Editor::VsCode, Editor::Cursor, Editor::Zed, Editor::Windsurf];
@@ -22,14 +24,6 @@ fn command(editor: Editor) -> Option<&'static str> {
     }
 }
 
-/// `name` on PATH as Windows runs it: name.exe, name.cmd or name.bat.
-fn on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).find_map(|dir| {
-        ["exe", "cmd", "bat"].iter().map(|ext| dir.join(format!("{name}.{ext}"))).find(|file| file.is_file())
-    })
-}
-
 /// The first editor Detect finds and its command, looked up once per window.
 pub fn detected() -> Option<(Editor, &'static Path)> {
     static FOUND: OnceLock<Option<(Editor, PathBuf)>> = OnceLock::new();
@@ -37,20 +31,25 @@ pub fn detected() -> Option<(Editor, &'static Path)> {
     found.as_ref().map(|(editor, path)| (*editor, path.as_path()))
 }
 
-/// What Settings says under "Open files in".
-pub fn hint(editor: Editor) -> String {
+/// Where the "Open files in" choice leaves script links, as Settings shows it beside the picker.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    /// This editor opens them at their line: the one picked, or the one Detect found.
+    Found(Editor),
+    /// The picked editor is not on PATH, so files open without their line.
+    Missing(Editor),
+    /// Detect found no editor, so files open without their line.
+    NoneFound,
+    /// Files open as Windows opens them, by choice.
+    System,
+}
+
+pub fn status(editor: Editor) -> Status {
     match editor {
-        Editor::Detect => match detected() {
-            Some((found, _)) => format!("Script links in Studio Output open at their line. Found {}.", found.label()),
-            None => "Script links in Studio Output open at their line. No editor found, so files open as Windows \
-                     opens them."
-                .into(),
-        },
-        Editor::System => "Files open as Windows opens them, without the line.".into(),
-        editor if command(editor).and_then(on_path).is_none() => {
-            format!("{} is not on PATH, so files open as Windows opens them.", editor.label())
-        }
-        _ => "Script links in Studio Output open at their line.".into(),
+        Editor::Detect => detected().map_or(Status::NoneFound, |(found, _)| Status::Found(found)),
+        Editor::System => Status::System,
+        editor if command(editor).and_then(on_path).is_some() => Status::Found(editor),
+        editor => Status::Missing(editor),
     }
 }
 
@@ -68,14 +67,7 @@ pub fn open(editor: Editor, file: &Path, line: u32, cx: &App) {
         Editor::Zed => run.arg(at),
         _ => run.arg("-g").arg(at),
     };
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // A .cmd launcher would flash a console window.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        run.creation_flags(CREATE_NO_WINDOW);
-    }
-    if run.spawn().is_err() {
+    if cli::hidden(&mut run).spawn().is_err() {
         cx.open_with_system(file);
     }
 }

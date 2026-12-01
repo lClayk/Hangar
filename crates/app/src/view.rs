@@ -162,10 +162,11 @@ pub struct Hangar {
     pub skill_checks: HashMap<String, SourceCheck>,
     /// A Check for updates is on its way.
     pub checking: bool,
-    /// A GitHub token is saved in Credential Manager; the host says so.
-    pub github_token: bool,
-    /// Settings' field for a new GitHub token.
-    pub token_field: Entity<gpui_kit::component::input::InputState>,
+    /// Whether the GitHub CLI is installed and signed in, as Settings > Agents last found it; None
+    /// while it looks.
+    pub gh: Option<crate::gh::GhState>,
+    /// Connect an agent's rows, one per client in `connect::Client::ALL` order.
+    pub hookups: [crate::connect::Row; 2],
     /// The open skill's pending write to its file, a short while after the last edit.
     pub skill_write: Option<Task<()>>,
     /// Signed out: the window shows only a way to sign back in.
@@ -243,6 +244,10 @@ impl Hangar {
             if window.is_window_active() {
                 this.reload_skills(cx);
                 this.check_skills(false, cx);
+                // Back from signing in to GitHub or installing a CLI, Settings > Agents shows it.
+                if this.page == Page::Settings(Section::Agents) {
+                    this.read_agent_setup(cx);
+                }
             } else {
                 this.flush_skill();
             }
@@ -250,9 +255,6 @@ impl Hangar {
         theme::apply(&settings, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let token_field = cx.new(|cx| {
-            gpui_kit::component::input::InputState::new(window, cx).masked(true).placeholder("github_pat_...")
-        });
         let this = cx.weak_entity();
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
             if let Some(this) = this.upgrade() {
@@ -306,8 +308,8 @@ impl Hangar {
             github_seq: 0,
             skill_checks: HashMap::new(),
             checking: false,
-            github_token: false,
-            token_field,
+            gh: None,
+            hookups: Default::default(),
             signed_out: false,
             copied: None,
             copy_seq: 0,
@@ -410,6 +412,9 @@ impl Hangar {
         self.menu = None;
         if matches!(page, Page::Skills | Page::Skill(_)) {
             self.check_skills(false, cx);
+        }
+        if page == Page::Settings(Section::Agents) {
+            self.read_agent_setup(cx);
         }
         cx.notify();
     }
@@ -564,10 +569,6 @@ impl Hangar {
             }
             ToWindow::Unclean { what } => {
                 self.updates.unclean = Some(what);
-                cx.notify();
-            }
-            ToWindow::GithubToken { set } => {
-                self.github_token = set;
                 cx.notify();
             }
             ToWindow::Show { inbox } => {

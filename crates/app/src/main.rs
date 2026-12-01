@@ -9,8 +9,11 @@
 mod agent;
 mod appearance;
 mod backdrop;
+mod cli;
+mod connect;
 mod editor;
 mod forms;
+mod gh;
 mod host;
 mod hub;
 mod imports;

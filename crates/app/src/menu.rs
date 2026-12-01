@@ -1,5 +1,5 @@
 //! Menus: the account menu, the agent menu (the agent page's More, and right-click on an agent),
-//! Activity's agent filter, a place's menu, and right-click menus anchored
+//! Activity's agent filter, a place's menu, Settings' editor picker, and right-click menus anchored
 //! at the cursor. One is open at a time (`Hangar::menu`). Up and Down move its one highlight, which the
 //! pointer moves too; Enter picks, Escape or a click outside closes.
 //!
@@ -10,7 +10,7 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{AgentId, Command, PlaceFlag, RulePreset, Studio};
+use hangar_core::{AgentId, Choice, Command, Editor, PlaceFlag, RulePreset, Studio};
 
 use crate::theme::rgb;
 use crate::theme::*;
@@ -32,6 +32,8 @@ pub enum MenuKind {
     RulePresets,
     /// What can be done with place `index`, and its switches: its More, or right-click on its row.
     Place(usize),
+    /// Settings' "Open files in" picker.
+    Editor,
 }
 
 impl MenuKind {
@@ -40,7 +42,7 @@ impl MenuKind {
             MenuKind::Account => 250.,
             MenuKind::Agent(_) | MenuKind::RulePresets => 210.,
             MenuKind::ActivityAgent => 230.,
-            MenuKind::Key(_) | MenuKind::Place(_) => 190.,
+            MenuKind::Key(_) | MenuKind::Place(_) | MenuKind::Editor => 190.,
         }
     }
 }
@@ -87,6 +89,7 @@ pub enum MenuAction {
     /// Opens place `index`'s journal: copies of the files two-way sync overwrote or deleted.
     OpenJournal(usize),
     RemovePlace(usize),
+    SetEditor(Editor),
 }
 
 /// What leads a menu item.
@@ -290,6 +293,22 @@ impl Hangar {
                 .into_iter()
                 .map(|preset| item(Lead::Icon("shield"), preset.label(), MenuAction::RulePreset(preset)))
                 .collect(),
+            MenuKind::Editor => Editor::ALL
+                .iter()
+                .map(|&editor| Row::Item {
+                    lead: Lead::Icon(match editor {
+                        Editor::Detect => "search",
+                        Editor::System => "window",
+                        _ => "file",
+                    }),
+                    label: editor.label().into(),
+                    keys: None,
+                    danger: false,
+                    checked: editor == self.settings.editor,
+                    badge: 0,
+                    action: MenuAction::SetEditor(editor),
+                })
+                .collect(),
         }
     }
 
@@ -381,6 +400,7 @@ impl Hangar {
                 self.run(Command::SetRules { workspace: self.workspace_id(), preset });
                 self.toast(format!("Rules set to {}", preset.label().to_lowercase()), cx);
             }
+            MenuAction::SetEditor(editor) => self.update_settings(|s| s.editor = editor, cx),
         }
         cx.notify();
     }

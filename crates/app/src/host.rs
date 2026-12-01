@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, SystemTime};
 
-use hangar_cloud::{ApiKey, secrets};
+use hangar_cloud::secrets;
 use hangar_control::{ControlServer, Handler};
 use hangar_core::{AgentId, Settings, Store, WorkspaceId};
 
@@ -253,7 +253,6 @@ impl Host {
         // The plugin may have changed since the last window.
         self.hub.refresh_bridge();
         let _ = tx.send(ipc::line(&ToWindow::State { snapshot: self.hub.snapshot() }));
-        let _ = tx.send(ipc::line(&ToWindow::GithubToken { set: github_token() }));
         let _ = tx.send(ipc::line(&ToWindow::Updates { state: self.updater.state() }));
         if let Some(what) = self.unclean.take() {
             let _ = tx.send(ipc::line(&ToWindow::Unclean { what }));
@@ -320,17 +319,6 @@ impl Host {
                             let result = hub.sources.fetch(&urls);
                             let _ = replies.send(ipc::line(&ToWindow::GithubFetched { id, result }));
                         });
-                    }
-                    Ok(ToHost::SetGithubToken { token }) => {
-                        let saved = match token {
-                            Some(token) => secrets::store_github_token(&ApiKey::new(token)),
-                            None => secrets::delete_github_token(),
-                        };
-                        if let Err(error) = saved {
-                            hub.set_notice(format!("Could not save the GitHub token: {error}"));
-                        }
-                        hub.sources.forget_errors();
-                        let _ = replies.send(ipc::line(&ToWindow::GithubToken { set: github_token() }));
                     }
                     Ok(ToHost::CheckUpdates) => updater.check_now(),
                     Ok(ToHost::InstallUpdate) => updater.install_now(),
@@ -420,6 +408,8 @@ pub fn run() {
     let tray = Tray::build().inspect_err(|error| eprintln!("Could not show the tray icon: {error}")).ok();
     // What was already waiting or finished notified before; expiring keys notify once at startup.
     let alerts = hub.alerts(SystemTime::now());
+    // GitHub calls use the GitHub CLI's sign-in now (`gh`); a token older versions saved goes.
+    let _ = secrets::delete_old_github_token();
     let host = Host {
         hub,
         inbox,
@@ -439,9 +429,4 @@ pub fn run() {
     post(Msg::Show(None));
     post(Msg::Changed);
     platform::run();
-}
-
-/// Whether a GitHub token is saved in Credential Manager, for Settings.
-fn github_token() -> bool {
-    secrets::load_github_token().is_ok_and(|token| token.is_some())
 }

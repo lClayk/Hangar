@@ -18,7 +18,7 @@
 //! in a log by accident.
 //!
 //! [`Github`] reads skill files from GitHub for skill imports and update checks, with an optional
-//! token kept the same way ([`secrets::store_github_token`]).
+//! token the app gets from the GitHub CLI, held in an [`ApiKey`] like a key.
 
 mod assets;
 mod client;

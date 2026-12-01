@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use hangar_cloud::{ApiKey, Fetched, Github, GithubError, secrets};
+use hangar_cloud::{Fetched, Github, GithubError};
 use hangar_core::skills::{self, GithubLink, Remote};
 use serde::{Deserialize, Serialize};
 
@@ -49,11 +49,6 @@ pub struct Sources {
     entries: Mutex<HashMap<String, Entry>>,
 }
 
-/// The saved GitHub token, if any. One that can't be read counts as none.
-fn token() -> Option<ApiKey> {
-    secrets::load_github_token().ok().flatten()
-}
-
 /// A source URL's file: owner, repository, ref and path.
 fn file(url: &str) -> Result<(GithubLink, String), String> {
     match GithubLink::parse(url) {
@@ -73,7 +68,7 @@ impl Sources {
     /// Checks each source in `urls`, asking GitHub only about those not checked within the hour,
     /// or all of them with `force`. Blocks while it asks.
     pub fn check(&self, urls: &[String], force: bool) -> Vec<SourceCheck> {
-        let token = token();
+        let token = crate::gh::token();
         let now = Instant::now();
         urls.iter()
             .map(|url| {
@@ -90,7 +85,7 @@ impl Sources {
                 if due {
                     let fetched = file(url).and_then(|(link, git_ref)| {
                         self.github
-                            .file(&link.owner, &link.repo, &git_ref, &link.path, etag.as_deref(), token.as_ref())
+                            .file(&link.owner, &link.repo, &git_ref, &link.path, etag.as_deref(), token.as_deref())
                             .map_err(|error| error.to_string())
                     });
                     let mut entries = self.entries();
@@ -117,27 +112,20 @@ impl Sources {
         Some(SourceCheck { url: url.into(), remote, error: entry.error.clone() })
     }
 
-    /// Makes failed checks due again, as when the token changed.
-    pub fn forget_errors(&self) {
-        for entry in self.entries().values_mut().filter(|e| e.error.is_some()) {
-            entry.at = None;
-        }
-    }
-
     /// The skill files a pasted link offers: the file itself, or those in a folder or repository
     /// (`skills::candidates`).
     pub fn offered(&self, url: &str) -> Result<Vec<Offered>, String> {
         let link = GithubLink::parse(url).ok_or("Paste a link to a file or folder on github.com")?;
-        let token = token();
+        let token = crate::gh::token();
         let fail = |error: GithubError| error.to_string();
         let git_ref = match &link.git_ref {
             Some(git_ref) => git_ref.clone(),
-            None => self.github.default_branch(&link.owner, &link.repo, token.as_ref()).map_err(fail)?,
+            None => self.github.default_branch(&link.owner, &link.repo, token.as_deref()).map_err(fail)?,
         };
         if link.file {
             return Ok(vec![Offered { url: link.blob(&git_ref, &link.path), path: link.path.clone() }]);
         }
-        let paths = self.github.files(&link.owner, &link.repo, &git_ref, token.as_ref()).map_err(fail)?;
+        let paths = self.github.files(&link.owner, &link.repo, &git_ref, token.as_deref()).map_err(fail)?;
         let found = skills::candidates(&paths, &link.path);
         if found.is_empty() {
             return Err("No skill files there: no SKILL.md and no markdown files".into());
@@ -147,13 +135,13 @@ impl Sources {
 
     /// Fetches the files at `urls` to import, and remembers each as checked just now.
     pub fn fetch(&self, urls: &[String]) -> Result<Vec<Remote>, String> {
-        let token = token();
+        let token = crate::gh::token();
         urls.iter()
             .map(|url| {
                 let (link, git_ref) = file(url)?;
                 let fetched = self
                     .github
-                    .file(&link.owner, &link.repo, &git_ref, &link.path, None, token.as_ref())
+                    .file(&link.owner, &link.repo, &git_ref, &link.path, None, token.as_deref())
                     .map_err(|error| error.to_string())?;
                 let Fetched::Text { text, etag } = fetched else { return Err("GitHub sent no file".to_string()) };
                 let remote = Remote::read(url, &text);

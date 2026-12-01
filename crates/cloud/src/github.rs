@@ -1,6 +1,6 @@
 //! Reading skill files from GitHub for the host: one file's text (with its ETag, so a check that
 //! finds nothing new costs a 304), a repository's file list, and its default branch. Public
-//! repositories need no token (60 requests an hour); a token, when the user saved one, reaches
+//! repositories need no token (60 requests an hour); a token, from the GitHub CLI when signed in, reaches
 //! private ones and raises the limit. The token only travels in the Authorization header and never
 //! appears in an error.
 
@@ -24,7 +24,7 @@ pub enum GithubError {
     Offline,
     /// 404: no such file, or a private repository the token (if any) can't see.
     NotFound,
-    /// 401: the saved token is wrong or expired.
+    /// 401: the token is wrong or expired.
     BadToken,
     /// Out of requests for the hour.
     RateLimited,
@@ -37,7 +37,9 @@ impl fmt::Display for GithubError {
         match self {
             GithubError::Offline => f.write_str("Could not reach GitHub"),
             GithubError::NotFound => f.write_str("Not found on GitHub, or the repository is private"),
-            GithubError::BadToken => f.write_str("GitHub refused the saved token"),
+            GithubError::BadToken => {
+                f.write_str("GitHub refused the GitHub CLI token; sign in again with gh auth login")
+            }
             GithubError::RateLimited => f.write_str("GitHub's hourly limit is used up; try again later"),
             GithubError::Http(status) => write!(f, "GitHub answered HTTP {status}"),
             GithubError::Invalid(message) => write!(f, "Unexpected answer from GitHub: {message}"),

@@ -21,6 +21,8 @@ tray-icon = "0.26"
 async-channel = "2.5"
 serde.workspace = true
 serde_json.workspace = true
+# Codex's config.toml, read for Connect an agent.
+toml = "0.9"
 # The version GPUI decodes with, for drawing backdrop pictures.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif"] }
 # App updates (updates.rs): GitHub's releases, the release zip and its checksum.
