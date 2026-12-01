@@ -160,28 +160,35 @@ fn patches_queue_for_every_studio_until_each_applies_them() {
 
 #[test]
 fn a_studio_whose_bridge_skips_service_properties_is_told_to_update() {
-    let (_dir, server, _host, lane) = hangar_lane();
-    server.report_bridge(1, writer(None, PROPERTIES_BRIDGE - 1), None);
-    server.report_bridge(2, writer(None, PROPERTIES_BRIDGE), None);
-    assert_eq!(next(&server, 2).unwrap().0, "hydrate", "a second Studio matches the tree first");
-    let project = server.status(&lane).unwrap().folder.join("default.project.json");
-    let text = std::fs::read_to_string(&project).unwrap();
-    let text = text.replace(
-        r#""$className": "ServerScriptService","#,
-        r#""$className": "ServerScriptService", "$properties": {"LoadStringEnabled": true},"#,
-    );
-    std::fs::write(&project, text).unwrap();
-    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
-    server.on_files(&lane, &sync, vec![std::path::absolute(&project).unwrap()]);
-    for bridge in [1, 2] {
-        let (_, patch) = next(&server, bridge).unwrap();
-        assert_eq!(patch["updated"][0]["properties"]["LoadStringEnabled"], true);
+    // A service's properties need bridge 11; its attributes and tags, sent apart, need 12.
+    let cases = [
+        (r#""$properties": {"LoadStringEnabled": true}"#, "properties", PROPERTIES_BRIDGE),
+        (r#""$attributes": {"Round": 1}"#, "attributes", SERVICE_ATTRIBUTES_BRIDGE),
+    ];
+    for (set, field, needs) in cases {
+        let (_dir, server, _host, lane) = hangar_lane();
+        server.report_bridge(1, writer(None, needs - 1), None);
+        server.report_bridge(2, writer(None, needs), None);
+        assert_eq!(next(&server, 2).unwrap().0, "hydrate", "a second Studio matches the tree first");
+        let project = server.status(&lane).unwrap().folder.join("default.project.json");
+        let text = std::fs::read_to_string(&project).unwrap();
+        let text = text.replace(
+            r#""$className": "ServerScriptService","#,
+            &format!(r#""$className": "ServerScriptService", {set},"#),
+        );
+        std::fs::write(&project, text).unwrap();
+        let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+        server.on_files(&lane, &sync, vec![std::path::absolute(&project).unwrap()]);
+        for bridge in [1, 2] {
+            let (_, patch) = next(&server, bridge).unwrap();
+            assert!(patch["updated"][0].get(field).is_some(), "{patch}");
+        }
+        let studios = server.status(&lane).unwrap().sync.studios;
+        let problems: Vec<_> = studios.iter().map(|s| s.problem.as_deref()).collect();
+        assert_eq!(problems.iter().flatten().count(), 1, "{field}: {problems:?}");
+        let problem = problems.into_iter().flatten().next().unwrap();
+        assert!(problem.contains("attributes and tags from files. Update the Hangar plugin"), "{problem}");
     }
-    let studios = server.status(&lane).unwrap().sync.studios;
-    let problems: Vec<_> = studios.iter().map(|s| s.problem.as_deref()).collect();
-    assert_eq!(problems.iter().flatten().count(), 1, "{problems:?}");
-    let problem = problems.into_iter().flatten().next().unwrap();
-    assert!(problem.contains("cannot set a service's properties from files. Update the Hangar plugin"), "{problem}");
 }
 
 #[test]

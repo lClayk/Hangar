@@ -89,6 +89,9 @@ pub struct Updated {
     /// A service's changed properties as `{"Name": json}`, in place of `model`: Studio cannot load
     /// a service from a model. Values are written the way a project file holds them.
     pub properties: Option<Value>,
+    /// A service's attributes and tags, the whole set, when they changed: rbxm of a Folder holding
+    /// them, which the bridge copies onto the service (bridge 12).
+    pub attributes: Option<Vec<u8>>,
     /// Terrain's `MaterialColors`, every material's color as `{"Grass": [r, g, b], ...}`, when it
     /// changed. Studio has no property for them (only `Terrain:SetMaterialColor`), so they travel
     /// apart from `model`.
@@ -128,6 +131,9 @@ impl Patch {
                 }
                 if let Some(properties) = &u.properties {
                     map.insert("properties".into(), properties.clone());
+                }
+                if let Some(attributes) = &u.attributes {
+                    map.insert("attributes".into(), json!(b64(attributes)));
                 }
                 if let Some(colors) = &u.material_colors {
                     map.insert("materialColors".into(), colors.clone());

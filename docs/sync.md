@@ -28,7 +28,8 @@ connects.
 - `crates/places`: the app's layer over the server: places and lanes, their sync modes (`SyncMode`
   per place in core; lanes follow their place), the Studio windows Hangar opens (hidden, muted, idle
   close), one-time tokens, and tool servers: Rojo, Argon and Custom run that tool's serve command in a
-  kill-on-close job; None runs nothing.
+  kill-on-close job; None runs nothing. Every mode first looks for the folder and its project
+  (`Server::find_project`), so a missing one reads the same in each.
 - `crates/cli` (`hangar-sync`): the standalone host, for macOS, Linux and Windows. See hangar-sync.
 - `HangarBridge` plugin: a standalone plugin (no longer a patch of Rojo's plugin), built in process
   (`plugin::bridge_plugin`: the `HangarBridge` Script with its `Sync` ModuleScript). Besides Luau,
@@ -364,8 +365,8 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   false}`, values as a project file writes them, a removed key as the class default) instead of a
   `model`, since Studio cannot load a service from a model. The bridge reads each value against
   the type the property has now. An older bridge skips the key and applies the rest; its Studio
-  is shown with "Update the Hangar plugin" (`PROPERTIES_BRIDGE`). Attributes and tags on a service are not sent; the
-  target lists them as errors.
+  is shown with "Update the Hangar plugin" (`PROPERTIES_BRIDGE`). Attributes and tags travel apart
+  (bridge 12).
 - A synced instance moved into a new one in the same flush (a batch that creates `Gear` and moves
   `IronSword` into it) is held until the new instance has its id, then sent as a move, so its file
   moves and the journal and an undo treat it as one. Before, it went out inside the new instance's
@@ -373,6 +374,23 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
 - Attributes whose names start with `__` are other tools' markers and not edits: robloxstudio-mcp
   sets `__MCPTopology*` on ReplicatedStorage around every playtest, which used to end in "Hangar did
   not write ReplicatedStorage".
+
+## Bridge 12: service attributes, markers through undo
+
+- A service's attributes and tags (`$attributes`, `Attributes` and `Tags` in `$properties`, or its
+  folder's `init.meta.json`) travel as `attributes` on its `updated` entry: a binary model of a
+  Folder holding the whole set, whose attributes and tags the bridge gives the service, replacing
+  the set as Rojo does. Markers stay: the bridge's own (`HangarId`, `HangarToken`, `HangarActive`,
+  `HangarPort`, `HangarPlace`) and other tools' `__` names, which are never sent as edits either. An
+  older bridge ignores the field; its Studio is shown with "Update the Hangar plugin"
+  (`SERVICE_ATTRIBUTES_BRIDGE`).
+- Studio puts a plugin's writes made outside a recording into the user's next undo step, so an undo
+  took `HangarActive`, `HangarPort` or `HangarPlace` off ServerStorage (a playtest's server then
+  found no Hangar, or the wrong one) and brought a place file's token and the `HangarId`s back. The
+  bridge now holds what it last wrote to each and writes it again after every undo, redo and
+  cancelled recording (a failed patch also takes back unrecorded writes), and removes the
+  `HangarId`s again; an unrecorded write there keeps the redo. It holds only what it wrote, so a
+  place nobody connected is never touched.
 
 ## Attach
 

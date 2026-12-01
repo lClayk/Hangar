@@ -71,7 +71,7 @@ local Sync = require(script.Sync)
 local Tools = require(script.Tools)
 local Widget = require(script.Widget)
 
-local VERSION = 11
+local VERSION = 12
 -- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
@@ -157,12 +157,39 @@ local function portIn(instance: Instance): number?
 	return if port and port % 1 == 0 and port > 0 and port < 65536 then port else nil
 end
 
+-- Studio puts a plugin's writes made outside a recording into the user's next undo step, so an
+-- undo would bring the token back into the place, or take HangarActive, HangarPort or HangarPlace
+-- away and leave a playtest's server without Hangar. So ServerStorage's markers go through
+-- setMarker, which holds what the bridge last wrote to each, and holdMarkers writes them again
+-- after every undo and redo (an unrecorded write there keeps the redo), as Sync.unstamp does for
+-- the HangarIds Sync.collect removed. Only what the bridge wrote is held, so a place nobody
+-- connected is never touched.
+local REMOVED = {}
+local held: { [string]: any } = {}
+
+-- Set one of ServerStorage's markers, nil to remove it, and hold it through undo and redo.
+local function setMarker(name: string, value: any)
+	held[name] = if value == nil then REMOVED else value
+	game:GetService("ServerStorage"):SetAttribute(name, value)
+end
+
+-- Write the held markers again where an undo or redo changed them.
+local function holdMarkers()
+	local storage = game:GetService("ServerStorage")
+	for name, value in held do
+		local wanted = if value == REMOVED then nil else value
+		if storage:GetAttribute(name) ~= wanted then
+			storage:SetAttribute(name, wanted)
+		end
+	end
+end
+
 -- Remember a Hangar place file's name while game.Name still is it, right after Studio opens the
 -- file. Places the user opened themselves are left untouched.
 local function keepPlaceName()
 	local built = string.match(game.Name, "%-%x%x%x%x%x%x%x%x%.rbxl$") ~= nil
 	if game.PlaceId == 0 and built then
-		game:GetService("ServerStorage"):SetAttribute(PLACE_ATTRIBUTE, game.Name)
+		setMarker(PLACE_ATTRIBUTE, game.Name)
 	end
 end
 
@@ -990,7 +1017,7 @@ local function takeToken(): string?
 	if token == nil then
 		return nil
 	end
-	storage:SetAttribute(TOKEN_ATTRIBUTE, nil)
+	setMarker(TOKEN_ATTRIBUTE, nil)
 	return if type(token) == "string" then token else nil
 end
 
@@ -1073,11 +1100,28 @@ local coreGui = game:GetService("CoreGui")
 local remembered = coreGui:GetAttribute(ACTIVE_ATTRIBUTE) == true
 -- Left by an active Studio whose place was saved; this one is not active yet.
 if not remembered and storage:GetAttribute(ACTIVE_ATTRIBUTE) ~= nil then
-	storage:SetAttribute(ACTIVE_ATTRIBUTE, nil)
+	setMarker(ACTIVE_ATTRIBUTE, nil)
 end
 if storage:GetAttribute(PORT_ATTRIBUTE) ~= nil then
-	storage:SetAttribute(PORT_ATTRIBUTE, nil)
+	setMarker(PORT_ATTRIBUTE, nil)
 end
+-- After an undo, a redo, or a cancelled recording (a failed patch or tool change), which also takes
+-- back unrecorded writes since the last undo step. For the plugin's whole life, unlike
+-- `connections`, which Disconnect drops: removals stay held too.
+local history = game:GetService("ChangeHistoryService")
+local function restore()
+	task.defer(function()
+		holdMarkers()
+		Sync.unstamp()
+	end)
+end
+history.OnUndo:Connect(restore)
+history.OnRedo:Connect(restore)
+history.OnRecordingFinished:Connect(function(_, _, _, operation)
+	if operation == Enum.FinishRecordingOperation.Cancel then
+		restore()
+	end
+end)
 hangarPort = if remembered
 	then portIn(coreGui) or DEFAULT_PORT_HANGAR
 	elseif token and stamped then stamped
@@ -1269,11 +1313,11 @@ activate = function()
 	active, answer, lastHost, lastProject = true, nil, nil, nil
 	session += 1
 	coreGui:SetAttribute(ACTIVE_ATTRIBUTE, true)
-	storage:SetAttribute(ACTIVE_ATTRIBUTE, true)
+	setMarker(ACTIVE_ATTRIBUTE, true)
 	-- So a reloaded plugin and a playtest's server reach the same host.
 	local custom = if hangarPort ~= DEFAULT_PORT_HANGAR then hangarPort else nil
 	coreGui:SetAttribute(PORT_ATTRIBUTE, custom)
-	storage:SetAttribute(PORT_ATTRIBUTE, custom)
+	setMarker(PORT_ATTRIBUTE, custom)
 	startEdit()
 	refresh()
 end
@@ -1292,10 +1336,10 @@ disconnect = function()
 	end
 	table.clear(connections)
 	synced = nil
-	for _, holder in { coreGui, storage } do
-		holder:SetAttribute(ACTIVE_ATTRIBUTE, nil)
-		holder:SetAttribute(PORT_ATTRIBUTE, nil)
-	end
+	coreGui:SetAttribute(ACTIVE_ATTRIBUTE, nil)
+	coreGui:SetAttribute(PORT_ATTRIBUTE, nil)
+	setMarker(ACTIVE_ATTRIBUTE, nil)
+	setMarker(PORT_ATTRIBUTE, nil)
 	task.spawn(ask, `disconnect/{bridgeId}`, {})
 	refresh()
 end

@@ -160,6 +160,30 @@ fn editing_the_project_file_reloads_it() {
 }
 
 #[test]
+fn a_services_attributes_and_tags_travel_on_a_folder() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let project = dir.path().join("default.project.json");
+    let text = std::fs::read_to_string(&project).unwrap().replace(
+        r#""Shared": { "$path": "src/shared" },"#,
+        r#""$properties": { "Attributes": { "Round": 3 }, "Tags": ["Shared"] }, "$attributes": { "Mode": "duel" },
+        "Shared": { "$path": "src/shared" },"#,
+    );
+    write(&project, &text);
+    let patch = tree.refresh(&[project]).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let storage = patch.updated.iter().find(|u| u.id == id(&tree, "ReplicatedStorage")).unwrap();
+    assert!(storage.model.is_none() && storage.properties.is_none());
+    let dom = common::read(storage.attributes.as_ref().unwrap());
+    let folder = dom.root().children()[0];
+    assert_eq!(dom.get_by_ref(folder).unwrap().class, "Folder");
+    assert_eq!(attribute(&dom, folder, "Round"), Some(Variant::Float64(3.0)));
+    assert_eq!(attribute(&dom, folder, "Mode"), Some(Variant::String("duel".into())));
+    let tags = dom.get_by_ref(folder).unwrap().properties.get(&"Tags".into());
+    assert_eq!(tags, Some(&Variant::Tags(vec!["Shared".to_string()].into())));
+}
+
+#[test]
 fn a_nested_project_reloads_with_its_own_rules() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());
@@ -224,6 +248,7 @@ fn patches_serialize_to_the_bridge_shape() {
             source: Some("print(1)".into()),
             model: None,
             properties: None,
+            attributes: None,
             material_colors: None,
         }],
     };

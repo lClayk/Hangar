@@ -67,6 +67,9 @@ fn material_colors(old: &Node, new: &Node) -> Option<serde_json::Value> {
     serde_json::to_value(full).ok()
 }
 
+/// A service's attributes and tags, which travel on a stand-in (see `service_attributes`).
+const ON_STAND_IN: [&str; 2] = ["Attributes", "Tags"];
+
 /// A service's changed properties as JSON, a removed one as its default. Studio cannot load a
 /// service from a model, so these travel instead of one; what JSON cannot hold is an error.
 fn service_properties(old: &Node, new: &Node, errors: &mut Vec<String>) -> Option<serde_json::Value> {
@@ -74,21 +77,34 @@ fn service_properties(old: &Node, new: &Node, errors: &mut Vec<String>) -> Optio
     let keys: std::collections::BTreeSet<&String> = old.props.keys().chain(new.props.keys()).collect();
     for key in keys {
         let after = new.props.get(key);
-        if APART.contains(&key.as_str()) || old.props.get(key) == after {
+        if APART.contains(&key.as_str()) || ON_STAND_IN.contains(&key.as_str()) || old.props.get(key) == after {
             continue;
         }
-        let json = match key.as_str() {
-            "Attributes" | "Tags" => None,
-            _ => after
-                .or_else(|| writeback::default(&new.class, key))
-                .and_then(|v| writeback::json_value(&new.class, key, v)),
-        };
+        let json = after
+            .or_else(|| writeback::default(&new.class, key))
+            .and_then(|v| writeback::json_value(&new.class, key, v));
         match json {
             Some(json) => drop(out.insert(key.clone(), json)),
             None => errors.push(format!("{}: Studio cannot take {key} on a service from files", new.name)),
         }
     }
     (!out.is_empty()).then_some(serde_json::Value::Object(out))
+}
+
+/// A service's whole set of attributes and tags as an rbxm of a Folder holding them, when either
+/// changed. A model carries every attribute type as it is, and the bridge copies them onto the
+/// service, replacing the set as Rojo does.
+fn service_attributes(old: &Node, new: &Node, errors: &mut Vec<String>) -> Option<Vec<u8>> {
+    if ON_STAND_IN.iter().all(|key| old.props.get(*key) == new.props.get(*key)) {
+        return None;
+    }
+    let mut stand_in = Node::new(&new.name, "Folder");
+    for key in ON_STAND_IN {
+        if let Some(value) = new.props.get(key) {
+            stand_in.props.insert(key.to_string(), value.clone());
+        }
+    }
+    dom::model(&stand_in, None, false).map_err(|e| errors.push(format!("{}: {e}", new.name))).ok()
 }
 
 /// Diffs `old` against `new`, two versions of the node `id`, into `patch`. Errors are models that
@@ -101,14 +117,18 @@ pub(crate) fn diff(old: &Node, new: &Node, id: &str, patch: &mut Patch, errors: 
     let changed = !same_except_apart(old, new);
     let service = value::is_service(&new.class);
     let properties = if changed && service { service_properties(old, new, errors) } else { None };
+    let attributes = if changed && service { service_attributes(old, new, errors) } else { None };
     let model = if changed && !service {
         dom::model(new, None, false).map_err(|e| errors.push(format!("{}: {e}", new.name))).ok()
     } else {
         None
     };
     let material_colors = material_colors(old, new);
-    if source.is_some() || model.is_some() || properties.is_some() || material_colors.is_some() {
-        patch.updated.push(Updated { id: id.to_string(), name: None, source, model, properties, material_colors });
+    let any =
+        [source.is_some(), model.is_some(), properties.is_some(), attributes.is_some(), material_colors.is_some()];
+    if any.contains(&true) {
+        let (id, name) = (id.to_string(), None);
+        patch.updated.push(Updated { id, name, source, model, properties, attributes, material_colors });
     }
 
     let old_ids = child_ids(id, &old.children);

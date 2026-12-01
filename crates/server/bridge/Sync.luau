@@ -31,6 +31,14 @@ local ReflectionService = game:GetService("ReflectionService")
 local SerializationService = game:GetService("SerializationService")
 
 local ID_ATTRIBUTE = "HangarId"
+-- Attributes the bridge itself keeps on ServerStorage (see HangarBridge.luau).
+local BRIDGE_MARKERS = {
+	HangarId = true,
+	HangarToken = true,
+	HangarActive = true,
+	HangarPort = true,
+	HangarPlace = true,
+}
 -- How long edits wait to be sent together.
 local BATCH = 0.3
 
@@ -49,6 +57,13 @@ local extras: { [string]: Instance } = {}
 
 -- Above zero while Hangar changes the place, and through the deferred events that causes.
 local applying = 0
+
+-- Whether an attribute is a marker, not part of what the files hold: the bridge's own, and "__"
+-- names, other tools' (robloxstudio-mcp sets and clears __MCPTopologyMode on ReplicatedStorage
+-- around every playtest). Markers are never sent as edits nor removed by a patch.
+local function isMarker(name: string): boolean
+	return BRIDGE_MARKERS[name] == true or string.sub(name, 1, 2) == "__"
+end
 
 local function setId(id: string, instance: Instance)
 	local before = ids[id]
@@ -109,6 +124,16 @@ function Sync.collect()
 			pcall(take, service) -- a service a plugin cannot read is skipped, not fatal
 		end
 	end)
+end
+
+-- Remove HangarId again where an undo or redo brought it back: Studio put Sync.collect's removal
+-- into the user's next undo step (see holdMarkers in HangarBridge.luau). The map keeps its ids.
+function Sync.unstamp()
+	for instance in idOf do
+		if instance:GetAttribute(ID_ATTRIBUTE) ~= nil then
+			instance:SetAttribute(ID_ATTRIBUTE, nil)
+		end
+	end
 end
 
 -- How many instances the map holds.
@@ -278,9 +303,7 @@ watchOne = function(instance: Instance)
 	table.insert(
 		list,
 		instance.AttributeChanged:Connect(function(name: string)
-			-- "__" names are other tools' markers, not edits: robloxstudio-mcp sets and clears
-			-- __MCPTopologyMode on ReplicatedStorage around every playtest.
-			if name ~= ID_ATTRIBUTE and string.sub(name, 1, 2) ~= "__" then
+			if not isMarker(name) then
 				mark(instance, "props")
 			end
 		end)
@@ -810,28 +833,12 @@ local function needsReplace(live: Instance, copy: Instance): boolean
 	return false
 end
 
--- Copy writable properties, attributes and tags from `copy` onto `live`, setting only what
--- differs. References to other instances are kept: the copy has none of them.
-local function copyOnto(live: Instance, copy: Instance)
-	for _, name in propertiesOf(live.ClassName).writable do
-		local okCopy, wanted = read(copy, name)
-		local okLive, current = read(live, name)
-		if
-			okCopy
-			and okLive
-			and current ~= wanted
-			and typeof(wanted) ~= "Instance"
-			and typeof(current) ~= "Instance"
-		then
-			pcall(function()
-				(live :: any)[name] = wanted
-			end)
-		end
-	end
+-- Give `live` exactly the attributes and tags of `copy`, setting only what differs. Markers stay.
+local function matchAttributesAndTags(live: Instance, copy: Instance)
 	local attributes = copy:GetAttributes()
 	attributes[ID_ATTRIBUTE] = nil
 	for name in live:GetAttributes() do
-		if attributes[name] == nil then
+		if attributes[name] == nil and not isMarker(name) then
 			live:SetAttribute(name, nil)
 		end
 	end
@@ -853,6 +860,27 @@ local function copyOnto(live: Instance, copy: Instance)
 	for tag in tags do
 		CollectionService:AddTag(live, tag)
 	end
+end
+
+-- Copy writable properties, attributes and tags from `copy` onto `live`, setting only what
+-- differs. References to other instances are kept: the copy has none of them.
+local function copyOnto(live: Instance, copy: Instance)
+	for _, name in propertiesOf(live.ClassName).writable do
+		local okCopy, wanted = read(copy, name)
+		local okLive, current = read(live, name)
+		if
+			okCopy
+			and okLive
+			and current ~= wanted
+			and typeof(wanted) ~= "Instance"
+			and typeof(current) ~= "Instance"
+		then
+			pcall(function()
+				(live :: any)[name] = wanted
+			end)
+		end
+	end
+	matchAttributesAndTags(live, copy)
 end
 
 -- Put `copy` in place of the instance named `id`, moving its children over.
@@ -944,6 +972,15 @@ local function update(change: any)
 				warn(`[Hangar] Could not set {live.Name}.{name} from files`)
 			end
 		end
+	end
+	-- A service's attributes and tags, on a stand-in Folder (bridge 12).
+	if change.attributes ~= nil then
+		local standIn = instancesIn(change.attributes)[1]
+		if not standIn then
+			error(`The attributes for {change.id} are empty`, 0)
+		end
+		matchAttributesAndTags(live, standIn)
+		standIn:Destroy()
 	end
 	if type(change.name) == "string" then
 		live.Name = change.name
