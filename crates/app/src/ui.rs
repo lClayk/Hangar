@@ -5,6 +5,8 @@
 //! The scale: text 13 (secondary 12, keycaps and tags 11); weights 400 body, 500 row titles and
 //! buttons, 600 headings. Controls are 28 tall (compact 24, fields 32) with radius 6; cards radius
 //! 8; floating panels radius 12. Spacing sits on a 4px grid. Hover and press ease (`hot`), never pop.
+//! Raised surfaces are a fill step with a `lit` top edge,
+//! never an outline; borders are for fields, buttons and floating panels.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -257,19 +259,23 @@ pub fn status_label(status: Status) -> &'static str {
     }
 }
 
-/// The recessed track of a segmented control, 28 tall. Prefer `segmented`, which also slides;
-/// fill this one with `segment`s for a control that never needs to.
+/// A segmented control, 28 tall, with no track of its own: only the current option is raised,
+/// so a table of them reads as the choices made. Prefer `segmented`, which also slides; fill this
+/// one with `segment`s for a control that never needs to.
 pub fn segments() -> Div {
-    div()
-        .relative()
-        .flex()
-        .flex_shrink_0()
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(7.))
-        .bg(rgba(c().well))
-        .border_1()
-        .border_color(rgba(c().lift_edge))
+    div().relative().flex().flex_shrink_0().p(px(2.)).gap(px(2.)).rounded(px(7.))
+}
+
+/// A raised surface's edge: a `rim` hairline inside its top, so it reads as lit from above
+/// instead of outlined. Cards and the current segment are a fill step plus this, never a border.
+pub fn lit() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: rgba(c().rim).into(),
+        offset: point(px(0.), px(1.)),
+        blur_radius: px(0.),
+        spread_radius: px(0.),
+        inset: true,
+    }]
 }
 
 /// One option of a segmented control, raised while it is the current one.
@@ -287,7 +293,7 @@ pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: boo
         .text_size(TEXT_SM)
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .when(on, |d| d.text_color(rgb(c().title)).bg(rgb(c().input)).border_color(rgb(c().border_2)))
+        .when(on, |d| d.text_color(rgb(c().title)).bg(rgb(c().input)).shadow(lit()))
         .when(!on, |d| {
             d.text_color(mix(level, [rgb(c().muted), rgb(c().text), rgb(c().text)]))
                 .bg(mix(level, [clear(c().lift), rgba(c().lift), rgba(c().lift_press)]))
@@ -322,7 +328,8 @@ pub fn segmented(
     for (index, item) in items.into_iter().enumerate() {
         // While the thumb slides, the current item stays flat under it.
         let flat = moving.is_some() && on == Some(index);
-        row = row.child(item.when(flat, |d| d.bg(transparent_black()).border_color(transparent_black())));
+        row = row
+            .child(item.when(flat, |d| d.bg(transparent_black()).border_color(transparent_black()).shadow(Vec::new())));
     }
     let measure = key.clone();
     let row = row.on_children_prepainted(move |bounds, _, _| {
@@ -339,14 +346,7 @@ pub fn segmented(
     segments()
         .gap_0()
         .when_some(moving, |d, (seq, (from_x, from_w), (to_x, to_w))| {
-            let thumb = div()
-                .absolute()
-                .top(px(2.))
-                .h(px(22.))
-                .rounded(px(5.))
-                .bg(rgb(c().input))
-                .border_1()
-                .border_color(rgb(c().border_2));
+            let thumb = div().absolute().top(px(2.)).h(px(22.)).rounded(px(5.)).bg(rgb(c().input)).shadow(lit());
             d.child(thumb.with_animation(ElementId::NamedInteger(key.clone(), seq as u64), ease(180), move |el, t| {
                 el.left(px(2. + from_x + (to_x - from_x) * t)).w(px(from_w + (to_w - from_w) * t))
             }))
@@ -701,8 +701,8 @@ pub fn dialog_shadow() -> Vec<BoxShadow> {
     vec![shade(0.3, 2., 8.), shade(0.5, 24., 64.)]
 }
 
-/// A bordered card one shade lighter than the panel, radius 8, for tables and settings: rows are
-/// split by `divider` hairlines. Lists of things to click use `list_card` instead.
+/// A card one shade lighter than the panel, radius 8, with no border, only its `lit` top edge,
+/// for tables and settings: rows are split by `divider` hairlines. Lists of things to click use `list_card` instead.
 pub fn card(rows: impl IntoIterator<Item = AnyElement>) -> Div {
     let mut card = card_shell();
     for (index, row) in rows.into_iter().enumerate() {
@@ -712,7 +712,7 @@ pub fn card(rows: impl IntoIterator<Item = AnyElement>) -> Div {
 }
 
 fn card_shell() -> Div {
-    div().flex().flex_col().rounded(px(8.)).border_1().border_color(rgb(c().border)).bg(rgb(c().card))
+    div().flex().flex_col().rounded(px(8.)).bg(rgb(c().card)).shadow(lit())
 }
 
 /// A card row: content laid out left to right with 16px sides.
@@ -797,8 +797,8 @@ pub fn mono(text: impl Into<SharedString>) -> Div {
     div().font_family(MONO).text_size(TEXT_SM).child(text.into())
 }
 
-/// A small chip, 20 tall with radius 4 and 11px text, such as a place's sync mode. Status shows as
-/// a dot or text color inside it, never as a fill.
+/// A small chip, 20 tall with radius 4 and 11px text, such as a place's sync mode: a wash with no
+/// border. Status shows as a dot or text color inside it, never as a fill.
 pub fn tag(text: impl Into<SharedString>) -> Div {
     div()
         .flex()
@@ -808,9 +808,7 @@ pub fn tag(text: impl Into<SharedString>) -> Div {
         .h(px(20.))
         .px(px(6.))
         .rounded(px(4.))
-        .border_1()
-        .border_color(rgba(c().lift_edge))
-        .bg(rgba(c().lift))
+        .bg(rgba(c().lift_hover))
         .text_size(px(11.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(c().muted))

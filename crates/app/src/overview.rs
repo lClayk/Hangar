@@ -666,14 +666,12 @@ fn chips(steps: [(Step, bool); 5], cx: &mut Context<Hangar>) -> Div {
                 .h(px(22.))
                 .px(px(7.))
                 .rounded(px(4.))
-                .border_1()
-                .border_color(rgba(c().lift_edge))
-                .bg(rgba(c().lift))
+                .bg(rgba(c().lift_hover))
                 .text_size(TEXT_SM)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(c().muted))
                 .when(left, |d| {
-                    d.cursor_pointer().hover(|s| s.bg(rgba(c().lift_hover))).on_click(cx.listener(|this, _, _, cx| {
+                    d.cursor_pointer().hover(|s| s.bg(rgb(c().input))).on_click(cx.listener(|this, _, _, cx| {
                         let id = this.workspace_id();
                         this.update_settings(|s| s.setup_hidden.retain(|w| *w != id), cx);
                     }))

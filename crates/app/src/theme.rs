@@ -42,6 +42,9 @@ pub struct Palette {
     pub lift_hover: u32,
     pub lift_press: u32,
     pub lift_edge: u32,
+    /// The light along a raised surface's top edge (`ui::lit`), 0xRRGGBBAA: cards and the current
+    /// segment read as lit from above instead of outlined.
+    pub rim: u32,
     /// The recessed well of a text field, 0xRRGGBBAA: a shade below any surface.
     pub well: u32,
     /// A dialog footer's surface, 0xRRGGBBAA: a half step below the dialog.
@@ -80,6 +83,7 @@ pub static OBSIDIAN: Palette = Palette {
     lift_hover: 0xffffff17,
     lift_press: 0xffffff08,
     lift_edge: 0xffffff14,
+    rim: 0xffffff17,
     well: 0x00000066,
     sunk: 0x00000033,
     title: 0xffffff,
@@ -113,6 +117,7 @@ pub static GRAPHITE: Palette = Palette {
     lift_hover: 0xe6e9f01a,
     lift_press: 0xe6e9f009,
     lift_edge: 0xe6e9f017,
+    rim: 0xe6e9f01a,
     well: 0x00000040,
     sunk: 0x00000026,
     title: 0xf0f1f4,
@@ -319,6 +324,7 @@ impl Tint {
             border: white(0.1),
             border_2: white(0.16),
             edge: white(0.22),
+            rim: 0xffffff24,
             focus: blend(hue, 0xffffff, 0.45),
             title: 0xffffff,
             text,
