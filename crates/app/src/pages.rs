@@ -544,7 +544,7 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
         .pr(px(48.))
         .pt(px(28.))
         .pb(px(24.))
-        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(c().title)).child(
+        .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child(
             Input::new(&editor.name).appearance(false).px_0().py_0().h(px(36.)).text_size(px(24.)).line_height(px(32.)),
         ))
         .child(

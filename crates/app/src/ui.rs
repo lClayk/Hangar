@@ -2,10 +2,10 @@
 //! fields, toasts and empty states. Pages and overlays build from these, so the look stays in one
 //! place.
 //!
-//! The scale: text 13 (secondary 12, keycaps and tags 11); weights 400 body, 500 row titles and
-//! buttons, 600 headings. Controls are 28 tall (compact 24, fields 32) with radius 6; cards radius
-//! 8; floating panels radius 12. Spacing sits on a 4px grid. Hover and press ease (`hot`), never pop.
-//! Raised surfaces are a fill step with a `lit` top edge,
+//! The scale: text 13 (secondary 12, keycaps and tags 11, page titles 24); weights 400 body, 500
+//! row titles, buttons and page titles, 600 section headings. Controls are 28 tall (compact 24,
+//! fields 32) with radius 6; cards radius 8; floating panels radius 12. Spacing sits on a 4px grid.
+//! Hover and press ease (`hot`), never pop. Raised surfaces are a fill step with a `lit` top edge,
 //! never an outline; borders are for fields, buttons and floating panels.
 
 use std::cell::RefCell;
@@ -736,15 +736,16 @@ pub fn link_row(id: impl Into<ElementId>) -> Stateful<Div> {
     hover_fill(list_row(id), c().lift, c().lift_press).cursor_pointer()
 }
 
-// The type scale. Page title `h1` 20/600, section `h2` 15/600, row title 13/500, secondary text
-// `meta` 12/400 muted, timestamps `time` 12/400 faint. Body text is 13/400 in `text`.
+// The type scale. Page title `h1` 24/500, section `h2` 15/600, row title 13/500, secondary text
+// `meta` 12/400 muted, timestamps `time` 12/400 faint. Body text is 13/400 in `text`. The page
+// title is the one large text, so it is medium: at its size, semibold would shout.
 
 /// A page heading, only on single-item pages (an agent, a skill, the game).
 pub fn h1(text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(20.))
-        .line_height(px(28.))
-        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(24.))
+        .line_height(px(32.))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(c().title))
         .child(text.into())
 }
