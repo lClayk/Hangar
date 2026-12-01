@@ -220,14 +220,16 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "playtest",
-                "description": "run: start a playtest, wait seconds, run code in its server, stop it, and return its \
-                    Output. start and stop leave it running between calls; tools then take context server. players \
-                    1 is solo; 2 to 8 start a server and that many clients.",
+                "description": "run: start a playtest, wait seconds, run code in its server, stop it, and return \
+                    what the code returned and printed and the playtest's Output. start and stop leave it running \
+                    between calls; tools then take context server. players 1 is solo; 2 to 8 start a server and \
+                    that many clients.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["run", "start", "stop"]},
                     "players": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1},
                     "seconds": {"type": "integer", "minimum": 0, "maximum": 60, "description": "For run; default 5"},
-                    "code": {"type": "string", "description": "For run: Luau for the server, after the wait"}}},
+                    "code": {"type": "string",
+                        "description": "For run, optional: Luau for the server, after the wait"}}},
             }),
         ),
         (

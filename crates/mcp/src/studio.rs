@@ -183,15 +183,23 @@ pub fn playtest_run(session: &Session, players: u8, seconds: u64, code: Option<S
         Err(error) => format!("Played {who} for {seconds} s, but it did not stop: {error}"),
     };
     match ran {
-        Some(Ok(result)) if result.ok => {
-            let _ = write!(out, "\nCode returned {}", result.value);
-        }
         Some(Ok(result)) => {
-            let _ = write!(
-                out,
-                "\nCode failed: {}",
-                result.value.as_str().map_or(result.value.to_string(), str::to_string)
-            );
+            match (result.ok, &result.value) {
+                (true, Value::Null) => out.push_str("\nCode returned nothing."),
+                (true, value) => {
+                    let _ = write!(out, "\nCode returned {value}");
+                }
+                (false, value) => {
+                    let _ = write!(out, "\nCode failed: {}", value.as_str().map_or(value.to_string(), str::to_string));
+                }
+            }
+            // What the code printed comes back with its result, not in the playtest's Output.
+            if !result.output.is_empty() {
+                out.push_str("\nCode printed:");
+                for line in &result.output {
+                    let _ = write!(out, "\n{}", line.text);
+                }
+            }
         }
         Some(Err(error)) => {
             let _ = write!(out, "\nCode did not run: {error}");
