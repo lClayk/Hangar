@@ -439,6 +439,16 @@ impl<'a> Plan<'a> {
         let name = file_name(&owner);
         let place = if name.ends_with(".project.json") {
             Where::Project
+        } else if !owner.exists() {
+            let shown = self.shown(&owner);
+            return Err(match node.declared {
+                true => format!(
+                    "the folder {shown} does not exist; create it ({} maps {} there)",
+                    self.shown(&tree.project_file),
+                    node.name
+                ),
+                false => format!("{shown} no longer exists"),
+            });
         } else if owner.is_dir() {
             Where::Dir(owner)
         } else if INIT_FILES.contains(&name.as_str()) {

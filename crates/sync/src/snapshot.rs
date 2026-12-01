@@ -371,13 +371,16 @@ impl<'a> Builder<'a> {
         spec: &ProjectNode,
         parent_class: Option<&str>,
     ) -> Option<Node> {
-        let mut base = None;
+        let (mut base, mut missing) = (None, None);
         if let Some((relative, optional)) = &spec.path {
             let full = normalize(&dir.join(relative));
             self.roots.push(full.clone());
             match self.vfs.kind(&full) {
                 None if *optional => return None,
-                None => self.error(file, format!("{name}: $path {relative} does not exist")),
+                None => {
+                    self.error(file, format!("{name}: $path {relative} does not exist"));
+                    missing = Some(full);
+                }
                 Some(_) => {
                     self.class_hint =
                         spec.class_name.clone().or_else(|| inferred_class(name, parent_class).then(|| name.to_string()));
@@ -418,7 +421,8 @@ impl<'a> Builder<'a> {
         node.class = class;
         node.declared = true;
         if !from_path {
-            node.owner = Some(file.to_path_buf());
+            // A missing `$path` stays the owner, so writes there can say it is missing.
+            node.owner = Some(missing.unwrap_or_else(|| file.to_path_buf()));
         }
         for (key, value) in &spec.properties {
             match value::property(&node.class, key, value) {

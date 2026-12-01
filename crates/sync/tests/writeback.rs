@@ -373,3 +373,20 @@ fn a_service_folder_meta_file_names_its_class() {
     );
     assert!(open(dir.path()).errors().is_empty(), "{:?}", open(dir.path()).errors());
 }
+
+#[test]
+fn a_missing_path_folder_is_named_as_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel", "StarterGui": {"$path": "src/gui"}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    let mut tree = open(dir.path());
+    let gui = InstanceBuilder::new("ScreenGui").with_name("ShopGui");
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![Change::Added { parent: id(t, "StarterGui"), model: model(gui) }]
+    });
+    let skipped: Vec<String> = done.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
+    assert_eq!(
+        skipped,
+        ["StarterGui/ShopGui: the folder src/gui does not exist; create it (default.project.json maps StarterGui there)"]
+    );
+}
