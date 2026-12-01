@@ -1,1 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#000"/><path d="M10 8v16M22 8v16M10 16h12" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Hangar</title>
+  <defs>
+    <linearGradient id="tile" x2="0" y2="1">
+      <stop stop-color="#232933"/>
+      <stop offset=".46" stop-color="#171b23"/>
+      <stop offset="1" stop-color="#0b0e13"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".47" cy="0" r=".77">
+      <stop stop-color="#ceddf4" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#97aecb" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="edge" x2="0" y2="1">
+      <stop stop-color="#a1b0c5" stop-opacity=".39"/>
+      <stop offset=".58" stop-color="#8391a7" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#8391a7" stop-opacity=".14"/>
+    </linearGradient>
+    <linearGradient id="ink" y1="-.16" x2="0" y2="1">
+      <stop stop-color="#fbfcfd"/>
+      <stop offset="1" stop-color="#c4cbd3"/>
+    </linearGradient>
+  </defs>
+  <path d="M77 8h102c46.3 0 69 22.7 69 69v102c0 46.3-22.7 69-69 69H77c-46.3 0-69-22.7-69-69V77C8 30.7 30.7 8 77 8Z" fill="url(#tile)"/>
+  <path d="M77 8h102c46.3 0 69 22.7 69 69v102c0 46.3-22.7 69-69 69H77c-46.3 0-69-22.7-69-69V77C8 30.7 30.7 8 77 8Z" fill="url(#light)" stroke="url(#edge)" stroke-width="2"/>
+  <path d="M55 171v-38c19-25 45-44 73-44s54 19 73 44v38h-24v-37H79v37Z" fill="url(#ink)"/>
+</svg>
