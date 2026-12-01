@@ -1931,9 +1931,6 @@ fn divergences(tree: &Tree, folder: &Path, bridge: u64, diverged: &Diverged) -> 
     out
 }
 
-/// A file error as the host and agents show it: its path inside the target's folder.
-/// Swap each `hangarId` in a Studio tool's result for `file`, the file that synced instance comes
-/// from (nothing while the target does not sync).
 /// The bridge a Studio tool call needs. A bridge 8 would ignore `children`, `paths` and `unset` and
 /// answer as if it had made the whole change, so those calls need bridge 9.
 fn tool_bridge(tool: &str, args: &Map<String, Value>) -> u32 {
@@ -1944,6 +1941,8 @@ fn tool_bridge(tool: &str, args: &Map<String, Value>) -> u32 {
     }
 }
 
+/// Swap each `hangarId` in a Studio tool's result for `file`, the file that synced instance comes
+/// from (nothing while the target does not sync).
 fn files_for_ids(value: &mut Value, tree: Option<&Tree>) {
     match value {
         Value::Object(object) => {
@@ -1959,6 +1958,7 @@ fn files_for_ids(value: &mut Value, tree: Option<&Tree>) {
     }
 }
 
+/// A file error as the host and agents show it: its path inside the target's folder.
 fn file_error(folder: &Path, path: &Path, message: &str) -> String {
     format!("{}: {message}", relative_to(folder, path))
 }
