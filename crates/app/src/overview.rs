@@ -687,7 +687,7 @@ fn chips(steps: [(Step, bool); 5], cx: &mut Context<Hangar>) -> Div {
     row
 }
 
-/// An agent as an Overview row: its glyph and title, what it did last, and when.
+/// An agent as an Overview row: its orb and title, what it did last, and when.
 fn agent_row(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
     let agent = &view.workspace().agents[index];
     let last = agent.events.last();
@@ -1017,7 +1017,7 @@ fn activity_row(
         .text_color(rgb(c().muted))
         .hover(|s| s.text_color(rgb(c().title)))
         .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(agent_index), cx)))
-        .child(status_glyph(agent.status(), 14.))
+        .child(crate::orb::orb(agent.status(), 14.))
         .child(div().min_w_0().truncate().child(context(view, w, agent)));
     div()
         .flex()

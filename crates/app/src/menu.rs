@@ -100,7 +100,7 @@ pub enum Lead {
     Icon(&'static str),
     /// A game's letter mark.
     Avatar(String),
-    /// An agent's status glyph.
+    /// An agent's status orb.
     Status(hangar_core::Status),
 }
 
@@ -488,7 +488,7 @@ impl Hangar {
                     let lead = match lead {
                         Lead::Icon(name) => icon(name, 14., color).into_any_element(),
                         Lead::Avatar(name) => avatar(&name, 16.).rounded(px(4.)).into_any_element(),
-                        Lead::Status(status) => status_glyph(status, 14.).into_any_element(),
+                        Lead::Status(status) => crate::orb::orb(status, 14.).into_any_element(),
                     };
                     panel.child(
                         menu_item(eid("menu-item", at))

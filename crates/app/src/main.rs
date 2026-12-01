@@ -17,6 +17,7 @@ mod instance;
 mod ipc;
 mod menu;
 mod motion;
+mod orb;
 mod overview;
 mod pages;
 mod places;

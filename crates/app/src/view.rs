@@ -23,7 +23,7 @@ use crate::theme;
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
-use crate::{backdrop, pages};
+use crate::{backdrop, orb, pages};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -199,6 +199,10 @@ pub struct Hangar {
     _keys: Subscription,
     /// Skills reload when the window comes back to the front, and save when it leaves.
     _activation: Subscription,
+    /// The window is in front, so the running agent's orb may move.
+    pub active: bool,
+    /// Where the live orb layer draws (`title_orb`).
+    live: orb::Slot,
 }
 
 /// Where writing the open skill's file stands, shown in its top bar.
@@ -231,7 +235,13 @@ pub fn eid(name: &'static str, index: usize) -> ElementId {
 }
 
 impl Hangar {
-    pub fn new(snapshot: Snapshot, link: Arc<Link>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        snapshot: Snapshot,
+        link: Arc<Link>,
+        live: orb::Slot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let settings = Settings::load();
         let mut account = snapshot.account;
         for workspace in &mut account.workspaces {
@@ -244,6 +254,8 @@ impl Hangar {
             } else {
                 this.flush_skill();
             }
+            this.active = window.is_window_active();
+            cx.notify();
         });
         theme::apply(&settings, cx);
         let focus = cx.focus_handle();
@@ -315,6 +327,8 @@ impl Hangar {
             settings,
             focus,
             _keys: keys,
+            active: window.is_window_active(),
+            live,
         }
     }
 
@@ -665,24 +679,21 @@ impl Hangar {
         }
     }
 
-    /// The agent's status glyph. When its status just changed, by the user or not, the new glyph
-    /// swaps in: it grows from 70% and fades up over 260 ms.
+    /// The agent's status orb. When its status just changed, by the user or not, the new orb
+    /// arrives once (`orb::arrive`).
     pub fn glyph(&self, agent: usize, status: Status, size: f32) -> AnyElement {
-        let seq = self.workspace().agents.get(agent).and_then(|a| self.motion.status(a.id));
-        match seq {
-            Some(seq) => div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_center()
-                .size(px(size))
-                .child(div().relative().size(px(size)).child(status_fill(status, size)).with_animation(
-                    eid("status-in", seq),
-                    ease(260),
-                    move |el, t| el.size(px(size * (0.7 + 0.3 * t))).opacity(0.1 + 0.9 * t),
-                ))
-                .into_any_element(),
-            None => status_glyph(status, size).into_any_element(),
+        match self.workspace().agents.get(agent).and_then(|a| self.motion.status(a.id)) {
+            Some(seq) => orb::arrive(status, size, seq).into_any_element(),
+            None => orb::orb(status, size).into_any_element(),
+        }
+    }
+
+    /// The orb beside an agent's page title, 32 px: the live one while the agent runs and the
+    /// window is in front with no dialog over it, else the still one.
+    pub fn title_orb(&self, agent: usize, status: Status) -> AnyElement {
+        match status == Status::Running && self.active && self.overlay.is_none() {
+            true => orb::live_slot(&self.live, 32.).into_any_element(),
+            false => self.glyph(agent, status, 32.),
         }
     }
 
@@ -1124,6 +1135,8 @@ impl Render for Hangar {
             return self.render_signed_out(window, cx).into_any_element();
         }
         self.sync_skill_editor(window, cx);
+        orb::begin_frame(window);
+        self.live.set(None);
         self.width = window.viewport_size().width;
         self.height = window.viewport_size().height;
         let now = SystemTime::now();
@@ -1291,7 +1304,7 @@ enum Group {
     Agents,
 }
 
-/// What leads a sidebar row: an icon the row colors, or an agent's status glyph.
+/// What leads a sidebar row: an icon the row colors, or an agent's status orb.
 enum NavLead {
     Icon(&'static str),
     Glyph(AnyElement),

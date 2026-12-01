@@ -10,7 +10,7 @@ use gpui_kit::*;
 use hangar_core::Snapshot;
 
 use crate::ipc::{Link, ToHost, ToWindow};
-use crate::{backdrop, view};
+use crate::{backdrop, orb, view};
 
 /// Embeds assets/icons/<name>.svg for each name, served at icons/<name>.svg.
 macro_rules! icons {
@@ -58,7 +58,6 @@ icons![
     "status-alert",
     "chevron-right",
     "chevron-up",
-    "status-half",
     "status-check",
     "status-x",
     "contrast",
@@ -87,6 +86,22 @@ impl AssetSource for Assets {
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         gpui_kit::assets::Assets.list(path)
+    }
+}
+
+/// The window's root: Hangar, cached so it draws only when it changed, under the live orb layer,
+/// whose ticks repaint only itself.
+struct Shell {
+    hangar: Entity<view::Hangar>,
+    live: Entity<orb::LiveOrb>,
+}
+
+impl Render for Shell {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let mut fill = StyleRefinement::default();
+        fill.size.width = Some(relative(1.).into());
+        fill.size.height = Some(relative(1.).into());
+        div().relative().size_full().child(self.hangar.clone().cached(fill)).child(self.live.clone())
     }
 }
 
@@ -129,10 +144,14 @@ pub fn run() {
             ..TitleBar::window_options()
         };
         let closing = Arc::clone(&link);
-        let opened =
-            gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| view::Hangar::new(snapshot, link, window, cx)));
+        let opened = gpui_kit::open_window(options, cx, |window, cx| {
+            let slot = orb::Slot::default();
+            let hangar = cx.new(|cx| view::Hangar::new(snapshot, link, slot.clone(), window, cx));
+            let live = cx.new(|_| orb::LiveOrb::new(slot, 32.));
+            cx.new(|_| Shell { hangar, live })
+        });
         let (handle, view) = match opened {
-            Ok(opened) => opened,
+            Ok((handle, shell)) => (handle, shell.read(cx).hangar.clone()),
             Err(error) => {
                 eprintln!("Could not open the window: {error}");
                 cx.quit();

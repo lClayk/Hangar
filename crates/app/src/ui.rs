@@ -1,4 +1,4 @@
-//! Hangar's design system: icons, status glyphs, buttons, keycaps, cards and lists, the type scale,
+//! Hangar's design system: icons, buttons, keycaps, cards and lists, the type scale,
 //! fields, toasts and empty states. Pages and overlays build from these, so the look stays in one
 //! place.
 //!
@@ -212,35 +212,6 @@ pub fn keycaps(combo: &str) -> Div {
 /// bars.
 pub fn icon(name: &'static str, size: f32, color: u32) -> Svg {
     svg().path(format!("icons/{name}.svg")).size(px(size)).flex_shrink_0().text_color(rgb(color))
-}
-
-/// Linear-style status circles: a ring while live, filled once finished.
-pub fn status_glyph(status: Status, size: f32) -> Div {
-    div().relative().flex_shrink_0().size(px(size)).child(status_fill(status, size))
-}
-
-/// A status glyph that fills its parent, drawn for `size`; `View::glyph` scales its parent to
-/// swap one status for another.
-pub fn status_fill(status: Status, size: f32) -> Div {
-    let (color, filled, mark) = match status {
-        // Queued is an empty dashed ring: the task exists, no agent has it yet.
-        Status::Queued => {
-            return div().absolute().inset_0().child(icon("status-queued", size, c().faint).size_full());
-        }
-        // Running is a ring half filled; Waiting is solid with an alert mark, so it stands out.
-        Status::Running => (c().yellow, false, "status-half"),
-        Status::Waiting => (c().orange, true, "status-alert"),
-        Status::Done => (c().violet, true, "status-check"),
-        Status::Failed => (c().red, true, "status-x"),
-        Status::Ended => (c().faint, true, "status-x"),
-    };
-    let inset = relative(1.25 / 16.);
-    let shape = div().absolute().top(inset).left(inset).size(relative(13.5 / 16.)).rounded_full();
-    div()
-        .absolute()
-        .inset_0()
-        .child(if filled { shape.bg(rgb(color)) } else { shape.border(px(1.75 * size / 16.)).border_color(rgb(color)) })
-        .child(icon(mark, size, if filled { c().panel } else { color }).absolute().inset_0().size_full())
 }
 
 /// A skill's name, or a stand-in while it has none.

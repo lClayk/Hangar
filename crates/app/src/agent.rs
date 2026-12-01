@@ -643,7 +643,14 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
                 .flex()
                 .flex_col()
                 .max_w(px(620.))
-                .child(h1(agent.title.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(view.title_orb(index, status))
+                        .child(h1(agent.title.clone())),
+                )
                 .child(
                     div()
                         .mt(px(8.))
