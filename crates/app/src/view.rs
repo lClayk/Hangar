@@ -751,16 +751,16 @@ impl Hangar {
     }
 
     /// Installs or updates the Rojo plugin Hangar connects by itself; Settings follows it in snapshots.
-    /// Without Rojo, a console installs that first.
-    pub fn install_rojo_plugin(&mut self, cx: &mut Context<Self>) {
+    /// `replace` removes Rojo Manager's for it. Without Rojo, a console installs that first.
+    pub fn install_rojo_plugin(&mut self, replace: bool, cx: &mut Context<Self>) {
         if hangar_core::find_tool("rojo").is_none() {
             self.console(crate::rojo::install_rojo(), cx);
-            self.bridge.rojo.last = Some(Err("Rojo is being installed. Click Install again once it is.".into()));
+            self.bridge.rojo.last = Some(Err("Rojo is being installed. Click again once it is.".into()));
             return cx.notify();
         }
         self.bridge.rojo.installing = true;
         self.bridge.rojo.last = None;
-        self.run(Command::InstallRojoPlugin);
+        self.run(Command::InstallRojoPlugin { replace });
         cx.notify();
     }
 

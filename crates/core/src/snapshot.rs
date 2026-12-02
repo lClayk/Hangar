@@ -65,7 +65,7 @@ pub enum RojoPluginState {
     Missing,
     /// Built from Rojo `rojo`'s plugin, with the module this Hangar carries when `current`.
     Installed { rojo: String, current: bool },
-    /// Rojo Manager's Rojo plugin is there instead; Hangar leaves it alone.
+    /// Rojo Manager's Rojo plugin is there instead; Hangar leaves it alone until the user replaces it.
     RojoManager,
 }
 

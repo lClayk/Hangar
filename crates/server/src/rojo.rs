@@ -13,7 +13,7 @@ pub const ROJO_PLUGIN: &str = "HangarRojo.rbxm";
 pub const ROJO_MODULE_VERSION: u32 = 3;
 /// What `rojo plugin install` writes: Rojo without the module, which would load as a second Rojo.
 const OFFICIAL_PLUGIN: &str = "RojoManagedPlugin.rbxm";
-/// Rojo Manager's plugin, Rojo with a module of its own. Never replaced or touched.
+/// Rojo Manager's plugin, Rojo with a module of its own. Removed only when the user replaces it.
 const ROJO_MANAGER_PLUGIN: &str = "RojoManagerRojo.rbxm";
 /// Rojo's plugin on the Creator Store, which Studio installs under its asset id.
 const CREATOR_STORE_ROJO: &str = "13916111004";
@@ -41,9 +41,15 @@ pub fn has_rojo_manager(plugins: &Path) -> bool {
 
 /// Add the module to `official`, the Rojo.rbxm of Rojo `version`'s release, and write it to `plugins`
 /// in place of the copy from `rojo plugin install`. Fails with nothing written when the plugin is not
-/// laid out as expected, or Rojo Manager's is installed.
-pub fn install_rojo(plugins: &Path, data_dir: &Path, official: &[u8], version: &str) -> Result<String, String> {
-    if has_rojo_manager(plugins) {
+/// laid out as expected, or Rojo Manager's is installed and `replace` does not say to remove it.
+pub fn install_rojo(
+    plugins: &Path,
+    data_dir: &Path,
+    official: &[u8],
+    version: &str,
+    replace: bool,
+) -> Result<String, String> {
+    if has_rojo_manager(plugins) && !replace {
         return Err("Rojo Manager's Rojo plugin is installed, and Studio would load two Rojos".into());
     }
     let plugin = patch(official)?;
@@ -51,23 +57,31 @@ pub fn install_rojo(plugins: &Path, data_dir: &Path, official: &[u8], version: &
     std::fs::create_dir_all(plugins).map_err(failed)?;
     // Written beside it first, so Studio never loads half a plugin.
     let partial = plugins.join(format!("{ROJO_PLUGIN}.partial"));
-    std::fs::write(&partial, plugin)
-        .and_then(|()| std::fs::rename(&partial, plugins.join(ROJO_PLUGIN)))
-        .map_err(failed)?;
+    std::fs::write(&partial, plugin).map_err(failed)?;
+    // Rojo Manager's goes before ours arrives, so two Rojos are never there at once.
+    if let Err(e) = remove(&plugins.join(ROJO_MANAGER_PLUGIN)) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!("Could not remove Rojo Manager's plugin: {e}"));
+    }
+    std::fs::rename(&partial, plugins.join(ROJO_PLUGIN)).map_err(failed)?;
     let _ = std::fs::create_dir_all(data_dir);
     let built = RojoBuild { rojo: version.into(), module: ROJO_MODULE_VERSION };
     let _ = std::fs::write(data_dir.join("rojo.json"), serde_json::to_vec(&built).map_err(|e| e.to_string())?);
-    match std::fs::remove_file(plugins.join(OFFICIAL_PLUGIN)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(format!("Installed, but the other Rojo plugin ({OFFICIAL_PLUGIN}) could not be removed: {e}"));
-        }
-        _ => {}
-    }
+    remove(&plugins.join(OFFICIAL_PLUGIN))
+        .map_err(|e| format!("Installed, but the other Rojo plugin ({OFFICIAL_PLUGIN}) could not be removed: {e}"))?;
     let mut done = format!("Installed Rojo {version}'s plugin. Open Studios load it on their next start.");
     if has_creator_store_rojo(plugins) {
         done.push_str(" Turn off the Creator Store's Rojo in Studio (Plugins > Manage Plugins), so only one runs.");
     }
     Ok(done)
+}
+
+/// Removes `file`; one that is not there is fine.
+fn remove(file: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Whether a Studio account has Rojo from the Creator Store: <Roblox>/<user>/InstalledPlugins/<id>.
@@ -149,7 +163,7 @@ mod tests {
         let (plugins, data) = (dir.path().join("Plugins"), dir.path().join("data"));
         std::fs::create_dir_all(&plugins).unwrap();
         std::fs::write(plugins.join(OFFICIAL_PLUGIN), b"").unwrap();
-        install_rojo(&plugins, &data, &plugin(APP), "7.7.1").unwrap();
+        install_rojo(&plugins, &data, &plugin(APP), "7.7.1", false).unwrap();
         assert!(!plugins.join(OFFICIAL_PLUGIN).exists());
         assert_eq!(
             installed_rojo(&plugins, &data),
@@ -174,14 +188,18 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_layout_or_rojo_managers_plugin_leaves_the_plugins_folder_alone() {
+    fn rojo_managers_plugin_goes_only_when_replaced_by_a_plugin_that_fits() {
         let dir = tempfile::tempdir().unwrap();
         let (plugins, data) = (dir.path().join("Plugins"), dir.path().join("data"));
         std::fs::create_dir_all(&plugins).unwrap();
         std::fs::write(plugins.join(OFFICIAL_PLUGIN), b"").unwrap();
-        assert!(install_rojo(&plugins, &data, &plugin(&APP.repeat(2)), "9.0.0").is_err());
         std::fs::write(plugins.join(ROJO_MANAGER_PLUGIN), b"").unwrap();
-        assert!(install_rojo(&plugins, &data, &plugin(APP), "7.7.1").is_err());
-        assert!(plugins.join(OFFICIAL_PLUGIN).exists() && !plugins.join(ROJO_PLUGIN).exists());
+        assert!(install_rojo(&plugins, &data, &plugin(&APP.repeat(2)), "9.0.0", true).is_err());
+        assert!(install_rojo(&plugins, &data, &plugin(APP), "7.7.1", false).is_err());
+        assert!(plugins.join(OFFICIAL_PLUGIN).exists() && has_rojo_manager(&plugins));
+        assert!(!plugins.join(ROJO_PLUGIN).exists());
+        install_rojo(&plugins, &data, &plugin(APP), "7.7.1", true).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&plugins).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, [ROJO_PLUGIN]);
     }
 }

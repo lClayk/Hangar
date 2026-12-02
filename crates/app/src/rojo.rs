@@ -11,8 +11,9 @@ use hangar_places::install;
 /// Far above Rojo's plugin, about 1 MB.
 const MAX_PLUGIN: u64 = 32 * 1024 * 1024;
 
-/// Downloads and installs the plugin; answers what to show. Blocks for the download.
-pub fn install(data: &Path) -> Result<String, String> {
+/// Downloads and installs the plugin, with `replace` in place of Rojo Manager's; answers what to show.
+/// Blocks for the download.
+pub fn install(data: &Path, replace: bool) -> Result<String, String> {
     let plugins = install::plugins_dir().ok_or("Studio has no plugins folder here")?;
     let rojo = hangar_core::find_tool("rojo").ok_or("Rojo is not installed. Click Install again once it is.")?;
     let output = crate::cli::run(&rojo, &["--version"], Duration::from_secs(20))?;
@@ -26,7 +27,7 @@ pub fn install(data: &Path) -> Result<String, String> {
     }
     let plugin =
         response.body_mut().with_config().limit(MAX_PLUGIN).read_to_vec().map_err(|e| failed(e.to_string()))?;
-    install::install_rojo(&plugins, data, &plugin, version)
+    install::install_rojo(&plugins, data, &plugin, version, replace)
 }
 
 /// The folders that say what a project needs: tools in rokit.toml, aftman.toml or foreman.toml, and

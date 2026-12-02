@@ -401,7 +401,8 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
 - Rojo follows it only with `HangarRojo.rbxm`: the official `Rojo.rbxm` of the installed Rojo's
   version, downloaded on the user's machine, with `bridge/HangarRojo.luau` added and three calls put
   in `Plugin.App` (`hangar_server::rojo`; nothing is written when the plugin is laid out otherwise).
-  It replaces `rojo plugin install`'s copy, and is refused while Rojo Manager's Rojo plugin is there.
+  It replaces `rojo plugin install`'s copy, and is refused while Rojo Manager's Rojo plugin is there,
+  unless the user confirmed replacing it: then that file is removed first. Its bridge goes with it.
 - The module makes no requests. It and the bridge talk through attributes on a `RojoLink` Folder in
   CoreGui (bridge 14): the bridge writes `Port`, `Accept`, then `Offer`; the module writes `Status`,
   `At`, `Error` and `Version`. Each offer is followed once, so a user who disconnects Rojo stays disconnected, and

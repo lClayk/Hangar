@@ -351,7 +351,7 @@ impl Hub {
 
     /// Downloads Rojo's plugin for the installed Rojo and installs it with HangarRojo, off this
     /// thread; Settings follows it in snapshots.
-    fn install_rojo_plugin(&self) {
+    fn install_rojo_plugin(&self, replace: bool) {
         {
             let rojo = &mut self.lock().bridge.rojo;
             if rojo.installing {
@@ -363,7 +363,7 @@ impl Hub {
         let hub = self.me.upgrade();
         std::thread::spawn(move || {
             let Some(hub) = hub else { return };
-            let result = crate::rojo::install(&hub.data);
+            let result = crate::rojo::install(&hub.data, replace);
             let state = bridge_status(&hub.data).rojo.state;
             hub.lock().bridge.rojo = RojoPlugin { state, installing: false, last: Some(result) };
             (hub.changed)();
@@ -541,7 +541,7 @@ impl Hub {
             Command::Notice { message } => return self.notice(message.clone()),
             Command::ResetDemo => return self.reset(now),
             Command::InstallBridge => return self.install_bridge(),
-            Command::InstallRojoPlugin => return self.install_rojo_plugin(),
+            Command::InstallRojoPlugin { replace } => return self.install_rojo_plugin(*replace),
             Command::Settings(settings) => return self.set_settings(settings.clone()),
             Command::AddPlace { mode, .. } => track(Usage::PlaceAdded { sync: mode.into() }),
             Command::Sync { workspace, place, on } => {

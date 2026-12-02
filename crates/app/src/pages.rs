@@ -1045,23 +1045,26 @@ fn rojo_plugin(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let (state, label) = match &rojo.state {
         RojoPluginState::Missing => {
             let state = "Connects Rojo by itself in places that sync with Rojo. Replaces Rojo's own plugin.";
-            (state.to_string(), Some("Install"))
+            (state.to_string(), "Install")
         }
-        RojoPluginState::Installed { rojo, current: true } => (format!("Rojo {rojo}, up to date."), Some("Reinstall")),
+        RojoPluginState::Installed { rojo, current: true } => (format!("Rojo {rojo}, up to date."), "Reinstall"),
         RojoPluginState::Installed { rojo, current: false } => {
-            (format!("Rojo {rojo}. This Hangar carries a newer module."), Some("Update"))
+            (format!("Rojo {rojo}. This Hangar carries a newer module."), "Update")
         }
         RojoPluginState::RojoManager => {
-            ("Rojo Manager's Rojo plugin is installed, so Hangar leaves Rojo to it.".to_string(), None)
+            ("Rojo Manager's Rojo plugin is installed, so Hangar leaves Rojo to it.".to_string(), "Replace")
         }
     };
-    let button = label.map(|label| match rojo.installing {
-        true => button("install-rojo", "Installing", Tone::Off, None).into_any_element(),
-        false => button("install-rojo", label, Tone::Secondary, None)
-            .on_click(cx.listener(|this, _, _, cx| this.install_rojo_plugin(cx)))
-            .into_any_element(),
-    });
-    let mut rows = vec![setting("Rojo plugin", Some(&state), div().children(button)).into_any_element()];
+    let button = match rojo.installing {
+        true => button("install-rojo", "Installing", Tone::Off, None),
+        false => button("install-rojo", label, Tone::Secondary, None).on_click(cx.listener(|this, _, window, cx| {
+            match this.bridge.rojo.state {
+                RojoPluginState::RojoManager => this.confirm(Confirm::ReplaceRojoManager, window, cx),
+                _ => this.install_rojo_plugin(false, cx),
+            }
+        })),
+    };
+    let mut rows = vec![setting("Rojo plugin", Some(&state), button).into_any_element()];
     rows.extend(install_note(&rojo.last));
     card(rows)
 }
