@@ -1,12 +1,16 @@
-//! Opt-in, anonymous telemetry for the host: usage events (Settings > Privacy > Share anonymous
-//! usage data) and crash reports (Send crash reports), sent to PostHog's EU cloud in batches over
-//! plain HTTP. Both are off until the user turns them on.
+//! Anonymous telemetry for the host, sent to PostHog's EU cloud in batches over plain HTTP:
+//! - the daily count (Settings > Privacy > Count active installs), on by default: one event a day
+//!   with no install ID (`DailyCount`). `count.json` holds only the first and last day counted.
+//! - usage events (Share anonymous usage data) and crash reports (Send crash reports), both off
+//!   until the user turns them on.
+//!
+//! Nothing at all is sent until the user answered the welcome screen (`Settings::welcomed`).
 //!
 //! What goes out is typed: `Usage` holds only enums, counts and flags, and a crash only its kind,
-//! process, version and scrubbed code locations (`scrub_path`, `scrub_message`). Every event
-//! carries a random install ID (`telemetry.json` in the data folder, made on first use, deleted
-//! when both switches go off) and asks PostHog for no person profile and no GeoIP. Every event
-//! sent is appended to `logs/telemetry.log`, which Settings > Privacy opens.
+//! process, version and scrubbed code locations (`scrub_path`, `scrub_message`). Both
+//! carry a random install ID (`telemetry.json` in the data folder, made on first use, deleted
+//! when both switches go off). Every event asks PostHog for no person profile and no GeoIP, and
+//! every one sent is appended to `logs/telemetry.log`, which Settings > Privacy opens.
 //!
 //! Events queue in memory and leave in one batch at most every `FLUSH_EVERY`, and on a clean exit
 //! (`flush`). The sending thread sleeps on a condvar while the queue is empty, so idle costs
@@ -156,9 +160,59 @@ impl Client {
     }
 }
 
+/// The daily count's event: enough to add up active and new installs, and nothing that links one
+/// day's event to another's.
+#[derive(Debug, PartialEq, Serialize)]
+struct DailyCount {
+    /// The install's first count ever.
+    new_install: bool,
+    first_this_week: bool,
+    first_this_month: bool,
+    age: Age,
+}
+
+/// How long ago the install was first counted.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Age {
+    FirstWeek,
+    FirstMonth,
+    Older,
+}
+
+/// What `count.json` holds: the first and last day counted, in UTC days since 1970.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Counted {
+    first: u64,
+    last: u64,
+}
+
+/// The count to send `today`, or None when today was counted.
+fn daily_count(counted: Option<Counted>, today: u64) -> Option<DailyCount> {
+    // Weeks start on Monday; day 0 was a Thursday.
+    let week = |day: u64| (day + 3) / 7;
+    let month = |day: u64| civil(day).0 * 12 + civil(day).1;
+    let last = counted.map(|c| c.last);
+    if last == Some(today) {
+        return None;
+    }
+    let age = match counted.map_or(0, |c| today.saturating_sub(c.first)) {
+        0..7 => Age::FirstWeek,
+        7..30 => Age::FirstMonth,
+        _ => Age::Older,
+    };
+    Some(DailyCount {
+        new_install: counted.is_none(),
+        first_this_week: last.is_none_or(|last| week(last) != week(today)),
+        first_this_month: last.is_none_or(|last| month(last) != month(today)),
+        age,
+    })
+}
+
 /// Which switch an event belongs to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    Count,
     Usage,
     Crash,
 }
@@ -181,12 +235,26 @@ struct Saved {
 }
 
 struct State {
+    count: bool,
     usage: bool,
     crashes: bool,
+    counted: Option<Counted>,
+    /// The day whose count is queued or being sent.
+    counting: Option<u64>,
     saved: Saved,
     queue: Vec<Queued>,
     /// Send what is queued now instead of waiting (the exit flush).
     stop: bool,
+}
+
+impl State {
+    fn allows(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Count => self.count,
+            Kind::Usage => self.usage,
+            Kind::Crash => self.crashes,
+        }
+    }
 }
 
 struct Telemetry {
@@ -210,12 +278,20 @@ fn target() -> Option<(String, String)> {
 /// Starts telemetry for the host with the saved settings. Call once, at start.
 pub fn init(data: PathBuf, settings: &Settings) {
     let Some((key, host)) = target() else { return };
-    let saved = fs::read(data.join("telemetry.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    let read = |name: &str| fs::read(data.join(name)).ok();
+    let saved = read("telemetry.json").and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    let counted = read("count.json").and_then(|bytes| serde_json::from_slice(&bytes).ok());
     // Started with crash reports on: crashes since the last run still go, unless no mark exists yet.
-    let state = State { usage: false, crashes: settings.crash_reports, saved, queue: Vec::new(), stop: false };
+    let state = State {
+        count: false,
+        usage: false,
+        crashes: settings.welcomed && settings.crash_reports,
+        counted,
+        counting: None,
+        saved,
+        queue: Vec::new(),
+        stop: false,
+    };
     let telemetry = Telemetry { state: Mutex::new(state), wake: Condvar::new(), key, host, data };
     if TELEMETRY.set(telemetry).is_err() {
         return;
@@ -225,25 +301,47 @@ pub fn init(data: PathBuf, settings: &Settings) {
 }
 
 /// Applies the Privacy switches: one turned off drops what it queued, crash reports turned on
-/// send only crashes from now on, and both off forget the install ID.
+/// send only crashes from now on, usage data and crash reports both off forget the install ID, and
+/// the daily count off forgets the days counted. Until the welcome screen is answered, all are off.
 pub fn set(settings: &Settings) {
     let Some(t) = TELEMETRY.get() else { return };
     let mut state = t.lock();
-    let crashes_on = settings.crash_reports && (!state.crashes || state.saved.crashes_after.is_none());
-    state.usage = settings.usage_data;
-    state.crashes = settings.crash_reports;
-    let (usage, crashes) = (state.usage, state.crashes);
-    state.queue.retain(|q| match q.kind {
-        Kind::Usage => usage,
-        Kind::Crash => crashes,
-    });
-    if !usage && !crashes {
+    let crashes = settings.welcomed && settings.crash_reports;
+    let crashes_on = crashes && (!state.crashes || state.saved.crashes_after.is_none());
+    state.count = settings.welcomed && !settings.count_off;
+    state.usage = settings.welcomed && settings.usage_data;
+    state.crashes = crashes;
+    let queue = std::mem::take(&mut state.queue);
+    state.queue = queue.into_iter().filter(|q| state.allows(q.kind)).collect();
+    if !state.count {
+        (state.counted, state.counting) = (None, None);
+        let _ = fs::remove_file(t.data.join("count.json"));
+    }
+    if !state.usage && !crashes {
         state.saved = Saved::default();
         let _ = fs::remove_file(t.data.join("telemetry.json"));
     } else if crashes_on {
         state.saved.crashes_after = Some(crate::log::Now::get().to_string());
         t.save(&mut state);
     }
+    drop(state);
+    count();
+}
+
+/// Queues today's count, unless it was already sent or the user turned it off. The updater calls
+/// this with its checks, so a host that runs for days is counted each day without its own timer.
+pub fn count() {
+    let Some(t) = TELEMETRY.get() else { return };
+    let mut state = t.lock();
+    if !state.count || state.counting.is_some() {
+        return;
+    }
+    let now = SystemTime::now();
+    let today = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() / 86_400;
+    let Some(count) = daily_count(state.counted, today) else { return };
+    state.counting = Some(today);
+    let event = count_event(&count, env!("CARGO_PKG_VERSION"), now);
+    t.push(&mut state, Kind::Count, event);
 }
 
 /// Queues a usage event, when the user shares usage data.
@@ -322,13 +420,16 @@ fn run() {
             continue;
         }
         let mut state = t.lock();
-        let (usage, crashes) = (state.usage, state.crashes);
         let mut again: Vec<Queued> = batch
             .into_iter()
             .map(|q| Queued { tries: q.tries + 1, ..q })
-            .filter(|q| q.tries < ATTEMPTS && if q.kind == Kind::Usage { usage } else { crashes })
+            .filter(|q| q.tries < ATTEMPTS && state.allows(q.kind))
             .collect();
         again.append(&mut state.queue);
+        if !again.iter().any(|q| q.kind == Kind::Count) {
+            // Given up for now: the next `count` tries again.
+            state.counting = None;
+        }
         state.queue = again;
     }
 }
@@ -340,7 +441,9 @@ impl Telemetry {
 
     fn push(&self, state: &mut State, kind: Kind, event: Value) {
         if state.queue.len() >= QUEUE_MAX {
-            state.queue.remove(0);
+            // The count is queued once a day; the oldest of the rest goes.
+            let oldest = state.queue.iter().position(|q| q.kind != Kind::Count).unwrap_or(0);
+            state.queue.remove(oldest);
         }
         state.queue.push(Queued { kind, event, tries: 0 });
         self.wake.notify_all();
@@ -363,6 +466,17 @@ impl Telemetry {
         }
     }
 
+    /// Remembers that the count being sent arrived, unless it was turned off meanwhile.
+    fn counted(&self) {
+        let mut state = self.lock();
+        let Some(day) = state.counting.take() else { return };
+        let counted = Counted { first: state.counted.map_or(day, |c| c.first), last: day };
+        state.counted = Some(counted);
+        if let Ok(bytes) = serde_json::to_vec(&counted) {
+            let _ = fs::write(self.data.join("count.json"), bytes);
+        }
+    }
+
     /// Posts one batch; true when PostHog took it. What was taken is written to telemetry.log.
     fn send(&self, batch: &[Queued]) -> bool {
         let events: Vec<&Value> = batch.iter().map(|q| &q.event).collect();
@@ -378,6 +492,9 @@ impl Telemetry {
             .is_ok_and(|response| response.status().is_success());
         if sent {
             record(&events);
+            if batch.iter().any(|q| q.kind == Kind::Count) {
+                self.counted();
+            }
         }
         sent
     }
@@ -418,6 +535,16 @@ fn usage_event(usage: &Usage, id: &str, version: &str, at: SystemTime) -> Value 
     let mut props = base(id, version);
     props.extend(fields);
     json!({ "event": name, "distinct_id": id, "timestamp": iso(at), "properties": props })
+}
+
+/// The daily count's event. PostHog wants an ID on every event, so each gets a random one that is
+/// never saved or used again.
+fn count_event(count: &DailyCount, version: &str, at: SystemTime) -> Value {
+    let id = new_id();
+    let Ok(Value::Object(fields)) = serde_json::to_value(count) else { unreachable!("DailyCount is a struct") };
+    let mut props = base(&id, version);
+    props.extend(fields);
+    json!({ "event": "daily_count", "distinct_id": id, "timestamp": iso(at), "properties": props })
 }
 
 /// What kind of crash the log recorded.
@@ -669,7 +796,13 @@ fn new_id() -> String {
 fn iso(at: SystemTime) -> String {
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     let (days, secs) = (since.as_secs() / 86_400, since.as_secs() % 86_400);
-    // Days to a civil date (Howard Hinnant's algorithm).
+    let (year, month, day) = civil(days);
+    let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
+    format!("{year}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{:03}Z", since.subsec_millis())
+}
+
+/// The (year, month, day) `days` after 1970-01-01 (Howard Hinnant's algorithm).
+fn civil(days: u64) -> (i64, i64, i64) {
     let z = days as i64 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -678,9 +811,7 @@ fn iso(at: SystemTime) -> String {
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
-    format!("{year}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{:03}Z", since.subsec_millis())
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
 }
 
 /// Windows' build number, for the app started event.
@@ -796,6 +927,35 @@ stack backtrace:
         assert_eq!(props["page"], "settings_privacy");
         let cloud = usage_event(&Usage::CloudAction { action: Action::Publish, env: Env::Test }, "id-1", "0.1.0", at);
         assert_eq!((&cloud["properties"]["action"], &cloud["properties"]["env"]), (&json!("publish"), &json!("test")));
+    }
+
+    #[test]
+    fn an_install_counts_once_a_day_week_and_month() {
+        let day = |y: i64, m: i64, d: i64| (0..40_000).find(|&n| civil(n) == (y, m, d)).unwrap();
+        let count = |first, last, today| daily_count(Some(Counted { first, last }), today);
+        let monday = day(2026, 11, 30);
+        let new = daily_count(None, monday).unwrap();
+        assert!(new.new_install && new.first_this_week && new.first_this_month && new.age == Age::FirstWeek);
+        assert_eq!(count(monday, monday, monday), None, "once a day");
+        // Tuesday is the same week, but December.
+        let tuesday = count(monday, monday, monday + 1).unwrap();
+        assert!(!tuesday.new_install && !tuesday.first_this_week && tuesday.first_this_month);
+        // Sunday to Monday is a new week in the same month.
+        let next = count(monday, day(2026, 12, 6), day(2026, 12, 7)).unwrap();
+        assert!(next.first_this_week && !next.first_this_month && next.age == Age::FirstMonth);
+        assert_eq!(count(monday, monday, monday + 30).unwrap().age, Age::Older);
+        // The same month a year later, and a clock set back, still count.
+        assert!(count(monday, monday, day(2027, 11, 30)).unwrap().first_this_month);
+        assert!(count(monday, monday + 100, monday).is_some());
+    }
+
+    #[test]
+    fn counts_carry_a_new_id_each_time() {
+        let count = daily_count(None, 20_000).unwrap();
+        let [a, b] = [(); 2].map(|()| count_event(&count, "0.1.0", UNIX_EPOCH));
+        assert_ne!(a["distinct_id"], b["distinct_id"]);
+        assert_eq!(a["properties"]["age"], "first_week");
+        assert_eq!(a["properties"]["$process_person_profile"], false);
     }
 
     #[test]

@@ -1147,6 +1147,40 @@ fn sent_row() -> Div {
     setting("See what's sent", Some(hint), button)
 }
 
+/// What Hangar may send, one switch each: in Settings > Privacy and on the welcome screen.
+pub fn sharing(view: &Hangar, cx: &mut Context<Hangar>) -> [AnyElement; 3] {
+    let s = &view.settings;
+    [
+        setting(
+            "Count active installs",
+            Some(
+                "Once a day: Hangar's version, roughly how old this install is, and whether it's the first count \
+                 this week or month. No ID.",
+            ),
+            toggle(view, "count-installs", !s.count_off, |s, on| s.count_off = !on, cx),
+        )
+        .into_any_element(),
+        setting(
+            "Share anonymous usage data",
+            Some(
+                "Which pages and features get used, the sync tool and agent app, and a random install ID. Never \
+                 your names, Roblox IDs, paths, code or keys.",
+            ),
+            toggle(view, "usage-data", s.usage_data, |s, on| s.usage_data = on, cx),
+        )
+        .into_any_element(),
+        setting(
+            "Send crash reports",
+            Some(
+                "Where in Hangar's code a crash happened, and the random install ID. A message that could hold \
+                 your paths, names or IDs is left out.",
+            ),
+            toggle(view, "crash-reports", s.crash_reports, |s, on| s.crash_reports = on, cx),
+        )
+        .into_any_element(),
+    ]
+}
+
 fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyElement {
     let s = &view.settings;
     // The top bar names the section, so each starts at its first group.
@@ -1250,27 +1284,8 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
             ]));
         }
         Section::Privacy => {
-            page = page.child(h2("Data").mt_0()).child(card([
-                setting(
-                    "Share anonymous usage data",
-                    Some(
-                        "Which pages and features get used, with counts and the sync tool or agent app involved. \
-                         Never names, IDs, paths, code or keys.",
-                    ),
-                    toggle(view, "usage-data", s.usage_data, |s, on| s.usage_data = on, cx),
-                )
-                .into_any_element(),
-                setting(
-                    "Send crash reports",
-                    Some(
-                        "Where in Hangar's code a crash happened. A message that could hold your paths, names or IDs \
-                         is left out.",
-                    ),
-                    toggle(view, "crash-reports", s.crash_reports, |s, on| s.crash_reports = on, cx),
-                )
-                .into_any_element(),
-                sent_row().into_any_element(),
-            ]));
+            let rows = sharing(view, cx).into_iter().chain([sent_row().into_any_element()]);
+            page = page.child(h2("Data").mt_0()).child(card(rows));
         }
         Section::About => {
             let data = hangar_core::data_dir().map_or("Unknown".to_string(), |dir| dir.display().to_string());

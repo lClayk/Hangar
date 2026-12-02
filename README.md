@@ -62,12 +62,13 @@ A release is tagged `vX.Y.Z` on GitHub and carries two assets: `Hangar-X.Y.Z-win
 
 The full policy is in [PRIVACY.md](PRIVACY.md) and on the site at `/privacy/`.
 
-Hangar sends nothing until you turn it on. Settings > Privacy has two switches, both off for a new install:
+Hangar sends nothing until you answer its welcome screen, which shows three switches. Settings > Privacy has the same three:
 
-- **Share anonymous usage data**: that Hangar started (version, Windows build, debug or release, beta updates on), which pages you open, and a few features: a place added or synced (and with which tool: Hangar, Rojo, Argon, custom or none), the Studio bridge installed or updated, an app update installed, an agent connected (Claude Code, Codex or other), an Open Cloud action an agent ran (which action, live or test), Studio changes reverted (how many), and projects imported from Rojo Manager (how many).
-- **Send crash reports**: for each crash `logs/hangar.log` records after you turn it on, once: panic or fault, host or window, the version, and where in Hangar's code it happened (`crates/...` source files and lines, function names). Paths outside Hangar's sources are dropped, and a panic message that could hold a path, an ID, a name or quoted text is withheld.
+- **Count active installs**, on by default: one `daily_count` event a day with the version, whether it is the install's first count ever, this week and this month, and its age (up to a week, up to a month, older). No install ID; each event has a random one that is never saved. `count.json` holds the first and last day counted.
+- **Share anonymous usage data**, off by default: that Hangar started (version, Windows build, debug or release, beta updates on), which pages you open, and a few features: a place added or synced (and with which tool: Hangar, Rojo, Argon, custom or none), the Studio bridge installed or updated, an app update installed, an agent connected (Claude Code, Codex or other), an Open Cloud action an agent ran (which action, live or test), Studio changes reverted (how many), and projects imported from Rojo Manager (how many).
+- **Send crash reports**, off by default: for each crash `logs/hangar.log` records after you turn it on, once: panic or fault, host or window, the version, and where in Hangar's code it happened (`crates/...` source files and lines, function names). Paths outside Hangar's sources are dropped, and a panic message that could hold a path, an ID, a name or quoted text is withheld.
 
-Never sent: game, place, experience or project names and IDs, file paths, user names, code, keys, Studio output or anything agents say. Each event carries a random install ID made when you first opt in (deleted when both switches are off) and asks PostHog (EU cloud) to keep no person profile, IP address or location. Events leave in one batch every few minutes and on quit; a switch turned off drops what it queued. Every event sent is also written to `logs/telemetry.log`, which See what's sent in Settings > Privacy opens.
+Never sent: game, place, experience or project names and IDs, file paths, user names, code, keys, Studio output or anything agents say. Usage events and crash reports carry a random install ID made when you first opt in to either (deleted when both are off). Every event asks PostHog (EU cloud) to keep no person profile, IP address or location. Events leave in one batch every few minutes and on quit; a switch turned off drops what it queued. Every event sent is also written to `logs/telemetry.log`, which See what's sent in Settings > Privacy opens.
 
 The website counts page views with PostHog too, cookieless, with no IP address kept and nothing else recorded.
 
@@ -77,8 +78,9 @@ Everything lives in `%LOCALAPPDATA%\Hangar`, or `HANGAR_DATA_DIR` when set:
 
 - `settings.json` - app settings.
 - `logs/hangar.log` - starts, exits and their reason, panics and crashes of the host and the window (rolled to `hangar.old.log` past 1 MB); `logs/hangar.live` marks a running host, so the next start can tell the last one did not exit cleanly. Settings > About > Logs opens the folder.
-- `logs/telemetry.log` - every usage event and crash report sent, with when (see Privacy).
-- `telemetry.json` - the random install ID telemetry uses, and which crashes were already sent. Only there while a Privacy switch is on.
+- `logs/telemetry.log` - every daily count, usage event and crash report sent, with when (see Privacy).
+- `telemetry.json` - the random install ID telemetry uses, and which crashes were already sent. Only there while usage data or crash reports are on.
+- `count.json` - the first and last day this install was counted. Only there while Count active installs is on.
 - `bridge.json` - the version of the installed Studio plugin.
 - `control.json` - the running app's control API (port, token, bridge port); `control-<port>.json` is a running `hangar-sync serve`'s.
 - `account.json` - keys (never their secrets) and workspaces: name, experiences, game folder, rules, places.

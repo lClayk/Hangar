@@ -476,9 +476,10 @@ function Footer() {
       </Container>
       <Container>
         <p id="privacy" className="mt-6 max-w-[46rem] text-[13.5px] leading-[1.6] text-faint">
-          Privacy: this site counts page views with PostHog, without cookies and without keeping your IP address. The
-          app sends nothing until you turn on anonymous usage data or crash reports in Settings &gt; Privacy, never
-          sends names, IDs, paths, code or keys, and writes everything it sends to a log you can open there.
+          Privacy: this site counts page views with PostHog, without cookies and without keeping your IP address. On
+          first launch the app asks what it may send: a daily install count without an ID (on by default), and anonymous
+          usage data and crash reports (off). It never sends names of your games, their IDs, paths, code or keys, and
+          everything it sends is in a log you can open.
         </p>
       </Container>
     </footer>

@@ -124,7 +124,10 @@ impl Updater {
                 let mut wait = FIRST;
                 loop {
                     match inbox.recv_timeout(wait) {
-                        Ok(Job::Check) | Err(mpsc::RecvTimeoutError::Timeout) => worker.check(changed),
+                        Ok(Job::Check) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                            crate::telemetry::count();
+                            worker.check(changed)
+                        }
                         Ok(Job::Install) => {
                             if worker.install(&app_dir, changed) {
                                 return restart();

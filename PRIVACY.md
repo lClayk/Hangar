@@ -4,8 +4,10 @@ Last updated: 2 December 2026
 
 This policy explains what personal data is processed when you use the Hangar desktop app ("the app") and the Hangar website ("the site"), for what purpose, and which rights you have. Hangar is built so that your work stays on your computer. In short:
 
-- The app sends no usage data or crash reports unless you turn them on in Settings > Privacy.
-- What it sends when you do is anonymous, and every event it sends is listed in a log on your computer.
+- The app sends nothing to us until you have answered its welcome screen, where you choose what it may send.
+- A daily count of active installs, without any ID, is on by default. You can turn it off there before anything is sent.
+- Usage data and crash reports are off unless you turn them on.
+- Every event the app sends is listed in a log on your computer.
 - The site counts page views without cookies and without storing your IP address.
 - Hangar has no user accounts. You never sign up or sign in to use it.
 
@@ -31,9 +33,11 @@ The app keeps its settings, your games and places, agent activity and its logs i
 
 The Studio bridge and Hangar's MCP server talk to Roblox Studio and to your coding agents only on your own computer (localhost).
 
-## 3. Optional usage data and crash reports
+## 3. What the app can send
 
-Both options are off by default and can be turned on separately in Settings > Privacy. Turning an option off stops sending at once and discards anything not yet sent.
+The welcome screen on first launch shows three options, and Settings > Privacy has the same three at any time. The daily count is on by default; usage data and crash reports are off. Nothing is sent before you have answered the welcome screen. Turning an option off stops sending at once and discards anything not yet sent.
+
+**Daily count.** At most once a day while the app runs, it sends one event so we can tell how many installs are active. It consists of: the app version, the time, whether this is the install's first count, its first this week and its first this month, and whether the install is up to a week, up to a month or more than a month old. It contains no install ID: our analytics provider requires an identifier on every event, so the app makes a new random one each time and never stores or reuses it. We cannot link one day's count to another's. To know when to count, the app keeps the first and the last day it was counted in `count.json` in its data folder; turning the option off deletes that file.
 
 **Usage data** consists of: the app version, the Windows build, whether beta updates are on, which pages of the app you open, and the type or count of certain actions. Examples: that a place was added and which sync tool it uses, that a coding agent connected and whether it was Claude Code, Codex or another client, which kind of Open Cloud action ran, and how many Studio changes were reverted.
 
@@ -41,15 +45,15 @@ Both options are off by default and can be turned on separately in Settings > Pr
 
 **Never sent:** the names of your games, places or experiences; place, universe, group or user IDs; file paths on your computer; your code, Studio output or anything you or an agent wrote; API keys or tokens; your name, email address or Roblox account.
 
-**Identifier.** When you first turn on an option, the app creates a random install ID and stores it in `telemetry.json` in its data folder. It is not derived from your device, your accounts or anything else about you, and it is deleted when you turn both options off. Events are processed without user profiles. Your IP address is discarded on receipt and is not used to determine your location.
+**Identifier.** When you first turn on usage data or crash reports, the app creates a random install ID and stores it in `telemetry.json` in its data folder. It is not derived from your device, your accounts or anything else about you, and it is deleted when you turn both off. The daily count does not use it. Events are processed without user profiles. Your IP address is discarded on receipt and is not used to determine your location.
 
 **Transparency.** Every event the app actually sends is recorded in `logs/telemetry.log` in the data folder. Settings > Privacy > See what's sent opens it.
 
-**Purpose and legal basis.** We use this data to learn which features are used and to find and fix crashes. The legal basis is your consent (Art. 6(1)(a) GDPR). You can withdraw it at any time in Settings > Privacy, with effect for the future.
+**Purpose and legal basis.** We use usage data to learn which features are used, and crash reports to find and fix crashes. The legal basis for both is your consent (Art. 6(1)(a) GDPR). You can withdraw it at any time in Settings > Privacy, with effect for the future. We use the daily count to know how many people use Hangar and which versions are in use. As far as personal data is processed for it, such as your IP address while the event is transmitted, the legal basis is our legitimate interest in these statistics (Art. 6(1)(f) GDPR). You can object at any time by turning the option off.
 
 **Recipient.** The data is processed on our behalf by PostHog (PostHog Inc., USA) under a data processing agreement (Art. 28 GDPR) and stored in PostHog's EU Cloud in Frankfurt, Germany. Where PostHog accesses data from outside the EU or EEA, the transfer is safeguarded by the EU Standard Contractual Clauses.
 
-**Retention.** Usage data and crash reports are deleted after 12 months at the latest.
+**Retention.** Daily counts, usage data and crash reports are deleted after 12 months at the latest.
 
 ## 4. Connections the app makes for its features
 
@@ -76,7 +80,7 @@ Hangar is a tool for developers and is not directed at children. If you are unde
 
 Under the GDPR you have the right to access your personal data (Art. 15), to have it corrected (Art. 16) or deleted (Art. 17), to restrict its processing (Art. 18), to receive it in a portable format (Art. 20), and to object to processing based on legitimate interests (Art. 21). Where processing is based on your consent, you can withdraw it at any time without affecting the lawfulness of processing before the withdrawal (Art. 7(3)).
 
-Because usage data and crash reports are anonymous, we cannot find the data that belongs to you unless you give us your install ID, which you can find in `telemetry.json` in the app's data folder while an option is on. Send requests to [contact@clayk.me](mailto:contact@clayk.me).
+Because usage data and crash reports are anonymous, we cannot find the data that belongs to you unless you give us your install ID, which you can find in `telemetry.json` in the app's data folder while usage data or crash reports are on. Daily counts carry no such ID, so we cannot find yours. Send requests to [contact@clayk.me](mailto:contact@clayk.me).
 
 You also have the right to lodge a complaint with a data protection supervisory authority, in particular in the EU member state where you live or work.
 

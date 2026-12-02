@@ -1,4 +1,4 @@
-//! The window: title bar with the account menu, the sidebar, and the main panel the pages draw in.
+//! The window: title bar with the games menu, the sidebar, and the main panel the pages draw in.
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
@@ -321,6 +321,9 @@ impl Hangar {
     /// Hangar's keys. They are seen before the focused input, since inputs keep Enter and the
     /// arrows to themselves; a key handled here goes no further.
     fn on_key(&mut self, keys: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings.welcomed {
+            return;
+        }
         let ctrl = keys.modifiers.control || keys.modifiers.platform;
         let palette = matches!(self.overlay, Some(Overlay::Palette(_)));
         // Shortcuts that act on the page, while nothing floats over it.
@@ -1123,6 +1126,9 @@ impl Hangar {
 
 impl Render for Hangar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.settings.welcomed {
+            return crate::welcome::render(self, window, cx);
+        }
         self.sync_skill_editor(window, cx);
         orb::begin_frame(window);
         self.width = window.viewport_size().width;

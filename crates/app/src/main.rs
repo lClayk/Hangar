@@ -36,6 +36,7 @@ mod ui;
 mod update_view;
 mod updates;
 mod view;
+mod welcome;
 mod window;
 
 fn main() {
