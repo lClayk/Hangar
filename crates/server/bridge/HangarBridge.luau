@@ -37,6 +37,11 @@
 -- goes back with the next poll too. Everything in an answer comes from Hangar's port and is
 -- validated before use.
 --
+-- With HangarRojo in the Rojo plugin (HangarRojo.luau), an answer's `rojo` names the Rojo server to
+-- connect Rojo to (bridge 13), passed on through attributes on a Folder in CoreGui; each poll reports
+-- where Rojo stands. Each poll also names another tool (Rojo, Argon) that lately wrote to this
+-- Studio, so Hangar can warn when two sync one place.
+--
 -- Hangar MCP's Studio tools (bridge 8) run in the child ModuleScript Tools: the `tool` action, in
 -- Edit mode or in a playtest's server.
 --
@@ -71,7 +76,7 @@ local Sync = require(script.Sync)
 local Tools = require(script.Tools)
 local Widget = require(script.Widget)
 
-local VERSION = 12
+local VERSION = 13
 -- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
@@ -214,9 +219,83 @@ end
 local playing: string? = nil
 local players = 0
 
+-- The Folder HangarRojo keeps in CoreGui, when the Rojo plugin has it.
+local ROJO_FOLDER = "HangarRojo"
+local function rojoFolder(): Instance?
+	return game:GetService("CoreGui"):FindFirstChild(ROJO_FOLDER)
+end
+
+-- Where Rojo stands, as HangarRojo says.
+local function rojoStatus(): any?
+	local folder = rojoFolder()
+	local state = folder and folder:GetAttribute("Status")
+	if not folder or type(state) ~= "string" then
+		return nil
+	end
+	return { state = state, port = folder:GetAttribute("At"), error = folder:GetAttribute("Error") }
+end
+
+-- Tell HangarRojo which server to connect Rojo to; nil for none, which ends a session it started.
+local function offerRojo(offer: any)
+	local folder = rojoFolder()
+	if not folder then
+		return
+	end
+	local valid = type(offer) == "table" and type(offer.port) == "number" and type(offer.id) == "string"
+	folder:SetAttribute("Port", if valid then offer.port else nil)
+	folder:SetAttribute("Accept", if valid then offer.accept == true else nil)
+	-- Last: HangarRojo acts when it changes.
+	folder:SetAttribute("Offer", if valid then offer.id else nil)
+end
+
+-- The other sync tool that last wrote to this Studio, and when, from the names Rojo and Argon give
+-- their steps in the undo history. Reported for OTHER_SYNC_SECONDS.
+local OTHER_SYNC_SECONDS = 600
+local OTHER_SYNCS = { ["^Rojo: Patch"] = "rojo", ["^Argon: "] = "argon" }
+local otherSync: string?, otherSyncAt = nil, 0
+local function noteStep(name: string?)
+	for pattern, tool in OTHER_SYNCS do
+		if name and string.find(name, pattern) then
+			otherSync, otherSyncAt = tool, os.clock()
+		end
+	end
+end
+
+-- Argon only sets waypoints, which fire nothing, so each poll looks at the newest undo step. What was
+-- there before, or comes back with an undo or redo, is not a write.
+local lastStep: string? = nil
+local function newestStep(): string?
+	local _, name = game:GetService("ChangeHistoryService"):GetCanUndo()
+	return if type(name) == "string" then name else nil
+end
+local function skipStep()
+	lastStep = newestStep()
+end
+local function forgetOther()
+	otherSync = nil
+	skipStep()
+end
+local function checkStep()
+	local step = newestStep()
+	if step ~= lastStep then
+		lastStep = step
+		noteStep(step)
+	end
+end
+
 -- What the poll reports in its `status` field (bridges before 4 called it `rojo`).
 local function status()
-	return { bridge = VERSION, playtest = playing, players = if playing then players else nil }
+	local edit = RunService:IsEdit()
+	if edit then
+		checkStep()
+	end
+	return {
+		bridge = VERSION,
+		playtest = playing,
+		players = if playing then players else nil,
+		rojo = if edit then rojoStatus() else nil,
+		otherSync = if os.clock() - otherSyncAt < OTHER_SYNC_SECONDS then otherSync else nil,
+	}
 end
 
 -- A value as JSON can carry it; an Instance as its full name, and anything else as its text.
@@ -776,6 +855,8 @@ local function poll(context: string, mine: number)
 			if matched then
 				-- A new map: revisions applied before it belong to an earlier tree.
 				hydrated, synced, diverged, syncProblem = counts, nil, found, nil
+				-- What another tool wrote before Hangar took over, such as in another sync mode.
+				forgetOther()
 			else
 				syncError = `Hydrate failed: {counts}`
 				syncProblem = syncError
@@ -797,6 +878,9 @@ local function poll(context: string, mine: number)
 			Sync.watch(sendChanges)
 		elseif edit and body and body.writeback == false then
 			Sync.unwatch()
+		end
+		if edit and body then
+			offerRojo(body.rojo)
 		end
 		if edit then
 			showAnswer(body, report.lockedBy)
@@ -1054,8 +1138,12 @@ local function startEdit()
 	table.insert(connections, Selection.SelectionChanged:Connect(markActive))
 	table.insert(connections, Selection.SelectionChanged:Connect(selectionChanged))
 	table.insert(connections, history.OnRecordingFinished:Connect(markActive))
+	table.insert(connections, history.OnRecordingFinished:Connect(noteStep))
 	table.insert(connections, history.OnUndo:Connect(markActive))
 	table.insert(connections, history.OnRedo:Connect(markActive))
+	skipStep()
+	table.insert(connections, history.OnUndo:Connect(skipStep))
+	table.insert(connections, history.OnRedo:Connect(skipStep))
 	task.spawn(poll, "edit", session)
 end
 
@@ -1072,6 +1160,7 @@ plugin.Unloading:Connect(function()
 	loaded = false
 	Sync.unwatch()
 	if RunService:IsEdit() then
+		pcall(offerRojo, nil)
 		pcall(releaseLock)
 	end
 	for _, connection in connections do
@@ -1330,6 +1419,7 @@ disconnect = function()
 	active, answer, lockedBy, choosing, syncProblem = false, nil, nil, false, nil
 	session += 1
 	Sync.unwatch()
+	offerRojo(nil)
 	pcall(releaseLock)
 	for _, connection in connections do
 		connection:Disconnect()

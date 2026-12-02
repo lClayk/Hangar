@@ -46,6 +46,27 @@ pub struct BridgeStatus {
     pub installing: bool,
     /// How the last install went: what it did, or why it failed.
     pub last: Option<Result<String, String>>,
+    #[serde(default)]
+    pub rojo: RojoPlugin,
+}
+
+/// The Rojo plugin Hangar connects by itself, as Settings shows it.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct RojoPlugin {
+    pub state: RojoPluginState,
+    pub installing: bool,
+    /// How the last install went: what it did, or why it failed.
+    pub last: Option<Result<String, String>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum RojoPluginState {
+    #[default]
+    Missing,
+    /// Built from Rojo `rojo`'s plugin, with the module this Hangar carries when `current`.
+    Installed { rojo: String, current: bool },
+    /// Rojo Manager's Rojo plugin is there instead; Hangar leaves it alone.
+    RojoManager,
 }
 
 impl BridgeStatus {

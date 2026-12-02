@@ -23,7 +23,7 @@ pub use settings::{
     Choice, Editor, ExpiryWarning, IdleClose, NewPlaces, Notify, Settings, SyncTool, Theme, Unanswered,
     custom_background, data_dir,
 };
-pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, Snapshot};
+pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, RojoPlugin, RojoPluginState, Snapshot};
 pub use store::Store;
 
 use std::collections::BTreeMap;
@@ -510,9 +510,9 @@ pub enum SyncState {
     /// Syncing or serving, with no Studio caught up: none is open, one is catching up, or (for a
     /// tool's server) Hangar cannot see its plugin.
     Serving,
-    /// Every Studio of the target has applied the latest change.
+    /// Every Studio of the target has applied the latest change, or its Rojo is connected.
     Connected,
-    /// A Studio cannot sync: its bridge is too old, or it failed to apply a change.
+    /// A Studio cannot sync: its bridge is too old, it failed to apply a change, or Rojo failed.
     Error,
 }
 
@@ -553,6 +553,10 @@ pub struct SyncStatus {
     /// bridge too old to report one.
     #[serde(default)]
     pub bridge: Option<u32>,
+    /// What the user should know or do, in a sentence: Rojo waits for an answer in Studio, or a
+    /// second tool writes to it.
+    #[serde(default)]
+    pub warning: Option<String>,
 }
 
 /// One Studio of a Hangar-synced place or lane.

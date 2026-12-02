@@ -536,6 +536,9 @@ pub struct TargetSync {
     /// Team Create: the user whose Studio syncs this place instead.
     #[serde(default)]
     pub locked_by: Option<String>,
+    /// What to know or do about its sync: Rojo waits for an answer in Studio, or two tools sync it.
+    #[serde(default)]
+    pub warning: Option<String>,
 }
 
 /// A PNG of the session's lane's Studio viewport: framed on the part or model at `instance` (its

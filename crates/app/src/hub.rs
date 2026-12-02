@@ -23,8 +23,9 @@ use hangar_control::{
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
-    EventKind, Finish, IdleClose, Keep, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds, Settings,
-    Snapshot, Store, Studio, SyncMode, SyncStatus, Unanswered, WorkspaceId, pick_key_for, skills,
+    EventKind, Finish, IdleClose, Keep, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds, RojoPlugin,
+    RojoPluginState, Settings, Snapshot, Store, Studio, SyncMode, SyncStatus, Unanswered, WorkspaceId, pick_key_for,
+    skills,
 };
 use hangar_places::{Engine, Event as EngineEvent, StudioState, TargetId, install, lanes};
 use serde::{Deserialize, Serialize};
@@ -313,7 +314,9 @@ impl Hub {
     pub fn refresh_bridge(&self) {
         let fresh = bridge_status(&self.data);
         let mut state = self.lock();
-        state.bridge = BridgeStatus { installing: state.bridge.installing, last: state.bridge.last.take(), ..fresh };
+        let before = std::mem::take(&mut state.bridge);
+        let rojo = RojoPlugin { state: fresh.rojo.state.clone(), ..before.rojo };
+        state.bridge = BridgeStatus { installing: before.installing, last: before.last, rojo, ..fresh };
     }
 
     /// Builds and installs the bridge plugin off this thread; Settings follows it in snapshots.
@@ -339,8 +342,30 @@ impl Hub {
             if result.is_ok() {
                 track(Usage::BridgeInstalled { update: state.bridge.installed });
             }
-            state.bridge = BridgeStatus { last: Some(result), ..fresh };
+            let rojo = std::mem::take(&mut state.bridge.rojo);
+            state.bridge = BridgeStatus { last: Some(result), rojo, ..fresh };
             drop(state);
+            (hub.changed)();
+        });
+    }
+
+    /// Downloads Rojo's plugin for the installed Rojo and installs it with HangarRojo, off this
+    /// thread; Settings follows it in snapshots.
+    fn install_rojo_plugin(&self) {
+        {
+            let rojo = &mut self.lock().bridge.rojo;
+            if rojo.installing {
+                return;
+            }
+            *rojo = RojoPlugin { installing: true, last: None, state: rojo.state.clone() };
+        }
+        (self.changed)();
+        let hub = self.me.upgrade();
+        std::thread::spawn(move || {
+            let Some(hub) = hub else { return };
+            let result = crate::rojo::install(&hub.data);
+            let state = bridge_status(&hub.data).rojo.state;
+            hub.lock().bridge.rojo = RojoPlugin { state, installing: false, last: Some(result) };
             (hub.changed)();
         });
     }
@@ -516,6 +541,7 @@ impl Hub {
             Command::Notice { message } => return self.notice(message.clone()),
             Command::ResetDemo => return self.reset(now),
             Command::InstallBridge => return self.install_bridge(),
+            Command::InstallRojoPlugin => return self.install_rojo_plugin(),
             Command::Settings(settings) => return self.set_settings(settings.clone()),
             Command::AddPlace { mode, .. } => track(Usage::PlaceAdded { sync: mode.into() }),
             Command::Sync { workspace, place, on } => {
@@ -1778,6 +1804,18 @@ fn bridge_status(data: &Path) -> BridgeStatus {
         bundled: install::BRIDGE_VERSION,
         installing: false,
         last: None,
+        rojo: RojoPlugin { state: rojo_plugin(&plugins, data), ..RojoPlugin::default() },
+    }
+}
+
+/// Which Rojo plugin is in Studio's Plugins folder: Hangar's, Rojo Manager's, or neither.
+fn rojo_plugin(plugins: &Path, data: &Path) -> RojoPluginState {
+    match install::installed_rojo(plugins, data) {
+        _ if install::has_rojo_manager(plugins) => RojoPluginState::RojoManager,
+        Some(built) => {
+            RojoPluginState::Installed { rojo: built.rojo, current: built.module == install::ROJO_MODULE_VERSION }
+        }
+        None => RojoPluginState::Missing,
     }
 }
 
@@ -1809,6 +1847,8 @@ fn target_sync(target: String, status: hangar_places::Status) -> TargetSync {
         diverged: status.sync.diverged,
         journal: status.sync.journal,
         locked_by: status.sync.locked_by,
+        // Hangar sync's problems are its Studios'.
+        warning: status.sync.problem.filter(|_| !hangar).or(status.sync.warning),
     }
 }
 

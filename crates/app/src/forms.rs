@@ -1383,6 +1383,10 @@ impl Hangar {
             (SyncMode::Hangar, None) => "Hangar's own two-way sync. No tool to install.".into(),
             (SyncMode::None, None) => "Studio opens the place without syncing files.".into(),
             (SyncMode::Custom { .. }, None) => "A command that serves the project.".into(),
+            (SyncMode::Rojo, None) => {
+                "Runs Rojo's server for this project. Settings > Agents has a Rojo plugin that connects by itself."
+                    .into()
+            }
             (mode, None) => format!("Runs {}'s server for this project.", mode.label()),
         };
         let ids = div()

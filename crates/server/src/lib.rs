@@ -44,12 +44,14 @@ mod engine;
 mod link;
 pub mod plugin;
 pub mod render;
+pub mod rojo;
 
 pub use attach::{Attach, context, luau_result};
-pub use bridge::{BRIDGE_PORT, Context, OutputBatch, Poll};
+pub use bridge::{BRIDGE_PORT, Context, OutputBatch, Poll, RojoLink, RojoState, SyncTool};
 pub use engine::{
     BATCH_BRIDGE, BRIDGE_TTL, CHOOSE_BRIDGE, Connection, Divergence, DivergenceKind, Event, Host, Keep, LogLine,
-    MAX_PLACE_NAME, OutputLine, OutputPage, PLAYTEST_BRIDGE, Playtest, Route, SYNC_BRIDGE, SYNC_TIMEOUT, Server,
-    Status, StudioWrite, TOOLS_BRIDGE, TargetId, WRITEBACK_BRIDGE, file_stem, place_file, project_file, short_hash,
+    MAX_PLACE_NAME, OutputLine, OutputPage, PLAYTEST_BRIDGE, Playtest, RojoOffer, Route, SYNC_BRIDGE, SYNC_TIMEOUT,
+    Server, Status, StudioWrite, TOOLS_BRIDGE, TargetId, WRITEBACK_BRIDGE, file_stem, place_file, project_file,
+    short_hash, two_syncs,
 };
 pub use hangar_core::{Level, StudioSync, data_dir};

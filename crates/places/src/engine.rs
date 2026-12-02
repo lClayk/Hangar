@@ -5,7 +5,8 @@
 //! event callback, never while a lock is held.
 //!
 //! Hangar mode syncs through the server. Rojo, Argon and Custom run that tool's server in a
-//! kill-on-close job; its own plugin connects, and Hangar's bridge still runs Luau and playtests.
+//! kill-on-close job; its own plugin connects (Rojo's by itself, with HangarRojo installed), and
+//! Hangar's bridge still runs Luau and playtests.
 //! None syncs nothing.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,9 +18,11 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use hangar_core::{OpenStudio, ScriptRef, StudioWrite, SyncMode, SyncState, SyncStatus};
+use hangar_server::rojo::ROJO_PLUGIN;
 use hangar_server::{
     BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Event, Host, Keep, LogLine, MAX_PLACE_NAME, OutputBatch, OutputPage,
-    Playtest, Poll, Route, SYNC_TIMEOUT, Server, TargetId, file_stem, project_file, short_hash,
+    Playtest, Poll, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server, SyncTool, TargetId, file_stem,
+    project_file, short_hash,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -282,6 +285,24 @@ fn serve_command(mode: &SyncMode, folder: &Path, project: &str, port: u16) -> Re
     }
 }
 
+/// What Rojo's state in a Studio means for the place whose Rojo server is on `port`: the problem, and
+/// the warning.
+fn rojo_notes(rojo: &RojoLink, port: Option<u16>) -> (Option<String>, Option<String>) {
+    let warning = match (rojo.state, rojo.port) {
+        (RojoState::Error, _) => {
+            let error = rojo.error.as_deref().unwrap_or("it did not say why");
+            return (Some(format!("Rojo stopped in Studio: {error}")), None);
+        }
+        (RojoState::Connected | RojoState::Connecting | RojoState::Confirming, Some(other)) if Some(other) != port => {
+            Some(format!("Rojo in Studio is connected to port {other} instead. Disconnect it there."))
+        }
+        (RojoState::Confirming, _) => Some("Rojo waits in Studio for you to accept its first sync.".into()),
+        (RojoState::NotConnected, _) => Some("Rojo is not connected in Studio.".into()),
+        (RojoState::Connected | RojoState::Connecting, _) => None,
+    };
+    (None, warning)
+}
+
 /// A Studio Hangar opened, kept in studios.json so a restart of Hangar can still close it.
 #[derive(Serialize, Deserialize)]
 struct SavedStudio {
@@ -536,14 +557,37 @@ impl Engine {
             (None, None) => StudioState::Closed,
         };
         let mut sync = synced.sync;
+        sync.port = target.server.as_ref().and(target.port);
         sync.state = match (&target.mode, &target.server) {
             (SyncMode::None, _) => SyncState::Off,
             (SyncMode::Hangar, _) => sync.state,
             (_, Some(server)) if server.phase == Phase::Starting => SyncState::Starting,
+            (SyncMode::Rojo, Some(_)) => {
+                if let Some(rojo) = &synced.rojo {
+                    (sync.problem, sync.warning) = rojo_notes(rojo, sync.port);
+                }
+                match synced.rojo {
+                    Some(RojoLink { state: RojoState::Connected, port, .. }) if port == sync.port => {
+                        SyncState::Connected
+                    }
+                    Some(RojoLink { state: RojoState::Error, .. }) => SyncState::Error,
+                    _ => SyncState::Serving,
+                }
+            }
             (_, Some(_)) => SyncState::Serving,
             (_, None) => SyncState::Off,
         };
-        sync.port = target.server.as_ref().and(target.port);
+        // The server warns for Hangar's mode itself.
+        let own = match target.mode {
+            SyncMode::Rojo => Some(SyncTool::Rojo),
+            SyncMode::Argon => Some(SyncTool::Argon),
+            _ => None,
+        };
+        if let Some(tool) =
+            synced.other_sync.filter(|tool| own.is_some_and(|own| own != *tool) && target.server.is_some())
+        {
+            sync.warning = Some(hangar_server::two_syncs(tool, target.mode.label()));
+        }
         Some(Status {
             folder: synced.folder,
             place: target.place.clone(),
@@ -743,7 +787,14 @@ impl Engine {
     pub fn open_studio(self: &Arc<Self>, id: &TargetId, hidden: bool) -> Result<Status, String> {
         self.serve(id)?;
         let reported = || self.server.edit_bridge(id).is_ok();
-        let caught_up = || !matches!(self.server.synced(id), Ok(false));
+        // Hangar sync's revision; in Rojo's mode, Rojo connected, failed, or waiting for the user.
+        let rojo = self.lock().target(id)?.mode == SyncMode::Rojo
+            && hangar_server::plugin::plugins_dir().is_some_and(|dir| dir.join(ROJO_PLUGIN).is_file());
+        let settled = |rojo: &RojoLink| !matches!(rojo.state, RojoState::NotConnected | RojoState::Connecting);
+        let caught_up = || match rojo {
+            true => self.server.status(id).is_none_or(|s| s.protected || s.rojo.as_ref().is_some_and(settled)),
+            false => !matches!(self.server.synced(id), Ok(false)),
+        };
         if self.studio_open(id) {
             self.set_hidden(id, hidden)?;
             // One that outlived a restart of Hangar reconnects within a few seconds of it.
@@ -1111,6 +1162,7 @@ impl Engine {
             let found = target.as_ref().and_then(|t| state.targets.get(t));
             let minutes = found.and_then(|t| t.idle_close);
             let opened = found.is_some_and(|t| t.opened.is_some_and(|o| o.pid.is_none() || o.pid == pid));
+            let rojo = found.filter(|_| poll.context == Context::Edit).and_then(|t| t.rojo_offer(opened));
             // A Studio running a command is in use, however long ago its last one came.
             let idle = minutes.filter(|minutes| {
                 poll.context == Context::Edit
@@ -1130,7 +1182,7 @@ impl Engine {
             };
             state.bridges.insert(bridge, record);
             let shown = (was_hidden != Some(hidden)).then(|| target.clone()).flatten();
-            (Route { target: target.clone(), pid, opened }, idle.zip(target), shown)
+            (Route { target: target.clone(), pid, opened, rojo }, idle.zip(target), shown)
         };
         if let Some(pid) = pid {
             self.watch_exit(pid);
@@ -1183,6 +1235,14 @@ impl Target {
     ) -> Target {
         Target { folder, project_file, place, mode, port: None, server: None, idle_close: None, opened }
     }
+
+    /// The Rojo server for a Studio's Rojo plugin to connect to, while it answers. In the Studio
+    /// Hangar `opened` on a place file built from the same files, Rojo need not ask first.
+    fn rojo_offer(&self, opened: bool) -> Option<RojoOffer> {
+        let server = self.server.as_ref().filter(|s| self.mode == SyncMode::Rojo && s.phase == Phase::Listening)?;
+        let accept = opened && matches!(self.place, StudioPlace::Local { .. });
+        Some(RojoOffer { id: format!("{}-{}", server.child.id(), server.id), port: self.port?, accept })
+    }
 }
 
 #[cfg(test)]
@@ -1205,6 +1265,18 @@ mod tests {
         assert_eq!(stem, "My_Game_lane_1");
         assert!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(file, local_file("My Game/lane 1", Path::new(r"C:\Games\Other")));
+    }
+
+    #[test]
+    fn rojos_state_says_what_the_user_should_do() {
+        let notes = |state, port, error: Option<&str>| {
+            rojo_notes(&RojoLink { state, port, error: error.map(String::from) }, Some(34900))
+        };
+        assert_eq!(notes(RojoState::Connected, Some(34900), None), (None, None));
+        assert_eq!(notes(RojoState::Connecting, Some(34900), None), (None, None));
+        assert!(notes(RojoState::Connected, Some(34872), None).1.unwrap().contains("port 34872 instead"));
+        assert!(notes(RojoState::Confirming, Some(34900), None).1.unwrap().contains("accept its first sync"));
+        assert!(notes(RojoState::Error, None, Some("no server")).0.unwrap().ends_with("no server"));
     }
 
     fn poll(place_id: u64, place_name: Option<&str>) -> Poll {

@@ -20,7 +20,9 @@ use hangar_sync::{Change, FileAction, FileError, ImportRoot, Patch, Tree, Watche
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::bridge::{self, BridgePort, Changes, Context, Diverged, Level, OutputBatch, Poll, Reported, Selection};
+use crate::bridge::{
+    self, BridgePort, Changes, Context, Diverged, Level, OutputBatch, Poll, Reported, RojoLink, Selection, SyncTool,
+};
 use crate::link::Link;
 
 /// Log lines kept per target, and shown in its status.
@@ -131,6 +133,10 @@ pub struct Status {
     pub playtest_sync: bool,
     /// The bridge of its Edit-mode Studio that syncs (not locked out in Team Create), if one reports.
     pub edit_bridge: Option<u64>,
+    /// Where Rojo stands in that Studio, when its plugin has HangarRojo.
+    pub rojo: Option<RojoLink>,
+    /// Another tool that lately wrote to that Studio.
+    pub other_sync: Option<SyncTool>,
 }
 
 /// One line of a target's sync log, numbered within the target.
@@ -195,6 +201,19 @@ pub struct Route {
     /// The host opened this Studio on the place file `build_for_studio` made, so a new bridge here
     /// starts at that file's revision instead of matching the tree.
     pub opened: bool,
+    /// The host's Rojo server to connect this Studio's Rojo to.
+    pub rojo: Option<RojoOffer>,
+}
+
+/// A Rojo server a Studio's Rojo plugin connects to, when it has HangarRojo. Never sent to a
+/// protected target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RojoOffer {
+    /// Names one run of the server, so a restarted one is connected to again.
+    pub id: String,
+    pub port: u16,
+    /// Accept the first sync without asking in Studio: the place was built from the same files.
+    pub accept: bool,
 }
 
 /// What embeds the server: the Hangar app, or hangar-sync serve. Its methods are called outside the
@@ -342,6 +361,8 @@ struct Bridge {
     locked_by: Option<String>,
     /// What is selected in its Studio, as last reported.
     selection: Vec<Selected>,
+    /// The Rojo server the host wants its Rojo connected to.
+    rojo: Option<RojoOffer>,
 }
 
 impl Bridge {
@@ -459,6 +480,7 @@ impl State {
         let shown = target.logs.len().saturating_sub(LOG_SHOWN);
         let reported = edits.first().or(all.first()).map(|(_, b)| &b.status);
         let diverged = edits.iter().flat_map(|(_, b)| b.diverged.iter().cloned()).collect();
+        let other_sync = edits.iter().find_map(|(_, b)| b.status.other_sync);
         let one_way = hangar && target.writeback && edits.iter().any(|(_, b)| b.syncs() && !b.writes());
         Some(Status {
             folder: target.folder.clone(),
@@ -476,6 +498,7 @@ impl State {
                 selection,
                 studios,
                 bridge: edits.first().map(|(_, b)| b.status.bridge.unwrap_or(0)),
+                warning: other_sync.filter(|_| hangar).map(|tool| two_syncs(tool, "Hangar")),
             },
             playtest: match reported.and_then(|r| r.playtest.as_deref()) {
                 Some("play") => Some(Playtest::Play),
@@ -491,6 +514,8 @@ impl State {
             protected: target.protected,
             playtest_sync: target.playtest_sync,
             edit_bridge: edits.first().map(|(bridge, _)| *bridge),
+            rojo: reported.and_then(|r| r.rojo.clone()),
+            other_sync,
         })
     }
 
@@ -507,6 +532,11 @@ impl State {
         };
         self.bridges.iter().filter_map(taking).collect()
     }
+}
+
+/// The warning when `tool` lately wrote to a Studio that `syncing` syncs.
+pub fn two_syncs(tool: SyncTool, syncing: &str) -> String {
+    format!("{tool:?} writes to this Studio too. Disconnect one of them, or {tool:?} and {syncing} undo each other.")
 }
 
 /// One Studio's Hangar sync, as the host and agents see it.
@@ -1117,8 +1147,8 @@ impl Server {
         Some(target.writeback && target.hangar.is_some() && b.locked_by.is_none() && !b.sync.choosing)
     }
 
-    /// What the widget shows of its connection, in every poll answer: the host, the target, its
-    /// revision and the one this Studio applied while it takes file changes, and the counts to
+    /// What every poll answer carries: the Rojo server to connect Rojo to, and what the widget shows
+    /// of its connection: the host, the target, its revision and the one this Studio applied while it takes file changes, and the counts to
     /// choose on while it chooses a side.
     fn connection_answer(&self, bridge: u64) -> Map<String, Value> {
         let mut answer = Map::new();
@@ -1129,6 +1159,9 @@ impl Server {
             let Some((id, target)) = b.target.as_ref().and_then(|id| Some((id.clone(), state.targets.get(id)?))) else {
                 return answer;
             };
+            if let Some(rojo) = b.rojo.as_ref().filter(|_| b.context == Context::Edit && !target.protected) {
+                answer.insert("rojo".into(), json!(rojo));
+            }
             let takes = target.hangar.is_some() && b.takes_sync(target);
             let revision = takes.then_some((target.revision, b.sync.at));
             let count = |kind: DivergenceKind| b.diverged.iter().filter(|d| d.kind == kind).count();
@@ -1738,7 +1771,7 @@ impl Server {
 
     /// A bridge's poll: record what it says, then answer at once with a sync it lacks, or hold it
     /// until its next command or sync (BRIDGE_HOLD at most). Answers {"command", "sync"|"hydrate",
-    /// "owned", "writeback", "host", "project", "revision", "applied", "pending"}.
+    /// "owned", "writeback", "rojo", "host", "project", "revision", "applied", "pending"}.
     pub(crate) fn poll_bridge(self: &Arc<Self>, id: u64, mut poll: Poll, connection: Option<Connection>) -> Value {
         let mut result = poll.result.take().map(|result| {
             let outcome = match result.ok {
@@ -1852,6 +1885,7 @@ impl Server {
                 place: (poll.place_id, poll.game_id.unwrap_or(0), place_name.unwrap_or_default()),
                 locked_by,
                 selection,
+                rojo: route.rojo,
             };
             let before = state.bridges.get(&id);
             if before.map(Bridge::shown) != Some(bridge.shown()) {

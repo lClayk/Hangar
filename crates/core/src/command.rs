@@ -158,6 +158,8 @@ pub enum Command {
     /// Builds and installs Hangar's Studio bridge plugin. The host only; how it went comes back in
     /// snapshots.
     InstallBridge,
+    /// Download Rojo's plugin, add HangarRojo, and install it, so Rojo connects by itself.
+    InstallRojoPlugin,
 }
 
 /// What `Command::apply` changed, so the host saves exactly that.
@@ -298,7 +300,8 @@ impl Command {
             | Command::Studio { .. }
             | Command::Settings(_)
             | Command::ResetDemo
-            | Command::InstallBridge => Applied::Nothing,
+            | Command::InstallBridge
+            | Command::InstallRojoPlugin => Applied::Nothing,
         }
     }
 }

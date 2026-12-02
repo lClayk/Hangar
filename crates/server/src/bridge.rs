@@ -126,8 +126,9 @@ pub(crate) struct Changes {
     pub changes: Vec<Value>,
 }
 
-/// What a bridge says of itself: its version, and the playtest its Studio runs.
+/// What a bridge says of itself: its version, the playtest its Studio runs, and other sync tools there.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Reported {
     #[serde(default)]
     pub bridge: Option<u32>,
@@ -136,6 +137,41 @@ pub struct Reported {
     pub playtest: Option<String>,
     #[serde(default)]
     pub players: Option<u64>,
+    /// Where Rojo stands in its Studio, when its plugin has HangarRojo (bridge 13).
+    #[serde(default)]
+    pub rojo: Option<RojoLink>,
+    /// Another tool that wrote to its Studio in the last minutes (bridge 13).
+    #[serde(default)]
+    pub other_sync: Option<SyncTool>,
+}
+
+/// A sync tool the bridge recognizes by its steps in Studio's undo history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncTool {
+    Rojo,
+    Argon,
+}
+
+/// Where Rojo stands in a Studio, as HangarRojo says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RojoLink {
+    pub state: RojoState,
+    /// The server its session is with.
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RojoState {
+    NotConnected,
+    Connecting,
+    /// Waiting for the user to accept its first sync.
+    Confirming,
+    Connected,
+    Error,
 }
 
 /// A hydrate's outcome, in subtrees: Hangar's nodes it matched and lacks, and Studio-only children

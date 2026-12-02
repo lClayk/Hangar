@@ -203,5 +203,6 @@ fn target_sync(target: String, status: Status) -> TargetSync {
         diverged: status.sync.diverged,
         journal: status.sync.journal,
         locked_by: status.sync.locked_by,
+        warning: status.sync.warning,
     }
 }

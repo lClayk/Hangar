@@ -392,6 +392,28 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   `HangarId`s again; an unrecorded write there keeps the redo. It holds only what it wrote, so a
   place nobody connected is never touched.
 
+## Bridge 13: Rojo by itself, two tools on one Studio
+
+- Rojo mode: a poll answer's `rojo` (`{"id", "port", "accept"}`) names the Rojo server the Edit-mode
+  Studio's Rojo should connect to, while it answers. `id` names one run of it, so a restarted server
+  is connected to again; a protected place is never offered one. `accept` (a Studio Hangar opened on
+  a place file it built) accepts Rojo's first sync; in any other Studio Rojo asks the user.
+- Rojo follows it only with `HangarRojo.rbxm`: the official `Rojo.rbxm` of the installed Rojo's
+  version, downloaded on the user's machine, with `bridge/HangarRojo.luau` added and three calls put
+  in `Plugin.App` (`hangar_server::rojo`; nothing is written when the plugin is laid out otherwise).
+  It replaces `rojo plugin install`'s copy, and is refused while Rojo Manager's Rojo plugin is there.
+- The module makes no requests. It and the bridge talk through attributes on a `HangarRojo` Folder in
+  CoreGui: the bridge writes `Port`, `Accept`, then `Offer`; the module writes `Status`, `At`, `Error`
+  and `Version`. Each offer is followed once, so a user who disconnects Rojo stays disconnected, and
+  a session the user started elsewhere is left alone. Without an offer, a session of ours ends.
+- The poll's `status.rojo` (`{"state", "port", "error"}`) says where Rojo stands: the place reads
+  Connected, or says what to do (accept the first sync, disconnect it from another server).
+  `open_studio` waits for Rojo to connect, ask or fail.
+- The poll's `status.otherSync` (`rojo`, `argon`) names a tool that wrote to the Studio in the last 10
+  minutes, from the names of its undo steps: Rojo's recordings ("Rojo: Patch ...") and Argon's
+  waypoints ("Argon: ...", which fire no event, so each poll reads the newest step's name). A hydrate
+  clears it. Hangar warns when that tool is not the place's own; None warns about nothing.
+
 ## Attach
 
 Whichever process owns a bridge port, the Hangar app or `hangar-sync serve`, answers the control API

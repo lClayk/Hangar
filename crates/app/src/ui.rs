@@ -418,7 +418,11 @@ pub fn sync_label(sync: &SyncStatus, mode: &SyncMode) -> String {
             Some(port) => format!("{} on port {port}", mode.label()),
             None => format!("{} running", mode.label()),
         },
-        (SyncState::Connected, _) => format!("Synced, revision {}", sync.revision),
+        (SyncState::Connected, SyncMode::Hangar) => format!("Synced, revision {}", sync.revision),
+        (SyncState::Connected, _) => match sync.port {
+            Some(port) => format!("{} connected on port {port}", mode.label()),
+            None => format!("{} connected", mode.label()),
+        },
         (SyncState::Error, _) => "Studio cannot sync".into(),
     }
 }

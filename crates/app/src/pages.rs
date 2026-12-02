@@ -5,7 +5,9 @@ use std::time::SystemTime;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Action, Choice, Editor, Env, Key, Rule, Settings, Skill, ago, pick_key, pick_key_for, skills};
+use hangar_core::{
+    Action, Choice, Editor, Env, Key, RojoPluginState, Rule, Settings, Skill, ago, pick_key, pick_key_for, skills,
+};
 
 use crate::agent::prop_row;
 use crate::appearance;
@@ -1021,15 +1023,46 @@ pub fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         true => button,
         false => button.on_click(cx.listener(|this, _, _, cx| this.install_bridge(cx))),
     };
-    let note = |glyph: &'static str, color: u32, text: String| {
-        card_row().child(icon(glyph, 14., color)).child(muted(text).text_size(TEXT_SM)).into_any_element()
-    };
     let mut rows = vec![setting("Studio plugin", Some(&state), button).into_any_element()];
-    match &b.last {
-        Some(Ok(done)) => rows.push(note("status-check", c().green, done.clone())),
-        Some(Err(error)) => rows.push(note("status-x", c().red, error.clone())),
-        None => {}
-    }
+    rows.extend(install_note(&b.last));
+    card(rows)
+}
+
+/// How a plugin's last install went, as a row under it.
+fn install_note(last: &Option<Result<String, String>>) -> Option<AnyElement> {
+    let (glyph, color, text) = match last.as_ref()? {
+        Ok(done) => ("status-check", c().green, done),
+        Err(error) => ("status-x", c().red, error),
+    };
+    let text = muted(text.clone()).text_size(TEXT_SM);
+    Some(card_row().child(icon(glyph, 14., color)).child(text).into_any_element())
+}
+
+/// The Rojo plugin card: Rojo's own plugin with Hangar's module, which connects Rojo in places whose
+/// sync mode is Rojo.
+fn rojo_plugin(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
+    let rojo = &view.bridge.rojo;
+    let (state, label) = match &rojo.state {
+        RojoPluginState::Missing => {
+            let state = "Connects Rojo by itself in places that sync with Rojo. Replaces Rojo's own plugin.";
+            (state.to_string(), Some("Install"))
+        }
+        RojoPluginState::Installed { rojo, current: true } => (format!("Rojo {rojo}, up to date."), Some("Reinstall")),
+        RojoPluginState::Installed { rojo, current: false } => {
+            (format!("Rojo {rojo}. This Hangar carries a newer module."), Some("Update"))
+        }
+        RojoPluginState::RojoManager => {
+            ("Rojo Manager's Rojo plugin is installed, so Hangar leaves Rojo to it.".to_string(), None)
+        }
+    };
+    let button = label.map(|label| match rojo.installing {
+        true => button("install-rojo", "Installing", Tone::Off, None).into_any_element(),
+        false => button("install-rojo", label, Tone::Secondary, None)
+            .on_click(cx.listener(|this, _, _, cx| this.install_rojo_plugin(cx)))
+            .into_any_element(),
+    });
+    let mut rows = vec![setting("Rojo plugin", Some(&state), div().children(button)).into_any_element()];
+    rows.extend(install_note(&rojo.last));
     card(rows)
 }
 
@@ -1199,7 +1232,8 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 .child(h2("Connect an agent").mt_0())
                 .child(connect(view, cx))
                 .child(h2("Studio bridge"))
-                .child(bridge(view, cx))
+                .child(bridge(view, cx).mb(px(8.)))
+                .child(rojo_plugin(view, cx))
                 .child(h2("Studio"))
                 .child(card([
                     setting(

@@ -741,8 +741,6 @@ impl Hangar {
         }
     }
 
-    /// Shows, hides or closes the Studio of lane `lane` of `place` in this workspace. The host's
-    /// engine does it, and the change comes back in a snapshot.
     /// Installs or updates the bridge plugin; Settings and Places follow it in snapshots.
     pub fn install_bridge(&mut self, cx: &mut Context<Self>) {
         self.bridge.installing = true;
@@ -751,6 +749,16 @@ impl Hangar {
         cx.notify();
     }
 
+    /// Installs or updates the Rojo plugin Hangar connects by itself; Settings follows it in snapshots.
+    pub fn install_rojo_plugin(&mut self, cx: &mut Context<Self>) {
+        self.bridge.rojo.installing = true;
+        self.bridge.rojo.last = None;
+        self.run(Command::InstallRojoPlugin);
+        cx.notify();
+    }
+
+    /// Shows, hides or closes the Studio of lane `lane` of `place` in this workspace. The host's
+    /// engine does it, and the change comes back in a snapshot.
     pub fn set_studio(&mut self, place: String, lane: u8, studio: Studio, cx: &mut Context<Self>) {
         self.run(Command::Studio { workspace: self.workspace_id(), place, lane, studio });
         cx.notify();

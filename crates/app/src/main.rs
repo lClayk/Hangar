@@ -27,6 +27,7 @@ mod overview;
 mod pages;
 mod places;
 mod platform;
+mod rojo;
 mod setup;
 mod sources;
 mod startup;

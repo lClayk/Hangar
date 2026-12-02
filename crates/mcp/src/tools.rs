@@ -554,6 +554,7 @@ fn sync_status(cwd: &Path, targets: &[TargetSync], studios: &[OpenStudio]) -> St
             let _ = write!(head, ", {flag}");
         }
         lines.push(head);
+        lines.extend(t.warning.iter().map(|warning| format!("  {warning}")));
         if hangar && behind {
             for studio in &t.studios {
                 lines.push(match (&studio.problem, studio.applied) {
@@ -689,6 +690,7 @@ mod tests {
             diverged: Vec::new(),
             journal: Some(PathBuf::from("/data/journal/Lobby-1a2b3c4d")),
             locked_by: None,
+            warning: None,
         }
     }
 

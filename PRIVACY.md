@@ -60,6 +60,7 @@ The last step of the setup on first launch shows three options, and Settings > P
 These connections go directly from your computer to the service named. We do not receive the data.
 
 - **Update checks.** When the app starts and every six hours after that, it asks GitHub for the latest Hangar release, and it downloads an update only when you choose to install it. Like any request over the internet, this transmits your IP address and technical connection data to GitHub. The legal basis is our legitimate interest in providing secure, current software (Art. 6(1)(f) GDPR). GitHub, Inc. (USA) is certified under the EU-U.S. Data Privacy Framework.
+- **Rojo's plugin.** When you install the Rojo plugin in the settings, the app downloads Rojo's official plugin from GitHub. This transmits your IP address to GitHub.
 - **Skills from GitHub.** When you import a skill from GitHub or the app checks a linked skill for updates (at most once an hour per skill), it contacts GitHub. For private repositories it uses your GitHub CLI sign-in, whose token stays on your computer and is sent only to GitHub.
 - **Roblox Open Cloud.** When you or a coding agent you connected starts an Open Cloud action, the app sends the request with your API key directly to Roblox. Roblox processes it under its own privacy policy.
 - **Coding agents.** Hangar sends nothing to AI providers. Coding agents you connect, such as Claude Code or Codex, run under your own accounts with those providers, and what they send is governed by the providers' terms.

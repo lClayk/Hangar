@@ -7,6 +7,7 @@ use crate::bridge::{Extra, Hydrated, ReportedLine};
 struct TestHost {
     places: Mutex<Vec<(u64, Option<String>, TargetId)>>,
     events: Mutex<Vec<Event>>,
+    rojo: Mutex<Option<RojoOffer>>,
 }
 
 impl TestHost {
@@ -26,7 +27,7 @@ impl Host for Arc<TestHost> {
     }
     fn route(&self, _: u64, poll: &Poll, _: Option<Connection>) -> Route {
         let target = self.find(poll.place_id, poll.place_name.as_deref());
-        Route { target, pid: None, opened: poll.place_id == 0 }
+        Route { target, opened: poll.place_id == 0, rojo: self.rojo.lock().unwrap().clone(), ..Route::default() }
     }
     fn route_output(&self, batch: &OutputBatch, _: Option<Connection>) -> Option<TargetId> {
         self.find(batch.place_id, batch.place_name.as_deref())
@@ -437,6 +438,30 @@ fn in_team_create_a_studio_locked_out_does_not_sync() {
     server.report_bridge(1, bridge6(0, Some(FILE), Context::Edit), None);
     assert_eq!(server.status(&lane).unwrap().sync.locked_by, None);
     assert_eq!(server.status(&lane).unwrap().sync.studios.len(), 1);
+}
+
+#[test]
+fn rojo_is_offered_to_edit_studios_but_never_a_protected_one() {
+    let (_dir, server, host, lane) = hangar_lane();
+    *host.rojo.lock().unwrap() = Some(RojoOffer { id: "1-1".into(), port: 34900, accept: true });
+    server.report_bridge(1, poll(0, Some(FILE), Context::Edit), None);
+    server.report_bridge(2, poll(0, Some(FILE), Context::Server), None);
+    assert_eq!(server.connection_answer(1)["rojo"], json!({ "id": "1-1", "port": 34900, "accept": true }));
+    assert!(!server.connection_answer(2).contains_key("rojo"), "a playtest is never synced by Rojo");
+    server.lock().target(&lane).unwrap().protected = true;
+    assert!(!server.connection_answer(1).contains_key("rojo"));
+}
+
+#[test]
+fn a_second_tool_writing_to_a_hangar_synced_studio_warns_until_it_stops() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    let warning = |status: Value| {
+        let poll = json!({ "placeId": 0, "placeName": FILE, "status": status });
+        server.report_bridge(1, serde_json::from_value(poll).unwrap(), None);
+        server.status(&lane).unwrap().sync.warning
+    };
+    assert!(warning(json!({ "bridge": 13, "otherSync": "argon" })).unwrap().starts_with("Argon writes to this Studio"));
+    assert_eq!(warning(json!({ "bridge": 13 })), None);
 }
 
 #[test]
