@@ -143,7 +143,8 @@ pub struct Alerts {
     pub waiting: Vec<Waiting>,
     /// Agents that ended their session done or failed, as (agent, failed, text).
     pub finished: Vec<(AgentId, bool, String)>,
-    /// Keys within the expiry warning, as (key id, text).
+    /// Keys within the expiry warning, as (warning id, text). A key that has expired is a warning of
+    /// its own, so it notifies once more.
     pub expiring: Vec<(String, String)>,
 }
 
@@ -380,7 +381,9 @@ impl Hub {
             .iter()
             .filter_map(|key| {
                 let text = match key.days_left(now)? {
-                    _ if key.expired(now) => format!("Key {} has expired", key.name),
+                    _ if key.expired(now) => {
+                        return Some((format!("{} expired", key.id), format!("Key {} has expired", key.name)));
+                    }
                     days if days >= warn => return None,
                     0 => format!("Key {} expires today", key.name),
                     1 => format!("Key {} expires tomorrow", key.name),

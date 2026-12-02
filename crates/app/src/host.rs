@@ -112,7 +112,8 @@ struct Host {
     unclean: Option<Unclean>,
     /// Approvals already seen, so each notifies once.
     seen: HashSet<(AgentId, usize)>,
-    /// Agents already seen done or failed, and keys already seen expiring, so each notifies once.
+    /// Agents already seen done or failed, and the key warnings already given (kept in warned.json, so
+    /// a restart doesn't repeat them), so each notifies once.
     finished: HashSet<AgentId>,
     expiring: HashSet<String>,
     /// The workspace of the last notification, which its click opens on.
@@ -221,7 +222,13 @@ impl Host {
         }
         self.seen = alerts.waiting.iter().map(|w| (w.agent, w.event)).collect();
         self.finished = alerts.finished.into_iter().map(|(agent, ..)| agent).collect();
-        self.expiring = alerts.expiring.into_iter().map(|(key, _)| key).collect();
+        let expiring: HashSet<String> = alerts.expiring.into_iter().map(|(warning, _)| warning).collect();
+        if expiring != self.expiring {
+            if let (Some(file), Ok(json)) = (warned_file(), serde_json::to_vec(&expiring)) {
+                let _ = std::fs::write(file, json);
+            }
+            self.expiring = expiring;
+        }
     }
 
     /// Focus the window, starting its process when it is not open.
@@ -430,7 +437,7 @@ pub fn run() {
         .ok();
     tray::forward_events();
     let tray = Tray::build().inspect_err(|error| eprintln!("Could not show the tray icon: {error}")).ok();
-    // What was already waiting or finished notified before; expiring keys notify once at startup.
+    // What was already waiting or finished notified before, and so did the key warnings in warned.json.
     let alerts = hub.alerts(SystemTime::now());
     // GitHub calls use the GitHub CLI's sign-in now (`gh`); a token older versions saved goes.
     let _ = secrets::delete_old_github_token();
@@ -446,7 +453,10 @@ pub fn run() {
         unclean,
         seen: alerts.waiting.iter().map(|w| (w.agent, w.event)).collect(),
         finished: alerts.finished.into_iter().map(|(agent, ..)| agent).collect(),
-        expiring: HashSet::new(),
+        expiring: warned_file()
+            .and_then(|file| std::fs::read(file).ok())
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .unwrap_or_default(),
         notified: None,
     };
     HOST.with(|slot| *slot.borrow_mut() = Some(host));
@@ -455,4 +465,9 @@ pub fn run() {
     }
     post(Msg::Changed);
     platform::run();
+}
+
+/// Where the key warnings already given are kept.
+fn warned_file() -> Option<std::path::PathBuf> {
+    hangar_core::data_dir().map(|dir| dir.join("warned.json"))
 }

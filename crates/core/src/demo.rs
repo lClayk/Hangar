@@ -79,7 +79,7 @@ pub fn account(now: SystemTime, folders: &Path) -> Account {
                 scope("universe-datastores.objects", &["read", "update"]),
                 scope("universe-places", &["write"]),
             ],
-            expires: Some(days(now, 12)),
+            expires: Some(days(now, 120)),
             last_used: Some(mins(now, 11)),
         },
         Key {

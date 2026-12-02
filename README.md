@@ -80,6 +80,7 @@ Everything lives in `%LOCALAPPDATA%\Hangar`, or `HANGAR_DATA_DIR` when set:
 - `logs/hangar.log` - starts, exits and their reason, panics and crashes of the host and the window (rolled to `hangar.old.log` past 1 MB); `logs/hangar.live` marks a running host, so the next start can tell the last one did not exit cleanly. Settings > About > Logs opens the folder.
 - `logs/telemetry.log` - every daily count, usage event and crash report sent, with when (see Privacy).
 - `telemetry.json` - the random install ID telemetry uses, and which crashes were already sent. Only there while usage data or crash reports are on.
+- `warned.json` - the key expiry warnings already shown, so each shows once.
 - `count.json` - the first and last day this install was counted. Only there while Count active installs is on.
 - `bridge.json` - the version of the installed Studio plugin.
 - `control.json` - the running app's control API (port, token, bridge port); `control-<port>.json` is a running `hangar-sync serve`'s.
