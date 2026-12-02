@@ -61,6 +61,8 @@ A release is tagged `vX.Y.Z` on GitHub and carries two assets: `Hangar-X.Y.Z-win
 
 ## Privacy
 
+The full policy is in [PRIVACY.md](PRIVACY.md) and on the site at `/privacy/`.
+
 Hangar sends nothing until you turn it on. Settings > Privacy has two switches, both off for a new install:
 
 - **Share anonymous usage data**: that Hangar started (version, Windows build, debug or release, beta updates on), which pages you open, and a few features: a place added or synced (and with which tool: Hangar, Rojo, Argon, custom or none), the Studio bridge installed or updated, an app update installed, an agent connected (Claude Code, Codex or other), an Open Cloud action an agent ran (which action, live or test), Studio changes reverted (how many), and projects imported from Rojo Manager (how many).

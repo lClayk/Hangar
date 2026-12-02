@@ -173,3 +173,56 @@
     transform: none;
   }
 }
+
+/* The privacy policy page: PRIVACY.md rendered as plain, readable prose. */
+.policy {
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--color-text);
+}
+.policy h1 {
+  font-size: 32px;
+  line-height: 1.15;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--color-title);
+}
+.policy h1 + p {
+  margin-top: 0.5rem;
+  color: var(--color-faint);
+  font-size: 13.5px;
+}
+.policy h2 {
+  margin-top: 2.5rem;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--color-title);
+}
+.policy p,
+.policy ul {
+  margin-top: 0.85rem;
+}
+.policy ul {
+  padding-left: 1.2rem;
+  list-style: disc;
+}
+.policy li + li {
+  margin-top: 0.4rem;
+}
+.policy li::marker {
+  color: var(--color-faint);
+}
+.policy strong {
+  color: var(--color-title);
+  font-weight: 600;
+}
+.policy code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  color: var(--color-nav);
+}
+.policy a {
+  text-decoration: underline;
+  text-decoration-color: var(--color-border-2);
+  text-underline-offset: 2px;
+}

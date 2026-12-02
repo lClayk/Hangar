@@ -472,7 +472,10 @@ function Footer() {
         <p id="privacy" className="mt-6 max-w-[46rem] text-[13.5px] leading-[1.6] text-faint">
           Privacy: this site counts page views with PostHog, without cookies and without keeping your IP address. The
           app sends nothing until you turn on anonymous usage data or crash reports in Settings &gt; Privacy, never
-          sends names, IDs, paths, code or keys, and writes everything it sends to a log you can open there.
+          sends names, IDs, paths, code or keys, and writes everything it sends to a log you can open there.{" "}
+          <a href="/privacy/" className="text-muted underline decoration-border-2 underline-offset-2 hover:text-text">
+            Privacy policy
+          </a>
         </p>
       </Container>
     </footer>
