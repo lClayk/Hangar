@@ -1,6 +1,6 @@
 # Hangar site
 
-The landing page. Vite, React, TypeScript and Tailwind; static output, no tracking.
+The landing page. Vite, React, TypeScript and Tailwind; static output. Cookieless page views through PostHog when `VITE_POSTHOG_KEY` is set (`.env.production`; dev sends nothing, see `src/analytics.ts`).
 
 ```
 bun install

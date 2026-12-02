@@ -468,6 +468,13 @@ function Footer() {
         <span>Open source under GPL-3.0</span>
         <span className="sm:ml-auto">Not affiliated with Roblox Corporation.</span>
       </Container>
+      <Container>
+        <p id="privacy" className="mt-6 max-w-[46rem] text-[13.5px] leading-[1.6] text-faint">
+          Privacy: this site counts page views with PostHog, without cookies and without keeping your IP address. The
+          app sends nothing until you turn on anonymous usage data or crash reports in Settings &gt; Privacy, never
+          sends names, IDs, paths, code or keys, and writes everything it sends to a log you can open there.
+        </p>
+      </Container>
     </footer>
   );
 }
