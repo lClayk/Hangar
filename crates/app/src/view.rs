@@ -249,7 +249,7 @@ impl Hangar {
                 this.flush_skill();
             }
         });
-        theme::apply(&settings, cx);
+        theme::apply(&settings, theme::picture(&settings), cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let this = cx.weak_entity();
@@ -851,13 +851,34 @@ impl Hangar {
         let look = (self.settings.theme, self.settings.background.clone());
         change(&mut self.settings);
         if (self.settings.theme, self.settings.background.clone()) != look {
-            theme::apply(&self.settings, cx);
+            self.apply_theme(cx);
         }
         if let Err(error) = self.settings.save() {
             eprintln!("Could not save settings: {error}");
         }
         self.run(Command::Settings(self.settings.clone()));
         cx.notify();
+    }
+
+    /// Switches to the settings' theme. A picture decodes off the window's thread first, and is dropped
+    /// when another theme was picked meanwhile.
+    pub fn apply_theme(&mut self, cx: &mut Context<Self>) {
+        let settings = self.settings.clone();
+        if matches!(look(settings.theme), Look::Solid(_) | Look::Gradient(_)) {
+            return theme::apply(&settings, None, cx);
+        }
+        cx.spawn(async move |this, cx| {
+            let wanted = settings.clone();
+            let picture = cx.background_spawn(async move { theme::picture(&wanted) }).await;
+            this.update(cx, |this, cx| {
+                if (this.settings.theme, &this.settings.background) == (settings.theme, &settings.background) {
+                    theme::apply(&settings, picture, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {

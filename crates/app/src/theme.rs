@@ -12,7 +12,7 @@ use gpui_kit::component::{Theme as ComponentTheme, ThemeMode};
 use gpui_kit::{App, Hsla, Pixels, Rgba, px, rgba};
 use hangar_core::{Settings, Theme};
 
-use crate::backdrop::{self, Backdrop};
+use crate::backdrop::{self, Backdrop, Picture};
 
 pub struct Palette {
     /// The window, under the sidebar.
@@ -380,15 +380,26 @@ fn derive(theme: Theme, colors: &[u32]) -> (&'static Palette, u32) {
     (palette, veil)
 }
 
-/// Switches to the settings' theme: its palette, its backdrop (decoding a picture here, once), and
-/// the component colors (title bar, window controls, scrollbars). A picture that can't be read
-/// falls back to Obsidian. The caller redraws.
-pub fn apply(settings: &Settings, cx: &mut App) {
+/// Decodes the picture the settings' theme draws, for `apply`; None for other themes, or when it
+/// can't be read. Runs on any thread.
+pub fn picture(settings: &Settings) -> Option<Picture> {
+    match look(settings.theme) {
+        Look::Image(name, _) => backdrop::builtin(name),
+        Look::Custom => backdrop::custom(settings.background.as_deref()?),
+        Look::Solid(_) | Look::Gradient(_) => None,
+    }
+}
+
+/// Switches to the settings' theme: its palette, its backdrop (a picture theme's comes from
+/// `picture`), and the component colors (title bar, window controls, scrollbars). Without its
+/// picture it falls back to Obsidian. The caller redraws.
+pub fn apply(settings: &Settings, picture: Option<Picture>, cx: &mut App) {
     let theme = settings.theme;
-    let picture = |picture: Option<backdrop::Picture>, focus| match picture {
-        Some((image, colors)) => {
-            let (p, veil) = derive(theme, &colors);
-            (p, Some((Backdrop::Image(image, focus), veil)))
+    let pictured = |focus| match picture {
+        Some(picture) => {
+            backdrop::keep_thumb(&picture);
+            let (p, veil) = derive(theme, &picture.colors);
+            (p, Some((Backdrop::Image(picture.image, focus), veil)))
         }
         None => (&OBSIDIAN, None),
     };
@@ -398,8 +409,8 @@ pub fn apply(settings: &Settings, cx: &mut App) {
             let (p, veil) = derive(theme, &backdrop::gradient_colors(stops));
             (p, Some((Backdrop::Gradient(stops), veil)))
         }
-        Look::Image(name, focus) => picture(backdrop::builtin(name), focus),
-        Look::Custom => picture(settings.background.as_deref().and_then(backdrop::custom), (0.5, 0.5)),
+        Look::Image(_, focus) => pictured(focus),
+        Look::Custom => pictured((0.5, 0.5)),
     };
     let backdrop = shown.is_some();
     backdrop::show(shown);

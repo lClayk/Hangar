@@ -1,5 +1,5 @@
 //! What background themes draw behind the window: a gradient or a picture, under a veil that keeps
-//! the frame's text readable (`Tint::palette`). A picture decodes once, when its theme is applied,
+//! the frame's text readable (`Tint::palette`). A picture decodes once, when its theme is picked,
 //! and the window keeps that one texture until the theme changes. Nothing here animates, so a
 //! backdrop costs nothing at rest.
 
@@ -14,8 +14,14 @@ use image::{DynamicImage, Frame, ImageFormat, RgbaImage};
 
 use crate::theme::{blend, rgb};
 
-/// A decoded picture and an even sample of its colors, for its palette.
-pub type Picture = (Arc<RenderImage>, Vec<u32>);
+/// A decoded picture. Decoding takes a moment, so a theme switch does it off the window's thread.
+pub struct Picture {
+    pub image: Arc<RenderImage>,
+    /// An even sample of its colors, for its palette.
+    pub colors: Vec<u32>,
+    /// The custom picture's thumbnail, for the theme picker.
+    thumb: Option<Arc<RenderImage>>,
+}
 
 pub enum Backdrop {
     /// Five colors, top to bottom.
@@ -117,8 +123,15 @@ pub fn builtin(name: &str) -> Option<Picture> {
 /// Decodes the custom picture kept as `name` in the data folder, and makes its thumbnail.
 pub fn custom(name: &str) -> Option<Picture> {
     let image = image::open(hangar_core::custom_background(name)?).ok()?;
-    CUSTOM_THUMB.set(Some(render(image.thumbnail(256, 256).into_rgba8())));
-    Some(picture(image))
+    let thumb = Some(render(image.thumbnail(256, 256).into_rgba8()));
+    Some(Picture { thumb, ..picture(image) })
+}
+
+/// Keeps a decoded custom picture's thumbnail for `custom_thumb`; on the window's thread.
+pub fn keep_thumb(picture: &Picture) {
+    if picture.thumb.is_some() {
+        CUSTOM_THUMB.set(picture.thumb.clone());
+    }
 }
 
 /// The custom picture's thumbnail, decoding the picture the first time it is asked for.
@@ -166,7 +179,7 @@ fn picture(image: DynamicImage) -> Picture {
             (r as u32) << 16 | (g as u32) << 8 | b as u32
         })
         .collect();
-    (render(image), colors)
+    Picture { image: render(image), colors, thumb: None }
 }
 
 /// GPUI draws BGRA.

@@ -163,7 +163,7 @@ impl Hangar {
                 // Applied here, as the file name may be the one already saved.
                 self.settings.theme = Theme::Custom;
                 self.settings.background = Some(name);
-                apply(&self.settings, cx);
+                self.apply_theme(cx);
                 self.update_settings(|_| {}, cx);
             }
             Err(error) => self.toast(error, cx),
