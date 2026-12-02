@@ -11,8 +11,9 @@ This policy explains what personal data is processed when you use the Hangar des
 
 ## 1. Who is responsible
 
-The controller under the EU General Data Protection Regulation (GDPR) is:
+The controller under the EU General Data Protection Regulation (GDPR) is Leo Grigutsch (clayk).
 
+Contact:\
 Leo Grigutsch (clayk)\
 c/o Online-Impressum 6337\
 Europaring 90\
@@ -20,7 +21,9 @@ Europaring 90\
 Germany\
 Email: [contact@clayk.me](mailto:contact@clayk.me)
 
-This is a service address for mail and legal correspondence, not a home or office address, so please don't visit it in person. Letters must include the line "c/o Online-Impressum 6337" to arrive. See also the [Impressum](https://mein.online-impressum.de/clayk/).
+(This is a service address for mail and legal correspondence, not a home or office address.)
+
+See also the [Impressum](https://mein.online-impressum.de/clayk/).
 
 ## 2. Data that stays on your computer
 
