@@ -1272,21 +1272,6 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 sent_row().into_any_element(),
             ]));
         }
-        Section::Account => {
-            page = page
-                .child(h2("Profile").mt_0())
-                .child(card([
-                    setting("Name", None, muted("Alex Rivera")).into_any_element(),
-                    setting("Email", None, muted("alex@example.com")).into_any_element(),
-                    setting("Plan", None, muted("Free")).into_any_element(),
-                ]))
-                .child(
-                    div().mt(px(16.)).flex().child(
-                        button("sign-out", "Sign out", Tone::Secondary, Some("sign-out"))
-                            .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
-                    ),
-                );
-        }
         Section::About => {
             let data = hangar_core::data_dir().map_or("Unknown".to_string(), |dir| dir.display().to_string());
             let [version, beta, logs] = crate::update_view::settings_rows(view, cx);

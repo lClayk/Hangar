@@ -1,4 +1,4 @@
-//! Menus: the account menu, the agent menu (the agent page's More, and right-click on an agent),
+//! Menus: the games menu, the agent menu (the agent page's More, and right-click on an agent),
 //! Activity's agent filter, a place's menu, Settings' editor picker, and right-click menus anchored
 //! at the cursor. One is open at a time (`Hangar::menu`). Up and Down move its one highlight, which the
 //! pointer moves too; Enter picks, Escape or a click outside closes.
@@ -15,13 +15,13 @@ use hangar_core::{AgentId, Choice, Command, Editor, PlaceFlag, RulePreset, Studi
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
-use crate::view::{ACCOUNTS, Hangar, Page, Section, TITLE_BAR, TITLE_INSET, avatar, eid};
+use crate::view::{Hangar, Page, Section, TITLE_BAR, TITLE_INSET, avatar, eid};
 
 /// Which menu is open.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
     /// Under the game name in the title bar.
-    Account,
+    Games,
     /// What can be done with agent `index`: the agent page's More, or right-click on an agent row.
     Agent(usize),
     /// Activity's agent filter.
@@ -39,7 +39,7 @@ pub enum MenuKind {
 impl MenuKind {
     fn width(self) -> f32 {
         match self {
-            MenuKind::Account => 250.,
+            MenuKind::Games => 250.,
             MenuKind::Agent(_) | MenuKind::RulePresets => 210.,
             MenuKind::ActivityAgent => 230.,
             MenuKind::Key(_) | MenuKind::Place(_) | MenuKind::Editor => 190.,
@@ -63,9 +63,7 @@ pub enum MenuAction {
     Workspace(usize),
     NewGame,
     Settings,
-    Account,
     Help,
-    SignOut,
     Rename(usize),
     CopyGoal(usize),
     ToggleStudio(usize),
@@ -118,8 +116,6 @@ pub enum Row {
     Rule,
     /// A small muted heading over a group.
     Label(&'static str),
-    /// The account menu's name and email.
-    Profile,
 }
 
 fn item(lead: Lead, label: impl Into<SharedString>, action: MenuAction) -> Row {
@@ -157,12 +153,8 @@ impl Hangar {
     /// The rows of menu `kind`, as they are now.
     fn menu_rows(&self, kind: MenuKind) -> Vec<Row> {
         match kind {
-            MenuKind::Account => {
-                let mut rows = Vec::new();
-                if ACCOUNTS {
-                    rows.extend([Row::Profile, Row::Rule]);
-                }
-                rows.push(Row::Label("Games"));
+            MenuKind::Games => {
+                let mut rows = vec![Row::Label("Games")];
                 rows.extend(self.account.workspaces.iter().enumerate().map(|(index, workspace)| Row::Item {
                     lead: Lead::Avatar(workspace.name.clone()),
                     label: workspace.name.clone().into(),
@@ -184,14 +176,8 @@ impl Hangar {
                         badge: 0,
                         action: MenuAction::Settings,
                     },
+                    item(Lead::Icon("help"), "Help and feedback", MenuAction::Help),
                 ]);
-                if ACCOUNTS {
-                    rows.push(item(Lead::Icon("user"), "Account", MenuAction::Account));
-                }
-                rows.push(item(Lead::Icon("help"), "Help and feedback", MenuAction::Help));
-                if ACCOUNTS {
-                    rows.extend([Row::Rule, item(Lead::Icon("sign-out"), "Sign out", MenuAction::SignOut)]);
-                }
                 rows
             }
             MenuKind::Agent(agent) => {
@@ -353,9 +339,7 @@ impl Hangar {
             MenuAction::Workspace(index) => self.switch_workspace(index, cx),
             MenuAction::NewGame => self.open_workspace(None, window, cx),
             MenuAction::Settings => self.go(Page::Settings(Section::Appearance), cx),
-            MenuAction::Account => self.go(Page::Settings(Section::Account), cx),
             MenuAction::Help => cx.open_url("https://github.com/lClayk/Hangar/issues"),
-            MenuAction::SignOut => self.sign_out(cx),
             MenuAction::Rename(agent) => self.open_rename(agent, window, cx),
             MenuAction::CopyGoal(agent) => {
                 if let Some(a) = self.workspace().agents.get(agent) {
@@ -414,8 +398,8 @@ impl Hangar {
         Some(lane.folder.clone())
     }
 
-    /// Where the account menu opens: under the game name.
-    pub fn account_menu_at() -> Point<Pixels> {
+    /// Where the games menu opens: under the game name.
+    pub fn games_menu_at() -> Point<Pixels> {
         point(px(TITLE_INSET - 6.), px(TITLE_BAR))
     }
 
@@ -442,26 +426,6 @@ impl Hangar {
                         .px(px(8.))
                         .pt(px(6.))
                         .pb(px(4.)),
-                ),
-                Row::Profile => panel.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .px(px(8.))
-                        .pt(px(8.))
-                        .pb(px(6.))
-                        .child(avatar("Alex Rivera", 28.))
-                        .child(
-                            div()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(c().title))
-                                        .child("Alex Rivera"),
-                                )
-                                .child(meta("alex@example.com")),
-                        ),
                 ),
                 Row::Item { lead, label, keys, danger, checked, badge, action } => {
                     let at = index;

@@ -38,15 +38,11 @@ pub enum Page {
     Skill(usize),
     /// The game itself: its experiences and folder.
     Game,
-    /// The account's keys, shared by every workspace.
+    /// The keys, shared by every workspace.
     Keys,
     Settings(Section),
     Agent(usize),
 }
-
-/// Settings shows Privacy and Account, and the account menu the profile, Account and Sign out.
-/// Off hides them all; their settings are saved either way.
-pub const ACCOUNTS: bool = true;
 
 /// A part of Settings, each with its own page.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,25 +52,18 @@ pub enum Section {
     Places,
     Notifications,
     Privacy,
-    Account,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 6] = [
         Section::Appearance,
         Section::Agents,
         Section::Places,
         Section::Notifications,
         Section::Privacy,
-        Section::Account,
         Section::About,
     ];
-
-    /// The sections Settings lists (see `ACCOUNTS`).
-    pub fn shown() -> impl Iterator<Item = Section> {
-        Section::ALL.into_iter().filter(|s| ACCOUNTS || !matches!(s, Section::Privacy | Section::Account))
-    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -83,7 +72,6 @@ impl Section {
             Section::Places => "Places",
             Section::Notifications => "Notifications",
             Section::Privacy => "Privacy",
-            Section::Account => "Account",
             Section::About => "About",
         }
     }
@@ -95,7 +83,6 @@ impl Section {
             Section::Places => "cube",
             Section::Notifications => "bell",
             Section::Privacy => "lock",
-            Section::Account => "user",
             Section::About => "info",
         }
     }
@@ -173,8 +160,6 @@ pub struct Hangar {
     pub hookups: [crate::connect::Row; 2],
     /// The open skill's pending write to its file, a short while after the last edit.
     pub skill_write: Option<Task<()>>,
-    /// Signed out: the window shows only a way to sign back in.
-    signed_out: bool,
     /// The setup line the user just copied, so its button shows a check, and the copy's number,
     /// so the check fades in once.
     pub copied: Option<(&'static str, usize)>,
@@ -321,7 +306,6 @@ impl Hangar {
             checking: false,
             gh: None,
             hookups: Default::default(),
-            signed_out: false,
             copied: None,
             copy_seq: 0,
             rechecking: HashSet::new(),
@@ -340,7 +324,7 @@ impl Hangar {
         let ctrl = keys.modifiers.control || keys.modifiers.platform;
         let palette = matches!(self.overlay, Some(Overlay::Palette(_)));
         // Shortcuts that act on the page, while nothing floats over it.
-        let free = self.overlay.is_none() && !self.signed_out;
+        let free = self.overlay.is_none();
         let ctrl_shift = ctrl && keys.modifiers.shift;
         let menu = self.menu.is_some() && self.overlay.is_none();
         // Single keys, while nothing floats over the page and no field has the caret.
@@ -375,8 +359,8 @@ impl Hangar {
             }
             "up" if palette => self.palette_step(-1, cx),
             "down" if palette => self.palette_step(1, cx),
-            "k" if ctrl && !self.signed_out => self.open_palette(window, cx),
-            "," if ctrl && !self.signed_out => self.go(Page::Settings(Section::Appearance), cx),
+            "k" if ctrl => self.open_palette(window, cx),
+            "," if ctrl => self.go(Page::Settings(Section::Appearance), cx),
             "a" if free && ctrl_shift => self.decide_top(Decision::Allow, cx),
             "d" if free && ctrl_shift => self.decide_top(Decision::Deny, cx),
             "up" if free && keys.modifiers.alt => self.step_agent(-1, cx),
@@ -863,7 +847,7 @@ impl Hangar {
                 .child(
                     // Clicks here are the app's, not the title bar's window drag.
                     div()
-                        .id("account")
+                        .id("games")
                         .flex()
                         .items_center()
                         .gap(px(8.))
@@ -872,13 +856,11 @@ impl Hangar {
                         .ml(px(-6.))
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .when(self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Account), |d| {
-                            d.bg(rgb(c().nav_on))
-                        })
+                        .when(self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Games), |d| d.bg(rgb(c().nav_on)))
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_menu(MenuKind::Account, Hangar::account_menu_at(), Anchor::TopLeft, cx)
+                            this.open_menu(MenuKind::Games, Hangar::games_menu_at(), Anchor::TopLeft, cx)
                         }))
                         .child(
                             div()
@@ -940,7 +922,7 @@ impl Hangar {
                 .child(icon("arrow-left", 16., c().muted))
                 .child("Back to app"),
         );
-        for (index, section) in Section::shown().enumerate() {
+        for (index, section) in Section::ALL.into_iter().enumerate() {
             sidebar = sidebar.child(self.nav(
                 format!("nav-section-{index}"),
                 NavLead::Icon(section.icon()),
@@ -1137,19 +1119,10 @@ impl Hangar {
             hover_fill(row, c().lift, c().lift_press).into_any_element()
         }
     }
-
-    pub fn sign_out(&mut self, cx: &mut Context<Self>) {
-        self.signed_out = true;
-        self.menu = None;
-        cx.notify();
-    }
 }
 
 impl Render for Hangar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.signed_out {
-            return self.render_signed_out(window, cx).into_any_element();
-        }
         self.sync_skill_editor(window, cx);
         orb::begin_frame(window);
         self.width = window.viewport_size().width;
@@ -1196,44 +1169,7 @@ impl Render for Hangar {
     }
 }
 
-impl Hangar {
-    /// Signed out, the window holds only a way back in. Accounts (Clerk) replace this later.
-    fn render_signed_out(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("root")
-            .track_focus(&self.focus)
-            .relative()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(rgb(c().frame))
-            .font_family(FONT)
-            .text_size(TEXT_BASE)
-            .text_color(rgb(c().text))
-            .children(backdrop::layer(window))
-            .child(TitleBar::new().h(px(TITLE_BAR)))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(10.))
-                    .pb(px(TITLE_BAR))
-                    .child(h1("Hangar"))
-                    .child(muted("You're signed out."))
-                    .child(div().mt(px(8.)).child(button("sign-in", "Sign in", Tone::Primary, None).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.signed_out = false;
-                            cx.notify();
-                        }),
-                    ))),
-            )
-    }
-}
-
-/// A round gray letter mark for a person or game.
+/// A round gray letter mark for a game.
 pub fn avatar(name: &str, size: f32) -> Div {
     let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
     div()

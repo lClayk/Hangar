@@ -216,7 +216,7 @@ impl Hub {
 
     fn save(&self, state: &State) {
         if let Err(error) = self.store.save(&state.account) {
-            self.set_notice(format!("Could not save the account: {error}"));
+            self.set_notice(format!("Could not save your keys and games: {error}"));
         }
     }
 

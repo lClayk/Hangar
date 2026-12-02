@@ -7,7 +7,7 @@ This policy explains what personal data is processed when you use the Hangar des
 - The app sends no usage data or crash reports unless you turn them on in Settings > Privacy.
 - What it sends when you do is anonymous, and every event it sends is listed in a log on your computer.
 - The site counts page views without cookies and without storing your IP address.
-- Hangar has no user accounts yet. This policy will be updated before accounts launch.
+- Hangar has no user accounts. You never sign up or sign in to use it.
 
 ## 1. Who is responsible
 
@@ -86,7 +86,7 @@ Everything the app and the site send travels encrypted over HTTPS. API keys are 
 
 ## 9. Changes to this policy
 
-We will update this policy when Hangar changes how it handles data, for example before user accounts launch. The date at the top shows when it last changed, and the release notes of the app version that brings a change will mention it.
+We will update this policy when Hangar changes how it handles data. The date at the top shows when it last changed, and the release notes of the app version that brings a change will mention it.
 
 ## 10. Contact
 

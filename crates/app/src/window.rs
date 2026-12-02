@@ -41,7 +41,6 @@ icons![
     "gear",
     "user",
     "help",
-    "sign-out",
     "plus",
     "check",
     "dots",

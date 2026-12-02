@@ -399,8 +399,8 @@ pub fn run() {
     let account = match Hub::load(&store) {
         Ok(account) => account,
         Err(error) => {
-            log::line(&format!("could not load the account: {error}"));
-            return show_error(&format!("Could not load the account in {}:\n\n{error}", data.display()));
+            log::line(&format!("could not load the keys and games: {error}"));
+            return show_error(&format!("Could not load your keys and games in {}:\n\n{error}", data.display()));
         }
     };
     let settings = Settings::load();

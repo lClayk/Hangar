@@ -85,7 +85,6 @@ pub enum Screen {
     SettingsPlaces,
     SettingsNotifications,
     SettingsPrivacy,
-    SettingsAccount,
     SettingsAbout,
 }
 
@@ -108,7 +107,6 @@ impl From<Page> for Screen {
                 Section::Places => Screen::SettingsPlaces,
                 Section::Notifications => Screen::SettingsNotifications,
                 Section::Privacy => Screen::SettingsPrivacy,
-                Section::Account => Screen::SettingsAccount,
                 Section::About => Screen::SettingsAbout,
             },
         }

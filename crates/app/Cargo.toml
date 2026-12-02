@@ -1,6 +1,6 @@
 [package]
 name = "hangar"
-description = "Hangar: the tray host that owns the account, keys, places and agent sessions, and its native window"
+description = "Hangar: the tray host that owns the keys, games, places and agent sessions, and its native window"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
