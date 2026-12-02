@@ -466,16 +466,19 @@ function Footer() {
       <Container className="flex flex-col gap-4 text-[13.5px] text-faint sm:flex-row sm:items-center sm:gap-8">
         <Logo className="text-[15px]" />
         <span>Open source under GPL-3.0</span>
+        <a href="/privacy/" className="hover:text-text">
+          Privacy policy
+        </a>
+        <a href="https://mein.online-impressum.de/clayk/" className="hover:text-text">
+          Impressum
+        </a>
         <span className="sm:ml-auto">Not affiliated with Roblox Corporation.</span>
       </Container>
       <Container>
         <p id="privacy" className="mt-6 max-w-[46rem] text-[13.5px] leading-[1.6] text-faint">
           Privacy: this site counts page views with PostHog, without cookies and without keeping your IP address. The
           app sends nothing until you turn on anonymous usage data or crash reports in Settings &gt; Privacy, never
-          sends names, IDs, paths, code or keys, and writes everything it sends to a log you can open there.{" "}
-          <a href="/privacy/" className="text-muted underline decoration-border-2 underline-offset-2 hover:text-text">
-            Privacy policy
-          </a>
+          sends names, IDs, paths, code or keys, and writes everything it sends to a log you can open there.
         </p>
       </Container>
     </footer>

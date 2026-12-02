@@ -13,11 +13,14 @@ This policy explains what personal data is processed when you use the Hangar des
 
 The controller under the EU General Data Protection Regulation (GDPR) is:
 
-[Full name]\
-[Street and number]\
-[Postal code and city]\
+Leo Grigutsch (clayk)\
+c/o Online-Impressum 6337\
+Europaring 90\
+53757 Sankt Augustin\
 Germany\
-Email: [privacy contact email]
+Email: [contact@clayk.me](mailto:contact@clayk.me)
+
+See also the [Impressum](https://mein.online-impressum.de/clayk/).
 
 ## 2. Data that stays on your computer
 
@@ -70,9 +73,9 @@ Hangar is a tool for developers and is not directed at children. If you are unde
 
 Under the GDPR you have the right to access your personal data (Art. 15), to have it corrected (Art. 16) or deleted (Art. 17), to restrict its processing (Art. 18), to receive it in a portable format (Art. 20), and to object to processing based on legitimate interests (Art. 21). Where processing is based on your consent, you can withdraw it at any time without affecting the lawfulness of processing before the withdrawal (Art. 7(3)).
 
-Because usage data and crash reports are anonymous, we cannot find the data that belongs to you unless you give us your install ID, which you can find in `telemetry.json` in the app's data folder while an option is on. Send requests to [privacy contact email].
+Because usage data and crash reports are anonymous, we cannot find the data that belongs to you unless you give us your install ID, which you can find in `telemetry.json` in the app's data folder while an option is on. Send requests to [contact@clayk.me](mailto:contact@clayk.me).
 
-You also have the right to lodge a complaint with a data protection supervisory authority, in particular in the EU member state where you live or work. The authority responsible for us is [competent German state data protection authority].
+You also have the right to lodge a complaint with a data protection supervisory authority, in particular in the EU member state where you live or work.
 
 ## 8. Security
 
@@ -84,4 +87,4 @@ We will update this policy when Hangar changes how it handles data, for example 
 
 ## 10. Contact
 
-For questions about privacy, write to [privacy contact email].
+For questions about privacy, write to [contact@clayk.me](mailto:contact@clayk.me) or to the postal address in section 1.
