@@ -640,6 +640,8 @@ impl Hangar {
             self.run(self.settings.new_places.add(workspace, name, ids, folder, None));
         }
         let count = picked.len();
+        self.link
+            .send(&crate::ipc::ToHost::Track { event: crate::telemetry::Usage::RojoManagerImported { places: count } });
         self.toast(if count == 1 { "1 place imported".into() } else { format!("{count} places imported") }, cx);
         Ok(())
     }

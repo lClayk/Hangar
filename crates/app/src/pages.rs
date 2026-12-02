@@ -1130,6 +1130,23 @@ fn restart_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     setting("Restart Hangar", Some("Quits cleanly and starts again."), button)
 }
 
+/// Privacy's See what's sent: opens telemetry.log, where every event sent is written.
+fn sent_row() -> Div {
+    let log = crate::telemetry::log_file().filter(|log| log.is_file());
+    let (hint, button) = match log {
+        Some(log) => (
+            "Every event sent is written to telemetry.log.",
+            button("open-telemetry-log", "Open", Tone::Secondary, None)
+                .on_click(move |_, _, cx| cx.open_with_system(&log)),
+        ),
+        None => (
+            "Nothing sent yet. Every event sent is written to telemetry.log.",
+            button("open-telemetry-log", "Open", Tone::Off, None),
+        ),
+    };
+    setting("See what's sent", Some(hint), button)
+}
+
 fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyElement {
     let s = &view.settings;
     // The top bar names the section, so each starts at its first group.
@@ -1236,16 +1253,23 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
             page = page.child(h2("Data").mt_0()).child(card([
                 setting(
                     "Share anonymous usage data",
-                    Some("Which pages and features get used, to decide what to build. Never project names, code or keys."),
+                    Some(
+                        "Which pages and features get used, with counts and the sync tool or agent app involved. \
+                         Never names, IDs, paths, code or keys.",
+                    ),
                     toggle(view, "usage-data", s.usage_data, |s, on| s.usage_data = on, cx),
                 )
                 .into_any_element(),
                 setting(
                     "Send crash reports",
-                    Some("What Hangar was doing when it crashed."),
+                    Some(
+                        "Where in Hangar's code a crash happened. A message that could hold your paths, names or IDs \
+                         is left out.",
+                    ),
                     toggle(view, "crash-reports", s.crash_reports, |s, on| s.crash_reports = on, cx),
                 )
                 .into_any_element(),
+                sent_row().into_any_element(),
             ]));
         }
         Section::Account => {

@@ -42,7 +42,7 @@ Early. The first launch seeds a made-up demo account (About > Reset demo data br
 
 Agents connect with `HangarMCP.exe` (Settings > Agents adds it to Claude Code, in user scope, or Codex with their own CLIs, shows whether each has it and points at this Hangar, and copies the line to run elsewhere). A session belongs to the game whose folder holds the agent's working directory, so set the game's folder on its Game page first. Next:
 
-1. Accounts (Clerk) and opt-in analytics (PostHog).
+1. Accounts (Clerk).
 2. More settings.
 
 ## Building
@@ -59,12 +59,25 @@ Before pushing: `cargo fmt --all --check`, `cargo clippy --workspace --all-targe
 
 A release is tagged `vX.Y.Z` on GitHub and carries two assets: `Hangar-X.Y.Z-windows-x64.zip`, with `Hangar.exe`, `HangarMCP.exe` and `hangar-sync.exe` at its root (release builds), and `SHA256SUMS.txt` with the zip's SHA-256 (`<hex>  Hangar-X.Y.Z-windows-x64.zip`). Hangar checks the releases at start and every 6 hours; when a newer one is out, a button at the bottom of the sidebar opens its notes and Restart to update. Updating swaps the three exes in place (running ones are renamed aside, so agents' HangarMCP sessions keep running) and restarts the host. Settings > About has Check for updates and Beta updates, which also offers pre-releases. To test, point `HANGAR_UPDATE_FEED` at a local JSON file shaped like GitHub's releases list, its assets' `browser_download_url` being local paths.
 
+## Privacy
+
+Hangar sends nothing until you turn it on. Settings > Privacy has two switches, both off for a new install:
+
+- **Share anonymous usage data**: that Hangar started (version, Windows build, debug or release, beta updates on), which pages you open, and a few features: a place added or synced (and with which tool: Hangar, Rojo, Argon, custom or none), the Studio bridge installed or updated, an app update installed, an agent connected (Claude Code, Codex or other), an Open Cloud action an agent ran (which action, live or test), Studio changes reverted (how many), and projects imported from Rojo Manager (how many).
+- **Send crash reports**: for each crash `logs/hangar.log` records after you turn it on, once: panic or fault, host or window, the version, and where in Hangar's code it happened (`crates/...` source files and lines, function names). Paths outside Hangar's sources are dropped, and a panic message that could hold a path, an ID, a name or quoted text is withheld.
+
+Never sent: game, place, experience or project names and IDs, file paths, user names, code, keys, Studio output or anything agents say. Each event carries a random install ID made when you first opt in (deleted when both switches are off) and asks PostHog (EU cloud) to keep no person profile, IP address or location. Events leave in one batch every few minutes and on quit; a switch turned off drops what it queued. Every event sent is also written to `logs/telemetry.log`, which See what's sent in Settings > Privacy opens.
+
+The website counts page views with PostHog too, cookieless, with no IP address kept and nothing else recorded.
+
 ## Data
 
 Everything lives in `%LOCALAPPDATA%\Hangar`, or `HANGAR_DATA_DIR` when set:
 
 - `settings.json` - app settings.
 - `logs/hangar.log` - starts, exits and their reason, panics and crashes of the host and the window (rolled to `hangar.old.log` past 1 MB); `logs/hangar.live` marks a running host, so the next start can tell the last one did not exit cleanly. Settings > About > Logs opens the folder.
+- `logs/telemetry.log` - every usage event and crash report sent, with when (see Privacy).
+- `telemetry.json` - the random install ID telemetry uses, and which crashes were already sent. Only there while a Privacy switch is on.
 - `bridge.json` - the version of the installed Studio plugin.
 - `control.json` - the running app's control API (port, token, bridge port); `control-<port>.json` is a running `hangar-sync serve`'s.
 - `account.json` - keys (never their secrets) and workspaces: name, experiences, game folder, rules, places.

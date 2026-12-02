@@ -29,6 +29,7 @@ mod places;
 mod platform;
 mod sources;
 mod startup;
+mod telemetry;
 mod theme;
 mod tray;
 mod ui;

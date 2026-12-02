@@ -18,6 +18,7 @@ use hangar_core::{AgentId, Settings, Store, WorkspaceId};
 
 use crate::hub::Hub;
 use crate::ipc::{self, ToHost, ToWindow, Unclean};
+use crate::telemetry::{self, Usage};
 use crate::tray::{self, Tray};
 use crate::updates::{self, Updater};
 use crate::{instance, log, platform, startup};
@@ -140,6 +141,7 @@ impl Host {
                 Msg::WindowLost(id) => {
                     if self.window.as_ref().is_some_and(|(open, _)| *open == id) {
                         log::line("the window process ended without closing its window");
+                        telemetry::scan_crashes();
                         self.unclean = Some(Unclean::Window);
                     }
                     self.window_closed(id);
@@ -325,6 +327,7 @@ impl Host {
                             let _ = replies.send(ipc::line(&ToWindow::GithubFetched { id, result }));
                         });
                     }
+                    Ok(ToHost::Track { event }) => telemetry::track(event),
                     Ok(ToHost::CheckUpdates) => updater.check_now(),
                     Ok(ToHost::Restart) => post(Msg::Restart("Restart from Settings")),
                     Ok(ToHost::InstallUpdate) => updater.install_now(),
@@ -354,6 +357,7 @@ impl Host {
             server.close();
         }
         self.hub.shutdown();
+        telemetry::flush();
     }
 }
 
@@ -399,7 +403,10 @@ pub fn run() {
             return show_error(&format!("Could not load the account in {}:\n\n{error}", data.display()));
         }
     };
-    let hub = Hub::new(store, account, Settings::load(), data, || {
+    let settings = Settings::load();
+    let beta = settings.beta_updates;
+    telemetry::init(data.clone(), &settings);
+    let hub = Hub::new(store, account, settings, data, || {
         if !CHANGED.swap(true, Ordering::SeqCst) {
             post(Msg::Changed);
         }
@@ -412,6 +419,8 @@ pub fn run() {
     let unclean =
         log::begin_run(&format!("pid {}, parent {parent}, bridge port {port}, {build} build", std::process::id()))
             .map(|_| Unclean::Host);
+    telemetry::track(Usage::AppStarted { os_build: telemetry::os_build(), debug: cfg!(debug_assertions), beta });
+    telemetry::scan_crashes();
     if let Some(what) = startup::on_start(first_run) {
         log::line(what);
     }

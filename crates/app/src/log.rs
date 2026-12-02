@@ -12,7 +12,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-pub use platform::base;
+pub use platform::{Now, base};
 
 /// Past this size the host starts a new log, keeping one older file.
 const ROLL: u64 = 1024 * 1024;

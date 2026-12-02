@@ -30,6 +30,8 @@ use hangar_places::{Engine, Event as EngineEvent, StudioState, TargetId, install
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::telemetry::{Client, Usage, track};
+
 /// Output lines kept per agent for the window's Output panel.
 const OUTPUT_KEPT: usize = 500;
 /// The first bridge version that runs multiplayer playtests.
@@ -332,7 +334,12 @@ impl Hub {
                 None => Err("Studio has no plugins folder here".into()),
             };
             let fresh = bridge_status(&hub.data);
-            hub.lock().bridge = BridgeStatus { last: Some(result), ..fresh };
+            let mut state = hub.lock();
+            if result.is_ok() {
+                track(Usage::BridgeInstalled { update: state.bridge.installed });
+            }
+            state.bridge = BridgeStatus { last: Some(result), ..fresh };
+            drop(state);
             (hub.changed)();
         });
     }
@@ -469,6 +476,7 @@ impl Hub {
                 self.save_agent(&state, workspace, agent);
             }
         }
+        track(Usage::StudioChangesReverted { changes: ids.len() });
         // Two-way sync may have written the revert to files.
         self.refresh_diff(session);
         (self.changed)();
@@ -506,6 +514,7 @@ impl Hub {
             Command::ResetDemo => return self.reset(now),
             Command::InstallBridge => return self.install_bridge(),
             Command::Settings(settings) => return self.set_settings(settings.clone()),
+            Command::AddPlace { mode, .. } => track(Usage::PlaceAdded { sync: mode.into() }),
             Command::Sync { workspace, place, on } => {
                 let (hub, workspace, place, on) = (self.me.upgrade(), *workspace, *place, *on);
                 std::thread::spawn(move || hub.map(|hub| hub.sync(workspace, place, on)));
@@ -703,6 +712,7 @@ impl Hub {
         let minutes = idle_minutes(settings.idle_close);
         let lanes: Vec<TargetId> = {
             let mut state = self.lock();
+            crate::telemetry::set(&settings);
             state.settings = settings;
             state.sessions.values().filter_map(|s| Some(s.lane.as_ref()?.target.clone())).collect()
         };
@@ -722,6 +732,13 @@ impl Hub {
             }
             true => self.place_target(workspace, &name).and_then(|id| self.engine.serve(&id).map(drop)),
         };
+        if on && result.is_ok() {
+            let state = self.lock();
+            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
+            if let Some(place) = w.and_then(|w| w.places.get(place)) {
+                track(Usage::SyncStarted { sync: (&place.mode).into() });
+            }
+        }
         match result {
             Ok(()) => (self.changed)(),
             Err(error) => self.notice(error),
@@ -1169,6 +1186,9 @@ impl Hub {
             }
             None => Err("No key reaches the experience any more.".into()),
         };
+        if result.is_ok() {
+            track(Usage::CloudAction { action: call.action(), env });
+        }
         let mut state = self.lock();
         if result.is_ok()
             && let Some(((key, _), _, _)) = &found
@@ -1218,6 +1238,7 @@ impl Handler for Hub {
                 skills: w.skills.iter().map(summary).collect(),
                 host: HostKind::App,
             };
+            track(Usage::AgentConnected { client: Client::of(&call.client.name) });
             // The session shows at once, under its client's name until it names a task.
             let (client, title) = (client_label(&call.client), untitled(&call.client, &call.cwd));
             let agent = AgentId(session.0);

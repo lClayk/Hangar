@@ -411,6 +411,9 @@ impl Hangar {
         if !matches!(self.page, Page::Settings(_)) {
             self.back = self.page;
         }
+        if self.settings.usage_data && page != self.page {
+            self.link.send(&ToHost::Track { event: crate::telemetry::Usage::PageViewed { page: page.into() } });
+        }
         self.page = page;
         self.motion.clear();
         self.output_lines.clear();

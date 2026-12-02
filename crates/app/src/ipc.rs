@@ -75,6 +75,10 @@ pub enum ToHost {
     InstallUpdate,
     /// Quit cleanly and start again (Settings > About).
     Restart,
+    /// A usage event for telemetry; the host drops it unless the user shares usage data.
+    Track {
+        event: crate::telemetry::Usage,
+    },
     /// The window is closing: a show request from now on opens a new window instead of reaching
     /// this one while its process winds down.
     Closing,

@@ -190,6 +190,7 @@ impl Updater {
         match install(&release, app_dir, &progress) {
             Ok(()) => {
                 crate::log::line(&format!("installed {}; restarting", release.tag_name));
+                crate::telemetry::track(crate::telemetry::Usage::UpdateInstalled { beta: release.prerelease });
                 self.set(changed, |s| s.phase = Phase::Restarting);
                 true
             }
@@ -276,7 +277,7 @@ fn fetch() -> Result<Vec<Release>, String> {
     }
 }
 
-fn agent() -> ureq::Agent {
+pub fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .user_agent("Hangar")
         .http_status_as_error(false)
