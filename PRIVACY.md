@@ -20,7 +20,7 @@ Europaring 90\
 Germany\
 Email: [contact@clayk.me](mailto:contact@clayk.me)
 
-See also the [Impressum](https://mein.online-impressum.de/clayk/).
+This is a service address for mail and legal correspondence, not a home or office address, so please don't visit it in person. Letters must include the line "c/o Online-Impressum 6337" to arrive. See also the [Impressum](https://mein.online-impressum.de/clayk/).
 
 ## 2. Data that stays on your computer
 
