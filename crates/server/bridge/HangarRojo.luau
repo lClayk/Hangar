@@ -14,8 +14,9 @@
 local CoreGui = game:GetService("CoreGui")
 local RunService = game:GetService("RunService")
 
-local VERSION = 1
-local FOLDER = "HangarRojo"
+local VERSION = 2
+-- Rojo Manager's bridge shares the same Folder, so HangarBridge connects either.
+local FOLDER = "RojoLink"
 -- How long a session that is still starting is waited for before it is ended.
 local START_WAIT = 30
 local MAX_ERROR = 300
@@ -117,24 +118,6 @@ local function follow(app)
 	publish(app)
 end
 
--- Accept the first sync of our session where Hangar says so. Rojo asks a moment before it listens
--- for the answer, so it is given until Rojo moves on.
-local accepting = false
-local function accept(app)
-	if accepting then
-		return
-	end
-	accepting = true
-	while folder and folder:GetAttribute("Accept") == true and ours and ours == current do
-		if (app.state or {}).appStatus ~= "Confirming" then
-			break
-		end
-		app.confirmationBindable:Fire("Accept")
-		task.wait(0.2)
-	end
-	accepting = false
-end
-
 -- From the start of App:init.
 function Module.attach(app)
 	if not RunService:IsEdit() then
@@ -153,12 +136,7 @@ function Module.attach(app)
 	local setState = app.setState
 	app.setState = function(self, ...)
 		setState(self, ...)
-		task.defer(function()
-			publish(app)
-			if (app.state or {}).appStatus == "Confirming" then
-				accept(app)
-			end
-		end)
+		task.defer(publish, app)
 	end
 	shared:GetAttributeChangedSignal("Offer"):Connect(function()
 		follow(app)
@@ -173,9 +151,27 @@ end
 -- From App:startSession, just before a session starts.
 function Module.session(_app, serveSession)
 	current = serveSession
-	if ours == "starting" then
-		ours = serveSession
+	if ours ~= "starting" then
+		return
 	end
+	ours = serveSession
+	-- Rojo asks this before its first sync, even where it would not ask the user. A stopped session
+	-- whose requests are still open would go on to sync, so one withdrawn or ended aborts here.
+	local offer, ask = followed, serveSession.__userConfirmCallback
+	local accept = folder ~= nil and folder:GetAttribute("Accept") == true
+	local function wanted(): boolean
+		return folder ~= nil and folder:GetAttribute("Offer") == offer and current == serveSession and inSession()
+	end
+	serveSession:setConfirmCallback(function(...)
+		if not wanted() then
+			return "Abort"
+		elseif accept or not ask then
+			return "Accept"
+		end
+		local choice = ask(...)
+		-- Over while the prompt was up: the answer may be for a later session's.
+		return if wanted() then choice else "Abort"
+	end)
 end
 
 -- From App:willUnmount, when the plugin unloads.

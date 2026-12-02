@@ -398,12 +398,13 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   Studio's Rojo should connect to, while it answers. `id` names one run of it, so a restarted server
   is connected to again; a protected place is never offered one. `accept` (a Studio Hangar opened on
   a place file it built) accepts Rojo's first sync; in any other Studio Rojo asks the user.
-- Rojo follows it only with `HangarRojo.rbxm`: the official `Rojo.rbxm` of the installed Rojo's
-  version, downloaded on the user's machine, with `bridge/HangarRojo.luau` added and three calls put
+- Rojo follows it with Rojo Manager's bridge 16, or with `HangarRojo.rbxm`: the official `Rojo.rbxm`
+  of the installed Rojo's version, downloaded on the user's machine, with `bridge/HangarRojo.luau` added and three calls put
   in `Plugin.App` (`hangar_server::rojo`; nothing is written when the plugin is laid out otherwise).
   It replaces `rojo plugin install`'s copy, and is refused while Rojo Manager's Rojo plugin is there.
-- The module makes no requests. It and the bridge talk through attributes on a `HangarRojo` Folder in
-  CoreGui: the bridge writes `Port`, `Accept`, then `Offer`; the module writes `Status`, `At`, `Error`
+- The module makes no requests. It and the bridge talk through attributes on a `RojoLink` Folder in
+  CoreGui (bridge 14), the one Rojo Manager's bridge 16 shares too: the bridge writes `Port`,
+  `Accept`, then `Offer`; the module writes `Status`, `At`, `Error`
   and `Version`. Each offer is followed once, so a user who disconnects Rojo stays disconnected, and
   a session the user started elsewhere is left alone. Without an offer, a session of ours ends.
 - The poll's `status.rojo` (`{"state", "port", "error"}`) says where Rojo stands: the place reads

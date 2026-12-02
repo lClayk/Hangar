@@ -37,8 +37,8 @@
 -- goes back with the next poll too. Everything in an answer comes from Hangar's port and is
 -- validated before use.
 --
--- With HangarRojo in the Rojo plugin (HangarRojo.luau), an answer's `rojo` names the Rojo server to
--- connect Rojo to (bridge 13), passed on through attributes on a Folder in CoreGui; each poll reports
+-- With HangarRojo in the Rojo plugin (HangarRojo.luau), or Rojo Manager's bridge, an answer's `rojo`
+-- names the Rojo server to connect Rojo to (bridge 13), passed on through attributes on a Folder in CoreGui; each poll reports
 -- where Rojo stands. Each poll also names another tool (Rojo, Argon) that lately wrote to this
 -- Studio, so Hangar can warn when two sync one place.
 --
@@ -76,7 +76,7 @@ local Sync = require(script.Sync)
 local Tools = require(script.Tools)
 local Widget = require(script.Widget)
 
-local VERSION = 13
+local VERSION = 14
 -- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
@@ -219,20 +219,27 @@ end
 local playing: string? = nil
 local players = 0
 
--- The Folder HangarRojo keeps in CoreGui, when the Rojo plugin has it.
-local ROJO_FOLDER = "HangarRojo"
+-- The Folder in CoreGui that HangarRojo or Rojo Manager's bridge keeps, when the Rojo plugin has one.
+local ROJO_FOLDER = "RojoLink"
+local ROJO_STATES = { NotConnected = true, Connecting = true, Confirming = true, Connected = true, Error = true }
 local function rojoFolder(): Instance?
 	return game:GetService("CoreGui"):FindFirstChild(ROJO_FOLDER)
 end
 
--- Where Rojo stands, as HangarRojo says.
+-- Where Rojo stands, as the folder says. Any plugin can write it, and Hangar refuses a poll it cannot
+-- read, so it is checked.
 local function rojoStatus(): any?
 	local folder = rojoFolder()
 	local state = folder and folder:GetAttribute("Status")
-	if not folder or type(state) ~= "string" then
+	if not folder or type(state) ~= "string" or not ROJO_STATES[state] then
 		return nil
 	end
-	return { state = state, port = folder:GetAttribute("At"), error = folder:GetAttribute("Error") }
+	local port, problem = folder:GetAttribute("At"), folder:GetAttribute("Error")
+	return {
+		state = state,
+		port = if type(port) == "number" and port % 1 == 0 and port > 0 and port < 65536 then port else nil,
+		error = if type(problem) == "string" then problem else nil,
+	}
 end
 
 -- Tell HangarRojo which server to connect Rojo to; nil for none, which ends a session it started.

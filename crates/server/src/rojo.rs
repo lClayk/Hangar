@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 /// The plugin's file in Studio's Plugins folder.
 pub const ROJO_PLUGIN: &str = "HangarRojo.rbxm";
 /// The `VERSION` in bridge/HangarRojo.luau; raise both together.
-pub const ROJO_MODULE_VERSION: u32 = 1;
+pub const ROJO_MODULE_VERSION: u32 = 2;
 /// What `rojo plugin install` writes: Rojo without the module, which would load as a second Rojo.
 const OFFICIAL_PLUGIN: &str = "RojoManagedPlugin.rbxm";
 /// Rojo Manager's plugin, Rojo with a module of its own. Never replaced or touched.
@@ -151,7 +151,10 @@ mod tests {
         std::fs::write(plugins.join(OFFICIAL_PLUGIN), b"").unwrap();
         install_rojo(&plugins, &data, &plugin(APP), "7.7.1").unwrap();
         assert!(!plugins.join(OFFICIAL_PLUGIN).exists());
-        assert_eq!(installed_rojo(&plugins, &data), Some(RojoBuild { rojo: "7.7.1".into(), module: 1 }));
+        assert_eq!(
+            installed_rojo(&plugins, &data),
+            Some(RojoBuild { rojo: "7.7.1".into(), module: ROJO_MODULE_VERSION })
+        );
         let file = std::fs::read(plugins.join(ROJO_PLUGIN)).unwrap();
         let dom = rbx_binary::from_reader(file.as_slice()).unwrap();
         let source = |name: &str| {

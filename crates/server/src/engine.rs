@@ -201,8 +201,6 @@ pub struct Route {
     /// The host opened this Studio on the place file `build_for_studio` made, so a new bridge here
     /// starts at that file's revision instead of matching the tree.
     pub opened: bool,
-    /// The host's Rojo server to connect this Studio's Rojo to.
-    pub rojo: Option<RojoOffer>,
 }
 
 /// A Rojo server a Studio's Rojo plugin connects to, when it has HangarRojo. Never sent to a
@@ -228,6 +226,11 @@ pub trait Host: Send + Sync + 'static {
     fn emit(&self, event: Event);
     /// The target a bridge's poll comes from. Called for every poll.
     fn route(&self, bridge: u64, poll: &Poll, connection: Option<Connection>) -> Route;
+    /// The host's Rojo server to connect the Rojo in an Edit-mode bridge's Studio to. Asked for each
+    /// answer.
+    fn rojo_offer(&self, _bridge: u64) -> Option<RojoOffer> {
+        None
+    }
     /// The target a batch of Output belongs to.
     fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Option<TargetId>;
     /// Whether a bridge's token is one this host put in a place file it opened (once each).
@@ -361,8 +364,6 @@ struct Bridge {
     locked_by: Option<String>,
     /// What is selected in its Studio, as last reported.
     selection: Vec<Selected>,
-    /// The Rojo server the host wants its Rojo connected to.
-    rojo: Option<RojoOffer>,
 }
 
 impl Bridge {
@@ -1153,13 +1154,14 @@ impl Server {
     fn connection_answer(&self, bridge: u64) -> Map<String, Value> {
         let mut answer = Map::new();
         answer.insert("host".into(), json!(self.host.name()));
+        let rojo = self.host.rojo_offer(bridge);
         let (target, revision, pending) = {
             let state = self.lock();
             let Some(b) = state.bridges.get(&bridge) else { return answer };
             let Some((id, target)) = b.target.as_ref().and_then(|id| Some((id.clone(), state.targets.get(id)?))) else {
                 return answer;
             };
-            if let Some(rojo) = b.rojo.as_ref().filter(|_| b.context == Context::Edit && !target.protected) {
+            if let Some(rojo) = rojo.filter(|_| b.context == Context::Edit && !target.protected) {
                 answer.insert("rojo".into(), json!(rojo));
             }
             let takes = target.hangar.is_some() && b.takes_sync(target);
@@ -1885,7 +1887,6 @@ impl Server {
                 place: (poll.place_id, poll.game_id.unwrap_or(0), place_name.unwrap_or_default()),
                 locked_by,
                 selection,
-                rojo: route.rojo,
             };
             let before = state.bridges.get(&id);
             if before.map(Bridge::shown) != Some(bridge.shown()) {

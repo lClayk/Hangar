@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use hangar_core::{OpenStudio, ScriptRef, StudioWrite, SyncMode, SyncState, SyncStatus};
-use hangar_server::rojo::ROJO_PLUGIN;
+use hangar_server::rojo::{ROJO_PLUGIN, has_rojo_manager};
 use hangar_server::{
     BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Event, Host, Keep, LogLine, MAX_PLACE_NAME, OutputBatch, OutputPage,
     Playtest, Poll, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server, SyncTool, TargetId, file_stem,
@@ -195,6 +195,17 @@ impl State {
         edit.and_then(|b| b.target.clone())
     }
 
+    /// The Rojo server for the Rojo in a bridge's Studio to connect to, while it answers. In a Studio
+    /// Hangar opened on a place file built from the same files, Rojo need not ask first.
+    fn rojo_offer(&self, bridge: u64) -> Option<RojoOffer> {
+        let bridge = self.bridges.get(&bridge)?;
+        let target = self.targets.get(bridge.target.as_ref()?)?;
+        let server = target.server.as_ref().filter(|s| target.mode == SyncMode::Rojo && s.phase == Phase::Listening)?;
+        let opened = target.opened.is_some_and(|o| o.pid.is_none() || o.pid == bridge.pid);
+        let accept = opened && matches!(target.place, StudioPlace::Local { .. });
+        Some(RojoOffer { id: format!("{}-{}", server.child.id(), server.id), port: target.port?, accept })
+    }
+
     fn target(&mut self, id: &TargetId) -> Result<&mut Target, String> {
         self.targets.get_mut(id).ok_or_else(|| missing(id))
     }
@@ -344,6 +355,10 @@ impl Host for AppHost {
 
     fn route(&self, bridge: u64, poll: &Poll, connection: Option<Connection>) -> Route {
         self.0.upgrade().map(|engine| engine.route(bridge, poll, connection)).unwrap_or_default()
+    }
+
+    fn rojo_offer(&self, bridge: u64) -> Option<RojoOffer> {
+        self.0.upgrade()?.lock().rojo_offer(bridge)
     }
 
     fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Option<TargetId> {
@@ -789,17 +804,25 @@ impl Engine {
         let reported = || self.server.edit_bridge(id).is_ok();
         // Hangar sync's revision; in Rojo's mode, Rojo connected, failed, or waiting for the user.
         let rojo = self.lock().target(id)?.mode == SyncMode::Rojo
-            && hangar_server::plugin::plugins_dir().is_some_and(|dir| dir.join(ROJO_PLUGIN).is_file());
+            && hangar_server::plugin::plugins_dir()
+                .is_some_and(|dir| dir.join(ROJO_PLUGIN).is_file() || has_rojo_manager(&dir));
         let settled = |rojo: &RojoLink| !matches!(rojo.state, RojoState::NotConnected | RojoState::Connecting);
         let caught_up = || match rojo {
             true => self.server.status(id).is_none_or(|s| s.protected || s.rojo.as_ref().is_some_and(settled)),
             false => !matches!(self.server.synced(id), Ok(false)),
         };
+        let wait_caught_up = || {
+            // Rojo Manager's bridges before 16 never say where Rojo stands, nor does a plugin turned off.
+            let says = || self.server.status(id).is_none_or(|s| s.protected || s.rojo.is_some());
+            if !rojo || self.server.wait_until(BRIDGE_TTL, says) {
+                self.server.wait_until(CONNECT_TIMEOUT, caught_up);
+            }
+        };
         if self.studio_open(id) {
             self.set_hidden(id, hidden)?;
             // One that outlived a restart of Hangar reconnects within a few seconds of it.
             self.server.wait_until(BRIDGE_TTL, reported);
-            self.server.wait_until(CONNECT_TIMEOUT, caught_up);
+            wait_caught_up();
             return self.status(id).ok_or_else(|| missing(id));
         }
         // The bridge activates only in Studios Hangar opened: it finds this token in the place file.
@@ -821,7 +844,7 @@ impl Engine {
                 "Studio opened for {id}, but Hangar's bridge did not report from it within 3 minutes. {fix}."
             ));
         }
-        self.server.wait_until(CONNECT_TIMEOUT, caught_up);
+        wait_caught_up();
         self.status(id).ok_or_else(|| missing(id))
     }
 
@@ -1162,7 +1185,6 @@ impl Engine {
             let found = target.as_ref().and_then(|t| state.targets.get(t));
             let minutes = found.and_then(|t| t.idle_close);
             let opened = found.is_some_and(|t| t.opened.is_some_and(|o| o.pid.is_none() || o.pid == pid));
-            let rojo = found.filter(|_| poll.context == Context::Edit).and_then(|t| t.rojo_offer(opened));
             // A Studio running a command is in use, however long ago its last one came.
             let idle = minutes.filter(|minutes| {
                 poll.context == Context::Edit
@@ -1182,7 +1204,7 @@ impl Engine {
             };
             state.bridges.insert(bridge, record);
             let shown = (was_hidden != Some(hidden)).then(|| target.clone()).flatten();
-            (Route { target: target.clone(), pid, opened, rojo }, idle.zip(target), shown)
+            (Route { target: target.clone(), pid, opened }, idle.zip(target), shown)
         };
         if let Some(pid) = pid {
             self.watch_exit(pid);
@@ -1234,14 +1256,6 @@ impl Target {
         opened: Option<Opened>,
     ) -> Target {
         Target { folder, project_file, place, mode, port: None, server: None, idle_close: None, opened }
-    }
-
-    /// The Rojo server for a Studio's Rojo plugin to connect to, while it answers. In the Studio
-    /// Hangar `opened` on a place file built from the same files, Rojo need not ask first.
-    fn rojo_offer(&self, opened: bool) -> Option<RojoOffer> {
-        let server = self.server.as_ref().filter(|s| self.mode == SyncMode::Rojo && s.phase == Phase::Listening)?;
-        let accept = opened && matches!(self.place, StudioPlace::Local { .. });
-        Some(RojoOffer { id: format!("{}-{}", server.child.id(), server.id), port: self.port?, accept })
     }
 }
 

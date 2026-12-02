@@ -27,7 +27,10 @@ impl Host for Arc<TestHost> {
     }
     fn route(&self, _: u64, poll: &Poll, _: Option<Connection>) -> Route {
         let target = self.find(poll.place_id, poll.place_name.as_deref());
-        Route { target, opened: poll.place_id == 0, rojo: self.rojo.lock().unwrap().clone(), ..Route::default() }
+        Route { target, pid: None, opened: poll.place_id == 0 }
+    }
+    fn rojo_offer(&self, _: u64) -> Option<RojoOffer> {
+        self.rojo.lock().unwrap().clone()
     }
     fn route_output(&self, batch: &OutputBatch, _: Option<Connection>) -> Option<TargetId> {
         self.find(batch.place_id, batch.place_name.as_deref())
