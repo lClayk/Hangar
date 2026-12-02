@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub use hangar_core::{
-    Action, Divergence, DivergenceKind, Env, Keep, Level, OpenStudio, PlaceIds, Studio, StudioWrite, SyncMode,
-    SyncState,
+    Action, Divergence, DivergenceKind, Env, Keep, Level, OpenStudio, PlaceIds, RojoAction, RojoDone, RojoSync, Studio,
+    StudioWrite, SyncMode, SyncState,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -436,7 +436,7 @@ pub struct Lane {
 /// the file at `path` makes. `import`: a new project at `path` (an empty folder inside the working
 /// directory) from the place open in the Studio `studio` (a bridge id from `status`). `barrier`:
 /// wait (10 s at most) until every Studio of the lane has applied the latest file change; replies
-/// with that revision.
+/// with that revision. `rojo`: what the app's engine does with Rojo in a lane that syncs with it.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum SyncCall {
@@ -462,6 +462,7 @@ pub enum SyncCall {
         name: Option<String>,
     },
     Barrier,
+    Rojo(RojoAction),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -491,6 +492,9 @@ pub enum SyncReply {
     /// Every Studio has applied this revision.
     Synced {
         synced: u64,
+    },
+    Rojo {
+        rojo: RojoDone,
     },
 }
 
@@ -539,6 +543,9 @@ pub struct TargetSync {
     /// What to know or do about its sync: Rojo waits for an answer in Studio, or two tools sync it.
     #[serde(default)]
     pub warning: Option<String>,
+    /// A lane or place that syncs with Rojo: where Rojo stands, and its backups.
+    #[serde(default)]
+    pub rojo: Option<RojoSync>,
 }
 
 /// A PNG of the session's lane's Studio viewport: framed on the part or model at `instance` (its
@@ -738,6 +745,9 @@ mod tests {
             (&place["sync"], &place["mode"]["custom"]["command"]),
             (&json!("serving"), &json!("tool serve {project}"))
         );
+        let pull: SyncCall =
+            serde_json::from_value(json!({"action": "rojo", "rojo": "pull", "preview": true})).unwrap();
+        assert_eq!(pull, SyncCall::Rojo(RojoAction::Pull { preview: true }));
         // Each sync reply comes back as itself.
         let open = OpenStudio { bridge: 7, place_id: 0, universe_id: 0, name: "Lobby.rbxl".into(), syncs: None };
         for reply in [
@@ -747,6 +757,7 @@ mod tests {
             SyncReply::Selected { selected: vec!["Workspace/Door".into()] },
             SyncReply::Imported { imported: "C:/MyGame/Lobby".into(), files: 3, skipped: vec!["x: y".into()] },
             SyncReply::Synced { synced: 7 },
+            SyncReply::Rojo { rojo: RojoDone { message: "Rojo is connected".into(), pulled: None } },
         ] {
             assert_eq!(serde_json::from_value::<SyncReply>(serde_json::to_value(&reply).unwrap()).unwrap(), reply);
         }

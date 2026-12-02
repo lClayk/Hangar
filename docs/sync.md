@@ -398,15 +398,26 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   Studio's Rojo should connect to, while it answers. `id` names one run of it, so a restarted server
   is connected to again; a protected place is never offered one. `accept` (a Studio Hangar opened on
   a place file it built) accepts Rojo's first sync; in any other Studio Rojo asks the user.
-- Rojo follows it with Rojo Manager's bridge 16, or with `HangarRojo.rbxm`: the official `Rojo.rbxm`
-  of the installed Rojo's version, downloaded on the user's machine, with `bridge/HangarRojo.luau` added and three calls put
+- Rojo follows it only with `HangarRojo.rbxm`: the official `Rojo.rbxm` of the installed Rojo's
+  version, downloaded on the user's machine, with `bridge/HangarRojo.luau` added and three calls put
   in `Plugin.App` (`hangar_server::rojo`; nothing is written when the plugin is laid out otherwise).
   It replaces `rojo plugin install`'s copy, and is refused while Rojo Manager's Rojo plugin is there.
 - The module makes no requests. It and the bridge talk through attributes on a `RojoLink` Folder in
-  CoreGui (bridge 14), the one Rojo Manager's bridge 16 shares too: the bridge writes `Port`,
-  `Accept`, then `Offer`; the module writes `Status`, `At`, `Error`
-  and `Version`. Each offer is followed once, so a user who disconnects Rojo stays disconnected, and
+  CoreGui (bridge 14): the bridge writes `Port`, `Accept`, then `Offer`; the module writes `Status`,
+  `At`, `Error` and `Version`. Each offer is followed once, so a user who disconnects Rojo stays disconnected, and
   a session the user started elsewhere is left alone. Without an offer, a session of ours ends.
+- Bridge 15 and module 3: the Folder's BindableFunction `Ask` takes `connect`, `disconnect`, `accept`,
+  `abort` and `removals`, which the bridge's `rojo` action passes on. `Pending` (JSON) says what
+  accepting Rojo's first sync would add, change and remove; the poll carries it in `status.rojo`.
+- Backups: before Rojo applies a patch, the module copies what it removes that only Studio has. The
+  bridge takes the copies with its next poll and posts them to `/removed/<id>`; the app keeps the last
+  20 per place in `backups/` (`crates/places/src/backups.rs`). `restore` puts one back where it was.
+- Pull (`crates/places/src/pull.rs`): `capture` uploads the instances at the project's topmost `$path`
+  nodes, the app puts them into a place built from the project, and `rojo syncback` (7.7 or later)
+  writes the difference. Rojo is disconnected and its server stopped while files are written. Studio
+  wins: files of instances it lacks go. `HangarId`s are stripped first.
+- While a Rojo server runs the app keeps `sourcemap.json` (`hangar_server::Sourcemap`). A Rojo or Argon
+  server that had come up and stops by itself starts again, at most 3 times a minute.
 - The poll's `status.rojo` (`{"state", "port", "error"}`) says where Rojo stands: the place reads
   Connected, or says what to do (accept the first sync, disconnect it from another server).
   `open_studio` waits for Rojo to connect, ask or fail.

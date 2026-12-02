@@ -23,9 +23,9 @@ use hangar_control::{
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
-    EventKind, Finish, IdleClose, Keep, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds, RojoPlugin,
-    RojoPluginState, Settings, Snapshot, Store, Studio, SyncMode, SyncStatus, Unanswered, WorkspaceId, pick_key_for,
-    skills,
+    EventKind, Finish, IdleClose, Keep, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds, RojoAction,
+    RojoDone, RojoPlugin, RojoPluginState, Settings, Snapshot, Store, Studio, SyncMode, SyncStatus, Unanswered,
+    WorkspaceId, pick_key_for, skills,
 };
 use hangar_places::{Engine, Event as EngineEvent, StudioState, TargetId, install, lanes};
 use serde::{Deserialize, Serialize};
@@ -687,6 +687,23 @@ impl Hub {
         if let Err(error) = self.engine.resolve(&target, keys, keep) {
             self.notice(error);
         }
+    }
+
+    /// What the window asks of Rojo for a place (lane 0) or a lane. Blocks until it is done.
+    pub fn rojo(&self, workspace: WorkspaceId, place: &str, lane: u8, action: &RojoAction) -> Result<RojoDone, String> {
+        let target = match lane {
+            0 => self.place_target(workspace, place)?,
+            number => {
+                let state = self.lock();
+                let lanes = state.sessions.values().filter(|s| s.workspace == workspace);
+                let mut lanes = lanes.filter_map(|s| s.lane.as_ref());
+                let found = lanes.find(|l| l.place == place && l.number == number).map(|l| l.target.clone());
+                found.ok_or_else(|| format!("{place} has no lane {number}"))?
+            }
+        };
+        let done = self.engine.rojo(&target, action);
+        (self.changed)();
+        done
     }
 
     /// Makes a project from the place open in a Studio, then adds it as a place of the workspace,
@@ -1712,6 +1729,13 @@ impl Handler for Hub {
                 let resolved = self.engine.resolve(&target, &keys, keep).map_err(ControlError::bad)?;
                 Ok(SyncReply::Resolved { resolved })
             }
+            // Likewise only its own lane. A pull writes inside the working copy, like import.
+            SyncCall::Rojo(action) => {
+                let target = self.lane_target(session)?;
+                let rojo = self.engine.rojo(&target, &action).map_err(ControlError::bad)?;
+                self.refresh_diff(session);
+                Ok(SyncReply::Rojo { rojo })
+            }
             SyncCall::Select { path } => {
                 let target = self.lane_target(session)?;
                 let folder = self.engine.status(&target).map(|s| s.folder).unwrap_or_default();
@@ -1849,6 +1873,7 @@ fn target_sync(target: String, status: hangar_places::Status) -> TargetSync {
         locked_by: status.sync.locked_by,
         // Hangar sync's problems are its Studios'.
         warning: status.sync.problem.filter(|_| !hangar).or(status.sync.warning),
+        rojo: status.sync.rojo,
     }
 }
 

@@ -306,6 +306,13 @@ impl Host {
                             let _ = replies.send(ipc::line(&ToWindow::SyncLog { id, lines }));
                         });
                     }
+                    Ok(ToHost::Rojo { id, workspace, place, lane, action }) => {
+                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
+                        std::thread::spawn(move || {
+                            let result = hub.rojo(workspace, &place, lane, &action);
+                            let _ = replies.send(ipc::line(&ToWindow::Rojo { id, result }));
+                        });
+                    }
                     Ok(ToHost::RecheckKey { key }) => {
                         let (hub, replies) = (Arc::clone(&hub), replies.clone());
                         std::thread::spawn(move || {

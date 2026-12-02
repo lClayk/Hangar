@@ -23,6 +23,7 @@ use crate::hub::KeyCheck;
 use crate::imports::{GithubForm, RmForm, SkillUpdate};
 use crate::ipc::ToHost;
 use crate::places::{SyncSheet, short_path, sync_sheet};
+use crate::rojo_view::PullSheet;
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
@@ -47,6 +48,10 @@ pub enum Overlay {
     SkillUpdate(SkillUpdate),
     /// Import from Rojo Manager: its projects, ticked to become places.
     RojoManager(RmForm),
+    /// Pull a Rojo place's files from its Studio.
+    Pull(PullSheet),
+    /// The place's backups of what Rojo removed.
+    Backups(String),
     Shortcuts,
 }
 
@@ -577,6 +582,8 @@ impl Hangar {
                 | Overlay::Sync(_)
                 | Overlay::SkillUpdate(_)
                 | Overlay::RojoManager(_)
+                | Overlay::Pull(_)
+                | Overlay::Backups(_)
                 | Overlay::Shortcuts,
             )
             | None => Vec::new(),
@@ -590,6 +597,10 @@ impl Hangar {
         // Adding from GitHub asks the host first, so its dialog stays open.
         if matches!(self.overlay, Some(Overlay::Github(_))) {
             return self.github_submit(cx);
+        }
+        // Nothing to pull keeps the dialog open.
+        if matches!(self.overlay, Some(Overlay::Pull(_))) {
+            return self.submit_pull(window, cx);
         }
         if let Some(Overlay::Palette(palette)) = &self.overlay {
             let target = self.hits(&text(&palette.query, cx)).get(palette.selected).map(|hit| hit.target);
@@ -722,10 +733,14 @@ impl Hangar {
                 self.toast("Importing the place", cx);
                 Ok(())
             }
-            // `submit` handles the palette and GitHub before they get here; the rest only close.
-            Overlay::Palette(_) | Overlay::Github(_) | Overlay::Diff(_) | Overlay::Sync(_) | Overlay::Shortcuts => {
-                Ok(())
-            }
+            // `submit` handles the palette, GitHub and Pull before they get here; the rest only close.
+            Overlay::Palette(_)
+            | Overlay::Github(_)
+            | Overlay::Pull(_)
+            | Overlay::Diff(_)
+            | Overlay::Sync(_)
+            | Overlay::Backups(_)
+            | Overlay::Shortcuts => Ok(()),
         }
     }
 
@@ -1298,6 +1313,8 @@ impl Hangar {
             Overlay::Github(form) => self.github_dialog(form, cx),
             Overlay::SkillUpdate(update) => self.update_sheet(update, cx),
             Overlay::RojoManager(form) => self.rm_dialog(form, cx),
+            Overlay::Pull(sheet) => self.pull_dialog(sheet, cx),
+            Overlay::Backups(place) => self.backups_dialog(place, cx),
             Overlay::Shortcuts => self.floating(SMALL, shortcuts_sheet(cx), cx),
         })
     }

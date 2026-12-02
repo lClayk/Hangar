@@ -88,11 +88,13 @@
 //! to still be Studio, and never ends a process by name. Studios Hangar opened are recorded in
 //! studios.json in the data folder, so a restarted Hangar can still close them.
 
+mod backups;
 mod engine;
 pub mod install;
 pub mod lanes;
 mod output;
 mod procs;
+mod pull;
 mod studio_process;
 #[cfg(windows)]
 mod studio_sound;

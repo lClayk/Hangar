@@ -28,6 +28,7 @@ mod pages;
 mod places;
 mod platform;
 mod rojo;
+mod rojo_view;
 mod setup;
 mod sources;
 mod startup;

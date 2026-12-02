@@ -133,6 +133,7 @@ impl Handler for Fake {
         Ok(match call {
             SyncCall::Status => SyncReply::Status { targets: Vec::new(), studios: Vec::new() },
             SyncCall::Barrier => SyncReply::Synced { synced: 3 },
+            SyncCall::Rojo(_) => SyncReply::Rojo { rojo: RojoDone { message: "Done".into(), pulled: None } },
             SyncCall::Build { path, .. } => SyncReply::Built { built: path },
             SyncCall::Resolve { keys, .. } => SyncReply::Resolved { resolved: format!("Resolved {}", keys.len()) },
             SyncCall::Select { .. } => SyncReply::Selected { selected: vec!["Workspace/Door".into()] },

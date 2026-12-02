@@ -206,7 +206,10 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
         );
     let mut rows = vec![head.into_any_element()];
     rows.extend(old.map(IntoElement::into_any_element));
-    rows.extend(sync.warning.clone().map(|text| note("status-alert", c().orange, text).into_any_element()));
+    rows.extend(sync.warning.clone().map(|text| {
+        let buttons = crate::rojo_view::buttons(index * 1000, &place.name, 0, sync, cx);
+        note("status-alert", c().orange, text).children(buttons).into_any_element()
+    }));
     rows.extend(divergences(&place.name, None, &sync.diverged, protects, cx));
     rows.extend(selection(eid("place-selection", index), &place.folder, &sync.selection));
 
@@ -561,8 +564,10 @@ fn lane_rows(view: &Hangar, lane: &LaneStudio, mode: &SyncMode, cx: &mut Context
         rows.push(note("status-x", c().red, problem).pl(px(42.)).into_any_element());
     }
     rows.extend(old.map(|old| old.pl(px(42.)).into_any_element()));
-    let warning = lane.sync.warning.clone();
-    rows.extend(warning.map(|text| note("status-alert", c().orange, text).pl(px(42.)).into_any_element()));
+    rows.extend(lane.sync.warning.clone().map(|text| {
+        let buttons = crate::rojo_view::buttons(key, &lane.place, lane.lane, &lane.sync, cx);
+        note("status-alert", c().orange, text).pl(px(42.)).children(buttons).into_any_element()
+    }));
     rows.extend(divergences(&lane.place, Some(lane.lane), &lane.sync.diverged, false, cx));
     rows.extend(selection(eid("lane-selection", key), &lane.folder, &lane.sync.selection));
     rows

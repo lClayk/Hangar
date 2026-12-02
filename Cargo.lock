@@ -3120,9 +3120,12 @@ dependencies = [
 name = "hangar-places"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "hangar-core",
  "hangar-server",
  "hangar-sync",
+ "rbx_binary",
+ "rbx_dom_weak",
  "serde",
  "serde_json",
  "tempfile",

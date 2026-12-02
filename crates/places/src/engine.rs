@@ -17,18 +17,21 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use hangar_core::{OpenStudio, ScriptRef, StudioWrite, SyncMode, SyncState, SyncStatus};
-use hangar_server::rojo::{ROJO_PLUGIN, has_rojo_manager};
+use hangar_core::{
+    OpenStudio, Pulled, RojoAction, RojoBackup, RojoDone, RojoSync, ScriptRef, StudioWrite, SyncMode, SyncState,
+    SyncStatus,
+};
+use hangar_server::rojo::ROJO_PLUGIN;
 use hangar_server::{
     BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Event, Host, Keep, LogLine, MAX_PLACE_NAME, OutputBatch, OutputPage,
-    Playtest, Poll, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server, SyncTool, TargetId, file_stem,
-    project_file, short_hash,
+    Playtest, Poll, Removed, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server, Sourcemap, SyncTool,
+    TargetId, file_stem, project_file, short_hash,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::procs::{self, Job};
-use crate::studio_process;
+use crate::{backups, pull, studio_process};
 
 /// Tool servers take the first free port from here. Rojo Manager numbers its projects up from 34872.
 pub const FIRST_PORT: u16 = 34900;
@@ -40,6 +43,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 const REPORT_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long open_studio then waits for a Hangar-synced Studio to catch up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
+/// A Rojo or Argon server that stops by itself is started again, at most this often in the window.
+const CRASH_RESTARTS: usize = 3;
+const CRASH_WINDOW: Duration = Duration::from_secs(60);
 /// How long the app keeps what it found of a bridge (its process) after it last reported.
 const BRIDGE_KEPT: Duration = Duration::from_secs(120);
 
@@ -147,6 +153,14 @@ struct Target {
     /// The tool server's port, kept once picked.
     port: Option<u16>,
     server: Option<ToolServer>,
+    /// Rojo mode: keeps sourcemap.json current while the server runs.
+    sourcemap: Option<Sourcemap>,
+    /// When its server lately stopped by itself.
+    crashes: Vec<Instant>,
+    /// Rojo mode: copies of what Rojo removed, newest first (see `backups`).
+    backups: Vec<RojoBackup>,
+    /// A pull is under way.
+    pulling: bool,
     idle_close: Option<u32>,
     opened: Option<Opened>,
 }
@@ -307,11 +321,38 @@ fn rojo_notes(rojo: &RojoLink, port: Option<u16>) -> (Option<String>, Option<Str
         (RojoState::Connected | RojoState::Connecting | RojoState::Confirming, Some(other)) if Some(other) != port => {
             Some(format!("Rojo in Studio is connected to port {other} instead. Disconnect it there."))
         }
-        (RojoState::Confirming, _) => Some("Rojo waits in Studio for you to accept its first sync.".into()),
+        (RojoState::Confirming, _) => Some(match &rojo.pending {
+            Some(pending) => format!("Rojo waits for you to accept its first sync: {}.", pending.summary()),
+            None => "Rojo waits for you to accept its first sync.".into(),
+        }),
         (RojoState::NotConnected, _) => Some("Rojo is not connected in Studio.".into()),
         (RojoState::Connected | RojoState::Connecting, _) => None,
     };
     (None, warning)
+}
+
+/// "Lobby", or "Lobby lane" for a lane: the place's name without its workspace key ("1:").
+fn label(target: &TargetId) -> String {
+    let place = target.place.split_once(':').map_or(target.place.as_str(), |(_, name)| name);
+    match target.lane {
+        Some(_) => format!("{place} lane"),
+        None => place.to_string(),
+    }
+}
+
+/// Rojo as far as the place's server on `port` goes: one connected elsewhere is not connected here.
+fn rojo_here(rojo: &RojoLink, port: Option<u16>) -> RojoSync {
+    let elsewhere = rojo.port.is_some() && rojo.port != port && rojo.state != RojoState::Error;
+    match elsewhere {
+        true => RojoSync { state: Some(RojoState::NotConnected), ..RojoSync::default() },
+        false => RojoSync { state: Some(rojo.state), pending: rojo.pending.clone(), ..RojoSync::default() },
+    }
+}
+
+/// Where a target's backups are: "backups/1_Lobby-1a2b3c4d".
+fn backups_folder(data_dir: &Path, id: &TargetId) -> PathBuf {
+    let id = id.to_string();
+    data_dir.join("backups").join(format!("{}-{}", file_stem(&id), short_hash(&id)))
 }
 
 /// A Studio Hangar opened, kept in studios.json so a restart of Hangar can still close it.
@@ -338,13 +379,8 @@ impl Host for AppHost {
         "Hangar".into()
     }
 
-    /// "Lobby", or "Lobby lane" for a lane: the place's name without its workspace key ("1:").
     fn label(&self, target: &TargetId) -> String {
-        let place = target.place.split_once(':').map_or(target.place.as_str(), |(_, name)| name);
-        match target.lane {
-            Some(_) => format!("{place} lane"),
-            None => place.to_string(),
-        }
+        label(target)
     }
 
     fn emit(&self, event: Event) {
@@ -359,6 +395,12 @@ impl Host for AppHost {
 
     fn rojo_offer(&self, bridge: u64) -> Option<RojoOffer> {
         self.0.upgrade()?.lock().rojo_offer(bridge)
+    }
+
+    fn rojo_removed(&self, bridge: u64, removed: Removed) {
+        if let Some(engine) = self.0.upgrade() {
+            engine.save_backup(bridge, removed);
+        }
     }
 
     fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Option<TargetId> {
@@ -466,7 +508,8 @@ impl Engine {
                 return Err(format!("{place} is already added"));
             }
             let opened = state.restored.remove(&id);
-            let target = Target::new(folder.to_path_buf(), project_file.clone(), studio_place, mode, opened);
+            let mut target = Target::new(folder.to_path_buf(), project_file.clone(), studio_place, mode, opened);
+            target.backups = backups::list(&backups_folder(&self.data_dir, &id));
             state.targets.insert(id.clone(), target);
         }
         self.server.add_target(&id, folder, Some(project_file));
@@ -512,6 +555,10 @@ impl Engine {
             let path = self.data_dir.join("places").join(file);
             let _ = std::fs::remove_file(format!("{}.lock", path.display()));
             let _ = std::fs::remove_file(path);
+        }
+        // A lane ends with its session; a place may be added again.
+        if id.lane.is_some() {
+            let _ = std::fs::remove_dir_all(backups_folder(&self.data_dir, id));
         }
         self.server.remove_target(id);
         Ok(())
@@ -573,6 +620,11 @@ impl Engine {
         };
         let mut sync = synced.sync;
         sync.port = target.server.as_ref().and(target.port);
+        if target.mode == SyncMode::Rojo {
+            let rojo = synced.rojo.as_ref().filter(|_| target.server.is_some());
+            let rojo = rojo.map(|rojo| rojo_here(rojo, sync.port)).unwrap_or_default();
+            sync.rojo = Some(RojoSync { backups: target.backups.clone(), ..rojo });
+        }
         sync.state = match (&target.mode, &target.server) {
             (SyncMode::None, _) => SyncState::Off,
             (SyncMode::Hangar, _) => sync.state,
@@ -601,7 +653,12 @@ impl Engine {
         if let Some(tool) =
             synced.other_sync.filter(|tool| own.is_some_and(|own| own != *tool) && target.server.is_some())
         {
-            sync.warning = Some(hangar_server::two_syncs(tool, target.mode.label()));
+            // Beside what Rojo waits for, which the window answers from here.
+            let two = hangar_server::two_syncs(tool, target.mode.label());
+            sync.warning = Some(match sync.warning.take() {
+                Some(warning) => format!("{warning} {two}"),
+                None => two,
+            });
         }
         Some(Status {
             folder: synced.folder,
@@ -685,7 +742,7 @@ impl Engine {
         // A missing folder or project says so, as in Hangar's mode, not as the spawn's OS error.
         let project = self.server.find_project(id)?;
         let listening = procs::listeners().unwrap_or_default();
-        let (port, server, reader, shown, listens) = {
+        let (port, server, reader, shown, listens, rojo) = {
             let mut state = self.lock();
             let taken: HashSet<u16> =
                 state.targets.iter().filter(|(other, _)| *other != id).filter_map(|(_, t)| t.port).collect();
@@ -713,18 +770,39 @@ impl Engine {
             let phase = if listens { Phase::Starting } else { Phase::Listening };
             target.server = Some(ToolServer { child, job, phase, id: server_id });
             target.port = Some(port);
-            (port, server_id, reader, shown, listens)
+            let rojo = (target.mode == SyncMode::Rojo).then(|| target.folder.join(&target.project_file));
+            (port, server_id, reader, shown, listens, rojo)
         };
         self.server.log(id, &format!("$ {shown}"));
         self.changed(id);
+        if let Some(project) = rojo {
+            self.keep_sourcemap(id, server, project);
+        }
         let engine = Arc::clone(self);
         let id = id.clone();
         std::thread::spawn(move || engine.read_server(&id, server, reader));
         Ok((port, server, listens))
     }
 
-    /// Log a server's output until it ends; an end nobody asked for is a crash.
-    fn read_server(&self, id: &TargetId, server: u64, output: std::io::PipeReader) {
+    /// Keep the sourcemap of a Rojo place current while `server` runs. Loading the project can take a
+    /// while, so on a thread of its own.
+    fn keep_sourcemap(self: &Arc<Self>, id: &TargetId, server: u64, project: PathBuf) {
+        let (engine, id) = (Arc::clone(self), id.clone());
+        std::thread::spawn(move || match Sourcemap::keep(&project) {
+            Ok(sourcemap) => {
+                let mut state = engine.lock();
+                let target = state.targets.get_mut(&id);
+                if let Some(target) = target.filter(|t| t.server.as_ref().is_some_and(|s| s.id == server)) {
+                    target.sourcemap = Some(sourcemap);
+                }
+            }
+            Err(error) => engine.server.log(&id, &format!("sourcemap.json is not kept: {error}")),
+        });
+    }
+
+    /// Log a server's output until it ends; an end nobody asked for is a crash, after which a Rojo or
+    /// Argon server that had come up starts again.
+    fn read_server(self: &Arc<Self>, id: &TargetId, server: u64, output: std::io::PipeReader) {
         let mut reader = BufReader::new(output);
         let mut line = Vec::new();
         while reader.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
@@ -738,14 +816,26 @@ impl Engine {
             let mut state = self.lock();
             let target = state.targets.get_mut(id);
             let ours = target.as_ref().is_some_and(|t| t.server.as_ref().is_some_and(|s| s.id == server));
-            if ours { target.and_then(|t| t.server.take()) } else { None }
+            target.filter(|_| ours).and_then(|target| {
+                target.sourcemap = None;
+                let server = target.server.take()?;
+                let tool = matches!(target.mode, SyncMode::Rojo | SyncMode::Argon);
+                let again = tool && server.phase == Phase::Listening && restarts(&mut target.crashes, Instant::now());
+                Some((server, again))
+            })
         };
-        let Some(mut ended) = ended else { return }; // stopped on purpose
+        let Some((mut ended, again)) = ended else { return }; // stopped on purpose
         let code = ended.child.wait().ok().and_then(|status| status.code());
         let shown = code.map_or("unknown".to_string(), |code| code.to_string());
         self.server.log(id, &format!("[exited with code {shown}]"));
         self.changed(id);
-        self.notice(format!("{id}: its sync server stopped unexpectedly (code {shown}). See its log."));
+        if again {
+            match self.serve(id) {
+                Ok(_) => return self.server.log(id, "[started again]"),
+                Err(error) => self.server.log(id, &format!("[not started again: {error}]")),
+            }
+        }
+        self.notice(format!("{}: its sync server stopped unexpectedly (code {shown}). See its log.", label(id)));
     }
 
     /// Wait for the server `server` to answer on its port; Starting becomes Serving then.
@@ -784,13 +874,153 @@ impl Engine {
 
     /// Stop the target's sync: Hangar's watcher, or the tool's server and everything it started.
     pub fn stop(&self, id: &TargetId) {
-        let server = self.lock().targets.get_mut(id).and_then(|t| t.server.take());
+        let server = self.lock().targets.get_mut(id).and_then(|target| {
+            target.sourcemap = None;
+            target.server.take()
+        });
         if let Some(server) = server {
             server.end();
             self.server.log(id, "[stopped]");
         }
         self.server.stop(id);
         self.changed(id);
+    }
+
+    // ------------------------------------------------------------- Rojo
+
+    /// Do what the window or an agent asks of a Rojo-synced target. Blocks until it is done.
+    pub fn rojo(self: &Arc<Self>, id: &TargetId, action: &RojoAction) -> Result<RojoDone, String> {
+        if self.lock().target(id)?.mode != SyncMode::Rojo {
+            return Err("This place does not sync with Rojo".into());
+        }
+        self.touch(id);
+        let message = match action {
+            RojoAction::Connect => {
+                self.serve(id)?;
+                // The answer that brings the command brings the server's offer first.
+                self.server.ask_rojo(id, "connect")?;
+                let rojo = self.status(id).and_then(|s| s.sync.rojo).unwrap_or_default();
+                match rojo.state {
+                    Some(RojoState::Confirming) => "Rojo waits for its first sync to be accepted".to_string(),
+                    _ => "Rojo is connected".to_string(),
+                }
+            }
+            RojoAction::Disconnect => {
+                self.server.ask_rojo(id, "disconnect")?;
+                "Rojo is disconnected".to_string()
+            }
+            RojoAction::Accept => {
+                self.server.ask_rojo(id, "accept")?;
+                "Rojo's first sync is accepted".to_string()
+            }
+            RojoAction::Abort => {
+                self.server.ask_rojo(id, "abort")?;
+                "Rojo's first sync is aborted".to_string()
+            }
+            RojoAction::Restore { backup } => {
+                let (backup, model) = backups::read(&backups_folder(&self.data_dir, id), backup.as_deref())?;
+                let (restored, missing) = self.server.restore(id, &model)?;
+                let left = match missing {
+                    0 => String::new(),
+                    n => format!("; {n} left out, since what they were in is gone"),
+                };
+                let message = format!("Restored {restored} of {}{left}", backup.count);
+                self.server.log(id, &message);
+                message
+            }
+            RojoAction::Pull { preview } => {
+                if std::mem::replace(&mut self.lock().target(id)?.pulling, true) {
+                    return Err("A pull of this place is already running".into());
+                }
+                let pulled = self.pull(id, *preview);
+                if let Ok(target) = self.lock().target(id) {
+                    target.pulling = false;
+                }
+                return pulled;
+            }
+        };
+        Ok(RojoDone { message, pulled: None })
+    }
+
+    /// Write what the target's Studio has for its synced instances into its files, or with `preview`
+    /// only list the files.
+    fn pull(self: &Arc<Self>, id: &TargetId, preview: bool) -> Result<RojoDone, String> {
+        let folder = self.lock().target(id)?.folder.clone();
+        let project = folder.join(self.server.find_project(id)?);
+        let roots = pull::roots(&project)?;
+        let rojo = pull::rojo(&folder)?;
+        let capture = self.server.capture(id, &roots)?;
+        let prepared = pull::prepare(rojo, project, &capture.model, &capture.entries)?;
+        let mut pulled = prepared.syncback(true)?;
+        let changes = !pulled.written.is_empty() || !pulled.removed.is_empty();
+        if changes && !preview {
+            // Rojo is kept away while the files are written: its server can crash when folders are
+            // removed under it, and a connected Rojo would add the new files as instances beside the
+            // ones they came from. Connecting again then matches them by name.
+            let status = self.server.status(id);
+            let link = status.and_then(|s| s.rojo);
+            if link.as_ref().is_some_and(|rojo| rojo.port.is_some() && rojo.state != RojoState::Error) {
+                self.server.ask_rojo(id, "disconnect")?;
+            }
+            let serving = self.lock().target(id)?.server.is_some();
+            if serving {
+                self.stop(id);
+            }
+            let written = prepared.syncback(false);
+            if serving {
+                self.serve(id).map_err(|e| format!("The Rojo server did not start again after the pull: {e}"))?;
+                if link.is_some() {
+                    let settled =
+                        |rojo: &RojoLink| !matches!(rojo.state, RojoState::NotConnected | RojoState::Connecting);
+                    self.server.wait_until(CONNECT_TIMEOUT, || {
+                        self.server.status(id).is_none_or(|s| s.protected || s.rojo.as_ref().is_some_and(settled))
+                    });
+                }
+            }
+            pulled = written?;
+        }
+        pulled.preview = preview;
+        pulled.missing = capture.missing;
+        let message = pulled_files(&pulled);
+        if changes && !preview {
+            self.server.log(id, &format!("Pulled from Studio: {message}"));
+        }
+        Ok(RojoDone { message, pulled: Some(pulled) })
+    }
+
+    /// Keep what Rojo is removing from a bridge's Studio, for its target. A copy that failed is listed
+    /// too, and said.
+    fn save_backup(&self, bridge: u64, removed: Removed) {
+        use base64::Engine as _;
+        let id = {
+            let state = self.lock();
+            let id = state.bridges.get(&bridge).and_then(|b| b.target.clone());
+            id.filter(|id| state.targets.get(id).is_some_and(|t| t.mode == SyncMode::Rojo))
+        };
+        let Some(id) = id else { return };
+        let model = match (removed.data, removed.error) {
+            (Some(data), _) => base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|_| "Studio sent a damaged copy".to_string()),
+            (None, Some(error)) => Err(error),
+            (None, None) => Err("nothing there can be copied".into()),
+        };
+        let folder = backups_folder(&self.data_dir, &id);
+        match backups::save(&folder, removed.paths, removed.skipped.len(), model) {
+            Ok(backup) => {
+                self.server.log(&id, &format!("Rojo removed what was only in Studio: {}", backup.summary()));
+                if let Some(error) = &backup.error {
+                    let what = "Rojo removed instances that were only in Studio, without a backup";
+                    self.notice(format!("{}: {what}: {error}", label(&id)));
+                }
+                if let Ok(target) = self.lock().target(&id) {
+                    target.backups.insert(0, backup);
+                    target.backups.truncate(backups::KEEP);
+                }
+                self.changed(&id);
+            }
+            Err(error) => self.notice(format!("{}: {error}", label(&id))),
+        }
     }
 
     // ------------------------------------------------------------- Studio
@@ -804,15 +1034,14 @@ impl Engine {
         let reported = || self.server.edit_bridge(id).is_ok();
         // Hangar sync's revision; in Rojo's mode, Rojo connected, failed, or waiting for the user.
         let rojo = self.lock().target(id)?.mode == SyncMode::Rojo
-            && hangar_server::plugin::plugins_dir()
-                .is_some_and(|dir| dir.join(ROJO_PLUGIN).is_file() || has_rojo_manager(&dir));
+            && hangar_server::plugin::plugins_dir().is_some_and(|dir| dir.join(ROJO_PLUGIN).is_file());
         let settled = |rojo: &RojoLink| !matches!(rojo.state, RojoState::NotConnected | RojoState::Connecting);
         let caught_up = || match rojo {
             true => self.server.status(id).is_none_or(|s| s.protected || s.rojo.as_ref().is_some_and(settled)),
             false => !matches!(self.server.synced(id), Ok(false)),
         };
         let wait_caught_up = || {
-            // Rojo Manager's bridges before 16 never say where Rojo stands, nor does a plugin turned off.
+            // A plugin turned off in Studio never says where Rojo stands.
             let says = || self.server.status(id).is_none_or(|s| s.protected || s.rojo.is_some());
             if !rojo || self.server.wait_until(BRIDGE_TTL, says) {
                 self.server.wait_until(CONNECT_TIMEOUT, caught_up);
@@ -1222,13 +1451,13 @@ impl Engine {
     /// Close an idle Studio. One Hangar did not open stays, and stays marked so this runs once.
     fn close_idle(&self, id: &TargetId, bridge: u64, minutes: u32) {
         match self.close_studio(id) {
-            Ok(()) => self.notice(format!("{id}: closed its Studio after {minutes} min idle")),
+            Ok(()) => self.notice(format!("{}: closed its Studio after {minutes} min idle", label(id))),
             Err(error) => {
                 if let Some(bridge) = self.lock().bridges.get_mut(&bridge) {
                     bridge.active = Instant::now(); // try again after another idle period
                     bridge.closing = false;
                 }
-                self.notice(format!("{id}: its Studio is idle but was not closed: {error}"));
+                self.notice(format!("{}: its Studio is idle but was not closed: {error}", label(id)));
             }
         }
     }
@@ -1255,7 +1484,37 @@ impl Target {
         mode: SyncMode,
         opened: Option<Opened>,
     ) -> Target {
-        Target { folder, project_file, place, mode, port: None, server: None, idle_close: None, opened }
+        Target {
+            folder,
+            project_file,
+            place,
+            mode,
+            port: None,
+            server: None,
+            sourcemap: None,
+            crashes: Vec::new(),
+            backups: Vec::new(),
+            pulling: false,
+            idle_close: None,
+            opened,
+        }
+    }
+}
+
+/// Note a crash at `now`; whether the server should start again, or has crashed too often lately.
+fn restarts(crashes: &mut Vec<Instant>, now: Instant) -> bool {
+    crashes.retain(|at| now.duration_since(*at) < CRASH_WINDOW);
+    crashes.push(now);
+    crashes.len() <= CRASH_RESTARTS
+}
+
+/// "3 files written, 1 removed", or what a pull would do.
+fn pulled_files(pulled: &Pulled) -> String {
+    let (written, removed) = (pulled.written.len(), pulled.removed.len());
+    match (written + removed, pulled.preview) {
+        (0, _) => "Studio and the files already match".into(),
+        (_, true) => format!("Would write {written} and remove {removed}"),
+        (_, false) => format!("{written} written, {removed} removed"),
     }
 }
 
@@ -1282,9 +1541,24 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_keeps_crashing_stays_down() {
+        let (start, mut crashes) = (Instant::now(), Vec::new());
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert_eq!([0, 10, 20, 30].map(|s| restarts(&mut crashes, at(s))), [true, true, true, false]);
+        assert!(restarts(&mut crashes, at(85)), "a minute after the first ones it may again");
+    }
+
+    #[test]
+    fn rojo_on_another_server_is_not_connected_here() {
+        let link = |state, port| RojoLink { state, port: Some(port), error: None, pending: None };
+        assert_eq!(rojo_here(&link(RojoState::Connected, 34900), Some(34900)).state, Some(RojoState::Connected));
+        assert_eq!(rojo_here(&link(RojoState::Confirming, 34872), Some(34900)).state, Some(RojoState::NotConnected));
+    }
+
+    #[test]
     fn rojos_state_says_what_the_user_should_do() {
         let notes = |state, port, error: Option<&str>| {
-            rojo_notes(&RojoLink { state, port, error: error.map(String::from) }, Some(34900))
+            rojo_notes(&RojoLink { state, port, error: error.map(String::from), pending: None }, Some(34900))
         };
         assert_eq!(notes(RojoState::Connected, Some(34900), None), (None, None));
         assert_eq!(notes(RojoState::Connecting, Some(34900), None), (None, None));

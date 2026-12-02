@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 /// The plugin's file in Studio's Plugins folder.
 pub const ROJO_PLUGIN: &str = "HangarRojo.rbxm";
 /// The `VERSION` in bridge/HangarRojo.luau; raise both together.
-pub const ROJO_MODULE_VERSION: u32 = 2;
+pub const ROJO_MODULE_VERSION: u32 = 3;
 /// What `rojo plugin install` writes: Rojo without the module, which would load as a second Rojo.
 const OFFICIAL_PLUGIN: &str = "RojoManagedPlugin.rbxm";
 /// Rojo Manager's plugin, Rojo with a module of its own. Never replaced or touched.

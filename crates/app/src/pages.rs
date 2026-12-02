@@ -1051,11 +1051,9 @@ fn rojo_plugin(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         RojoPluginState::Installed { rojo, current: false } => {
             (format!("Rojo {rojo}. This Hangar carries a newer module."), Some("Update"))
         }
-        RojoPluginState::RojoManager => (
-            "Rojo Manager's Rojo plugin is installed. Hangar connects Rojo through it once its bridge is 16 or newer."
-                .to_string(),
-            None,
-        ),
+        RojoPluginState::RojoManager => {
+            ("Rojo Manager's Rojo plugin is installed, so Hangar leaves Rojo to it.".to_string(), None)
+        }
     };
     let button = label.map(|label| match rojo.installing {
         true => button("install-rojo", "Installing", Tone::Off, None).into_any_element(),

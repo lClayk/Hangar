@@ -8,6 +8,7 @@
 //! - POST /output       new lines of Studio's Output
 //! - POST /changes/<id> edits made in a bridge's Studio, written back to files (see docs/sync.md)
 //! - POST /upload/<id>  a command's large result (an export, a render), kept until taken
+//! - POST /removed/<id> copies of instances Rojo is removing from a bridge's Studio, for a backup
 //! - POST /selection/<id> what is selected in a bridge's Studio, when it changes
 //! - POST /resolve/<id> the widget's Use files or Keep Studio, for every divergence of its Studio
 //! - POST /disconnect/<id> the widget's Disconnect: forget the bridge now
@@ -153,6 +154,8 @@ pub enum SyncTool {
     Argon,
 }
 
+pub use hangar_core::RojoState;
+
 /// Where Rojo stands in a Studio, as HangarRojo says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RojoLink {
@@ -162,16 +165,23 @@ pub struct RojoLink {
     pub port: Option<u16>,
     #[serde(default)]
     pub error: Option<String>,
+    /// What accepting its first sync would do, while it waits for that (HangarRojo 3).
+    #[serde(default, deserialize_with = "hangar_core::RojoPending::lenient")]
+    pub pending: Option<hangar_core::RojoPending>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RojoState {
-    NotConnected,
-    Connecting,
-    /// Waiting for the user to accept its first sync.
-    Confirming,
-    Connected,
-    Error,
+/// Instances Rojo removed from a Studio that were only there, copied just before (bridge 15).
+#[derive(Debug, Deserialize)]
+pub struct Removed {
+    /// Their full names ("Workspace.Map"), and those that could not be copied.
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub skipped: Vec<String>,
+    /// The copies, as a base64 binary model; or why there are none.
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// A hydrate's outcome, in subtrees: Hangar's nodes it matched and lacks, and Studio-only children
@@ -273,6 +283,13 @@ fn route(engine: &Arc<Server>, port: u16, request: &mut tiny_http::Request) -> (
         (true, "upload", Some(id)) => match parse::<Value>(request, MAX_CHANGES_BODY) {
             Ok(upload) => {
                 engine.upload(id, upload);
+                (200, json!({}))
+            }
+            Err(error) => (400, json!({ "error": error })),
+        },
+        (true, "removed", Some(id)) => match parse::<Removed>(request, MAX_CHANGES_BODY) {
+            Ok(removed) => {
+                engine.host().rojo_removed(id, removed);
                 (200, json!({}))
             }
             Err(error) => (400, json!({ "error": error })),

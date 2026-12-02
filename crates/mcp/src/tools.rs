@@ -254,9 +254,18 @@ fn all() -> Vec<(Offered, Value)> {
                     revision, each Studio's applied revision, files that failed to load, last log, writeback on or \
                     off, divergences, journal) and the Studios import can read. resolve: settle divergences by key \
                     (none for all), keep files or studio. build: a .rbxl of the project at path. import: a project in \
-                    path (an empty folder) from a Studio listed by status.",
+                    path (an empty folder) from a Studio listed by status. rojo: for a lane that syncs with Rojo, \
+                    where Studio edits reach files only with a pull.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["status", "resolve", "build", "import"]},
+                    "action": {"type": "string", "enum": ["status", "resolve", "build", "import", "rojo"]},
+                    "rojo": {"type": "string", "enum":
+                        ["connect", "disconnect", "accept", "abort", "pull", "restore"],
+                        "description": "For rojo. accept or abort answers Rojo's first sync. pull writes what Studio \
+                            has to the files: Studio wins, so preview first. restore puts back a backup of what Rojo \
+                            removed from Studio"},
+                    "preview": {"type": "boolean", "description": "For pull: only list the files"},
+                    "backup": {"type": "string", "description": "For restore: an id from status; the newest if \
+                        omitted"},
                     "path": {"type": "string", "description": "Relative to your working directory"},
                     "place": {"type": "string", "description": "For build in Hangar; omit for your lane's"},
                     "keys": {"type": "array", "items": {"type": "string"}},
@@ -323,6 +332,7 @@ fn all() -> Vec<(Offered, Value)> {
 fn sync_actions(host: HostKind) -> &'static [&'static str] {
     match host {
         HostKind::Studio => &["status", "import"],
+        HostKind::App => &["status", "resolve", "build", "import", "rojo"],
         _ => &["status", "resolve", "build", "import"],
     }
 }
@@ -336,6 +346,11 @@ pub fn specs(host: HostKind, check: bool) -> Vec<Value> {
         .map(|(_, mut spec)| {
             if spec["name"] == "sync" {
                 spec["inputSchema"]["properties"]["action"]["enum"] = json!(sync_actions(host));
+                if host != HostKind::App
+                    && let Some(properties) = spec["inputSchema"]["properties"].as_object_mut()
+                {
+                    properties.retain(|name, _| !["rojo", "preview", "backup"].contains(&name.as_str()));
+                }
                 if host == HostKind::Studio {
                     spec["description"] = json!(
                         "Nothing syncs files here yet. status: the open Studios import can read. import: make a \
@@ -538,7 +553,11 @@ fn sync_status(cwd: &Path, targets: &[TargetSync], studios: &[OpenStudio]) -> St
                     _ => "custom",
                 };
                 let port = t.port.map(|p| format!(" on port {p}")).unwrap_or_default();
-                format!("{tool} server {}{port}", format!("{state:?}").to_lowercase())
+                let pull = match mode {
+                    SyncMode::Rojo => ", Studio edits reach files only with sync rojo pull",
+                    _ => "",
+                };
+                format!("{tool} server {}{port}{pull}", format!("{state:?}").to_lowercase())
             }
         };
         let _ = write!(head, ": {state}");
@@ -555,6 +574,12 @@ fn sync_status(cwd: &Path, targets: &[TargetSync], studios: &[OpenStudio]) -> St
         }
         lines.push(head);
         lines.extend(t.warning.iter().map(|warning| format!("  {warning}")));
+        let rojo = t.rojo.as_ref();
+        if let Some(state) = rojo.and_then(|r| r.state) {
+            lines.push(format!("  Rojo in Studio: {state:?}"));
+        }
+        let backups = rojo.into_iter().flat_map(|r| &r.backups).filter(|b| b.restorable()).take(5);
+        lines.extend(backups.map(|b| format!("  Backup {} of what Rojo removed: {}", b.id, b.summary())));
         if hangar && behind {
             for studio in &t.studios {
                 lines.push(match (&studio.problem, studio.applied) {
@@ -691,6 +716,7 @@ mod tests {
             journal: Some(PathBuf::from("/data/journal/Lobby-1a2b3c4d")),
             locked_by: None,
             warning: None,
+            rojo: None,
         }
     }
 

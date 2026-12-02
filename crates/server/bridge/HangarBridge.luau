@@ -37,9 +37,11 @@
 -- goes back with the next poll too. Everything in an answer comes from Hangar's port and is
 -- validated before use.
 --
--- With HangarRojo in the Rojo plugin (HangarRojo.luau), or Rojo Manager's bridge, an answer's `rojo`
--- names the Rojo server to connect Rojo to (bridge 13), passed on through attributes on a Folder in CoreGui; each poll reports
--- where Rojo stands. Each poll also names another tool (Rojo, Argon) that lately wrote to this
+-- With HangarRojo in the Rojo plugin (HangarRojo.luau), an answer's `rojo` names the Rojo server to
+-- connect Rojo to (bridge 13), passed on through attributes on a Folder in CoreGui; each poll reports
+-- where Rojo stands. The actions `rojo`, `capture` and `restore` (bridge 15) ask HangarRojo for
+-- something, read synced instances for a pull, and put a backup back; copies of what Rojo removes
+-- that is only in Studio go to /removed. Each poll also names another tool (Rojo, Argon) that lately wrote to this
 -- Studio, so Hangar can warn when two sync one place.
 --
 -- Hangar MCP's Studio tools (bridge 8) run in the child ModuleScript Tools: the `tool` action, in
@@ -76,7 +78,7 @@ local Sync = require(script.Sync)
 local Tools = require(script.Tools)
 local Widget = require(script.Widget)
 
-local VERSION = 14
+local VERSION = 15
 -- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
@@ -219,7 +221,7 @@ end
 local playing: string? = nil
 local players = 0
 
--- The Folder in CoreGui that HangarRojo or Rojo Manager's bridge keeps, when the Rojo plugin has one.
+-- The Folder in CoreGui that HangarRojo keeps, when the Rojo plugin has one.
 local ROJO_FOLDER = "RojoLink"
 local ROJO_STATES = { NotConnected = true, Connecting = true, Confirming = true, Connected = true, Error = true }
 local function rojoFolder(): Instance?
@@ -235,11 +237,32 @@ local function rojoStatus(): any?
 		return nil
 	end
 	local port, problem = folder:GetAttribute("At"), folder:GetAttribute("Error")
+	local pending = folder:GetAttribute("Pending")
+	local decoded, summary = pcall(HttpService.JSONDecode, HttpService, pending)
 	return {
 		state = state,
 		port = if type(port) == "number" and port % 1 == 0 and port > 0 and port < 65536 then port else nil,
 		error = if type(problem) == "string" then problem else nil,
+		pending = if type(pending) == "string" and decoded then summary else nil,
 	}
+end
+
+-- Ask HangarRojo for one of its actions; errors with why it failed.
+local function askRojo(action: string): any
+	local folder = rojoFolder()
+	local ask = folder and folder:FindFirstChild("Ask")
+	if not ask or not ask:IsA("BindableFunction") then
+		error(
+			"This Studio's Rojo plugin is not Hangar's, or an older one. Install it in Hangar's Settings > Agents, "
+				.. "then restart Studio.",
+			0
+		)
+	end
+	local ok, value = (ask :: BindableFunction):Invoke(action)
+	if not ok then
+		error(tostring(value), 0)
+	end
+	return value
 end
 
 -- Tell HangarRojo which server to connect Rojo to; nil for none, which ends a session it started.
@@ -521,6 +544,134 @@ local function export()
 	return { containers = #roots, skipped = skipped }
 end
 
+-- Marks each copy in a backup with the full name it had, so restore finds its parent.
+local BACKUP_PATH_ATTRIBUTE = "HangarPath"
+
+-- Send Hangar the copies HangarRojo made of what Rojo removed. A copy that cannot be sent still sends
+-- the names, with why.
+local function sendRemovals()
+	local folder = rojoFolder()
+	if not folder or folder:GetAttribute("Removed") == nil then
+		return
+	end
+	local ok, taken = pcall(askRojo, "removals")
+	if not ok or type(taken) ~= "table" then
+		return
+	end
+	for _, removal in taken do
+		for index, copy in removal.copies do
+			copy:SetAttribute(BACKUP_PATH_ATTRIBUTE, removal.paths[index])
+		end
+		local report: any = { paths = removal.paths, skipped = removal.skipped }
+		if #removal.copies > 0 then
+			local made, data = pcall(function()
+				return buffer.tostring(
+					EncodingService:Base64Encode(SerializationService:SerializeInstancesAsync(removal.copies))
+				)
+			end)
+			report.data, report.error = if made then data else nil, if made then nil else tostring(data)
+		end
+		for _, copy in removal.copies do
+			copy:Destroy()
+		end
+		local sent, problem = post(`removed/{bridgeId}`, report)
+		if not sent then
+			report.data, report.error = nil, problem
+			post(`removed/{bridgeId}`, report)
+		end
+	end
+end
+
+-- The instance at a full name ("Workspace.Map"), or nil. A name with a dot in it is found only when
+-- nothing else matches it better, level by level.
+local function findFullName(path: string): Instance?
+	local function under(parent: Instance, rest: string): Instance?
+		for _, child in parent:GetChildren() do
+			if child.Name == rest then
+				return child
+			elseif string.sub(rest, 1, #child.Name + 1) == `{child.Name}.` then
+				local found = under(child, string.sub(rest, #child.Name + 2))
+				if found then
+					return found
+				end
+			end
+		end
+		return nil
+	end
+	return under(game, path)
+end
+
+-- Put a backup's copies (args.data, a base64 binary model) back under their old parents, as one
+-- undoable step. Copies whose parent is gone are left out and counted as missing.
+local function restoreBackup(args)
+	if type(args.data) ~= "string" then
+		error("restore needs data", 0)
+	end
+	local copies = SerializationService:DeserializeInstancesAsync(EncodingService:Base64Decode(buffer.fromstring(args.data)))
+	local history = game:GetService("ChangeHistoryService")
+	local recording = history:TryBeginRecording("Hangar: Restore backup")
+	local restored, missing = 0, 0
+	for _, copy in copies do
+		local path = copy:GetAttribute(BACKUP_PATH_ATTRIBUTE)
+		copy:SetAttribute(BACKUP_PATH_ATTRIBUTE, nil)
+		-- The copy has its old name, so what comes before it is the parent, dots and all.
+		local above = if type(path) == "string" then string.sub(path, 1, -#copy.Name - 2) else ""
+		local parent = if above ~= "" then findFullName(above) else nil
+		if parent then
+			copy.Parent = parent
+			restored += 1
+		else
+			copy:Destroy()
+			missing += 1
+		end
+	end
+	if recording then
+		history:FinishRecording(recording, Enum.FinishRecordingOperation.Commit)
+	end
+	return { restored = restored, missing = missing }
+end
+
+-- For a pull: post the instances at args.roots (paths of names under the DataModel) to /upload. A
+-- service cannot be serialized, so its children go instead. All of it is serialized at once, so
+-- references between the instances survive. `entries` says what was sent, in order.
+local function captureRoots(args)
+	if type(args.roots) ~= "table" then
+		error("capture needs roots", 0)
+	end
+	local instances, entries, missing = {}, {}, {}
+	for _, path in args.roots do
+		local target: Instance? = game
+		for _, name in path do
+			target = target and target:FindFirstChild(name)
+		end
+		if not target or (target.Parent ~= game and not target.Archivable) then
+			table.insert(missing, table.concat(path, "."))
+		elseif target.Parent == game then
+			local count = 0
+			for _, child in target:GetChildren() do
+				-- Serializing leaves these out, such as Rojo's session lock.
+				if child.Archivable then
+					table.insert(instances, child)
+					count += 1
+				end
+			end
+			table.insert(entries, { path = path, count = count, children = true })
+		else
+			table.insert(instances, target)
+			table.insert(entries, { path = path, count = 1 })
+		end
+	end
+	local data = ""
+	if #instances > 0 then
+		data = buffer.tostring(EncodingService:Base64Encode(SerializationService:SerializeInstancesAsync(instances)))
+	end
+	local ok, problem = post(`upload/{bridgeId}`, { entries = entries, missing = missing, data = data })
+	if not ok then
+		error(`Hangar did not take the instances: {problem}`, 0)
+	end
+	return { entries = #entries }
+end
+
 -- Select the synced instances `args.ids` names, as far as this Studio has them.
 local function selectIds(args)
 	if type(args.ids) ~= "table" then
@@ -695,6 +846,17 @@ local actions = {
 	export = export,
 	select = selectIds,
 	render = render,
+	-- Ask HangarRojo for args.ask: connect, disconnect, accept or abort.
+	rojo = function(args)
+		if type(args.ask) ~= "string" then
+			error("rojo needs ask", 0)
+		end
+		markActive()
+		askRojo(args.ask)
+		return {}
+	end,
+	capture = captureRoots,
+	restore = restoreBackup,
 	-- Settle where this Studio and the files disagree, for the files or for Studio (Sync.resolve).
 	resolve = Sync.resolve,
 	-- Start a playtest: args.mode "play" (solo, with a player), "run" (the server only) or "multi"
@@ -819,6 +981,9 @@ local function poll(context: string, mine: number)
 	local diverged: Sync.Diverged? = nil
 	while loaded and session == mine do
 		local started = os.clock()
+		if edit then
+			task.spawn(sendRemovals)
+		end
 		local report = {
 			context = context,
 			placeId = game.PlaceId,

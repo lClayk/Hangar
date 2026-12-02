@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::bridge::{
-    self, BridgePort, Changes, Context, Diverged, Level, OutputBatch, Poll, Reported, RojoLink, Selection, SyncTool,
+    self, BridgePort, Changes, Context, Diverged, Level, OutputBatch, Poll, Removed, Reported, RojoLink, Selection,
+    SyncTool,
 };
 use crate::link::Link;
 
@@ -56,6 +57,10 @@ const SETTLE: Duration = Duration::from_millis(30);
 pub const SYNC_BRIDGE: u32 = 4;
 /// The first bridge version that sends Studio's edits back (two-way sync).
 pub const WRITEBACK_BRIDGE: u32 = 5;
+/// The first bridge version that passes on commands to HangarRojo, captures and restores.
+const ROJO_BRIDGE: u32 = 15;
+/// How long Rojo may take to do what it was asked, such as its first sync.
+const ROJO_TIMEOUT: Duration = Duration::from_secs(45);
 /// The first bridge version that syncs into a playtest's server, imports, selects and renders.
 pub const PLAYTEST_BRIDGE: u32 = 6;
 /// The first bridge version with the connect widget: after a hydrate that finds Studio and the
@@ -189,6 +194,33 @@ pub enum Event {
     Notice(String),
 }
 
+/// Instances read from a Studio for a pull.
+#[derive(Debug, Default, Deserialize)]
+pub struct Capture {
+    /// What `model`'s root instances are, in order.
+    #[serde(default)]
+    pub entries: Vec<CaptureEntry>,
+    /// The roots Studio does not have.
+    #[serde(default)]
+    pub missing: Vec<String>,
+    /// `model` as Studio sent it.
+    #[serde(default)]
+    data: String,
+    /// The instances, as a binary model; empty for none.
+    #[serde(skip)]
+    pub model: Vec<u8>,
+}
+
+/// A run of root instances in a capture: the one at `path`, or with `children` the children of the
+/// service there.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CaptureEntry {
+    pub path: Vec<String>,
+    pub count: usize,
+    #[serde(default)]
+    pub children: bool,
+}
+
 /// A bridge port connection: the client's port and the server's.
 pub type Connection = (u16, u16);
 
@@ -231,6 +263,8 @@ pub trait Host: Send + Sync + 'static {
     fn rojo_offer(&self, _bridge: u64) -> Option<RojoOffer> {
         None
     }
+    /// Keep copies of what Rojo is removing from an Edit-mode bridge's Studio.
+    fn rojo_removed(&self, _bridge: u64, _removed: Removed) {}
     /// The target a batch of Output belongs to.
     fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Option<TargetId>;
     /// Whether a bridge's token is one this host put in a place file it opened (once each).
@@ -500,6 +534,7 @@ impl State {
                 studios,
                 bridge: edits.first().map(|(_, b)| b.status.bridge.unwrap_or(0)),
                 warning: other_sync.filter(|_| hangar).map(|tool| two_syncs(tool, "Hangar")),
+                rojo: None,
             },
             playtest: match reported.and_then(|r| r.playtest.as_deref()) {
                 Some("play") => Some(Playtest::Play),
@@ -1694,6 +1729,44 @@ impl Server {
         let export = self.run_for_upload(bridge, "export", json!({}))?;
         let roots = export_roots(&export)?;
         hangar_sync::import(folder, name, &roots)
+    }
+
+    /// Ask the Rojo in the target's Studio for something (see `actions` in HangarRojo.luau).
+    pub fn ask_rojo(&self, id: &TargetId, ask: &str) -> Result<(), String> {
+        let bridge = self.edit_bridge(id)?;
+        self.require(bridge, ROJO_BRIDGE, "This")?;
+        self.link.run(bridge, "rojo", json!({ "ask": ask }), ROJO_TIMEOUT).map(drop)
+    }
+
+    /// Read the instances at `roots`, paths of names under the DataModel, from the target's Studio.
+    pub fn capture(&self, id: &TargetId, roots: &[Vec<String>]) -> Result<Capture, String> {
+        use base64::Engine as _;
+        let bridge = self.edit_bridge(id)?;
+        self.require(bridge, ROJO_BRIDGE, "Pull")?;
+        let upload = self.run_for_upload(bridge, "capture", json!({ "roots": roots }))?;
+        let mut capture: Capture =
+            serde_json::from_value(upload).map_err(|e| format!("Studio sent an unreadable capture: {e}"))?;
+        // Untrusted: only what was asked for may reach the files.
+        if capture.entries.iter().any(|entry| !roots.contains(&entry.path)) {
+            return Err("Studio sent instances the project does not sync".into());
+        }
+        capture.missing = hangar_core::rojo::clip(capture.missing);
+        let model = base64::engine::general_purpose::STANDARD.decode(&capture.data);
+        capture.model = model.map_err(|e| format!("Studio sent a damaged capture: {e}"))?;
+        capture.data = String::new();
+        Ok(capture)
+    }
+
+    /// Put a backup's copies back where they were, in the target's Studio: (restored, left out
+    /// because their parent is gone).
+    pub fn restore(&self, id: &TargetId, model: &[u8]) -> Result<(u64, u64), String> {
+        use base64::Engine as _;
+        let bridge = self.edit_bridge(id)?;
+        self.require(bridge, ROJO_BRIDGE, "Restoring")?;
+        let data = base64::engine::general_purpose::STANDARD.encode(model);
+        let result = self.link.run(bridge, "restore", json!({ "data": data }), EXPORT_TIMEOUT)?;
+        let count = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
+        Ok((count("restored"), count("missing")))
     }
 
     /// Select in the target's Studio the instances `file` makes (a script, a model file or a

@@ -12,6 +12,7 @@ pub mod changes;
 mod command;
 pub mod demo;
 pub mod discover;
+pub mod rojo;
 mod settings;
 pub mod skills;
 mod snapshot;
@@ -19,6 +20,7 @@ mod store;
 
 pub use changes::{ChangeOp, StudioChange};
 pub use command::{Applied, Command};
+pub use rojo::{Pulled, RojoAction, RojoBackup, RojoChanges, RojoDone, RojoPending, RojoState, RojoSync};
 pub use settings::{
     Choice, Editor, ExpiryWarning, IdleClose, NewPlaces, Notify, Settings, SyncTool, Theme, Unanswered,
     custom_background, data_dir,
@@ -557,6 +559,9 @@ pub struct SyncStatus {
     /// second tool writes to it.
     #[serde(default)]
     pub warning: Option<String>,
+    /// Rojo mode: where Rojo stands, and its backups.
+    #[serde(default)]
+    pub rojo: Option<RojoSync>,
 }
 
 /// One Studio of a Hangar-synced place or lane.

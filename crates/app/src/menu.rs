@@ -10,7 +10,7 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{AgentId, Choice, Command, Editor, PlaceFlag, RulePreset, Studio};
+use hangar_core::{AgentId, Choice, Command, Editor, PlaceFlag, RojoAction, RojoState, RulePreset, Studio};
 
 use crate::theme::rgb;
 use crate::theme::*;
@@ -86,6 +86,12 @@ pub enum MenuAction {
     OpenPlaceFolder(usize),
     /// Opens place `index`'s journal: copies of the files two-way sync overwrote or deleted.
     OpenJournal(usize),
+    /// Connects or disconnects the Rojo in place `.0`'s Studio.
+    RojoConnect(usize, bool),
+    PullPlace(usize),
+    PlaceBackups(usize),
+    /// Installs the tools and packages place `index`'s project names.
+    InstallTools(usize),
     RemovePlace(usize),
     SetEditor(Editor),
 }
@@ -249,6 +255,28 @@ impl Hangar {
                 rows.push(item(Lead::Icon("window"), "Open in Studio", MenuAction::OpenInStudio(index)));
                 rows.push(item(Lead::Icon("pencil"), "Edit", MenuAction::EditPlace(index)));
                 rows.push(item(Lead::Icon("folder"), "Open folder", MenuAction::OpenPlaceFolder(index)));
+                if self.tool_files(index).is_some() {
+                    rows.push(item(Lead::Icon("arrow-down"), "Install tools", MenuAction::InstallTools(index)));
+                }
+                if place.mode == hangar_core::SyncMode::Rojo
+                    && let Some(rojo) = &place.sync.rojo
+                {
+                    rows.push(Row::Rule);
+                    match rojo.state {
+                        None => {}
+                        Some(RojoState::NotConnected | RojoState::Error) => {
+                            rows.push(item(Lead::Icon("play"), "Connect Rojo", MenuAction::RojoConnect(index, true)));
+                        }
+                        Some(_) => {
+                            let action = MenuAction::RojoConnect(index, false);
+                            rows.push(item(Lead::Icon("stop"), "Disconnect Rojo", action));
+                        }
+                    }
+                    rows.push(item(Lead::Icon("arrow-down"), "Pull from Studio", MenuAction::PullPlace(index)));
+                    if !rojo.backups.is_empty() {
+                        rows.push(item(Lead::Icon("refresh"), "Backups", MenuAction::PlaceBackups(index)));
+                    }
+                }
                 // Hangar sync's switches, checked while on; the place's card tags what they change.
                 if place.mode == hangar_core::SyncMode::Hangar {
                     rows.push(Row::Rule);
@@ -377,6 +405,27 @@ impl Hangar {
                 if let Some(journal) = self.workspace().places.get(place).and_then(|p| p.sync.journal.clone()) {
                     let _ = std::fs::create_dir_all(&journal);
                     cx.open_with_system(&journal);
+                }
+            }
+            MenuAction::RojoConnect(place, on) => {
+                let action = if on { RojoAction::Connect } else { RojoAction::Disconnect };
+                if let Some(place) = self.workspace().places.get(place).map(|p| p.name.clone()) {
+                    self.rojo(place, 0, action);
+                }
+            }
+            MenuAction::PullPlace(place) => {
+                if let Some(place) = self.workspace().places.get(place).map(|p| p.name.clone()) {
+                    self.open_pull(place, window, cx);
+                }
+            }
+            MenuAction::PlaceBackups(place) => {
+                if let Some(place) = self.workspace().places.get(place).map(|p| p.name.clone()) {
+                    self.show(crate::forms::Overlay::Backups(place), None, window, cx);
+                }
+            }
+            MenuAction::InstallTools(place) => {
+                if let Some(files) = self.tool_files(place) {
+                    self.console(crate::rojo::install_tools(&files), cx);
                 }
             }
             MenuAction::RemovePlace(place) => self.remove_place(place, window, cx),

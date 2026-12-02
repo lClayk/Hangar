@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
-use hangar_core::{AgentId, Command, WorkspaceId};
+use hangar_core::{AgentId, Command, RojoAction, RojoDone, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -47,6 +47,14 @@ pub enum ToHost {
         workspace: WorkspaceId,
         place: String,
         lane: u8,
+    },
+    /// Do `action` with Rojo for place `place` (`lane` 0) or its lane; the answer carries `id`.
+    Rojo {
+        id: u64,
+        workspace: WorkspaceId,
+        place: String,
+        lane: u8,
+        action: RojoAction,
     },
     /// Ask Roblox again about the secret stored for key `key` (its id); the host reads the secret
     /// itself, so it never reaches the window.
@@ -115,6 +123,10 @@ pub enum ToWindow {
     SyncLog {
         id: u64,
         lines: Vec<String>,
+    },
+    Rojo {
+        id: u64,
+        result: Result<RojoDone, String>,
     },
     /// How a revert went: what to tell the user, or why nothing was reverted.
     Reverted {
