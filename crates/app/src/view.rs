@@ -194,6 +194,8 @@ pub struct Hangar {
     pub focus: FocusHandle,
     /// Hangar's shortcuts, seen before any focused input (see `on_key`).
     _keys: Subscription,
+    /// The first launch's setup, while it runs (see `setup.rs`).
+    pub setup: Option<crate::setup::Setup>,
     /// Skills reload when the window comes back to the front, and save when it leaves.
     _activation: Subscription,
 }
@@ -239,7 +241,8 @@ impl Hangar {
                 this.reload_skills(cx);
                 this.check_skills(false, cx);
                 // Back from signing in to GitHub or installing a CLI, Settings > Agents shows it.
-                if this.page == Page::Settings(Section::Agents) {
+                let connecting = this.setup.as_ref().is_some_and(|s| s.step == crate::setup::Step::Connect);
+                if this.page == Page::Settings(Section::Agents) || connecting {
                     this.read_agent_setup(cx);
                 }
             } else {
@@ -265,6 +268,7 @@ impl Hangar {
             bridge: snapshot.bridge,
             key_check: 0,
             skill_write: None,
+            setup: (!settings.welcomed).then(Default::default),
             _activation: activation,
             collapsed: Vec::new(),
             motion: Motion::default(),
@@ -321,7 +325,11 @@ impl Hangar {
     /// Hangar's keys. They are seen before the focused input, since inputs keep Enter and the
     /// arrows to themselves; a key handled here goes no further.
     fn on_key(&mut self, keys: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings.welcomed {
+        // The setup takes the keys, except while a dialog is open over it.
+        if self.setting_up() && self.overlay.is_none() {
+            if !self.focus_on_button(window, cx) && self.setup_key(&keys.key, cx) {
+                cx.stop_propagation();
+            }
             return;
         }
         let ctrl = keys.modifiers.control || keys.modifiers.platform;
@@ -362,8 +370,8 @@ impl Hangar {
             }
             "up" if palette => self.palette_step(-1, cx),
             "down" if palette => self.palette_step(1, cx),
-            "k" if ctrl => self.open_palette(window, cx),
-            "," if ctrl => self.go(Page::Settings(Section::Appearance), cx),
+            "k" if ctrl && !self.setting_up() => self.open_palette(window, cx),
+            "," if ctrl && !self.setting_up() => self.go(Page::Settings(Section::Appearance), cx),
             "a" if free && ctrl_shift => self.decide_top(Decision::Allow, cx),
             "d" if free && ctrl_shift => self.decide_top(Decision::Deny, cx),
             "up" if free && keys.modifiers.alt => self.step_agent(-1, cx),
@@ -1126,9 +1134,6 @@ impl Hangar {
 
 impl Render for Hangar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.settings.welcomed {
-            return crate::welcome::render(self, window, cx);
-        }
         self.sync_skill_editor(window, cx);
         orb::begin_frame(window);
         self.width = window.viewport_size().width;
@@ -1145,8 +1150,22 @@ impl Render for Hangar {
             .font_family(FONT)
             .text_size(TEXT_BASE)
             .text_color(rgb(c().text))
-            .children(backdrop::layer(window))
-            .child(self.render_title_bar(cx))
+            .children(backdrop::layer(window));
+        // Under the setup there is nothing to draw until it leaves.
+        let root = if self.setting_up() { root } else { self.render_app(root, now, cx) }
+            .children(crate::setup::layer(self, window, cx))
+            .children(self.render_overlay(cx))
+            .children(self.toast.as_ref().map(|t| toast(t.text.clone(), t.seq, t.leaving)))
+            .into_any_element();
+        end_frame(window);
+        root
+    }
+}
+
+impl Hangar {
+    /// The title bar, sidebar, page and what floats over them, in `root`.
+    fn render_app(&self, root: Stateful<Div>, now: SystemTime, cx: &mut Context<Self>) -> Stateful<Div> {
+        root.child(self.render_title_bar(cx))
             .child(
                 div().flex().flex_1().min_h_0().pr(px(8.)).pb(px(8.)).child(self.render_sidebar(now, cx)).child(
                     div()
@@ -1167,11 +1186,6 @@ impl Render for Hangar {
             )
             .children(self.render_menu(cx))
             .children(crate::update_view::popover(self, cx))
-            .children(self.render_overlay(cx))
-            .children(self.toast.as_ref().map(|t| toast(t.text.clone(), t.seq, t.leaving)))
-            .into_any_element();
-        end_frame(window);
-        root
     }
 }
 

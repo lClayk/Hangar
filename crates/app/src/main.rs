@@ -27,6 +27,7 @@ mod overview;
 mod pages;
 mod places;
 mod platform;
+mod setup;
 mod sources;
 mod startup;
 mod telemetry;
@@ -36,7 +37,6 @@ mod ui;
 mod update_view;
 mod updates;
 mod view;
-mod welcome;
 mod window;
 
 fn main() {

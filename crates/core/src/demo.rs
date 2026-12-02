@@ -64,6 +64,12 @@ fn scope(name: &str, operations: &[&str]) -> Scope {
     Scope { name: name.into(), operations: operations.iter().map(|op| op.to_string()).collect() }
 }
 
+/// Whether `key` reaches the demo's experiences and nothing else.
+pub fn only_reaches_demo(key: &Key) -> bool {
+    let demo = [MY_GAME_LIVE, MY_GAME_TEST, OBBY_LIVE, OBBY_TEST];
+    !key.universes.is_empty() && key.universes.iter().all(|id| demo.contains(id))
+}
+
 /// The demo account, its games' folders under `folders`. The demo keys have no secrets.
 pub fn account(now: SystemTime, folders: &Path) -> Account {
     // One key reaches both games' live experiences and MyGame's test one; Obby Rush's test

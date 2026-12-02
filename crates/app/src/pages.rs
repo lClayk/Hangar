@@ -856,7 +856,7 @@ fn status_line(glyph: Option<(&'static str, u32)>, text: impl Into<SharedString>
 
 /// Connect an agent: per client, whether Hangar MCP is in its config and pointing at this Hangar,
 /// with Add, Update or Remove, which run the client's own CLI, and a copy of the add line.
-fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
+pub fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let server = crate::connect::server();
     let rows = Client::ALL.into_iter().zip(&view.hookups).enumerate().map(|(index, (client, row))| {
         let status = match (&row.error, &row.hookup) {
@@ -1096,7 +1096,7 @@ fn editor_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
 
 /// "Start with Windows": a switch over the registry's Run value (`startup.rs`), or a plain note in
 /// an isolated profile, which cannot start with Windows.
-fn startup_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
+pub fn startup_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let hint = Some("Hangar starts in the tray when you sign in, so agents can always reach it.");
     let Some(on) = view.startup else {
         return setting("Start with Windows", hint, status_line(None, "Unavailable in isolated profiles"));
@@ -1147,7 +1147,7 @@ fn sent_row() -> Div {
     setting("See what's sent", Some(hint), button)
 }
 
-/// What Hangar may send, one switch each: in Settings > Privacy and on the welcome screen.
+/// What Hangar may send, one switch each: in Settings > Privacy and in the setup.
 pub fn sharing(view: &Hangar, cx: &mut Context<Hangar>) -> [AnyElement; 3] {
     let s = &view.settings;
     [
@@ -1296,6 +1296,13 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 startup_row(view, cx).into_any_element(),
                 logs,
                 restart_row(view, cx).into_any_element(),
+                setting(
+                    "Setup",
+                    Some("The steps Hangar opened with the first time."),
+                    button("run-setup", "Run again", Tone::Secondary, None)
+                        .on_click(cx.listener(|this, _, _, cx| this.open_setup(cx))),
+                )
+                .into_any_element(),
                 setting(
                     "Data folder",
                     Some("Settings, games and agent history live here."),

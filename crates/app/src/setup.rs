@@ -1,0 +1,475 @@
+//! The setup a first launch opens with: look, agents and Studio, the first game, and what Hangar
+//! may send. It shows until finished once (`Settings::welcomed`); Settings > About runs it again.
+//! Skip jumps to the privacy step, never past it.
+//!
+//! Its motion plays once and ends: the gate's door rolls up on the first step, each step's parts
+//! rise in one after the other, and finishing lifts the whole screen like a hangar door. Windows'
+//! "Animation effects" off skips it all (see `ui::span`).
+
+use std::time::Duration;
+
+use gpui_kit::component::TitleBar;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use hangar_core::{Command, Theme, Workspace, demo};
+
+use crate::connect::{Hookup, Row};
+use crate::theme::rgb;
+use crate::theme::*;
+use crate::ui::*;
+use crate::view::{Hangar, TITLE_BAR, avatar, eid};
+use crate::{appearance, backdrop, pages};
+
+const POLICY: &str = "https://github.com/lClayk/Hangar/blob/main/PRIVACY.md";
+/// Four theme tiles and their gaps.
+const WIDTH: f32 = 674.;
+/// How long the finish takes to lift the screen away.
+const LIFT: u64 = 700;
+const GATE: f32 = 168.;
+
+/// The themes the look step offers; Settings > Appearance has the rest.
+const THEMES: [Theme; 8] = [
+    Theme::Obsidian,
+    Theme::Graphite,
+    Theme::VioletDaybreak,
+    Theme::AuroraNight,
+    Theme::LagoonMorning,
+    Theme::SeafoamNoon,
+    Theme::EmberDusk,
+    Theme::StarRiver,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Welcome,
+    Look,
+    Connect,
+    Game,
+    Privacy,
+}
+
+impl Step {
+    const ALL: [Step; 5] = [Step::Welcome, Step::Look, Step::Connect, Step::Game, Step::Privacy];
+}
+
+/// The running setup.
+pub struct Setup {
+    pub step: Step,
+    /// Counts step changes, so each step's motion plays once when it opens.
+    seq: usize,
+    /// The step opened by going back, so it comes in from the left.
+    back: bool,
+    /// Finished: the screen is lifting off the app, which already takes input.
+    pub leaving: bool,
+}
+
+impl Default for Setup {
+    fn default() -> Setup {
+        Setup { step: Step::Welcome, seq: 0, back: false, leaving: false }
+    }
+}
+
+impl Hangar {
+    /// The setup covers the window and takes its input.
+    pub fn setting_up(&self) -> bool {
+        self.setup.as_ref().is_some_and(|setup| !setup.leaving)
+    }
+
+    /// Opens the setup from its start, for Settings > About.
+    pub fn open_setup(&mut self, cx: &mut Context<Self>) {
+        self.setup = Some(Setup::default());
+        cx.notify();
+    }
+
+    fn setup_go(&mut self, step: Step, cx: &mut Context<Self>) {
+        let Some(setup) = &mut self.setup else { return };
+        setup.back = (step as usize) < setup.step as usize;
+        setup.step = step;
+        setup.seq += 1;
+        if step == Step::Connect {
+            self.read_agent_setup(cx);
+        }
+        cx.notify();
+    }
+
+    /// Enter goes on, Escape goes back, and closes a setup run again from its first step. The privacy
+    /// step wants a click on one of its answers.
+    pub fn setup_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(setup) = &self.setup else { return false };
+        let at = setup.step as usize;
+        if key == "escape" && at == 0 && self.settings.welcomed {
+            self.setup = None;
+            cx.notify();
+            return true;
+        }
+        let to = match key {
+            "enter" if setup.step != Step::Privacy => at + 1,
+            "escape" if at > 0 => at - 1,
+            _ => return false,
+        };
+        self.setup_go(Step::ALL[to], cx);
+        true
+    }
+
+    /// Ends the setup with the privacy switches as they stand, or all of them on.
+    fn setup_finish(&mut self, share_all: bool, cx: &mut Context<Self>) {
+        self.update_settings(
+            |s| {
+                if share_all {
+                    (s.count_off, s.usage_data, s.crash_reports) = (false, true, true);
+                }
+                s.welcomed = true;
+            },
+            cx,
+        );
+        let Some(setup) = &mut self.setup else { return };
+        setup.leaving = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(span(LIFT) + Duration::from_millis(50)).await;
+            this.update(cx, |this, cx| {
+                // Unless it was opened again meanwhile.
+                if !this.setting_up() {
+                    this.setup = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Removes the demo games and the keys that reach only them. Needs a game of the user's own.
+    fn remove_demo(&mut self, cx: &mut Context<Self>) {
+        let (demos, own): (Vec<_>, Vec<_>) = self.account.workspaces.iter().partition(|w| is_demo(w));
+        let Some(keep) = own.last().map(|w| w.id) else { return };
+        let games: Vec<_> = demos.into_iter().map(|w| w.id).collect();
+        let keys: Vec<_> =
+            self.account.keys.iter().filter(|k| demo::only_reaches_demo(k)).map(|k| k.id.clone()).collect();
+        for workspace in games {
+            self.run(Command::RemoveWorkspace { workspace });
+        }
+        for key in keys {
+            self.run(Command::RemoveKey { key });
+        }
+        let index = self.account.workspaces.iter().position(|w| w.id == keep).unwrap_or(0);
+        self.switch_workspace(index, cx);
+        self.toast("Demo games removed", cx);
+    }
+}
+
+/// A seeded demo game: its folder is in the data folder's `demo`.
+fn is_demo(workspace: &Workspace) -> bool {
+    let Some(demo) = hangar_core::data_dir().map(|dir| dir.join("demo")) else { return false };
+    workspace.folder.as_ref().is_some_and(|folder| folder.starts_with(&demo))
+}
+
+/// The setup's screen over the whole window. While it leaves, it slides up off the app.
+pub fn layer(view: &Hangar, window: &mut Window, cx: &mut Context<Hangar>) -> Option<AnyElement> {
+    let setup = view.setup.as_ref()?;
+    let screen = div()
+        .id("setup")
+        .absolute()
+        .left_0()
+        .top_0()
+        .size_full()
+        .flex()
+        .flex_col()
+        .bg(rgb(c().frame))
+        .children(backdrop::layer(window))
+        .child(TitleBar::new().h(px(TITLE_BAR)))
+        .child(
+            div()
+                .id(eid("setup-scroll", setup.seq))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(div().flex_1())
+                .child(div().w(px(WIDTH)).flex_shrink_0().py(px(16.)).child(step(view, setup, cx)))
+                .child(div().flex_1()),
+        )
+        .when(setup.step != Step::Welcome, |d| d.child(footer(view, setup, cx)));
+    if !setup.leaving {
+        return Some(screen.occlude().into_any_element());
+    }
+    // A hangar door: its slats and lit lower edge show as it goes up.
+    let height = view.height;
+    let slats = div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(px(120.))
+        .flex()
+        .flex_col()
+        .children((0..5).map(|_| div().flex_1().border_t_1().border_color(rgb(alpha(0xffffff, 0.06)))))
+        .child(div().h(px(2.)).bg(rgb(alpha(0xffffff, 0.35))));
+    let lift = Animation::new(span(LIFT)).with_easing(ease_in_out);
+    Some(
+        screen
+            .child(slats)
+            .with_animation("setup-lift", lift, move |el, t| el.top(height * -t).h(height))
+            .into_any_element(),
+    )
+}
+
+/// `el` fading in and settling into place `delay` ms after its step opened, from below or, going
+/// between steps, from the side the step comes from.
+fn rise(setup: &Setup, index: usize, el: impl IntoElement) -> AnyElement {
+    // The lift wraps the screen in its own animation, under which this one would start over.
+    if setup.leaving {
+        return el.into_any_element();
+    }
+    let from = if setup.back { -14. } else { 14. };
+    let sideways = setup.seq > 0;
+    div()
+        .relative()
+        .child(el)
+        .with_animation(
+            ElementId::NamedInteger("setup-rise".into(), (setup.seq * 16 + index) as u64),
+            ease_after(index as u64 * 60, 320),
+            move |el, t| {
+                let off = px(from * (1. - t));
+                let el = el.opacity(t);
+                if sideways { el.left(off) } else { el.top(off) }
+            },
+        )
+        .into_any_element()
+}
+
+fn step(view: &Hangar, setup: &Setup, cx: &mut Context<Hangar>) -> AnyElement {
+    if setup.step == Step::Welcome {
+        return welcome(setup, cx);
+    }
+    let (title, line, parts) = match setup.step {
+        Step::Welcome => unreachable!("drawn above"),
+        Step::Look => (
+            "Pick a look",
+            "Settings > Appearance has more, and your own picture.",
+            vec![appearance::picks(view, &THEMES, cx)],
+        ),
+        Step::Connect => (
+            "Connect your tools",
+            "Agents reach Hangar over MCP, and Hangar reaches Studio through its plugin.",
+            vec![
+                pages::connect(view, cx).into_any_element(),
+                pages::bridge(view, cx).into_any_element(),
+                card([pages::startup_row(view, cx).into_any_element()]).into_any_element(),
+            ],
+        ),
+        Step::Game => ("Add your game", "An agent's work lands in the game whose folder it runs in.", games(view, cx)),
+        Step::Privacy => (
+            "Choose what Hangar sends",
+            match view.settings.welcomed {
+                false => "Nothing is sent until you finish. Settings > Privacy changes it any time.",
+                true => "Settings > Privacy changes it any time.",
+            },
+            vec![card(pages::sharing(view, cx)).into_any_element()],
+        ),
+    };
+    let head = div().mb(px(4.)).child(h1(title)).child(muted(line).mt(px(4.)));
+    let parts = parts.into_iter().enumerate().map(|(i, part)| rise(setup, i + 1, part));
+    div().flex().flex_col().gap(px(16.)).child(rise(setup, 0, head)).children(parts).into_any_element()
+}
+
+fn welcome(setup: &Setup, cx: &mut Context<Hangar>) -> AnyElement {
+    let next = button("setup-start", "Set up Hangar", Tone::Primary, None)
+        .on_click(cx.listener(|this, _, _, cx| this.setup_go(Step::Look, cx)));
+    let skip = button("setup-skip", "Skip", Tone::Ghost, None)
+        .on_click(cx.listener(|this, _, _, cx| this.setup_go(Step::Privacy, cx)));
+    // Under a second and a half, the parts below the gate following it.
+    let gate =
+        div()
+            .size(px(GATE))
+            .with_animation(eid("setup-gate", setup.seq), Animation::new(span(1400)), |el, t| el.child(gate(t)));
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(gate)
+        .child(rise(setup, 5, h1("Welcome to Hangar").mt(px(20.))))
+        .child(rise(setup, 7, muted("Your coding agents, Roblox games and Studio in one place.").mt(px(6.))))
+        .child(rise(setup, 9, div().mt(px(24.)).flex().gap(px(8.)).child(skip).child(next)))
+        .into_any_element()
+}
+
+/// The user's games and the demo's, as two cards.
+fn games(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
+    let (demos, own): (Vec<_>, Vec<_>) = view.account.workspaces.iter().partition(|w| is_demo(w));
+    let create = |label, tone| {
+        button("setup-game", label, tone, Some("plus"))
+            .on_click(cx.listener(|this, _, window, cx| this.open_workspace(None, window, cx)))
+    };
+    let mut rows: Vec<AnyElement> = own
+        .iter()
+        .map(|w| {
+            let places = match w.places.len() {
+                1 => "1 place".to_string(),
+                count => format!("{count} places"),
+            };
+            card_row()
+                .child(avatar(&w.name, 20.).rounded(px(5.)))
+                .child(row_title(w.name.clone()).flex_1().min_w_0().truncate())
+                .child(meta(places))
+                .child(icon("status-check", 14., c().green))
+                .into_any_element()
+        })
+        .collect();
+    rows.push(match own.is_empty() {
+        true => setting(
+            "Your game",
+            Some("Its name, repo folder and universe IDs. Places in the folder are found for you."),
+            create("Create game", Tone::Primary),
+        )
+        .into_any_element(),
+        false => setting("Another game", None, create("Create game", Tone::Secondary)).into_any_element(),
+    });
+    let mut cards = vec![card(rows).into_any_element()];
+    if !demos.is_empty() {
+        let names = demos.iter().map(|w| w.name.as_str()).collect::<Vec<_>>().join(" and ");
+        let remove = match own.is_empty() {
+            true => button("setup-demo", "Remove", Tone::Off, None).tooltip(tip_text("Create your game first")),
+            false => button("setup-demo", "Remove", Tone::Secondary, None)
+                .on_click(cx.listener(|this, _, _, cx| this.remove_demo(cx))),
+        };
+        let hint = format!("{names} are made up, to show Hangar with agents at work.");
+        cards.push(card([setting("Demo games", Some(&hint), remove).into_any_element()]).into_any_element());
+    }
+    cards
+}
+
+/// Back, how far along, and the way on. The last step's two answers look the same, so neither is
+/// the pushed one.
+fn footer(view: &Hangar, setup: &Setup, cx: &mut Context<Hangar>) -> Div {
+    let at = setup.step as usize;
+    let back = button("setup-back", "Back", Tone::Ghost, Some("arrow-left"))
+        .on_click(cx.listener(move |this, _, _, cx| this.setup_go(Step::ALL[at - 1], cx)));
+    // The step's own actions are the light buttons while one of them is left to do.
+    let todo = match setup.step {
+        Step::Connect => {
+            let open = |row: &Row| matches!(row.hookup, Some(Hookup::NotAdded | Hookup::Elsewhere(_)));
+            !view.bridge.current() || view.hookups.iter().any(open)
+        }
+        Step::Game => view.account.workspaces.iter().all(is_demo),
+        _ => false,
+    };
+    let next = div().flex().justify_end().gap(px(8.));
+    let next = match setup.step {
+        Step::Privacy => next
+            .child(button("setup-policy", "Privacy policy", Tone::Ghost, None).on_click(|_, _, cx| cx.open_url(POLICY)))
+            .child(
+                button("setup-all", "Share all", Tone::Secondary, None)
+                    .on_click(cx.listener(|this, _, _, cx| this.setup_finish(true, cx))),
+            )
+            .child(
+                button("setup-finish", "Finish", Tone::Secondary, None)
+                    .on_click(cx.listener(|this, _, _, cx| this.setup_finish(false, cx))),
+            ),
+        _ => next.child(
+            button("setup-next", "Continue", if todo { Tone::Secondary } else { Tone::Primary }, None)
+                .on_click(cx.listener(move |this, _, _, cx| this.setup_go(Step::ALL[at + 1], cx))),
+        ),
+    };
+    // One bar per step after the welcome; the one just reached fills.
+    let bars = (1..Step::ALL.len()).map(|step| {
+        let bar = div().h_full().rounded_full().bg(rgb(c().title));
+        let fill = match step {
+            _ if step == at && !setup.back && !setup.leaving => {
+                bar.with_animation(eid("setup-bar", setup.seq), ease(420), |el, t| el.w(px(28. * t))).into_any_element()
+            }
+            _ if step <= at => bar.w_full().into_any_element(),
+            _ => div().into_any_element(),
+        };
+        div().w(px(28.)).h(px(3.)).rounded_full().overflow_hidden().bg(rgb(c().border_2)).child(fill)
+    });
+    div().flex_shrink_0().flex().justify_center().py(px(20.)).child(
+        div()
+            .w(px(WIDTH))
+            .flex()
+            .items_center()
+            .child(div().flex_1().flex().ml(px(-10.)).child(back))
+            .child(div().flex().gap(px(6.)).children(bars))
+            .child(next.flex_1()),
+    )
+}
+
+/// The Gate icon (`assets/brand/gate.svg`) `t` of the way through its opening: the tile and arch
+/// appear, the door rolls up, and light spreads over the floor.
+fn gate(t: f32) -> impl IntoElement {
+    let part = |from: f32, to: f32| ease_in_out(((t - from) / (to - from)).clamp(0., 1.));
+    let (shown, open) = (part(0., 0.25), part(0.25, 0.85));
+    let tile = linear_gradient(180., linear_color_stop(rgb(0x232933), 0.), linear_color_stop(rgb(0x0b0e13), 1.));
+    let art = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let scale = bounds.size.width / 256.;
+            let at = |x: f32, y: f32| point(bounds.origin.x + scale * x, bounds.origin.y + scale * y);
+            let polygon = |points: &[(f32, f32)]| {
+                let mut path = PathBuilder::fill();
+                path.add_polygon(&points.iter().map(|&(x, y)| at(x, y)).collect::<Vec<_>>(), true);
+                path.build().ok()
+            };
+            let fade = |top: f32, bottom: f32| {
+                linear_gradient(
+                    180.,
+                    linear_color_stop(rgb(alpha(0xfff4dc, top)), 0.),
+                    linear_color_stop(rgb(alpha(0xfff4dc, bottom)), 1.),
+                )
+            };
+            // Inside, lit; then the floor in front of it.
+            if let Some(inside) = polygon(&[(78., 133.), (178., 133.), (178., 171.5), (78., 171.5)]) {
+                window.paint_path(inside, fade(0.55 * open, 0.95 * open));
+            }
+            let spread = 22. * open;
+            if let Some(floor) = polygon(&[(79., 171.), (177., 171.), (177. + spread, 232.), (79. - spread, 232.)]) {
+                window.paint_path(floor, fade(0.8 * open, 0.));
+            }
+            // The door: four slats, rolling up behind the lintel.
+            let drop = 37. * (1. - open);
+            for slat in 0..4 {
+                let bottom = 134. + drop - 9.25 * slat as f32;
+                let top = (bottom - 8.25).max(134.);
+                if bottom <= top {
+                    break;
+                }
+                if let Some(slat) = polygon(&[(79., top), (177., top), (177., bottom), (79., bottom)]) {
+                    window.paint_path(slat, rgb(0x4a5361));
+                }
+            }
+            let mut arch = PathBuilder::fill();
+            arch.move_to(at(55., 171.));
+            arch.line_to(at(55., 133.));
+            arch.cubic_bezier_to(at(128., 89.), at(74., 108.), at(100., 89.));
+            arch.cubic_bezier_to(at(201., 133.), at(156., 89.), at(182., 108.));
+            for (x, y) in [(201., 171.), (177., 171.), (177., 134.), (79., 134.), (79., 171.)] {
+                arch.line_to(at(x, y));
+            }
+            arch.close();
+            if let Ok(arch) = arch.build() {
+                let ink =
+                    linear_gradient(180., linear_color_stop(rgb(0xfbfcfd), 0.), linear_color_stop(rgb(0xc4cbd3), 1.));
+                window.paint_path(arch, ink);
+            }
+        },
+    )
+    .absolute()
+    .inset_0();
+    div()
+        .relative()
+        .size_full()
+        .top(px(10. * (1. - shown)))
+        .opacity(shown)
+        .child(
+            div()
+                .absolute()
+                .inset(px(GATE * 8. / 256.))
+                .rounded(px(GATE * 0.25))
+                .border_1()
+                .border_color(rgb(alpha(0xa1b0c5, 0.25)))
+                .bg(tile),
+        )
+        .child(art)
+}

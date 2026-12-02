@@ -36,6 +36,12 @@ pub fn themes(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
     out
 }
 
+/// `themes` as tiles in rows, for the setup. Their rings stick out, so the pictures line up.
+pub fn picks(view: &Hangar, themes: &[Theme], cx: &mut Context<Hangar>) -> AnyElement {
+    let tiles: Vec<_> = themes.iter().map(|&theme| tile(view, theme, cx)).collect();
+    div().flex().flex_wrap().gap(px(14.)).mx(px(-3.)).children(tiles).into_any_element()
+}
+
 fn group(theme: Theme) -> &'static str {
     match look(theme) {
         Look::Solid(_) => "Solid",

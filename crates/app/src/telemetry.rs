@@ -4,7 +4,7 @@
 //! - usage events (Share anonymous usage data) and crash reports (Send crash reports), both off
 //!   until the user turns them on.
 //!
-//! Nothing at all is sent until the user answered the welcome screen (`Settings::welcomed`).
+//! Nothing at all is sent until the user finished the setup (`Settings::welcomed`).
 //!
 //! What goes out is typed: `Usage` holds only enums, counts and flags, and a crash only its kind,
 //! process, version and scrubbed code locations (`scrub_path`, `scrub_message`). Both
@@ -302,7 +302,7 @@ pub fn init(data: PathBuf, settings: &Settings) {
 
 /// Applies the Privacy switches: one turned off drops what it queued, crash reports turned on
 /// send only crashes from now on, usage data and crash reports both off forget the install ID, and
-/// the daily count off forgets the days counted. Until the welcome screen is answered, all are off.
+/// the daily count off forgets the days counted. Until the setup is finished, all are off.
 pub fn set(settings: &Settings) {
     let Some(t) = TELEMETRY.get() else { return };
     let mut state = t.lock();

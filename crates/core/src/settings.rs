@@ -204,7 +204,7 @@ pub struct Settings {
     pub expiry_warning: ExpiryWarning,
     pub notify: Notify,
     pub new_places: NewPlaces,
-    /// The welcome screen was answered. Nothing is sent before that, whatever the switches say.
+    /// The setup was finished once, its privacy step answered. Nothing is sent before that, whatever the switches say.
     pub welcomed: bool,
     /// The daily count of active installs (no ID) is off. It is on by default.
     pub count_off: bool,

@@ -143,3 +143,24 @@ pub fn parent() -> Option<(u32, String)> {
         Some((parent, found.unwrap_or_else(|| "gone".into())))
     }
 }
+
+/// Whether Windows' animation effects are on (Settings > Accessibility > Visual effects), read once.
+pub fn animations() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let mut on = windows::core::BOOL(1);
+        // SAFETY: the call writes one BOOL into `on`.
+        let read = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&raw mut on).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+        read.is_err() || on.as_bool()
+    })
+}

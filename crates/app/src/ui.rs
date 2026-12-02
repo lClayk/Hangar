@@ -25,7 +25,19 @@ use crate::theme::*;
 /// A short eased-out transition, as Linear uses for things appearing. It plays once when its
 /// element first renders under a new id, then nothing repaints.
 pub fn ease(ms: u64) -> Animation {
-    Animation::new(Duration::from_millis(ms)).with_easing(ease_out_quint())
+    ease_after(0, ms)
+}
+
+/// `ease(ms)` starting `delay` ms after its element appears, for parts that follow one another.
+pub fn ease_after(delay: u64, ms: u64) -> Animation {
+    let start = delay as f32 / (delay + ms) as f32;
+    let ease = ease_out_quint();
+    Animation::new(span(delay + ms)).with_easing(move |t| ease(((t - start) / (1. - start)).clamp(0., 1.)))
+}
+
+/// How long an animation of `ms` takes: no time at all when Windows' animation effects are off.
+pub fn span(ms: u64) -> Duration {
+    Duration::from_millis(if crate::platform::animations() { ms } else { 1 })
 }
 
 // Eased hover and press. Each control the pointer is on, or just left, has a tween of its level

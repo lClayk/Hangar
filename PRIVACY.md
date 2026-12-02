@@ -4,7 +4,7 @@ Last updated: 2 December 2026
 
 This policy explains what personal data is processed when you use the Hangar desktop app ("the app") and the Hangar website ("the site"), for what purpose, and which rights you have. Hangar is built so that your work stays on your computer. In short:
 
-- The app sends nothing to us until you have answered its welcome screen, where you choose what it may send.
+- The app sends nothing to us until you have finished its first setup, where you choose what it may send.
 - A daily count of active installs, without any ID, is on by default. You can turn it off there before anything is sent.
 - Usage data and crash reports are off unless you turn them on.
 - Every event the app sends is listed in a log on your computer.
@@ -35,7 +35,7 @@ The Studio bridge and Hangar's MCP server talk to Roblox Studio and to your codi
 
 ## 3. What the app can send
 
-The welcome screen on first launch shows three options, and Settings > Privacy has the same three at any time. The daily count is on by default; usage data and crash reports are off. Nothing is sent before you have answered the welcome screen. Turning an option off stops sending at once and discards anything not yet sent.
+The last step of the setup on first launch shows three options, and Settings > Privacy has the same three at any time. The daily count is on by default; usage data and crash reports are off. Nothing is sent before you have finished the setup. Turning an option off stops sending at once and discards anything not yet sent.
 
 **Daily count.** At most once a day while the app runs, it sends one event so we can tell how many installs are active. It consists of: the app version, the time, whether this is the install's first count, its first this week and its first this month, and whether the install is up to a week, up to a month or more than a month old. It contains no install ID: our analytics provider requires an identifier on every event, so the app makes a new random one each time and never stores or reuses it. We cannot link one day's count to another's. To know when to count, the app keeps the first and the last day it was counted in `count.json` in its data folder; turning the option off deletes that file.
 
