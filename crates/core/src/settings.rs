@@ -40,9 +40,9 @@ macro_rules! choice {
 }
 
 choice!(
-    /// The window's look. Obsidian, Graphite, Midnight and Espresso are solid; the rest draw a
-    /// gradient behind the window, and Custom draws one of the user's pictures
-    /// (`Settings::background`).
+    /// The window's look. Obsidian, Graphite, Midnight and Espresso are solid; the gradients draw
+    /// a gradient behind the window, the halftones a built-in picture, and Custom one of the user's
+    /// pictures (`Settings::background`).
     Theme {
         Obsidian => "Obsidian",
         Graphite => "Graphite",
@@ -60,6 +60,14 @@ choice!(
         ForestDawn => "Forest Dawn",
         AuroraNight => "Aurora Night",
         CoralTwilight => "Coral Twilight",
+        Paris => "Paris",
+        GreatWall => "Great Wall",
+        Rome => "Rome",
+        Liberty => "Liberty",
+        Fuji => "Fuji",
+        London => "London",
+        Dubai => "Dubai",
+        Berlin => "Berlin",
         Custom => "Custom",
     }
 );

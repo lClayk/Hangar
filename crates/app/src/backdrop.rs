@@ -41,9 +41,9 @@ struct Shown {
 
 thread_local! {
     static SHOWN: RefCell<Shown> = RefCell::default();
-    /// The saved pictures' thumbnails by file name, made once per window; None while one is being
-    /// made, or when its picture can't be read.
-    static THUMBS: RefCell<HashMap<String, Option<Arc<RenderImage>>>> = RefCell::default();
+    /// Pictures' thumbnails, made once per window; None while one is being made, or when its
+    /// picture can't be read.
+    static THUMBS: RefCell<HashMap<Thumb, Option<Arc<RenderImage>>>> = RefCell::default();
 }
 
 /// Shows `backdrop` under its veil (a palette color) from the next frame on.
@@ -60,21 +60,54 @@ pub fn custom(name: &str) -> Option<Picture> {
     Some(picture(image::open(hangar_core::custom_background(name)?).ok()?))
 }
 
-/// A saved picture's thumbnail. The first call makes it off the window's thread and redraws then.
-pub fn thumb<T: 'static>(name: &str, cx: &mut Context<T>) -> Option<Arc<RenderImage>> {
-    if let Some(thumb) = THUMBS.with_borrow(|thumbs| thumbs.get(name).cloned()) {
+/// The halftone themes' pictures, built into the app.
+fn builtin_bytes(name: &str) -> Option<&'static [u8]> {
+    macro_rules! halftones {
+        ($($name:literal),*) => {
+            match name {
+                $($name => Some(include_bytes!(concat!("../assets/halftone/", $name, ".jpg")).as_slice()),)*
+                _ => None,
+            }
+        };
+    }
+    halftones!("paris", "great-wall", "rome", "liberty", "fuji", "london", "dubai", "berlin")
+}
+
+/// Decodes the built-in picture `name` (see `Look::Halftone`).
+pub fn builtin(name: &str) -> Option<Picture> {
+    Some(picture(decode_builtin(name)?))
+}
+
+fn decode_builtin(name: &str) -> Option<DynamicImage> {
+    image::load_from_memory_with_format(builtin_bytes(name)?, ImageFormat::Jpeg).ok()
+}
+
+/// A picture a tile shows a thumbnail of.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum Thumb {
+    /// One of the user's saved pictures, by file name.
+    Saved(String),
+    /// A built-in picture, by name.
+    Builtin(&'static str),
+}
+
+/// A picture's thumbnail. The first call makes it off the window's thread and redraws then.
+pub fn thumb<T: 'static>(of: Thumb, cx: &mut Context<T>) -> Option<Arc<RenderImage>> {
+    if let Some(thumb) = THUMBS.with_borrow(|thumbs| thumbs.get(&of).cloned()) {
         return thumb;
     }
-    THUMBS.with_borrow_mut(|thumbs| thumbs.insert(name.into(), None));
-    let name = name.to_string();
+    THUMBS.with_borrow_mut(|thumbs| thumbs.insert(of.clone(), None));
     cx.spawn(async move |this, cx| {
-        let file = name.clone();
+        let wanted = of.clone();
         let made = cx.background_spawn(async move {
-            let image = image::open(hangar_core::custom_background(&file)?).ok()?;
+            let image = match wanted {
+                Thumb::Saved(file) => image::open(hangar_core::custom_background(&file)?).ok()?,
+                Thumb::Builtin(name) => decode_builtin(name)?,
+            };
             Some(render(image.thumbnail(256, 256).into_rgba8()))
         });
         let made = made.await;
-        THUMBS.with_borrow_mut(|thumbs| thumbs.insert(name, made));
+        THUMBS.with_borrow_mut(|thumbs| thumbs.insert(of, made));
         this.update(cx, |_, cx| cx.notify()).ok();
     })
     .detach();

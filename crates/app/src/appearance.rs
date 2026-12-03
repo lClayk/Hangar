@@ -18,7 +18,7 @@ const TILE: (f32, f32) = (152., 86.);
 /// The theme groups, each a heading over a row of tiles.
 pub fn themes(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
     let mut out = Vec::new();
-    for (index, name) in ["Solid", "Gradient"].into_iter().enumerate() {
+    for (index, name) in ["Solid", "Gradient", "Halftone"].into_iter().enumerate() {
         let mut row = div().flex().flex_wrap().gap(px(14.));
         for &theme in Theme::ALL.iter().filter(|&&theme| group(theme) == name) {
             row = row.child(tile(view, theme, cx));
@@ -42,6 +42,7 @@ fn group(theme: Theme) -> &'static str {
     match look(theme) {
         Look::Solid(_) => "Solid",
         Look::Gradient(_) => "Gradient",
+        Look::Halftone(_) => "Halftone",
         Look::Custom => "Custom",
     }
 }
@@ -53,6 +54,10 @@ fn tile(view: &Hangar, theme: Theme, cx: &mut Context<Hangar>) -> AnyElement {
         // A solid theme's own panel; over a backdrop, a dark translucent one.
         Look::Solid(p) => preview(div().size_full().bg(rgb(p.frame))).child(mini_window(rgb(p.panel), rgb(p.border_2))),
         Look::Gradient(stops) => preview(backdrop::gradient(stops).absolute().inset_0()).child(over_backdrop()),
+        Look::Halftone(name) => {
+            let thumb = backdrop::thumb(backdrop::Thumb::Builtin(name), cx);
+            preview(div().absolute().inset_0().children(thumb.map(cover))).child(over_backdrop())
+        }
         Look::Custom => preview(div()),
     };
     div()
@@ -77,7 +82,7 @@ fn tile(view: &Hangar, theme: Theme, cx: &mut Context<Hangar>) -> AnyElement {
 fn picture_tile(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
     let name = view.settings.pictures[index].clone();
     let on = view.settings.theme == Theme::Custom && view.settings.background.as_ref() == Some(&name);
-    let thumb = backdrop::thumb(&name, cx);
+    let thumb = backdrop::thumb(backdrop::Thumb::Saved(name.to_string()), cx);
     let group = SharedString::from(format!("picture-{index}"));
     let remove = div()
         .absolute()

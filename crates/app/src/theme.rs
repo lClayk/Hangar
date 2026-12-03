@@ -208,6 +208,8 @@ pub enum Look {
     Solid(&'static Palette),
     /// Five colors, top to bottom.
     Gradient([u32; 5]),
+    /// A built-in picture, assets/halftone/<name>.jpg (see `backdrop::builtin`).
+    Halftone(&'static str),
     /// The user's picture, `Settings::background`.
     Custom,
 }
@@ -230,6 +232,14 @@ pub fn look(theme: Theme) -> Look {
         Theme::ForestDawn => Look::Gradient([0x0d2416, 0x2f6b3f, 0xcfe8b0, 0xf2c77a, 0x3a2a12]),
         Theme::AuroraNight => Look::Gradient([0x06121f, 0x0e3b4a, 0x2fbf8f, 0x8a5fd6, 0x140a2e]),
         Theme::CoralTwilight => Look::Gradient([0x0b3b5c, 0x1f8fb0, 0xffd6c2, 0xff7f66, 0x8a1f3a]),
+        Theme::Paris => Look::Halftone("paris"),
+        Theme::GreatWall => Look::Halftone("great-wall"),
+        Theme::Rome => Look::Halftone("rome"),
+        Theme::Liberty => Look::Halftone("liberty"),
+        Theme::Fuji => Look::Halftone("fuji"),
+        Theme::London => Look::Halftone("london"),
+        Theme::Dubai => Look::Halftone("dubai"),
+        Theme::Berlin => Look::Halftone("berlin"),
         Theme::Custom => Look::Custom,
     }
 }
@@ -423,6 +433,7 @@ fn derive(theme: Theme, colors: &[u32]) -> (&'static Palette, u32) {
 /// can't be read. Runs on any thread.
 pub fn picture(settings: &Settings) -> Option<Picture> {
     match look(settings.theme) {
+        Look::Halftone(name) => backdrop::builtin(name),
         Look::Custom => backdrop::custom(settings.background.as_deref()?),
         Look::Solid(_) | Look::Gradient(_) => None,
     }
@@ -439,7 +450,7 @@ pub fn apply(settings: &Settings, picture: Option<Picture>, cx: &mut App) {
             let (p, veil) = derive(theme, &backdrop::gradient_colors(stops));
             (p, Some((Backdrop::Gradient(stops), veil)))
         }
-        Look::Custom => match picture {
+        Look::Halftone(_) | Look::Custom => match picture {
             Some(picture) => {
                 let (p, veil) = derive(theme, &picture.colors);
                 (p, Some((Backdrop::Image(picture.image), veil)))
