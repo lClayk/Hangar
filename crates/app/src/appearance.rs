@@ -4,7 +4,7 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Choice, Theme};
+use hangar_core::{Choice, Command, Theme};
 
 use crate::backdrop;
 use crate::forms::Confirm;
@@ -217,6 +217,40 @@ impl Hangar {
             },
             cx,
         );
+    }
+
+    /// Asks Windows for a picture and shows it in place of this game's letter.
+    pub fn pick_icon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Use picture".into()),
+        });
+        let workspace = self.workspace_id();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = picked.await else { return };
+            let Some(path) = paths.pop() else { return };
+            let imported = cx.background_spawn(async move { backdrop::import_icon(&path) }).await;
+            this.update(cx, |this, cx| match imported {
+                Ok(icon) => this.set_icon(workspace, Some(icon), cx),
+                Err(error) => this.toast(error, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Sets a game's icon, None for its letter, and deletes the picture it replaces.
+    pub fn set_icon(&mut self, workspace: hangar_core::WorkspaceId, icon: Option<String>, cx: &mut Context<Self>) {
+        let old = self.account.workspaces.iter().find(|w| w.id == workspace).and_then(|w| w.icon.clone());
+        self.run(Command::SetIcon { workspace, icon });
+        if let Some(path) = old.as_deref().and_then(hangar_core::custom_background)
+            && let Err(error) = std::fs::remove_file(path)
+        {
+            eprintln!("Could not delete a replaced game icon: {error}");
+        }
+        cx.notify();
     }
 
     /// Deletes Hangar's copy of a picture. The one showing gives way to the default theme.

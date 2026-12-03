@@ -109,6 +109,10 @@ pub struct Workspace {
     /// `.agents/skills`, and agent sessions working in it belong to this workspace.
     #[serde(default)]
     pub folder: Option<PathBuf>,
+    /// The picture shown in place of the game's letter: a file name in the data folder (see
+    /// `custom_background`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     #[serde(default)]
     pub rules: Rules,
     #[serde(default)]
@@ -152,6 +156,7 @@ impl Workspace {
             name,
             experiences: Vec::new(),
             folder: None,
+            icon: None,
             rules: Rules::default(),
             places: Vec::new(),
             skills: Vec::new(),
@@ -1254,6 +1259,7 @@ mod tests {
             id: WorkspaceId(live),
             name: name.into(),
             folder: None,
+            icon: None,
             experiences: vec![
                 Experience { universe_id: live, env: Env::Live },
                 Experience { universe_id: test, env: Env::Test },

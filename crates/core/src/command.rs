@@ -42,6 +42,12 @@ pub enum Command {
         workspace: WorkspaceId,
         folder: PathBuf,
     },
+    /// Shows the picture saved as `icon` in the data folder in place of the game's letter; None
+    /// goes back to the letter.
+    SetIcon {
+        workspace: WorkspaceId,
+        icon: Option<String>,
+    },
     SetRule {
         workspace: WorkspaceId,
         env: Env,
@@ -224,6 +230,11 @@ impl Command {
                 let w = &mut account.workspaces[index];
                 w.folder = Some(folder.clone());
                 w.reload_skills();
+                Applied::Account
+            }
+            Command::SetIcon { workspace: id, icon } => {
+                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
+                account.workspaces[index].icon = icon.clone();
                 Applied::Account
             }
             Command::SetRule { workspace: id, env, action, rule } => {

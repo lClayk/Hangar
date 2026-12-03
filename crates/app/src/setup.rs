@@ -17,7 +17,7 @@ use crate::connect::{Hookup, Row};
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
-use crate::view::{Hangar, TITLE_BAR, avatar, eid};
+use crate::view::{Hangar, TITLE_BAR, eid, game_mark};
 use crate::{appearance, backdrop, pages};
 
 const POLICY: &str = "https://github.com/lClayk/Hangar/blob/main/PRIVACY.md";
@@ -287,7 +287,7 @@ fn games(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
                 count => format!("{count} places"),
             };
             card_row()
-                .child(avatar(&w.name, 20.).rounded(px(5.)))
+                .child(game_mark(&w.name, w.icon.as_deref(), 20.))
                 .child(row_title(w.name.clone()).flex_1().min_w_0().truncate())
                 .child(meta(places))
                 .child(icon("status-check", 14., c().green))

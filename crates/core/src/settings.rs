@@ -239,8 +239,8 @@ pub fn data_dir() -> Option<PathBuf> {
     }
 }
 
-/// Where a picture named in `Settings::pictures` lives. Only a plain file name
-/// resolves, so a hand-edited setting can't reach outside the data folder.
+/// Where a picture Hangar keeps lives: one named in `Settings::pictures`, or a game's icon. Only a
+/// plain file name resolves, so a hand-edited setting can't reach outside the data folder.
 pub fn custom_background(name: &str) -> Option<PathBuf> {
     let plain = Path::new(name).file_name().is_some_and(|file| file == name);
     data_dir().filter(|_| plain).map(|dir| dir.join(name))

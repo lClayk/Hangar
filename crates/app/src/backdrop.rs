@@ -104,6 +104,26 @@ pub fn import(source: &Path) -> Result<String, String> {
     Ok(name)
 }
 
+/// Keeps a copy of the picture at `source` in the data folder as a game's icon, cropped square
+/// around its middle and scaled to 128 pixels, and returns its file name for `Workspace::icon`.
+pub fn import_icon(source: &Path) -> Result<String, String> {
+    let image = image::open(source).map_err(|_| "Hangar can't read that file as a picture.".to_string())?;
+    let side = image.width().min(image.height());
+    let square = image.crop_imm((image.width() - side) / 2, (image.height() - side) / 2, side, side);
+    let icon = square.resize_exact(128, 128, FilterType::Lanczos3);
+    let taken = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let name = format!("icon-{taken}.png");
+    let path = hangar_core::custom_background(&name).ok_or("Hangar has no data folder.")?;
+    let saved = (|| {
+        fs::create_dir_all(path.parent().ok_or_else(|| std::io::Error::other("no data folder"))?)?;
+        let temp = path.with_extension("png.tmp");
+        icon.save_with_format(&temp, ImageFormat::Png).map_err(std::io::Error::other)?;
+        fs::rename(temp, &path)
+    })();
+    saved.map_err(|error| format!("Could not keep a copy of the picture: {error}"))?;
+    Ok(name)
+}
+
 /// A picture as GPUI draws it, with an even sample of about 4,000 of its colors.
 fn picture(image: DynamicImage) -> Picture {
     let image = image.into_rgba8();

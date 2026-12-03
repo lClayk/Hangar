@@ -194,6 +194,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         name: "MyGame".into(),
         experiences: experiences(MY_GAME_LIVE, MY_GAME_TEST),
         folder: Some(folder.into()),
+        icon: None,
         rules,
         places: vec![place(folder, "Lobby", 123456), place(folder, "Arena", 234567), place(folder, "Tutorial", 345678)],
         skills: vec![
@@ -213,6 +214,7 @@ fn obby(folder: &Path) -> Workspace {
         name: "Obby Rush".into(),
         experiences: experiences(OBBY_LIVE, OBBY_TEST),
         folder: Some(folder.into()),
+        icon: None,
         rules: Rules::default(),
         places: vec![place(folder, "Main", 456789)],
         skills: vec![skill("roblox-brain", "Roblox engine, Luau and Rojo basics every agent needs")],

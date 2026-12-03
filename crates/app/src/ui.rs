@@ -180,6 +180,14 @@ pub fn tip_text(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App)
     move |window, cx| Tooltip::new(text.clone()).build(window, cx)
 }
 
+/// A tooltip for a note of a sentence or two: wrapped at 280 pixels, with room around the text.
+pub fn tip_note(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |window, cx| {
+        Tooltip::element(move |_, _| div().max_w(px(280.)).py(px(4.)).line_height(px(18.)).child(text))
+            .build(window, cx)
+    }
+}
+
 /// A tooltip with its shortcut as keycaps after the label: `.tooltip(tip_keys("Search", "Ctrl K"))`.
 pub fn tip_keys(label: &'static str, combo: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |window, cx| {

@@ -23,7 +23,7 @@ use crate::overview::{link, rich};
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
-use crate::view::{Hangar, Page, Section, SkillSave, eid};
+use crate::view::{Hangar, Page, Section, SkillSave, eid, game_mark};
 use crate::{agent, overview};
 
 pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
@@ -116,8 +116,16 @@ pub fn page(top: Div, body: impl IntoElement) -> AnyElement {
 }
 
 /// A faint info glyph for the top bar, explaining the page on hover instead of a paragraph on it.
+/// The info mark beside a page's title. Its note is there to be read, so it shows at once, wrapped
+/// to a readable width.
 fn info(id: &'static str, text: &'static str) -> Stateful<Div> {
-    div().id(id).p(px(4.)).rounded(px(6.)).tooltip(tip(text)).child(icon("info", 14., c().faint))
+    div()
+        .id(id)
+        .p(px(4.))
+        .rounded(px(6.))
+        .tooltip(tip_note(text))
+        .tooltip_show_delay(std::time::Duration::ZERO)
+        .child(icon("info", 14., c().faint))
 }
 
 /// A scrolling page body with a centered reading column.
@@ -855,12 +863,16 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
             column()
                 .child(h1(workspace.name.clone()))
                 .child(
-                    div().mt(px(20.)).child(card(rows.into_iter().chain([setting(
-                        "Game folder",
-                        Some("The game's repo. Its skills live in its .agents/skills."),
-                        folder_row(workspace.folder.as_ref(), FolderFor::Game, "Not set", cx).max_w(px(420.)),
-                    )
-                    .into_any_element()]))),
+                    div().mt(px(20.)).child(card(rows.into_iter().chain([
+                        setting(
+                            "Game folder",
+                            Some("The game's repo. Its skills live in its .agents/skills."),
+                            folder_row(workspace.folder.as_ref(), FolderFor::Game, "Not set", cx).max_w(px(420.)),
+                        )
+                        .into_any_element(),
+                        setting("Icon", Some("Shown in place of the game's letter."), icon_row(view, cx))
+                            .into_any_element(),
+                    ]))),
                 )
                 .child(
                     div()
@@ -877,6 +889,25 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                 ),
         ),
     )
+}
+
+/// The game's mark beside Choose picture, and Remove once it has an icon.
+fn icon_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
+    let workspace = view.workspace();
+    let id = workspace.id;
+    let choose = button_sm("game-icon", "Choose picture", Tone::Secondary)
+        .on_click(cx.listener(|this, _, window, cx| this.pick_icon(window, cx)));
+    let remove = workspace.icon.is_some().then(|| {
+        button_sm("game-icon-remove", "Remove", Tone::Ghost)
+            .on_click(cx.listener(move |this, _, _, cx| this.set_icon(id, None, cx)))
+    });
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .child(game_mark(&workspace.name, workspace.icon.as_deref(), 28.))
+        .child(choose)
+        .children(remove)
 }
 
 /// A segmented control for a settings choice; picking an option saves it through `set`, and the

@@ -270,6 +270,7 @@ impl Hangar {
                 name: "No game".into(),
                 experiences: Vec::new(),
                 folder: None,
+                icon: None,
                 rules: Default::default(),
                 places: Vec::new(),
                 skills: Vec::new(),
@@ -902,7 +903,7 @@ impl Hangar {
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let name = self.workspace().name.clone();
+        let (name, mark) = (self.workspace().name.clone(), self.workspace().icon.clone());
         TitleBar::new().h(px(TITLE_BAR)).child(
             div()
                 .flex()
@@ -932,7 +933,7 @@ impl Hangar {
                         .child(
                             div()
                                 .relative()
-                                .child(avatar(&name, 20.).rounded(px(5.)))
+                                .child(game_mark(&name, mark.as_deref(), 20.))
                                 // Another game has approvals waiting.
                                 .when(self.others_waiting() > 0, |d| {
                                     d.child(
@@ -1260,6 +1261,19 @@ pub fn avatar(name: &str, size: f32) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(c().title))
         .child(letter)
+}
+
+/// A game's mark: its icon, or else its first letter on a tile; rounded to a quarter of `size`.
+pub fn game_mark(name: &str, icon: Option<&str>, size: f32) -> AnyElement {
+    match icon.and_then(hangar_core::custom_background) {
+        Some(path) => img(path)
+            .size(px(size))
+            .flex_shrink_0()
+            .rounded(px(size / 4.))
+            .object_fit(ObjectFit::Cover)
+            .into_any_element(),
+        None => avatar(name, size).rounded(px(size / 4.)).into_any_element(),
+    }
 }
 
 /// The sidebar's scrolling column.

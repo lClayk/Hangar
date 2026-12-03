@@ -15,7 +15,7 @@ use hangar_core::{AgentId, Choice, Command, Editor, PlaceFlag, RojoAction, RojoS
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
-use crate::view::{Hangar, Page, Section, TITLE_BAR, TITLE_INSET, avatar, eid};
+use crate::view::{Hangar, Page, Section, TITLE_BAR, TITLE_INSET, eid, game_mark};
 
 /// Which menu is open.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,8 +99,8 @@ pub enum MenuAction {
 /// What leads a menu item.
 pub enum Lead {
     Icon(&'static str),
-    /// A game's letter mark.
-    Avatar(String),
+    /// A game's mark: its name and icon (see `game_mark`).
+    Avatar(String, Option<String>),
     /// An agent's status orb.
     Status(hangar_core::Status),
 }
@@ -162,7 +162,7 @@ impl Hangar {
             MenuKind::Games => {
                 let mut rows = vec![Row::Label("Games")];
                 rows.extend(self.account.workspaces.iter().enumerate().map(|(index, workspace)| Row::Item {
-                    lead: Lead::Avatar(workspace.name.clone()),
+                    lead: Lead::Avatar(workspace.name.clone(), workspace.icon.clone()),
                     label: workspace.name.clone().into(),
                     keys: None,
                     danger: false,
@@ -482,7 +482,7 @@ impl Hangar {
                     let color = if danger { c().red } else { c().muted };
                     let lead = match lead {
                         Lead::Icon(name) => icon(name, 14., color).into_any_element(),
-                        Lead::Avatar(name) => avatar(&name, 16.).rounded(px(4.)).into_any_element(),
+                        Lead::Avatar(name, icon) => game_mark(&name, icon.as_deref(), 16.),
                         Lead::Status(status) => crate::orb::orb(status, 14.).into_any_element(),
                     };
                     panel.child(
