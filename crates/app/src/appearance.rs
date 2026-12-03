@@ -6,12 +6,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{Choice, Command, Theme};
 
-use crate::backdrop;
 use crate::forms::Confirm;
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
 use crate::view::{Hangar, eid};
+use crate::{backdrop, pages};
 
 const TILE: (f32, f32) = (152., 86.);
 
@@ -23,7 +23,19 @@ pub fn themes(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
         for &theme in Theme::ALL.iter().filter(|&&theme| group(theme) == name) {
             row = row.child(tile(view, theme, cx));
         }
-        out.push(h2(name).when(index == 0, |d| d.mt_0()).into_any_element());
+        let heading = h2(name).when(index == 0, |d| d.mt_0());
+        // The solid themes come in dark and light; the switch sits beside their heading.
+        let heading = match name {
+            "Solid" => heading.flex().items_center().justify_between().child(pages::choice(
+                view,
+                "color-mode",
+                view.settings.mode,
+                |s, mode| s.mode = mode,
+                cx,
+            )),
+            _ => heading,
+        };
+        out.push(heading.into_any_element());
         out.push(row.into_any_element());
     }
     let pictures = (0..view.settings.pictures.len()).map(|index| picture_tile(view, index, cx)).collect::<Vec<_>>();
@@ -51,8 +63,11 @@ fn group(theme: Theme) -> &'static str {
 fn tile(view: &Hangar, theme: Theme, cx: &mut Context<Hangar>) -> AnyElement {
     let on = view.settings.theme == theme;
     let preview = match look(theme) {
-        // A solid theme's own panel; over a backdrop, a dark translucent one.
-        Look::Solid(p) => preview(div().size_full().bg(rgb(p.frame))).child(mini_window(rgb(p.panel), rgb(p.border_2))),
+        // A solid theme's own panel, dark or light as picked; over a backdrop, a dark translucent one.
+        Look::Solid(modes) => {
+            let p = modes[view.settings.mode as usize];
+            preview(div().size_full().bg(rgb(p.frame))).child(mini_window(rgb(p.panel), rgb(p.border_2), p.title))
+        }
         Look::Gradient(stops) => preview(backdrop::gradient(stops).absolute().inset_0()).child(over_backdrop()),
         Look::Halftone(name) => {
             let thumb = backdrop::thumb(backdrop::Thumb::Builtin(name), cx);
@@ -148,8 +163,8 @@ fn preview(base: impl IntoElement) -> Div {
         .child(base)
 }
 
-/// The small window a tile draws over its theme.
-fn mini_window(panel: Rgba, edge: Rgba) -> Div {
+/// The small window a tile draws over its theme, its two lines of text in `ink`.
+fn mini_window(panel: Rgba, edge: Rgba, ink: u32) -> Div {
     div()
         .absolute()
         .top(px(14.))
@@ -162,12 +177,12 @@ fn mini_window(panel: Rgba, edge: Rgba) -> Div {
         .border_color(edge)
         .bg(panel)
         .p(px(8.))
-        .child(div().w(px(36.)).h(px(3.)).rounded_full().bg(rgb(0xffffff)))
-        .child(div().mt(px(6.)).w(px(64.)).h(px(3.)).rounded_full().bg(rgb(alpha(0xffffff, 0.45))))
+        .child(div().w(px(36.)).h(px(3.)).rounded_full().bg(rgb(ink)))
+        .child(div().mt(px(6.)).w(px(64.)).h(px(3.)).rounded_full().bg(rgb(alpha(ink, 0.45))))
 }
 
 fn over_backdrop() -> Div {
-    mini_window(rgb(alpha(0x000000, 0.55)), rgb(alpha(0xffffff, 0.14)))
+    mini_window(rgb(alpha(0x000000, 0.55)), rgb(alpha(0xffffff, 0.14)), 0xffffff)
 }
 
 /// The picked tile's ring sits outside its edge, so the preview never shifts.

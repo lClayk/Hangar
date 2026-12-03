@@ -874,9 +874,9 @@ impl Hangar {
     /// Changes settings, saves them for the next launch, and tells the host, which acts on some
     /// (idle close, unanswered approvals, notifications, new Studios).
     pub fn update_settings(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
-        let look = (self.settings.theme, self.settings.background.clone());
+        let look = (self.settings.theme, self.settings.mode, self.settings.background.clone());
         change(&mut self.settings);
-        if (self.settings.theme, self.settings.background.clone()) != look {
+        if (self.settings.theme, self.settings.mode, self.settings.background.clone()) != look {
             self.apply_theme(cx);
         }
         if let Err(error) = self.settings.save() {

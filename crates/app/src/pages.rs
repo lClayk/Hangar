@@ -904,7 +904,7 @@ fn icon_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
 
 /// A segmented control for a settings choice; picking an option saves it through `set`, and the
 /// thumb slides to it.
-fn choice<T: Choice>(
+pub fn choice<T: Choice>(
     view: &Hangar,
     id: &'static str,
     current: T,

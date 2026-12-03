@@ -96,6 +96,11 @@ choice!(
 );
 
 choice!(
+    /// Light or dark, for the solid themes. Gradients and pictures always draw dark.
+    ColorMode { Dark => "Dark", Light => "Light" }
+);
+
+choice!(
     /// How early keys show as expiring.
     ExpiryWarning default TwoWeeks { Week => "1 week", TwoWeeks => "2 weeks", Month => "1 month" }
 );
@@ -178,6 +183,8 @@ impl Default for Notify {
 pub struct Settings {
     #[serde(deserialize_with = "theme")]
     pub theme: Theme,
+    /// Whether a solid theme draws light or dark.
+    pub mode: ColorMode,
     /// The picture `Theme::Custom` shows, one of `pictures`.
     pub background: Option<String>,
     /// The user's saved pictures: Hangar's own copies, file names in the data folder

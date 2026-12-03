@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use gpui_kit::component::input::CursorBlink;
 use gpui_kit::component::{Theme as ComponentTheme, ThemeMode};
 use gpui_kit::{App, Hsla, Pixels, Rgba, px, rgba};
-use hangar_core::{Settings, Theme};
+use hangar_core::{ColorMode, Settings, Theme};
 
 use crate::backdrop::{self, Backdrop, Picture};
 
@@ -202,10 +202,147 @@ pub static ESPRESSO: Palette = Palette {
     selection: 0xe1dcd830,
 };
 
+/// Obsidian in light: white and near black, with grays only between them.
+pub static OBSIDIAN_LIGHT: Palette = Palette {
+    frame: 0xececec,
+    panel: 0xf6f6f6,
+    card: 0xffffff,
+    pop: 0xffffff,
+    input: 0xe9e9e9,
+    nav_on: 0xdedede,
+    divider: 0xececec,
+    border: 0xe3e3e3,
+    border_2: 0xd4d4d4,
+    edge: 0xc6c6c6,
+    focus: 0x8c8c8c,
+    lift: 0x0000000d,
+    lift_hover: 0x00000017,
+    lift_press: 0x00000008,
+    lift_edge: 0x0000001a,
+    rim: 0xffffffcc,
+    well: 0x0000000d,
+    sunk: 0x00000008,
+    title: 0x0a0a0a,
+    text: 0x1d1d1d,
+    nav: 0x3b3b3b,
+    muted: 0x575757,
+    faint: 0x6b6b6b,
+    yellow: 0x9a7300,
+    orange: 0xc2560c,
+    green: 0x16865a,
+    red: 0xcc3540,
+    violet: 0x5560dc,
+    scrim: 0x00000059,
+    selection: 0x1d1d1d26,
+};
+
+/// Graphite in light: soft cool grays.
+pub static GRAPHITE_LIGHT: Palette = Palette {
+    frame: 0xeaebee,
+    panel: 0xf5f6f7,
+    card: 0xffffff,
+    pop: 0xffffff,
+    input: 0xe6e8ec,
+    nav_on: 0xdadde2,
+    divider: 0xeaebee,
+    border: 0xe0e2e6,
+    border_2: 0xcfd2d9,
+    edge: 0xbfc4cd,
+    focus: 0x7e879a,
+    lift: 0x1d1f230d,
+    lift_hover: 0x1d1f2317,
+    lift_press: 0x1d1f2308,
+    lift_edge: 0x1d1f231a,
+    rim: 0xffffffcc,
+    well: 0x0000000d,
+    sunk: 0x00000008,
+    title: 0x090a0b,
+    text: 0x1b1c1f,
+    nav: 0x363940,
+    muted: 0x50555e,
+    faint: 0x626874,
+    yellow: 0x9a7300,
+    orange: 0xc2560c,
+    green: 0x16865a,
+    red: 0xcc3540,
+    violet: 0x5560dc,
+    scrim: 0x00000059,
+    selection: 0x1b1c1f26,
+};
+
+/// Midnight in light: pale blue surfaces, deep blue text.
+pub static MIDNIGHT_LIGHT: Palette = Palette {
+    frame: 0xe5eaf3,
+    panel: 0xf3f5f9,
+    card: 0xffffff,
+    pop: 0xffffff,
+    input: 0xe1e7f1,
+    nav_on: 0xd1dbeb,
+    divider: 0xe5eaf3,
+    border: 0xd8e0ee,
+    border_2: 0xc4d0e4,
+    edge: 0xb0c0dc,
+    focus: 0x6080b8,
+    lift: 0x161d2a0d,
+    lift_hover: 0x161d2a17,
+    lift_press: 0x161d2a08,
+    lift_edge: 0x161d2a1a,
+    rim: 0xffffffcc,
+    well: 0x0000000d,
+    sunk: 0x00000008,
+    title: 0x07090d,
+    text: 0x141b26,
+    nav: 0x29364d,
+    muted: 0x3d5071,
+    faint: 0x4b628b,
+    yellow: 0x9a7300,
+    orange: 0xc2560c,
+    green: 0x16865a,
+    red: 0xcc3540,
+    violet: 0x5560dc,
+    scrim: 0x00000059,
+    selection: 0x141b2626,
+};
+
+/// Espresso in light: cream surfaces, dark brown text.
+pub static ESPRESSO_LIGHT: Palette = Palette {
+    frame: 0xf2ece6,
+    panel: 0xf9f6f3,
+    card: 0xffffff,
+    pop: 0xffffff,
+    input: 0xf0e9e2,
+    nav_on: 0xe9dfd3,
+    divider: 0xf2ece6,
+    border: 0xece4da,
+    border_2: 0xe2d5c6,
+    edge: 0xd8c7b4,
+    focus: 0xb18e67,
+    lift: 0x2720190d,
+    lift_hover: 0x27201917,
+    lift_press: 0x27201908,
+    lift_edge: 0x2720191a,
+    rim: 0xffffffcc,
+    well: 0x0000000d,
+    sunk: 0x00000008,
+    title: 0x0c0a08,
+    text: 0x231d17,
+    nav: 0x483c2e,
+    muted: 0x6a5844,
+    faint: 0x836d53,
+    yellow: 0x9a7300,
+    orange: 0xc2560c,
+    green: 0x16865a,
+    red: 0xcc3540,
+    violet: 0x5560dc,
+    scrim: 0x00000059,
+    selection: 0x231d1726,
+};
+
 /// What a theme draws behind the window.
 #[derive(Clone, Copy)]
 pub enum Look {
-    Solid(&'static Palette),
+    /// Dark and light, indexed by `ColorMode`.
+    Solid([&'static Palette; 2]),
     /// Five colors, top to bottom.
     Gradient([u32; 5]),
     /// A built-in picture, assets/halftone/<name>.jpg (see `backdrop::builtin`).
@@ -216,10 +353,10 @@ pub enum Look {
 
 pub fn look(theme: Theme) -> Look {
     match theme {
-        Theme::Obsidian => Look::Solid(&OBSIDIAN),
-        Theme::Graphite => Look::Solid(&GRAPHITE),
-        Theme::Midnight => Look::Solid(&MIDNIGHT),
-        Theme::Espresso => Look::Solid(&ESPRESSO),
+        Theme::Obsidian => Look::Solid([&OBSIDIAN, &OBSIDIAN_LIGHT]),
+        Theme::Graphite => Look::Solid([&GRAPHITE, &GRAPHITE_LIGHT]),
+        Theme::Midnight => Look::Solid([&MIDNIGHT, &MIDNIGHT_LIGHT]),
+        Theme::Espresso => Look::Solid([&ESPRESSO, &ESPRESSO_LIGHT]),
         Theme::VioletDaybreak => Look::Gradient([0x1b0d5a, 0x4e27b2, 0xc469cc, 0xf19d9c, 0xb22f68]),
         Theme::PeachSunrise => Look::Gradient([0xc637a0, 0xfb81a2, 0xffdab0, 0xf79d67, 0xc6382a]),
         Theme::LagoonMorning => Look::Gradient([0x256bce, 0x6ccced, 0xcbfaf0, 0x39cdc2, 0x004c8d]),
@@ -445,7 +582,7 @@ pub fn picture(settings: &Settings) -> Option<Picture> {
 pub fn apply(settings: &Settings, picture: Option<Picture>, cx: &mut App) {
     let theme = settings.theme;
     let (p, shown) = match look(theme) {
-        Look::Solid(p) => (p, None),
+        Look::Solid(modes) => (modes[settings.mode as usize], None),
         Look::Gradient(stops) => {
             let (p, veil) = derive(theme, &backdrop::gradient_colors(stops));
             (p, Some((Backdrop::Gradient(stops), veil)))
@@ -461,7 +598,8 @@ pub fn apply(settings: &Settings, picture: Option<Picture>, cx: &mut App) {
     let backdrop = shown.is_some();
     backdrop::show(shown);
     CURRENT.set(p);
-    ComponentTheme::change(ThemeMode::Dark, None, cx);
+    let light = matches!(look(theme), Look::Solid(_)) && settings.mode == ColorMode::Light;
+    ComponentTheme::change(if light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
     let component = ComponentTheme::global_mut(cx);
     component.font_family = FONT.into();
     component.font_size = TEXT_BASE;
@@ -504,6 +642,7 @@ pub fn apply(settings: &Settings, picture: Option<Picture>, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hangar_core::Choice;
 
     /// Text keeps WCAG AA over the brightest backdrops: on the veiled frame and on a card.
     #[test]
@@ -518,6 +657,21 @@ mod tests {
             assert!(luminance(panel) > luminance(frame), "the page is lighter than the frame");
             let card = blend(panel, 0xffffff, opacity(p.card));
             assert!(contrast(p.muted, card) >= 4.5, "muted on a card over {bright:06x}");
+        }
+    }
+
+    /// Muted text and hints keep AA on the surfaces they sit on, in every solid theme, dark or light.
+    #[test]
+    fn solid_themes_keep_text_readable() {
+        for &theme in Theme::ALL {
+            let Look::Solid(modes) = look(theme) else { continue };
+            for p in modes {
+                for (name, surface) in [("frame", p.frame), ("panel", p.panel), ("card", p.card)] {
+                    assert!(contrast(p.muted, surface) >= 4.5, "muted on {name} in {theme:?}");
+                }
+                assert!(contrast(p.faint, p.card) >= 4.5, "faint on a card in {theme:?}");
+                assert!(contrast(p.nav, p.frame) >= 4.5, "sidebar text in {theme:?}");
+            }
         }
     }
 
