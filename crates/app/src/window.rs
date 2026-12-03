@@ -71,6 +71,8 @@ icons![
     "gamepad",
     "status-queued",
     "update",
+    "sun",
+    "moon",
 ];
 
 /// Hangar's icons first, then the component library's own (window controls).

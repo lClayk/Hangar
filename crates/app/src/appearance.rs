@@ -4,14 +4,15 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Choice, Command, Theme};
+use hangar_core::{Choice, ColorMode, Command, Theme};
 
+use crate::backdrop;
 use crate::forms::Confirm;
 use crate::theme::rgb;
 use crate::theme::*;
+use crate::tips::Tipped;
 use crate::ui::*;
 use crate::view::{Hangar, eid};
-use crate::{backdrop, pages};
 
 const TILE: (f32, f32) = (152., 86.);
 
@@ -24,15 +25,9 @@ pub fn themes(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
             row = row.child(tile(view, theme, cx));
         }
         let heading = h2(name).when(index == 0, |d| d.mt_0());
-        // The solid themes come in dark and light; the switch sits beside their heading.
+        // The solid themes come in dark and light; the switch sits right after their heading.
         let heading = match name {
-            "Solid" => heading.flex().items_center().justify_between().child(pages::choice(
-                view,
-                "color-mode",
-                view.settings.mode,
-                |s, mode| s.mode = mode,
-                cx,
-            )),
+            "Solid" => heading.flex().items_center().gap(px(12.)).child(mode_switch(view, cx)),
             _ => heading,
         };
         out.push(heading.into_any_element());
@@ -42,6 +37,29 @@ pub fn themes(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
     out.push(h2("Custom").into_any_element());
     out.push(div().flex().flex_wrap().gap(px(14.)).children(pictures).child(add_tile(cx)).into_any_element());
     out
+}
+
+/// The solid themes' Dark/Light switch: a moon and a sun, the picked one raised.
+fn mode_switch(view: &Hangar, cx: &mut Context<Hangar>) -> impl IntoElement {
+    const KEY: &str = "color-mode";
+    let on = ColorMode::ALL.iter().position(|&mode| mode == view.settings.mode);
+    let items = ColorMode::ALL.iter().enumerate().map(|(index, &mode)| {
+        let glyph = match mode {
+            ColorMode::Dark => "moon",
+            ColorMode::Light => "sun",
+        };
+        let color = if on == Some(index) { c().title } else { c().muted };
+        segment(eid(KEY, index), "", on == Some(index))
+            .min_w(px(28.))
+            .px(px(6.))
+            .child(icon(glyph, 14., color))
+            .tip(tip(mode.label()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.slide_from(KEY, on);
+                this.update_settings(|s| s.mode = mode, cx)
+            }))
+    });
+    segmented(KEY, items, on, view.slid(KEY))
 }
 
 /// `themes` as tiles in rows, for the setup. Their rings stick out, so the pictures line up.
