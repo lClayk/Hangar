@@ -15,23 +15,30 @@ pub trait Choice: Copy + PartialEq + 'static {
     fn label(self) -> &'static str;
 }
 
-/// Declares a settings enum with its options and labels; the first option is the default.
+/// Declares a settings enum with its options, in the order they show, and their labels. The first
+/// option is the default, unless `default X` follows the name.
 macro_rules! choice {
     ($(#[$doc:meta])* $name:ident { $first:ident => $first_label:literal $(, $variant:ident => $label:literal)* $(,)? }) => {
+        choice!($(#[$doc])* $name default $first { $first => $first_label $(, $variant => $label)* });
+    };
+    ($(#[$doc:meta])* $name:ident default $default:ident { $($variant:ident => $label:literal),* $(,)? }) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
         pub enum $name {
-            #[default]
-            $first,
             $($variant,)*
         }
 
+        impl Default for $name {
+            fn default() -> Self {
+                $name::$default
+            }
+        }
+
         impl Choice for $name {
-            const ALL: &'static [Self] = &[$name::$first, $($name::$variant,)*];
+            const ALL: &'static [Self] = &[$($name::$variant,)*];
             fn label(self) -> &'static str {
                 match self {
-                    $name::$first => $first_label,
                     $($name::$variant => $label,)*
                 }
             }
@@ -90,7 +97,7 @@ choice!(
 
 choice!(
     /// How early keys show as expiring.
-    ExpiryWarning { TwoWeeks => "2 weeks", Week => "1 week", Month => "1 month" }
+    ExpiryWarning default TwoWeeks { Week => "1 week", TwoWeeks => "2 weeks", Month => "1 month" }
 );
 
 impl ExpiryWarning {
@@ -274,5 +281,6 @@ mod tests {
         .unwrap();
         assert!(settings.theme == Theme::Obsidian && settings.welcomed && settings.count_off);
         assert_eq!(settings.pictures, ["background.jpg"]);
+        assert_eq!(settings.expiry_warning, ExpiryWarning::TwoWeeks, "the default, though listed second");
     }
 }

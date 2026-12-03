@@ -24,6 +24,7 @@ use crate::ipc::ToHost;
 use crate::sources::{Offered, SourceCheck};
 use crate::theme::rgb;
 use crate::theme::*;
+use crate::tips::Tipped;
 use crate::ui::*;
 use crate::view::{Hangar, Page, eid};
 
@@ -462,7 +463,7 @@ impl Hangar {
                 )
             });
         let aside = button("keep-local", "Keep local", Tone::Secondary, None)
-            .tooltip(tip("Skip this version; a newer one still shows"))
+            .tip(tip("Skip this version; a newer one still shows"))
             .on_click(cx.listener(|this, _, window, cx| this.keep_local(window, cx)));
         let dialog = Dialog {
             flush: true,
@@ -693,7 +694,7 @@ impl Hangar {
                 None if other_game => Some(
                     tag("Other game")
                         .id(eid("rm-other", i))
-                        .tooltip(tip_text(format!(
+                        .tip(tip(format!(
                             "Experience {} is not this game's, so it comes without its place",
                             offer.linked.map_or(0, |l| l.1)
                         )))
@@ -702,9 +703,7 @@ impl Hangar {
                 None if offer.ids.live.is_some() && self.settings.new_places.protected => Some(
                     tag("Protected")
                         .id(eid("rm-protected", i))
-                        .tooltip(tip(
-                            "A live place: files never reach its Studio until you turn Protected off in its menu",
-                        ))
+                        .tip(tip("A live place: files never reach its Studio until you turn Protected off in its menu"))
                         .into_any_element(),
                 ),
                 None => None,
@@ -743,7 +742,7 @@ impl Hangar {
                                 .truncate()
                                 .text_size(TEXT_SM)
                                 .text_color(rgb(c().faint))
-                                .tooltip(tip_text(file.display().to_string())),
+                                .tip(tip(file.display().to_string())),
                         ),
                 )
                 .child(mono(place).flex_shrink_0().text_size(TEXT_SM).text_color(rgb(c().muted)))

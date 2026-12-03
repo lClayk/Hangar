@@ -19,6 +19,7 @@ use crate::overview::link;
 use crate::pages::{body, column, page, top_bar};
 use crate::theme::rgb;
 use crate::theme::*;
+use crate::tips::{TipView, Tipped};
 use crate::ui::*;
 use crate::view::{Hangar, Page, eid};
 
@@ -57,7 +58,7 @@ fn path_text(id: impl Into<ElementId>, game: Option<&Path>, path: &Path) -> Stat
         .min_w_0()
         .truncate()
         .text_color(rgb(c().faint))
-        .tooltip(tip_text(path.display().to_string()))
+        .tip(tip(path.display().to_string()))
 }
 
 pub fn render(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
@@ -68,23 +69,21 @@ pub fn render(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
             div()
                 .id("places-info")
                 .p(px(4.))
-                .tooltip(tip(
-                    "Each place syncs from its project folder. Each agent works in a lane: the place's folder \
-                     in its own working copy, with a Studio of its own.",
-                ))
+                .tip(tip("Each place syncs from its project folder. Each agent works in a lane: the place's folder \
+                     in its own working copy, with a Studio of its own."))
                 .child(icon("info", 14., c().faint)),
         )
         .child(div().flex_1())
         .when(hidden, |d| {
             d.child(
                 button("close-hidden", "Close hidden", Tone::Secondary, None)
-                    .tooltip(tip("Close every hidden lane Studio"))
+                    .tip(tip("Close every hidden lane Studio"))
                     .on_click(cx.listener(|this, _, _, cx| this.close_hidden(cx))),
             )
         })
         .child(
             button("import-place", "Import place", Tone::Secondary, Some("arrow-down"))
-                .tooltip(tip("Make a project from a place open in Studio"))
+                .tip(tip("Make a project from a place open in Studio"))
                 .on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx))),
         )
         .child(
@@ -146,68 +145,69 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
             cx.notify();
         }))
     });
-    let head = card_row()
-        .id(eid("place", index))
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                this.open_menu(MenuKind::Place(index), e.position, Anchor::TopLeft, cx)
-            }),
-        )
-        .child(view.sync_dot(&place.name, 0, sync.state))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(row_title(place.name.clone()).text_color(rgb(c().title)))
-                        .child(tag(place.mode.label()))
-                        .when(protects, |d| {
-                            d.child(badge("lock", "Protected").id(eid("place-protected", index)).tooltip(tip(
-                                "Files never reach the Studio of the live place; its edits still come back",
-                            )))
-                        })
-                        .when(only_files, |d| {
-                            d.child(
-                                tag("One-way")
-                                    .id(eid("place-one-way", index))
-                                    .tooltip(tip("Edits made in Studio are not written to the files")),
-                            )
-                        })
-                        .when(playtest, |d| {
-                            d.child(
-                                tag("Playtest sync")
-                                    .id(eid("place-playtest", index))
-                                    .tooltip(tip("File edits also reach a running playtest's server")),
-                            )
-                        })
-                        .when_some(sync.locked_by.clone(), |d, user| {
-                            d.child(badge("user", format!("Synced by {user}")))
-                        }),
-                )
-                .child(health(view, index, place, old.is_some(), cx)),
-        )
-        .children(switch_button)
-        .child(
-            menu_button(
-                ghost_icon(eid("place-more", index), "dots", 26., 14., c().title),
-                format!("place-more-{index}"),
+    let head =
+        card_row()
+            .id(eid("place", index))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    this.open_menu(MenuKind::Place(index), e.position, Anchor::TopLeft, cx)
+                }),
             )
-            // While its menu is open, the tooltip would sit on top of it.
-            .when(menu_open, |d| d.bg(rgba(c().lift_hover)))
-            .when(!menu_open, |d| d.tooltip(tip("More")))
-            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                let at = under(&format!("place-more-{index}"), Anchor::TopRight, e.position());
-                this.open_menu(MenuKind::Place(index), at, Anchor::TopRight, cx)
-            })),
-        );
+            .child(view.sync_dot(&place.name, 0, sync.state))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(row_title(place.name.clone()).text_color(rgb(c().title)))
+                            .child(tag(place.mode.label()))
+                            .when(protects, |d| {
+                                d.child(badge("lock", "Protected").id(eid("place-protected", index)).tip(tip(
+                                    "Files never reach the Studio of the live place; its edits still come back",
+                                )))
+                            })
+                            .when(only_files, |d| {
+                                d.child(
+                                    tag("One-way")
+                                        .id(eid("place-one-way", index))
+                                        .tip(tip("Edits made in Studio are not written to the files")),
+                                )
+                            })
+                            .when(playtest, |d| {
+                                d.child(
+                                    tag("Playtest sync")
+                                        .id(eid("place-playtest", index))
+                                        .tip(tip("File edits also reach a running playtest's server")),
+                                )
+                            })
+                            .when_some(sync.locked_by.clone(), |d, user| {
+                                d.child(badge("user", format!("Synced by {user}")))
+                            }),
+                    )
+                    .child(health(view, index, place, old.is_some(), cx)),
+            )
+            .children(switch_button)
+            .child(
+                menu_button(
+                    ghost_icon(eid("place-more", index), "dots", 26., 14., c().title),
+                    format!("place-more-{index}"),
+                )
+                // While its menu is open, the tooltip would sit on top of it.
+                .when(menu_open, |d| d.bg(rgba(c().lift_hover)))
+                .when(!menu_open, |d| d.tip(tip("More")))
+                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                    let at = under(&format!("place-more-{index}"), Anchor::TopRight, e.position());
+                    this.open_menu(MenuKind::Place(index), at, Anchor::TopRight, cx)
+                })),
+            );
     let mut rows = vec![head.into_any_element()];
     rows.extend(old.map(IntoElement::into_any_element));
     rows.extend(sync.warning.clone().map(|text| {
@@ -258,7 +258,7 @@ fn sync_link(
         label = format!("{label}, revision {}", sync.revision);
     }
     link(id, label)
-        .tooltip(tip("Sync diagnostics"))
+        .tip(tip("Sync diagnostics"))
         .on_click(cx.listener(move |this, _, window, cx| this.open_sync(place.clone(), lane, window, cx)))
 }
 
@@ -294,7 +294,7 @@ fn health(view: &Hangar, index: usize, place: &Place, old_bridge: bool, cx: &mut
     };
     let word = link(eid("place-sync", index), state_word(sync, &place.mode))
         .when(sync.state == SyncState::Error, |l| l.text_color(rgb(c().red)))
-        .tooltip(tip("Sync diagnostics"))
+        .tip(tip("Sync diagnostics"))
         .on_click(cx.listener({
             let open = open.clone();
             move |this, _, window, cx| open(this, window, cx)
@@ -307,7 +307,7 @@ fn health(view: &Hangar, index: usize, place: &Place, old_bridge: bool, cx: &mut
             .truncate()
             .cursor_pointer()
             .text_color(rgb(c().red))
-            .tooltip(tip_text(problem.clone()))
+            .tip(tip(problem.clone()))
             .on_click(cx.listener(move |this, _, window, cx| open(this, window, cx)))
             .child(problem)
     });
@@ -317,7 +317,7 @@ fn health(view: &Hangar, index: usize, place: &Place, old_bridge: bool, cx: &mut
             ago => format!("agent {ago}"),
         };
         link(eid("place-agent", index), when)
-            .tooltip(tip_text(workspace.agents[agent].title.clone()))
+            .tip(tip(workspace.agents[agent].title.clone()))
             .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(agent), cx)))
     });
     div()
@@ -471,14 +471,14 @@ fn selection(id: ElementId, folder: &Path, selected: &[hangar_core::Selected]) -
                 let path: PathBuf = folder.join(&file);
                 link(eid("selected", base + i), name)
                     .text_color(rgb(c().text))
-                    .tooltip(tip_text(format!("{} · open {file}", s.instance)))
+                    .tip(tip(format!("{} · open {file}", s.instance)))
                     .on_click(move |_, _, cx| cx.open_with_system(&path))
                     .into_any_element()
             }
             None => div()
                 .id(eid("selected", base + i))
                 .text_color(rgb(c().faint))
-                .tooltip(tip_text(format!("{} is not synced from a file", s.instance)))
+                .tip(tip(format!("{} is not synced from a file", s.instance)))
                 .child(name)
                 .into_any_element(),
         }
@@ -541,7 +541,7 @@ fn lane_rows(view: &Hangar, lane: &LaneStudio, mode: &SyncMode, cx: &mut Context
         .children(lane.sync.journal.clone().map(|journal| {
             link(eid("lane-journal", key), "Journal")
                 .text_size(TEXT_SM)
-                .tooltip(tip("Copies of the files two-way sync overwrote or deleted in this lane"))
+                .tip(tip("Copies of the files two-way sync overwrote or deleted in this lane"))
                 .on_click(move |_, _, cx| {
                     let _ = std::fs::create_dir_all(&journal);
                     cx.open_with_system(&journal);
@@ -732,9 +732,9 @@ pub fn output_text(
                         crate::editor::open(editor, &r.file, r.line, cx);
                     }
                 })
-                .tooltip(move |char, window, cx| {
-                    let (_, tip) = tips.iter().find(|(range, _)| range.contains(&char))?;
-                    Some(tip_text(tip.clone())(window, cx))
+                .tooltip(move |char, _, cx| {
+                    let (_, text) = tips.iter().find(|(range, _)| range.contains(&char))?;
+                    Some(cx.new(|_| TipView(tip(text.clone()))).into())
                 }),
         )
     };
@@ -745,7 +745,7 @@ pub fn output_text(
             // The log is monospace; its buttons are not.
             div().flex().pb(px(4.)).font_family(FONT).child(
                 button_sm(eid("output-for-agent", index), "Copy for agent", Tone::Secondary)
-                    .tooltip(tip("Copy a prompt with this error, its stack and the code around it"))
+                    .tip(tip("Copy a prompt with this error, its stack and the code around it"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));

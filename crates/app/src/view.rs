@@ -1,6 +1,5 @@
 //! The window: title bar with the games menu, the sidebar, and the main panel the pages draw in.
 
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
@@ -23,6 +22,7 @@ use crate::sources::SourceCheck;
 use crate::theme;
 use crate::theme::rgb;
 use crate::theme::*;
+use crate::tips::Tipped;
 use crate::ui::*;
 use crate::{backdrop, orb, pages};
 
@@ -189,6 +189,8 @@ pub struct Hangar {
     slide_seq: usize,
     /// The quiet confirmation at the bottom, and the timer that sends it away.
     toast: Option<Toast>,
+    /// The tooltip layer, drawn over everything.
+    tips: Entity<crate::tips::Tips>,
     toast_timer: Option<Task<()>>,
     toast_seq: usize,
     /// Counts groups folding or unfolding, so their items fade in and the chevron turns once.
@@ -260,6 +262,7 @@ impl Hangar {
         window.focus(&focus, cx);
         let this = cx.weak_entity();
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            crate::tips::dismiss(cx);
             if let Some(this) = this.upgrade() {
                 this.update(cx, |this, cx| this.on_key(&event.keystroke, window, cx));
             }
@@ -296,6 +299,7 @@ impl Hangar {
             slide_seq: 0,
             updates: Default::default(),
             toast: None,
+            tips: crate::tips::Tips::install(cx),
             toast_timer: None,
             toast_seq: 0,
             last_fold: None,
@@ -962,7 +966,7 @@ impl Hangar {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             tool_button("search", "search")
-                                .tooltip(tip_keys("Search", "Ctrl K"))
+                                .tip(tip_keys("Search", "Ctrl K"))
                                 .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
                         ),
                 ),
@@ -1152,8 +1156,7 @@ impl Hangar {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(if on { c().title } else { c().nav }))
             .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
-            .when_some(chord_key(page), |d, (name, keys)| d.tooltip(sidebar_tip(name, keys)))
-            .when(SIDEBAR_TIPS.get(), |d| d.tooltip_show_delay(Duration::ZERO))
+            .when_some(chord_key(page), |d, (name, keys)| d.tip(tip_keys(name, keys).right()))
             .when_some(menu, |d, menu| {
                 d.on_mouse_down(
                     MouseButton::Right,
@@ -1215,6 +1218,7 @@ impl Render for Hangar {
             .children(crate::setup::layer(self, window, cx))
             .children(self.render_overlay(cx))
             .children(self.toast.as_ref().map(|t| toast(t.text.clone(), t.seq, t.leaving)))
+            .child(self.tips.clone())
             .into_any_element();
         end_frame(window);
         root
@@ -1278,31 +1282,10 @@ pub fn game_mark(name: &str, icon: Option<&str>, size: f32) -> AnyElement {
     }
 }
 
-thread_local! {
-    /// A sidebar tooltip showed since the pointer came into the sidebar, so the rest show at once.
-    static SIDEBAR_TIPS: Cell<bool> = const { Cell::new(false) };
-}
-
-/// A sidebar row's tooltip, which turns on `SIDEBAR_TIPS` as it shows.
-fn sidebar_tip(label: &'static str, keys: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let tip = tip_keys(label, keys);
-    move |window, cx| {
-        if !SIDEBAR_TIPS.replace(true) {
-            window.refresh();
-        }
-        tip(window, cx)
-    }
-}
-
-/// The sidebar's scrolling column. Leaving it ends `SIDEBAR_TIPS`.
+/// The sidebar's scrolling column.
 fn sidebar_frame() -> Stateful<Div> {
     div()
         .id("sidebar")
-        .on_hover(|hovered, window, _| {
-            if !hovered && SIDEBAR_TIPS.replace(false) {
-                window.refresh();
-            }
-        })
         .w(px(SIDEBAR))
         .flex_shrink_0()
         .flex()

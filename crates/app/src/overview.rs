@@ -14,6 +14,7 @@ use crate::menu::{MenuKind, menu_button, under};
 use crate::pages::{body, column, expiry, top_bar};
 use crate::theme::rgb;
 use crate::theme::*;
+use crate::tips::Tipped;
 use crate::ui::*;
 use crate::view::{Hangar, Page, Section, eid};
 
@@ -375,7 +376,7 @@ pub fn approval_card(
     let Event { at, kind: EventKind::Approval(approval) } = &agent.events[event] else { return div() };
     let (at, id, shown) = (*at, agent.id, view.details.contains(&(agent.id, event)));
     let key = (w * 1000 + agent_index) * 1000 + event;
-    let hint = |pill: Stateful<Div>, text: &'static str| if top { pill.tooltip(tip(text)) } else { pill };
+    let hint = |pill: Stateful<Div>, text: &'static str| if top { pill.tip(tip(text)) } else { pill };
     let decide = |decision: Decision| {
         cx.listener(move |this: &mut Hangar, _: &ClickEvent, _, cx| this.decide_in(w, agent_index, event, decision, cx))
     };
@@ -526,7 +527,7 @@ fn expiring_rows(view: &Hangar, keys: &[usize], now: SystemTime, cx: &mut Contex
             .child(meta(expiry(key, days, now)))
             .child(
                 button(eid("rotate-key", index), "Rotate", Tone::Secondary, None)
-                    .tooltip(tip("Paste a new secret for this key"))
+                    .tip(tip("Paste a new secret for this key"))
                     .on_click(cx.listener(move |this, _, window, cx| this.rotate_key(index, window, cx))),
             )
             .into_any_element()

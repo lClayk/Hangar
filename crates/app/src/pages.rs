@@ -22,6 +22,7 @@ use crate::menu::{MenuKind, menu_button, under};
 use crate::overview::{link, rich};
 use crate::theme::rgb;
 use crate::theme::*;
+use crate::tips::Tipped;
 use crate::ui::*;
 use crate::view::{Hangar, Page, Section, SkillSave, eid, game_mark};
 use crate::{agent, overview};
@@ -115,17 +116,10 @@ pub fn page(top: Div, body: impl IntoElement) -> AnyElement {
     div().flex().flex_col().size_full().child(top).child(body).into_any_element()
 }
 
-/// A faint info glyph for the top bar, explaining the page on hover instead of a paragraph on it.
-/// The info mark beside a page's title. Its note is there to be read, so it shows at once, wrapped
-/// to a readable width.
+/// The info mark beside a page's title, explaining the page on hover instead of a paragraph on it.
+/// Its note is there to be read, so it shows quickly.
 fn info(id: &'static str, text: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .p(px(4.))
-        .rounded(px(6.))
-        .tooltip(tip_note(text))
-        .tooltip_show_delay(std::time::Duration::ZERO)
-        .child(icon("info", 14., c().faint))
+    div().id(id).p(px(4.)).rounded(px(6.)).tip(tip_note(text).quick()).child(icon("info", 14., c().faint))
 }
 
 /// A scrolling page body with a centered reading column.
@@ -253,7 +247,7 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
     };
     let used = key.last_used.map_or("Never".to_string(), |at| ago(at, now));
     let recheck = if view.rechecking.contains(&key.id) {
-        div().id(eid("rechecking-key", index)).p(px(5.)).tooltip(tip("Checking with Roblox")).child(icon(
+        div().id(eid("rechecking-key", index)).p(px(5.)).tip(tip("Checking with Roblox")).child(icon(
             "status-queued",
             14.,
             c().faint,
@@ -273,7 +267,7 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
             d.child(
                 button_sm(eid("rotate-key", index), "Rotate", Tone::Secondary)
                     .mr(px(4.))
-                    .tooltip(tip("Paste a new secret for this key"))
+                    .tip(tip("Paste a new secret for this key"))
                     .on_click(cx.listener(move |this, _, window, cx| this.rotate_key(index, window, cx))),
             )
         })
@@ -361,7 +355,7 @@ fn capabilities(index: usize, key: &Key) -> AnyElement {
         .gap(px(4.))
         .when(actions.is_empty(), |d| d.child(time("No scopes Hangar uses")))
         .children(actions.into_iter().map(|action| tag(action.label())))
-        .tooltip(tip_text(raw.join("\n")))
+        .tip(tip(raw.join("\n")))
         .into_any_element()
 }
 
@@ -419,11 +413,7 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
                     .id(eid("lacks", action_index * 10 + env_index))
                     .p(px(3.))
                     .cursor_pointer()
-                    .tooltip(tip_text(format!(
-                        "{} lacks the scope for {}. Click to open Keys.",
-                        key.name,
-                        action.label()
-                    )))
+                    .tip(tip(format!("{} lacks the scope for {}. Click to open Keys.", key.name, action.label())))
                     .on_click(cx.listener(|this, _, _, cx| this.go(Page::Keys, cx)))
                     .child(div().size(px(6.)).rounded_full().bg(rgb(c().orange)))
             });
@@ -558,7 +548,7 @@ fn skill_row(view: &Hangar, index: usize, skill: &Skill, cx: &mut Context<Hangar
         .child(meta(skill.summary.clone()).flex_1().min_w_0().truncate())
         .when(update, |row| row.child(meta("Update available").text_color(rgb(c().yellow))))
         .when(state.is_some(), |row| {
-            row.child(div().id(eid("skill-linked", index)).tooltip(tip("Linked to GitHub")).child(icon(
+            row.child(div().id(eid("skill-linked", index)).tip(tip("Linked to GitHub")).child(icon(
                 "link",
                 14.,
                 c().faint,
@@ -588,7 +578,7 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
     let open = |kind| button("open-skill", "Open file", kind, Some("file"));
     let open = match skills::path(workspace.folder.as_deref(), skill) {
         Some(path) => open(Tone::Secondary).on_click(move |_, _, cx| cx.open_with_system(&path)),
-        None => open(Tone::Off).tooltip(tip("The file is written once the skill has a name")),
+        None => open(Tone::Off).tip(tip("The file is written once the skill has a name")),
     };
     let top = bar()
         .child(icon("book", 16., c().muted))
@@ -657,7 +647,7 @@ fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
             .font_weight(FontWeight::NORMAL)
             .text_color(rgb(c().text))
             .truncate()
-            .tooltip(tip("Open the file"))
+            .tip(tip("Open the file"))
             .on_click(move |_, _, cx| cx.open_with_system(&path))
             .into_any_element(),
         None => meta("Written once it has a name").text_color(rgb(c().faint)).into_any_element(),
@@ -754,7 +744,7 @@ fn source_props(view: &Hangar, skill: &Skill, index: usize, cx: &mut Context<Han
         .min_w_0()
         .text_color(rgb(c().text))
         .truncate()
-        .tooltip(tip_text(short_source(&source.url)))
+        .tip(tip(short_source(&source.url)))
         .on_click(move |_, _, cx| cx.open_url(&url));
     let quiet = |text: String, color: u32| meta(text).text_color(rgb(color)).font_weight(FontWeight::NORMAL);
     let status = match &state {
@@ -778,7 +768,7 @@ fn source_props(view: &Hangar, skill: &Skill, index: usize, cx: &mut Context<Han
             .truncate()
             .text_size(TEXT_SM)
             .text_color(rgb(c().red))
-            .tooltip(tip_text(error.clone()))
+            .tip(tip(error.clone()))
             .child(error.clone())
             .into_any_element(),
     };
@@ -796,7 +786,7 @@ fn source_props(view: &Hangar, skill: &Skill, index: usize, cx: &mut Context<Han
         })
         .child(
             button_sm("unlink-skill", "Unlink", Tone::Ghost)
-                .tooltip(tip("Stop tracking GitHub; the skill stays as it is"))
+                .tip(tip("Stop tracking GitHub; the skill stays as it is"))
                 .on_click(cx.listener(move |this, _, _, cx| this.unlink_source(index, cx))),
         );
     Some(
@@ -834,7 +824,7 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                         .cursor_pointer()
                         .text_color(rgb(c().text))
                         .hover(|s| s.text_color(rgb(c().title)))
-                        .tooltip(tip("The key Hangar uses here. Click to open Keys."))
+                        .tip(tip("The key Hangar uses here. Click to open Keys."))
                         .on_click(cx.listener(|this, _, _, cx| this.go(Page::Keys, cx)))
                         .child(icon("key", 14., c().muted))
                         .child(key.name.clone())
@@ -849,7 +839,7 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
         [universe(Env::Live, "The experience players use."), universe(Env::Test, "A copy agents can work on freely.")];
     let delete = button("delete-workspace", "Delete game", if only { Tone::Off } else { Tone::Danger }, Some("trash"));
     let delete = if only {
-        delete.tooltip(tip("Your only game can't be deleted"))
+        delete.tip(tip("Your only game can't be deleted"))
     } else {
         delete.on_click(
             cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteWorkspace(current), window, cx)),
@@ -970,7 +960,7 @@ pub fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
             (Some(error), _) => div()
                 .id(eid("hookup-error", index))
                 .min_w_0()
-                .tooltip(tip_text(error.clone()))
+                .tip(tip(error.clone()))
                 .child(status_line(Some(("status-x", c().red)), error.clone())),
             (None, None) => div().id(eid("hookup", index)).child(status_line(None, "Checking")),
             (None, Some(Hookup::Missing)) => div()
@@ -991,7 +981,7 @@ pub fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
             (None, Some(Hookup::Elsewhere(path))) => div()
                 .id(eid("hookup", index))
                 .min_w_0()
-                .tooltip(tip_text(path.clone()))
+                .tip(tip(path.clone()))
                 .child(status_line(Some(("status-alert", c().yellow)), "Points at another HangarMCP.exe")),
         };
         let hook = match row.hookup {
@@ -1011,14 +1001,14 @@ pub fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         let line = client.command_line(&server);
         let copied = view.copied.is_some_and(|(copied, _)| copied == client.label());
         let glyph = if copied { "check" } else { "copy" };
-        let copy = icon_button(eid("copy-setup", index), glyph, format!("Copy {line}")).on_click(cx.listener(
-            move |this, _, _, cx| {
+        let copy = ghost_icon(eid("copy-setup", index), glyph, 26., 14., c().title);
+        let copy =
+            copy.tip(tip_command("Copy the command", line.clone())).on_click(cx.listener(move |this, _, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
                 this.copy_seq += 1;
                 this.copied = Some((client.label(), this.copy_seq));
                 this.toast(format!("{} command copied", client.label()), cx);
-            },
-        ));
+            }));
         setting(
             client.label(),
             None,

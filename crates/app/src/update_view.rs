@@ -13,6 +13,7 @@ use hangar_core::ago;
 use crate::ipc::{ToHost, Unclean};
 use crate::theme::rgb;
 use crate::theme::*;
+use crate::tips::Tipped;
 use crate::ui::*;
 use crate::updates::{self, Offer, Phase, UpdateState};
 use crate::view::{Hangar, eid};
@@ -56,7 +57,7 @@ pub fn sidebar_button(view: &Hangar, cx: &mut Context<Hangar>) -> Option<AnyElem
     Some(
         ghost_icon("update-button", "update", 28., 16., c().title)
             .when(view.updates.open, |d| d.bg(rgba(c().lift_press)))
-            .tooltip(tip_text(hint))
+            .tip(tip(hint))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_updates(cx)))
             .into_any_element(),
     )

@@ -20,6 +20,7 @@ use crate::overview::{approval_card, entries, event_row, line_of, link, place_la
 use crate::pages::top_bar;
 use crate::theme::rgb;
 use crate::theme::*;
+use crate::tips::Tipped;
 use crate::ui::*;
 use crate::view::{Hangar, Page, eid};
 
@@ -156,7 +157,7 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
             let ids = standing.clone();
             d.child(
                 button_sm("revert-all", "Revert all", Tone::Secondary)
-                    .tooltip(tip("Take back every change below in one undo step in Studio"))
+                    .tip(tip("Take back every change below in one undo step in Studio"))
                     .on_click(cx.listener(move |this, _, _, _| this.revert_studio(id, ids.clone()))),
             )
         });
@@ -367,7 +368,7 @@ fn entry(
                 link(eid("changed-file", event * 1000 + i), file.clone())
                     .font_family(MONO)
                     .text_size(TEXT_SM)
-                    .tooltip(tip("Show the diff"))
+                    .tip(tip("Show the diff"))
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.open_diff(index, files.clone(), i, window, cx)),
                     )
@@ -570,7 +571,7 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     let open = output.is_some() && view.output_open;
     let end = if live {
         button("end-session", "End session", Tone::Danger, Some("stop"))
-            .tooltip(tip("Revoke its tools and close its Studio"))
+            .tip(tip("Revoke its tools and close its Studio"))
             .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::EndSession(index), window, cx)))
     } else {
         button("remove-agent", "Remove", Tone::Danger, Some("trash"))
@@ -727,7 +728,7 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
 
     let nav = |id: &'static str, name: &'static str, to: usize, hint: &'static str, keys: &'static str| {
         tool_button(id, name)
-            .tooltip(tip_keys(hint, keys))
+            .tip(tip_keys(hint, keys))
             .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(to), cx)))
     };
     let open = view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Agent(index));
@@ -737,7 +738,7 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
             menu_button(tool_button("agent-more", "dots"), "agent-more")
                 // While its menu is open, the tooltip would sit on top of it.
                 .when(open, |d| d.bg(rgba(c().lift_hover)))
-                .when(!open, |d| d.tooltip(tip("More")))
+                .when(!open, |d| d.tip(tip("More")))
                 .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                     let at = under("agent-more", Anchor::TopRight, e.position());
                     this.open_menu(MenuKind::Agent(index), at, Anchor::TopRight, cx);

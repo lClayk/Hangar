@@ -34,6 +34,7 @@ mod sources;
 mod startup;
 mod telemetry;
 mod theme;
+mod tips;
 mod tray;
 mod ui;
 mod update_view;

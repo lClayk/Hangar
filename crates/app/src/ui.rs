@@ -14,13 +14,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{Skill, Status, SyncMode, SyncState, SyncStatus};
 
 use crate::theme::rgb;
 use crate::theme::*;
+use crate::tips::{Tip, Tipped};
 
 /// A short eased-out transition, as Linear uses for things appearing. It plays once when its
 /// element first renders under a new id, then nothing repaints.
@@ -169,31 +169,30 @@ pub fn hover_fill(el: Stateful<Div>, fill: u32, press: u32) -> Stateful<Div> {
     el.bg(mix(level, [clear(fill), rgba(fill), rgba(press)]))
 }
 
-/// A tooltip builder for `.tooltip(...)`.
-pub fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    move |window, cx| Tooltip::new(text).build(window, cx)
-}
-
-/// A tooltip for text built at render time, such as a key's raw scopes.
-pub fn tip_text(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+/// A one-line tooltip for `.tip(...)` (see `tips`): `button.tip(tip("Copy"))`. Line breaks in
+/// `text` start new lines.
+pub fn tip(text: impl Into<SharedString>) -> Tip {
     let text: SharedString = text.into();
-    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+    Tip::new(move || div().whitespace_nowrap().child(text.clone()))
 }
 
-/// A tooltip for a note of a sentence or two: wrapped at 280 pixels, with room around the text.
-pub fn tip_note(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    move |window, cx| {
-        Tooltip::element(move |_, _| div().max_w(px(280.)).py(px(4.)).line_height(px(18.)).child(text))
-            .build(window, cx)
-    }
+/// A tooltip for a note of a sentence or two, wrapped at 280 pixels.
+pub fn tip_note(text: &'static str) -> Tip {
+    Tip::new(move || div().w(px(280.)).py(px(2.)).line_height(px(18.)).child(text))
 }
 
-/// A tooltip with its shortcut as keycaps after the label: `.tooltip(tip_keys("Search", "Ctrl K"))`.
-pub fn tip_keys(label: &'static str, combo: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    move |window, cx| {
-        Tooltip::element(move |_, _| div().flex().items_center().gap(px(8.)).child(label).child(keycaps(combo)))
-            .build(window, cx)
-    }
+/// A tooltip naming an action on a command line, with the command under it in small monospace.
+pub fn tip_command(label: &'static str, command: impl Into<SharedString>) -> Tip {
+    let command: SharedString = command.into();
+    Tip::new(move || {
+        let line = div().font_family(MONO).text_size(px(11.)).text_color(rgb(c().muted)).child(command.clone());
+        div().flex().flex_col().gap(px(2.)).max_w(px(420.)).py(px(2.)).child(label).child(line)
+    })
+}
+
+/// A tooltip with its shortcut as keycaps after the label: `.tip(tip_keys("Search", "Ctrl K"))`.
+pub fn tip_keys(label: &'static str, combo: &'static str) -> Tip {
+    Tip::new(move || div().flex().items_center().gap(px(8.)).whitespace_nowrap().child(label).child(keycaps(combo)))
 }
 
 /// One key as a keycap, 18 tall with radius 4: "Esc", "K".
@@ -572,12 +571,12 @@ pub fn ghost_icon(id: impl Into<ElementId>, name: &'static str, size: f32, icon_
 /// brightens on hover, to red for a trash can.
 pub fn icon_button(id: impl Into<ElementId>, name: &'static str, hint: impl Into<SharedString>) -> Stateful<Div> {
     let lit = if name == "trash" { c().red } else { c().title };
-    ghost_icon(id, name, 26., 14., lit).tooltip(tip_text(hint))
+    ghost_icon(id, name, 26., 14., lit).tip(tip(hint))
 }
 
 /// The close button of a sheet (diff, sync, shortcuts): an `icon_button` whose tooltip names Esc.
 pub fn close_button(id: impl Into<ElementId>) -> Stateful<Div> {
-    ghost_icon(id, "x", 26., 14., c().title).tooltip(tip_keys("Close", "Esc"))
+    ghost_icon(id, "x", 26., 14., c().title).tip(tip_keys("Close", "Esc"))
 }
 
 /// A 28px square ghost button with a 16px icon, for the title bar and top bars.
