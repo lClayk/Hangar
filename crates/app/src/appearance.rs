@@ -1,12 +1,13 @@
 //! The theme picker in Settings > Appearance: a tile per theme, grouped by what it draws, each a
 //! small window in that theme's look. Tiles draw from gradients and thumbnails, never the full
-//! pictures, so the picker decodes nothing large.
+//! pictures. The user's own pictures come last, with a tile that adds more.
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{Choice, Theme};
 
 use crate::backdrop;
+use crate::forms::Confirm;
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
@@ -17,22 +18,17 @@ const TILE: (f32, f32) = (152., 86.);
 /// The theme groups, each a heading over a row of tiles.
 pub fn themes(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
     let mut out = Vec::new();
-    for (index, name) in ["Solid", "Gradient", "Image", "Custom"].into_iter().enumerate() {
+    for (index, name) in ["Solid", "Gradient"].into_iter().enumerate() {
         let mut row = div().flex().flex_wrap().gap(px(14.));
         for &theme in Theme::ALL.iter().filter(|&&theme| group(theme) == name) {
             row = row.child(tile(view, theme, cx));
         }
-        if name == "Custom" && view.settings.background.is_some() {
-            row = row.child(
-                div().h(px(TILE.1)).flex().items_center().child(
-                    button("change-background", "Choose another picture", Tone::Secondary, Some("folder"))
-                        .on_click(cx.listener(|this, _, window, cx| this.pick_background(window, cx))),
-                ),
-            );
-        }
         out.push(h2(name).when(index == 0, |d| d.mt_0()).into_any_element());
         out.push(row.into_any_element());
     }
+    let pictures = (0..view.settings.pictures.len()).map(|index| picture_tile(view, index, cx)).collect::<Vec<_>>();
+    out.push(h2("Custom").into_any_element());
+    out.push(div().flex().flex_wrap().gap(px(14.)).children(pictures).child(add_tile(cx)).into_any_element());
     out
 }
 
@@ -46,38 +42,110 @@ fn group(theme: Theme) -> &'static str {
     match look(theme) {
         Look::Solid(_) => "Solid",
         Look::Gradient(_) => "Gradient",
-        Look::Image(..) => "Image",
         Look::Custom => "Custom",
     }
 }
 
-/// One theme: its preview with a small window drawn over it, and its name. Clicking picks it;
-/// Custom without a picture asks for one first.
+/// One theme: its preview with a small window drawn over it, and its name. Clicking picks it.
 fn tile(view: &Hangar, theme: Theme, cx: &mut Context<Hangar>) -> AnyElement {
     let on = view.settings.theme == theme;
-    let background = view.settings.background.as_deref();
-    let empty = theme == Theme::Custom && background.is_none();
-    let base = match look(theme) {
-        Look::Solid(p) => div().size_full().bg(rgb(p.frame)).into_any_element(),
-        Look::Gradient(stops) => backdrop::gradient(stops).absolute().inset_0().into_any_element(),
-        Look::Image(name, _) => cover(SharedString::from(format!("backgrounds/thumbs/{name}.jpg"))),
-        Look::Custom => match background.and_then(backdrop::custom_thumb) {
-            Some(image) => cover(image),
-            None => div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon("plus", 16., c().muted))
-                .into_any_element(),
-        },
+    let preview = match look(theme) {
+        // A solid theme's own panel; over a backdrop, a dark translucent one.
+        Look::Solid(p) => preview(div().size_full().bg(rgb(p.frame))).child(mini_window(rgb(p.panel), rgb(p.border_2))),
+        Look::Gradient(stops) => preview(backdrop::gradient(stops).absolute().inset_0()).child(over_backdrop()),
+        Look::Custom => preview(div()),
     };
-    // A solid theme's own panel; over a backdrop, a dark translucent one.
-    let (panel, edge) = match look(theme) {
-        Look::Solid(p) => (rgb(p.panel), rgb(p.border_2)),
-        _ => (rgb(alpha(0x000000, 0.55)), rgb(alpha(0xffffff, 0.14))),
-    };
-    let window = div()
+    div()
+        .id(eid("theme", theme as usize))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| this.update_settings(|s| s.theme = theme, cx)))
+        .child(ring(on, preview))
+        .child(
+            div()
+                .px(px(3.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(if on { c().title } else { c().nav }))
+                .child(theme.label()),
+        )
+        .into_any_element()
+}
+
+/// One of the user's pictures. Clicking shows it; hovering offers to remove it.
+fn picture_tile(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
+    let name = view.settings.pictures[index].clone();
+    let on = view.settings.theme == Theme::Custom && view.settings.background.as_ref() == Some(&name);
+    let thumb = backdrop::thumb(&name, cx);
+    let group = SharedString::from(format!("picture-{index}"));
+    let remove = div()
+        .absolute()
+        .top(px(7.))
+        .right(px(7.))
+        .rounded(px(6.))
+        .bg(rgb(alpha(0x000000, 0.7)))
+        .invisible()
+        .group_hover(group.clone(), |s| s.visible())
+        .child(icon_button(eid("remove-picture", index), "trash", "Remove picture").on_click(cx.listener(
+            move |this, _, window, cx| {
+                // Not a click on the picture under it.
+                cx.stop_propagation();
+                this.confirm(Confirm::RemovePicture(index), window, cx);
+            },
+        )));
+    let preview = preview(div().absolute().inset_0().children(thumb.map(cover))).child(over_backdrop());
+    div()
+        .id(eid("picture", index))
+        .group(group)
+        .relative()
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let name = name.clone();
+            this.update_settings(|s| (s.theme, s.background) = (Theme::Custom, Some(name)), cx)
+        }))
+        .child(ring(on, preview))
+        .child(remove)
+        .into_any_element()
+}
+
+/// Asks for pictures to add.
+fn add_tile(cx: &mut Context<Hangar>) -> AnyElement {
+    let plus = div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .items_center()
+        .justify_center()
+        .bg(rgb(c().card))
+        .text_color(rgb(c().nav))
+        .child(icon("plus", 16., c().muted))
+        .child("Add");
+    div()
+        .id("add-pictures")
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, window, cx| this.add_pictures(window, cx)))
+        .child(ring(false, preview(plus)))
+        .into_any_element()
+}
+
+/// The tile's frame around what it draws.
+fn preview(base: impl IntoElement) -> Div {
+    div()
+        .relative()
+        .w(px(TILE.0))
+        .h(px(TILE.1))
+        .rounded(px(8.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgb(c().border_2))
+        .child(base)
+}
+
+/// The small window a tile draws over its theme.
+fn mini_window(panel: Rgba, edge: Rgba) -> Div {
+    div()
         .absolute()
         .top(px(14.))
         .left(px(34.))
@@ -90,47 +158,22 @@ fn tile(view: &Hangar, theme: Theme, cx: &mut Context<Hangar>) -> AnyElement {
         .bg(panel)
         .p(px(8.))
         .child(div().w(px(36.)).h(px(3.)).rounded_full().bg(rgb(0xffffff)))
-        .child(div().mt(px(6.)).w(px(64.)).h(px(3.)).rounded_full().bg(rgb(alpha(0xffffff, 0.45))));
-    let preview = div()
-        .relative()
-        .w(px(TILE.0))
-        .h(px(TILE.1))
-        .rounded(px(8.))
-        .overflow_hidden()
-        .border_1()
-        .border_color(rgb(c().border_2))
-        .when(empty, |d| d.bg(rgb(c().card)))
-        .child(base)
-        .when(!empty, |d| d.child(window));
-    let label = if empty { "Choose a picture" } else { theme.label() };
+        .child(div().mt(px(6.)).w(px(64.)).h(px(3.)).rounded_full().bg(rgb(alpha(0xffffff, 0.45))))
+}
+
+fn over_backdrop() -> Div {
+    mini_window(rgb(alpha(0x000000, 0.55)), rgb(alpha(0xffffff, 0.14)))
+}
+
+/// The picked tile's ring sits outside its edge, so the preview never shifts.
+fn ring(on: bool, preview: Div) -> Div {
     div()
-        .id(eid("theme", theme as usize))
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .cursor_pointer()
-        .on_click(cx.listener(move |this, _, window, cx| match empty {
-            true => this.pick_background(window, cx),
-            false => this.update_settings(|s| s.theme = theme, cx),
-        }))
-        // The picked tile's ring sits outside its edge, so the preview never shifts.
-        .child(
-            div()
-                .p(px(2.))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(rgb(if on { c().title } else { alpha(0xffffff, 0.) }))
-                .hover(|s| if on { s } else { s.border_color(rgb(c().edge)) })
-                .child(preview),
-        )
-        .child(
-            div()
-                .px(px(3.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(if on { c().title } else { c().nav }))
-                .child(label),
-        )
-        .into_any_element()
+        .p(px(2.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(rgb(if on { c().title } else { alpha(0xffffff, 0.) }))
+        .hover(|s| if on { s } else { s.border_color(rgb(c().edge)) })
+        .child(preview)
 }
 
 /// A thumbnail covering its tile.
@@ -139,34 +182,65 @@ fn cover(source: impl Into<ImageSource>) -> AnyElement {
 }
 
 impl Hangar {
-    /// Asks Windows for a picture and makes it the custom background.
-    pub fn pick_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks Windows for pictures, saves a copy of each, and shows the last one.
+    fn add_pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
-            prompt: Some("Use picture".into()),
+            multiple: true,
+            prompt: Some("Add pictures".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(mut paths))) = picked.await else { return };
-            let Some(path) = paths.pop() else { return };
-            // Reading and scaling a large photo takes a moment; it happens off the window's thread.
-            let imported = cx.background_spawn(async move { backdrop::import(&path) }).await;
-            this.update(cx, |this, cx| this.use_background(imported, cx)).ok();
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            // Reading and scaling large photos takes a moment; it happens off the window's thread.
+            let imported = cx
+                .background_spawn(async move { paths.iter().map(|path| backdrop::import(path)).collect::<Vec<_>>() })
+                .await;
+            this.update(cx, |this, cx| this.add_imported(imported, cx)).ok();
         })
         .detach();
     }
 
-    fn use_background(&mut self, imported: Result<String, String>, cx: &mut Context<Self>) {
-        match imported {
-            Ok(name) => {
-                // Applied here, as the file name may be the one already saved.
-                self.settings.theme = Theme::Custom;
-                self.settings.background = Some(name);
-                self.apply_theme(cx);
-                self.update_settings(|_| {}, cx);
+    fn add_imported(&mut self, imported: Vec<Result<String, String>>, cx: &mut Context<Self>) {
+        let mut added = Vec::new();
+        for result in imported {
+            match result {
+                Ok(name) => added.push(name),
+                Err(error) => self.toast(error, cx),
             }
-            Err(error) => self.toast(error, cx),
+        }
+        let Some(last) = added.last().cloned() else { return };
+        self.update_settings(
+            |s| {
+                s.pictures.extend(added);
+                (s.theme, s.background) = (Theme::Custom, Some(last));
+            },
+            cx,
+        );
+    }
+
+    /// Deletes Hangar's copy of a picture. The one showing gives way to the default theme.
+    pub fn remove_picture(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.settings.pictures.len() {
+            return;
+        }
+        let name = self.settings.pictures[index].clone();
+        self.update_settings(
+            |s| {
+                s.pictures.remove(index);
+                if s.background.as_ref() == Some(&name) {
+                    s.background = None;
+                    if s.theme == Theme::Custom {
+                        s.theme = Theme::default();
+                    }
+                }
+            },
+            cx,
+        );
+        if let Some(path) = hangar_core::custom_background(&name)
+            && let Err(error) = std::fs::remove_file(path)
+        {
+            eprintln!("Could not delete a removed picture: {error}");
         }
     }
 }

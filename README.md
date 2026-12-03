@@ -108,4 +108,4 @@ Everything lives in `%LOCALAPPDATA%\Hangar`, or `HANGAR_DATA_DIR` when set:
 
 Hangar is open source under the [GNU General Public License v3.0](LICENSE). You can use it for anything, including making games you sell, and change and share it, as long as anything you distribute that is built on it stays under the GPL with its source.
 
-The name "Hangar" and its logo are not covered by the license; forks need their own name. Third-party parts keep their own licenses: `patches/` (see the license files there), the Inter font (`crates/app/assets/fonts/Inter-LICENSE.txt`), and the background pictures (`crates/app/assets/backgrounds/SOURCES.md`).
+The name "Hangar" and its logo are not covered by the license; forks need their own name. Third-party parts keep their own licenses: `patches/` (see the license files there) and the Inter font (`crates/app/assets/fonts/Inter-LICENSE.txt`).

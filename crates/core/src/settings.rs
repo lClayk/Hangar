@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::command::Command;
 use crate::{PlaceIds, SyncMode, WorkspaceId};
@@ -40,8 +40,8 @@ macro_rules! choice {
 }
 
 choice!(
-    /// The window's look. Obsidian and Graphite are solid grays; the rest draw a gradient or a
-    /// picture behind the window, and Custom draws the user's own picture (`Settings::background`).
+    /// The window's look. Obsidian and Graphite are solid grays; the rest draw a gradient
+    /// behind the window, and Custom draws one of the user's pictures (`Settings::background`).
     Theme {
         Obsidian => "Obsidian",
         Graphite => "Graphite",
@@ -57,38 +57,6 @@ choice!(
         ForestDawn => "Forest Dawn",
         AuroraNight => "Aurora Night",
         CoralTwilight => "Coral Twilight",
-        Laurel => "Laurel",
-        Aqueduct => "Aqueduct",
-        Athena => "Athena",
-        Frieze => "Frieze",
-        Temple => "Temple",
-        Colosseum => "Colosseum",
-        Nocturne => "Nocturne",
-        Redshift => "Redshift",
-        Ultraviolet => "Ultraviolet",
-        Seal => "Seal",
-        Bridge => "Bridge",
-        Liberty => "Liberty",
-        Gorgon => "Gorgon",
-        SunTemple => "Sun Temple",
-        GreatWave => "Great Wave",
-        HazeRange => "Haze Range",
-        JoshuaTree => "Joshua Tree",
-        Dune => "Dune",
-        Breach => "Breach",
-        GreyWolf => "Grey Wolf",
-        BullElk => "Bull Elk",
-        Earthrise => "Earthrise",
-        FreeFlight => "Free Flight",
-        DeepSpaceDish => "Deep Space Dish",
-        Saturn => "Saturn",
-        Liftoff => "Liftoff",
-        Herakles => "Herakles",
-        Jellyfish => "Jellyfish",
-        SynthGrid => "Synth Grid",
-        Circuit => "Circuit",
-        Nebula => "Nebula",
-        Aurora => "Aurora",
         Custom => "Custom",
     }
 );
@@ -190,10 +158,13 @@ impl Default for Notify {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(deserialize_with = "theme")]
     pub theme: Theme,
-    /// The picture for `Theme::Custom`: Hangar's own copy, a file name in the data folder
-    /// (`custom_background`), so moving the original breaks nothing.
+    /// The picture `Theme::Custom` shows, one of `pictures`.
     pub background: Option<String>,
+    /// The user's saved pictures: Hangar's own copies, file names in the data folder
+    /// (`custom_background`), so moving the originals breaks nothing.
+    pub pictures: Vec<String>,
     /// Leave done and ended agents out of the sidebar.
     pub hide_finished: bool,
     /// Show a new agent's Studio instead of keeping it hidden.
@@ -217,12 +188,26 @@ pub struct Settings {
     pub setup_hidden: Vec<crate::WorkspaceId>,
 }
 
+/// A theme this version doesn't have (a removed picture) reads as the default, so the other
+/// settings survive it.
+fn theme<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Theme, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).unwrap_or_default())
+}
+
 impl Settings {
     pub fn load() -> Settings {
-        file()
-            .and_then(|path| fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        file().and_then(|path| fs::read(path).ok()).and_then(|bytes| Settings::read(&bytes)).unwrap_or_default()
+    }
+
+    /// Settings from before several pictures could be saved list none, only the one shown.
+    fn read(bytes: &[u8]) -> Option<Settings> {
+        let mut settings: Settings = serde_json::from_slice(bytes).ok()?;
+        if let Some(shown) = &settings.background
+            && !settings.pictures.contains(shown)
+        {
+            settings.pictures.push(shown.clone());
+        }
+        Some(settings)
     }
 
     /// Writes the settings, replacing the file whole so a crash never leaves half of it.
@@ -254,7 +239,7 @@ pub fn data_dir() -> Option<PathBuf> {
     }
 }
 
-/// Where the custom background named in `Settings::background` lives. Only a plain file name
+/// Where a picture named in `Settings::pictures` lives. Only a plain file name
 /// resolves, so a hand-edited setting can't reach outside the data folder.
 pub fn custom_background(name: &str) -> Option<PathBuf> {
     let plain = Path::new(name).file_name().is_some_and(|file| file == name);
@@ -263,4 +248,20 @@ pub fn custom_background(name: &str) -> Option<PathBuf> {
 
 fn file() -> Option<PathBuf> {
     data_dir().map(|dir| dir.join("settings.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Falling back to every default would also undo the user's privacy choices and lose their picture.
+    #[test]
+    fn older_settings_keep_everything_but_a_removed_theme() {
+        let settings = Settings::read(
+            br#"{"theme": "colosseum", "background": "background.jpg", "welcomed": true, "count_off": true}"#,
+        )
+        .unwrap();
+        assert!(settings.theme == Theme::Obsidian && settings.welcomed && settings.count_off);
+        assert_eq!(settings.pictures, ["background.jpg"]);
+    }
 }

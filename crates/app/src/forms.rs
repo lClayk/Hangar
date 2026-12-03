@@ -185,6 +185,7 @@ pub enum Confirm {
     EndSession(usize),
     DeleteSkill(usize),
     ReplaceRojoManager,
+    RemovePicture(usize),
     ResetDemo,
 }
 
@@ -866,6 +867,7 @@ impl Hangar {
                 self.go(Page::Skills, cx);
             }
             Confirm::ReplaceRojoManager => self.install_rojo_plugin(true, cx),
+            Confirm::RemovePicture(index) => self.remove_picture(index, cx),
             Confirm::ResetDemo => {
                 // The host throws everything away and sends the demo back.
                 self.run(Command::ResetDemo);
@@ -1489,6 +1491,11 @@ impl Hangar {
                 "Replace Rojo Manager's plugin",
                 "Its plugin leaves Studio, and Hangar's connects Rojo instead. Rojo Manager and agents using it can no longer reach Studio until you install its plugin again there.".into(),
                 "Replace",
+            ),
+            Confirm::RemovePicture(_) => (
+                "Remove picture",
+                "Hangar deletes its copy. The file you added it from stays where it is.".into(),
+                "Remove",
             ),
             Confirm::ResetDemo => (
                 "Reset demo data",

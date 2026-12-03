@@ -140,9 +140,6 @@ pub enum Look {
     Solid(&'static Palette),
     /// Five colors, top to bottom.
     Gradient([u32; 5]),
-    /// A picture in assets/backgrounds, by name, and where its subject sits (0 to 1 across and
-    /// down), which stays in view when the window crops it.
-    Image(&'static str, (f32, f32)),
     /// The user's picture, `Settings::background`.
     Custom,
 }
@@ -163,38 +160,6 @@ pub fn look(theme: Theme) -> Look {
         Theme::ForestDawn => Look::Gradient([0x0d2416, 0x2f6b3f, 0xcfe8b0, 0xf2c77a, 0x3a2a12]),
         Theme::AuroraNight => Look::Gradient([0x06121f, 0x0e3b4a, 0x2fbf8f, 0x8a5fd6, 0x140a2e]),
         Theme::CoralTwilight => Look::Gradient([0x0b3b5c, 0x1f8fb0, 0xffd6c2, 0xff7f66, 0x8a1f3a]),
-        Theme::Laurel => Look::Image("laurel", (0.8, 0.2)),
-        Theme::Aqueduct => Look::Image("aqueduct", (0.7, 0.8)),
-        Theme::Athena => Look::Image("athena", (0., 0.3)),
-        Theme::Frieze => Look::Image("frieze", (0.5, 0.8)),
-        Theme::Temple => Look::Image("temple", (0.3, 0.6)),
-        Theme::Colosseum => Look::Image("colosseum", (1., 0.5)),
-        Theme::Nocturne => Look::Image("nocturne", (0.4, 0.6)),
-        Theme::Redshift => Look::Image("redshift", (0.5, 0.5)),
-        Theme::Ultraviolet => Look::Image("ultraviolet", (0.5, 0.6)),
-        Theme::Seal => Look::Image("seal", (0.8, 0.4)),
-        Theme::Bridge => Look::Image("bridge", (0.8, 0.4)),
-        Theme::Liberty => Look::Image("liberty", (0.1, 0.4)),
-        Theme::Gorgon => Look::Image("gorgon", (0.7, 0.4)),
-        Theme::SunTemple => Look::Image("sun_temple", (0.25, 0.5)),
-        Theme::GreatWave => Look::Image("great_wave", (0.5, 0.6)),
-        Theme::HazeRange => Look::Image("haze_range", (0.7, 0.4)),
-        Theme::JoshuaTree => Look::Image("joshua_tree", (0.3, 0.6)),
-        Theme::Dune => Look::Image("dune", (0.5, 0.5)),
-        Theme::Breach => Look::Image("breach", (0.6, 0.5)),
-        Theme::GreyWolf => Look::Image("grey_wolf", (0.75, 0.4)),
-        Theme::BullElk => Look::Image("bull_elk", (0.6, 0.6)),
-        Theme::Earthrise => Look::Image("earthrise", (0.6, 0.4)),
-        Theme::FreeFlight => Look::Image("free_flight", (0.7, 0.4)),
-        Theme::DeepSpaceDish => Look::Image("deep_space_dish", (0.8, 0.6)),
-        Theme::Saturn => Look::Image("saturn", (0.45, 0.35)),
-        Theme::Liftoff => Look::Image("liftoff", (0.85, 0.4)),
-        Theme::Herakles => Look::Image("herakles", (0.65, 0.4)),
-        Theme::Jellyfish => Look::Image("jellyfish", (0.85, 0.35)),
-        Theme::SynthGrid => Look::Image("synth_grid", (0.65, 0.5)),
-        Theme::Circuit => Look::Image("circuit", (0.7, 0.5)),
-        Theme::Nebula => Look::Image("nebula", (0.7, 0.5)),
-        Theme::Aurora => Look::Image("aurora", (0.7, 0.5)),
         Theme::Custom => Look::Custom,
     }
 }
@@ -384,33 +349,29 @@ fn derive(theme: Theme, colors: &[u32]) -> (&'static Palette, u32) {
 /// can't be read. Runs on any thread.
 pub fn picture(settings: &Settings) -> Option<Picture> {
     match look(settings.theme) {
-        Look::Image(name, _) => backdrop::builtin(name),
         Look::Custom => backdrop::custom(settings.background.as_deref()?),
         Look::Solid(_) | Look::Gradient(_) => None,
     }
 }
 
-/// Switches to the settings' theme: its palette, its backdrop (a picture theme's comes from
+/// Switches to the settings' theme: its palette, its backdrop (Custom's comes from
 /// `picture`), and the component colors (title bar, window controls, scrollbars). Without its
 /// picture it falls back to Obsidian. The caller redraws.
 pub fn apply(settings: &Settings, picture: Option<Picture>, cx: &mut App) {
     let theme = settings.theme;
-    let pictured = |focus| match picture {
-        Some(picture) => {
-            backdrop::keep_thumb(&picture);
-            let (p, veil) = derive(theme, &picture.colors);
-            (p, Some((Backdrop::Image(picture.image, focus), veil)))
-        }
-        None => (&OBSIDIAN, None),
-    };
     let (p, shown) = match look(theme) {
         Look::Solid(p) => (p, None),
         Look::Gradient(stops) => {
             let (p, veil) = derive(theme, &backdrop::gradient_colors(stops));
             (p, Some((Backdrop::Gradient(stops), veil)))
         }
-        Look::Image(_, focus) => pictured(focus),
-        Look::Custom => pictured((0.5, 0.5)),
+        Look::Custom => match picture {
+            Some(picture) => {
+                let (p, veil) = derive(theme, &picture.colors);
+                (p, Some((Backdrop::Image(picture.image), veil)))
+            }
+            None => (&OBSIDIAN, None),
+        },
     };
     let backdrop = shown.is_some();
     backdrop::show(shown);
