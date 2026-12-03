@@ -134,6 +134,74 @@ pub static GRAPHITE: Palette = Palette {
     selection: 0xd8dbe130,
 };
 
+/// Graphite's steps in deep blue.
+pub static MIDNIGHT: Palette = Palette {
+    frame: 0x0e1219,
+    panel: 0x131822,
+    card: 0x181f2c,
+    pop: 0x1d2737,
+    input: 0x253146,
+    nav_on: 0x1b2433,
+    divider: 0x1d2635,
+    border: 0x202a3b,
+    border_2: 0x2b3950,
+    edge: 0x384a69,
+    focus: 0x5671a0,
+    lift: 0xe8eaee0f,
+    lift_hover: 0xe8eaee1a,
+    lift_press: 0xe8eaee09,
+    lift_edge: 0xe8eaee17,
+    rim: 0xe8eaee1a,
+    well: 0x00000040,
+    sunk: 0x00000026,
+    title: 0xf0f1f4,
+    text: 0xd7dbe2,
+    nav: 0xb0b8c6,
+    muted: 0x96a1b3,
+    faint: 0x818ea4,
+    yellow: 0xebd058,
+    orange: 0xea853a,
+    green: 0x46c28b,
+    red: 0xee6971,
+    violet: 0x8c95f5,
+    scrim: 0x0000008c,
+    selection: 0xd7dbe230,
+};
+
+/// Graphite's steps in warm brown.
+pub static ESPRESSO: Palette = Palette {
+    frame: 0x171310,
+    panel: 0x1f1a16,
+    card: 0x27221d,
+    pop: 0x312a23,
+    input: 0x3e352d,
+    nav_on: 0x2d2721,
+    divider: 0x302922,
+    border: 0x352d26,
+    border_2: 0x473d34,
+    edge: 0x5d5044,
+    focus: 0x8f7a67,
+    lift: 0xedebe90f,
+    lift_hover: 0xedebe91a,
+    lift_press: 0xedebe909,
+    lift_edge: 0xedebe917,
+    rim: 0xedebe91a,
+    well: 0x00000040,
+    sunk: 0x00000026,
+    title: 0xf4f2f0,
+    text: 0xe1dcd8,
+    nav: 0xc3bab3,
+    muted: 0xafa49a,
+    faint: 0xa09285,
+    yellow: 0xebd058,
+    orange: 0xea853a,
+    green: 0x46c28b,
+    red: 0xee6971,
+    violet: 0x8c95f5,
+    scrim: 0x0000008c,
+    selection: 0xe1dcd830,
+};
+
 /// What a theme draws behind the window.
 #[derive(Clone, Copy)]
 pub enum Look {
@@ -148,6 +216,8 @@ pub fn look(theme: Theme) -> Look {
     match theme {
         Theme::Obsidian => Look::Solid(&OBSIDIAN),
         Theme::Graphite => Look::Solid(&GRAPHITE),
+        Theme::Midnight => Look::Solid(&MIDNIGHT),
+        Theme::Espresso => Look::Solid(&ESPRESSO),
         Theme::VioletDaybreak => Look::Gradient([0x1b0d5a, 0x4e27b2, 0xc469cc, 0xf19d9c, 0xb22f68]),
         Theme::PeachSunrise => Look::Gradient([0xc637a0, 0xfb81a2, 0xffdab0, 0xf79d67, 0xc6382a]),
         Theme::LagoonMorning => Look::Gradient([0x256bce, 0x6ccced, 0xcbfaf0, 0x39cdc2, 0x004c8d]),

@@ -40,11 +40,14 @@ macro_rules! choice {
 }
 
 choice!(
-    /// The window's look. Obsidian and Graphite are solid grays; the rest draw a gradient
-    /// behind the window, and Custom draws one of the user's pictures (`Settings::background`).
+    /// The window's look. Obsidian, Graphite, Midnight and Espresso are solid; the rest draw a
+    /// gradient behind the window, and Custom draws one of the user's pictures
+    /// (`Settings::background`).
     Theme {
         Obsidian => "Obsidian",
         Graphite => "Graphite",
+        Midnight => "Midnight",
+        Espresso => "Espresso",
         VioletDaybreak => "Violet Daybreak",
         PeachSunrise => "Peach Sunrise",
         LagoonMorning => "Lagoon Morning",
