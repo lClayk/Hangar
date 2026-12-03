@@ -1480,7 +1480,9 @@ impl Handler for Hub {
                 ActionReply::Denied { reason: format!("This game's rule denies {} on {env_name}.", action.label()) }
             }
             hangar_core::Outcome::NoKey => ActionReply::Denied {
-                reason: format!("No key in Hangar reaches this game's {env_name} experience. Ask the user to add one."),
+                reason: format!(
+                    "No key in Hangar reaches this game's {env_name} experience. Ask the user to add one in Hangar's Keys."
+                ),
             },
             hangar_core::Outcome::Asked(event) => {
                 state.next_approval += 1;

@@ -103,6 +103,12 @@ pub fn check(folder: &Path, syncing: bool, data: &Path, files: &[PathBuf]) -> Re
             .into());
     }
     let mut diagnostics = parse(&stdout);
+    // luau-lsp exits with an error when it finds problems; one that found none failed to run.
+    if diagnostics.is_empty() && !output.status.success() {
+        let said = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+        let said: Vec<&str> = said.lines().take(5).collect();
+        return Err(format!("luau-lsp failed, so nothing was checked: {}", said.join(" ")));
+    }
     for diagnostic in &mut diagnostics {
         diagnostic.file = relative(folder, &diagnostic.file);
     }

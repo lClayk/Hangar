@@ -139,16 +139,13 @@ pub enum TaskOutcome {
     Failed,
 }
 
-/// Asks to run a gated action: `{"action", "env", "target", "params"}` on the wire. `target` is
-/// what the agent says it touches, optional and never shown: the host shows what `call` actually
-/// touches, since agents are untrusted.
+/// Asks to run a gated action: `{"action", "env", "params"}` on the wire. The approval shows what
+/// `call` touches, never the agent's word for it, since agents are untrusted.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct ActionRequest {
     /// None: the game's test experience, or its only one (`Workspace::default_env`).
     #[serde(default)]
     pub env: Option<Env>,
-    #[serde(default)]
-    pub target: String,
     #[serde(flatten)]
     pub call: CloudCall,
 }
@@ -754,7 +751,7 @@ mod tests {
 
     #[test]
     fn calls_keep_their_wire_shape_with_core_types() {
-        let wire = json!({"action": "write_datastore", "env": "live", "target": "PlayerData/1",
+        let wire = json!({"action": "write_datastore", "env": "live",
             "params": {"datastore": "PlayerData", "entry": "1", "value": {"coins": 5}}});
         let request: ActionRequest = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(request.env, Some(Env::Live));

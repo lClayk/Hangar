@@ -32,15 +32,20 @@ pub fn call(session: &Session, tool: StudioTool, args: Value, context: LuauConte
     session.call(&StudioCall { tool, args, context }).map_err(|error| hint(session, error))
 }
 
-/// `error`, with how to connect a Studio when none is and this is not the app (whose lanes connect
-/// on their own).
+/// `error`, saying what to do when no Studio is connected: in the app, open the lane again (its
+/// Studio connects on its own); elsewhere, connect one from Studio.
 pub fn hint(session: &Session, error: String) -> String {
-    match session.host() != HostKind::App && error.starts_with("No Studio with Hangar's bridge is connected") {
-        true => format!(
+    if !error.starts_with("No Studio with Hangar's bridge is connected") {
+        return error;
+    }
+    match session.host() {
+        HostKind::App => "Your lane's Studio is not open: the user closed it, or it closed after sitting idle. \
+            lane open opens it again."
+            .into(),
+        _ => format!(
             "No Studio is connected. In Studio, click Hangar in the Plugins tab, then Connect on port {}.",
             session.port()
         ),
-        false => error,
     }
 }
 

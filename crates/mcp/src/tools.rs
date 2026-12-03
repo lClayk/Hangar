@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use hangar_control::{
     ActionReply, ActionRequest, Call, DivergenceKind, GetSkill, HostKind, LaneCall, ListPlaces, ListSkills,
-    LuauContext, OpenPlace, OpenStudio, PlaceInfo, Playtest, PlaytestStatus, Render, RunLuau, SetTask, StudioTool,
-    SyncCall, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
+    LuauContext, OpenPlace, OpenStudio, PlaceInfo, Playtest, PlaytestStatus, Render, RunLuau, SetTask, Studio,
+    StudioTool, SyncCall, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -304,8 +304,6 @@ fn all() -> Vec<(Offered, Value)> {
                             ["read_datastore", "write_datastore", "publish", "execute_luau", "upload_asset", "edit_product"]},
                         "env": {"type": "string", "enum": ["live", "test"], "description": "Omit for the game's test \
                             experience, or its only one"},
-                        "target": {"type": "string", "description": "Optional note on what it touches. The user's \
-                            approval shows what params touch, not this"},
                         "params": {"type": "object"}}},
             }),
         ),
@@ -452,8 +450,24 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             PlacesArgs { action: Some(PlacesAction::Open), place: None } => Err("open needs place".into()),
             _ => Ok(places(cwd, &session.call(&ListPlaces)?, true)),
         },
-        "lane" => reply(session, &parse::<LaneCall>(args)?),
-        "run_luau" => studio::luau(session, session.call(&parse::<RunLuau>(args)?)?),
+        "lane" => Ok(match session.call(&parse::<LaneCall>(args)?)? {
+            Some(lane) => {
+                let studio = match lane.studio {
+                    Studio::Shown => "its Studio, which the user sees",
+                    _ => "its hidden Studio",
+                };
+                let folder = studio::shown(cwd, &lane.folder.to_string_lossy());
+                format!(
+                    "Lane {} of {}: edit files in {folder}. Each save syncs into {studio}, where the Studio tools work.",
+                    lane.lane, lane.place
+                )
+            }
+            None => "Your lane is closed. lane open opens it again.".into(),
+        }),
+        "run_luau" => {
+            let ran = session.call(&parse::<RunLuau>(args)?).map_err(|error| studio::hint(session, error))?;
+            studio::luau(session, ran)
+        }
         "tree" => Ok(studio::tree(cwd, &read(StudioTool::Tree)?)),
         "search" => Ok(studio::search(cwd, &read(StudioTool::Search)?)),
         "inspect" => Ok(studio::inspect(cwd, &read(StudioTool::Inspect)?)),
@@ -673,13 +687,27 @@ fn check(session: &Session, files: Vec<PathBuf>) -> Result<String, String> {
     let cwd = session.cwd();
     let (folder, syncing) = match session.host() {
         HostKind::Studio => (cwd.to_path_buf(), false),
-        _ => {
+        host => {
             let SyncReply::Status { targets, .. } = session.call(&SyncCall::Status)? else {
                 return Err("The host answered sync status with something else".into());
             };
-            let target = targets.iter().find(|t| t.folder.starts_with(cwd)).or(targets.first());
-            let target = target.ok_or("No project syncs for this session yet. In Hangar, open a lane first.")?;
-            (target.folder.clone(), target.mode == SyncMode::Hangar && target.state != SyncState::Off)
+            let synced = |t: &TargetSync| (t.folder.clone(), t.mode == SyncMode::Hangar && t.state != SyncState::Off);
+            if host != HostKind::App {
+                let target = targets.iter().find(|t| t.folder.starts_with(cwd)).or(targets.first());
+                synced(target.ok_or("No project syncs for this session yet.")?)
+            } else if let Some(lane) = targets.first().filter(|t| is_lane(&t.target)) {
+                synced(lane)
+            } else {
+                // No lane yet: the place in the working copy that holds the agent, or the only one.
+                let places = session.registered().map(|r| r.places).unwrap_or_default();
+                let place = places.iter().find(|p| cwd.starts_with(&p.folder));
+                let place = place.or(match places.as_slice() {
+                    [only] => Some(only),
+                    _ => None,
+                });
+                let place = place.ok_or("Open a lane first (lane open), or run check from inside a place's folder.")?;
+                (place.folder.clone(), false)
+            }
         }
     };
     let data = hangar_core::data_dir().ok_or("No data folder found; set HANGAR_DATA_DIR")?;
@@ -700,6 +728,11 @@ fn check(session: &Session, files: Vec<PathBuf>) -> Result<String, String> {
     Ok(out)
 }
 
+/// Whether a sync status target is a lane: sync status names one "Lobby lane 2", and lists it first.
+fn is_lane(target: &str) -> bool {
+    target.rsplit_once(" lane ").is_some_and(|(_, number)| number.parse::<u8>().is_ok())
+}
+
 fn parse<T: DeserializeOwned>(args: &Args) -> Result<T, String> {
     serde_json::from_value(Value::Object(args.clone())).map_err(|error| format!("Invalid arguments: {error}"))
 }
@@ -715,9 +748,10 @@ fn settled(reply: ActionReply) -> Result<String, String> {
     match reply {
         ActionReply::Done { env, result } => Ok(format!("On {}: {result}", env.label().to_lowercase())),
         ActionReply::Denied { reason } => Err(format!("Denied: {reason}")),
-        ActionReply::Pending { approval } => {
-            Ok(format!("Waiting for the user to approve. Call wait with approval {} to keep waiting.", approval.0))
-        }
+        ActionReply::Pending { approval } => Ok(format!(
+            "Waiting for the user to approve it in Hangar's Inbox. Call wait with approval {} to keep waiting.",
+            approval.0
+        )),
     }
 }
 

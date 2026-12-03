@@ -38,7 +38,9 @@ const APP: &str = "Hangar runs this Roblox game for the user (places, Studio, Op
 them what you do here.
 - When you start something, you may name it with task title; at the end, task outcome with a summary.
 - lane open gives you your lane of a place: its folder in your working copy, synced into a Studio of its own, \
-where the Studio tools work. sync status shows what synced and which files failed to load; check type checks them.
+where the Studio tools work. sync status shows what synced and which files failed to load; check type checks them. \
+A lane's Studio opens a local copy of the place, so DataStores and other services that need a published place fail \
+in its playtests.
 - places open opens a place in a Studio the user sees, when they ask to see it.
 - cloud runs Open Cloud actions on the game's experiences, listed below with their rules. While it says waiting, \
 call wait with its approval. Hangar holds the keys; never ask for one.
@@ -136,7 +138,12 @@ fn instructions(session: &Session) -> String {
     };
     let mut text = match registered.host {
         HostKind::App => format!("{APP}\n\n{STUDIO}{}", synced(&registered.places)),
-        HostKind::Sync => format!("hangar-sync serves {} to Studio.\n\n{STUDIO}\n\n{SYNCED}", registered.workspace),
+        HostKind::Sync => format!(
+            "hangar-sync serves {} to Studio. Studios connect from the Hangar button in Studio's Plugins tab, with port \
+             {}.\n\n{STUDIO}\n\n{SYNCED}",
+            registered.workspace,
+            session.port()
+        ),
         HostKind::Studio => format!(
             "No project syncs here: changes live in Studio's place, so save it in Studio to keep them. Studios \
              connect from the Hangar button in Studio's Plugins tab, with port {}.{}\n\n{STUDIO}",
@@ -341,10 +348,11 @@ mod tests {
                 call(6, "delete_everything", json!({})),
                 call(7, "run_luau", json!({})),
                 call(8, "places", json!({"action": "open", "place": "Lobby"})),
+                call(9, "lane", json!({"action": "open", "place": "Lobby"})),
             ],
         );
         // The client's notification and the blank line get no reply.
-        assert_eq!(replies.len(), 9);
+        assert_eq!(replies.len(), 10);
 
         let initialized = &replies["1"]["result"];
         assert_eq!(initialized["protocolVersion"], "2025-03-26");
@@ -372,6 +380,11 @@ mod tests {
         assert_eq!(text(&replies["6"]), "Unknown tool delete_everything");
         assert!(text(&replies["7"]).starts_with("Invalid arguments: missing field `code`"));
         assert_eq!(text(&replies["8"]), "Opening Lobby in Studio. Connect from its Hangar button.");
+        assert_eq!(
+            text(&replies["9"]),
+            "Lane 1 of Lobby: edit files in C:/MyGame-lane-1. Each save syncs into its hidden Studio, where the Studio \
+             tools work."
+        );
         assert_eq!(replies["null"]["error"]["code"], -32700);
 
         let calls = fake.calls.lock().unwrap().clone();
@@ -383,7 +396,7 @@ mod tests {
         assert_eq!(calls.last().unwrap(), &json!(["end", 1, null]));
         let mut ops = fake.ops();
         ops.sort();
-        assert_eq!(ops, ["approval", "end", "open_place", "register", "request", "skill", "task"]);
+        assert_eq!(ops, ["approval", "end", "lane", "open_place", "register", "request", "skill", "task"]);
     }
 
     #[test]
