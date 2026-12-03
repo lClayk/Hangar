@@ -332,7 +332,7 @@ pub fn pending(view: &Hangar) -> Vec<(usize, usize, usize)> {
 
 /// The games `all` covers: every one, or the current one.
 fn games(view: &Hangar, all: bool) -> Vec<usize> {
-    if all { (0..view.account.workspaces.len()).collect() } else { vec![view.current] }
+    (0..view.account.workspaces.len()).filter(|&w| all || w == view.current).collect()
 }
 
 /// The approvals waiting in this game, or with `all` in every game, as (game, agent, event).

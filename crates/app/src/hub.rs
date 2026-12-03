@@ -190,11 +190,11 @@ impl Hub {
         })
     }
 
-    /// The saved account, or the demo on the first launch. Agents left working by a host that
+    /// The saved account, or an empty one on the first launch. Agents left working by a host that
     /// stopped have no session any more, so they end as disconnected.
     pub fn load(store: &Store) -> std::io::Result<Account> {
         let now = SystemTime::now();
-        let Some(mut account) = store.load().unwrap_or(None) else { return store.load_or_seed(now) };
+        let Some(mut account) = store.load().unwrap_or(None) else { return store.load_or_new(now) };
         for workspace in &mut account.workspaces {
             for agent in workspace.agents.iter_mut().filter(|a| a.live()) {
                 agent.finish(Finish::Disconnected, None, now);
@@ -2235,7 +2235,7 @@ mod tests {
     fn hub() -> (tempfile::TempDir, Arc<Hub>) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("data"));
-        let account = store.load_or_seed(SystemTime::now()).unwrap();
+        let account = store.seed(SystemTime::now()).unwrap();
         for workspace in &account.workspaces {
             std::fs::create_dir_all(workspace.folder.as_ref().unwrap()).unwrap();
         }

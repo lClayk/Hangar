@@ -26,6 +26,9 @@ use crate::view::{Hangar, Page, Section, SkillSave, eid};
 use crate::{agent, overview};
 
 pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+    if view.account.workspaces.is_empty() && !matches!(view.page, Page::Keys | Page::Settings(_)) {
+        return no_game(cx);
+    }
     match view.page {
         Page::Agent(index) if index < view.workspace().agents.len() => agent::agent(view, index, now, cx),
         Page::Agent(_) | Page::Overview => overview::overview(view, now, cx),
@@ -39,6 +42,19 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
         Page::Game => game(view, now, cx),
         Page::Settings(section) => settings(view, section, cx),
     }
+}
+
+/// What every game page shows until there is a game.
+fn no_game(cx: &mut Context<Hangar>) -> AnyElement {
+    let create = button("first-game", "Create game", Tone::Primary, Some("plus"))
+        .on_click(cx.listener(|this, _, window, cx| this.open_workspace(None, window, cx)));
+    page(
+        top_bar(icon("gamepad", 16., c().muted), "Add your game", None),
+        body("no-game").child(column().child(empty(
+            "Its name, repo folder and universe IDs. Places in the folder are found for you.",
+            Some(create),
+        ))),
+    )
 }
 
 /// The 48px bar across the panel's top, empty; `top_bar` fills it the usual way: lead and title on

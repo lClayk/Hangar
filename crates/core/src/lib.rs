@@ -36,7 +36,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 /// Everything the signed-in user has: keys shared across games, and a workspace per game.
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Account {
     pub keys: Vec<Key>,
     pub workspaces: Vec<Workspace>,

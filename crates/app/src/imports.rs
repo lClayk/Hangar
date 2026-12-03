@@ -270,7 +270,7 @@ impl Hangar {
     /// Writes skill `index`'s file now, after any edit still waiting. A failure goes to the banner.
     fn write_skill_now(&mut self, index: usize) {
         self.flush_skill();
-        let workspace = &mut self.account.workspaces[self.current];
+        let workspace = self.workspace_mut();
         let (Some(folder), Some(skill)) = (&workspace.folder, workspace.skills.get_mut(index)) else { return };
         if let Err(error) = skills::save(folder, skill) {
             let message = format!("Could not write skill {}: {error}", skill.name);

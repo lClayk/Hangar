@@ -91,6 +91,9 @@ impl Section {
 pub struct Hangar {
     /// The host's account as of its last snapshot, with this window's commands applied since.
     pub account: Account,
+    /// Stands in for the current game while there is none (see `workspace`). Its id, 0, is never a
+    /// real game's, so commands naming it change nothing.
+    no_game: Workspace,
     /// The way to the host, which owns and saves the account (see `run`).
     pub link: Arc<Link>,
     /// The lane Studios the host's engine runs.
@@ -260,6 +263,16 @@ impl Hangar {
         });
         Hangar {
             account,
+            no_game: Workspace {
+                id: WorkspaceId(0),
+                name: "No game".into(),
+                experiences: Vec::new(),
+                folder: None,
+                rules: Default::default(),
+                places: Vec::new(),
+                skills: Vec::new(),
+                agents: Vec::new(),
+            },
             link,
             studios: snapshot.studios,
             open: snapshot.open,
@@ -390,12 +403,13 @@ impl Hangar {
         cx.stop_propagation();
     }
 
+    /// The current game; `no_game` while the account has none.
     pub fn workspace(&self) -> &Workspace {
-        &self.account.workspaces[self.current]
+        self.account.workspaces.get(self.current).unwrap_or(&self.no_game)
     }
 
     pub fn workspace_mut(&mut self) -> &mut Workspace {
-        &mut self.account.workspaces[self.current]
+        self.account.workspaces.get_mut(self.current).unwrap_or(&mut self.no_game)
     }
 
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {

@@ -11,7 +11,7 @@ bun run preview   # serve dist/
 
 - `src/config.ts` holds the repo and release links. Both are `null` until they are public; the page shows "coming soon" states until then.
 - `src/components/Logo.tsx` is the mark: the Gate app icon and the wordmark. `public/favicon.svg` and `public/apple-touch-icon.png` come from `crates/app/assets/brand/generate.py`; change the icon there.
-- `public/shots/` holds the product screenshots, each with a `-sm` crop for phones. Capture them from a demo profile (`HANGAR_DATA_DIR` on a scratch folder) with the Obsidian theme, never from a real account.
+- `public/shots/` holds the product screenshots, each with a `-sm` crop for phones. Capture them from a demo profile (`HANGAR_DEMO=1` and `HANGAR_DATA_DIR` on a scratch folder) with the Obsidian theme, never from a real account.
 - `src/components/*Stage.tsx` are the animated product pictures: Hangar's UI rebuilt in HTML with made-up data, each playing one short story (`useStory` in `src/motion.ts`) when it scrolls into view.
 
 ## Motion

@@ -100,19 +100,29 @@ impl Store {
         Ok(Some(account))
     }
 
-    /// The saved account; on the first launch, the demo account, saved. An unreadable account.json
-    /// is moved aside to `account.json.bad` first, never overwritten.
-    pub fn load_or_seed(&self, now: SystemTime) -> io::Result<Account> {
+    /// The saved account; on the first launch an empty one, saved, or with `HANGAR_DEMO` set the
+    /// demo. An unreadable account.json is moved aside to `account.json.bad` first, never
+    /// overwritten.
+    pub fn load_or_new(&self, now: SystemTime) -> io::Result<Account> {
         match self.load() {
             Ok(Some(account)) => Ok(account),
-            Ok(None) => self.seed(now),
+            Ok(None) => self.first(now),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 eprintln!("account.json is unreadable, moved aside: {error}");
                 fs::rename(self.account_path(), self.dir.join("account.json.bad"))?;
-                self.seed(now)
+                self.first(now)
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn first(&self, now: SystemTime) -> io::Result<Account> {
+        if std::env::var_os("HANGAR_DEMO").is_some() {
+            return self.seed(now);
+        }
+        let account = Account::default();
+        self.save(&account)?;
+        Ok(account)
     }
 
     /// Writes the demo account: account.json, its agents, its games' skill files and place projects.
@@ -233,10 +243,10 @@ mod tests {
     fn the_account_round_trips() {
         let data = tempfile::tempdir().unwrap();
         let store = Store::new(data.path().into());
-        assert!(store.load().unwrap().is_none(), "nothing saved yet");
+        assert!(store.load_or_new(SystemTime::now()).unwrap().workspaces.is_empty(), "a new install has no games");
 
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        let mut account = store.load_or_seed(now).unwrap();
+        let mut account = store.seed(now).unwrap();
         let game = &mut account.workspaces[1];
         game.rules.set(Env::Test, Action::Publish, Rule::Deny);
         game.places[0].sync.state = crate::SyncState::Serving;
@@ -264,7 +274,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let store = Store::new(data.path().into());
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        let mut account = store.load_or_seed(now).unwrap();
+        let mut account = store.seed(now).unwrap();
         let keys = account.keys.clone();
         let game = &mut account.workspaces[0];
         let (id, events) = (game.agents[0].id, game.agents[0].events.len());
@@ -303,7 +313,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let store = Store::new(data.path().into());
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        let account = store.load_or_seed(now).unwrap();
+        let account = store.seed(now).unwrap();
         let (workspace, before) = (account.workspaces[0].id.0, account.workspaces[0].agents.len());
         // As older versions wrote them: a task nobody claimed, one an agent claimed and finished,
         // and one the user ended.

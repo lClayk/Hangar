@@ -896,11 +896,10 @@ impl Hangar {
             ("Rules", "shield", Page::Rules),
             ("Skills", "book", Page::Skills),
         ];
-        let actions = [
-            ("Add key", "key", Target::AddKey),
-            ("Add place", "cube", Target::AddPlace),
-            ("New game", "plus", Target::NewGame),
-        ];
+        let mut actions = vec![("Add key", "key", Target::AddKey), ("New game", "plus", Target::NewGame)];
+        if !self.account.workspaces.is_empty() {
+            actions.push(("Add place", "cube", Target::AddPlace));
+        }
         let mut all: Vec<Hit> =
             pages.into_iter().map(|(label, icon, page)| hit(label.into(), "Page", icon, Target::Page(page))).collect();
         all.extend(actions.into_iter().map(|(label, icon, target)| hit(label.into(), "Action", icon, target)));
@@ -1037,7 +1036,7 @@ impl Hangar {
             return;
         }
         let Some(index) = self.skill_editor.as_ref().map(|editor| editor.index) else { return };
-        let workspace = &mut self.account.workspaces[self.current];
+        let workspace = self.workspace_mut();
         let (Some(folder), Some(skill)) = (&workspace.folder, workspace.skills.get_mut(index)) else { return };
         match skills::save(folder, skill) {
             Ok(()) => self.set_skill_save(SkillSave::Saved),

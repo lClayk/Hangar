@@ -1,4 +1,4 @@
-//! A made-up account, seeded on the first launch (see `Store::seed`). Its games' folders sit in
+//! A made-up account, for tests, test windows and screenshots (see `Store::seed`). Its games' folders sit in
 //! the data folder's `demo`, so their skills are real files and each place has a small real Rojo
 //! project (`write_projects`) that syncs as it is.
 
@@ -62,12 +62,6 @@ const OBBY_TEST: u64 = 4_444_444;
 
 fn scope(name: &str, operations: &[&str]) -> Scope {
     Scope { name: name.into(), operations: operations.iter().map(|op| op.to_string()).collect() }
-}
-
-/// Whether `key` reaches the demo's experiences and nothing else.
-pub fn only_reaches_demo(key: &Key) -> bool {
-    let demo = [MY_GAME_LIVE, MY_GAME_TEST, OBBY_LIVE, OBBY_TEST];
-    !key.universes.is_empty() && key.universes.iter().all(|id| demo.contains(id))
 }
 
 /// The demo account, its games' folders under `folders`. The demo keys have no secrets.

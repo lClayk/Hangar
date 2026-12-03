@@ -11,7 +11,7 @@ use std::time::Duration;
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Command, Theme, Workspace, demo};
+use hangar_core::Theme;
 
 use crate::connect::{Hookup, Row};
 use crate::theme::rgb;
@@ -138,30 +138,6 @@ impl Hangar {
         .detach();
         cx.notify();
     }
-
-    /// Removes the demo games and the keys that reach only them. Needs a game of the user's own.
-    fn remove_demo(&mut self, cx: &mut Context<Self>) {
-        let (demos, own): (Vec<_>, Vec<_>) = self.account.workspaces.iter().partition(|w| is_demo(w));
-        let Some(keep) = own.last().map(|w| w.id) else { return };
-        let games: Vec<_> = demos.into_iter().map(|w| w.id).collect();
-        let keys: Vec<_> =
-            self.account.keys.iter().filter(|k| demo::only_reaches_demo(k)).map(|k| k.id.clone()).collect();
-        for workspace in games {
-            self.run(Command::RemoveWorkspace { workspace });
-        }
-        for key in keys {
-            self.run(Command::RemoveKey { key });
-        }
-        let index = self.account.workspaces.iter().position(|w| w.id == keep).unwrap_or(0);
-        self.switch_workspace(index, cx);
-        self.toast("Demo games removed", cx);
-    }
-}
-
-/// A seeded demo game: its folder is in the data folder's `demo`.
-fn is_demo(workspace: &Workspace) -> bool {
-    let Some(demo) = hangar_core::data_dir().map(|dir| dir.join("demo")) else { return false };
-    workspace.folder.as_ref().is_some_and(|folder| folder.starts_with(&demo))
 }
 
 /// The setup's screen over the whole window. While it leaves, it slides up off the app.
@@ -296,9 +272,9 @@ fn welcome(setup: &Setup, cx: &mut Context<Hangar>) -> AnyElement {
         .into_any_element()
 }
 
-/// The user's games and the demo's, as two cards.
+/// The user's games, and a way to add one.
 fn games(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
-    let (demos, own): (Vec<_>, Vec<_>) = view.account.workspaces.iter().partition(|w| is_demo(w));
+    let own = &view.account.workspaces;
     let create = |label, tone| {
         button("setup-game", label, tone, Some("plus"))
             .on_click(cx.listener(|this, _, window, cx| this.open_workspace(None, window, cx)))
@@ -327,18 +303,7 @@ fn games(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
         .into_any_element(),
         false => setting("Another game", None, create("Create game", Tone::Secondary)).into_any_element(),
     });
-    let mut cards = vec![card(rows).into_any_element()];
-    if !demos.is_empty() {
-        let names = demos.iter().map(|w| w.name.as_str()).collect::<Vec<_>>().join(" and ");
-        let remove = match own.is_empty() {
-            true => button("setup-demo", "Remove", Tone::Off, None).tooltip(tip_text("Create your game first")),
-            false => button("setup-demo", "Remove", Tone::Secondary, None)
-                .on_click(cx.listener(|this, _, _, cx| this.remove_demo(cx))),
-        };
-        let hint = format!("{names} are made up, to show Hangar with agents at work.");
-        cards.push(card([setting("Demo games", Some(&hint), remove).into_any_element()]).into_any_element());
-    }
-    cards
+    vec![card(rows).into_any_element()]
 }
 
 /// Back, how far along, and the way on. The last step's two answers look the same, so neither is
@@ -353,7 +318,7 @@ fn footer(view: &Hangar, setup: &Setup, cx: &mut Context<Hangar>) -> Div {
             let open = |row: &Row| matches!(row.hookup, Some(Hookup::NotAdded | Hookup::Elsewhere(_)));
             !view.bridge.current() || view.hookups.iter().any(open)
         }
-        Step::Game => view.account.workspaces.iter().all(is_demo),
+        Step::Game => view.account.workspaces.is_empty(),
         _ => false,
     };
     let next = div().flex().justify_end().gap(px(8.));
