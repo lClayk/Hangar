@@ -15,13 +15,13 @@ use hangar_core::{
 
 use crate::forms::Confirm;
 use crate::ipc::ToHost;
-use crate::menu::MenuKind;
+use crate::menu::{MenuKind, menu_button, under};
 use crate::overview::{approval_card, entries, event_row, line_of, link, place_label, plain, rich};
 use crate::pages::top_bar;
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
-use crate::view::{Hangar, Page, TITLE_BAR, eid};
+use crate::view::{Hangar, Page, eid};
 
 /// The read-only diff of one changed file, floating over the window.
 pub struct DiffSheet {
@@ -734,13 +734,12 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
     let top = top_bar(view.glyph(index, status, 16.), agent.title.clone(), None)
         .child(div().flex_1())
         .child(
-            tool_button("agent-more", "dots")
+            menu_button(tool_button("agent-more", "dots"), "agent-more")
                 // While its menu is open, the tooltip would sit on top of it.
                 .when(open, |d| d.bg(rgba(c().lift_hover)))
                 .when(!open, |d| d.tooltip(tip("More")))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    // Under the dots, right-aligned with them.
-                    let at = point(window.viewport_size().width - px(138.), px(TITLE_BAR + 40.));
+                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                    let at = under("agent-more", Anchor::TopRight, e.position());
                     this.open_menu(MenuKind::Agent(index), at, Anchor::TopRight, cx);
                 })),
         )

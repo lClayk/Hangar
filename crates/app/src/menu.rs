@@ -6,7 +6,12 @@
 //! A new menu is a `MenuKind` (where it opens and how wide it is), its rows in `Hangar::menu_rows`
 //! and what each `MenuAction` does in `Hangar::pick`. Open one with `Hangar::open_menu`; for a
 //! right-click menu pass the click's position: `.on_mouse_down(MouseButton::Right, cx.listener(
-//! |this, e: &MouseDownEvent, _, cx| this.open_menu(MenuKind::..., e.position, cx)))`.
+//! |this, e: &MouseDownEvent, _, cx| this.open_menu(MenuKind::..., e.position, cx)))`. A menu
+//! button wraps itself in `menu_button` and opens its menu at `under`, so the menu sits below the
+//! button wherever on it the click landed.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,6 +21,36 @@ use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
 use crate::view::{Hangar, Page, Section, TITLE_BAR, TITLE_INSET, eid, game_mark};
+
+thread_local! {
+    /// Where each menu button was drawn last, by its id.
+    static BUTTONS: RefCell<HashMap<SharedString, Bounds<Pixels>>> = RefCell::default();
+}
+
+/// `button`, recording where it is drawn under `id` for `under`.
+pub fn menu_button(button: Stateful<Div>, id: impl Into<SharedString>) -> Stateful<Div> {
+    let id = id.into();
+    let track = canvas(
+        move |bounds, _, _| {
+            BUTTONS.with_borrow_mut(|buttons| {
+                buttons.insert(id, bounds);
+            })
+        },
+        |_, _, _, _| {},
+    );
+    button.relative().child(track.absolute().inset_0())
+}
+
+/// Where a menu from button `id` (see `menu_button`) opens: just below it, its `corner` lined up
+/// with the button's matching side. `click` until the button has been drawn.
+pub fn under(id: &str, corner: Anchor, click: Point<Pixels>) -> Point<Pixels> {
+    let Some(bounds) = BUTTONS.with_borrow(|buttons| buttons.get(id).copied()) else { return click };
+    let y = bounds.bottom() + px(4.);
+    match corner {
+        Anchor::TopRight | Anchor::BottomRight => point(bounds.right(), y),
+        _ => point(bounds.left(), y),
+    }
+}
 
 /// Which menu is open.
 #[derive(Clone, Copy, PartialEq, Eq)]

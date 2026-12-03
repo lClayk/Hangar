@@ -18,7 +18,7 @@ use crate::forms::{Confirm, FolderFor, folder_row};
 use crate::gh::GhState;
 use crate::imports::{SourceState, short_source, source_repo};
 use crate::ipc::ToHost;
-use crate::menu::MenuKind;
+use crate::menu::{MenuKind, menu_button, under};
 use crate::overview::{link, rich};
 use crate::theme::rgb;
 use crate::theme::*;
@@ -448,11 +448,13 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
         ))
         .child(div().flex_1())
         .child(
-            button("rule-presets", "Presets", Tone::Secondary, None).pr(px(8.)).child(icon("chevron-down", 14., c().muted)).on_click(
-                cx.listener(|this, e: &ClickEvent, _, cx| {
-                    this.open_menu(MenuKind::RulePresets, e.position(), Anchor::TopRight, cx)
-                }),
-            ),
+            menu_button(button("rule-presets", "Presets", Tone::Secondary, None), "rule-presets")
+                .pr(px(8.))
+                .child(icon("chevron-down", 14., c().muted))
+                .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                    let at = under("rule-presets", Anchor::TopRight, e.position());
+                    this.open_menu(MenuKind::RulePresets, at, Anchor::TopRight, cx)
+                })),
         );
     page(top, body("rules").child(column().child(card(rows))))
 }
@@ -1220,11 +1222,12 @@ fn editor_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         EditorStatus::NoneFound => status_line(warn, "No editor found, opens without the line"),
         EditorStatus::System => status_line(None, "Opens without the line"),
     };
-    let picker = button_sm("editor-menu", editor.label(), Tone::Secondary)
+    let picker = menu_button(button_sm("editor-menu", editor.label(), Tone::Secondary), "editor-menu")
         .pr(px(6.))
         .child(icon("chevron-down", 12., c().muted))
         .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
-            this.open_menu(MenuKind::Editor, e.position(), Anchor::TopRight, cx)
+            let at = under("editor-menu", Anchor::TopRight, e.position());
+            this.open_menu(MenuKind::Editor, at, Anchor::TopRight, cx)
         }));
     setting(
         "Open files in",

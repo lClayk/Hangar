@@ -14,7 +14,7 @@ use hangar_core::{
 };
 
 use crate::forms::Confirm;
-use crate::menu::MenuKind;
+use crate::menu::{MenuKind, menu_button, under};
 use crate::overview::link;
 use crate::pages::{body, column, page, top_bar};
 use crate::theme::rgb;
@@ -196,13 +196,17 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
         )
         .children(switch_button)
         .child(
-            ghost_icon(eid("place-more", index), "dots", 26., 14., c().title)
-                // While its menu is open, the tooltip would sit on top of it.
-                .when(menu_open, |d| d.bg(rgba(c().lift_hover)))
-                .when(!menu_open, |d| d.tooltip(tip("More")))
-                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                    this.open_menu(MenuKind::Place(index), e.position(), Anchor::TopRight, cx)
-                })),
+            menu_button(
+                ghost_icon(eid("place-more", index), "dots", 26., 14., c().title),
+                format!("place-more-{index}"),
+            )
+            // While its menu is open, the tooltip would sit on top of it.
+            .when(menu_open, |d| d.bg(rgba(c().lift_hover)))
+            .when(!menu_open, |d| d.tooltip(tip("More")))
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                let at = under(&format!("place-more-{index}"), Anchor::TopRight, e.position());
+                this.open_menu(MenuKind::Place(index), at, Anchor::TopRight, cx)
+            })),
         );
     let mut rows = vec![head.into_any_element()];
     rows.extend(old.map(IntoElement::into_any_element));

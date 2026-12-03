@@ -10,7 +10,7 @@ use hangar_core::{Agent, AgentId, ApprovalState, Decision, Event, EventKind, Fin
 
 use crate::forms::FolderFor;
 use crate::hub::verb;
-use crate::menu::MenuKind;
+use crate::menu::{MenuKind, menu_button, under};
 use crate::pages::{body, column, expiry, top_bar};
 use crate::theme::rgb;
 use crate::theme::*;
@@ -1077,12 +1077,13 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
         .border_color(rgb(c().border))
         .child(kinds)
         .child(
-            button("activity-agent", agent_name, Tone::Secondary, Some("bot"))
+            menu_button(button("activity-agent", agent_name, Tone::Secondary, Some("bot")), "activity-agent")
                 .pr(px(8.))
                 .child(icon("chevron-down", 14., c().muted))
                 .when(filter.agent.is_some(), |d| d.border_color(rgb(c().edge)))
                 .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
-                    this.open_menu(MenuKind::ActivityAgent, e.position(), Anchor::TopLeft, cx)
+                    let at = under("activity-agent", Anchor::TopLeft, e.position());
+                    this.open_menu(MenuKind::ActivityAgent, at, Anchor::TopLeft, cx)
                 })),
         )
         .child(

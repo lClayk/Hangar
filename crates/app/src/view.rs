@@ -1,5 +1,6 @@
 //! The window: title bar with the games menu, the sidebar, and the main panel the pages draw in.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
@@ -1151,7 +1152,8 @@ impl Hangar {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(if on { c().title } else { c().nav }))
             .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
-            .when_some(chord_key(page), |d, (name, keys)| d.tooltip(tip_keys(name, keys)))
+            .when_some(chord_key(page), |d, (name, keys)| d.tooltip(sidebar_tip(name, keys)))
+            .when(SIDEBAR_TIPS.get(), |d| d.tooltip_show_delay(Duration::ZERO))
             .when_some(menu, |d, menu| {
                 d.on_mouse_down(
                     MouseButton::Right,
@@ -1276,10 +1278,31 @@ pub fn game_mark(name: &str, icon: Option<&str>, size: f32) -> AnyElement {
     }
 }
 
-/// The sidebar's scrolling column.
+thread_local! {
+    /// A sidebar tooltip showed since the pointer came into the sidebar, so the rest show at once.
+    static SIDEBAR_TIPS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A sidebar row's tooltip, which turns on `SIDEBAR_TIPS` as it shows.
+fn sidebar_tip(label: &'static str, keys: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let tip = tip_keys(label, keys);
+    move |window, cx| {
+        if !SIDEBAR_TIPS.replace(true) {
+            window.refresh();
+        }
+        tip(window, cx)
+    }
+}
+
+/// The sidebar's scrolling column. Leaving it ends `SIDEBAR_TIPS`.
 fn sidebar_frame() -> Stateful<Div> {
     div()
         .id("sidebar")
+        .on_hover(|hovered, window, _| {
+            if !hovered && SIDEBAR_TIPS.replace(false) {
+                window.refresh();
+            }
+        })
         .w(px(SIDEBAR))
         .flex_shrink_0()
         .flex()
