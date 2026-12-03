@@ -43,6 +43,17 @@ impl Fake {
     }
 }
 
+fn lobby() -> PlaceInfo {
+    PlaceInfo {
+        name: "Lobby".into(),
+        ids: PlaceIds { live: Some(123456), test: None },
+        folder: "C:/MyGame/places/Lobby".into(),
+        mode: SyncMode::Hangar,
+        sync: SyncState::Off,
+        lanes: 0,
+    }
+}
+
 fn skill() -> SkillSummary {
     SkillSummary { name: "style".into(), summary: "How code is written here".into() }
 }
@@ -51,14 +62,17 @@ impl Handler for Fake {
     fn register(&self, call: Register) -> Result<Registered, ControlError> {
         self.record("register", None, &call);
         let rules = |rule| Action::ALL.iter().map(|&action| (action, rule)).collect();
-        let sides =
-            vec![Side { env: Env::Test, rules: rules(Rule::Allow) }, Side { env: Env::Live, rules: rules(Rule::Ask) }];
+        let sides = vec![
+            Side { env: Env::Test, rules: rules(Rule::Allow), key: true },
+            Side { env: Env::Live, rules: rules(Rule::Ask), key: false },
+        ];
         Ok(Registered {
             session: SessionId(1),
             workspace: "MyGame".into(),
             skills: vec![skill()],
             host: self.host,
             sides,
+            places: vec![lobby()],
         })
     }
 
@@ -112,14 +126,7 @@ impl Handler for Fake {
 
     fn places(&self, session: SessionId, call: ListPlaces) -> Result<Vec<PlaceInfo>, ControlError> {
         self.record("places", Some(session), call);
-        Ok(vec![PlaceInfo {
-            name: "Lobby".into(),
-            ids: PlaceIds { live: Some(123456), test: None },
-            folder: "C:/MyGame".into(),
-            mode: SyncMode::Hangar,
-            sync: SyncState::Off,
-            lanes: 0,
-        }])
+        Ok(vec![lobby()])
     }
 
     fn open_place(&self, session: SessionId, call: OpenPlace) -> Result<String, ControlError> {

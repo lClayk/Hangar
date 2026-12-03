@@ -86,6 +86,9 @@ pub struct Registered {
     /// first. Empty from hosts without Open Cloud.
     #[serde(default)]
     pub sides: Vec<Side>,
+    /// The game's places, as `places` lists them. Empty from hosts without places.
+    #[serde(default)]
+    pub places: Vec<PlaceInfo>,
 }
 
 /// One of the game's experiences, as an agent learns of it at registration.
@@ -94,6 +97,9 @@ pub struct Side {
     pub env: Env,
     /// The rule for each action, in `Action::ALL` order.
     pub rules: Vec<(Action, Rule)>,
+    /// Whether a key reaches it; without one every cloud call there fails.
+    #[serde(default)]
+    pub key: bool,
 }
 
 /// The kinds of host that answer the control API.
@@ -424,7 +430,7 @@ pub struct PlaceInfo {
     pub name: String,
     /// The place's ID in the live and test experience; publish and execute_luau use the env's.
     pub ids: PlaceIds,
-    /// The project folder it syncs from.
+    /// Its project folder in the agent's working copy: what its lane syncs and a publish builds.
     pub folder: PathBuf,
     /// How its files reach Studio; its lanes sync the same way.
     pub mode: SyncMode,

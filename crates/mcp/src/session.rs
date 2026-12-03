@@ -41,7 +41,7 @@ struct State {
 enum Phase {
     /// Not registered yet; the last error says why.
     New(Option<String>),
-    Live(Live),
+    Live(Box<Live>),
     Ended,
 }
 
@@ -117,7 +117,7 @@ impl Session {
         match self.connect(&state.info) {
             Ok(live) => {
                 let found = live.found();
-                state.phase = Phase::Live(live);
+                state.phase = Phase::Live(Box::new(live));
                 Ok(found)
             }
             Err(message) => {
@@ -141,7 +141,7 @@ impl Session {
         if found.2 != before {
             self.changed.store(true, Ordering::Relaxed);
         }
-        state.phase = Phase::Live(live);
+        state.phase = Phase::Live(Box::new(live));
         Ok(found)
     }
 
@@ -189,7 +189,7 @@ impl Session {
 
     /// Whether this process hosts the bridge itself.
     pub fn hosting(&self) -> bool {
-        matches!(&self.state().phase, Phase::Live(Live { hosted: Some(_), .. }))
+        matches!(&self.state().phase, Phase::Live(live) if live.hosted.is_some())
     }
 
     /// Why connecting failed, while not connected.

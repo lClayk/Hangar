@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use hangar_control::{
     ActionReply, ActionRequest, Call, DivergenceKind, GetSkill, HostKind, LaneCall, ListPlaces, ListSkills,
-    LuauContext, OpenPlace, OpenStudio, Playtest, PlaytestStatus, Render, RunLuau, SetTask, StudioTool, SyncCall,
-    SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
+    LuauContext, OpenPlace, OpenStudio, PlaceInfo, Playtest, PlaytestStatus, Render, RunLuau, SetTask, StudioTool,
+    SyncCall, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -450,7 +450,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         "places" => match parse::<PlacesArgs>(args)? {
             PlacesArgs { action: Some(PlacesAction::Open), place: Some(place) } => session.call(&OpenPlace { place }),
             PlacesArgs { action: Some(PlacesAction::Open), place: None } => Err("open needs place".into()),
-            _ => reply(session, &ListPlaces),
+            _ => Ok(places(cwd, &session.call(&ListPlaces)?, true)),
         },
         "lane" => reply(session, &parse::<LaneCall>(args)?),
         "run_luau" => studio::luau(session, session.call(&parse::<RunLuau>(args)?)?),
@@ -526,6 +526,41 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         },
         _ => Err(format!("Unknown tool {name}")),
     }
+}
+
+/// The game's places as an agent reads them, a line each: folder (from `cwd` where it can be), how
+/// it syncs and its place IDs, then where to start. `now` adds what changes: whether the user's
+/// Studio syncs it, and lanes open.
+pub fn places(cwd: &Path, places: &[PlaceInfo], now: bool) -> String {
+    let Some(first) = places.first() else {
+        return "No places yet; the user adds them on the game's page in Hangar.".into();
+    };
+    let mut text = String::from("Places (folder, sync, place IDs):");
+    for place in places {
+        let mode = match &place.mode {
+            SyncMode::Hangar => "Hangar sync",
+            SyncMode::Rojo => "Rojo",
+            SyncMode::Argon => "Argon",
+            SyncMode::Custom { .. } => "custom sync",
+            SyncMode::None => "no sync",
+        };
+        let ids = [("live", place.ids.live), ("test", place.ids.test)];
+        let ids: Vec<String> = ids.iter().filter_map(|(env, id)| Some(format!("{env} {}", (*id)?))).collect();
+        let ids = if ids.is_empty() { "no place IDs".into() } else { ids.join(", ") };
+        let folder = studio::shown(cwd, &place.folder.to_string_lossy());
+        let _ = write!(text, "\n- {}: {folder}, {mode}, {ids}", place.name);
+        if now && place.sync != SyncState::Off {
+            text.push_str("; the user's Studio syncs it");
+        }
+        if now && place.lanes > 0 {
+            let _ = write!(text, "; lanes open: {}", place.lanes);
+        }
+    }
+    match places.len() {
+        1 => _ = write!(text, "\nStart with lane open {}.", first.name),
+        _ => text.push_str("\nStart with lane open on the place you work on."),
+    }
+    text
 }
 
 /// Sync status as an agent reads it: a line per target (its revision and whether every Studio has

@@ -71,7 +71,7 @@ impl Handler for Attach {
             SyncState::Off => HostKind::Studio,
             _ => HostKind::Sync,
         };
-        Ok(Registered { session, workspace, skills: Vec::new(), host, sides: Vec::new() })
+        Ok(Registered { session, workspace, skills: Vec::new(), host, sides: Vec::new(), places: Vec::new() })
     }
 
     fn run_luau(&self, _: SessionId, call: RunLuau) -> Result<LuauResult, ControlError> {

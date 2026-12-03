@@ -7,7 +7,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
-use hangar_control::{Action, ClientInfo, Env, HostKind, Rule, Side};
+use hangar_control::{Action, ClientInfo, Env, HostKind, PlaceInfo, Rule, Side, SyncMode};
 use serde_json::{Map, Value, json};
 
 use crate::session::Session;
@@ -130,10 +130,12 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
 fn instructions(session: &Session) -> String {
     let Some(registered) = session.registered() else {
         let error = session.error().unwrap_or_default();
-        return format!("{APP}\n\n{STUDIO}\n\n{SYNCED}\n\nNot connected yet: {error} Tools connect once it is.");
+        return format!(
+            "Not connected to Hangar yet: {error} Tools connect once it is.\n\n{APP}\n\n{STUDIO}\n\n{SYNCED}"
+        );
     };
     let mut text = match registered.host {
-        HostKind::App => format!("{APP}\n\n{STUDIO}\n\n{SYNCED}"),
+        HostKind::App => format!("{APP}\n\n{STUDIO}{}", synced(&registered.places)),
         HostKind::Sync => format!("hangar-sync serves {} to Studio.\n\n{STUDIO}\n\n{SYNCED}", registered.workspace),
         HostKind::Studio => format!(
             "No project syncs here: changes live in Studio's place, so save it in Studio to keep them. Studios \
@@ -145,12 +147,29 @@ fn instructions(session: &Session) -> String {
     if registered.host != HostKind::App {
         return text;
     }
-    let _ = write!(text, "\n\nGame: {}.\n{}", registered.workspace, sides(&registered.sides));
+    let places = tools::places(session.cwd(), &registered.places, false);
+    let _ = write!(text, "\n\nGame: {}.\n{places}\n{}", registered.workspace, sides(&registered.sides));
     if !registered.skills.is_empty() {
         text.push_str("\nSkills:");
         for skill in &registered.skills {
             let _ = write!(text, "\n- {}: {}", skill.name, skill.summary);
         }
+    }
+    text
+}
+
+/// How the game's places sync, for the ones it has: Hangar Sync both ways, Rojo one way.
+fn synced(places: &[PlaceInfo]) -> String {
+    let uses = |mode: SyncMode| places.iter().any(|place| place.mode == mode);
+    let mut text = String::new();
+    if uses(SyncMode::Hangar) {
+        let _ = write!(text, "\n\n{SYNCED}");
+    }
+    if uses(SyncMode::Rojo) {
+        text.push_str(
+            "\n\nRojo places sync files into Studio one way: a change made in Studio reaches the files only \
+            with sync rojo pull.",
+        );
     }
     text
 }
@@ -172,7 +191,16 @@ fn sides(sides: &[Side]) -> String {
         }
     };
     for side in sides {
-        let _ = write!(text, "\nOn {}: {}.", side.env.label().to_lowercase(), rules(&side.rules));
+        let env = side.env.label().to_lowercase();
+        match side.key {
+            true => _ = write!(text, "\nOn {env}: {}.", rules(&side.rules)),
+            false => {
+                _ = write!(
+                    text,
+                    "\nOn {env}: no key reaches it yet, so cloud fails there until the user adds one in Hangar's Keys."
+                )
+            }
+        }
     }
     if sides.len() > 1 {
         text.push_str("\nTry changes on test first; take them to live once they work there, or when the user asks.");
@@ -323,9 +351,11 @@ mod tests {
         assert_eq!(initialized["capabilities"]["tools"]["listChanged"], true);
         let instructions = initialized["instructions"].as_str().unwrap();
         assert!(instructions.contains(
-            "Game: MyGame.\nExperiences: test (a copy for trying changes), which cloud uses unless you pass env, and \
-             live (what players use).\nOn test: everything is allowed.\nOn live: everything asks the user.\nTry changes \
-             on test first; take them to live once they work there, or when the user asks.\nSkills:"
+            "Game: MyGame.\nPlaces (folder, sync, place IDs):\n- Lobby: places/Lobby, Hangar sync, live 123456\nStart \
+             with lane open Lobby.\nExperiences: test (a copy for trying changes), which cloud uses unless you pass env, \
+             and live (what players use).\nOn test: everything is allowed.\nOn live: no key reaches it yet, so cloud \
+             fails there until the user adds one in Hangar's Keys.\nTry changes on test first; take them to live once \
+             they work there, or when the user asks.\nSkills:"
         ));
         assert!(instructions.contains("- style: How code is written here"));
 
