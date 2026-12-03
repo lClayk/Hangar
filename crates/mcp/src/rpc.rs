@@ -7,7 +7,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
-use hangar_control::{ClientInfo, HostKind};
+use hangar_control::{Action, ClientInfo, Env, HostKind, Rule, Side};
 use serde_json::{Map, Value, json};
 
 use crate::session::Session;
@@ -40,8 +40,8 @@ them what you do here.
 - lane open gives you your lane of a place: its folder in your working copy, synced into a Studio of its own, \
 where the Studio tools work. sync status shows what synced and which files failed to load; check type checks them.
 - places open opens a place in a Studio the user sees, when they ask to see it.
-- cloud reaches the game's live or test experience. Its rules may make an action wait for the user; while it \
-says waiting, call wait with its approval. Hangar holds the keys; never ask for one.
+- cloud runs Open Cloud actions on the game's experiences, listed below with their rules. While it says waiting, \
+call wait with its approval. Hangar holds the keys; never ask for one.
 - skill reads a skill by name; read the ones that fit your work. Only the user updates skills, in Hangar.";
 
 /// Reads requests until `input` closes, then ends the session. Tool calls run on their own threads
@@ -145,7 +145,7 @@ fn instructions(session: &Session) -> String {
     if registered.host != HostKind::App {
         return text;
     }
-    let _ = write!(text, "\n\nGame: {}.", registered.workspace);
+    let _ = write!(text, "\n\nGame: {}.\n{}", registered.workspace, sides(&registered.sides));
     if !registered.skills.is_empty() {
         text.push_str("\nSkills:");
         for skill in &registered.skills {
@@ -153,6 +153,66 @@ fn instructions(session: &Session) -> String {
         }
     }
     text
+}
+
+/// The game's experiences and their rules, as the instructions put them: which ones there are, a
+/// line per experience grouping its actions by rule, and, only when the game has both, a nudge to
+/// try things on test first. A game without a test experience gets no advice about one.
+fn sides(sides: &[Side]) -> String {
+    let what = |env| match env {
+        Env::Test => "test (a copy for trying changes)",
+        Env::Live => "live (what players use)",
+    };
+    let mut text = match sides {
+        [] => return "No experience is linked yet, so cloud has nothing to reach.".into(),
+        [only] => format!("Experience: {}, the only one, so cloud uses it.", what(only.env)),
+        [first, rest @ ..] => {
+            let rest: Vec<_> = rest.iter().map(|side| what(side.env)).collect();
+            format!("Experiences: {}, which cloud uses unless you pass env, and {}.", what(first.env), rest.join(", "))
+        }
+    };
+    for side in sides {
+        let _ = write!(text, "\nOn {}: {}.", side.env.label().to_lowercase(), rules(&side.rules));
+    }
+    if sides.len() > 1 {
+        text.push_str("\nTry changes on test first; take them to live once they work there, or when the user asks.");
+    }
+    text
+}
+
+/// One experience's rules, grouped: "read_datastore is allowed; publish and execute_luau ask the
+/// user", or "everything asks the user".
+fn rules(rules: &[(Action, Rule)]) -> String {
+    let groups = [
+        (Rule::Allow, "is allowed", "are allowed"),
+        (Rule::Ask, "asks the user", "ask the user"),
+        (Rule::Deny, "is denied", "are denied"),
+    ];
+    let mut parts = Vec::new();
+    for (rule, one, many) in groups {
+        let names: Vec<String> =
+            rules.iter().filter(|(_, r)| *r == rule).map(|(action, _)| tool_name(*action)).collect();
+        match names.len() {
+            0 => {}
+            n if n == rules.len() => return format!("everything {one}"),
+            1 => parts.push(format!("{} {one}", names[0])),
+            _ => parts.push(format!("{} {many}", and_list(&names))),
+        }
+    }
+    parts.join("; ")
+}
+
+/// An action as the cloud tool names it: read_datastore, publish.
+fn tool_name(action: Action) -> String {
+    serde_json::to_value(action).ok().and_then(|name| name.as_str().map(str::to_string)).unwrap_or_default()
+}
+
+/// "a and b", "a, b and c".
+fn and_list(items: &[String]) -> String {
+    match items {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => items.concat(),
+    }
 }
 
 /// A tool's reply as MCP content: its text, then its image when the file can be read.
@@ -235,7 +295,7 @@ mod tests {
     fn an_app_session_registers_calls_tools_through_the_host_and_ends_at_eof() {
         let fake = Arc::new(Fake {
             request: ActionReply::Pending { approval: ApprovalId(7) },
-            decided: Mutex::new(Some(ActionReply::Done { result: json!("saved") })),
+            decided: Mutex::new(Some(ActionReply::Done { env: Env::Live, result: json!("saved") })),
             ..Fake::default()
         });
         let write = json!({"action": "write_datastore", "env": "live", "target": "PlayerData/1",
@@ -262,7 +322,11 @@ mod tests {
         assert_eq!(initialized["protocolVersion"], "2025-03-26");
         assert_eq!(initialized["capabilities"]["tools"]["listChanged"], true);
         let instructions = initialized["instructions"].as_str().unwrap();
-        assert!(instructions.contains("Game: MyGame.\nSkills:"));
+        assert!(instructions.contains(
+            "Game: MyGame.\nExperiences: test (a copy for trying changes), which cloud uses unless you pass env, and \
+             live (what players use).\nOn test: everything is allowed.\nOn live: everything asks the user.\nTry changes \
+             on test first; take them to live once they work there, or when the user asks.\nSkills:"
+        ));
         assert!(instructions.contains("- style: How code is written here"));
 
         let listed = names(&replies["2"]);
@@ -272,7 +336,7 @@ mod tests {
         assert!(listed.ends_with(&["cloud", "wait", "skill"]));
 
         assert_eq!(text(&replies["3"]), "Task: Fix the shop");
-        assert_eq!(text(&replies["4"]), r#""saved""#); // asked, then waited on within the same call
+        assert_eq!(text(&replies["4"]), r#"On live: "saved""#); // asked, then waited on within the same call
         assert_eq!(text(&replies["5"]), "Use tabs.");
         assert_eq!(replies["6"]["result"]["isError"], true);
         assert_eq!(text(&replies["6"]), "Unknown tool delete_everything");

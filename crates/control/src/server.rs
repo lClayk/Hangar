@@ -245,7 +245,7 @@ fn write_control_file(path: &std::path::Path, port: u16, token: &str, bridge: Op
 mod tests {
     use super::*;
     use crate::fake::Fake;
-    use crate::{Client, ClientError, ClientInfo};
+    use crate::{Client, ClientError, ClientInfo, Env};
 
     fn register() -> Register {
         Register { client: ClientInfo { name: "codex".into(), version: "1".into() }, cwd: "C:/MyGame".into(), pid: 1 }
@@ -288,12 +288,12 @@ mod tests {
         // A decision made while the wait is held ends it at the notify, not the limit.
         let decide = thread::spawn(move || {
             thread::sleep(Duration::from_millis(100));
-            *fake.decided.lock().unwrap() = Some(ActionReply::Done { result: json!("ok") });
+            *fake.decided.lock().unwrap() = Some(ActionReply::Done { env: Env::Live, result: json!("ok") });
             notifier.notify();
         });
         let started = Instant::now();
         let reply = Client::new(long_path).call(session, &wait).unwrap();
-        assert_eq!(reply, ActionReply::Done { result: json!("ok") });
+        assert_eq!(reply, ActionReply::Done { env: Env::Live, result: json!("ok") });
         assert!(started.elapsed() < Duration::from_secs(5));
         decide.join().unwrap();
         short.close();

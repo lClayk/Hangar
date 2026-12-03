@@ -27,7 +27,7 @@ impl Default for Fake {
             calls: Mutex::default(),
             host: HostKind::App,
             script_file: "C:/MyGame/src/Main.server.luau".into(),
-            request: ActionReply::Done { result: json!({"value": 1}) },
+            request: ActionReply::Done { env: Env::Test, result: json!({"value": 1}) },
             decided: Mutex::default(),
         }
     }
@@ -50,7 +50,16 @@ fn skill() -> SkillSummary {
 impl Handler for Fake {
     fn register(&self, call: Register) -> Result<Registered, ControlError> {
         self.record("register", None, &call);
-        Ok(Registered { session: SessionId(1), workspace: "MyGame".into(), skills: vec![skill()], host: self.host })
+        let rules = |rule| Action::ALL.iter().map(|&action| (action, rule)).collect();
+        let sides =
+            vec![Side { env: Env::Test, rules: rules(Rule::Allow) }, Side { env: Env::Live, rules: rules(Rule::Ask) }];
+        Ok(Registered {
+            session: SessionId(1),
+            workspace: "MyGame".into(),
+            skills: vec![skill()],
+            host: self.host,
+            sides,
+        })
     }
 
     fn approval(&self, session: SessionId, approval: ApprovalId) -> Result<ActionReply, ControlError> {

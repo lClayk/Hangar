@@ -171,6 +171,12 @@ impl Workspace {
         self.experiences.iter().copied().find(|e| e.env == env)
     }
 
+    /// The experience an agent's Open Cloud call reaches when it names none: test, so trying
+    /// things never touches players, or the game's only experience.
+    pub fn default_env(&self) -> Option<Env> {
+        [Env::Test, Env::Live].into_iter().find(|&env| self.experience(env).is_some())
+    }
+
     /// Sets or clears the universe of the `env` experience.
     pub fn set_experience(&mut self, env: Env, universe_id: Option<u64>) {
         self.experiences.retain(|e| e.env != env);
@@ -1240,6 +1246,8 @@ mod tests {
         assert!(game.place_in("Arena", Env::Live).unwrap_err().contains("No place named Arena"));
         assert_eq!(game.published(&game.places[0]), Some((10, 1)));
         assert_eq!(account.workspaces[1].published(&account.workspaces[1].places[0]), Some((30, 4)));
+        // An agent's call that names no experience reaches test, or the only one there is.
+        assert_eq!((game.default_env(), account.workspaces[1].default_env()), (Some(Env::Test), Some(Env::Test)));
 
         // Places saved before the switches are two-way and protected. Protection only holds back
         // files from a live place's Studio.

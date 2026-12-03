@@ -15,17 +15,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use hangar_cloud::{ApiKey, Reach, secrets};
 use hangar_control::{
-    ActionReply, ActionRequest, ApprovalId, AssetType, ClientInfo, CloudCall, ControlError, EndSession, GetSkill,
-    Handler, HostKind, Lane, LaneCall, ListPlaces, ListSkills, LuauContext, LuauResult, Notifier, OpenPlace, Output,
-    PlaceInfo, Playtest, PlaytestStatus, ReadOutput, Register, Registered, Render, Rendered, RunLuau, SessionId,
-    SetTask, Skill as SkillReply, SkillSummary, StudioCall, StudioReply, SyncCall, SyncReply, TargetSync, TaskOutcome,
-    VersionType,
+    Action, ActionReply, ActionRequest, ApprovalId, AssetType, ClientInfo, CloudCall, ControlError, EndSession,
+    GetSkill, Handler, HostKind, Lane, LaneCall, ListPlaces, ListSkills, LuauContext, LuauResult, Notifier, OpenPlace,
+    Output, PlaceInfo, Playtest, PlaytestStatus, ReadOutput, Register, Registered, Render, Rendered, RunLuau,
+    SessionId, SetTask, Side, Skill as SkillReply, SkillSummary, StudioCall, StudioReply, SyncCall, SyncReply,
+    TargetSync, TaskOutcome, VersionType,
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
     EventKind, Finish, IdleClose, Keep, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds, RojoAction,
     RojoDone, RojoPlugin, RojoPluginState, Settings, SkillScope, Snapshot, Store, Studio, SyncMode, SyncStatus,
-    Unanswered, WorkspaceId, pick_key_for, skills,
+    Unanswered, Workspace, WorkspaceId, pick_key_for, skills,
 };
 use hangar_places::{Engine, Event as EngineEvent, StudioState, TargetId, install, lanes};
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,9 @@ struct Session {
     /// Whether the current entry was named with the task tool, or still has its client's name.
     named: bool,
     lane: Option<SessionLane>,
+    /// The experience a cloud call that names none reaches, fixed when the session registered
+    /// (`Workspace::default_env`), so a game changed in Hangar never sends such a call elsewhere.
+    default_env: Option<Env>,
 }
 
 impl Session {
@@ -113,6 +116,8 @@ struct Asked {
     event: usize,
     env: Env,
     call: CloudCall,
+    /// The session's working copy, which a publish builds from.
+    cwd: PathBuf,
     at: Instant,
 }
 
@@ -1177,6 +1182,7 @@ impl Hub {
         workspace: WorkspaceId,
         agent: AgentId,
         env: Env,
+        cwd: &Path,
         call: &CloudCall,
     ) -> Result<Value, ControlError> {
         let target = describe(call);
@@ -1190,7 +1196,7 @@ impl Hub {
                 // The place in this environment's experience, checked again: it may have changed.
                 let place = match call {
                     CloudCall::Publish { place, .. } | CloudCall::ExecuteLuau { place, .. } => {
-                        Some(w.place_in(place, env).map(|(p, id)| (id, p.folder.clone())))
+                        Some(w.place_in(place, env).map(|(p, id)| (id, source(w, p, cwd))))
                     }
                     _ => None,
                 };
@@ -1251,24 +1257,33 @@ impl Handler for Hub {
             let session = SessionId(state.account.next_id());
             let w = &mut state.account.workspaces[index];
             w.reload_skills();
+            // Test first: it is the default when the game has it (`Workspace::default_env`).
+            let sides = [Env::Test, Env::Live].into_iter().filter(|&env| w.experience(env).is_some());
+            let side = |env| Side {
+                env,
+                rules: Action::ALL.iter().map(|&action| (action, w.rules.get(env, action))).collect(),
+            };
+            let sides = sides.map(side).collect();
             let registered = Registered {
                 session,
                 workspace: w.name.clone(),
                 skills: w.skills.iter().filter(|s| s.scope == SkillScope::Game).map(summary).collect(),
                 host: HostKind::App,
+                sides,
             };
             track(Usage::AgentConnected { client: Client::of(&call.client.name) });
             // The session shows at once, under its client's name until it names a task.
             let (client, title) = (client_label(&call.client), untitled(&call.client, &call.cwd));
             let agent = AgentId(session.0);
             w.agents.push(Agent::start(agent, client, title, call.cwd.clone(), w.skill_names(), SystemTime::now()));
-            let workspace = w.id;
+            let (workspace, default_env) = (w.id, w.default_env());
             self.save(&state);
             self.save_agent(&state, workspace, agent);
             let session_state = Session {
                 id: session,
                 workspace,
                 cwd: call.cwd.clone(),
+                default_env,
                 client: call.client,
                 agents: vec![agent],
                 named: false,
@@ -1316,7 +1331,8 @@ impl Handler for Hub {
             ApprovalState::Allowed | ApprovalState::AllowedForSession => {
                 let asked = state.approvals.remove(&approval).expect("found above");
                 drop(state);
-                self.run_call(workspace, agent, env, &asked.call).map(|result| ActionReply::Done { result })
+                self.run_call(workspace, agent, env, &asked.cwd, &asked.call)
+                    .map(|result| ActionReply::Done { env, result })
             }
             _ => {
                 state.approvals.remove(&approval);
@@ -1397,7 +1413,36 @@ impl Handler for Hub {
         let mut state = self.lock();
         let (workspace, agent) = self.working(&mut state, session)?;
         let (w, a) = find(&state.account, workspace, agent).ok_or_else(|| ControlError::bad("The agent is gone"))?;
-        let (action, env) = (call.call.action(), call.env);
+        let game = &state.account.workspaces[w];
+        let linked = |env: Env| game.experience(env).is_some();
+        let env = match (call.env, state.sessions[&session].default_env) {
+            (Some(env), _) if linked(env) => env,
+            (Some(env), _) => {
+                let other = Env::ALL.into_iter().find(|&other| linked(other));
+                let next = match other {
+                    Some(other) => format!(" Leave out env to use {}, its only one.", other.label().to_lowercase()),
+                    None => " Ask the user to add its universe ID on the game's page in Hangar.".into(),
+                };
+                return Err(ControlError::bad(format!(
+                    "This game has no {} experience in Hangar.{next}",
+                    env.label().to_lowercase()
+                )));
+            }
+            (None, Some(env)) if linked(env) => env,
+            (None, Some(env)) => {
+                return Err(ControlError::bad(format!(
+                    "This game's {} experience was removed in Hangar after you connected, so pass env to choose one.",
+                    env.label().to_lowercase()
+                )));
+            }
+            (None, None) => {
+                return Err(ControlError::bad(
+                    "This game has no experience in Hangar yet. Ask the user to add its universe IDs on the game's page.",
+                ));
+            }
+        };
+        let action = call.call.action();
+        let cwd = state.sessions[&session].cwd.clone();
         // A file is the agent's, relative to its working directory, never Hangar's.
         if let CloudCall::UploadAsset { file, .. } = &mut call.call
             && file.is_relative()
@@ -1410,7 +1455,13 @@ impl Handler for Hub {
         }
         let keys = state.account.keys.clone();
         // What the approval shows comes from the call itself, never from the agent's `target`.
-        let ask = Ask { action, env, target: describe(&call.call), detail: detail(&call.call) };
+        let mut detail = detail(&call.call);
+        if let CloudCall::Publish { place, .. } = &call.call
+            && let Ok((p, _)) = state.account.workspaces[w].place_in(place, env)
+        {
+            detail = Some(format!("Built from {}", source(&state.account.workspaces[w], p, &cwd).display()));
+        }
+        let ask = Ask { action, env, target: describe(&call.call), detail };
         let outcome = state.account.workspaces[w].request(a, &keys, ask, SystemTime::now());
         self.append_last(&state, workspace, agent);
         let env_name = env.label().to_lowercase();
@@ -1418,7 +1469,9 @@ impl Handler for Hub {
             hangar_core::Outcome::Allowed => {
                 drop(state);
                 (self.changed)();
-                return self.run_call(workspace, agent, env, &call.call).map(|result| ActionReply::Done { result });
+                return self
+                    .run_call(workspace, agent, env, &cwd, &call.call)
+                    .map(|result| ActionReply::Done { env, result });
             }
             hangar_core::Outcome::Denied => {
                 ActionReply::Denied { reason: format!("This game's rule denies {} on {env_name}.", action.label()) }
@@ -1429,7 +1482,7 @@ impl Handler for Hub {
             hangar_core::Outcome::Asked(event) => {
                 state.next_approval += 1;
                 let approval = ApprovalId(state.next_approval);
-                let asked = Asked { session, workspace, agent, event, env, call: call.call, at: Instant::now() };
+                let asked = Asked { session, workspace, agent, event, env, call: call.call, cwd, at: Instant::now() };
                 state.approvals.insert(approval, asked);
                 ActionReply::Pending { approval }
             }
@@ -2010,6 +2063,13 @@ pub fn lane_folder(game: &Path, place: &Path, cwd: &Path) -> Option<PathBuf> {
     relative(game, place).map(|inside| normalize(cwd).join(inside))
 }
 
+/// The folder a publish of `place` builds: the place's folder in the agent's working copy `cwd`,
+/// as its lane and `sync build` use; the place's own folder when it lies outside the game folder.
+fn source(game: &Workspace, place: &hangar_core::Place, cwd: &Path) -> PathBuf {
+    let inside = game.folder.as_deref().and_then(|folder| lane_folder(folder, &place.folder, cwd));
+    inside.unwrap_or_else(|| place.folder.clone())
+}
+
 /// What an approval shows, from the call's own parameters.
 fn describe(call: &CloudCall) -> String {
     let entry = |store: &str, scope: &Option<String>, entry: &str| match scope.as_deref() {
@@ -2050,12 +2110,16 @@ fn detail(call: &CloudCall) -> Option<String> {
     match call {
         CloudCall::WriteDatastore { value, users, attributes, .. } => {
             let mut text = pretty(value);
-            if !users.is_empty() {
-                let users: Vec<String> = users.iter().map(u64::to_string).collect();
-                text.push_str(&format!("\n\nUsers: {}", users.join(", ")));
+            match users {
+                Some(users) => {
+                    let users: Vec<String> = users.iter().map(u64::to_string).collect();
+                    text.push_str(&format!("\n\nUsers: {}", users.join(", ")));
+                }
+                None => text.push_str("\n\nUsers: kept as they are"),
             }
-            if let Some(attributes) = attributes {
-                text.push_str(&format!("\n\nAttributes: {}", pretty(attributes)));
+            match attributes {
+                Some(attributes) => text.push_str(&format!("\n\nAttributes: {}", pretty(attributes))),
+                None => text.push_str("\n\nAttributes: kept as they are"),
             }
             Some(text)
         }
@@ -2132,10 +2196,28 @@ fn execute(
         CloudCall::ReadDatastore { datastore: Some(name), entry: Some(id), scope, .. } => {
             cloud.get_entry(&secret, &store(name, scope), id).map(entry).map_err(fail)
         }
-        CloudCall::WriteDatastore { datastore, entry: id, value, scope, users, attributes } => cloud
-            .set_entry(&secret, &store(datastore, scope), id, value, users, attributes.as_ref())
-            .map(entry)
-            .map_err(fail),
+        CloudCall::WriteDatastore { datastore, entry: id, value, scope, users, attributes } => {
+            let store = store(datastore, scope);
+            // Roblox replaces users and attributes on every write; the ones left out keep their values.
+            let kept = match (users, attributes) {
+                (Some(_), Some(_)) => None,
+                _ => match cloud.get_entry(&secret, &store, id) {
+                    Ok(current) => Some(current),
+                    Err(hangar_cloud::Error::NotFound) => None,
+                    Err(error) => {
+                        return Err(format!(
+                            "Could not read {id} to keep its users and attributes: {error}. Pass both to write it anyway."
+                        ));
+                    }
+                },
+            };
+            let kept_users = |entry: &hangar_cloud::Entry| -> Vec<u64> {
+                entry.users.iter().filter_map(|user| user.strip_prefix("users/")?.parse().ok()).collect()
+            };
+            let users = users.clone().unwrap_or_else(|| kept.as_ref().map(kept_users).unwrap_or_default());
+            let attributes = attributes.clone().or_else(|| kept.and_then(|entry| entry.attributes));
+            cloud.set_entry(&secret, &store, id, value, &users, attributes.as_ref()).map(entry).map_err(fail)
+        }
         CloudCall::Publish { place: name, version } => {
             let (place_id, folder) = place_named(name)?;
             let file = hangar_places::place_file(&folder)?;
@@ -2435,6 +2517,38 @@ mod tests {
         let agent = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == session.0).unwrap();
         let EventKind::Approval(approval) = &agent.events.last().unwrap().kind else { panic!() };
         assert_eq!(approval.detail.as_deref(), Some(game.join("art").join("icon.png").to_str().unwrap()));
+    }
+
+    #[test]
+    fn a_call_without_env_reaches_the_side_its_session_started_on() {
+        let (_dir, hub) = hub();
+        let game = folder(&hub, 0);
+        let session = register(&hub, &game).unwrap().session;
+        let publish = |env: Option<&str>| -> ActionRequest {
+            serde_json::from_value(json!({"action": "publish", "env": env, "params": {"place": "Lobby"}})).unwrap()
+        };
+        // MyGame has both experiences, so no env means test, where the demo's Lobby has no place ID.
+        let error = hub.request(session, publish(None)).unwrap_err();
+        assert!(error.message.contains("no test place ID"), "{}", error.message);
+
+        // The user removes the test experience: the session never drifts to live on its own.
+        hub.lock().account.workspaces[0].set_experience(Env::Test, None);
+        let error = hub.request(session, publish(None)).unwrap_err();
+        assert!(error.message.contains("removed in Hangar after you connected"), "{}", error.message);
+        let error = hub.request(session, publish(Some("test"))).unwrap_err();
+        assert_eq!(
+            error.message,
+            "This game has no test experience in Hangar. Leave out env to use live, its only one."
+        );
+
+        // A session that starts now reaches live, the only one, and the approval names what it builds.
+        let session = register(&hub, &game).unwrap().session;
+        let ActionReply::Pending { .. } = hub.request(session, publish(None)).unwrap() else { panic!() };
+        let state = hub.lock();
+        let agent = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == session.0).unwrap();
+        let EventKind::Approval(approval) = &agent.events.last().unwrap().kind else { panic!() };
+        assert_eq!(approval.env, Env::Live);
+        assert!(approval.detail.as_deref().unwrap().starts_with("Built from "), "{:?}", approval.detail);
     }
 
     #[test]

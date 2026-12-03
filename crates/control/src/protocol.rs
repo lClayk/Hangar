@@ -8,14 +8,34 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub use hangar_core::{
-    Action, Divergence, DivergenceKind, Env, Keep, Level, OpenStudio, PlaceIds, RojoAction, RojoDone, RojoSync, Studio,
-    StudioWrite, SyncMode, SyncState,
+    Action, Divergence, DivergenceKind, Env, Keep, Level, OpenStudio, PlaceIds, RojoAction, RojoDone, RojoSync, Rule,
+    Studio, StudioWrite, SyncMode, SyncState,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ControlError;
+
+/// User IDs as numbers or `users/{id}` paths, the form `read_datastore` returns them in.
+fn user_ids<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<u64>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Number(u64),
+        Path(String),
+    }
+    let ids = Option::<Vec<Id>>::deserialize(deserializer)?;
+    let parse = |id: Id| match id {
+        Id::Number(id) => Ok(id),
+        Id::Path(path) => path
+            .strip_prefix("users/")
+            .unwrap_or(&path)
+            .parse()
+            .map_err(|_| serde::de::Error::custom(format!("{path} is not a user ID"))),
+    };
+    ids.map(|ids| ids.into_iter().map(parse).collect()).transpose()
+}
 
 /// One request type and the reply it gets.
 pub trait Call: Serialize + DeserializeOwned {
@@ -62,6 +82,18 @@ pub struct Registered {
     /// What kind of host answered, so an agent tool offers only the calls it serves.
     #[serde(default)]
     pub host: HostKind,
+    /// The game's experiences and the rules on each, the default one (`Workspace::default_env`)
+    /// first. Empty from hosts without Open Cloud.
+    #[serde(default)]
+    pub sides: Vec<Side>,
+}
+
+/// One of the game's experiences, as an agent learns of it at registration.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Side {
+    pub env: Env,
+    /// The rule for each action, in `Action::ALL` order.
+    pub rules: Vec<(Action, Rule)>,
 }
 
 /// The kinds of host that answer the control API.
@@ -106,7 +138,9 @@ pub enum TaskOutcome {
 /// touches, since agents are untrusted.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct ActionRequest {
-    pub env: Env,
+    /// None: the game's test experience, or its only one (`Workspace::default_env`).
+    #[serde(default)]
+    pub env: Option<Env>,
     #[serde(default)]
     pub target: String,
     #[serde(flatten)]
@@ -115,7 +149,7 @@ pub struct ActionRequest {
 
 /// A keyed Open Cloud action with its params, one variant per `Action`, shaped after the
 /// hangar-cloud call the host makes for it. The host resolves names (places) and picks the key;
-/// the universe is the experience of `ActionRequest::env`.
+/// the universe is the experience `ActionRequest::env` resolves to.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", content = "params", rename_all = "snake_case")]
 pub enum CloudCall {
@@ -135,16 +169,17 @@ pub enum CloudCall {
         #[serde(default)]
         page_token: Option<String>,
     },
-    /// Writes one entry, creating it if missing (`set_entry`). `users` and `attributes` replace
-    /// the entry's own, as Roblox has no partial update.
+    /// Writes one entry, creating it if missing (`set_entry`). Roblox replaces an entry's users and
+    /// attributes on every write, so the host keeps the entry's own for any left out (None).
     WriteDatastore {
         datastore: String,
         entry: String,
         value: Value,
         #[serde(default)]
         scope: Option<String>,
-        #[serde(default)]
-        users: Vec<u64>,
+        /// User IDs, as numbers or as `read_datastore` gives them (`users/123`).
+        #[serde(default, deserialize_with = "user_ids")]
+        users: Option<Vec<u64>>,
         #[serde(default)]
         attributes: Option<Value>,
     },
@@ -231,8 +266,8 @@ pub enum AssetType {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ActionReply {
-    /// Allowed and run; the Open Cloud result.
-    Done { result: Value },
+    /// Allowed and run on `env`'s experience; the Open Cloud result.
+    Done { env: Env, result: Value },
     /// Refused by a rule or the user, or no key reaches the experience.
     Denied { reason: String },
     /// Waiting on the user. From `wait`, it means still waiting: call again.
@@ -716,10 +751,18 @@ mod tests {
         let wire = json!({"action": "write_datastore", "env": "live", "target": "PlayerData/1",
             "params": {"datastore": "PlayerData", "entry": "1", "value": {"coins": 5}}});
         let request: ActionRequest = serde_json::from_value(wire.clone()).unwrap();
-        assert_eq!(request.env, Env::Live);
+        assert_eq!(request.env, Some(Env::Live));
         assert_eq!(request.call.action(), Action::WriteData);
         let CloudCall::WriteDatastore { entry, users, .. } = &request.call else { panic!() };
-        assert_eq!((entry.as_str(), users.len()), ("1", 0));
+        assert_eq!((entry.as_str(), users), ("1", &None), "left out, the entry keeps its users");
+        // User IDs come as numbers or as read_datastore gives them.
+        let users = json!({"action": "write_datastore", "params": {"datastore": "D", "entry": "1", "value": 1,
+            "users": [5, "users/7"]}});
+        let CloudCall::WriteDatastore { users, .. } = serde_json::from_value::<ActionRequest>(users).unwrap().call
+        else {
+            panic!()
+        };
+        assert_eq!(users, Some(vec![5, 7]));
         let mut back = serde_json::to_value(&request).unwrap();
         back["params"].as_object_mut().unwrap().retain(|_, value| !value.is_null() && value != &json!([]));
         assert_eq!(back, wire);

@@ -289,19 +289,21 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::App,
             json!({
                 "name": "cloud",
-                "description": "An Open Cloud action on the game's live or test experience. The game's rules allow, \
+                "description": "An Open Cloud action on one of the game's experiences. The game's rules allow, \
                     deny, or ask the user, so this may wait. params by action: \
                     read_datastore {datastore?, entry?, scope?, prefix?, page_token?} (no datastore lists the stores, \
                     no entry lists a store's entries); write_datastore {datastore, entry, value, scope?, users?, \
-                    attributes?}; publish {place, version?: saved|published}; execute_luau {place, code, version?, \
+                    attributes?} (users and attributes keep their current values unless given); publish {place, \
+                    version?: saved|published, built from your working copy}; execute_luau {place, code, version?, \
                     timeout_secs?}; upload_asset {file, name, type: image|decal|audio|model|mesh|animation|video, \
                     description?, group? (else the key's own user)}; edit_product {product, name?, description?, price?, for_sale?}.",
-                "inputSchema": {"type": "object", "required": ["action", "env", "params"],
+                "inputSchema": {"type": "object", "required": ["action", "params"],
                     "additionalProperties": false,
                     "properties": {
                         "action": {"type": "string", "enum":
                             ["read_datastore", "write_datastore", "publish", "execute_luau", "upload_asset", "edit_product"]},
-                        "env": {"type": "string", "enum": ["live", "test"]},
+                        "env": {"type": "string", "enum": ["live", "test"], "description": "Omit for the game's test \
+                            experience, or its only one"},
                         "target": {"type": "string", "description": "Optional note on what it touches. The user's \
                             approval shows what params touch, not this"},
                         "params": {"type": "object"}}},
@@ -676,7 +678,7 @@ fn reply<C: Call>(session: &Session, call: &C) -> Result<String, String> {
 /// A gated action's result; a refusal is a tool error, and still waiting says to call wait.
 fn settled(reply: ActionReply) -> Result<String, String> {
     match reply {
-        ActionReply::Done { result } => Ok(result.to_string()),
+        ActionReply::Done { env, result } => Ok(format!("On {}: {result}", env.label().to_lowercase())),
         ActionReply::Denied { reason } => Err(format!("Denied: {reason}")),
         ActionReply::Pending { approval } => {
             Ok(format!("Waiting for the user to approve. Call wait with approval {} to keep waiting.", approval.0))
