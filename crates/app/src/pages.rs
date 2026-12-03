@@ -6,7 +6,8 @@ use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Action, Choice, Editor, Env, Key, RojoPluginState, Rule, Settings, Skill, ago, pick_key, pick_key_for, skills,
+    Action, Choice, Editor, Env, Key, RojoPluginState, Rule, Settings, Skill, SkillScope, ago, pick_key, pick_key_for,
+    skills,
 };
 
 use crate::agent::prop_row;
@@ -450,66 +451,122 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
 
 fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
-    let top = top_bar(icon("book", 16., c().muted), "Skills", None)
-        .child(info("skills-info", "Every agent gets every skill. Each is a file in the game's .hangar/skills."));
-    if workspace.folder.is_none() {
-        let set = button("skills-game", "Set game folder", Tone::Primary, Some("folder"))
-            .on_click(cx.listener(|this, _, _, cx| this.go(Page::Game, cx)));
-        let line = "Skills live in the game's repo, in .hangar/skills. Set the game folder first.";
-        return page(top, body("skills").child(column().child(empty(line, Some(set)))));
-    }
-    let mut rows = Vec::new();
-    for (index, skill) in workspace.skills.iter().enumerate() {
-        let state = view.source_state(skill);
-        let update = matches!(state, Some(SourceState::Available { .. }));
-        let row = link_row(eid("skill", index))
-            .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Skill(index), cx)))
-            .child(icon("book", 14., c().muted))
-            .child(row_title(skill_name(skill)))
-            .child(meta(skill.summary.clone()).flex_1().min_w_0().truncate())
-            .when(update, |row| row.child(meta("Update available").text_color(rgb(c().yellow))))
-            .when(state.is_some(), |row| {
-                row.child(div().id(eid("skill-linked", index)).tooltip(tip("Linked to GitHub")).child(icon(
-                    "link",
-                    14.,
-                    c().faint,
-                )))
-            });
-        rows.push(row.into_any_element());
-    }
+    let top = top_bar(icon("book", 16., c().muted), "Skills", None).child(info(
+        "skills-info",
+        "Each skill is a folder with a SKILL.md. Hangar hands this game's, in its repo's .agents/skills, to its \
+         agents. Agents read global ones, in ~/.agents/skills, by themselves.",
+    ));
     let linked = workspace.skills.iter().any(|s| s.source.is_some());
-    let top = top
-        .child(div().flex_1())
-        .when(linked, |top| {
-            top.child(match view.checking {
-                true => button("check-skills", "Checking", Tone::Off, Some("refresh")),
-                false => button("check-skills", "Check for updates", Tone::Ghost, Some("refresh"))
-                    .on_click(cx.listener(|this, _, _, cx| this.check_skills(true, cx))),
-            })
+    let top = top.child(div().flex_1()).when(linked, |top| {
+        top.child(match view.checking {
+            true => button("check-skills", "Checking", Tone::Off, Some("refresh")),
+            false => button("check-skills", "Check for updates", Tone::Ghost, Some("refresh"))
+                .on_click(cx.listener(|this, _, _, cx| this.check_skills(true, cx))),
         })
-        .child(
-            button("github-skills", "Add from GitHub", Tone::Secondary, Some("link"))
-                .on_click(cx.listener(|this, _, window, cx| this.open_github(window, cx))),
-        )
-        .child(button("add-skill", "Add skill", Tone::Secondary, Some("plus")).on_click(cx.listener(
-            |this, _, _, cx| {
-                let skills = &mut this.workspace_mut().skills;
-                skills.push(Skill {
-                    file: String::new(),
-                    name: String::new(),
-                    summary: String::new(),
-                    body: String::new(),
-                    source: None,
-                });
-                let index = skills.len() - 1;
-                this.go(Page::Skill(index), cx);
-            },
-        )));
-    let list = match rows.is_empty() {
-        true => empty("No skills yet. Every agent gets the skills added here.", None),
-        false => list_card(rows),
-    };
-    page(top, body("skills").child(column().child(list)))
+    });
+    let mut list = column();
+    for scope in [SkillScope::Game, SkillScope::Global] {
+        let rows: Vec<AnyElement> = (workspace.skills.iter().enumerate())
+            .filter(|(_, skill)| skill.scope == scope)
+            .map(|(index, skill)| skill_row(view, index, skill, cx))
+            .collect();
+        let (title, place, none) = match scope {
+            SkillScope::Game => ("This game", ".agents/skills", "No skills for this game yet."),
+            SkillScope::Global => ("Global", "~/.agents/skills", "No global skills yet."),
+        };
+        let open = scope == SkillScope::Global || workspace.folder.is_some();
+        let actions = div()
+            .flex()
+            .gap(px(6.))
+            .child(
+                button_sm(eid("github-skills", scope as usize), "From GitHub", Tone::Ghost)
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_github(scope, window, cx))),
+            )
+            .child(button_sm(eid("add-skill", scope as usize), "Add skill", Tone::Secondary).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let skills = &mut this.workspace_mut().skills;
+                    skills.push(Skill { scope, ..Skill::default() });
+                    let index = skills.len() - 1;
+                    this.go(Page::Skill(index), cx);
+                },
+            )));
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .mt(px(if scope == SkillScope::Game { 0. } else { 32. }))
+            .mb(px(12.))
+            .child(h2_count(title, rows.len()).my_0())
+            .child(mono(place).text_color(rgb(c().faint)))
+            .child(div().flex_1())
+            .when(open, |head| head.child(actions));
+        let body = match (open, rows.is_empty()) {
+            (false, _) => {
+                let set = button("skills-game", "Set game folder", Tone::Secondary, Some("folder"))
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::Game, cx)));
+                empty("Set the game folder to keep skills in its repo.", Some(set))
+            }
+            (true, true) => empty(none, None),
+            (true, false) => list_card(rows),
+        };
+        list = list.child(head).child(body);
+    }
+    if !view.found.is_empty() {
+        let rows = view.found.iter().enumerate().map(|(index, found)| {
+            list_row(eid("found-skill", index))
+                .child(icon("book", 14., c().faint))
+                .child(row_title(found.skill.name.clone()))
+                .child(meta(found.skill.summary.clone()).flex_1().min_w_0().truncate())
+                .child(meta(found.tool).text_color(rgb(c().faint)).flex_shrink_0())
+                .child(
+                    button_sm(eid("add-found", index), "Add", Tone::Secondary)
+                        .on_click(cx.listener(move |this, _, _, cx| this.add_found(index, cx))),
+                )
+                .into_any_element()
+        });
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .mt(px(32.))
+            .mb(px(12.))
+            .child(h2_count("Found on this PC", view.found.len()).my_0())
+            .child(meta("Adding copies a skill in; the original stays").text_color(rgb(c().faint)));
+        list = list.child(head).child(list_card(rows));
+    }
+    page(top, body("skills").child(list))
+}
+
+/// One of the game's or the user's skills on the Skills page.
+fn skill_row(view: &Hangar, index: usize, skill: &Skill, cx: &mut Context<Hangar>) -> AnyElement {
+    let state = view.source_state(skill);
+    let update = matches!(state, Some(SourceState::Available { .. }));
+    link_row(eid("skill", index))
+        .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Skill(index), cx)))
+        .child(icon("book", 14., c().muted))
+        .child(row_title(skill_name(skill)))
+        .child(meta(skill.summary.clone()).flex_1().min_w_0().truncate())
+        .when(update, |row| row.child(meta("Update available").text_color(rgb(c().yellow))))
+        .when(state.is_some(), |row| {
+            row.child(div().id(eid("skill-linked", index)).tooltip(tip("Linked to GitHub")).child(icon(
+                "link",
+                14.,
+                c().faint,
+            )))
+        })
+        .into_any_element()
+}
+
+/// A skill's SKILL.md as the page shows it: from the game folder, or from `~` for the user's own.
+fn shown_path(folder: Option<&std::path::Path>, path: &std::path::Path) -> String {
+    if let Some(rest) = folder.and_then(|folder| path.strip_prefix(folder).ok()) {
+        return rest.display().to_string();
+    }
+    let home = skills::global_dir().and_then(|dir| Some(dir.parent()?.parent()?.to_path_buf()));
+    match home.as_deref().and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) => std::path::Path::new("~").join(rest).display().to_string(),
+        None => path.display().to_string(),
+    }
 }
 
 /// One skill as a document beside its properties, like the agent page: the name as its title, the
@@ -518,10 +575,9 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
 fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
     let skill = &workspace.skills[index];
-    let file = workspace.folder.as_ref().and_then(|folder| Some((folder.clone(), skills::path(folder, skill)?)));
     let open = |kind| button("open-skill", "Open file", kind, Some("file"));
-    let open = match file.clone() {
-        Some((_, path)) => open(Tone::Secondary).on_click(move |_, _, cx| cx.open_with_system(&path)),
+    let open = match skills::path(workspace.folder.as_deref(), skill) {
+        Some(path) => open(Tone::Secondary).on_click(move |_, _, cx| cx.open_with_system(&path)),
         None => open(Tone::Off).tooltip(tip("The file is written once the skill has a name")),
     };
     let top = bar()
@@ -584,20 +640,16 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
 fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     let workspace = view.workspace();
     let skill = &workspace.skills[index];
-    let file = workspace.folder.as_ref().and_then(|folder| Some((folder.clone(), skills::path(folder, skill)?)));
-    let path = match file {
-        Some((folder, path)) => {
-            let shown = path.strip_prefix(&folder).unwrap_or(&path).display().to_string();
-            link("skill-file", shown)
-                .font_family(MONO)
-                .text_size(TEXT_SM)
-                .font_weight(FontWeight::NORMAL)
-                .text_color(rgb(c().text))
-                .truncate()
-                .tooltip(tip("Open the file"))
-                .on_click(move |_, _, cx| cx.open_with_system(&path))
-                .into_any_element()
-        }
+    let path = match skills::path(workspace.folder.as_deref(), skill) {
+        Some(path) => link("skill-file", shown_path(workspace.folder.as_deref(), &path))
+            .font_family(MONO)
+            .text_size(TEXT_SM)
+            .font_weight(FontWeight::NORMAL)
+            .text_color(rgb(c().text))
+            .truncate()
+            .tooltip(tip("Open the file"))
+            .on_click(move |_, _, cx| cx.open_with_system(&path))
+            .into_any_element(),
         None => meta("Written once it has a name").text_color(rgb(c().faint)).into_any_element(),
     };
     // Roughly what it costs an agent to read: four characters a token.
@@ -610,11 +662,15 @@ fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         .map(|(agent, a)| (agent, a.title.clone()))
         .collect();
     let last = users.len().saturating_sub(1);
+    let unused = match skill.scope {
+        SkillScope::Game => "No agent yet",
+        SkillScope::Global => "Agents read it by themselves",
+    };
     let users = div()
         .flex()
         .flex_wrap()
         .gap_x(px(5.))
-        .when(users.is_empty(), |d| d.child(meta("No agent yet").text_color(rgb(c().faint))))
+        .when(users.is_empty(), |d| d.child(meta(unused).text_color(rgb(c().faint))))
         .children(users.into_iter().enumerate().map(|(n, (agent, title))| {
             link(eid("skill-user", agent), if n < last { format!("{title},") } else { title })
                 .text_color(rgb(c().text))
@@ -801,7 +857,7 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                 .child(
                     div().mt(px(20.)).child(card(rows.into_iter().chain([setting(
                         "Game folder",
-                        Some("The game's repo. Skills live in its .hangar/skills."),
+                        Some("The game's repo. Its skills live in its .agents/skills."),
                         folder_row(workspace.folder.as_ref(), FolderFor::Game, "Not set", cx).max_w(px(420.)),
                     )
                     .into_any_element()]))),

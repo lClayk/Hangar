@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Command, Env, Key, PlaceIds, Secret, SyncMode, after_removal, discover, skills};
+use hangar_core::{Command, Env, Key, PlaceIds, Secret, Skill, SkillScope, SyncMode, after_removal, discover, skills};
 
 use crate::agent::{DiffSheet, FileDiff, diff_sheet};
 use crate::hub::KeyCheck;
@@ -858,10 +858,8 @@ impl Hangar {
             Confirm::DeleteSkill(index) if index < self.workspace().skills.len() => {
                 self.skill_write = None;
                 let skill = self.workspace_mut().skills.remove(index);
-                if let Some(folder) = self.workspace().folder.clone()
-                    && let Err(error) = skills::delete(&folder, &skill)
-                {
-                    self.show_notice(format!("Could not delete {}'s file: {error}", skill.name));
+                if let Err(error) = skills::delete(self.workspace().folder.as_deref(), &skill) {
+                    self.show_notice(format!("Could not delete {}'s folder: {error}", skill.name));
                 }
                 self.go(Page::Skills, cx);
             }
@@ -983,11 +981,8 @@ impl Hangar {
         self.skill_write = None;
         self.skill_editor = None;
         let skill = self.workspace_mut().skills.remove(index);
-        if let Some(folder) = &self.workspace().folder
-            && !skill.file.is_empty()
-            && let Err(error) = skills::delete(folder, &skill)
-        {
-            eprintln!("Could not delete the skill's file: {error}");
+        if let Err(error) = skills::delete(self.workspace().folder.as_deref(), &skill) {
+            eprintln!("Could not delete the skill's folder: {error}");
         }
         self.page = Page::Skills;
         Some(index)
@@ -1037,8 +1032,9 @@ impl Hangar {
         }
         let Some(index) = self.skill_editor.as_ref().map(|editor| editor.index) else { return };
         let workspace = self.workspace_mut();
-        let (Some(folder), Some(skill)) = (&workspace.folder, workspace.skills.get_mut(index)) else { return };
-        match skills::save(folder, skill) {
+        let folder = workspace.folder.clone();
+        let Some(skill) = workspace.skills.get_mut(index) else { return };
+        match skills::save(folder.as_deref(), skill) {
             Ok(()) => self.set_skill_save(SkillSave::Saved),
             Err(error) => {
                 let message = format!("Could not write skill {}: {error}", skill.name);
@@ -1048,8 +1044,8 @@ impl Hangar {
         }
     }
 
-    /// Reads this workspace's skills again, as files may have changed outside Hangar. The open
-    /// skill stays open; its fields are rebuilt only when its file changed.
+    /// Reads this workspace's skills again, and what other tools keep, as files may have changed
+    /// outside Hangar. The open skill stays open; its fields are rebuilt only when its file changed.
     pub fn reload_skills(&mut self, cx: &mut Context<Self>) {
         self.flush_skill();
         let open = match self.page {
@@ -1057,8 +1053,10 @@ impl Hangar {
             _ => None,
         };
         self.workspace_mut().reload_skills();
+        self.find_skills();
         if let Some(open) = open {
-            match self.workspace().skills.iter().position(|s| !open.file.is_empty() && s.file == open.file) {
+            let same = |s: &Skill| !open.file.is_empty() && (s.scope, &s.file) == (open.scope, &open.file);
+            match self.workspace().skills.iter().position(same) {
                 Some(index) => {
                     let unchanged = self.workspace().skills[index] == open;
                     self.page = Page::Skill(index);
@@ -1239,7 +1237,7 @@ impl Hangar {
                         folder_row(form.folder.as_ref(), FolderFor::WorkspaceForm, "The game's repo", cx),
                         self.note(
                             Field::Folder,
-                            Some("Skills live in its .hangar/skills. Places inside it are found."),
+                            Some("Its skills live in its .agents/skills. Places inside it are found."),
                         ),
                     ));
                 if !form.found.is_empty() {
@@ -1471,10 +1469,16 @@ impl Hangar {
             ),
             Confirm::DeleteSkill(i) => (
                 "Delete skill",
-                format!(
-                    "Agents stop getting {}, and its file leaves the game's repo.",
-                    name(workspace.skills.get(i).map(|s| &s.name))
-                ),
+                match workspace.skills.get(i) {
+                    Some(skill) if skill.scope == SkillScope::Global => format!(
+                        "{}'s folder leaves ~/.agents/skills, with everything in it, so no agent reads it any more.",
+                        skill.name
+                    ),
+                    skill => format!(
+                        "Agents stop getting {}, and its folder leaves the game's repo.",
+                        name(skill.map(|s| &s.name))
+                    ),
+                },
                 "Delete",
             ),
             Confirm::ReplaceRojoManager => (

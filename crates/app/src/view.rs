@@ -154,6 +154,8 @@ pub struct Hangar {
     pub github_seq: u64,
     /// What the last checks of linked skills found, by source URL.
     pub skill_checks: HashMap<String, SourceCheck>,
+    /// Skills Claude Code and Codex keep that the current game's list lacks (`skills::find`).
+    pub found: Vec<hangar_core::skills::Found>,
     /// A Check for updates is on its way.
     pub checking: bool,
     /// Whether the GitHub CLI is installed and signed in, as Settings > Agents last found it; None
@@ -320,6 +322,7 @@ impl Hangar {
             skill_editor: None,
             github_seq: 0,
             skill_checks: HashMap::new(),
+            found: Vec::new(),
             checking: false,
             gh: None,
             hookups: Default::default(),
@@ -433,6 +436,9 @@ impl Hangar {
         self.menu = None;
         if matches!(page, Page::Skills | Page::Skill(_)) {
             self.check_skills(false, cx);
+        }
+        if page == Page::Skills {
+            self.find_skills();
         }
         if page == Page::Settings(Section::Agents) {
             self.read_agent_setup(cx);

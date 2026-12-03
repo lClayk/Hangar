@@ -3,6 +3,9 @@
 //! every skill edit. Checks are asked for when the Skills pages open, when the window comes to the
 //! front, and by Check for updates; the host answers from its last hour when it can.
 //!
+//! Also the skills Claude Code and Codex keep in their own folders (`skills::find`), which the
+//! Skills page offers to copy in.
+//!
 //! Also Import from Rojo Manager: the projects in Rojo Manager's config.json, read and never
 //! written, become this game's places.
 
@@ -12,7 +15,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::skills::{self, GithubLink, Remote, Update};
-use hangar_core::{Choice, Command, Env, PlaceIds, Skill, Workspace};
+use hangar_core::{Choice, Command, Env, PlaceIds, Skill, SkillScope, Workspace};
 use serde::Deserialize;
 
 use crate::agent::diff_lines;
@@ -27,6 +30,8 @@ use crate::view::{Hangar, Page, eid};
 /// Add from GitHub: a link, then the skill files it offers, ticked to import.
 pub struct GithubForm {
     pub url: Entity<InputState>,
+    /// Where the imported skills go.
+    scope: SkillScope,
     offered: Vec<(Offered, bool)>,
     /// The host request the form waits on, and for what; None while it waits on nothing.
     waiting: Option<(u64, Wait)>,
@@ -92,7 +97,7 @@ pub fn source_repo(url: &str) -> String {
 }
 
 impl Hangar {
-    pub fn open_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_github(&mut self, scope: SkillScope, window: &mut Window, cx: &mut Context<Self>) {
         let url =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://github.com/owner/repo/tree/main/skills"));
         // A new link drops what the old one offered.
@@ -107,7 +112,7 @@ impl Hangar {
             }
         });
         let focus = url.focus_handle(cx);
-        let form = GithubForm { url, offered: Vec::new(), waiting: None, _changes: changes };
+        let form = GithubForm { url, scope, offered: Vec::new(), waiting: None, _changes: changes };
         self.show(Overlay::Github(form), Some(focus), window, cx);
     }
 
@@ -181,6 +186,7 @@ impl Hangar {
             return;
         }
         form.waiting = None;
+        let scope = form.scope;
         let remotes = match result {
             Ok(remotes) => remotes,
             Err(error) => {
@@ -189,11 +195,11 @@ impl Hangar {
                 return cx.notify();
             }
         };
-        let Some(folder) = self.workspace().folder.clone() else { return };
+        let folder = self.workspace().folder.clone();
         let mut added = Vec::new();
         for remote in &remotes {
-            let mut skill = remote.to_skill();
-            match skills::save(&folder, &mut skill) {
+            let mut skill = remote.to_skill(scope);
+            match skills::save(folder.as_deref(), &mut skill) {
                 Ok(()) => {
                     self.skill_checks.insert(
                         remote.url.clone(),
@@ -217,6 +223,26 @@ impl Hangar {
                 self.go(Page::Skills, cx);
             }
         }
+    }
+
+    /// Looks again for skills Claude Code and Codex keep that this game's list lacks.
+    pub fn find_skills(&mut self) {
+        let workspace = self.workspace();
+        self.found = skills::find(workspace.folder.as_deref(), &workspace.skills);
+    }
+
+    /// Copies found skill `index` in, and shows it in its list.
+    pub fn add_found(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(found) = self.found.get(index).cloned() else { return };
+        match skills::copy_in(self.workspace().folder.as_deref(), &found) {
+            Ok(skill) => {
+                self.workspace_mut().skills.push(skill);
+                self.toast(format!("Added {}", found.skill.name), cx);
+            }
+            Err(error) => self.show_notice(format!("Could not copy {}: {error}", found.skill.name)),
+        }
+        self.find_skills();
+        cx.notify();
     }
 
     /// Asks the host to check this game's linked skills: those not checked within the hour, or all
@@ -271,15 +297,16 @@ impl Hangar {
     fn write_skill_now(&mut self, index: usize) {
         self.flush_skill();
         let workspace = self.workspace_mut();
-        let (Some(folder), Some(skill)) = (&workspace.folder, workspace.skills.get_mut(index)) else { return };
-        if let Err(error) = skills::save(folder, skill) {
+        let folder = workspace.folder.clone();
+        let Some(skill) = workspace.skills.get_mut(index) else { return };
+        if let Err(error) = skills::save(folder.as_deref(), skill) {
             let message = format!("Could not write skill {}: {error}", skill.name);
             self.show_notice(message);
         }
     }
 
     /// Takes the update: the new version replaces the skill's name, summary and body, and is
-    /// recorded as synced. Local edits it overwrites are kept in `<file>.md.bak` first.
+    /// recorded as synced. Local edits it overwrites are kept in `SKILL.md.bak` first.
     pub fn take_update(&mut self, update: &SkillUpdate, cx: &mut Context<Self>) -> Result<(), Problem> {
         let index = update.skill;
         let workspace = self.workspace();
@@ -289,8 +316,7 @@ impl Hangar {
         }
         self.flush_skill();
         if update.local_edited
-            && let Some(folder) = self.workspace().folder.clone()
-            && skills::backup(&folder, &self.workspace().skills[index]).is_err()
+            && skills::backup(self.workspace().folder.as_deref(), &self.workspace().skills[index]).is_err()
         {
             return Err((Field::Form, "Could not keep a copy of the local file, so nothing changed."));
         }
@@ -300,7 +326,7 @@ impl Hangar {
         if self.skill_editor.as_ref().is_some_and(|e| e.index == index) {
             self.skill_editor = None;
         }
-        self.toast(if update.local_edited { "Updated; the old file is in .md.bak" } else { "Skill updated" }, cx);
+        self.toast(if update.local_edited { "Updated; the old file is in SKILL.md.bak" } else { "Skill updated" }, cx);
         Ok(())
     }
 
@@ -380,8 +406,12 @@ impl Hangar {
                 self.note(Field::Url, Some("A SKILL.md, a markdown file, or a folder of skills on github.com")),
             ))
             .children(list);
+        let into = match form.scope {
+            SkillScope::Game => "the game's .agents/skills",
+            SkillScope::Global => "~/.agents/skills, for every game",
+        };
         let dialog = Dialog::new("Add skills from GitHub", "")
-            .describe("Hangar keeps each skill's source and says when it changes there.")
+            .describe(format!("Into {into}. Hangar keeps each skill's source and says when it changes there."))
             .width(if form.offered.is_empty() { DEFAULT } else { LARGE })
             .body(body);
         self.dialog(Dialog { submit: Some((label, tone)), ..dialog }, cx)

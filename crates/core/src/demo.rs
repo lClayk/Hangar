@@ -21,13 +21,7 @@ fn line(at: SystemTime, level: Level, text: &str) -> OutputLine {
 }
 
 fn skill(name: &str, summary: &str) -> Skill {
-    Skill {
-        file: String::new(),
-        name: name.into(),
-        summary: summary.into(),
-        body: format!("{summary}.\n"),
-        source: None,
-    }
+    Skill { name: name.into(), summary: summary.into(), body: format!("{summary}.\n"), ..Skill::default() }
 }
 
 /// A place whose project folder is inside the game's folder.
@@ -118,7 +112,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         place: "Lobby".into(),
         lane: 1,
         studio: Studio::Hidden,
-        skills: vec!["roblox-brain".into(), "UI".into(), "Data".into()],
+        skills: vec!["roblox-brain".into(), "ui".into(), "data".into()],
         phase: Phase::Running,
         events: vec![
             Event { at: mins(now, 14), kind: EventKind::Started },
@@ -155,7 +149,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         place: "Lobby".into(),
         lane: 2,
         studio: Studio::Shown,
-        skills: vec!["roblox-brain".into(), "UI".into()],
+        skills: vec!["roblox-brain".into(), "ui".into()],
         phase: Phase::Running,
         events: vec![
             Event { at: mins(now, 32), kind: EventKind::Started },
@@ -177,7 +171,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         place: "Arena".into(),
         lane: 0,
         studio: Studio::Hidden,
-        skills: vec!["roblox-brain".into(), "Data".into()],
+        skills: vec!["roblox-brain".into(), "data".into()],
         phase: Phase::Done,
         events: vec![
             Event { at: mins(now, 95), kind: EventKind::Started },
@@ -205,8 +199,8 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         skills: vec![
             skill("roblox-brain", "Roblox engine, Luau and Rojo basics every agent needs"),
             skill("house-style", "This game's naming, folder layout and code conventions"),
-            skill("UI", "Building responsive Roblox UI from authored templates"),
-            skill("Data", "DataStore schemas, session locking and migrations"),
+            skill("ui", "Building responsive Roblox UI from authored templates"),
+            skill("data", "DataStore schemas, session locking and migrations"),
             skill("Building", "Maps, props and lighting through Studio tools"),
         ],
         agents: vec![shop, lobby_ui, migration],

@@ -106,7 +106,7 @@ pub struct Workspace {
     pub name: String,
     pub experiences: Vec<Experience>,
     /// The game's repo root. Places' project folders are usually inside it, skills live in its
-    /// `.hangar/skills`, and agent sessions working in it belong to this workspace.
+    /// `.agents/skills`, and agent sessions working in it belong to this workspace.
     #[serde(default)]
     pub folder: Option<PathBuf>,
     #[serde(default)]
@@ -183,14 +183,15 @@ impl Workspace {
         Some(self.agents.remove(index))
     }
 
-    /// Reads the skills from the game folder's `.hangar/skills`; none without a folder.
+    /// Reads the skills again: the game folder's, then the user's own (see `skills::load`).
     pub fn reload_skills(&mut self) {
-        self.skills = self.folder.as_deref().map(skills::load).unwrap_or_default();
+        self.skills = skills::load(self.folder.as_deref());
     }
 
-    /// The names of the game's skills, which every new agent gets.
+    /// The names of the game's own skills, which Hangar hands every new agent. Agents read the
+    /// user's own skills by themselves.
     pub fn skill_names(&self) -> Vec<String> {
-        self.skills.iter().map(|s| s.name.clone()).collect()
+        self.skills.iter().filter(|s| s.scope == SkillScope::Game).map(|s| s.name.clone()).collect()
     }
 
     /// The place named `name` and its ID in the `env` experience, for publishing and Open Cloud
@@ -805,17 +806,30 @@ impl Key {
     }
 }
 
-/// A skill, read from `<game folder>/.hangar/skills/<file>.md` (see `skills.rs`).
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// A skill: a folder with a SKILL.md, in the game's repo or the user's own folder (see `skills.rs`).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Skill {
-    /// The file's name without `.md`; empty until first saved.
+    /// Its folder's name; empty until first saved.
     pub file: String,
+    pub scope: SkillScope,
     pub name: String,
     pub summary: String,
     /// The instructions agents get.
     pub body: String,
     /// Where it came from on GitHub, for skills imported from there (see `skills::Source`).
     pub source: Option<skills::Source>,
+    /// Front matter Hangar doesn't edit, written back as it was.
+    pub kept: skills::Kept,
+}
+
+/// Where a skill lives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SkillScope {
+    /// In the game's repo, `.agents/skills`: Hangar hands it to the game's agents.
+    #[default]
+    Game,
+    /// In the user's own `~/.agents/skills`, for every game: agents read it by themselves.
+    Global,
 }
 
 /// One entry on the agent list: a session's task, or the session itself until it names one (see

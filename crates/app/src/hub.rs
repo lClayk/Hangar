@@ -24,8 +24,8 @@ use hangar_control::{
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
     EventKind, Finish, IdleClose, Keep, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds, RojoAction,
-    RojoDone, RojoPlugin, RojoPluginState, Settings, Snapshot, Store, Studio, SyncMode, SyncStatus, Unanswered,
-    WorkspaceId, pick_key_for, skills,
+    RojoDone, RojoPlugin, RojoPluginState, Settings, SkillScope, Snapshot, Store, Studio, SyncMode, SyncStatus,
+    Unanswered, WorkspaceId, pick_key_for, skills,
 };
 use hangar_places::{Engine, Event as EngineEvent, StudioState, TargetId, install, lanes};
 use serde::{Deserialize, Serialize};
@@ -253,13 +253,8 @@ impl Hub {
     /// The GitHub sources of workspace `workspace`'s skills, read from its folder.
     pub fn skill_sources(&self, workspace: WorkspaceId) -> Vec<String> {
         let folder = self.lock().account.workspaces.iter().find(|w| w.id == workspace).and_then(|w| w.folder.clone());
-        let mut urls: Vec<String> = folder
-            .as_deref()
-            .map(skills::load)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|s| s.source.map(|s| s.url))
-            .collect();
+        let mut urls: Vec<String> =
+            skills::load(folder.as_deref()).into_iter().filter_map(|s| s.source.map(|s| s.url)).collect();
         urls.sort();
         urls.dedup();
         urls
@@ -1227,13 +1222,14 @@ impl Hub {
         result.map_err(|error| ControlError::new(error, 502))
     }
 
-    /// The game's skills, read fresh from its repo: every agent gets every skill.
+    /// The game's skills, read fresh from its repo: every agent of the game gets them. Agents read
+    /// the user's own skills, in `~/.agents/skills`, by themselves.
     fn session_skills(&self, session: SessionId) -> Result<Vec<hangar_core::Skill>, ControlError> {
         let state = self.lock();
         let s = Self::session(&state, session)?;
         let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
         let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
-        Ok(w.folder.as_deref().map(skills::load).unwrap_or_default())
+        Ok(w.folder.as_deref().map(skills::load_game).unwrap_or_default())
     }
 }
 
@@ -1258,7 +1254,7 @@ impl Handler for Hub {
             let registered = Registered {
                 session,
                 workspace: w.name.clone(),
-                skills: w.skills.iter().map(summary).collect(),
+                skills: w.skills.iter().filter(|s| s.scope == SkillScope::Game).map(summary).collect(),
                 host: HostKind::App,
             };
             track(Usage::AgentConnected { client: Client::of(&call.client.name) });
@@ -1759,7 +1755,7 @@ impl Handler for Hub {
         let s = Self::session(&state, session)?;
         let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
         let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
-        let all = w.folder.as_deref().map(skills::load).unwrap_or_default();
+        let all = w.folder.as_deref().map(skills::load_game).unwrap_or_default();
         let skill = all.into_iter().find(|skill| skill.name == call.name);
         let skill = skill.ok_or_else(|| ControlError::new(format!("No skill named {}", call.name), 404))?;
         // What the last update check found; agents only read it, the user updates in Hangar.

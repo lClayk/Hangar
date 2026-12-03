@@ -134,7 +134,7 @@ impl Store {
         for workspace in &mut account.workspaces {
             let Some(folder) = workspace.folder.clone() else { continue };
             for skill in &mut workspace.skills {
-                skills::save(&folder, skill)?;
+                skills::save(Some(&folder), skill)?;
             }
             for agent in &workspace.agents {
                 self.save_agent(workspace.id, agent)?;

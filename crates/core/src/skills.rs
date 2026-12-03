@@ -1,32 +1,36 @@
-//! Skills live in the game's repo as `<folder>/.hangar/skills/<file>.md`, so they are versioned
-//! with the game. Each file is markdown with a tiny front matter, then the body agents get:
+//! Skills are folders in the layout agents read on their own, `<dir>/<name>/SKILL.md`: a game's in
+//! its repo's `.agents/skills`, versioned with the game, and the user's own in `~/.agents/skills`,
+//! shared by every game (`SkillScope`). Each SKILL.md is markdown under a small front matter:
 //!
 //! ```text
 //! ---
-//! name: UI
-//! summary: Building responsive Roblox UI from authored templates
-//! source: https://github.com/owner/repo/blob/main/skills/ui/SKILL.md
-//! source_hash: 9f2c4e1a7b3d5c60
+//! name: ui
+//! description: Building responsive Roblox UI from authored templates
+//! metadata:
+//!   hangar-source: https://github.com/owner/repo/blob/main/skills/ui/SKILL.md
+//!   hangar-source-hash: 9f2c4e1a7b3d5c60
 //! ---
 //!
 //! The instructions...
 //! ```
 //!
-//! Every agent gets every skill. A file with no front matter is a skill named after the file. A
-//! `role` line from older versions is ignored and dropped on the next save. `source` says where on GitHub a skill
-//! was imported from, and `source_hash` is `content_hash` of what it held when last synced from
-//! there, so an update check can tell a remote change from a local edit (see `update`). Other
-//! front matter, such as a SKILL.md's `description`, is read where it maps and otherwise ignored.
+//! `name` is the folder's name, and `description` is what Hangar calls the summary.
+//! `hangar-source` says where on GitHub a skill was imported from, and `hangar-source-hash` is
+//! `content_hash` of what it held when last synced from there, so an update check can tell a remote
+//! change from a local edit (see `update`). Other front matter, such as `license` or
+//! `allowed-tools`, is written back as it was (`Kept`). Older versions kept a game's skills as
+//! `.hangar/skills/<file>.md`; `load_game` moves them over.
 
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{env, fs, io};
 
 use serde::{Deserialize, Serialize};
 
-use crate::Skill;
+use crate::{Skill, SkillScope};
 
-/// Where a skill came from on GitHub.
+const FILE: &str = "SKILL.md";
+
+/// Where on GitHub a skill came from.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Source {
     /// The file, as a `github.com/<owner>/<repo>/blob/<ref>/<path>` URL.
@@ -35,167 +39,388 @@ pub struct Source {
     pub hash: String,
 }
 
+/// Front matter Hangar doesn't edit, as raw lines: top-level entries, and entries under `metadata`.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Kept {
+    pub top: String,
+    pub metadata: String,
+}
+
 /// Where a game folder keeps its skills.
-pub fn dir(folder: &Path) -> PathBuf {
-    folder.join(".hangar").join("skills")
+pub fn game_dir(folder: &Path) -> PathBuf {
+    folder.join(".agents").join("skills")
 }
 
-/// A skill's file in the game folder; None for one never saved.
-pub fn path(folder: &Path, skill: &Skill) -> Option<PathBuf> {
-    (!skill.file.is_empty()).then(|| dir(folder).join(format!("{}.md", skill.file)))
+/// Where the user's own skills live: `~/.agents/skills`, or `HANGAR_SKILLS_DIR` for tests. Unit
+/// tests never read the real one.
+pub fn global_dir() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("HANGAR_SKILLS_DIR").filter(|dir| !dir.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if cfg!(test) {
+        return None;
+    }
+    let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")).filter(|dir| !dir.is_empty())?;
+    Some(PathBuf::from(home).join(".agents").join("skills"))
 }
 
-/// Every skill in the game folder, by file name. A missing folder has none; unreadable files are skipped.
-pub fn load(folder: &Path) -> Vec<Skill> {
-    let Ok(entries) = fs::read_dir(dir(folder)) else { return Vec::new() };
+/// The folder holding `scope`'s skills; a game's needs its folder.
+pub fn dir(folder: Option<&Path>, scope: SkillScope) -> Option<PathBuf> {
+    match scope {
+        SkillScope::Game => folder.map(game_dir),
+        SkillScope::Global => global_dir(),
+    }
+}
+
+/// A skill's SKILL.md; None for one never saved, or a game's without a folder.
+pub fn path(folder: Option<&Path>, skill: &Skill) -> Option<PathBuf> {
+    if skill.file.is_empty() {
+        return None;
+    }
+    Some(dir(folder, skill.scope)?.join(&skill.file).join(FILE))
+}
+
+/// The game's skills, then the user's own; none of the game's without a folder.
+pub fn load(folder: Option<&Path>) -> Vec<Skill> {
+    let mut skills = folder.map(load_game).unwrap_or_default();
+    skills.extend(global_dir().map(|dir| load_dir(&dir, SkillScope::Global)).unwrap_or_default());
+    skills
+}
+
+/// The game folder's skills, after moving any an older version kept over.
+pub fn load_game(folder: &Path) -> Vec<Skill> {
+    migrate(folder);
+    load_dir(&game_dir(folder), SkillScope::Game)
+}
+
+/// Every skill folder in `dir`, by name. A missing folder has none; hidden folders and folders
+/// without a readable SKILL.md are skipped.
+fn load_dir(dir: &Path, scope: SkillScope) -> Vec<Skill> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
     let mut skills: Vec<Skill> = entries
         .flatten()
         .filter_map(|entry| {
-            let path = entry.path();
-            if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
-                return None;
-            }
-            let file = path.file_stem()?.to_str()?.to_string();
-            let text = String::from_utf8(fs::read(&path).ok()?).ok()?;
-            Some(parse(&file, &text))
+            let file = entry.file_name().into_string().ok().filter(|name| !name.starts_with('.'))?;
+            let text = String::from_utf8(fs::read(entry.path().join(FILE)).ok()?).ok()?;
+            Some(Skill { scope, ..parse(&file, &text) })
         })
         .collect();
     skills.sort_by(|a, b| a.file.cmp(&b.file));
     skills
 }
 
-/// A file's front matter as (key, value) pairs, and the body after it; None without front matter.
-/// A `key: >` or `key: |` value continues on the indented lines under it, joined by spaces.
+/// Moves the skills an older version kept as `<folder>/.hangar/skills/<file>.md` into
+/// `.agents/skills`. The host and the window may both run it at once: creating a skill's folder
+/// claims it, and a folder that already holds the same text counts as moved.
+fn migrate(folder: &Path) {
+    let old = folder.join(".hangar").join("skills");
+    let Ok(entries) = fs::read_dir(&old) else { return };
+    let new = game_dir(folder);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else { continue };
+        let Some(text) = fs::read(&path).ok().and_then(|bytes| String::from_utf8(bytes).ok()) else { continue };
+        let skill = parse(stem, &text);
+        if fs::create_dir_all(&new).is_err() {
+            return;
+        }
+        let base = slug(&skill.name);
+        for n in 1.. {
+            let file = if n == 1 { base.clone() } else { format!("{base}-{n}") };
+            let skill = Skill { file: file.clone(), name: file.clone(), scope: SkillScope::Game, ..skill.clone() };
+            let moved = match fs::create_dir(new.join(&file)) {
+                Ok(()) => write(&new.join(&file), &skill).is_ok(),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    match fs::read(new.join(&file).join(FILE)) {
+                        Ok(there) if there == format(&skill).into_bytes() => true,
+                        // Another skill has the name.
+                        Ok(_) => continue,
+                        // The other process is writing it; the next load finishes the move.
+                        Err(_) => false,
+                    }
+                }
+                Err(_) => false,
+            };
+            if moved {
+                let _ = fs::remove_file(&path);
+            }
+            break;
+        }
+    }
+    // Only once empty: backups and anything else stay.
+    let _ = fs::remove_dir(&old);
+    let _ = fs::remove_dir(folder.join(".hangar"));
+}
+
+/// A file's front matter as its top-level entries, each its key and raw lines (the key's line
+/// and the indented lines under it), and the body after it; None without front matter.
 fn front_matter(text: &str) -> Option<(Vec<(String, String)>, &str)> {
     let rest = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n"))?;
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    let mut block = false;
+    let mut entries: Vec<(String, String)> = Vec::new();
     let mut offset = 0;
     for line in rest.split_inclusive('\n') {
         offset += line.len();
         let line = line.trim_end_matches(['\r', '\n']);
         if line.trim_end() == "---" {
             let body = &rest[offset..];
-            return Some((pairs, body.strip_prefix("\r\n").or_else(|| body.strip_prefix('\n')).unwrap_or(body)));
+            return Some((entries, body.strip_prefix("\r\n").or_else(|| body.strip_prefix('\n')).unwrap_or(body)));
         }
-        if block && line.starts_with([' ', '\t']) {
-            if let Some((_, value)) = pairs.last_mut() {
-                if !value.is_empty() {
-                    value.push(' ');
-                }
-                value.push_str(line.trim());
+        let under = line.starts_with([' ', '\t', '-', '#']) || line.trim().is_empty();
+        match entries.last_mut() {
+            Some((_, raw)) if under => raw.push_str(&format!("{line}\n")),
+            _ => {
+                let key = line.split_once(':').map_or(line, |(key, _)| key).trim();
+                entries.push((key.to_string(), format!("{line}\n")));
             }
-            continue;
         }
-        let Some((key, value)) = line.split_once(':') else { continue };
-        let value = value.trim();
-        block = matches!(value, ">" | "|" | ">-" | "|-");
-        let value = if block { "" } else { unquote(value) };
-        pairs.push((key.trim().to_string(), value.to_string()));
     }
     // No closing line: not front matter after all.
     None
 }
 
-/// Reads one skill file's text.
+/// An entry's value: the rest of its key's line, or for `key: >` or `key: |` the indented lines
+/// under it, joined by spaces.
+fn value(raw: &str) -> String {
+    let mut lines = raw.lines();
+    let first = lines.next().and_then(|line| line.split_once(':')).map_or("", |(_, value)| value.trim());
+    match first {
+        ">" | "|" | ">-" | "|-" | ">+" | "|+" => {
+            lines.map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join(" ")
+        }
+        value => unquote(value),
+    }
+}
+
+/// Reads one SKILL.md's text, for the skill in folder `file`.
 pub fn parse(file: &str, text: &str) -> Skill {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut skill =
-        Skill { file: file.into(), name: file.into(), summary: String::new(), body: text.into(), source: None };
-    let Some((pairs, body)) = front_matter(text) else { return skill };
+    let mut skill = Skill { file: file.into(), name: file.into(), body: text.into(), ..Skill::default() };
+    let Some((entries, body)) = front_matter(text) else { return skill };
     skill.body = body.into();
-    let (mut description, mut url, mut hash) = (None, String::new(), String::new());
-    let mut summary = None;
-    for (key, value) in pairs {
+    let (mut description, mut summary, mut url, mut hash) = (None, None, String::new(), String::new());
+    for (key, raw) in entries {
         match key.as_str() {
-            "name" if !value.is_empty() => skill.name = value,
-            "summary" => summary = Some(value),
-            "description" => description = Some(value),
-            "source" => url = value,
-            "source_hash" => hash = value,
-            _ => {}
+            "name" => match value(&raw) {
+                name if name.is_empty() => {}
+                name => skill.name = name,
+            },
+            "description" => description = Some(value(&raw)),
+            // Older versions' keys.
+            "summary" => summary = Some(value(&raw)),
+            "source" => url = value(&raw),
+            "source_hash" => hash = value(&raw),
+            "role" => {}
+            "metadata" if value(&raw).is_empty() => {
+                for line in raw.lines().skip(1) {
+                    match line.split_once(':').map(|(key, value)| (key.trim(), unquote(value.trim()))) {
+                        Some(("hangar-source", value)) => url = value,
+                        Some(("hangar-source-hash", value)) => hash = value,
+                        _ => skill.kept.metadata.push_str(&format!("{line}\n")),
+                    }
+                }
+            }
+            _ => skill.kept.top.push_str(&raw),
         }
     }
-    skill.summary = summary.or(description).unwrap_or_default();
+    skill.summary = description.or(summary).unwrap_or_default();
     if !url.is_empty() {
         skill.source = Some(Source { url, hash });
     }
     skill
 }
 
-fn unquote(value: &str) -> &str {
-    for quote in ['"', '\''] {
-        if let Some(inner) = value.strip_prefix(quote).and_then(|v| v.strip_suffix(quote)) {
-            return inner;
-        }
+fn unquote(value: &str) -> String {
+    if let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        return inner.replace("\\\"", "\"").replace("\\\\", "\\");
     }
-    value
+    if let Some(inner) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        return inner.replace("''", "'");
+    }
+    value.into()
 }
 
-/// A skill's file text; `parse` reads it back unchanged.
+/// `value` on one line, quoted when YAML would read it as something other than that text.
+fn scalar(value: &str) -> String {
+    let value = value.replace(['\r', '\n'], " ").trim().to_string();
+    let lower = value.to_ascii_lowercase();
+    let quote = value.is_empty()
+        || value.starts_with([
+            '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`',
+        ])
+        || value.contains(": ")
+        || value.contains(" #")
+        || value.ends_with(':')
+        || ["true", "false", "yes", "no", "on", "off", "null", "~"].contains(&lower.as_str())
+        || value.parse::<f64>().is_ok();
+    match quote {
+        true => format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")),
+        false => value,
+    }
+}
+
+/// A skill's SKILL.md text; `parse` reads it back unchanged.
 pub fn format(skill: &Skill) -> String {
-    let line = |value: &str| value.replace(['\r', '\n'], " ").trim().to_string();
-    let mut text = format!("---\nname: {}\nsummary: {}\n", line(&skill.name), line(&skill.summary));
-    if let Some(source) = &skill.source {
-        text.push_str(&format!("source: {}\nsource_hash: {}\n", line(&source.url), line(&source.hash)));
+    let mut text = format!("---\nname: {}\ndescription: {}\n", scalar(&skill.name), scalar(&skill.summary));
+    text.push_str(&skill.kept.top);
+    if skill.source.is_some() || !skill.kept.metadata.is_empty() {
+        text.push_str("metadata:\n");
+        text.push_str(&skill.kept.metadata);
+        if let Some(source) = &skill.source {
+            text.push_str(&format!(
+                "  hangar-source: {}\n  hangar-source-hash: {}\n",
+                scalar(&source.url),
+                scalar(&source.hash)
+            ));
+        }
     }
     text.push_str("---\n\n");
     text.push_str(&skill.body);
     text
 }
 
-/// Writes `skill` to its file, named after the skill: a renamed skill moves to its new name, and a
-/// name another file has gets a number. Sets `skill.file`. Replaces the file whole.
-pub fn save(folder: &Path, skill: &mut Skill) -> io::Result<()> {
-    let dir = dir(folder);
+/// Writes `skill` to its folder's SKILL.md, the folder named after the skill: a renamed skill's
+/// folder moves with everything in it, and a name another skill has gets a number. Sets
+/// `skill.file`, and `skill.name` to match it. Replaces the SKILL.md whole.
+pub fn save(folder: Option<&Path>, skill: &mut Skill) -> io::Result<()> {
+    let dir = dir(folder, skill.scope).ok_or_else(|| match skill.scope {
+        SkillScope::Game => io::Error::other("the game has no folder"),
+        SkillScope::Global => io::Error::other("there is no home folder"),
+    })?;
     fs::create_dir_all(&dir)?;
     let base = slug(&skill.name);
     let mut file = base.clone();
     for n in 2.. {
-        if file == skill.file || !dir.join(format!("{file}.md")).exists() {
+        if file == skill.file || !dir.join(&file).exists() {
             break;
         }
         file = format!("{base}-{n}");
     }
-    let path = dir.join(format!("{file}.md"));
-    let temp = dir.join(format!("{file}.md.tmp"));
-    fs::write(&temp, format(skill))?;
-    fs::rename(&temp, &path)?;
-    if !skill.file.is_empty() && skill.file != file {
-        let _ = fs::remove_file(dir.join(format!("{}.md", skill.file)));
+    if !skill.file.is_empty() && skill.file != file && dir.join(&skill.file).is_dir() {
+        fs::rename(dir.join(&skill.file), dir.join(&file))?;
     }
-    skill.file = file;
-    Ok(())
+    fs::create_dir_all(dir.join(&file))?;
+    (skill.file, skill.name) = (file.clone(), file);
+    write(&dir.join(&skill.file), skill)
 }
 
-/// Copies the skill's file to `<file>.md.bak` beside it, replacing an older copy: before an update
-/// overwrites local edits. A skill never saved has nothing to keep.
-pub fn backup(folder: &Path, skill: &Skill) -> io::Result<()> {
+fn write(folder: &Path, skill: &Skill) -> io::Result<()> {
+    let temp = folder.join("SKILL.md.tmp");
+    fs::write(&temp, format(skill))?;
+    fs::rename(temp, folder.join(FILE))
+}
+
+/// Copies the skill's SKILL.md to `SKILL.md.bak` beside it, replacing an older copy: before an
+/// update overwrites local edits. A skill never saved has nothing to keep.
+pub fn backup(folder: Option<&Path>, skill: &Skill) -> io::Result<()> {
     match path(folder, skill) {
         Some(path) => fs::copy(&path, path.with_extension("md.bak")).map(|_| ()),
         None => Ok(()),
     }
 }
 
-/// Deletes the skill's file; a skill never saved has none.
-pub fn delete(folder: &Path, skill: &Skill) -> io::Result<()> {
-    let Some(path) = path(folder, skill) else { return Ok(()) };
-    match fs::remove_file(path) {
+/// Deletes the skill's folder with everything in it; a skill never saved has none.
+pub fn delete(folder: Option<&Path>, skill: &Skill) -> io::Result<()> {
+    if skill.file.is_empty() {
+        return Ok(());
+    }
+    let Some(dir) = dir(folder, skill.scope) else { return Ok(()) };
+    match fs::remove_dir_all(dir.join(&skill.file)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
 }
 
-/// A file name from a skill name: lowercase letters, digits and dashes, "skill" when nothing is left.
+/// A skill another tool keeps where Hangar doesn't look, which it can copy in.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Found {
+    /// Its folder.
+    pub dir: PathBuf,
+    /// The tool that keeps it there, as the user knows it.
+    pub tool: &'static str,
+    /// Read from its SKILL.md, with the scope it would be copied to.
+    pub skill: Skill,
+}
+
+/// The skills Claude Code and Codex keep in their own folders that `have` lacks by name:
+/// `~/.claude/skills` and `~/.codex/skills` for every game, and the game repo's `.claude/skills`.
+pub fn find(folder: Option<&Path>, have: &[Skill]) -> Vec<Found> {
+    // The home folder `global_dir` is in, so a test's HANGAR_SKILLS_DIR brings its own.
+    let home = global_dir().and_then(|dir| Some(dir.parent()?.parent()?.to_path_buf()));
+    find_in(home.as_deref(), folder, have)
+}
+
+fn find_in(home: Option<&Path>, folder: Option<&Path>, have: &[Skill]) -> Vec<Found> {
+    let mut places: Vec<(PathBuf, &'static str, SkillScope)> = Vec::new();
+    if let Some(home) = home {
+        places.push((home.join(".claude").join("skills"), "Claude Code", SkillScope::Global));
+        places.push((home.join(".codex").join("skills"), "Codex", SkillScope::Global));
+    }
+    if let Some(folder) = folder {
+        places.push((folder.join(".claude").join("skills"), "Claude Code in this repo", SkillScope::Game));
+    }
+    let mut found: Vec<Found> = Vec::new();
+    for (place, tool, scope) in places {
+        // A folder linked to one Hangar reads, as `~/.claude/skills` to `~/.agents/skills` can be.
+        let ours = dir(folder, scope).and_then(|ours| fs::canonicalize(ours).ok());
+        if ours.is_some() && fs::canonicalize(&place).ok() == ours {
+            continue;
+        }
+        for skill in load_dir(&place, scope) {
+            let taken = |s: &Skill| s.scope == scope && (s.name == skill.name || s.file == skill.file);
+            if have.iter().any(taken) || found.iter().any(|f| taken(&f.skill)) {
+                continue;
+            }
+            found.push(Found { dir: place.join(&skill.file), tool, skill });
+        }
+    }
+    found
+}
+
+/// Copies a found skill's folder, with everything in it, in beside its scope's skills, and
+/// returns the skill as it now is there. A folder name its scope has gets a number.
+pub fn copy_in(folder: Option<&Path>, found: &Found) -> io::Result<Skill> {
+    let dir = dir(folder, found.skill.scope).ok_or_else(|| io::Error::other("the game has no folder"))?;
+    fs::create_dir_all(&dir)?;
+    let base = &found.skill.file;
+    let mut file = base.clone();
+    for n in 2.. {
+        if !dir.join(&file).exists() {
+            break;
+        }
+        file = format!("{base}-{n}");
+    }
+    copy_dir(&found.dir, &dir.join(&file))?;
+    Ok(Skill { file, ..found.skill.clone() })
+}
+
+fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        match entry.path().is_dir() {
+            true => copy_dir(&entry.path(), &target)?,
+            false => fs::copy(entry.path(), target).map(drop)?,
+        }
+    }
+    Ok(())
+}
+
+/// A folder name from a skill name, as agents want it: up to 64 lowercase letters, digits and
+/// dashes, "skill" when nothing is left.
 fn slug(name: &str) -> String {
     let mut slug = String::new();
     for c in name.chars() {
-        if c.is_alphanumeric() {
-            slug.extend(c.to_lowercase());
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
         } else if !slug.is_empty() && !slug.ends_with('-') {
             slug.push('-');
         }
     }
+    slug.truncate(64);
     let slug = slug.trim_end_matches('-');
     if slug.is_empty() { "skill".into() } else { slug.into() }
 }
@@ -239,13 +464,14 @@ impl Remote {
     }
 
     /// A new skill from this file, linked to it.
-    pub fn to_skill(&self) -> Skill {
+    pub fn to_skill(&self, scope: SkillScope) -> Skill {
         Skill {
-            file: String::new(),
+            scope,
             name: self.name.clone(),
             summary: self.summary.clone(),
             body: self.body.clone(),
             source: Some(Source { url: self.url.clone(), hash: self.hash() }),
+            ..Skill::default()
         }
     }
 
@@ -415,30 +641,31 @@ mod tests {
     use super::*;
 
     fn skill(name: &str) -> Skill {
-        Skill {
-            file: String::new(),
-            name: name.into(),
-            summary: "What it covers".into(),
-            body: "Use tabs.\n".into(),
-            source: None,
-        }
+        Skill { name: name.into(), summary: "What it covers".into(), body: "Use tabs.\n".into(), ..Skill::default() }
     }
 
     #[test]
     fn files_parse_and_write_back() {
-        let ui = skill("UI");
+        let ui = skill("ui");
         let text = format(&ui);
-        assert_eq!(text, "---\nname: UI\nsummary: What it covers\n---\n\nUse tabs.\n");
+        assert_eq!(text, "---\nname: ui\ndescription: What it covers\n---\n\nUse tabs.\n");
         assert_eq!(parse("", &text), ui);
-        // A role line from older versions still loads, as a plain skill, and the next save drops it.
-        let old = parse("", "---\nname: UI\nsummary: What it covers\nrole: UI\n---\n\nUse tabs.\n");
-        assert_eq!((&old, format(&old)), (&ui, text));
+        // Front matter Hangar doesn't edit is written back as it was.
+        let tools = "---\nname: ui\nlicense: MIT\nallowed-tools:\n- Read\ndescription: What it covers\nmetadata:\n  \
+                     version: 2\n---\n\nUse tabs.\n";
+        let kept = parse("ui", tools);
+        assert_eq!(kept.kept.top, "license: MIT\nallowed-tools:\n- Read\n");
+        assert_eq!(parse("ui", &format(&kept)), kept);
+        // A summary YAML would misread is quoted.
+        let colon = Skill { summary: "Data: \"sessions\"".into(), ..skill("data") };
+        assert!(format(&colon).contains("description: \"Data: \\\"sessions\\\"\"\n"));
+        assert_eq!(parse("data", &format(&colon)), Skill { file: "data".into(), ..colon });
 
-        let crlf = "---\r\nname: \"House style\"\r\nsummary: Naming\r\n---\r\n\r\nBody\r\n";
+        let crlf = "---\r\nname: \"house-style\"\r\ndescription: Naming\r\n---\r\n\r\nBody\r\n";
         let parsed = parse("house-style", crlf);
         assert_eq!(
             (parsed.name.as_str(), parsed.summary.as_str(), parsed.body.as_str()),
-            ("House style", "Naming", "Body\r\n")
+            ("house-style", "Naming", "Body\r\n")
         );
         let plain = parse("notes", "Just markdown\n---\n");
         assert_eq!((plain.name.as_str(), plain.body.as_str()), ("notes", "Just markdown\n---\n"));
@@ -450,7 +677,7 @@ mod tests {
         let url = "https://github.com/acme/skills/blob/main/pdf/SKILL.md";
         linked.source = Some(Source { url: url.into(), hash: "0123456789abcdef".into() });
         let text = format(&linked);
-        assert!(text.contains(&format!("source: {url}\nsource_hash: 0123456789abcdef\n")));
+        assert!(text.contains(&format!("metadata:\n  hangar-source: {url}\n  hangar-source-hash: 0123456789abcdef\n")));
         assert_eq!(parse("", &text), linked);
 
         // A SKILL.md's description is its summary, even folded over lines; unknown keys are skipped.
@@ -463,7 +690,7 @@ mod tests {
         // Without a name, a SKILL.md is named after its folder, any other file after itself.
         assert_eq!(Remote::read(url, "# PDF\n").name, "pdf");
         assert_eq!(Remote::read("https://github.com/a/b/blob/main/house-style.md", "x").name, "house-style");
-        let imported = remote.to_skill();
+        let imported = remote.to_skill(SkillScope::Game);
         assert_eq!(imported.source.as_ref().map(|s| s.hash.clone()), Some(remote.hash()));
         assert_eq!(parse("pdf", &format(&imported)), Skill { file: "pdf".into(), ..imported });
     }
@@ -511,7 +738,7 @@ mod tests {
     #[test]
     fn updates_tell_remote_changes_from_local_edits() {
         let remote = Remote { url: "u".into(), name: "PDF".into(), summary: "Forms".into(), body: "v1\n".into() };
-        let mut local = remote.to_skill();
+        let mut local = remote.to_skill(SkillScope::Game);
         let v1 = remote.hash();
         let v2 = content_hash("Forms", "v2\n");
         assert_eq!(update(&local, &v1), Some(Update::Current), "unchanged");
@@ -550,24 +777,81 @@ mod tests {
     }
 
     #[test]
-    fn saving_names_the_file_after_the_skill() {
+    fn saving_names_the_folder_after_the_skill() {
         let folder = tempfile::tempdir().unwrap();
-        let folder = folder.path();
+        let (dir, folder) = (folder.path(), Some(folder.path()));
         let mut first = skill("Roblox brain!");
         save(folder, &mut first).unwrap();
-        assert_eq!(first.file, "roblox-brain");
+        assert_eq!((first.file.as_str(), first.name.as_str()), ("roblox-brain", "roblox-brain"));
         let mut second = skill("Roblox Brain");
         save(folder, &mut second).unwrap();
-        assert_eq!(second.file, "roblox-brain-2", "another skill's file is never overwritten");
+        assert_eq!(second.file, "roblox-brain-2", "another skill's folder is never overwritten");
 
+        // A rename moves the folder with what else is in it.
+        let extra = game_dir(dir).join("roblox-brain-2").join("forms.md");
+        fs::write(&extra, "x").unwrap();
         second.name = "Data".into();
         save(folder, &mut second).unwrap();
         assert_eq!(second.file, "data");
+        assert!(game_dir(dir).join("data").join("forms.md").exists());
         backup(folder, &second).unwrap();
-        let loaded = load(folder);
-        assert_eq!(loaded, vec![second.clone(), first.clone()], "the rename moved the file, and a backup is no skill");
+        let loaded = load_game(dir);
+        assert_eq!(loaded, vec![second.clone(), first.clone()], "a backup is no skill");
 
         delete(folder, &second).unwrap();
-        assert_eq!(load(folder), vec![first]);
+        assert_eq!(load_game(dir), vec![first]);
+    }
+
+    #[test]
+    fn skills_from_older_versions_move_to_agents_skills() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let old = folder.join(".hangar").join("skills");
+        fs::create_dir_all(&old).unwrap();
+        let url = "https://github.com/acme/skills/blob/main/ui.md";
+        fs::write(
+            old.join("ui.md"),
+            format!("---\nname: UI\nsummary: Menus\nsource: {url}\nsource_hash: abc\n---\n\nUse tabs.\n"),
+        )
+        .unwrap();
+        // A different skill already has the name.
+        let mut taken = Skill { scope: SkillScope::Game, ..skill("ui") };
+        save(Some(folder), &mut taken).unwrap();
+
+        let loaded = load_game(folder);
+        let moved = loaded.iter().find(|s| s.file == "ui-2").expect("moved beside the other");
+        assert_eq!((moved.summary.as_str(), moved.body.as_str()), ("Menus", "Use tabs.\n"));
+        assert_eq!(moved.source, Some(Source { url: url.into(), hash: "abc".into() }));
+        assert!(!folder.join(".hangar").exists(), "the old folder goes once empty");
+        assert_eq!(load_game(folder).len(), 2, "moved once");
+    }
+    #[test]
+    fn skills_other_tools_keep_are_found_and_copied_in() {
+        let root = tempfile::tempdir().unwrap();
+        let (home, game) = (root.path().join("home"), root.path().join("game"));
+        let write = |dir: PathBuf, text: &str| {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(FILE), text).unwrap();
+        };
+        write(home.join(".claude/skills/pdf"), "---\nname: pdf\ndescription: Forms\n---\n\nRead PDFs.\n");
+        fs::write(home.join(".claude/skills/pdf/forms.md"), "x").unwrap();
+        write(home.join(".codex/skills/pdf"), "---\nname: pdf\n---\n\nThe same name.\n");
+        write(home.join(".codex/skills/.system"), "hidden");
+        write(game.join(".claude/skills/ui"), "---\nname: ui\n---\n\nMenus.\n");
+
+        let found = find_in(Some(&home), Some(&game), &[]);
+        let names: Vec<_> = found.iter().map(|f| (f.tool, f.skill.name.as_str(), f.skill.scope)).collect();
+        assert_eq!(
+            names,
+            [("Claude Code", "pdf", SkillScope::Global), ("Claude Code in this repo", "ui", SkillScope::Game)],
+            "one pdf, the first found, and no hidden folder"
+        );
+        let have = [Skill { scope: SkillScope::Global, ..skill("pdf") }];
+        assert_eq!(find_in(Some(&home), Some(&game), &have).len(), 1, "a name Hangar has is not offered");
+
+        let copied = copy_in(Some(&game), &found[1]).unwrap();
+        assert_eq!(load_game(&game), vec![copied]);
+        let copied = copy_in(Some(&game), &found[1]).unwrap();
+        assert_eq!(copied.file, "ui-2", "never over another skill");
     }
 }
