@@ -259,10 +259,11 @@ impl Tint {
         Tint { hue, bright }
     }
 
-    /// The palette over this backdrop, and the veil laid over the backdrop itself. The veil keeps
-    /// sidebar text at WCAG AA (faint labels at 3:1) on the backdrop's brightest part; panels sit
-    /// over it, translucent enough to show the backdrop faintly, opaque enough that muted text
-    /// reads at AA.
+    /// The palette over this backdrop, and the veil laid over the backdrop itself. The veil darkens
+    /// the backdrop under the sidebar and title bar; the page is a light layer over it and cards a
+    /// second one, so the page reads lighter than the frame around it and cards stand out on it.
+    /// The veil is dark enough that muted text on a card reads at AA over the backdrop's brightest
+    /// part.
     pub fn palette(self) -> (Palette, u32) {
         let hue = self.hue;
         let text = blend(0xededed, hue, 0.06);
@@ -270,24 +271,23 @@ impl Tint {
         let muted = blend(0xbababa, hue, 0.1);
         let faint = blend(0xa0a0a0, hue, 0.12);
         let veil = blend(0x000000, hue, 0.1);
-        let veil_alpha = cover(veil, self.bright, nav, 4.5).max(cover(veil, self.bright, faint, 3.)).max(0.12);
-        let veiled = blend(self.bright, veil, veil_alpha);
-        let panel = blend(0x000000, hue, 0.12);
-        // Cards add a light layer on the panel, so muted text gets a margin.
-        let panel_alpha = cover(panel, veiled, muted, 5.).clamp(0.8, 0.96);
+        let on_card = |t: f32| blend(blend(blend(self.bright, veil, t), 0xffffff, PAGE), 0xffffff, CARD);
+        let veil_alpha = cover(veil, self.bright, faint, 3.)
+            .max((0..=100).map(|step| step as f32 / 100.).find(|&t| contrast(muted, on_card(t)) >= 4.8).unwrap_or(1.))
+            .max(0.6);
         let white = |opacity| alpha(0xffffff, opacity);
         let palette = Palette {
             // Ink: the switch knob, text on the primary pill, the check in a checkbox.
             frame: blend(0x000000, hue, 0.07),
-            panel: alpha(panel, panel_alpha),
-            card: white(0.045),
+            panel: white(PAGE),
+            card: white(CARD),
             // Dialogs and menus stay nearly opaque, so the picture never muddies a form.
-            pop: alpha(blend(0x000000, hue, 0.16), panel_alpha.max(0.985)),
+            pop: alpha(blend(0x000000, hue, 0.16), 0.985),
             input: white(0.1),
-            nav_on: white(0.12),
-            divider: white(0.07),
-            border: white(0.1),
-            border_2: white(0.16),
+            nav_on: white(0.1),
+            divider: white(0.08),
+            border: white(0.12),
+            border_2: white(0.18),
             edge: white(0.22),
             rim: 0xffffff24,
             focus: blend(hue, 0xffffff, 0.45),
@@ -303,6 +303,10 @@ impl Tint {
         (palette, alpha(veil, veil_alpha))
     }
 }
+
+/// How much lighter than the frame a backdrop theme's page is, and a card on it: white layers.
+const PAGE: f32 = 0.06;
+const CARD: f32 = 0.06;
 
 thread_local! {
     static CURRENT: Cell<&'static Palette> = const { Cell::new(&OBSIDIAN) };
@@ -430,6 +434,7 @@ mod tests {
             let frame = blend(bright, veil & 0xffffff, opacity(veil));
             assert!(contrast(p.nav, frame) >= 4.5, "nav on {bright:06x}");
             let panel = blend(frame, p.panel & 0xffffff, opacity(p.panel));
+            assert!(luminance(panel) > luminance(frame), "the page is lighter than the frame");
             let card = blend(panel, 0xffffff, opacity(p.card));
             assert!(contrast(p.muted, card) >= 4.5, "muted on a card over {bright:06x}");
         }
