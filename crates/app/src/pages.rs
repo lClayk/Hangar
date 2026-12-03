@@ -1357,13 +1357,6 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                         })),
                 )
                 .into_any_element(),
-                setting(
-                    "Demo data",
-                    Some("Replaces every game, key and agent with the demo."),
-                    button("reset-demo", "Reset demo data", Tone::Danger, None)
-                        .on_click(cx.listener(|this, _, window, cx| this.confirm(Confirm::ResetDemo, window, cx))),
-                )
-                .into_any_element(),
             ]));
         }
     }

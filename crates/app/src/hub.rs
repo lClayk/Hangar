@@ -539,7 +539,6 @@ impl Hub {
                 return (self.changed)();
             }
             Command::Notice { message } => return self.notice(message.clone()),
-            Command::ResetDemo => return self.reset(now),
             Command::InstallBridge => return self.install_bridge(),
             Command::InstallRojoPlugin { replace } => return self.install_rojo_plugin(*replace),
             Command::Settings(settings) => return self.set_settings(settings.clone()),
@@ -940,28 +939,6 @@ impl Hub {
         if let Err(error) = result {
             self.notice(error);
         }
-    }
-
-    /// About's Reset demo data: every key's secret goes, every session ends, and the demo returns.
-    fn reset(&self, now: SystemTime) {
-        let close = {
-            let mut state = self.lock();
-            self.set_notice(None);
-            for key in &state.account.keys {
-                if let Err(error) = secrets::delete(&key.id) {
-                    self.set_notice(format!("Could not remove a key from Credential Manager: {error}"));
-                }
-            }
-            match self.store.reset(now) {
-                Ok(account) => state.account = account,
-                Err(error) => self.set_notice(format!("Could not reset the demo data: {error}")),
-            }
-            state.approvals.clear();
-            end_sessions(&mut state, |_| true)
-        };
-        self.notifier.notify();
-        self.close_lanes(close);
-        (self.changed)();
     }
 
     /// Removes the lanes no live session uses any more, off this thread: closes their Studios and

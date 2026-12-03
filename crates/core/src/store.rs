@@ -134,17 +134,6 @@ impl Store {
         Ok(account)
     }
 
-    /// Throws away everything saved and seeds the demo again. Key secrets are the caller's to
-    /// delete first: they live in Credential Manager, not here.
-    pub fn reset(&self, now: SystemTime) -> io::Result<Account> {
-        match fs::remove_file(self.account_path()) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        remove_dir(&self.sessions())?;
-        self.seed(now)
-    }
-
     /// Writes account.json.
     pub fn save(&self, account: &Account) -> io::Result<()> {
         write_whole(&self.account_path(), &serde_json::to_vec_pretty(account)?)

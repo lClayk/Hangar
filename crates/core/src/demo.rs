@@ -1,6 +1,6 @@
-//! A made-up account, seeded on the first launch (see `Store::seed`) and by About's Reset demo
-//! data. Its games' folders sit in the data folder's `demo`, so their skills are real files and each
-//! place has a small real Rojo project (`write_projects`) that syncs as it is.
+//! A made-up account, seeded on the first launch (see `Store::seed`). Its games' folders sit in
+//! the data folder's `demo`, so their skills are real files and each place has a small real Rojo
+//! project (`write_projects`) that syncs as it is.
 
 use std::io;
 use std::path::Path;

@@ -186,7 +186,6 @@ pub enum Confirm {
     DeleteSkill(usize),
     ReplaceRojoManager,
     RemovePicture(usize),
-    ResetDemo,
 }
 
 pub struct Palette {
@@ -868,14 +867,6 @@ impl Hangar {
             }
             Confirm::ReplaceRojoManager => self.install_rojo_plugin(true, cx),
             Confirm::RemovePicture(index) => self.remove_picture(index, cx),
-            Confirm::ResetDemo => {
-                // The host throws everything away and sends the demo back.
-                self.run(Command::ResetDemo);
-                self.skill_write = None;
-                self.current = 0;
-                self.back = Page::Overview;
-                self.motion.clear();
-            }
             _ => {}
         }
     }
@@ -1496,11 +1487,6 @@ impl Hangar {
                 "Remove picture",
                 "Hangar deletes its copy. The file you added it from stays where it is.".into(),
                 "Remove",
-            ),
-            Confirm::ResetDemo => (
-                "Reset demo data",
-                "Every game, key and agent leaves Hangar, keys leave Credential Manager, and the demo comes back. Settings stay.".into(),
-                "Reset",
             ),
         }
     }
