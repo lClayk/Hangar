@@ -63,6 +63,7 @@ These connections go directly from your computer to the service named. We do not
 - **Tools.** When you choose to install Rojo or a project's tools, the app opens a console that runs Rokit and Wally, and downloads Rokit's install script from GitHub when Rokit is missing. They transmit your IP address to the servers they download from, such as GitHub.
 - **Type checks.** When a coding agent runs a type check, the app downloads Roblox's API definitions for luau-lsp from GitHub, at most once a week. This transmits your IP address to GitHub.
 - **Skills from GitHub.** When you import a skill from GitHub or the app checks a linked skill for updates (at most once an hour per skill), it contacts GitHub. For private repositories it uses your GitHub CLI sign-in, whose token stays on your computer and is sent only to GitHub.
+- **Names from Roblox.** When you add or re-check a key, the app asks Roblox's public games, users and groups APIs for the names of the experiences, user or group the key belongs to. This sends those IDs and your IP address to Roblox, but never the key.
 - **Roblox Open Cloud.** When you or a coding agent you connected starts an Open Cloud action, the app sends the request with your API key directly to Roblox. Roblox processes it under its own privacy policy.
 - **Coding agents.** Hangar sends nothing to AI providers. Coding agents you connect, such as Claude Code or Codex, run under your own accounts with those providers, and what they send is governed by the providers' terms.
 

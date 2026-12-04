@@ -69,7 +69,7 @@ Playtests in a hidden Studio never grab your cursor. Keep your cursor in Setting
 
 ## Keys and rules
 
-Paste an Open Cloud key and Hangar reads its name, owner, expiry, scopes and the experiences it reaches. Secrets are stored in Windows Credential Manager or the macOS Keychain. Agents never see them.
+Paste an Open Cloud key and Hangar reads its expiry, scopes and the experiences it reaches, and names its owner (@user or group) and those experiences. Secrets are stored in Windows Credential Manager or the macOS Keychain. Agents never see them. When a key reaches experiences that aren't a game yet, Keys offers to add them.
 
 Each game sets a rule per action (read or write DataStores, publish, run Luau, upload assets, edit products), separately for live and test:
 
@@ -78,6 +78,18 @@ Each game sets a rule per action (read or write DataStores, publish, run Luau, u
 - **Deny**: refused.
 
 Agents act on the test experience unless they name live.
+
+When several keys reach an experience, Hangar picks, per action, a key with that action's scope there, preferring the one that expires last. Rules shows that key under each rule, "+N" for other keys (hover to compare them), and "No key" in orange when nothing can do an action you allow. Agents are told the same gaps.
+
+## Workspaces
+
+With many games, Settings > Appearance > Switch between > Workspaces groups them. The switcher then picks a workspace, or All games, instead of one game:
+
+- Overview, Inbox and Activity cover every game in it, each row named by its game. Approvals from all of them land in one Inbox.
+- The sidebar lists its agents and its games, busiest first. A dot shows a game with an agent running (yellow) or waiting on you (orange).
+- Clicking a game opens its pages (Game, Places, Rules, Skills). Its Game page holds the setup checklist and its Workspace field.
+
+New workspace and Edit workspace in the switcher pick the games; a game's Workspace field does the same one game at a time. Games stays the default: one game at a time.
 
 ## Studio tools
 
