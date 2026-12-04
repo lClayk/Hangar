@@ -39,7 +39,7 @@ pub fn themes(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
     out
 }
 
-/// The solid themes' Dark/Light switch: a moon and a sun, the picked one raised.
+/// The solid themes' Dark/Light/System switch: a moon, a sun and a monitor, the picked one raised.
 fn mode_switch(view: &Hangar, cx: &mut Context<Hangar>) -> impl IntoElement {
     const KEY: &str = "color-mode";
     let on = ColorMode::ALL.iter().position(|&mode| mode == view.settings.mode);
@@ -47,6 +47,7 @@ fn mode_switch(view: &Hangar, cx: &mut Context<Hangar>) -> impl IntoElement {
         let glyph = match mode {
             ColorMode::Dark => "moon",
             ColorMode::Light => "sun",
+            ColorMode::System => "monitor",
         };
         let color = if on == Some(index) { c().title } else { c().muted };
         segment(eid(KEY, index), "", on == Some(index))
@@ -83,7 +84,7 @@ fn tile(view: &Hangar, theme: Theme, cx: &mut Context<Hangar>) -> AnyElement {
     let preview = match look(theme) {
         // A solid theme's own panel, dark or light as picked; over a backdrop, a dark translucent one.
         Look::Solid(modes) => {
-            let p = modes[view.settings.mode as usize];
+            let p = modes[shade(view.settings.mode, cx)];
             preview(div().size_full().bg(rgb(p.frame))).child(mini_window(rgb(p.panel), rgb(p.border_2), p.title))
         }
         Look::Gradient(stops) => preview(backdrop::gradient(stops).absolute().inset_0()).child(over_backdrop()),

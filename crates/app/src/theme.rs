@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use gpui_kit::component::input::CursorBlink;
 use gpui_kit::component::{Theme as ComponentTheme, ThemeMode};
-use gpui_kit::{App, Hsla, Pixels, Rgba, px, rgba};
+use gpui_kit::{App, Hsla, Pixels, Rgba, WindowAppearance, px, rgba};
 use hangar_core::{ColorMode, Settings, Theme};
 
 use crate::backdrop::{self, Backdrop, Picture};
@@ -341,7 +341,7 @@ pub static ESPRESSO_LIGHT: Palette = Palette {
 /// What a theme draws behind the window.
 #[derive(Clone, Copy)]
 pub enum Look {
-    /// Dark and light, indexed by `ColorMode`.
+    /// Dark and light, indexed by `shade`.
     Solid([&'static Palette; 2]),
     /// Five colors, top to bottom.
     Gradient([u32; 5]),
@@ -349,6 +349,19 @@ pub enum Look {
     Halftone(&'static str),
     /// The user's picture, `Settings::background`.
     Custom,
+}
+
+/// Which of a solid theme's palettes `mode` draws now: 0 dark, 1 light. System follows the
+/// system's light or dark setting.
+pub fn shade(mode: ColorMode, cx: &App) -> usize {
+    let light = match mode {
+        ColorMode::Dark => false,
+        ColorMode::Light => true,
+        ColorMode::System => {
+            matches!(cx.window_appearance(), WindowAppearance::Light | WindowAppearance::VibrantLight)
+        }
+    };
+    light as usize
 }
 
 pub fn look(theme: Theme) -> Look {
@@ -582,7 +595,7 @@ pub fn picture(settings: &Settings) -> Option<Picture> {
 pub fn apply(settings: &Settings, picture: Option<Picture>, cx: &mut App) {
     let theme = settings.theme;
     let (p, shown) = match look(theme) {
-        Look::Solid(modes) => (modes[settings.mode as usize], None),
+        Look::Solid(modes) => (modes[shade(settings.mode, cx)], None),
         Look::Gradient(stops) => {
             let (p, veil) = derive(theme, &backdrop::gradient_colors(stops));
             (p, Some((Backdrop::Gradient(stops), veil)))
@@ -598,7 +611,7 @@ pub fn apply(settings: &Settings, picture: Option<Picture>, cx: &mut App) {
     let backdrop = shown.is_some();
     backdrop::show(shown);
     CURRENT.set(p);
-    let light = matches!(look(theme), Look::Solid(_)) && settings.mode == ColorMode::Light;
+    let light = matches!(look(theme), Look::Solid(_)) && shade(settings.mode, cx) == 1;
     ComponentTheme::change(if light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
     let component = ComponentTheme::global_mut(cx);
     component.font_family = FONT.into();

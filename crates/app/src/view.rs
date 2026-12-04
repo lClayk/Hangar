@@ -9,8 +9,8 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Account, Action, AgentId, BridgeStatus, Command, Decision, Env, Key, LaneStudio, Level, OpenStudio, Rule, Settings,
-    Snapshot, Status, Studio, SyncState, Workspace, WorkspaceId, after_removal,
+    Account, Action, AgentId, BridgeStatus, ColorMode, Command, Decision, Env, Key, LaneStudio, Level, OpenStudio,
+    Rule, Settings, Snapshot, Status, Studio, SyncState, Workspace, WorkspaceId, after_removal,
 };
 
 use crate::forms::{Field, GameFields, Overlay, SkillEditor};
@@ -216,6 +216,8 @@ pub struct Hangar {
     pub setup: Option<crate::setup::Setup>,
     /// Skills reload when the window comes back to the front, and save when it leaves.
     _activation: Subscription,
+    /// A System color mode redraws when the system switches between light and dark.
+    _appearance: Subscription,
 }
 
 /// Where writing the open skill's file stands, shown in its top bar.
@@ -267,6 +269,12 @@ impl Hangar {
                 this.flush_skill();
             }
         });
+        let appearance = cx.observe_window_appearance(window, |this, _, cx| {
+            if this.settings.mode == ColorMode::System {
+                this.apply_theme(cx);
+                cx.notify();
+            }
+        });
         theme::apply(&settings, theme::picture(&settings), cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -300,6 +308,7 @@ impl Hangar {
             skill_write: None,
             setup: (!settings.welcomed).then(Default::default),
             _activation: activation,
+            _appearance: appearance,
             collapsed: Vec::new(),
             motion: Motion::default(),
             flipped: None,

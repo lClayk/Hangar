@@ -115,8 +115,9 @@ choice!(
 );
 
 choice!(
-    /// Light or dark, for the solid themes. Gradients and pictures always draw dark.
-    ColorMode { Dark => "Dark", Light => "Light" }
+    /// Light or dark, for the solid themes, or whichever the system uses. Gradients and pictures
+    /// always draw dark.
+    ColorMode { Dark => "Dark", Light => "Light", System => "System" }
 );
 
 choice!(

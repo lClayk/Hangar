@@ -74,6 +74,7 @@ icons![
     "update",
     "sun",
     "moon",
+    "monitor",
 ];
 
 /// Hangar's icons first, then the component library's own (window controls).
