@@ -25,7 +25,7 @@ use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
     EventKind, Finish, IdleClose, Keep, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds, RojoAction,
     RojoDone, RojoPlugin, RojoPluginState, Settings, SkillScope, Snapshot, Store, Studio, SyncMode, SyncStatus,
-    Unanswered, Workspace, WorkspaceId, pick_key, pick_key_for, skills,
+    Unanswered, Workspace, WorkspaceId, discover, pick_key, pick_key_for, skills,
 };
 use hangar_places::{Engine, Event as EngineEvent, StudioState, TargetId, install, lanes};
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,9 @@ pub struct Hub {
     /// Tells the host the state changed; it sends the window a snapshot.
     changed: Box<dyn Fn() + Send + Sync>,
     me: Weak<Hub>,
+    /// Held while a project an agent started in is added as a game, so two agents starting there
+    /// at once add it once.
+    adopting: Mutex<()>,
 }
 
 struct State {
@@ -202,6 +205,7 @@ impl Hub {
                 sources: crate::sources::Sources::default(),
                 changed: Box::new(changed),
                 me: me.clone(),
+                adopting: Mutex::new(()),
             }
         })
     }
@@ -1128,6 +1132,42 @@ impl Hub {
 
     // ------------------------------------------------------------- sessions
 
+    /// Adds the Roblox project an agent started in as a new game, so its tools work without setup:
+    /// the git repo holding `cwd` (its main working tree, from a linked worktree), or else `cwd`,
+    /// with a place for each project file New game would find there. Does nothing for a folder
+    /// without one.
+    fn adopt(&self, cwd: &Path) {
+        let _one = self.adopting.lock().unwrap_or_else(PoisonError::into_inner);
+        if game_for(&self.lock().account, cwd).is_some() {
+            return;
+        }
+        let root = match worktree(cwd) {
+            Some((_, main)) => main,
+            None => cwd.ancestors().find(|d| d.join(".git").exists()).unwrap_or(cwd).to_path_buf(),
+        };
+        let folders = discover::place_folders(&root);
+        if folders.is_empty() {
+            return;
+        }
+        let named = |folder: &Path, found: Option<String>| {
+            found.or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default()
+        };
+        let name = named(&root, discover::project(&root, None).name);
+        let folder = Some(root.clone());
+        self.command(Command::SaveWorkspace { workspace: None, name, live: None, test: None, folder });
+        let (workspace, new_places) = {
+            let state = self.lock();
+            let Some(game) = state.account.workspaces.last() else { return };
+            (game.id, state.settings.new_places)
+        };
+        for folder in folders {
+            let found = discover::project(&folder, Some(&root));
+            let name = named(&folder, found.name);
+            let mode = found.mode.map(|(mode, _)| mode);
+            self.command(new_places.add(workspace, name, PlaceIds::default(), folder, mode));
+        }
+    }
+
     /// The live session, or why it cannot call. A session this host never saw (it restarted) gets
     /// `UNKNOWN_SESSION`, so HangarMCP registers again; an ended one stays refused.
     fn session(state: &State, session: SessionId) -> Result<&Session, ControlError> {
@@ -1347,6 +1387,9 @@ impl Hub {
 
 impl Handler for Hub {
     fn register(&self, call: Register) -> Result<Registered, ControlError> {
+        if game_for(&self.lock().account, &call.cwd).is_none() {
+            self.adopt(&call.cwd);
+        }
         let (session, registered) = {
             let mut state = self.lock();
             let Some((index, copy)) = game_for(&state.account, &call.cwd) else {
@@ -2267,7 +2310,10 @@ fn unlinked(account: &Account, cwd: &Path) -> String {
     } else {
         text.push_str(" Ask");
     }
-    text.push_str(" the user to set this game's folder on its Game page in Hangar, then try again.");
+    text.push_str(
+        " the user to set this game's folder on its Game page in Hangar, then try again. A folder with a Rojo \
+         project file becomes a game on its own.",
+    );
     text
 }
 
@@ -2571,6 +2617,32 @@ mod tests {
         assert_eq!((worktree.workspace.as_str(), copy(&worktree)), ("MyGame", normalize(&tree)));
         let lobby = worktree.places.iter().find(|p| p.name == "Lobby").unwrap();
         assert!(lobby.folder.starts_with(normalize(&tree)), "{}", lobby.folder.display());
+    }
+
+    #[test]
+    fn an_agent_in_a_roblox_project_hangar_lacks_adds_it_as_a_game() {
+        let (dir, hub) = hub();
+        let repo = dir.path().join("NewGame");
+        for place in ["Lobby", "Arena"] {
+            let folder = repo.join("places").join(place);
+            std::fs::create_dir_all(&folder).unwrap();
+            let project = format!(r#"{{"name":"{place}","tree":{{"$className":"DataModel"}}}}"#);
+            std::fs::write(folder.join("default.project.json"), project).unwrap();
+        }
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let games = hub.lock().account.workspaces.len();
+        let first = register(&hub, &repo.join("places").join("Lobby")).unwrap();
+        assert_eq!(first.workspace, "NewGame", "the whole repo, named by its folder");
+        let mut names: Vec<&str> = first.places.iter().map(|p| p.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Arena", "Lobby"]);
+        // Another agent there joins the same game.
+        assert_eq!(register(&hub, &repo).unwrap().workspace, "NewGame");
+        assert_eq!(hub.lock().account.workspaces.len(), games + 1);
+        // A folder without a project file is no game.
+        std::fs::create_dir_all(dir.path().join("Notes")).unwrap();
+        assert_eq!(register(&hub, &dir.path().join("Notes")).unwrap_err().status, 404);
+        assert_eq!(hub.lock().account.workspaces.len(), games + 1);
     }
 
     /// The entry the session records into now, as (id, title, phase).
