@@ -86,7 +86,8 @@ When several keys reach an experience, Hangar picks, per action, a key with that
 The title bar's switcher picks a workspace, a group of games, or All games:
 
 - Overview, Inbox and Activity cover every game in it, each row named by its game. Approvals from all of them land in one Inbox.
-- The sidebar lists its agents and its games, busiest first. A dot shows a game with an agent running (yellow) or waiting on you (orange).
+- Places lists every game's places, so you can start and stop their syncs from one page.
+- The sidebar lists its agents and its games. Drag a game to reorder them. A dot shows a game with an agent running (yellow) or waiting on you (orange).
 - Clicking a game opens its pages (Game, Places, Rules, Skills). Its Game page holds the setup checklist and its Workspace field.
 
 New workspace and Edit workspace in the switcher pick the games; a game's Workspace field does the same one game at a time. To pick one game at a time instead, set Settings > Appearance > Switch between to Games.
