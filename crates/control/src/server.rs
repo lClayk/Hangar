@@ -266,6 +266,14 @@ mod tests {
             other => panic!("{other:?}"),
         }
         server.close();
+
+        // A control file left by a host that crashed: nothing listens on its port. Windows takes
+        // 2 s to refuse a connection there; the client gives up sooner.
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        std::fs::write(&path, json!({"port": port, "token": "stale"}).to_string()).unwrap();
+        let started = Instant::now();
+        assert!(matches!(client.call(None, &register()), Err(ClientError::NotRunning)));
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
     }
 
     #[test]
