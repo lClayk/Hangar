@@ -199,9 +199,10 @@ impl Hub {
         })
     }
 
-    /// The saved account, or an empty one on the first launch. Agents left working by a host that
-    /// stopped have no session any more, so they end as disconnected.
-    pub fn load(store: &Store) -> std::io::Result<Account> {
+    /// The saved account, or an empty one on the first launch (with where an unreadable
+    /// account.json went, `Store::load_or_new`). Agents left working by a host that stopped have no
+    /// session any more, so they end as disconnected.
+    pub fn load(store: &Store) -> std::io::Result<(Account, Option<hangar_core::SetAside>)> {
         let now = SystemTime::now();
         let Some(mut account) = store.load().unwrap_or(None) else { return store.load_or_new(now) };
         for workspace in &mut account.workspaces {
@@ -210,7 +211,7 @@ impl Hub {
                 store.save_agent(workspace.id, agent)?;
             }
         }
-        Ok(account)
+        Ok((account, None))
     }
 
     pub fn engine(&self) -> &Arc<Engine> {
@@ -2728,7 +2729,7 @@ mod tests {
         let old = register(&hub, &game).unwrap().session;
         drop(hub);
         let store = Store::new(dir.path().join("data"));
-        let account = Hub::load(&store).unwrap();
+        let (account, _) = Hub::load(&store).unwrap();
         let restarted = Hub::new(store, account, Settings::default(), dir.path().join("engine"), || {});
         assert_eq!(restarted.places(old, ListPlaces).unwrap_err().status, ControlError::UNKNOWN_SESSION);
         let new = register(&restarted, &game).unwrap().session;

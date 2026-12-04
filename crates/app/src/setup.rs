@@ -1,6 +1,6 @@
 //! The setup a first launch opens with: look, agents and Studio, the first game, and what Hangar
-//! may send. It shows until finished once (`Settings::welcomed`); Settings > About runs it again.
-//! Skip jumps to the privacy step, never past it.
+//! may send and whether it starts with Windows. It shows until finished once
+//! (`Settings::welcomed`); Settings > About runs it again. Skip jumps to the last step, never past it.
 //!
 //! Its motion plays once and ends: the gate's door rolls up on the first step, each step's parts
 //! rise in one after the other, and finishing lifts the whole screen like a hangar door. Windows'
@@ -62,11 +62,13 @@ pub struct Setup {
     back: bool,
     /// Finished: the screen is lifting off the app, which already takes input.
     pub leaving: bool,
+    /// Start with Windows, as the first setup's last step shows it: applied only when it finishes.
+    start: bool,
 }
 
 impl Default for Setup {
     fn default() -> Setup {
-        Setup { step: Step::Welcome, seq: 0, back: false, leaving: false }
+        Setup { step: Step::Welcome, seq: 0, back: false, leaving: false, start: true }
     }
 }
 
@@ -112,8 +114,18 @@ impl Hangar {
         true
     }
 
-    /// Ends the setup with the privacy switches as they stand, or all of them on.
+    /// Ends the setup with the privacy switches as they stand, or all of them on. The first one
+    /// also applies its Start with Windows choice, unless run from inside the ZIP.
     fn setup_finish(&mut self, share_all: bool, cx: &mut Context<Self>) {
+        let start = self.setup.as_ref().map(|setup| setup.start);
+        if let Some(start) = start.filter(|_| !self.settings.welcomed && self.startup.is_some())
+            && (!start || crate::connect::extracted())
+        {
+            if let Err(error) = crate::startup::set(start) {
+                self.toast(format!("Could not change Start with Windows: {error}"), cx);
+            }
+            self.startup = crate::startup::enabled();
+        }
         self.update_settings(
             |s| {
                 if share_all {
@@ -231,11 +243,7 @@ fn step(view: &Hangar, setup: &Setup, cx: &mut Context<Hangar>) -> AnyElement {
         Step::Connect => (
             "Connect your tools",
             "Agents reach Hangar over MCP, and Hangar reaches Studio through its plugin.",
-            vec![
-                pages::connect(view, cx).into_any_element(),
-                pages::bridge(view, cx).into_any_element(),
-                card([pages::startup_row(view, cx).into_any_element()]).into_any_element(),
-            ],
+            vec![pages::connect(view, cx).into_any_element(), pages::bridge(view, cx).into_any_element()],
         ),
         Step::Game => ("Add your game", "An agent's work lands in the game whose folder it runs in.", games(view, cx)),
         Step::Privacy => (
@@ -244,7 +252,10 @@ fn step(view: &Hangar, setup: &Setup, cx: &mut Context<Hangar>) -> AnyElement {
                 false => "Nothing is sent until you finish. Settings > Privacy changes it any time.",
                 true => "Settings > Privacy changes it any time.",
             },
-            vec![card(pages::sharing(view, cx)).into_any_element()],
+            vec![
+                card(pages::sharing(view, cx)).into_any_element(),
+                card([startup(view, setup, cx)]).into_any_element(),
+            ],
         ),
     };
     let head = div().mb(px(4.)).child(h1(title)).child(muted(line).mt(px(4.)));
@@ -271,6 +282,27 @@ fn welcome(setup: &Setup, cx: &mut Context<Hangar>) -> AnyElement {
         .child(rise(setup, 7, muted("Your coding agents, Roblox games and Studio in one place.").mt(px(6.))))
         .child(rise(setup, 9, div().mt(px(24.)).flex().gap(px(8.)).child(skip).child(next)))
         .into_any_element()
+}
+
+/// Start with Windows. The first setup only records the choice, so nothing is registered before
+/// it finishes; a setup run again, or an isolated profile, shows Settings' own row.
+fn startup(view: &Hangar, setup: &Setup, cx: &mut Context<Hangar>) -> AnyElement {
+    if view.settings.welcomed || view.startup.is_none() {
+        return pages::startup_row(view, cx).into_any_element();
+    }
+    let (id, on) = ("setup-start-with-windows", setup.start);
+    let control = div()
+        .id(id)
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.flipped = Some(id.into());
+            if let Some(setup) = &mut this.setup {
+                setup.start = !on;
+            }
+            cx.notify();
+        }))
+        .child(switch(on, (view.flipped.as_deref() == Some(id)).then(|| eid("switch-slide", on as usize))));
+    setting("Start with Windows", Some(pages::STARTUP_HINT), control).into_any_element()
 }
 
 /// The user's games, and a way to add one.

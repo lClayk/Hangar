@@ -30,6 +30,8 @@ pub struct Updates {
 }
 
 const POPOVER_WIDTH: f32 = 400.;
+/// Shown after the version in Settings > About while Hangar is in beta. Empty once it is not.
+const STAGE: &str = "beta";
 
 impl Hangar {
     pub fn toggle_updates(&mut self, cx: &mut Context<Self>) {
@@ -269,7 +271,7 @@ pub fn settings_rows(view: &Hangar, cx: &mut Context<Hangar>) -> [AnyElement; 3]
     };
     let ready = !state.offers.is_empty() && matches!(state.phase, Phase::Idle | Phase::Failed(_));
     let version = setting(
-        format!("Version {}", env!("CARGO_PKG_VERSION")),
+        format!("Version {} {STAGE}", env!("CARGO_PKG_VERSION")).trim_end().to_string(),
         Some(&status),
         div().flex().gap(px(8.)).child(check).when(ready, |d| {
             d.child(

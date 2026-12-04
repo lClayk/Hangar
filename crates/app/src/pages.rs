@@ -1262,13 +1262,16 @@ fn editor_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     )
 }
 
+/// What Start with Windows (Open at login on macOS) does, under its switch here and in the setup.
+pub const STARTUP_HINT: &str = match cfg!(windows) {
+    true => "Hangar starts in the tray when you sign in, so agents can always reach it.",
+    false => "Hangar starts in the menu bar when you sign in, so agents can always reach it.",
+};
+
 /// "Start with Windows" ("Open at login" on macOS): a switch over the sign-in entry (`startup.rs`),
 /// or a plain note in an isolated profile, which cannot start at sign-in.
 pub fn startup_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
-    let hint = Some(match cfg!(windows) {
-        true => "Hangar starts in the tray when you sign in, so agents can always reach it.",
-        false => "Hangar starts in the menu bar when you sign in, so agents can always reach it.",
-    });
+    let hint = Some(STARTUP_HINT);
     let Some(on) = view.startup else {
         return setting(crate::startup::LABEL, hint, status_line(None, "Unavailable in isolated profiles"));
     };

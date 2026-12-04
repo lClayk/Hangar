@@ -101,16 +101,15 @@ impl Store {
     }
 
     /// The saved account; on the first launch an empty one, saved, or with `HANGAR_DEMO` set the
-    /// demo. An unreadable account.json is moved aside to `account.json.bad` first, never
-    /// overwritten.
-    pub fn load_or_new(&self, now: SystemTime) -> io::Result<Account> {
+    /// demo. An unreadable account.json is moved aside first, never overwritten: the second value
+    /// is where it went and why, for the host to log and show.
+    pub fn load_or_new(&self, now: SystemTime) -> io::Result<(Account, Option<SetAside>)> {
         match self.load() {
-            Ok(Some(account)) => Ok(account),
-            Ok(None) => self.first(now),
+            Ok(Some(account)) => Ok((account, None)),
+            Ok(None) => Ok((self.first(now)?, None)),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                eprintln!("account.json is unreadable, moved aside: {error}");
-                fs::rename(self.account_path(), self.dir.join("account.json.bad"))?;
-                self.first(now)
+                let path = set_aside(&self.account_path(), now)?;
+                Ok((self.first(now)?, Some(SetAside { path, error: error.to_string() })))
             }
             Err(error) => Err(error),
         }
@@ -214,6 +213,31 @@ fn read_session(path: &Path) -> Option<Saved> {
     Some(Saved::Agent(workspace, Box::new(agent)))
 }
 
+/// A data file that could not be read, moved aside instead of being overwritten.
+#[derive(Debug)]
+pub struct SetAside {
+    /// Where it is now.
+    pub path: PathBuf,
+    /// Why it could not be read.
+    pub error: String,
+}
+
+/// Renames `name.json` to `name.<unix secs>.bad.json` beside it, so a later bad file never
+/// replaces an earlier one. Answers the new path.
+pub(crate) fn set_aside(path: &Path, now: SystemTime) -> io::Result<PathBuf> {
+    let secs = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut bad = path.with_file_name(format!("{stem}.{secs}.bad.json"));
+    // Two in the same second: add a count.
+    let mut count = 1;
+    while bad.exists() {
+        count += 1;
+        bad = path.with_file_name(format!("{stem}.{secs}-{count}.bad.json"));
+    }
+    fs::rename(path, &bad)?;
+    Ok(bad)
+}
+
 /// Replaces `path` with `bytes` through a temp file, so a crash never leaves half a file.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -243,7 +267,7 @@ mod tests {
     fn the_account_round_trips() {
         let data = tempfile::tempdir().unwrap();
         let store = Store::new(data.path().into());
-        assert!(store.load_or_new(SystemTime::now()).unwrap().workspaces.is_empty(), "a new install has no games");
+        assert!(store.load_or_new(SystemTime::now()).unwrap().0.workspaces.is_empty(), "a new install has no games");
 
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let mut account = store.seed(now).unwrap();

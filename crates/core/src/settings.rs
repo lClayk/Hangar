@@ -4,9 +4,11 @@
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::command::Command;
+use crate::store::{SetAside, set_aside};
 use crate::{PlaceIds, SyncMode, WorkspaceId};
 
 /// A setting with a few named options, shown as a segmented control.
@@ -203,11 +205,11 @@ impl Default for Notify {
     }
 }
 
-/// Fields missing from the file, or a file that can't be read, fall back to the defaults.
+/// Fields missing from the file, or one this version can't read (a removed theme), fall back to
+/// their defaults, and the others survive (`Settings::read`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    #[serde(deserialize_with = "theme")]
     pub theme: Theme,
     /// Whether a solid theme draws light or dark.
     pub mode: ColorMode,
@@ -247,20 +249,44 @@ pub struct Settings {
     pub guidance: crate::guidance::Guidance,
 }
 
-/// A theme this version doesn't have (a removed picture) reads as the default, so the other
-/// settings survive it.
-fn theme<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Theme, D::Error> {
-    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).unwrap_or_default())
-}
-
 impl Settings {
     pub fn load() -> Settings {
         file().and_then(|path| fs::read(path).ok()).and_then(|bytes| Settings::read(&bytes)).unwrap_or_default()
     }
 
-    /// Settings from before several pictures could be saved list none, only the one shown.
+    /// `load` for the host's start: a file that is not settings at all (not a JSON object) is
+    /// moved aside first, so the next save cannot overwrite the user's choices in it. The second
+    /// value is where it went, for the log and a notice.
+    pub fn load_or_set_aside(now: std::time::SystemTime) -> (Settings, Option<SetAside>) {
+        let Some(path) = file() else { return (Settings::default(), None) };
+        let Ok(bytes) = fs::read(&path) else { return (Settings::default(), None) };
+        if let Some(settings) = Settings::read(&bytes) {
+            return (settings, None);
+        }
+        let error =
+            serde_json::from_slice::<Map<String, Value>>(&bytes).err().map_or_else(String::new, |e| e.to_string());
+        let set = set_aside(&path, now).ok().map(|path| SetAside { path, error });
+        (Settings::default(), set)
+    }
+
+    /// Reads the file field by field: a field this version can't read keeps its default instead
+    /// of losing the whole file. None when it is not a JSON object. Settings from before several
+    /// pictures could be saved list none, only the one shown.
     fn read(bytes: &[u8]) -> Option<Settings> {
-        let mut settings: Settings = serde_json::from_slice(bytes).ok()?;
+        let fields: Map<String, Value> = serde_json::from_slice(bytes).ok()?;
+        let mut settings = match serde_json::from_value(Value::Object(fields.clone())) {
+            Ok(settings) => settings,
+            Err(_) => {
+                let mut kept = Map::new();
+                for (name, value) in fields {
+                    kept.insert(name.clone(), value);
+                    if serde_json::from_value::<Settings>(Value::Object(kept.clone())).is_err() {
+                        kept.remove(&name);
+                    }
+                }
+                serde_json::from_value::<Settings>(Value::Object(kept)).ok()?
+            }
+        };
         if let Some(shown) = &settings.background
             && !settings.pictures.contains(shown)
         {
@@ -315,17 +341,38 @@ mod tests {
 
     /// Falling back to every default would also undo the user's privacy choices and lose their picture.
     #[test]
-    fn older_settings_keep_everything_but_a_removed_theme() {
+    fn a_field_that_cannot_be_read_keeps_only_itself_default() {
         let settings = Settings::read(
-            br#"{"theme": "colosseum", "background": "background.jpg", "welcomed": true, "count_installs": true}"#,
+            br#"{"theme": "colosseum", "background": "background.jpg", "welcomed": true, "count_installs": true,
+                "idle_close": 5, "usage_data": true}"#,
         )
         .unwrap();
-        assert!(settings.theme == Theme::Obsidian && settings.welcomed && settings.count_installs);
+        assert!(
+            settings.theme == Theme::Obsidian && settings.welcomed && settings.count_installs && settings.usage_data
+        );
+        assert_eq!(settings.idle_close, IdleClose::default(), "a value of the wrong type");
         assert_eq!(settings.pictures, ["background.jpg"]);
         assert_eq!(settings.expiry_warning, ExpiryWarning::TwoWeeks, "the default, though listed second");
+        assert!(Settings::read(b"{\"welcomed\": tru").is_none(), "not JSON: the host moves it aside");
         assert_eq!(settings.switcher, Switcher::Workspaces, "the default, though listed second");
         let single = Settings::read(br#"{"switcher": "games"}"#).unwrap();
         assert_eq!(single.switcher, Switcher::Games);
+    }
+
+    #[test]
+    fn a_bad_file_moves_aside_under_a_new_name_each_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let path = dir.path().join("settings.json");
+        let mut moved = Vec::new();
+        for _ in 0..2 {
+            fs::write(&path, "{").unwrap();
+            moved.push(set_aside(&path, now).unwrap());
+        }
+        assert!(!path.exists());
+        assert_eq!(moved[0].file_name().unwrap(), "settings.1800000000.bad.json");
+        assert_ne!(moved[0], moved[1], "a second bad file keeps the first");
+        assert!(moved.iter().all(|path| path.is_file()));
     }
 
     #[test]

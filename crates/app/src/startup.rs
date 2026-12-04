@@ -1,6 +1,7 @@
 //! Starting at sign-in, straight to the tray with `--background`: on Windows a `Hangar` value in
 //! HKCU's Run key starting this Hangar.exe, on macOS a LaunchAgent in ~/Library/LaunchAgents
-//! (startup_macos.rs). That entry is the state; nothing is saved besides it.
+//! (startup_macos.rs). That entry is the state; nothing is saved besides it. The user turns it on:
+//! in the setup's last step (applied when it finishes) or Settings.
 //!
 //! `HANGAR_RUN_KEY` names another key under HKCU to test with on Windows. An isolated profile
 //! (`HANGAR_DATA_DIR`) without it has no entry at all: it would start the default profile, and a
@@ -25,37 +26,38 @@ pub fn enabled() -> Option<bool> {
     Some(platform::read(&target).is_some_and(|stored| same(&stored, &platform::command(&exe))))
 }
 
-/// Turns starting at sign-in on (for this Hangar) or off.
+/// Turns starting at sign-in on (for this Hangar) or off. Never on for an exe run from inside the
+/// ZIP, which lives in a temp folder.
 pub fn set(on: bool) -> io::Result<()> {
     let target = platform::target()
         .ok_or_else(|| io::Error::other("an isolated profile (HANGAR_DATA_DIR) cannot start at sign-in"))?;
+    if on && !crate::connect::extracted() {
+        return Err(io::Error::other(crate::connect::EXTRACT));
+    }
     match on {
         true => platform::write(&target, Some(&platform::command(&std::env::current_exe()?))),
         false => platform::write(&target, None),
     }
 }
 
-/// At the host's start: points an entry that starts another Hangar (this one moved) at this one,
-/// and turns starting at sign-in on for a brand-new data folder. Existing users who never had the
-/// entry stay unregistered. Answers what it did, for the log.
-pub fn on_start(first_run: bool) -> Option<&'static str> {
+/// At the host's start: points an entry that starts another Hangar (this one moved) at this one.
+/// It never adds a missing one. Answers what it did, for the log.
+pub fn on_start() -> Option<&'static str> {
     let (target, exe) = (platform::target()?, std::env::current_exe().ok()?);
     let ours = platform::command(&exe);
-    let what = fix(platform::read(&target).as_deref(), &ours, first_run)?;
+    let what = fix(platform::read(&target).as_deref(), &ours)?;
     match platform::write(&target, Some(&ours)) {
         Ok(()) => Some(what),
         Err(_) => Some("could not write the sign-in start"),
     }
 }
 
-/// What a host start does to the entry it found: re-point one that starts another exe, or add one
-/// on the first run. None leaves it as it is.
-fn fix(stored: Option<&OsStr>, ours: &OsStr, first_run: bool) -> Option<&'static str> {
+/// What a host start does to the entry it found: re-point one that starts another exe. None
+/// leaves it as it is.
+fn fix(stored: Option<&OsStr>, ours: &OsStr) -> Option<&'static str> {
     match stored {
-        Some(stored) if same(stored, ours) => None,
-        Some(_) => Some("pointed the sign-in start at this Hangar"),
-        None if first_run => Some("turned the sign-in start on for a new data folder"),
-        None => None,
+        Some(stored) if !same(stored, ours) => Some("pointed the sign-in start at this Hangar"),
+        _ => None,
     }
 }
 
@@ -195,14 +197,13 @@ mod tests {
     use std::ffi::OsString;
 
     #[test]
-    fn a_start_repoints_a_moved_exe_and_registers_only_a_new_data_folder() {
+    fn a_start_repoints_a_moved_exe_and_never_registers_one() {
         let ours = OsString::from(r#""C:\Apps\Hangar\Hangar.exe" --background"#);
         let moved = OsString::from(r#""D:\Old\Hangar\Hangar.exe" --background"#);
         let shouted = OsString::from(r#""C:\APPS\Hangar\Hangar.exe" --background"#);
-        assert_eq!(fix(Some(&ours), &ours, true), None);
-        assert_eq!(fix(Some(&shouted), &ours, false), None, "paths ignore case");
-        assert!(fix(Some(&moved), &ours, false).is_some(), "a moved exe is followed");
-        assert!(fix(None, &ours, true).is_some(), "a new data folder starts at sign-in");
-        assert_eq!(fix(None, &ours, false), None, "an existing user who turned it off stays off");
+        assert_eq!(fix(Some(&ours), &ours), None);
+        assert_eq!(fix(Some(&shouted), &ours), None, "paths ignore case");
+        assert!(fix(Some(&moved), &ours).is_some(), "a moved exe is followed");
+        assert_eq!(fix(None, &ours), None, "only the setup or Settings turns it on");
     }
 }
