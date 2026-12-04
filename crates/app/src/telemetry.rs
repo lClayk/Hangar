@@ -100,7 +100,7 @@ impl From<Page> for Screen {
             Page::Overview => Screen::Overview,
             Page::Inbox => Screen::Inbox,
             Page::Activity => Screen::Activity,
-            Page::Places => Screen::Places,
+            Page::Places | Page::AllPlaces => Screen::Places,
             Page::Rules => Screen::Rules,
             Page::Skills => Screen::Skills,
             Page::GlobalSkills => Screen::GlobalSkills,

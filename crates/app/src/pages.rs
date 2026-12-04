@@ -40,6 +40,7 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
         Page::Inbox => overview::inbox(view, now, cx),
         Page::Activity => overview::activity(view, now, cx),
         Page::Places => crate::places::render(view, cx),
+        Page::AllPlaces => crate::places::render_all(view, cx),
         Page::Keys => keys(view, now, cx),
         Page::Rules => rules(view, now, cx),
         Page::Skill(index) if index < view.workspace().skills.len() => skill(view, index, cx),
