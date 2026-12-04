@@ -178,6 +178,10 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
                 "Infinite yield possible on ReplicatedStorage:WaitForChild(\"Remotes\")",
             ),
             line(mins(now, 2), Level::Info, "Purchase granted: StarterPack"),
+            line(mins(now, 2), Level::Error, "ServerScriptService.Shop:48: attempt to index nil with 'Price'"),
+            line(mins(now, 1), Level::Output, "Player2 joined"),
+            line(mins(now, 1), Level::Warning, "Shop: product 7 has no icon"),
+            line(mins(now, 1), Level::Info, "Purchase granted: CoinBundle"),
         ],
     };
 
