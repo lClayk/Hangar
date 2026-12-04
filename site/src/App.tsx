@@ -271,7 +271,7 @@ function Sync() {
   );
 }
 
-// Real hangar-sync commands from the README, for the standalone CLI.
+// Real hangar-sync commands from docs/guide.md, for the standalone CLI.
 function Terminal() {
   const lines: [string, string][] = [
     ["hangar-sync plugin install", "once, then restart Studio"],
