@@ -8,12 +8,12 @@
 //! non-blocking reads (`status`, `output`) under the hub lock. Anything that can emit an event or
 //! block (adding targets, serving, Studio) runs with the hub lock released.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use hangar_cloud::{ApiKey, Reach, secrets};
+use hangar_cloud::{ApiKey, Owner, Reach, key_owner, secrets};
 use hangar_control::{
     Action, ActionReply, ActionRequest, ApprovalId, AssetType, ClientInfo, CloudCall, ControlError, EndSession,
     GetSkill, Handler, HostKind, Lane, LaneCall, ListPlaces, ListSkills, LuauContext, LuauResult, Notifier, OpenPlace,
@@ -35,6 +35,8 @@ use crate::telemetry::{Client, Usage, track};
 
 /// Output lines kept per agent for the window's Output panel.
 const OUTPUT_KEPT: usize = 500;
+/// The most experiences a key check names, a few requests to Roblox's games API.
+const MAX_NAMED: usize = 200;
 /// The first bridge version that runs multiplayer playtests.
 const MULTIPLAYER_BRIDGE: u32 = 3;
 /// What an agent or the window hears when a Studio cannot reach Hangar for want of the bridge.
@@ -135,6 +137,11 @@ pub struct KeyCheck {
     pub reach: Option<Vec<u64>>,
     pub scopes: Vec<hangar_core::Scope>,
     pub expired: bool,
+    /// Whose key it is, named: "@user" or the group's name, or the ID when Roblox would not name
+    /// it. None when Roblox said neither.
+    pub owner: Option<String>,
+    /// The names of the experiences it reaches that Roblox named.
+    pub experience_names: BTreeMap<u64, String>,
 }
 
 /// An approval waiting on the user, for the tray and notifications.
@@ -479,22 +486,46 @@ impl Hub {
         )
     }
 
+    /// Introspects the key, then names its experiences and owner from Roblox's public APIs. Only a
+    /// failed introspection fails it; a name Roblox does not give falls back to the ID.
     fn introspect(&self, secret: &ApiKey) -> Result<KeyCheck, String> {
         let info = self.cloud.introspect(secret).map_err(|error| error.to_string())?;
+        let reach = match info.reach() {
+            Reach::All => None,
+            Reach::Universes(universes) => Some(universes.into_iter().collect::<Vec<_>>()),
+        };
+        let experiences = reach
+            .as_deref()
+            .filter(|ids| !ids.is_empty())
+            .and_then(|ids| self.cloud.experiences(&ids[..ids.len().min(MAX_NAMED)]).ok())
+            .unwrap_or_default();
+        let owner = key_owner(&info, &experiences).map(|owner| match owner {
+            Owner::User(id) => {
+                self.cloud.user_name(id).map_or_else(|_| format!("User {id}"), |name| format!("@{name}"))
+            }
+            Owner::Group(id) => experiences
+                .values()
+                .find_map(|e| e.creator.clone().filter(|(o, _)| *o == owner).and_then(|(_, name)| name))
+                .or_else(|| self.cloud.group_name(id).ok())
+                .unwrap_or_else(|| format!("Group {id}")),
+        });
         Ok(KeyCheck {
             name: info.name.clone(),
             user: info.authorized_user_id,
             expires: info.expires_at(),
-            reach: match info.reach() {
-                Reach::All => None,
-                Reach::Universes(universes) => Some(universes.into_iter().collect()),
-            },
+            reach,
             scopes: info
                 .scopes
                 .iter()
-                .map(|s| hangar_core::Scope { name: s.name.clone(), operations: s.operations.clone() })
+                .map(|s| hangar_core::Scope {
+                    name: s.name.clone(),
+                    operations: s.operations.clone(),
+                    universes: s.universes(),
+                })
                 .collect(),
             expired: info.expired,
+            owner,
+            experience_names: experiences.into_iter().map(|(id, e)| (id, e.name)).collect(),
         })
     }
 
@@ -1325,6 +1356,7 @@ impl Handler for Hub {
                     env,
                     rules: Action::ALL.iter().map(|&action| (action, game.rules.get(env, action))).collect(),
                     key: pick_key(&state.account.keys, experience.universe_id, now).is_some(),
+                    missing: game.gaps(&state.account.keys, env, now),
                 })
             });
             let sides = sides.collect();

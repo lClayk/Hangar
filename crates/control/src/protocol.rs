@@ -105,6 +105,10 @@ pub struct Side {
     /// Whether a key reaches it; without one every cloud call there fails.
     #[serde(default)]
     pub key: bool,
+    /// Actions its rules let agents try that no key reaching it has the scope for
+    /// (`Workspace::gaps`), in `Action::ALL` order.
+    #[serde(default)]
+    pub missing: Vec<Action>,
 }
 
 /// The kinds of host that answer the control API.

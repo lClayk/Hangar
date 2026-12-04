@@ -6,8 +6,8 @@ use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Action, Choice, Editor, Env, Key, RojoPluginState, Rule, Settings, Skill, SkillScope, ago, pick_key, pick_key_for,
-    skills,
+    Action, Choice, Command, Coverage, Editor, Env, Key, RojoPluginState, Rule, Settings, Skill, SkillScope, ago,
+    coverage, pick_key, skills,
 };
 
 use crate::agent::prop_row;
@@ -225,9 +225,10 @@ fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
     )
 }
 
-/// A key's row: its name and what it can do, what it reaches (this game first), when it was last
-/// used and when it expires, then Rotate (once it expires soon), Re-check, Edit and Remove.
-/// Right-click opens the same actions as a menu.
+/// A key's row: its name, owner and what it can do, what it reaches (this game first), when it was
+/// last used and when it expires, then Rotate (once it expires soon), Re-check, Edit and Remove.
+/// Experiences it reaches that are no game yet each get an add link. Right-click opens the same
+/// actions as a menu.
 fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
     let days = key.days_left(now);
     let expired = key.expired(now);
@@ -315,8 +316,62 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
             }),
         )
         .child(line)
-        .child(div().pl(px(24.)).child(capabilities(index, key)))
+        .child(
+            div()
+                .pl(px(24.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(time(key.owner.clone()))
+                .child(capabilities(index, key)),
+        )
+        .children(unclaimed(view, index, key, cx))
         .into_any_element()
+}
+
+/// How many experiences that are no game yet a key row offers to add.
+const UNCLAIMED_SHOWN: usize = 4;
+
+/// The experiences `key` reaches that are none of the account's games, each a link that adds a
+/// game with it as the live experience. None when there are none.
+fn unclaimed(view: &Hangar, index: usize, key: &Key, cx: &mut Context<Hangar>) -> Option<Div> {
+    let ids: Vec<u64> = key.unclaimed(&view.account).collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let links = ids.iter().take(UNCLAIMED_SHOWN).enumerate().map(|(n, &universe)| {
+        let name = key.experience_names.get(&universe).cloned().unwrap_or_else(|| format!("Experience {universe}"));
+        link(eid("add-unclaimed", index * 100 + n), format!("+ {name}"))
+            .text_size(TEXT_SM)
+            .tip(tip(format!("Add a game with universe {universe} as its live experience")))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.run(Command::SaveWorkspace {
+                    workspace: None,
+                    name: name.clone(),
+                    live: Some(universe),
+                    test: None,
+                    folder: None,
+                });
+                this.toast(format!("Added {name} as a game"), cx);
+            }))
+    });
+    let more = ids.len().saturating_sub(UNCLAIMED_SHOWN);
+    Some(
+        div()
+            .pl(px(24.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(10.))
+            .child(time(format!("Reaches {} not in Hangar", plural(ids.len(), "experience"))))
+            .children(links)
+            .when(more > 0, |d| d.child(time(format!("{more} more")))),
+    )
+}
+
+/// "1 experience", "3 experiences".
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 { format!("1 {noun}") } else { format!("{count} {noun}s") }
 }
 
 /// The experiences a key reaches, by game, this game's first and brighter: "MyGame live, Obby live".
@@ -359,11 +414,11 @@ fn capabilities(index: usize, key: &Key) -> AnyElement {
         .into_any_element()
 }
 
-/// Width of a rule cell: the Allow, Ask, Deny track with room for the scope dot.
+/// Width of a rule cell: the Allow, Ask, Deny track and the key under it.
 const RULE_CELL: f32 = 200.;
 
 /// The game's rules: what agents may do to its live and test experience. An Allow on live shows
-/// in orange; an orange dot marks a cell whose key lacks the scope for its action.
+/// in orange. Under each rule is the key Hangar uses for it (`rule_key`).
 fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
     let header = card_row()
@@ -374,18 +429,33 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
         .text_color(rgb(c().faint))
         .child(div().flex_1().child("Action"))
         .children(Env::ALL.map(|env| {
-            let universe = workspace.experience(env).map_or("Not set".to_string(), |e| e.universe_id.to_string());
+            // The experience's name from Roblox when a key check gave one, else its universe ID.
+            let universe = workspace.experience(env).map(|e| {
+                let named = view.account.keys.iter().find_map(|k| k.experience_names.get(&e.universe_id));
+                match named {
+                    Some(name) => div().child(name.clone()),
+                    None => mono(e.universe_id.to_string()),
+                }
+            });
+            let universe = universe.unwrap_or_else(|| mono("Not set"));
             div()
                 .w(px(RULE_CELL))
                 .flex()
                 .flex_col()
                 .items_center()
                 .child(div().text_color(rgb(c().muted)).child(env.label()))
-                .child(mono(universe).text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(rgb(c().faint)))
+                .child(
+                    universe
+                        .max_w(px(RULE_CELL - 16.))
+                        .truncate()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(rgb(c().faint)),
+                )
         }));
     let mut rows = vec![header.into_any_element()];
     for (action_index, action) in Action::ALL.into_iter().enumerate() {
-        let mut row = card_row().py(px(6.)).min_h(px(44.)).child(row_title(action.label()).flex_1());
+        let mut row = card_row().py(px(6.)).min_h(px(56.)).child(row_title(action.label()).flex_1());
         for (env_index, env) in Env::ALL.into_iter().enumerate() {
             let rule_now = workspace.rules.get(env, action);
             let current = Rule::ALL.iter().position(|r| *r == rule_now);
@@ -403,31 +473,13 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
                     }))
             });
             let track = segmented(key.clone(), items, current, view.slid(&key));
-            let lacking = workspace
-                .experience(env)
-                .filter(|_| rule_now != Rule::Deny)
-                .and_then(|e| pick_key_for(&view.account.keys, e.universe_id, action, now))
-                .filter(|key| key.covers(action) == Some(false));
-            let dot = lacking.map(|key| {
-                div()
-                    .id(eid("lacks", action_index * 10 + env_index))
-                    .p(px(3.))
-                    .cursor_pointer()
-                    .tip(tip(format!("{} lacks the scope for {}. Click to open Keys.", key.name, action.label())))
+            let used = workspace.experience(env).map(|e| {
+                let id = eid("rule-key", action_index * 10 + env_index);
+                rule_key(&view.account.keys, e.universe_id, action, rule_now, now, id)
                     .on_click(cx.listener(|this, _, _, cx| this.go(Page::Keys, cx)))
-                    .child(div().size(px(6.)).rounded_full().bg(rgb(c().orange)))
             });
-            row = row.child(
-                div()
-                    .w(px(RULE_CELL))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(2.))
-                    .child(div().w(px(12.)))
-                    .child(track)
-                    .child(div().w(px(12.)).flex().justify_center().children(dot)),
-            );
+            row = row
+                .child(div().w(px(RULE_CELL)).flex().flex_col().items_center().gap(px(3.)).child(track).children(used));
         }
         rows.push(row.into_any_element());
     }
@@ -447,6 +499,49 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
                 })),
         );
     page(top, body("rules").child(column().child(card(rows))))
+}
+
+/// The key Hangar uses for `action` in the universe, under its rule: its name, "+N" when other
+/// keys reach the experience too, and on hover every key that reaches it, with its owner and
+/// whether it can do the action. A gap (no key, or none with the scope) shows in orange unless
+/// the rule denies the action anyway.
+fn rule_key(keys: &[Key], universe: u64, action: Action, rule: Rule, now: SystemTime, id: ElementId) -> Stateful<Div> {
+    let used = coverage(keys, universe, action, now);
+    let reaching: Vec<&Key> = keys.iter().filter(|k| k.universes.contains(&universe)).collect();
+    let others = reaching.len().saturating_sub(usize::from(used.key().is_some()));
+    let label = match used {
+        Coverage::Covered(key) | Coverage::Unknown(key) => match others {
+            0 => key.name.clone(),
+            n => format!("{} +{n}", key.name),
+        },
+        Coverage::Lacking(_) => "No key has the scope".into(),
+        Coverage::NoKey => "No key".into(),
+    };
+    let mut lines = vec![match used {
+        Coverage::Covered(key) => format!("Hangar uses {} for {}.", key.name, action.label()),
+        Coverage::Unknown(key) => format!("Hangar uses {}; its scopes are unknown, so Roblox decides.", key.name),
+        Coverage::Lacking(_) | Coverage::NoKey => format!("No key here can {}.", action.label().to_lowercase()),
+    }];
+    for key in reaching {
+        let can = match key.can(action, universe) {
+            _ if key.expired(now) => "expired",
+            Some(true) => "can",
+            Some(false) => "lacks the scope",
+            None => "scopes unknown",
+        };
+        lines.push(format!("{} ({}): {can}", key.name, key.owner));
+    }
+    let color = if used.gap() && rule != Rule::Deny { c().orange } else { c().faint };
+    div()
+        .id(id)
+        .max_w(px(RULE_CELL - 16.))
+        .truncate()
+        .cursor_pointer()
+        .text_size(px(11.))
+        .text_color(rgb(color))
+        .hover(|s| s.text_color(rgb(c().muted)))
+        .tip(tip(lines.join("\n")))
+        .child(label)
 }
 
 fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {

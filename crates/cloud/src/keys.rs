@@ -114,6 +114,15 @@ impl KeyScope {
         }
         Reach::Universes(universes)
     }
+
+    /// The experiences this scope is limited to: None when it is not limited to some (a wildcard,
+    /// or a scope that is not about experiences, such as `asset`).
+    pub fn universes(&self) -> Option<Vec<u64>> {
+        match self.reach() {
+            Reach::Universes(ids) if !ids.is_empty() => Some(ids.into_iter().collect()),
+            _ => None,
+        }
+    }
 }
 
 impl KeyInfo {

@@ -157,8 +157,8 @@ fn synced<'a>(places: &[PlaceInfo], say: impl Fn(Block) -> &'a str) -> String {
 }
 
 /// The game's experiences and their rules, as the instructions put them: which ones there are, a
-/// line per experience grouping its actions by rule, and, only when the game has both, a nudge to
-/// try things on test first. A game without a test experience gets no advice about one.
+/// line per experience grouping its actions by rule and naming those no key can do there, and,
+/// only when the game has both, a nudge to try things on test first. A game without a test experience gets no advice about one.
 fn sides(sides: &[Side], test_first: &str) -> String {
     let what = |env| match env {
         Env::Test => "test (a copy for trying changes)",
@@ -175,7 +175,18 @@ fn sides(sides: &[Side], test_first: &str) -> String {
     for side in sides {
         let env = side.env.label().to_lowercase();
         match side.key {
-            true => _ = write!(text, "\nOn {env}: {}.", rules(&side.rules)),
+            true => {
+                _ = write!(text, "\nOn {env}: {}.", rules(&side.rules));
+                if !side.missing.is_empty() {
+                    let names: Vec<String> = side.missing.iter().map(|action| tool_name(*action)).collect();
+                    let fail = if names.len() == 1 { "it fails" } else { "they fail" };
+                    _ = write!(
+                        text,
+                        " No key there has the scope for {}, so {fail} until the user adds one in Hangar's Keys.",
+                        and_list(&names)
+                    );
+                }
+            }
             false => {
                 _ = write!(
                     text,
@@ -336,7 +347,8 @@ mod tests {
         assert!(instructions.contains(
             "Game: MyGame.\nPlaces (folder, sync, place IDs):\n- Lobby: places/Lobby, Hangar sync, live 123456\nStart \
              with lane open Lobby.\nExperiences: test (a copy for trying changes), which cloud uses unless you pass env, \
-             and live (what players use).\nOn test: everything is allowed.\nOn live: no key reaches it yet, so cloud \
+             and live (what players use).\nOn test: everything is allowed. No key there has the scope for upload_asset, \
+             so it fails until the user adds one in Hangar's Keys.\nOn live: no key reaches it yet, so cloud \
              fails there until the user adds one in Hangar's Keys.\nTry changes on test first; take them to live once \
              they work there, or when the user asks.\nSkills:"
         ));
