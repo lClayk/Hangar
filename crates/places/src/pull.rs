@@ -94,7 +94,7 @@ pub fn prepare(rojo: PathBuf, project: PathBuf, model: &[u8], entries: &[Capture
 /// built it, so syncback finds no difference there.
 fn assemble(base: &[u8], model: &[u8], entries: &[CaptureEntry]) -> Result<Vec<u8>, String> {
     let read =
-        |bytes: &[u8], what: &str| rbx_binary::from_reader(bytes).map_err(|e| format!("Could not read {what}: {e}"));
+        |bytes: &[u8], what: &str| hangar_sync::read_binary(bytes).map_err(|e| format!("Could not read {what}: {e}"));
     let mut place = read(base, "the project's place")?;
     let mut captured = match model.is_empty() {
         true => WeakDom::new(InstanceBuilder::new("DataModel")),

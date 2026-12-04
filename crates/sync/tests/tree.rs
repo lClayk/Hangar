@@ -211,6 +211,15 @@ fn a_bad_file_keeps_its_last_good_content() {
     let patch = tree.refresh(std::slice::from_ref(&data)).unwrap();
     assert!(patch.updated[0].source.as_deref().unwrap().contains("\"Axe\""));
     assert!(tree.errors().is_empty());
+
+    // A model cut short mid-save, which rbx_binary panics on: its header, then a compressed chunk
+    // that ends after one byte.
+    let model = dir.path().join("src/shared/Map.rbxm");
+    let mut cut = b"<roblox!\x89\xff\r\n\x1a\n\0\0\x01\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0".to_vec();
+    cut.extend(b"INST\x28\0\0\0\x0a\0\0\0\0\0\0\0\x28");
+    std::fs::write(&model, cut).unwrap();
+    assert_eq!(tree.refresh(std::slice::from_ref(&model)), None);
+    assert_eq!(tree.errors()[0].message, "it is damaged or incomplete");
 }
 
 #[test]

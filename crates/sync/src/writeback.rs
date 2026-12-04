@@ -1584,7 +1584,7 @@ fn is_model_file(name: &str) -> bool {
 
 /// A Studio model with exactly one top-level instance.
 fn read_model(bytes: &[u8]) -> Result<WeakDom, String> {
-    let dom = rbx_binary::from_reader(bytes).map_err(|e| format!("Studio's model could not be read: {e}"))?;
+    let dom = crate::dom::read_binary(bytes).map_err(|e| format!("Studio's model could not be read: {e}"))?;
     match dom.root().children().len() {
         1 => Ok(dom),
         n => Err(format!("Studio's model holds {n} instances instead of one")),

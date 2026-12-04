@@ -38,7 +38,7 @@ pub fn import(folder: &Path, name: &str, roots: &[ImportRoot]) -> Result<Importe
     }
     let mut doms = Vec::new();
     for root in roots.iter().filter(|r| !r.children.is_empty()) {
-        let dom = rbx_binary::from_reader(root.children.as_slice())
+        let dom = crate::dom::read_binary(&root.children)
             .map_err(|e| format!("{}: Studio's model could not be read: {e}", root.path.join("/")))?;
         doms.push((root, dom));
     }

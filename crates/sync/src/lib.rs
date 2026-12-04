@@ -47,7 +47,7 @@ use serde_json::{Value, json};
 use snapshot::{Builder, Node};
 use vfs::{Vfs, normalize};
 
-pub use dom::{ID_ATTRIBUTE, source_hash};
+pub use dom::{ID_ATTRIBUTE, read_binary, source_hash};
 pub use import::{ImportRoot, Imported, import};
 pub use journal::JOURNAL_ENTRIES;
 pub use watch::Watcher;
