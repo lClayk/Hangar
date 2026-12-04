@@ -147,8 +147,8 @@ function Shot({ name, bare = false }: { name: keyof typeof shots; bare?: boolean
   const shot = shots[name];
   return (
     <picture className={`block overflow-hidden rounded-[14px] ${bare ? "" : "border border-white/[0.09] bg-black"}`}>
-      <source media="(max-width: 639px)" srcSet={`/shots/${name}-sm.webp`} width={shot.sm.w} height={shot.sm.h} />
-      <img src={`/shots/${name}.webp`} alt={shot.alt} width={shot.w} height={shot.h} loading="lazy" decoding="async" className="block h-auto w-full" />
+      <source media="(max-width: 639px)" srcSet={`${import.meta.env.BASE_URL}shots/${name}-sm.webp`} width={shot.sm.w} height={shot.sm.h} />
+      <img src={`${import.meta.env.BASE_URL}shots/${name}.webp`} alt={shot.alt} width={shot.w} height={shot.h} loading="lazy" decoding="async" className="block h-auto w-full" />
     </picture>
   );
 }
@@ -466,7 +466,7 @@ function Footer() {
       <Container className="flex flex-col gap-4 text-[13.5px] text-faint sm:flex-row sm:items-center sm:gap-8">
         <Logo className="text-[15px]" />
         <span>Open source under GPL-3.0</span>
-        <a href="/privacy/" className="hover:text-text">
+        <a href={`${import.meta.env.BASE_URL}privacy/`} className="hover:text-text">
           Privacy policy
         </a>
         <a href="https://mein.online-impressum.de/clayk/" className="hover:text-text">

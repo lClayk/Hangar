@@ -50,7 +50,7 @@ In Studio, click Hangar in the Plugins tab, then Connect with the same port. Edi
 
 ## Privacy
 
-The full policy is in [PRIVACY.md](../PRIVACY.md) and on the site at `/privacy/`.
+The full policy is in [PRIVACY.md](../PRIVACY.md) and on the site at [clayk.me/hangar/privacy/](https://clayk.me/hangar/privacy/).
 
 Hangar sends nothing until you finish its setup, whose last step shows three switches. Settings > Privacy has the same three:
 

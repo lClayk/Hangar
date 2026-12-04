@@ -14,7 +14,7 @@ const html = marked.parse(policy, { async: false });
 function Privacy() {
   return (
     <main className="mx-auto max-w-[46rem] px-4 py-12 sm:px-6 sm:py-16">
-      <a href="/" className="inline-block" aria-label="Hangar home">
+      <a href={import.meta.env.BASE_URL} className="inline-block" aria-label="Hangar home">
         <Logo className="text-[15px]" />
       </a>
       <article className="policy mt-10" dangerouslySetInnerHTML={{ __html: html }} />

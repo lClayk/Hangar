@@ -3,7 +3,7 @@
 export function Logo({ className = "text-[17px]" }: { className?: string }) {
   return (
     <span className={`inline-flex items-center gap-[0.45em] font-semibold tracking-[-0.02em] text-white ${className}`}>
-      <img src="/favicon.svg" alt="" width={26} height={26} className="size-[1.5em]" />
+      <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" width={26} height={26} className="size-[1.5em]" />
       Hangar
     </span>
   );
