@@ -25,7 +25,7 @@ pub fn themes(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
             row = row.child(tile(view, theme, cx));
         }
         let heading = h2(name).when(index == 0, |d| d.mt_0());
-        // The solid themes come in dark and light; the switch sits right after their heading.
+        // Solid and gradient themes come in dark and light; the switch sits after the first heading.
         let heading = match name {
             "Solid" => heading.flex().items_center().gap(px(12.)).child(mode_switch(view, cx)),
             _ => heading,
@@ -39,7 +39,8 @@ pub fn themes(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
     out
 }
 
-/// The solid themes' Dark/Light/System switch: a moon, a sun and a monitor, the picked one raised.
+/// The Dark/Light/System switch for solid and gradient themes: a moon, a sun and a monitor, the
+/// picked one raised.
 fn mode_switch(view: &Hangar, cx: &mut Context<Hangar>) -> impl IntoElement {
     const KEY: &str = "color-mode";
     let on = ColorMode::ALL.iter().position(|&mode| mode == view.settings.mode);
@@ -87,7 +88,13 @@ fn tile(view: &Hangar, theme: Theme, cx: &mut Context<Hangar>) -> AnyElement {
             let p = modes[shade(view.settings.mode, cx)];
             preview(div().size_full().bg(rgb(p.frame))).child(mini_window(rgb(p.panel), rgb(p.border_2), p.title))
         }
-        Look::Gradient(stops) => preview(backdrop::gradient(stops).absolute().inset_0()).child(over_backdrop()),
+        Look::Gradient(stops) => {
+            let window = match shade(view.settings.mode, cx) {
+                1 => mini_window(rgb(alpha(0xffffff, 0.6)), rgb(alpha(0x000000, 0.12)), 0x121212),
+                _ => over_backdrop(),
+            };
+            preview(backdrop::gradient(stops).absolute().inset_0()).child(window)
+        }
         Look::Halftone(name) => {
             let thumb = backdrop::thumb(backdrop::Thumb::Builtin(name), cx);
             preview(div().absolute().inset_0().children(thumb.map(cover))).child(over_backdrop())

@@ -441,11 +441,13 @@ fn cover(layer: u32, under: u32, text: u32, ratio: f32) -> f32 {
 }
 
 /// The colors a backdrop's palette comes from: its most common vivid hue, at full strength, and
-/// its brightest color, which text over it must still read against.
+/// its brightest and darkest colors, which text over it must still read against (light text over
+/// the brightest in dark mode, dark text over the darkest in light mode).
 #[derive(Clone, Copy, Debug)]
 pub struct Tint {
     pub hue: u32,
     pub bright: u32,
+    pub dark: u32,
 }
 
 impl Tint {
@@ -486,15 +488,19 @@ impl Tint {
         let mut by_light = colors.to_vec();
         by_light.sort_by(|a, b| luminance(*a).total_cmp(&luminance(*b)));
         let bright = by_light.get(by_light.len() * 19 / 20).copied().unwrap_or(0xffffff);
-        Tint { hue, bright }
+        let dark = by_light.get(by_light.len() / 20).copied().unwrap_or(0x000000);
+        Tint { hue, bright, dark }
     }
 
     /// The palette over this backdrop, and the veil laid over the backdrop itself. The veil darkens
     /// the backdrop under the sidebar and title bar; the page is a light layer over it and cards a
     /// second one, so the page reads lighter than the frame around it and cards stand out on it.
     /// The veil is dark enough that muted text on a card reads at AA over the backdrop's brightest
-    /// part.
-    pub fn palette(self) -> (Palette, u32) {
+    /// part. `light` gives the light variant instead (`light_palette`).
+    pub fn palette(self, light: bool) -> (Palette, u32) {
+        if light {
+            return self.light_palette();
+        }
         let hue = self.hue;
         let text = blend(0xededed, hue, 0.06);
         let nav = blend(0xdcdcdc, hue, 0.08);
@@ -532,16 +538,62 @@ impl Tint {
         };
         (palette, alpha(veil, veil_alpha))
     }
+
+    /// The light variant of `palette`: a pale veil over the backdrop and dark text, with the page
+    /// and cards as white layers. The veil is light enough that muted text on a card, and the
+    /// sidebar's text on the frame, read at AA over the backdrop's darkest part.
+    fn light_palette(self) -> (Palette, u32) {
+        let hue = self.hue;
+        let title = blend(0x0f0f0f, hue, 0.08);
+        let text = blend(0x1c1c1c, hue, 0.1);
+        let nav = blend(0x2e2e2e, hue, 0.12);
+        let muted = blend(0x474747, hue, 0.14);
+        let faint = blend(0x545454, hue, 0.16);
+        let veil = blend(0xffffff, hue, 0.1);
+        let on_card = |t: f32| blend(blend(blend(self.dark, veil, t), 0xffffff, LIGHT_PAGE), 0xffffff, LIGHT_CARD);
+        let veil_alpha = cover(veil, self.dark, nav, 4.6)
+            .max(cover(veil, self.dark, faint, 3.))
+            .max((0..=100).map(|step| step as f32 / 100.).find(|&t| contrast(muted, on_card(t)) >= 4.8).unwrap_or(1.))
+            .max(0.6);
+        let white = |opacity| alpha(0xffffff, opacity);
+        let black = |opacity| alpha(0x000000, opacity);
+        let palette = Palette {
+            frame: blend(0xffffff, hue, 0.12),
+            panel: white(LIGHT_PAGE),
+            card: white(LIGHT_CARD),
+            pop: alpha(blend(0xffffff, hue, 0.05), 0.985),
+            input: black(0.06),
+            nav_on: black(0.08),
+            divider: black(0.07),
+            border: black(0.1),
+            border_2: black(0.15),
+            edge: black(0.2),
+            rim: 0xffffff73,
+            focus: blend(hue, 0x000000, 0.35),
+            title,
+            text,
+            nav,
+            muted,
+            faint,
+            scrim: (blend(0x000000, hue, 0.08) << 8) | 0x59,
+            selection: (blend(hue, 0x000000, 0.2) << 8) | 0x40,
+            ..OBSIDIAN_LIGHT
+        };
+        (palette, alpha(veil, veil_alpha))
+    }
 }
 
 /// How much lighter than the frame a backdrop theme's page is, and a card on it: white layers.
 const PAGE: f32 = 0.06;
 const CARD: f32 = 0.06;
+/// The same in a light backdrop theme, where the layers lift the page off the pale veil.
+const LIGHT_PAGE: f32 = 0.3;
+const LIGHT_CARD: f32 = 0.4;
 
 thread_local! {
     static CURRENT: Cell<&'static Palette> = const { Cell::new(&OBSIDIAN) };
-    /// Palettes derived for built-in backdrops, made once each.
-    static DERIVED: RefCell<HashMap<Theme, &'static Palette>> = RefCell::default();
+    /// Palettes derived for built-in backdrops, made once each per dark or light.
+    static DERIVED: RefCell<HashMap<(Theme, bool), &'static Palette>> = RefCell::default();
 }
 
 /// The current palette.
@@ -567,14 +619,14 @@ pub fn load_fonts(cx: &App) {
     }
 }
 
-/// A backdrop's palette, kept for the life of the window: made once per built-in theme, and once
-/// per picture the user picks for Custom.
-fn derive(theme: Theme, colors: &[u32]) -> (&'static Palette, u32) {
-    let (palette, veil) = Tint::of(colors).palette();
+/// A backdrop's palette, dark or `light`, kept for the life of the window: made once per built-in
+/// theme and mode, and once per picture the user picks for Custom.
+fn derive(theme: Theme, colors: &[u32], light: bool) -> (&'static Palette, u32) {
+    let (palette, veil) = Tint::of(colors).palette(light);
     let leak = || -> &'static Palette { Box::leak(Box::new(palette)) };
     let palette = match theme {
         Theme::Custom => leak(),
-        _ => DERIVED.with_borrow_mut(|kept| *kept.entry(theme).or_insert_with(leak)),
+        _ => DERIVED.with_borrow_mut(|kept| *kept.entry((theme, light)).or_insert_with(leak)),
     };
     (palette, veil)
 }
@@ -594,15 +646,17 @@ pub fn picture(settings: &Settings) -> Option<Picture> {
 /// picture it falls back to Obsidian. The caller redraws.
 pub fn apply(settings: &Settings, picture: Option<Picture>, cx: &mut App) {
     let theme = settings.theme;
+    // Solid and gradient themes follow the Dark/Light/System switch; pictures always draw dark.
+    let light = matches!(look(theme), Look::Solid(_) | Look::Gradient(_)) && shade(settings.mode, cx) == 1;
     let (p, shown) = match look(theme) {
-        Look::Solid(modes) => (modes[shade(settings.mode, cx)], None),
+        Look::Solid(modes) => (modes[light as usize], None),
         Look::Gradient(stops) => {
-            let (p, veil) = derive(theme, &backdrop::gradient_colors(stops));
+            let (p, veil) = derive(theme, &backdrop::gradient_colors(stops), light);
             (p, Some((Backdrop::Gradient(stops), veil)))
         }
         Look::Halftone(_) | Look::Custom => match picture {
             Some(picture) => {
-                let (p, veil) = derive(theme, &picture.colors);
+                let (p, veil) = derive(theme, &picture.colors, false);
                 (p, Some((Backdrop::Image(picture.image), veil)))
             }
             None => (&OBSIDIAN, None),
@@ -611,7 +665,6 @@ pub fn apply(settings: &Settings, picture: Option<Picture>, cx: &mut App) {
     let backdrop = shown.is_some();
     backdrop::show(shown);
     CURRENT.set(p);
-    let light = matches!(look(theme), Look::Solid(_)) && shade(settings.mode, cx) == 1;
     ComponentTheme::change(if light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
     let component = ComponentTheme::global_mut(cx);
     component.font_family = FONT.into();
@@ -661,8 +714,8 @@ mod tests {
     #[test]
     fn text_reads_over_bright_backdrops() {
         for bright in [0xffffff, 0xffdab0, 0xcbfaf0, 0xf2e6c8] {
-            let tint = Tint { hue: 0xe07040, bright };
-            let (p, veil) = tint.palette();
+            let tint = Tint { hue: 0xe07040, bright, dark: 0x000000 };
+            let (p, veil) = tint.palette(false);
             let opacity = |color: u32| 1. - (color >> 24) as f32 / 255.;
             let frame = blend(bright, veil & 0xffffff, opacity(veil));
             assert!(contrast(p.nav, frame) >= 4.5, "nav on {bright:06x}");
@@ -670,6 +723,22 @@ mod tests {
             assert!(luminance(panel) > luminance(frame), "the page is lighter than the frame");
             let card = blend(panel, 0xffffff, opacity(p.card));
             assert!(contrast(p.muted, card) >= 4.5, "muted on a card over {bright:06x}");
+        }
+    }
+
+    /// In light mode, dark text keeps WCAG AA over the darkest backdrops: on the veiled frame and on
+    /// a card.
+    #[test]
+    fn light_text_reads_over_dark_backdrops() {
+        for dark in [0x000000, 0x1b0d5a, 0x091131, 0x2a0a12, 0x06121f] {
+            let (p, veil) = Tint { hue: 0x6040e0, bright: 0xffffff, dark }.palette(true);
+            let opacity = |color: u32| 1. - (color >> 24) as f32 / 255.;
+            let frame = blend(dark, veil & 0xffffff, opacity(veil));
+            assert!(contrast(p.nav, frame) >= 4.5, "nav on {dark:06x}");
+            let panel = blend(frame, 0xffffff, opacity(p.panel));
+            let card = blend(panel, 0xffffff, opacity(p.card));
+            assert!(contrast(p.muted, card) >= 4.5, "muted on a card over {dark:06x}");
+            assert!(luminance(card) > luminance(frame), "cards are lighter than the frame");
         }
     }
 
