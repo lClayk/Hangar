@@ -174,7 +174,7 @@
   }
 }
 
-/* The privacy policy page: PRIVACY.md rendered as plain, readable prose. */
+/* The text pages (docs and privacy policy): Markdown rendered as plain, readable prose. */
 .policy {
   font-size: 15px;
   line-height: 1.65;

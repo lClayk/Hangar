@@ -13,6 +13,7 @@ const nav = [
   { href: "#agents", label: "Agents" },
   { href: "#mcp", label: "MCP" },
   { href: "#open-source", label: "Open source" },
+  { href: `${import.meta.env.BASE_URL}docs/`, label: "Docs" },
 ];
 
 export function App() {
@@ -466,6 +467,9 @@ function Footer() {
       <Container className="flex flex-col gap-4 text-[13.5px] text-faint sm:flex-row sm:items-center sm:gap-8">
         <Logo className="text-[15px]" />
         <span>Open source under GPL-3.0</span>
+        <a href={`${import.meta.env.BASE_URL}docs/`} className="hover:text-text">
+          Docs
+        </a>
         <a href={`${import.meta.env.BASE_URL}privacy/`} className="hover:text-text">
           Privacy policy
         </a>
