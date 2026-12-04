@@ -22,7 +22,7 @@ Start with Windows (Open at login on macOS) is only on if you leave it on in set
 
 ## Agents
 
-**Connect.** Settings > Agents adds Hangar to Claude Code or Codex, or copies the command for any other MCP client. Claude Code gets it at user scope, so every Claude Code session, in any folder, carries Hangar's tools. Codex servers are always global. An agent belongs to the game whose folder it works in, or whose repo it is a worktree of, so set each game's folder on its Game page.
+**Connect.** Settings > Agents adds Hangar to Claude Code or Codex, or copies the command for any other MCP client. Claude Code gets it at user scope, so every Claude Code session, in any folder, carries Hangar's tools. Codex servers are always global. An agent belongs to the game whose folder it works in, or whose repo it is a worktree of, so set each game's folder on its Game page. An agent that starts in a Rojo project no game has yet adds it as a new game (its git repo, or else the folder), with the place folders New game would offer.
 
 **Watch.** Each session appears when it connects, named after its tool and folder ("Claude Code in MyGame"). Its page shows:
 
@@ -31,7 +31,9 @@ Start with Windows (Open at login on macOS) is only on if you leave it on in set
 - Studio's Output, DataStore reads and playtests
 - anything waiting on you
 
-Agents may name their work with the `task` tool; nothing requires it. **End session** revokes its tools and closes its Studio. A finished agent's menu has **Settle**, which takes it out of the sidebar and Overview; its events stay in Activity.
+To copy Output, select lines: drag or Shift+click for a range, Ctrl+click to add or remove one. The copy button and Ctrl+C copy the selected lines the Warn or Err filter shows, or every shown line when none is selected.
+
+Agents may name their work with the `task` tool; nothing requires it. **End session** revokes its tools, closes its Studio and tells the agent you ended it. **Settle**, beside End session or Remove on an agent's page or in its menu, takes any agent out of the sidebar and Overview. Settled agents sit folded under **Settled N** at the end of the sidebar's agents, unfolded while one of them is open, and one comes back by itself when it asks for an approval. Their events stay in Activity.
 
 **Guidance.** Agents start knowing the game's places, experiences, keys and rules. Settings > Advanced holds the instructions they get on connect; edit any block, or Reset it.
 
@@ -111,7 +113,7 @@ A change to a synced instance is written to its file. Every tool waits until Stu
 
 ## Studio plugin
 
-Install or update it in Settings > Agents. It does nothing in a Studio Hangar didn't open, apart from a Hangar button in the Plugins tab: click it, then Connect. Lane Studios connect on their own. When a feature needs a newer plugin, Hangar says so.
+Install or update it in Settings > Agents. It does nothing in a Studio Hangar didn't open, apart from a Hangar button in the Plugins tab: click it, then Connect. Lane Studios connect on their own. Hangar carries plugin version 17; when a feature needs a newer plugin than yours, Hangar says so.
 
 ## Skills
 
