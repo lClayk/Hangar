@@ -49,7 +49,7 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
 /// What every game page shows until there is a game.
 fn no_game(cx: &mut Context<Hangar>) -> AnyElement {
     let create = button("first-game", "Create game", Tone::Primary, Some("plus"))
-        .on_click(cx.listener(|this, _, window, cx| this.open_workspace(None, window, cx)));
+        .on_click(cx.listener(|this, _, window, cx| this.open_workspace(window, cx)));
     page(
         top_bar(icon("gamepad", 16., c().muted), "Add your game", None),
         body("no-game").child(column().child(empty(
@@ -807,32 +807,29 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
     let workspace = view.workspace();
     let current = view.current;
     let only = view.account.workspaces.len() == 1;
+    let fields = view.game_fields.as_ref();
     let universe = |env: Env, hint: &'static str| {
-        let control = match workspace.experience(env) {
-            None => muted("Not set").into_any_element(),
-            Some(experience) => div()
-                .flex()
-                .items_center()
-                .gap(px(14.))
-                .child(mono(experience.universe_id.to_string()).text_color(rgb(c().muted)))
-                .child(match pick_key(&view.account.keys, experience.universe_id, now) {
-                    Some(key) => div()
-                        .id(eid("game-key", usize::from(env == Env::Test)))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .cursor_pointer()
-                        .text_color(rgb(c().text))
-                        .hover(|s| s.text_color(rgb(c().title)))
-                        .tip(tip("The key Hangar uses here. Click to open Keys."))
-                        .on_click(cx.listener(|this, _, _, cx| this.go(Page::Keys, cx)))
-                        .child(icon("key", 14., c().muted))
-                        .child(key.name.clone())
-                        .into_any_element(),
-                    None => div().text_color(rgb(c().red)).child("No key reaches it").into_any_element(),
-                })
-                .into_any_element(),
-        };
+        let state = fields.map(|f| if env == Env::Live { &f.live } else { &f.test });
+        let id = state.map(|state| div().w(px(170.)).child(field(state).font_family(MONO)));
+        let key = workspace.experience(env).map(|experience| {
+            match pick_key(&view.account.keys, experience.universe_id, now) {
+                Some(key) => div()
+                    .id(eid("game-key", usize::from(env == Env::Test)))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .text_color(rgb(c().text))
+                    .hover(|s| s.text_color(rgb(c().title)))
+                    .tip(tip("The key Hangar uses here. Click to open Keys."))
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::Keys, cx)))
+                    .child(icon("key", 14., c().muted))
+                    .child(key.name.clone())
+                    .into_any_element(),
+                None => div().text_color(rgb(c().red)).child("No key reaches it").into_any_element(),
+            }
+        });
+        let control = div().flex().items_center().gap(px(14.)).children(key).children(id);
         setting(format!("{} universe", env.label()), Some(hint), control).into_any_element()
     };
     let rows =
@@ -845,15 +842,36 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
             cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteWorkspace(current), window, cx)),
         )
     };
-    let top = top_bar(icon("gamepad", 16., c().muted), "Game", None).child(div().flex_1()).child(
-        button("edit-game", "Edit", Tone::Secondary, Some("pencil"))
-            .on_click(cx.listener(move |this, _, window, cx| this.open_workspace(Some(current), window, cx))),
-    );
+    let top = top_bar(icon("gamepad", 16., c().muted), "Game", None);
+    // The name is the heading, and a field: click it to rename the game.
+    let name = match fields {
+        // A well under it on hover says it can be edited; the margin keeps the text where a plain
+        // heading would sit.
+        Some(fields) => div()
+            .id("game-name")
+            .mx(px(-8.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .hover(|s| s.bg(rgba(c().well)))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(c().title))
+            .child(
+                Input::new(&fields.name)
+                    .appearance(false)
+                    .px_0()
+                    .py_0()
+                    .h(px(32.))
+                    .text_size(px(24.))
+                    .line_height(px(32.)),
+            )
+            .into_any_element(),
+        None => h1(workspace.name.clone()).into_any_element(),
+    };
     page(
         top,
         body("game").child(
             column()
-                .child(h1(workspace.name.clone()))
+                .child(name)
                 .child(
                     div().mt(px(20.)).child(card(rows.into_iter().chain([
                         setting(

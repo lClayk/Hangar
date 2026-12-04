@@ -400,7 +400,7 @@ impl Hangar {
         self.menu = None;
         match action {
             MenuAction::Workspace(index) => self.switch_workspace(index, cx),
-            MenuAction::NewGame => self.open_workspace(None, window, cx),
+            MenuAction::NewGame => self.open_workspace(window, cx),
             MenuAction::Settings => self.go(Page::Settings(Section::Appearance), cx),
             MenuAction::Help => cx.open_url("https://github.com/lClayk/Hangar/issues"),
             MenuAction::Rename(agent) => self.open_rename(agent, window, cx),

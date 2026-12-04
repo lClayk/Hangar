@@ -13,7 +13,7 @@ use hangar_core::{
     Snapshot, Status, Studio, SyncState, Workspace, WorkspaceId, after_removal,
 };
 
-use crate::forms::{Field, Overlay, SkillEditor};
+use crate::forms::{Field, GameFields, Overlay, SkillEditor};
 use crate::ipc::{Link, ToHost, ToWindow};
 use crate::menu::{MenuKind, OpenMenu};
 use crate::motion::{Motion, SyncKey, diff};
@@ -151,6 +151,7 @@ pub struct Hangar {
     /// Counts failed submits, so each one's problem fades in.
     pub form_error_seq: usize,
     pub skill_editor: Option<SkillEditor>,
+    pub game_fields: Option<GameFields>,
     /// Numbers Add from GitHub's requests to the host, so a late answer is ignored.
     pub github_seq: u64,
     /// What the last checks of linked skills found, by source URL.
@@ -326,6 +327,7 @@ impl Hangar {
             form_error: None,
             form_error_seq: 0,
             skill_editor: None,
+            game_fields: None,
             github_seq: 0,
             skill_checks: HashMap::new(),
             found: Vec::new(),
@@ -1197,6 +1199,7 @@ impl Hangar {
 impl Render for Hangar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_skill_editor(window, cx);
+        self.sync_game_fields(window, cx);
         orb::begin_frame(window);
         self.width = window.viewport_size().width;
         self.height = window.viewport_size().height;

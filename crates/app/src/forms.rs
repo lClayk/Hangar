@@ -16,7 +16,9 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Command, Env, Key, PlaceIds, Secret, Skill, SkillScope, SyncMode, after_removal, discover, skills};
+use hangar_core::{
+    Command, Env, Key, PlaceIds, Secret, Skill, SkillScope, SyncMode, WorkspaceId, after_removal, discover, skills,
+};
 
 use crate::agent::{DiffSheet, FileDiff, diff_sheet};
 use crate::hub::KeyCheck;
@@ -127,8 +129,8 @@ impl KeyForm {
 }
 
 /// Adds a game, or edits game `index`.
+/// New game. A game's own page edits it in place (`GameFields`).
 pub struct WorkspaceForm {
-    index: Option<usize>,
     name: Entity<InputState>,
     live: Entity<InputState>,
     test: Entity<InputState>,
@@ -227,6 +229,16 @@ struct Hit {
 }
 
 /// The open skill page's fields; every edit saves into the skill.
+/// The Game page's name and universe IDs, edited in place: each saves on Enter or when it loses
+/// focus. Made for the current game while its page shows (`sync_game_fields`).
+pub struct GameFields {
+    workspace: WorkspaceId,
+    pub name: Entity<InputState>,
+    pub live: Entity<InputState>,
+    pub test: Entity<InputState>,
+    _events: Vec<Subscription>,
+}
+
 pub struct SkillEditor {
     pub index: usize,
     pub name: Entity<InputState>,
@@ -263,6 +275,21 @@ fn number(state: &Entity<InputState>, problem: Problem, cx: &App) -> Result<Opti
     match text(state, cx) {
         value if value.is_empty() => Ok(None),
         value => value.parse().map(Some).map_err(|_| problem),
+    }
+}
+
+/// A Game page field saves on Enter, which hands focus back to the window, or when it loses focus.
+fn on_game_field(
+    this: &mut Hangar,
+    _: &Entity<InputState>,
+    event: &InputEvent,
+    window: &mut Window,
+    cx: &mut Context<Hangar>,
+) {
+    match event {
+        InputEvent::PressEnter { .. } => window.focus(&this.focus, cx),
+        InputEvent::Blur => this.save_game_fields(window, cx),
+        _ => {}
     }
 }
 
@@ -413,21 +440,62 @@ impl Hangar {
         cx.notify();
     }
 
-    pub fn open_workspace(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let workspace = index.and_then(|i| self.account.workspaces.get(i));
-        let name = workspace.map(|w| w.name.clone()).unwrap_or_default();
-        let id = |env| workspace.and_then(|w| w.experience(env)).map(|e| e.universe_id.to_string()).unwrap_or_default();
-        let (live, test) = (id(Env::Live), id(Env::Test));
+    /// Opens New game.
+    pub fn open_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let form = WorkspaceForm {
-            index,
-            name: input("MyGame", name, window, cx),
-            live: input("Optional", live, window, cx),
-            test: input("Optional", test, window, cx),
-            folder: workspace.and_then(|w| w.folder.clone()),
+            name: input("MyGame", "", window, cx),
+            live: input("Optional", "", window, cx),
+            test: input("Optional", "", window, cx),
+            folder: None,
             found: Vec::new(),
         };
         let focus = form.name.focus_handle(cx);
         self.show(Overlay::Workspace(form), Some(focus), window, cx);
+    }
+
+    /// Makes the Game page's fields for the current game while its page shows, and drops them
+    /// otherwise. Universe IDs take digits only, so there is nothing to reject on save.
+    pub fn sync_game_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Game {
+            self.game_fields = None;
+            return;
+        }
+        let workspace = self.workspace();
+        if self.game_fields.as_ref().is_some_and(|fields| fields.workspace == workspace.id) {
+            return;
+        }
+        let universe = |env| workspace.experience(env).map(|e| e.universe_id.to_string()).unwrap_or_default();
+        let (id, name, live, test) = (workspace.id, workspace.name.clone(), universe(Env::Live), universe(Env::Test));
+        let name = input("Name", name, window, cx);
+        let digits = |value: &str, _: &mut App| value.len() <= 19 && value.bytes().all(|b| b.is_ascii_digit());
+        let mut universe = |value: String| {
+            cx.new(|cx| InputState::new(window, cx).placeholder("Not set").default_value(value).validate(digits))
+        };
+        let (live, test) = (universe(live), universe(test));
+        let events = [&name, &live, &test].map(|state| cx.subscribe_in(state, window, on_game_field)).into();
+        self.game_fields = Some(GameFields { workspace: id, name, live, test, _events: events });
+    }
+
+    /// Saves the Game page's fields when they differ from the game. An emptied name goes back to
+    /// the saved one; an emptied universe ID unlinks that experience.
+    fn save_game_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fields) = &self.game_fields else { return };
+        let workspace = self.workspace();
+        let name = text(&fields.name, cx);
+        if name.is_empty() {
+            let saved = workspace.name.clone();
+            fields.name.update(cx, |state, cx| state.set_value(saved, window, cx));
+            return;
+        }
+        let id = |state: &Entity<InputState>| text(state, cx).parse::<u64>().ok();
+        let (live, test) = (id(&fields.live), id(&fields.test));
+        let saved = |env| workspace.experience(env).map(|e| e.universe_id);
+        if name == workspace.name && live == saved(Env::Live) && test == saved(Env::Test) {
+            return;
+        }
+        let (workspace, folder) = (Some(workspace.id), workspace.folder.clone());
+        self.run(Command::SaveWorkspace { workspace, name, live, test, folder });
+        cx.notify();
     }
 
     /// Opens Import place, with the Studio picked when only one is open.
@@ -634,39 +702,22 @@ impl Hangar {
                 let live = number(&form.live, (Field::Live, "Universe IDs are numbers."), cx)?;
                 let test = number(&form.test, (Field::Test, "Universe IDs are numbers."), cx)?;
                 let folder = form.folder.clone();
-                match form.index {
-                    Some(index) if index < self.account.workspaces.len() => {
-                        let moved = self.account.workspaces[index].folder != form.folder;
-                        if moved {
-                            self.flush_skill();
-                        }
-                        let workspace = Some(self.account.workspaces[index].id);
-                        self.run(Command::SaveWorkspace { workspace, name, live, test, folder });
-                        if moved && index == self.current && matches!(self.page, Page::Skill(_)) {
-                            self.go(Page::Skills, cx);
-                        }
+                self.run(Command::SaveWorkspace { workspace: None, name, live, test, folder });
+                self.switch_workspace(self.account.workspaces.len() - 1, cx);
+                // The place folders the user kept ticked, named by their project files.
+                let workspace = self.workspace_id();
+                for (folder, found, on) in &form.found {
+                    let name =
+                        found.name.clone().or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned()));
+                    let Some(name) = name.filter(|_| *on) else { continue };
+                    if self.workspace().places.iter().any(|p| p.name == name) {
+                        continue;
                     }
-                    _ => {
-                        self.run(Command::SaveWorkspace { workspace: None, name, live, test, folder });
-                        self.switch_workspace(self.account.workspaces.len() - 1, cx);
-                        // The place folders the user kept ticked, named by their project files.
-                        let workspace = self.workspace_id();
-                        for (folder, found, on) in &form.found {
-                            let name = found
-                                .name
-                                .clone()
-                                .or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned()));
-                            let Some(name) = name.filter(|_| *on) else { continue };
-                            if self.workspace().places.iter().any(|p| p.name == name) {
-                                continue;
-                            }
-                            let mode = found.mode.clone().map(|(mode, _)| mode);
-                            let (ids, folder) = (PlaceIds::default(), folder.clone());
-                            self.run(self.settings.new_places.add(workspace, name, ids, folder, mode));
-                        }
-                        self.toast("Game created", cx);
-                    }
+                    let mode = found.mode.clone().map(|(mode, _)| mode);
+                    let (ids, folder) = (PlaceIds::default(), folder.clone());
+                    self.run(self.settings.new_places.add(workspace, name, ids, folder, mode));
                 }
+                self.toast("Game created", cx);
                 Ok(())
             }
             Overlay::Place(form) => {
@@ -875,7 +926,7 @@ impl Hangar {
             Target::Workspace(index) => self.switch_workspace(index, cx),
             Target::AddKey => self.open_key(None, window, cx),
             Target::AddPlace => self.open_place(None, window, cx),
-            Target::NewGame => self.open_workspace(None, window, cx),
+            Target::NewGame => self.open_workspace(window, cx),
         }
     }
 
@@ -1214,13 +1265,6 @@ impl Hangar {
                 self.dialog(Dialog { aside, ..dialog }, cx)
             }
             Overlay::Workspace(form) => {
-                let editing = form.index.is_some();
-                let aside =
-                    form.index.filter(|_| self.account.workspaces.len() > 1).map(|index| {
-                        button("dialog-remove", "Delete", Tone::Danger, Some("trash")).on_click(cx.listener(
-                            move |this, _, window, cx| this.confirm(Confirm::DeleteWorkspace(index), window, cx),
-                        ))
-                    });
                 let ids = div()
                     .flex()
                     .gap(px(12.))
@@ -1246,13 +1290,10 @@ impl Hangar {
                         .child(section("Places found", Some(format!("{on} of {}", form.found.len()))))
                         .child(found_places(form, cx));
                 }
-                let (title, submit) = if editing { ("Edit game", "Save") } else { ("New game", "Create game") };
-                let description = if editing {
-                    "Its experiences and repo."
-                } else {
-                    "A game holds its places, rules, skills and agents."
-                };
-                self.dialog(Dialog { aside, ..Dialog::new(title, submit).describe(description).body(body) }, cx)
+                let dialog = Dialog::new("New game", "Create game")
+                    .describe("A game holds its places, rules, skills and agents.")
+                    .body(body);
+                self.dialog(dialog, cx)
             }
             Overlay::Place(form) => {
                 let editing = form.index.is_some();
@@ -1583,15 +1624,13 @@ impl Hangar {
                             form.folder = Some(folder);
                         }
                         (FolderFor::WorkspaceForm, Some(Overlay::Workspace(form))) => {
-                            if form.index.is_none() {
-                                form.found = discover::place_folders(&folder)
-                                    .into_iter()
-                                    .map(|f| {
-                                        let found = discover::project(&f, Some(&folder));
-                                        (f, found, true)
-                                    })
-                                    .collect();
-                            }
+                            let found = discover::place_folders(&folder).into_iter();
+                            form.found = found
+                                .map(|f| {
+                                    let found = discover::project(&f, Some(&folder));
+                                    (f, found, true)
+                                })
+                                .collect();
                             form.folder = Some(folder);
                         }
                         (FolderFor::Import, Some(Overlay::Import(form))) => form.folder = Some(folder),

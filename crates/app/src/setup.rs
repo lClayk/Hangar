@@ -277,7 +277,7 @@ fn games(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
     let own = &view.account.workspaces;
     let create = |label, tone| {
         button("setup-game", label, tone, Some("plus"))
-            .on_click(cx.listener(|this, _, window, cx| this.open_workspace(None, window, cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.open_workspace(window, cx)))
     };
     let mut rows: Vec<AnyElement> = own
         .iter()
