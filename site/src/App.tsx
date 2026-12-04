@@ -57,6 +57,11 @@ function DownloadButton({ size = "md" }: { size?: "sm" | "md" }) {
   );
 }
 
+// Hangar is in beta: said next to the big download buttons, as plain text.
+function BetaTag() {
+  return <span className="text-[14px] text-faint">Beta</span>;
+}
+
 function Header() {
   return (
     <header className="sticky top-0 z-40 bg-black/70 backdrop-blur-xl backdrop-saturate-150">
@@ -102,7 +107,10 @@ function Hero() {
           the rules you set.
         </p>
         <div className="rise-3 mt-9 flex flex-wrap items-center gap-x-7 gap-y-4">
-          <DownloadButton />
+          <span className="flex items-center gap-3">
+            <DownloadButton />
+            <BetaTag />
+          </span>
           {links.repo ? (
             <a href={links.repo} className="text-[15px] text-text transition-colors duration-150 hover:text-white">
               View source on GitHub
@@ -264,7 +272,7 @@ function Sync() {
       <div className="mt-20 grid items-start gap-8 border-t border-divider pt-12 sm:mt-28 lg:grid-cols-[minmax(0,22rem)_1fr] lg:gap-16">
         <div>
           <h3 className="text-[15px] font-medium text-title">Also a command line tool</h3>
-          <p className="mt-1.5 text-[15px] leading-[1.6] text-muted">The same sync without the app, for Windows, macOS and Linux.</p>
+          <p className="mt-1.5 text-[15px] leading-[1.6] text-muted">The same sync without the app, built from source on Windows, macOS and Linux.</p>
         </div>
         <Terminal />
       </div>
@@ -307,7 +315,7 @@ const controlPoints: Point[] = [
   },
   {
     title: "Keys stay with you",
-    body: "Open Cloud keys live in Windows Credential Manager. Hangar picks one that reaches the game; agents never see it.",
+    body: "Open Cloud keys live in Windows Credential Manager or the macOS Keychain. Hangar picks one that reaches the game; agents never see it.",
   },
 ];
 
@@ -410,9 +418,9 @@ function Mcp() {
 }
 
 const pieces: { name: string; what: string; platforms: string }[] = [
-  { name: "Hangar", what: "The app. Places, sync, agents, keys and rules.", platforms: "Windows. macOS later." },
-  { name: "hangar-sync", what: "Hangar Sync as a command line tool, Rojo project compatible.", platforms: "Windows, macOS, Linux" },
-  { name: "HangarMCP", what: "Studio tools for any coding agent, as a stdio MCP server.", platforms: "Windows, macOS, Linux" },
+  { name: "Hangar", what: "The app. Places, sync, agents, keys and rules.", platforms: "Windows. macOS (unstable)." },
+  { name: "hangar-sync", what: "Hangar Sync as a command line tool, Rojo project compatible.", platforms: "Windows, macOS, Linux, from source" },
+  { name: "HangarMCP", what: "Studio tools for any coding agent, as a stdio MCP server.", platforms: "Windows, macOS, Linux, from source" },
 ];
 
 function OpenSource() {
@@ -452,10 +460,23 @@ function Download() {
         </h2>
         <p className="max-w-[34rem] text-[17px] leading-[1.6] text-muted">
           {links.release
-            ? "The app for Windows, with hangar-sync and HangarMCP for Windows, macOS and Linux."
+            ? "The app for Windows. hangar-sync and HangarMCP build from source on Windows, macOS and Linux."
             : "Downloads and source open with the first release."}
         </p>
-        {links.release && <DownloadButton />}
+        {links.release && (
+          <>
+            <span className="flex items-center gap-3">
+              <DownloadButton />
+              <BetaTag />
+            </span>
+            <p className="max-w-[34rem] text-[14px] leading-[1.6] text-faint">
+              <a href={links.release} className="text-text underline decoration-edge underline-offset-4 hover:text-white">
+                macOS (unstable)
+              </a>
+              : not yet tested on a real Mac, and it may break. Windows is the supported platform.
+            </p>
+          </>
+        )}
       </Container>
     </section>
   );

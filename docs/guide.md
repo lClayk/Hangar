@@ -1,16 +1,28 @@
 # Hangar guide
 
+Hangar is in beta. Report bugs on [GitHub Issues](https://github.com/lClayk/Hangar/issues). Attach `logs/hangar.log` (Settings > About > Logs), after removing place IDs, names and paths.
+
+## Install
+
+1. Download the ZIP from [Releases](https://github.com/lClayk/Hangar/releases).
+2. Extract the whole ZIP. Running Hangar.exe from inside the ZIP doesn't work, and Hangar says so.
+3. Run Hangar.exe from the extracted folder.
+
+Hangar is new and unsigned, so Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**. Antivirus may also flag it, since it is a new unsigned app that updates itself.
+
+**macOS (unstable).** A macOS build is on Releases too. It has never run on a real Mac and may break. Windows is the supported platform.
+
 ## Setup
 
-1. Install Hangar (see the [README](../README.md#install)) and launch it.
-2. Setup walks you through a theme, Claude Code and Codex, the Studio plugin, your first game and what Hangar may send. Settings > About > Setup runs it again.
+1. Launch Hangar.
+2. Setup walks you through a theme, Claude Code and Codex, the Studio plugin, your first game, what Hangar may send and whether it starts with Windows. Settings > About > Setup runs it again.
 3. Hangar then lives in the tray (the menu bar on macOS). Closing the window frees its memory; agents keep working.
 
-Start with Windows (Open at login on macOS) is in Settings > About.
+Start with Windows (Open at login on macOS) is only on if you leave it on in setup's last step. Settings > About changes it later.
 
 ## Agents
 
-**Connect.** Settings > Agents adds Hangar to Claude Code or Codex, or copies the command for any other MCP client. An agent belongs to the game whose folder it works in, or whose repo it is a worktree of, so set each game's folder on its Game page.
+**Connect.** Settings > Agents adds Hangar to Claude Code or Codex, or copies the command for any other MCP client. Claude Code gets it at user scope, so every Claude Code session, in any folder, carries Hangar's tools. Codex servers are always global. An agent belongs to the game whose folder it works in, or whose repo it is a worktree of, so set each game's folder on its Game page.
 
 **Watch.** Each session appears when it connects, named after its tool and folder ("Claude Code in MyGame"). Its page shows:
 
@@ -97,7 +109,9 @@ A skill is a folder with a `SKILL.md`. A game's skills live in its repo's `.agen
 
 Linked skills check for updates at most hourly. Update replaces the skill and keeps your edits in `SKILL.md.bak`; Keep local skips that version; Unlink stops checking.
 
-## macOS
+## macOS (unstable)
+
+The macOS build has never run on a real Mac. Expect breakage; Windows is the supported platform.
 
 - Hangar lives in the menu bar.
 - Hidden Studios hide like Cmd+H; their Dock icon stays.
@@ -122,6 +136,16 @@ In Studio, click Hangar in the Plugins tab, then Connect. Also `build` (place or
 - **the Hangar app:** every tool
 - **`hangar-sync serve`:** the Studio tools, with edits written to files
 - **nothing:** the Studio tools on the open place, no sync
+
+## Uninstall
+
+1. In Settings > Agents, Remove Hangar from Claude Code and Codex. Later, `claude mcp remove --scope user hangar` and `codex mcp remove hangar` do the same.
+2. Turn off Start with Windows (Open at login on macOS) in Settings > About.
+3. Quit Hangar from the tray (the menu bar on macOS).
+4. Delete the app folder (Hangar.app on macOS).
+5. Delete the data folder, `%LOCALAPPDATA%\Hangar` (`~/Library/Application Support/Hangar` on macOS). It holds your games, settings and logs.
+6. Delete your keys' secrets: in Credential Manager > Windows Credentials, the entries named `Hangar/key/...`. On macOS, the Keychain items with the service `Hangar`.
+7. Delete `HangarBridge.rbxm`, and `HangarRojo.rbxm` if you installed it, from Studio's Plugins folder (Plugins tab > Plugins Folder).
 
 ## Privacy
 
