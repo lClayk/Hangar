@@ -116,7 +116,7 @@ pub struct Status {
     pub playtest_sync: bool,
 }
 
-/// A Studio Hangar opened for a target; `pid` is None when Windows did not name its process.
+/// A Studio Hangar opened for a target; `pid` is None when the system did not name its process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Opened {
     pid: Option<u32>,
@@ -1085,7 +1085,7 @@ impl Engine {
         if !self.server.wait_until(REPORT_TIMEOUT, reported) {
             // Something there, such as a dialog, may need the user.
             if let Some(pid) = pid.filter(|pid| hidden && procs::is_studio(*pid)) {
-                let _ = studio_process::set_hidden(pid, false);
+                studio_process::set_hidden(pid, false);
                 if let Some(opened) = self.lock().targets.get_mut(id).and_then(|t| t.opened.as_mut()) {
                     opened.hidden = false;
                 }
@@ -1209,7 +1209,7 @@ impl Engine {
     pub fn set_hidden(&self, id: &TargetId, hidden: bool) -> Result<(), String> {
         let (_, pid) = self.studio(id)?;
         let pid = pid.ok_or("The Studio process was not found")?;
-        studio_process::set_hidden(pid, hidden)?;
+        studio_process::set_hidden(pid, hidden);
         {
             let mut state = self.lock();
             for bridge in state.bridges.values_mut().filter(|b| b.pid == Some(pid)) {
@@ -1317,13 +1317,13 @@ impl Engine {
 
     /// Wait on a Studio process Hangar knows, so its closing shows at once without polling.
     fn watch_exit(self: &Arc<Self>, pid: u32) {
-        if !cfg!(windows) || !self.lock().watched.insert(pid) {
+        if !self.lock().watched.insert(pid) {
             return;
         }
         let engine = Arc::clone(self);
         std::thread::spawn(move || {
             procs::wait_exit(pid);
-            // A process Windows would not let us wait on still runs; it stays watched, unchecked.
+            // A process the system would not let us wait on still runs; it stays watched, unchecked.
             if procs::is_studio(pid) {
                 return;
             }

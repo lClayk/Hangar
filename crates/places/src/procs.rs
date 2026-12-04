@@ -1,10 +1,9 @@
 //! Processes and local ports: who listens where, who owns a loopback connection, process names and
-//! parents, and a kill-on-close job that every Rojo server runs in so none outlives Hangar.
-//! Windows only for now; elsewhere these find nothing and a job is a plain child.
+//! parents, and a job that every Rojo server runs in, so stopping it ends what it started too. On
+//! Windows the job is kill-on-close, so none outlives Hangar; on macOS (procs_macos.rs) it is a
+//! process group.
 
-use std::collections::HashMap;
-use std::io;
-use std::process::{Child, Command};
+use std::process::Command;
 
 /// Hides the console window a GUI process would otherwise flash when it starts a console program.
 #[cfg(windows)]
@@ -21,8 +20,11 @@ pub fn no_window(command: &mut Command) {
 #[cfg(windows)]
 pub use platform::{Job, connection_owner, kill_process, listeners, parent_process, process_name, wait_exit};
 
-#[cfg(not(windows))]
-pub use fallback::{Job, connection_owner, kill_process, listeners, parent_process, process_name, wait_exit};
+#[cfg(target_os = "macos")]
+#[path = "procs_macos.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+pub use platform::{Job, connection_owner, kill_process, listeners, parent_process, pids, process_name, wait_exit};
 
 /// Whether `pid` is a running Roblox Studio.
 pub fn is_studio(pid: u32) -> bool {
@@ -31,9 +33,12 @@ pub fn is_studio(pid: u32) -> bool {
 
 #[cfg(windows)]
 mod platform {
-    use super::*;
+    use super::CREATE_NO_WINDOW;
+    use std::collections::HashMap;
+    use std::io;
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
+    use std::process::{Child, Command};
 
     use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{
@@ -252,37 +257,5 @@ mod platform {
             }
             close(snapshot);
         }
-    }
-}
-
-#[cfg(not(windows))]
-mod fallback {
-    use super::*;
-
-    pub fn listeners() -> io::Result<HashMap<u16, u32>> {
-        Ok(HashMap::new())
-    }
-    pub fn connection_owner(_client: u16, _server: u16) -> Option<u32> {
-        None
-    }
-    pub fn process_name(_pid: u32) -> Option<String> {
-        None
-    }
-    pub fn parent_process(_pid: u32) -> Option<u32> {
-        None
-    }
-    pub fn kill_process(_pid: u32) -> io::Result<()> {
-        Err(io::Error::other("Closing Studio is Windows only for now"))
-    }
-    pub fn wait_exit(_pid: u32) {}
-
-    /// Off Windows a server is a plain child, ended with it.
-    pub struct Job;
-
-    impl Job {
-        pub fn spawn(command: &mut Command) -> io::Result<(Child, Option<Job>)> {
-            Ok((command.spawn()?, None))
-        }
-        pub fn terminate(&self) {}
     }
 }

@@ -1,7 +1,7 @@
 //! Hangar: one full-screen place to run a Roblox game's agents, places, Studio and Open Cloud keys.
 //!
-//! `Hangar.exe` is the host: a tray app that owns the account, keys, places engine and agent
-//! sessions (`host.rs`, `hub.rs`). It starts the window as a second process, `Hangar.exe --window`
+//! `Hangar.exe` is the host: a tray app (a menu bar app on macOS) that owns the account, keys,
+//! places engine and agent sessions (`host.rs`, `hub.rs`). It starts the window as a second process, `Hangar.exe --window`
 //! (`window.rs`), only while the window is open; the two talk over the window's stdin and stdout
 //! (`ipc.rs`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -28,6 +28,11 @@ mod orb;
 mod overview;
 mod pages;
 mod places;
+#[cfg(target_os = "macos")]
+#[path = "platform_macos.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "platform_windows.rs"]
 mod platform;
 mod rojo;
 mod rojo_view;
@@ -45,6 +50,8 @@ mod view;
 mod window;
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    platform::extend_path();
     if std::env::args().any(|arg| arg == "--window") {
         window::run();
     } else {

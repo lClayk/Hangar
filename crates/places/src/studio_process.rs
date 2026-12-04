@@ -1,12 +1,16 @@
 //! One Roblox Studio process, found through its bridge's connection: open it hidden, show or hide
-//! its windows (with those of the playtest Studios it starts). A hidden Studio is muted too, unless
-//! muting is turned off (studio_sound). Ported from Rojo Manager. Hiding is Windows only.
+//! its windows (with those of the playtest Studios it starts). On Windows a hidden Studio is muted
+//! too, unless muting is turned off (studio_sound). Ported from Rojo Manager; macOS hiding is in
+//! studio_process_macos.rs.
 
 use std::io;
 
 /// How long a Studio opened hidden has its new windows hidden: its splash and startup dialogs.
-#[cfg(windows)]
 const STARTUP: std::time::Duration = std::time::Duration::from_secs(45);
+
+#[cfg(target_os = "macos")]
+#[path = "studio_process_macos.rs"]
+mod platform;
 
 #[cfg(windows)]
 mod platform {
@@ -574,75 +578,43 @@ mod platform {
 }
 
 /// Open `target`, a place file or a roblox-studio: link, in Studio. With `hidden`, Studio shows no
-/// window and is muted, and its splash and startup dialogs are hidden the moment they show. The
-/// answer is the process it started, when Windows says.
+/// window (and is muted, on Windows), and its splash and startup dialogs are hidden too. The
+/// answer is the process it started, when it is known.
 pub fn open(target: &str, hidden: bool) -> io::Result<Option<u32>> {
+    let pid = platform::launch(target, hidden)?;
     #[cfg(windows)]
-    {
-        let pid = platform::launch(target, hidden)?;
-        if let Some(pid) = pid.filter(|_| hidden) {
-            platform::hide_while_starting(pid, std::time::Instant::now() + STARTUP);
-            platform::watch(pid);
-        }
-        Ok(pid)
+    if let Some(pid) = pid.filter(|_| hidden) {
+        platform::hide_while_starting(pid, std::time::Instant::now() + STARTUP);
+        platform::watch(pid);
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (target, hidden);
-        Err(io::Error::other("Opening Studio is Windows only for now"))
-    }
+    Ok(pid)
 }
 
 #[cfg(windows)]
 pub(crate) use platform::muted;
 
-/// Whether this Studio's main window is hidden; None when it has none yet, or off Windows.
+/// Whether this Studio's main window is hidden; None when it has none yet.
 pub fn hidden(pid: u32) -> Option<bool> {
-    #[cfg(windows)]
-    return platform::hidden(pid);
-    #[cfg(not(windows))]
-    {
-        let _ = pid;
-        None
-    }
+    platform::hidden(pid)
 }
 
 /// Keep the playtest Studios a hidden Studio starts hidden too, such as after Hangar restarts.
 /// Repeat calls do nothing.
 pub fn watch(pid: u32) {
-    #[cfg(windows)]
-    platform::watch(pid);
-    #[cfg(not(windows))]
-    let _ = pid;
+    platform::watch(pid)
 }
 
 /// The Studio whose window decides for this process: for a multiplayer playtest's server or client,
 /// the hidden Studio that started it; otherwise the process itself.
 pub fn root(pid: u32) -> u32 {
-    #[cfg(windows)]
-    return platform::root(pid);
-    #[cfg(not(windows))]
-    pid
+    platform::root(pid)
 }
 
 /// Hide or show this Studio's windows, with the playtest Studios it started, and mute or unmute
-/// them. Showing also brings back a dialog that waits for an answer, or the windows of a Studio
-/// stuck starting. Errors where that is not supported.
-pub fn set_hidden(pid: u32, hide: bool) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        if hide {
-            platform::hide_family(pid)
-        } else {
-            platform::show(pid)
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (pid, hide);
-        Err("Hiding Studio is Windows only for now.".into())
-    }
+/// them where that is supported. Showing also brings back a dialog that waits for an answer, or
+/// the windows of a Studio stuck starting.
+pub fn set_hidden(pid: u32, hide: bool) {
+    if hide { platform::hide_family(pid) } else { platform::show(pid) }
 }
 
 /// Memory in bytes this Studio uses, with its playtest Studios; None where it cannot be read (off
@@ -657,13 +629,7 @@ pub fn memory(pid: u32) -> Option<u64> {
     }
 }
 
-/// Whether the user is working in this Studio right now. Always false off Windows.
+/// Whether the user is working in this Studio right now.
 pub fn foreground(pid: u32) -> bool {
-    #[cfg(windows)]
-    return platform::foreground(pid);
-    #[cfg(not(windows))]
-    {
-        let _ = pid;
-        false
-    }
+    platform::foreground(pid)
 }

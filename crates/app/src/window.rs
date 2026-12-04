@@ -12,6 +12,10 @@ use hangar_core::Snapshot;
 use crate::ipc::{Link, ToHost, ToWindow};
 use crate::view;
 
+// Cmd+W and Cmd+Q: the window process has no menu bar to hold them.
+#[cfg(target_os = "macos")]
+actions!(hangar, [CloseWindow]);
+
 /// Embeds assets/icons/<name>.svg for each name, served at icons/<name>.svg.
 macro_rules! icons {
     ($($name:literal),* $(,)?) => {
@@ -127,6 +131,18 @@ pub fn run() {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
         crate::theme::load_fonts(cx);
+        #[cfg(target_os = "macos")]
+        {
+            // Both close the window, as its close button does; Hangar keeps running in the menu
+            // bar, whose Quit ends it.
+            cx.bind_keys([KeyBinding::new("cmd-w", CloseWindow, None), KeyBinding::new("cmd-q", CloseWindow, None)]);
+            let close = Arc::clone(&link);
+            cx.on_action(move |_: &CloseWindow, cx| {
+                crate::log::line("exiting: window closed");
+                close.send(&ToHost::Closing);
+                cx.quit();
+            });
+        }
         let mut options = WindowOptions {
             titlebar: Some(TitlebarOptions { title: Some("Hangar".into()), ..TitleBar::title_bar_options() }),
             window_bounds: Some(WindowBounds::Maximized(Bounds::centered(None, size(px(1400.), px(860.)), cx))),
@@ -163,6 +179,10 @@ pub fn run() {
             }
         };
         let _ = handle.update(cx, |_, window, cx| {
+            // macOS leaves a new window behind the app in front. It comes forward once its first
+            // frame is drawn, so it never shows up empty.
+            #[cfg(target_os = "macos")]
+            window.on_next_frame(|window, _| window.on_next_frame(|_, cx| cx.activate(true)));
             window.on_window_should_close(cx, move |_, _| {
                 crate::log::line("exiting: window closed");
                 closing.send(&ToHost::Closing);

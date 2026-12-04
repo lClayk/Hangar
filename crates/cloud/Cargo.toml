@@ -1,6 +1,6 @@
 [package]
 name = "hangar-cloud"
-description = "Open Cloud calls Hangar makes with stored API keys, and the keys' storage in Windows Credential Manager"
+description = "Open Cloud calls Hangar makes with stored API keys, and the keys' storage in Credential Manager or the Keychain"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,6 +14,10 @@ zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+
+# The login Keychain's generic passwords.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
 
 [dev-dependencies]
 tiny_http = "0.12"

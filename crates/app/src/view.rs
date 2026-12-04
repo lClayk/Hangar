@@ -630,6 +630,9 @@ impl Hangar {
                 cx.notify();
             }
             ToWindow::Show { inbox } => {
+                // macOS brings a window forward only with its app.
+                #[cfg(target_os = "macos")]
+                cx.activate(true);
                 window.activate_window();
                 if let Some(index) = inbox.and_then(|id| self.account.workspaces.iter().position(|w| w.id == id)) {
                     if index != self.current {

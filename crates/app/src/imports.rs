@@ -492,10 +492,12 @@ fn legend(sign: &'static str, label: &'static str, color: u32) -> Div {
 
 /// Rojo Manager's config.json, which Import from Rojo Manager reads and never writes: in
 /// `ROJO_MANAGER_DATA_DIR` when set (as Rojo Manager itself reads it; tests and screenshots point
-/// it at a fake config), else in %LOCALAPPDATA%\RojoManager. None when there is none.
+/// it at a fake config), else in %LOCALAPPDATA%\RojoManager, or ~/Library/Application
+/// Support/RojoManager on macOS. None when there is none.
 pub fn rojo_manager_config() -> Option<PathBuf> {
     let dir = match std::env::var_os("ROJO_MANAGER_DATA_DIR").filter(|dir| !dir.is_empty()) {
         Some(dir) => PathBuf::from(dir),
+        None if cfg!(target_os = "macos") => std::env::home_dir()?.join("Library/Application Support/RojoManager"),
         None => PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("RojoManager"),
     };
     Some(dir.join("config.json")).filter(|file| file.is_file())

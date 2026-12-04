@@ -903,10 +903,13 @@ mod tests {
 
     #[test]
     fn paths_show_inside_the_game_or_by_their_last_two_parts() {
-        let game = Path::new(r"C:\Games\MyGame");
-        assert_eq!(short_path(Some(game), &game.join("places").join("Lobby")), r"places\Lobby");
-        assert_eq!(short_path(Some(game), Path::new(r"D:\Work\copies\Lobby")), r"…\copies\Lobby");
-        assert_eq!(short_path(None, game), r"…\Games\MyGame");
-        assert_eq!(short_path(Some(game), game), r"…\Games\MyGame", "the game folder itself");
+        let root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
+        let game = root.join("Games").join("MyGame");
+        let shown = |parts: &[&str]| parts.join(std::path::MAIN_SEPARATOR_STR);
+        assert_eq!(short_path(Some(&game), &game.join("places").join("Lobby")), shown(&["places", "Lobby"]));
+        let elsewhere = root.join("Work").join("copies").join("Lobby");
+        assert_eq!(short_path(Some(&game), &elsewhere), shown(&["…", "copies", "Lobby"]));
+        assert_eq!(short_path(None, &game), shown(&["…", "Games", "MyGame"]));
+        assert_eq!(short_path(Some(&game), &game), shown(&["…", "Games", "MyGame"]), "the game folder itself");
     }
 }
