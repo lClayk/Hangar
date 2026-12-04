@@ -125,4 +125,4 @@ In Studio, click Hangar in the Plugins tab, then Connect. Also `build` (place or
 
 ## Privacy
 
-Hangar sends nothing until setup ends, then only what you allow. Settings > Privacy has the switches: active install counts (on), anonymous usage data (off) and crash reports (off). Names, IDs, paths, code, keys and anything agents say are never sent. See what's sent opens the log of every event. Details are in the [privacy policy](../PRIVACY.md).
+Hangar sends no usage data until setup ends, and then only what you turn on. Update checks go to GitHub from the first launch. Settings > Privacy has the switches, all off until you turn them on: active install counts, anonymous usage data and crash reports. Names, IDs, paths, code, keys and anything agents say are never sent on purpose. See what's sent opens the log of every event. Details are in the [privacy policy](../PRIVACY.md).

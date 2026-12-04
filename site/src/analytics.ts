@@ -1,30 +1,30 @@
-// Cookieless page analytics: PostHog (EU) counts page views and nothing else, with no cookies or
-// storage and no autocapture, replay, surveys or heatmaps. Off unless VITE_POSTHOG_KEY is set at
-// build time (`.env.production` sets it for the deployed site; dev builds send nothing). The
-// library loads in its own chunk, only when the key is there.
+// Page view statistics without an SDK: one cookieless `$pageview` per page to PostHog's EU cloud,
+// with the page address, referrer and user agent. Nothing is stored in or read from browser storage;
+// PostHog derives a daily visitor hash from the request and keeps no IP. Off for browsers that send
+// Do Not Track, and unless VITE_POSTHOG_KEY is set at build time (`.env.production` sets it for the
+// deployed site; dev builds send nothing).
 const key = import.meta.env.VITE_POSTHOG_KEY as string | undefined;
 
-if (key) {
-  void import("posthog-js").then(({ default: posthog }) =>
-    posthog.init(key, {
-      api_host: "https://eu.i.posthog.com",
-      cookieless_mode: "always",
-      persistence: "memory",
-      capture_pageview: true,
-      capture_pageleave: false,
-      autocapture: false,
-      rageclick: false,
-      capture_dead_clicks: false,
-      capture_heatmaps: false,
-      capture_exceptions: false,
-      capture_performance: false,
-      disable_session_recording: true,
-      disable_surveys: true,
-      disable_product_tours: true,
-      disable_conversations: true,
-      disable_web_experiments: true,
-      advanced_disable_flags: true,
-      disable_external_dependency_loading: true,
-    }),
-  );
+if (key && navigator.doNotTrack !== "1") {
+  const body = JSON.stringify({
+    api_key: key,
+    event: "$pageview",
+    // PostHog's cookieless sentinel: the server swaps it for the daily hash.
+    distinct_id: "$posthog_cookieless",
+    properties: {
+      $cookieless_mode: true,
+      $process_person_profile: false,
+      $current_url: location.origin + location.pathname,
+      $host: location.host,
+      $pathname: location.pathname,
+      $referrer: document.referrer || "$direct",
+      $raw_user_agent: navigator.userAgent,
+    },
+  });
+  void fetch("https://eu.i.posthog.com/i/v0/e/", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body,
+    keepalive: true,
+  }).catch(() => {});
 }

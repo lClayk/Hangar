@@ -41,10 +41,15 @@ cargo build -p hangar-mcp --release        # HangarMCP: Studio tools for any MCP
 - [Guide](docs/guide.md): everything Hangar does, in detail.
 - [Development](docs/development.md): building, releases, data files and the code layout.
 - [Hangar Sync](docs/sync.md): how the sync engine works.
-- [Privacy](PRIVACY.md): Hangar sends nothing until you finish setup, then only what you allow there. No accounts, no sign-in.
+- [Privacy](PRIVACY.md): no accounts, no sign-in. Hangar sends no usage data until you finish setup, and then only what you turn on there. It checks GitHub for updates.
+- [Impressum](https://mein.online-impressum.de/clayk/)
 
 ## License
 
 Hangar is open source under the [GNU General Public License v3.0](LICENSE). You can use it for anything, including making games you sell, and change and share it, as long as anything you distribute that's built on it stays under the GPL with its source.
 
-The name "Hangar" and its logo aren't covered by the license; forks need their own name. Third-party parts keep their own licenses: `patches/` (see the license files there) and the Inter font (`crates/app/assets/fonts/Inter-LICENSE.txt`).
+Hangar is free and comes without warranty. Where German law applies, liability for intent, gross negligence and injury to life, body or health is not excluded.
+
+Under section 7 of the GPL, the license grants no rights to the name "Hangar" or its logo, and modified versions you distribute must use a different name. Third-party parts keep their own licenses: `patches/` (see the license files there) and the Inter font (`crates/app/assets/fonts/Inter-LICENSE.txt`).
+
+Roblox and Roblox Studio are trademarks of Roblox Corporation. Hangar is not affiliated with, endorsed or sponsored by Roblox Corporation.

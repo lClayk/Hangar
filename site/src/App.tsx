@@ -476,14 +476,15 @@ function Footer() {
         <a href="https://mein.online-impressum.de/clayk/" className="hover:text-text">
           Impressum
         </a>
-        <span className="sm:ml-auto">Not affiliated with Roblox Corporation.</span>
+        <span className="sm:ml-auto">Roblox is a trademark of Roblox Corporation. Hangar is not affiliated with it.</span>
       </Container>
       <Container>
         <p id="privacy" className="mt-6 max-w-[46rem] text-[13.5px] leading-[1.6] text-faint">
-          Privacy: this site counts page views with PostHog, without cookies and without keeping your IP address. On
-          first launch the app asks what it may send: a daily install count without an ID (on by default), and anonymous
-          usage data and crash reports (off). It never sends names of your games, their IDs, paths, code or keys, and
-          everything it sends is in a log you can open.
+          Privacy: this site counts page views with PostHog, without cookies, without storing anything in your browser
+          and without keeping your IP address. On first launch the app asks what it may send: a daily install count
+          without an install ID, anonymous usage data and crash reports, all off unless you turn them on. It never sends
+          names of your games, their IDs, paths, code or keys on purpose, and everything it sends is in a log you can
+          open.
         </p>
       </Container>
     </footer>
