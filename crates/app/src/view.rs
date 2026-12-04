@@ -557,7 +557,7 @@ impl Hangar {
     }
 
     /// The agents the sidebar lists, as (game, agent), in Overview's order: those of the games in
-    /// `scope` but archived ones, or, with "Hide finished agents" on, those still going. The open
+    /// `scope` but settled ones, or, with "Hide finished agents" on, those still going. The open
     /// one always shows.
     pub fn visible_agents(&self) -> Vec<(usize, usize)> {
         let hide = self.settings.hide_finished;
@@ -566,7 +566,7 @@ impl Hangar {
             .into_iter()
             .filter(|&(w, i)| {
                 let agent = &games[w].agents[i];
-                let hidden = agent.archived || (hide && finished(agent.status()));
+                let hidden = agent.settled || (hide && finished(agent.status()));
                 !hidden || self.is_open(w, Page::Agent(i))
             })
             .collect()

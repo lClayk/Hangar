@@ -114,8 +114,8 @@ pub enum MenuAction {
     OpenFolder(usize),
     EndSession(usize),
     RemoveAgent(usize),
-    /// Archives a finished agent (true) or brings it back to the sidebar.
-    ArchiveAgent(usize, bool),
+    /// Settles a finished agent (true) or brings it back.
+    SettleAgent(usize, bool),
     /// Activity shows only this agent's events, or everyone's.
     FilterAgent(Option<AgentId>),
     EditKey(usize),
@@ -276,8 +276,8 @@ impl Hangar {
                 }
                 rows.extend([item(Lead::Icon("pencil"), "Rename", MenuAction::Rename(agent)), Row::Rule]);
                 if !found.live() {
-                    let label = if found.archived { "Unarchive" } else { "Archive" };
-                    rows.push(item(Lead::Icon("eye-off"), label, MenuAction::ArchiveAgent(agent, !found.archived)));
+                    let label = if found.settled { "Unsettle" } else { "Settle" };
+                    rows.push(item(Lead::Icon("check"), label, MenuAction::SettleAgent(agent, !found.settled)));
                 }
                 rows.push(match found.live() {
                     true => danger("stop", "End session", MenuAction::EndSession(agent)),
@@ -490,9 +490,9 @@ impl Hangar {
             }
             MenuAction::EndSession(agent) => self.confirm(crate::forms::Confirm::EndSession(agent), window, cx),
             MenuAction::RemoveAgent(agent) => self.confirm(crate::forms::Confirm::RemoveAgent(agent), window, cx),
-            MenuAction::ArchiveAgent(agent, archived) => {
+            MenuAction::SettleAgent(agent, settled) => {
                 if let Some(found) = self.workspace().agents.get(agent) {
-                    self.run(Command::ArchiveAgent { workspace: self.workspace_id(), agent: found.id, archived });
+                    self.run(Command::SettleAgent { workspace: self.workspace_id(), agent: found.id, settled });
                 }
             }
             MenuAction::FilterAgent(agent) => self.activity.agent = agent,

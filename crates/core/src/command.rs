@@ -131,12 +131,12 @@ pub enum Command {
         agent: AgentId,
         title: String,
     },
-    /// Archives a finished agent, so it leaves the sidebar but stays in Overview and Activity, or
-    /// brings it back (`archived` false).
-    ArchiveAgent {
+    /// Settles a finished agent, so it leaves the sidebar and Overview (its events stay in Activity),
+    /// or brings it back (`settled` false).
+    SettleAgent {
         workspace: WorkspaceId,
         agent: AgentId,
-        archived: bool,
+        settled: bool,
     },
     /// Only an agent that is not working is removed.
     RemoveAgent {
@@ -326,10 +326,10 @@ impl Command {
                 a.title = title.clone();
                 true
             }),
-            Command::ArchiveAgent { workspace: id, agent, archived } => with_agent(account, *id, *agent, |a| {
-                let changed = a.archived != *archived && !a.live();
+            Command::SettleAgent { workspace: id, agent, settled } => with_agent(account, *id, *agent, |a| {
+                let changed = a.settled != *settled && !a.live();
                 if changed {
-                    a.archived = *archived;
+                    a.settled = *settled;
                 }
                 changed
             }),
@@ -500,13 +500,18 @@ mod tests {
         assert_eq!(decide.apply(&mut account, now), Applied::Agent(workspace, agent));
         assert_eq!(decide.apply(&mut account, now), Applied::Nothing, "an answered approval stays answered");
 
+        let settle = |settled| Command::SettleAgent { workspace, agent, settled };
+        assert_eq!(settle(true).apply(&mut account, now), Applied::Nothing, "a working agent is never settled");
         let end = Command::EndSession { workspace, agent };
         assert_eq!(end.apply(&mut account, now), Applied::Agent(workspace, agent));
         assert_eq!(end.apply(&mut account, now), Applied::Nothing, "an ended agent stays ended");
         let ended = account.workspaces[0].agents.iter().find(|a| a.id == agent).unwrap();
         assert_eq!(ended.phase, Phase::Ended);
+        assert!(!ended.settled);
         let EventKind::Approval(approval) = &ended.events[event].kind else { panic!() };
         assert_eq!(approval.state, ApprovalState::Allowed);
+        assert_eq!(settle(true).apply(&mut account, now), Applied::Agent(workspace, agent));
+        assert_eq!(settle(true).apply(&mut account, now), Applied::Nothing, "already settled");
     }
 
     #[test]

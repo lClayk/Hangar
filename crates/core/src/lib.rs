@@ -974,10 +974,10 @@ pub struct Agent {
     /// Studio's Output from the agent's lane, oldest first. Runtime only, never saved.
     #[serde(skip)]
     pub output: Vec<OutputLine>,
-    /// The user archived it once it finished: it leaves the sidebar, and stays in Overview and
-    /// Activity.
+    /// The user settled it once it finished: it leaves the sidebar and Overview, and its events
+    /// stay in Activity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub archived: bool,
+    pub settled: bool,
 }
 
 /// The agent's own Studio window.
@@ -1199,7 +1199,7 @@ impl Agent {
             phase: Phase::Running,
             events: vec![Event { at: now, kind: EventKind::Started }],
             session_allows: Vec::new(),
-            archived: false,
+            settled: false,
             cwd: Some(cwd),
             output: Vec::new(),
         }
@@ -1397,7 +1397,7 @@ mod tests {
                 phase: Phase::Running,
                 events: vec![],
                 session_allows: vec![],
-                archived: false,
+                settled: false,
                 cwd: None,
                 output: vec![],
             }],
