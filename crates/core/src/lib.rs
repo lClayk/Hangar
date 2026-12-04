@@ -24,8 +24,8 @@ pub use changes::{ChangeOp, StudioChange};
 pub use command::{Applied, Command};
 pub use rojo::{Pulled, RojoAction, RojoBackup, RojoChanges, RojoDone, RojoPending, RojoState, RojoSync};
 pub use settings::{
-    Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, Notify, Settings, SyncTool, Theme,
-    Unanswered, custom_background, data_dir,
+    Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, Notify, Settings, Switcher, SyncTool,
+    Theme, Unanswered, custom_background, data_dir,
 };
 pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, RojoPlugin, RojoPluginState, Snapshot};
 pub use store::Store;
@@ -79,6 +79,14 @@ impl Account {
         }
     }
 
+    /// The workspaces games are grouped in, each name once, sorted ignoring case.
+    pub fn groups(&self) -> Vec<String> {
+        let mut groups: Vec<String> = self.workspaces.iter().filter_map(|w| w.group.clone()).collect();
+        groups.sort_by_key(|g| g.to_lowercase());
+        groups.dedup();
+        groups
+    }
+
     /// Removes workspace `index` and returns where `current` points now. The last workspace stays:
     /// returns None and changes nothing.
     pub fn remove_workspace(&mut self, index: usize, current: usize) -> Option<usize> {
@@ -122,6 +130,10 @@ pub struct Workspace {
     /// `custom_background`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// The workspace the window groups this game under in Workspaces mode: a name shared by the
+    /// games in it (see `Account::groups`). None leaves it only under All games.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     #[serde(default)]
     pub rules: Rules,
     #[serde(default)]
@@ -166,6 +178,7 @@ impl Workspace {
             experiences: Vec::new(),
             folder: None,
             icon: None,
+            group: None,
             rules: Rules::default(),
             places: Vec::new(),
             skills: Vec::new(),
@@ -1277,6 +1290,7 @@ mod tests {
             name: name.into(),
             folder: None,
             icon: None,
+            group: None,
             experiences: vec![
                 Experience { universe_id: live, env: Env::Live },
                 Experience { universe_id: test, env: Env::Test },

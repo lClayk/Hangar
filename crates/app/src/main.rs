@@ -14,6 +14,7 @@ mod connect;
 mod editor;
 mod forms;
 mod gh;
+mod groups;
 mod guidance_view;
 mod hidden;
 mod host;
