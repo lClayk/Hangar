@@ -2928,8 +2928,51 @@ mod tests {
         assert_eq!(serde_json::from_value::<hangar_core::Key>(old).unwrap().user, None);
     }
 
+    /// How long a snapshot holds the hub lock with a long history: 200 agents of 150 events.
+    #[test]
+    #[ignore = "benchmark"]
+    fn snapshot_cost() {
+        let (_dir, hub) = hub();
+        {
+            let mut state = hub.lock();
+            let w = &mut state.account.workspaces[0];
+            for n in 0..200 {
+                let mut agent = Agent::start(
+                    AgentId(10_000 + n),
+                    "Codex".into(),
+                    "Fix the shop".into(),
+                    "C:/MyGame".into(),
+                    Vec::new(),
+                    SystemTime::now(),
+                );
+                for _ in 0..75 {
+                    agent.events.push(Event {
+                        at: SystemTime::now(),
+                        kind: EventKind::StudioTool { tool: "inspect".into(), change: None },
+                    });
+                    let code =
+                        "local part = workspace:FindFirstChild('Door')\nreturn part and part.Position\n".repeat(4);
+                    agent.events.push(Event { at: SystemTime::now(), kind: EventKind::RanLuau { code, error: None } });
+                }
+                w.agents.push(agent);
+            }
+        }
+        let mut samples: Vec<Duration> = (0..20)
+            .map(|_| {
+                let started = Instant::now();
+                std::hint::black_box(hub.snapshot());
+                started.elapsed()
+            })
+            .collect();
+        samples.sort();
+        println!("snapshot: p50 {:?}, max {:?}", samples[10], samples[19]);
+        let started = Instant::now();
+        std::hint::black_box(hub.alerts(SystemTime::now()));
+        println!("alerts: {:?}", started.elapsed());
+    }
+
     /// What the hub adds to each Studio call before and after the engine's: run with
-    /// `cargo test -p Hangar --release -- --ignored studio_call_overhead --nocapture`.
+    /// `cargo test -p hangar --release -- --ignored studio_call_overhead --nocapture`.
     #[test]
     #[ignore = "benchmark; needs git"]
     fn studio_call_overhead() {

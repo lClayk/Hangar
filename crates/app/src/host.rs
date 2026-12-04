@@ -168,7 +168,10 @@ impl Host {
                 Msg::WindowClosed(id) => self.window_closed(id),
                 Msg::Changed => {
                     CHANGED.store(false, Ordering::SeqCst);
-                    self.send(&ToWindow::State { snapshot: self.hub.snapshot() });
+                    // Only an open window reads it, and a window that opens gets a fresh one.
+                    if self.sink.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+                        self.send(&ToWindow::State { snapshot: self.hub.snapshot() });
+                    }
                     self.alerts();
                 }
             }
