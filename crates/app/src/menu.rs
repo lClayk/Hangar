@@ -114,6 +114,8 @@ pub enum MenuAction {
     OpenFolder(usize),
     EndSession(usize),
     RemoveAgent(usize),
+    /// Archives a finished agent (true) or brings it back to the sidebar.
+    ArchiveAgent(usize, bool),
     /// Activity shows only this agent's events, or everyone's.
     FilterAgent(Option<AgentId>),
     EditKey(usize),
@@ -273,6 +275,10 @@ impl Hangar {
                     rows.push(item(Lead::Icon("copy"), "Copy goal", MenuAction::CopyGoal(agent)));
                 }
                 rows.extend([item(Lead::Icon("pencil"), "Rename", MenuAction::Rename(agent)), Row::Rule]);
+                if !found.live() {
+                    let label = if found.archived { "Unarchive" } else { "Archive" };
+                    rows.push(item(Lead::Icon("eye-off"), label, MenuAction::ArchiveAgent(agent, !found.archived)));
+                }
                 rows.push(match found.live() {
                     true => danger("stop", "End session", MenuAction::EndSession(agent)),
                     false => danger("trash", "Remove", MenuAction::RemoveAgent(agent)),
@@ -484,6 +490,11 @@ impl Hangar {
             }
             MenuAction::EndSession(agent) => self.confirm(crate::forms::Confirm::EndSession(agent), window, cx),
             MenuAction::RemoveAgent(agent) => self.confirm(crate::forms::Confirm::RemoveAgent(agent), window, cx),
+            MenuAction::ArchiveAgent(agent, archived) => {
+                if let Some(found) = self.workspace().agents.get(agent) {
+                    self.run(Command::ArchiveAgent { workspace: self.workspace_id(), agent: found.id, archived });
+                }
+            }
             MenuAction::FilterAgent(agent) => self.activity.agent = agent,
             MenuAction::EditKey(key) => self.open_key(Some(key), window, cx),
             MenuAction::RecheckKey(key) => self.recheck_key(key, cx),

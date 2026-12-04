@@ -131,6 +131,13 @@ pub enum Command {
         agent: AgentId,
         title: String,
     },
+    /// Archives a finished agent, so it leaves the sidebar but stays in Overview and Activity, or
+    /// brings it back (`archived` false).
+    ArchiveAgent {
+        workspace: WorkspaceId,
+        agent: AgentId,
+        archived: bool,
+    },
     /// Only an agent that is not working is removed.
     RemoveAgent {
         workspace: WorkspaceId,
@@ -319,6 +326,13 @@ impl Command {
                 a.title = title.clone();
                 true
             }),
+            Command::ArchiveAgent { workspace: id, agent, archived } => with_agent(account, *id, *agent, |a| {
+                let changed = a.archived != *archived && !a.live();
+                if changed {
+                    a.archived = *archived;
+                }
+                changed
+            }),
             Command::RemoveAgent { workspace: id, agent } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 let w = &mut account.workspaces[index];
@@ -377,7 +391,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{ApprovalState, EventKind, NewPlaces, Phase, SyncTool, demo};
+    use crate::{ApprovalState, EventKind, NewPlaces, NewStudios, Phase, SyncTool, demo};
 
     fn account() -> (Account, SystemTime) {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
@@ -497,9 +511,9 @@ mod tests {
 
     #[test]
     fn commands_cross_the_pipe() {
-        let command = Command::Settings(Settings { show_new_studios: true, ..Settings::default() });
+        let command = Command::Settings(Settings { new_studios: NewStudios::Hidden, ..Settings::default() });
         let back: Command = serde_json::from_str(&serde_json::to_string(&command).unwrap()).unwrap();
         let Command::Settings(settings) = back else { panic!() };
-        assert!(settings.show_new_studios);
+        assert_eq!(settings.new_studios, NewStudios::Hidden);
     }
 }

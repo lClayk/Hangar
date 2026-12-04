@@ -83,7 +83,7 @@ choice!(
 
 choice!(
     /// When Hangar closes a Studio no agent has used for a while.
-    IdleClose { Minutes10 => "10 min", Minutes30 => "30 min", Hour => "1 hour", Never => "Never" }
+    IdleClose default Never { Minutes10 => "10 min", Minutes30 => "30 min", Hour => "1 hour", Never => "Never" }
 );
 
 choice!(
@@ -117,10 +117,27 @@ choice!(
 );
 
 choice!(
-    /// Light or dark, for the solid and gradient themes, or whichever the system uses. Pictures
-    /// always draw dark.
-    ColorMode { Dark => "Dark", Light => "Light", System => "System" }
+    /// Light or dark, for the solid and gradient themes, or whichever the system uses (the
+    /// default). Pictures always draw dark.
+    ColorMode default System { Dark => "Dark", Light => "Light", System => "System" }
 );
+
+choice!(
+    /// Whether a new agent's Studio opens shown or hidden: as its agent asks (shown when it does
+    /// not say), or always shown, or always hidden.
+    NewStudios { Agent => "Agent", Shown => "Shown", Hidden => "Hidden" }
+);
+
+impl NewStudios {
+    /// Whether a new Studio opens hidden, given what its agent asked for, if anything.
+    pub fn hidden(self, agent: Option<bool>) -> bool {
+        match self {
+            NewStudios::Agent => agent.unwrap_or(false),
+            NewStudios::Shown => false,
+            NewStudios::Hidden => true,
+        }
+    }
+}
 
 choice!(
     /// What the title bar's switcher picks: a workspace of games shown together
@@ -221,8 +238,8 @@ pub struct Settings {
     /// Leave done and ended agents out of the sidebar.
     pub hide_finished: bool,
     pub switcher: Switcher,
-    /// Show a new agent's Studio instead of keeping it hidden.
-    pub show_new_studios: bool,
+    /// Whether a new agent's Studio opens shown or hidden.
+    pub new_studios: NewStudios,
     pub idle_close: IdleClose,
     pub keep_cursor: KeepCursor,
     pub editor: Editor,
@@ -392,5 +409,13 @@ mod tests {
         for (setting, agent, hidden, keeps) in cases {
             assert_eq!(setting.keeps(agent, hidden), keeps, "{setting:?} {agent:?} hidden {hidden}");
         }
+    }
+
+    #[test]
+    fn a_new_studio_shows_unless_its_agent_or_the_user_hides_it() {
+        assert!(!NewStudios::Agent.hidden(None), "an agent that does not say gets a shown Studio");
+        assert!(NewStudios::Agent.hidden(Some(true)));
+        assert!(!NewStudios::Shown.hidden(Some(true)), "the user's setting wins");
+        assert!(NewStudios::Hidden.hidden(Some(false)));
     }
 }

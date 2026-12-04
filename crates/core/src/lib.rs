@@ -24,8 +24,8 @@ pub use changes::{ChangeOp, StudioChange};
 pub use command::{Applied, Command};
 pub use rojo::{Pulled, RojoAction, RojoBackup, RojoChanges, RojoDone, RojoPending, RojoState, RojoSync};
 pub use settings::{
-    Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, Notify, Settings, Switcher, SyncTool,
-    Theme, Unanswered, custom_background, data_dir,
+    Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, NewStudios, Notify, Settings, Switcher,
+    SyncTool, Theme, Unanswered, custom_background, data_dir,
 };
 pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, RojoPlugin, RojoPluginState, Snapshot};
 pub use store::{SetAside, Store};
@@ -379,7 +379,10 @@ pub struct Rules {
 
 impl Default for Rules {
     fn default() -> Self {
-        Rules { live: [Rule::Ask; Action::ALL.len()], test: [Rule::Allow; Action::ALL.len()] }
+        let mut live = [Rule::Ask; Action::ALL.len()];
+        live[Action::ReadData as usize] = Rule::Allow;
+        live[Action::ExecuteLuau as usize] = Rule::Allow;
+        Rules { live, test: [Rule::Allow; Action::ALL.len()] }
     }
 }
 
@@ -971,6 +974,10 @@ pub struct Agent {
     /// Studio's Output from the agent's lane, oldest first. Runtime only, never saved.
     #[serde(skip)]
     pub output: Vec<OutputLine>,
+    /// The user archived it once it finished: it leaves the sidebar, and stays in Overview and
+    /// Activity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 /// The agent's own Studio window.
@@ -1192,6 +1199,7 @@ impl Agent {
             phase: Phase::Running,
             events: vec![Event { at: now, kind: EventKind::Started }],
             session_allows: Vec::new(),
+            archived: false,
             cwd: Some(cwd),
             output: Vec::new(),
         }
@@ -1389,6 +1397,7 @@ mod tests {
                 phase: Phase::Running,
                 events: vec![],
                 session_allows: vec![],
+                archived: false,
                 cwd: None,
                 output: vec![],
             }],

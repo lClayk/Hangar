@@ -95,7 +95,7 @@ fn all() -> Vec<(Offered, Value)> {
                     "action": {"type": "string", "enum": ["open", "close"]},
                     "place": {"type": "string", "description": "For open"},
                     "hidden": {"type": "boolean", "description": "For open: a lane's Studio without a window. Omit \
-                        for the user's setting."},
+                        to show it. The user's setting can overrule it."},
                     "keep_cursor": {"type": "boolean", "description": "For open: playtests leave the user's cursor \
                         alone, hidden or shown. Omit to keep it only while hidden. The user's setting can overrule \
                         it."}}},

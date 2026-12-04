@@ -1515,9 +1515,9 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 .child(h2("Studio"))
                 .child(card([
                     setting(
-                        "Show new Studio windows",
-                        Some("Each agent's Studio starts hidden unless this is on. You can show one any time."),
-                        toggle(view, "show-studios", s.show_new_studios, |s, on| s.show_new_studios = on, cx),
+                        "New Studio windows",
+                        Some("Agent: shown unless the agent hides it. You can show or hide one any time."),
+                        choice(view, "new-studios", s.new_studios, |s, v| s.new_studios = v, cx),
                     )
                     .into_any_element(),
                     setting(
