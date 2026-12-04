@@ -108,3 +108,29 @@ fn large_project() {
     assert_eq!(patch.updated.len(), 500);
     time("sourcemap after", || tree.sourcemap(false).to_string().len());
 }
+
+#[test]
+#[ignore]
+fn large_write_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::path::absolute(dir.path()).unwrap();
+    let (project, _) = generate(&root);
+    let mut tree = Tree::open(&project).unwrap();
+    let mut ids = Vec::new();
+    fn walk(node: &serde_json::Value, ids: &mut Vec<String>) {
+        if node["className"] == "ModuleScript" {
+            ids.push(node["id"].as_str().unwrap().to_string());
+        }
+        node["children"].as_array().into_iter().flatten().for_each(|c| walk(c, ids));
+    }
+    walk(&tree.hydrate(), &mut ids);
+    let journal = root.join("journal");
+    for round in 0..3 {
+        let changes: Vec<hangar_sync::Change> = ids[..1000]
+            .iter()
+            .map(|id| hangar_sync::Change::Source { id: id.clone(), source: format!("return {round}") })
+            .collect();
+        let done = time("write_back 1000 sources", || tree.write_back(&changes, Some(&journal), &|_| {}));
+        assert_eq!(done.files.len(), 1000);
+    }
+}
