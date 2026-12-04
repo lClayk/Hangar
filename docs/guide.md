@@ -114,9 +114,10 @@ Install or update it in Settings > Agents. It does nothing in a Studio Hangar di
 
 ## Skills
 
-A skill is a folder with a `SKILL.md`. A game's skills live in its repo's `.agents/skills`, global ones in `~/.agents/skills`. Hangar hands them to the game's agents.
+A skill is a folder with a `SKILL.md`. A game's skills live in its repo's `.agents/skills` and show on its Skills page. Global skills live in `~/.agents/skills`, are shared by every game and have their own page, Global skills, at the bottom of the sidebar. It works before you add a game.
 
-- **Found on this computer** copies skills from `~/.claude/skills`, `~/.codex/skills` and the repo's `.claude/skills`.
+- **Add skill** and **From GitHub** add to the page you're on.
+- **Found on this computer** copies skills in: `~/.claude/skills` and `~/.codex/skills` on Global skills, the repo's `.claude/skills` on the game's page.
 - **From GitHub** takes a link to a skill or a folder of skills. Private repos use your [GitHub CLI](https://cli.github.com) sign-in.
 
 Linked skills check for updates at most hourly. Update replaces the skill and keeps your edits in `SKILL.md.bak`; Keep local skips that version; Unlink stops checking.
