@@ -24,11 +24,14 @@ use crate::theme::rgb;
 use crate::theme::*;
 use crate::tips::Tipped;
 use crate::ui::*;
-use crate::view::{Hangar, Page, Section, SkillSave, eid, game_mark};
+use crate::view::{Hangar, Page, Section, SkillSave, eid, game_mark, skills_page};
 use crate::{agent, overview};
 
 pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
-    if view.account.workspaces.is_empty() && !matches!(view.page, Page::Keys | Page::Settings(_)) {
+    // Keys, Settings and global skills need no game; without one, the skills are only global ones.
+    let open = matches!(view.page, Page::Keys | Page::Settings(_) | Page::GlobalSkills)
+        || matches!(view.page, Page::Skill(index) if index < view.workspace().skills.len());
+    if view.account.workspaces.is_empty() && !open {
         return no_game(cx);
     }
     match view.page {
@@ -40,7 +43,8 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
         Page::Keys => keys(view, now, cx),
         Page::Rules => rules(view, now, cx),
         Page::Skill(index) if index < view.workspace().skills.len() => skill(view, index, cx),
-        Page::Skill(_) | Page::Skills => skills(view, cx),
+        Page::Skill(_) | Page::Skills => skills(view, SkillScope::Game, cx),
+        Page::GlobalSkills => skills(view, SkillScope::Global, cx),
         Page::Game => game(view, now, cx),
         Page::Settings(section) => settings(view, section, cx),
     }
@@ -544,14 +548,31 @@ fn rule_key(keys: &[Key], universe: u64, action: Action, rule: Rule, now: System
         .child(label)
 }
 
-fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
+/// A Skills page: the game's own skills (`SkillScope::Game`), with a link to the global ones, or
+/// the user's global skills, which need no game. Each lists its skills with Add skill and From
+/// GitHub, Check for updates for linked ones, and what Claude Code and Codex keep for that scope.
+fn skills(view: &Hangar, scope: SkillScope, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
-    let top = top_bar(icon("book", 16., c().muted), "Skills", None).child(info(
-        "skills-info",
-        "Each skill is a folder with a SKILL.md. Hangar hands this game's, in its repo's .agents/skills, to its \
-         agents. Agents read global ones, in ~/.agents/skills, by themselves.",
-    ));
-    let linked = workspace.skills.iter().any(|s| s.source.is_some());
+    let (title, heading, about, place, none) = match scope {
+        SkillScope::Game => (
+            "Skills",
+            "This game",
+            "Each skill is a folder with a SKILL.md. Hangar hands this game's, in its repo's .agents/skills, to its \
+             agents.",
+            ".agents/skills",
+            "No skills for this game yet.",
+        ),
+        SkillScope::Global => (
+            "Global skills",
+            "Global",
+            "Each skill is a folder with a SKILL.md. Global ones, in ~/.agents/skills, are shared by every game, and \
+             agents read them by themselves.",
+            "~/.agents/skills",
+            "No global skills yet.",
+        ),
+    };
+    let top = top_bar(icon("book", 16., c().muted), title, None).child(info("skills-info", about));
+    let linked = workspace.skills.iter().any(|s| s.scope == scope && s.source.is_some());
     let top = top.child(div().flex_1()).when(linked, |top| {
         top.child(match view.checking {
             true => button("check-skills", "Checking", Tone::Off, Some("refresh")),
@@ -559,55 +580,60 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                 .on_click(cx.listener(|this, _, _, cx| this.check_skills(true, cx))),
         })
     });
-    let mut list = column();
-    for scope in [SkillScope::Game, SkillScope::Global] {
-        let rows: Vec<AnyElement> = (workspace.skills.iter().enumerate())
-            .filter(|(_, skill)| skill.scope == scope)
-            .map(|(index, skill)| skill_row(view, index, skill, cx))
-            .collect();
-        let (title, place, none) = match scope {
-            SkillScope::Game => ("This game", ".agents/skills", "No skills for this game yet."),
-            SkillScope::Global => ("Global", "~/.agents/skills", "No global skills yet."),
+    let rows: Vec<AnyElement> = (workspace.skills.iter().enumerate())
+        .filter(|(_, skill)| skill.scope == scope)
+        .map(|(index, skill)| skill_row(view, index, skill, cx))
+        .collect();
+    let open = scope == SkillScope::Global || workspace.folder.is_some();
+    let actions = div()
+        .flex()
+        .gap(px(6.))
+        .child(
+            button_sm("github-skills", "From GitHub", Tone::Ghost)
+                .on_click(cx.listener(move |this, _, window, cx| this.open_github(scope, window, cx))),
+        )
+        .child(button_sm("add-skill", "Add skill", Tone::Secondary).on_click(cx.listener(move |this, _, _, cx| {
+            let skills = &mut this.workspace_mut().skills;
+            skills.push(Skill { scope, ..Skill::default() });
+            let index = skills.len() - 1;
+            this.go(Page::Skill(index), cx);
+        })));
+    let head = div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .mb(px(12.))
+        .child(h2_count(heading, rows.len()).my_0())
+        .child(mono(place).text_color(rgb(c().faint)))
+        .child(div().flex_1())
+        .when(open, |head| head.child(actions));
+    let content = match (open, rows.is_empty()) {
+        (false, _) => {
+            let set = button("skills-game", "Set game folder", Tone::Secondary, Some("folder"))
+                .on_click(cx.listener(|this, _, _, cx| this.go(Page::Game, cx)));
+            empty("Set the game folder to keep skills in its repo.", Some(set))
+        }
+        (true, true) => empty(none, None),
+        (true, false) => list_card(rows),
+    };
+    let mut list = column().child(head).child(content);
+    if scope == SkillScope::Game {
+        let global = workspace.skills.iter().filter(|s| s.scope == SkillScope::Global).count();
+        let label = match global {
+            1 => "1 global skill, shared by every game".to_string(),
+            n => format!("{n} global skills, shared by every game"),
         };
-        let open = scope == SkillScope::Global || workspace.folder.is_some();
-        let actions = div()
-            .flex()
-            .gap(px(6.))
-            .child(
-                button_sm(eid("github-skills", scope as usize), "From GitHub", Tone::Ghost)
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_github(scope, window, cx))),
-            )
-            .child(button_sm(eid("add-skill", scope as usize), "Add skill", Tone::Secondary).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    let skills = &mut this.workspace_mut().skills;
-                    skills.push(Skill { scope, ..Skill::default() });
-                    let index = skills.len() - 1;
-                    this.go(Page::Skill(index), cx);
-                },
-            )));
-        let head = div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .mt(px(if scope == SkillScope::Game { 0. } else { 32. }))
-            .mb(px(12.))
-            .child(h2_count(title, rows.len()).my_0())
-            .child(mono(place).text_color(rgb(c().faint)))
-            .child(div().flex_1())
-            .when(open, |head| head.child(actions));
-        let body = match (open, rows.is_empty()) {
-            (false, _) => {
-                let set = button("skills-game", "Set game folder", Tone::Secondary, Some("folder"))
-                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::Game, cx)));
-                empty("Set the game folder to keep skills in its repo.", Some(set))
-            }
-            (true, true) => empty(none, None),
-            (true, false) => list_card(rows),
-        };
-        list = list.child(head).child(body);
+        list = list.child(
+            div().flex().mt(px(12.)).child(
+                link("to-global-skills", label)
+                    .text_color(rgb(c().muted))
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::GlobalSkills, cx))),
+            ),
+        );
     }
-    if !view.found.is_empty() {
-        let rows = view.found.iter().enumerate().map(|(index, found)| {
+    let found: Vec<AnyElement> = (view.found.iter().enumerate())
+        .filter(|(_, found)| found.skill.scope == scope)
+        .map(|(index, found)| {
             list_row(eid("found-skill", index))
                 .child(icon("book", 14., c().faint))
                 .child(row_title(found.skill.name.clone()))
@@ -618,16 +644,18 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                         .on_click(cx.listener(move |this, _, _, cx| this.add_found(index, cx))),
                 )
                 .into_any_element()
-        });
+        })
+        .collect();
+    if !found.is_empty() {
         let head = div()
             .flex()
             .items_center()
             .gap(px(10.))
             .mt(px(32.))
             .mb(px(12.))
-            .child(h2_count("Found on this computer", view.found.len()).my_0())
+            .child(h2_count("Found on this computer", found.len()).my_0())
             .child(meta("Adding copies a skill in; the original stays").text_color(rgb(c().faint)));
-        list = list.child(head).child(list_card(rows));
+        list = list.child(head).child(list_card(found));
     }
     page(top, body("skills").child(list))
 }
@@ -670,6 +698,9 @@ fn shown_path(folder: Option<&std::path::Path>, path: &std::path::Path) -> Strin
 fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
     let skill = &workspace.skills[index];
+    // The crumb goes back to the list the skill sits on.
+    let list = skills_page(skill.scope);
+    let crumb_label = if list == Page::GlobalSkills { "Global skills" } else { "Skills" };
     let open = |kind| button("open-skill", "Open file", kind, Some("file"));
     let open = match skills::path(workspace.folder.as_deref(), skill) {
         Some(path) => open(Tone::Secondary).on_click(move |_, _, cx| cx.open_with_system(&path)),
@@ -677,7 +708,7 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
     };
     let top = bar()
         .child(icon("book", 16., c().muted))
-        .child(crumb("crumb-skills", "Skills").on_click(cx.listener(|this, _, _, cx| this.go(Page::Skills, cx))))
+        .child(crumb("crumb-skills", crumb_label).on_click(cx.listener(move |this, _, _, cx| this.go(list, cx))))
         .child(crumb_sep())
         .child(bar_title(skill_name(skill)))
         .child(div().flex_1())

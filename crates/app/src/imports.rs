@@ -26,7 +26,7 @@ use crate::theme::rgb;
 use crate::theme::*;
 use crate::tips::Tipped;
 use crate::ui::*;
-use crate::view::{Hangar, Page, eid};
+use crate::view::{Hangar, Page, eid, skills_page};
 
 /// Add from GitHub: a link, then the skill files it offers, ticked to import.
 pub struct GithubForm {
@@ -221,7 +221,7 @@ impl Hangar {
             }
             many => {
                 self.toast(format!("{} skills imported", many.len()), cx);
-                self.go(Page::Skills, cx);
+                self.go(skills_page(scope), cx);
             }
         }
     }

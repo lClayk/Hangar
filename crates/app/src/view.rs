@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
     Account, Action, AgentId, BridgeStatus, ColorMode, Command, Decision, Env, Key, LaneStudio, Level, OpenStudio,
-    Rule, Settings, Snapshot, Status, Studio, Switcher, SyncState, Workspace, WorkspaceId, after_removal,
+    Rule, Settings, SkillScope, Snapshot, Status, Studio, Switcher, SyncState, Workspace, WorkspaceId, after_removal,
 };
 
 use crate::forms::{Field, GameFields, Overlay, SkillEditor};
@@ -34,8 +34,12 @@ pub enum Page {
     /// The game's places, with the lanes (Studios) agents work in.
     Places,
     Rules,
+    /// The game's own skills.
     Skills,
-    /// One skill, edited in place.
+    /// The user's global skills, shared by every game: pinned beside Keys, open with no game.
+    GlobalSkills,
+    /// One skill, edited in place: an index into the current game's skills, which include the
+    /// global ones (see `skills_page`).
     Skill(usize),
     /// The game itself: its experiences and folder.
     Game,
@@ -267,6 +271,14 @@ pub const TITLE_BAR: f32 = 40.;
 /// Space before the title bar's content, past the traffic lights on macOS.
 pub const TITLE_INSET: f32 = if cfg!(target_os = "macos") { 84. } else { 18. };
 
+/// The page listing skills of `scope`: the game's Skills, or Global skills.
+pub fn skills_page(scope: SkillScope) -> Page {
+    match scope {
+        SkillScope::Game => Page::Skills,
+        SkillScope::Global => Page::GlobalSkills,
+    }
+}
+
 /// A numbered element id, for rows built from lists.
 pub fn eid(name: &'static str, index: usize) -> ElementId {
     ElementId::NamedInteger(name.into(), index as u64)
@@ -319,7 +331,8 @@ impl Hangar {
                 group: None,
                 rules: Default::default(),
                 places: Vec::new(),
-                skills: Vec::new(),
+                // The global skills, for their page while there is no game.
+                skills: hangar_core::skills::load(None),
                 agents: Vec::new(),
             },
             link,
@@ -470,6 +483,14 @@ impl Hangar {
         self.account.workspaces.get_mut(self.current).unwrap_or(&mut self.no_game)
     }
 
+    /// The page the sidebar marks as open: for a skill, the list it sits on.
+    fn nav_page(&self) -> Page {
+        match self.page {
+            Page::Skill(index) => self.workspace().skills.get(index).map_or(Page::Skills, |s| skills_page(s.scope)),
+            page => page,
+        }
+    }
+
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         let page = match (self.drop_blank_skill(), page) {
             (Some(dropped), Page::Skill(index)) if index > dropped => Page::Skill(index - 1),
@@ -489,10 +510,10 @@ impl Hangar {
         self.slid = None;
         self.copied = None;
         self.menu = None;
-        if matches!(page, Page::Skills | Page::Skill(_)) {
+        if matches!(page, Page::Skills | Page::GlobalSkills | Page::Skill(_)) {
             self.check_skills(false, cx);
         }
-        if page == Page::Skills {
+        if matches!(page, Page::Skills | Page::GlobalSkills) {
             self.find_skills();
         }
         if page == Page::Settings(Section::Agents) {
@@ -703,7 +724,7 @@ impl Hangar {
     /// no page of the current game shows, since its rows act on the current game.
     pub fn menu_in(&mut self, w: usize, kind: MenuKind, at: Point<Pixels>, cx: &mut Context<Self>) {
         if w != self.current {
-            if !matches!(self.page, Page::Overview | Page::Inbox | Page::Activity | Page::Keys) {
+            if !matches!(self.page, Page::Overview | Page::Inbox | Page::Activity | Page::Keys | Page::GlobalSkills) {
                 return;
             }
             self.select_game(w);
@@ -769,6 +790,10 @@ impl Hangar {
     fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
         let current: Option<WorkspaceId> = self.account.workspaces.get(self.current).map(|w| w.id);
         let mut account = snapshot.account;
+        // The last game left: `no_game` stands in again, with the global skills as they are now.
+        if account.workspaces.is_empty() && !self.account.workspaces.is_empty() {
+            self.no_game.reload_skills();
+        }
         for workspace in &mut account.workspaces {
             match self.account.workspaces.iter_mut().find(|w| w.id == workspace.id && w.folder == workspace.folder) {
                 Some(old) => workspace.skills = std::mem::take(&mut old.skills),
@@ -1276,7 +1301,7 @@ impl Hangar {
                 .children(unfold(Group::Agents, agents))
         }
         .child(div().h(px(12.)));
-        // Keys belong to the account, not the game, so they sit apart at the bottom.
+        // Global skills and keys belong to the account, not the game, so they sit apart at the bottom.
         div().w(px(SIDEBAR)).flex_shrink_0().flex().flex_col().child(scroll).child(
             div()
                 .flex()
@@ -1287,6 +1312,14 @@ impl Hangar {
                 .pb(px(2.))
                 .border_t_1()
                 .border_color(rgb(c().divider))
+                .child(self.nav(
+                    "nav-global-skills",
+                    NavLead::Icon("book"),
+                    "Global skills",
+                    Page::GlobalSkills,
+                    None,
+                    cx,
+                ))
                 .child(
                     div()
                         .flex()
@@ -1342,8 +1375,8 @@ impl Hangar {
                 None,
                 cx,
             ));
-            let open = w == self.current
-                && matches!(self.page, Page::Game | Page::Places | Page::Rules | Page::Skills | Page::Skill(_));
+            let open =
+                w == self.current && matches!(self.nav_page(), Page::Game | Page::Places | Page::Rules | Page::Skills);
             if open {
                 let pages = [
                     ("places", "cube", "Places", Page::Places),
@@ -1398,8 +1431,7 @@ impl Hangar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key: SharedString = key.into();
-        let on =
-            w == self.current && (self.page == page || (page == Page::Skills && matches!(self.page, Page::Skill(_))));
+        let on = w == self.current && self.nav_page() == page;
         let lead = match lead {
             NavLead::Icon(name) => icon(name, 16., if on { c().title } else { c().muted }).into_any_element(),
             NavLead::Glyph(glyph) => glyph,
