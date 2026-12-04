@@ -31,7 +31,7 @@ Start with Windows (Open at login on macOS) is only on if you leave it on in set
 - Studio's Output, DataStore reads and playtests
 - anything waiting on you
 
-Agents may name their work with the `task` tool; nothing requires it. **End session** revokes its tools and closes its Studio. A finished agent's menu has **Archive**, which takes it out of the sidebar; it stays in Overview and Activity.
+Agents may name their work with the `task` tool; nothing requires it. **End session** revokes its tools and closes its Studio. A finished agent's menu has **Settle**, which takes it out of the sidebar and Overview; its events stay in Activity.
 
 **Guidance.** Agents start knowing the game's places, experiences, keys and rules. Settings > Advanced holds the instructions they get on connect; edit any block, or Reset it.
 
