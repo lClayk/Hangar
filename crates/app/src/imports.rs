@@ -604,19 +604,13 @@ pub fn rm_plan(config: &[u8], workspace: &Workspace, added: &[&Path]) -> Result<
         }
         let name = match skip {
             Some(_) => project.name,
-            None => unique(&project.name, &names),
+            None => hangar_core::unique_name(&project.name, &names),
         };
         names.push(name.clone());
         let project_file = project.project_file;
         offers.push(RmOffer { name, folder: project.path, project_file, linked, ids, skip, on: skip.is_none() });
     }
     Ok(RmPlan { offers, live: new_live })
-}
-
-/// `name`, or "name 2", "name 3"... when `taken` has it.
-fn unique(name: &str, taken: &[String]) -> String {
-    let free = |candidate: &String| !taken.iter().any(|t| t.eq_ignore_ascii_case(candidate));
-    std::iter::once(name.to_string()).chain((2..).map(|n| format!("{name} {n}"))).find(free).unwrap_or_default()
 }
 
 /// Whether two paths name the same folder, as Windows compares them.

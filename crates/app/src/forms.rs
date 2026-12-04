@@ -715,9 +715,6 @@ impl Hangar {
                     let name =
                         found.name.clone().or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned()));
                     let Some(name) = name.filter(|_| *on) else { continue };
-                    if self.workspace().places.iter().any(|p| p.name == name) {
-                        continue;
-                    }
                     let mode = found.mode.clone().map(|(mode, _)| mode);
                     let (ids, folder) = (PlaceIds::default(), folder.clone());
                     self.run(self.settings.new_places.add(workspace, name, ids, folder, mode));
@@ -749,9 +746,6 @@ impl Hangar {
                 let workspace = self.workspace_id();
                 match form.index {
                     Some(place) => self.run(Command::EditPlace { workspace, place, ids, folder, mode }),
-                    None if self.workspace().places.iter().any(|p| p.name == name) => {
-                        return Err((Field::Name, "A place with this name exists."));
-                    }
                     None => self.run(self.settings.new_places.add(workspace, name, ids, folder, Some(mode))),
                 }
                 Ok(())
@@ -779,9 +773,6 @@ impl Hangar {
                 let name = text(&form.name, cx);
                 if name.is_empty() {
                     return Err((Field::Name, "Give the place a name."));
-                }
-                if self.workspace().places.iter().any(|p| p.name == name) {
-                    return Err((Field::Name, "A place with this name exists."));
                 }
                 let Some(folder) = form.folder.clone() else {
                     return Err((Field::Folder, "Pick an empty folder for the project."));
@@ -1632,12 +1623,15 @@ impl Hangar {
             {
                 this.update_in(cx, |this, window, cx| {
                     let game = this.workspace().folder.clone();
+                    let taken: Vec<String> = this.workspace().places.iter().map(|p| p.name.clone()).collect();
                     match (target, &mut this.overlay) {
                         // A new place fills itself in from what the folder holds.
                         (FolderFor::Place, Some(Overlay::Place(form))) => {
                             if form.index.is_none() {
                                 let found = discover::project(&folder, game.as_deref());
-                                if let Some(name) = found.name.filter(|_| text(&form.name, cx).is_empty()) {
+                                // Shown numbered when the game has the name, as it will be added.
+                                let name = found.name.map(|name| hangar_core::unique_name(&name, &taken));
+                                if let Some(name) = name.filter(|_| text(&form.name, cx).is_empty()) {
                                     form.name.update(cx, |state, cx| state.set_value(name, window, cx));
                                 }
                                 if let Some((mode, file)) = found.mode.filter(|_| form.mode == SyncMode::Hangar) {

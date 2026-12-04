@@ -91,6 +91,13 @@ impl Account {
 
 /// Where an index into a list points after the item at `removed` is taken out: None for the
 /// removed item itself, one less for items after it.
+/// `name`, or "name 2", "name 3"... when `taken` has it, ignoring case: place names key lanes and
+/// folders, and Windows paths ignore case.
+pub fn unique_name(name: &str, taken: &[String]) -> String {
+    let free = |candidate: &String| !taken.iter().any(|t| t.eq_ignore_ascii_case(candidate));
+    std::iter::once(name.to_string()).chain((2..).map(|n| format!("{name} {n}"))).find(free).unwrap_or_default()
+}
+
 pub fn after_removal(removed: usize, index: usize) -> Option<usize> {
     match index.cmp(&removed) {
         std::cmp::Ordering::Less => Some(index),

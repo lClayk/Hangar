@@ -59,8 +59,8 @@ pub enum Command {
         workspace: WorkspaceId,
         preset: RulePreset,
     },
-    /// A place whose name the workspace already has is not added. Built by `NewPlaces::add`, so
-    /// its switches come from the user's defaults.
+    /// A place whose name the workspace already has is numbered ("Lobby 2"). Built by
+    /// `NewPlaces::add`, so its switches come from the user's defaults.
     AddPlace {
         workspace: WorkspaceId,
         name: String,
@@ -250,10 +250,8 @@ impl Command {
             Command::AddPlace { workspace: id, name, ids, folder, mode, two_way, protected } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 let places = &mut account.workspaces[index].places;
-                if places.iter().any(|p| &p.name == name) {
-                    return Applied::Nothing;
-                }
-                let place = Place::new(name.clone(), *ids, folder.clone(), mode.clone());
+                let taken: Vec<String> = places.iter().map(|p| p.name.clone()).collect();
+                let place = Place::new(crate::unique_name(name, &taken), *ids, folder.clone(), mode.clone());
                 places.push(Place { two_way: *two_way, protected: *protected, ..place });
                 Applied::Account
             }
@@ -367,8 +365,10 @@ mod tests {
         assert_eq!(Command::RemoveWorkspace { workspace: second }.apply(&mut account, now), Applied::Nothing);
 
         let ids = PlaceIds { live: Some(1), test: None };
-        let add = NewPlaces::default().add(second, "Main".into(), ids, "C:/MyGame".into(), None);
-        assert_eq!(add.apply(&mut account, now), Applied::Nothing, "the workspace has a place named Main");
+        // A name the workspace has, in any case, is numbered: two worktrees of one game share a folder name.
+        let add = NewPlaces::default().add(second, "main".into(), ids, "C:/MyGame-2".into(), None);
+        assert_eq!(add.apply(&mut account, now), Applied::Account);
+        assert_eq!(account.workspaces[0].places.last().unwrap().name, "main 2");
     }
 
     #[test]
