@@ -129,7 +129,7 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
     let serving = sync.state != SyncState::Off;
     let protects = hangar && workspace.protects(place);
     let only_files = hangar && !place.flag(PlaceFlag::TwoWay);
-    let playtest = hangar && place.flag(PlaceFlag::PlaytestSync);
+    let playtest = hangar && view.settings.playtest_sync && place.flag(PlaceFlag::PlaytestSync);
     let menu_open = view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Place(index));
     let old = old_bridge(view, sync, eid("place-bridge", index), cx);
 

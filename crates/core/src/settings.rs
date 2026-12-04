@@ -153,7 +153,7 @@ pub struct NewPlaces {
 
 impl Default for NewPlaces {
     fn default() -> Self {
-        NewPlaces { sync: SyncTool::Hangar, two_way: true, protected: true }
+        NewPlaces { sync: SyncTool::Hangar, two_way: true, protected: false }
     }
 }
 
@@ -221,6 +221,9 @@ pub struct Settings {
     pub expiry_warning: ExpiryWarning,
     pub notify: Notify,
     pub new_places: NewPlaces,
+    /// Places may send file edits into a running playtest's server (each place's Playtest sync).
+    /// Advanced and off: running scripts keep their old code, so it suits builds and values.
+    pub playtest_sync: bool,
     /// The setup was finished once, its privacy step answered. Nothing is sent before that, whatever the switches say.
     pub welcomed: bool,
     /// The daily count of active installs (no ID) is off. It is on by default.

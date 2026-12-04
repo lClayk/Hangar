@@ -693,7 +693,8 @@ impl Hub {
                     .filter(|s| s.workspace == workspace)
                     .filter_map(|s| s.lane.as_ref().filter(|l| l.place == name).map(|l| l.target.clone()))
                     .collect();
-                Some((place.two_way, w.protects(place), place.playtest_sync, lanes))
+                let playtest_sync = place.playtest_sync && state.settings.playtest_sync;
+                Some((place.two_way, w.protects(place), playtest_sync, lanes))
             })
         };
         let Some((two_way, protects, playtest_sync, lanes)) = found else { return };
@@ -800,15 +801,34 @@ impl Hub {
     fn set_settings(&self, settings: Settings) {
         let minutes = idle_minutes(settings.idle_close);
         self.engine.set_keep_cursor(settings.keep_cursor);
-        let lanes: Vec<TargetId> = {
+        let (lanes, places) = {
             let mut state = self.lock();
             crate::telemetry::set(&settings);
+            // Playtest sync switched for every place at once: their switches apply again.
+            let places: Vec<(WorkspaceId, String)> = match state.settings.playtest_sync != settings.playtest_sync {
+                true => state
+                    .account
+                    .workspaces
+                    .iter()
+                    .flat_map(|w| w.places.iter().map(|p| (w.id, p.name.clone())))
+                    .collect(),
+                false => Vec::new(),
+            };
             state.settings = settings;
-            state.sessions.values().filter_map(|s| Some(s.lane.as_ref()?.target.clone())).collect()
+            (state.sessions.values().filter_map(|s| Some(s.lane.as_ref()?.target.clone())).collect::<Vec<_>>(), places)
         };
         // Not a place's own Studio: that one is the user's.
         for lane in lanes.iter().filter(|lane| lane.lane.is_some()) {
             let _ = self.engine.set_idle_close(lane, minutes);
+        }
+        if !places.is_empty() {
+            let hub = self.me.upgrade();
+            std::thread::spawn(move || {
+                let Some(hub) = hub else { return };
+                for (workspace, name) in places {
+                    hub.apply_flags(workspace, &name);
+                }
+            });
         }
     }
 
@@ -1694,7 +1714,7 @@ impl Handler for Hub {
                 }),
             };
             let mode = found.mode.clone();
-            let flags = (found.two_way, found.playtest_sync);
+            let flags = (found.two_way, found.playtest_sync && state.settings.playtest_sync);
             let lane = SessionLane { place: place.clone(), number, folder, target };
             let hidden = hidden.unwrap_or(!state.settings.show_new_studios);
             let minutes = idle_minutes(state.settings.idle_close);

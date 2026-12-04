@@ -315,11 +315,12 @@ impl Hangar {
                 // Hangar sync's switches, checked while on; the place's card tags what they change.
                 if place.mode == hangar_core::SyncMode::Hangar {
                     rows.push(Row::Rule);
-                    for (flag, glyph, label) in [
-                        (PlaceFlag::TwoWay, "refresh", "Two-way sync"),
-                        (PlaceFlag::Protected, "lock", "Protected"),
-                        (PlaceFlag::PlaytestSync, "window", "Playtest sync"),
-                    ] {
+                    // Playtest sync only once turned on in Settings > Places.
+                    let playtest =
+                        self.settings.playtest_sync.then_some((PlaceFlag::PlaytestSync, "window", "Playtest sync"));
+                    let flags =
+                        [(PlaceFlag::TwoWay, "refresh", "Two-way sync"), (PlaceFlag::Protected, "lock", "Protected")];
+                    for (flag, glyph, label) in flags.into_iter().chain(playtest) {
                         rows.push(Row::Item {
                             lead: Lead::Icon(glyph),
                             label: label.into(),

@@ -1413,6 +1413,15 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 )
                 .into_any_element(),
             ]));
+            page = page.child(h2("Advanced")).child(card([setting(
+                "Playtest sync",
+                Some(
+                    "Adds Playtest sync to each place's menu: file edits reach a running playtest's server. Scripts \
+                     already running keep their old code until you restart.",
+                ),
+                toggle(view, "playtest-sync", s.playtest_sync, |s, on| s.playtest_sync = on, cx),
+            )
+            .into_any_element()]));
         }
         Section::Notifications => {
             let n = &s.notify;
