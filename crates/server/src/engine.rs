@@ -1720,9 +1720,12 @@ impl Server {
         luau.then(|| file.to_path_buf())
     }
 
-    /// A bridge's large result, posted to /upload (see `run_for_upload`).
+    /// A bridge's large result, posted to /upload (see `run_for_upload`). Kept only while a command
+    /// for that bridge waits: a late one, or anything else posted here, would stay for good.
     pub(crate) fn upload(&self, bridge: u64, upload: Value) {
-        self.lock().uploads.insert(bridge, upload);
+        if self.link.busy(bridge) {
+            self.lock().uploads.insert(bridge, upload);
+        }
     }
 
     /// Run a command whose result is too large for a poll: the bridge posts it to /upload, then

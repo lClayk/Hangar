@@ -663,3 +663,20 @@ fn a_sync_that_cannot_start_says_why_in_its_log() {
     server.start(&place).unwrap();
     assert!(server.syncing(&place));
 }
+
+#[test]
+fn an_upload_is_kept_only_for_a_command_waiting_on_it() {
+    let (_dir, server, _host, _lane) = hangar_lane();
+    // A late one (its command timed out), or anything a local program posts, is dropped.
+    server.upload(9, json!({ "rgba": "late" }));
+    assert!(server.lock().uploads.is_empty());
+
+    let waiting = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.run_for_upload(1, "render", json!({})))
+    };
+    let command = server.link.poll(1, None, Duration::from_secs(5)).unwrap();
+    server.upload(1, json!({ "rgba": "image" }));
+    server.link.poll(1, Some((command.id, Ok(json!({})))), Duration::ZERO);
+    assert_eq!(waiting.join().unwrap(), Ok(json!({ "rgba": "image" })));
+}
