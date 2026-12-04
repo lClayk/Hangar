@@ -4,7 +4,7 @@
 //! opens.
 
 use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -119,6 +119,38 @@ pub fn render(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     page(top, body("places").child(list))
 }
 
+/// How long a place shows as starting or stopping at most, when its sync never changes.
+const SYNC_PENDING: Duration = Duration::from_secs(20);
+
+impl Hangar {
+    /// Starts or stops place `place`'s sync, and shows it as starting or stopping right away, until
+    /// the host's snapshot shows it on or off (or `SYNC_PENDING` passes).
+    pub fn set_sync(&mut self, place: usize, on: bool, cx: &mut Context<Self>) {
+        let workspace = self.workspace_id();
+        let Some(name) = self.workspace().places.get(place).map(|p| p.name.clone()) else { return };
+        self.run(Command::Sync { workspace, place, on });
+        let key = (workspace, name);
+        self.sync_pending.insert(key.clone(), on);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SYNC_PENDING).await;
+            this.update(cx, |this, cx| {
+                if this.sync_pending.get(&key) == Some(&on) {
+                    this.sync_pending.remove(&key);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Whether place `name` of the current game is starting (true) or stopping (false) after a click.
+    pub fn pending_sync(&self, name: &str) -> Option<bool> {
+        self.sync_pending.get(&(self.workspace_id(), name.to_string())).copied()
+    }
+}
+
 /// A place as one card: its row, what needs the user, then its lanes. Its switches (two-way,
 /// protected, playtest sync) live in its menu; the row tags what they change:
 /// Protected, One-way, Playtest sync.
@@ -127,24 +159,27 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
     let sync = &place.sync;
     let hangar = place.mode == SyncMode::Hangar;
     let serving = sync.state != SyncState::Off;
+    let pending = view.pending_sync(&place.name);
     let protects = hangar && workspace.protects(place);
     let only_files = hangar && !place.flag(PlaceFlag::TwoWay);
     let playtest = hangar && view.settings.playtest_sync && place.flag(PlaceFlag::PlaytestSync);
     let menu_open = view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Place(index));
     let old = old_bridge(view, sync, eid("place-bridge", index), cx);
 
-    let switch_button = (place.mode != SyncMode::None).then(|| {
-        button(
+    let switch_button = (place.mode != SyncMode::None).then(|| match pending {
+        Some(starting) => button(eid("sync", index), if starting { "Starting" } else { "Stopping" }, Tone::Off, None),
+        None => button(
             eid("sync", index),
             if serving { "Stop sync" } else { "Start sync" },
             Tone::Secondary,
             Some(if serving { "stop" } else { "play" }),
         )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.run(Command::Sync { workspace: this.workspace_id(), place: index, on: !serving });
-            cx.notify();
-        }))
+        .on_click(cx.listener(move |this, _, _, cx| this.set_sync(index, !serving, cx))),
     });
+    let dot = match pending {
+        Some(true) if !serving => SyncState::Starting,
+        _ => sync.state,
+    };
     let head =
         card_row()
             .id(eid("place", index))
@@ -154,7 +189,7 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
                     this.open_menu(MenuKind::Place(index), e.position, Anchor::TopLeft, cx)
                 }),
             )
-            .child(view.sync_dot(&place.name, 0, sync.state))
+            .child(view.sync_dot(&place.name, 0, dot))
             .child(
                 div()
                     .flex()
@@ -292,7 +327,12 @@ fn health(view: &Hangar, index: usize, place: &Place, old_bridge: bool, cx: &mut
     let open = move |this: &mut Hangar, window: &mut Window, cx: &mut Context<Hangar>| {
         this.open_sync(name.clone(), 0, window, cx)
     };
-    let word = link(eid("place-sync", index), state_word(sync, &place.mode))
+    let word = match view.pending_sync(&place.name) {
+        Some(true) if sync.state == SyncState::Off => "Starting".to_string(),
+        Some(false) if sync.state != SyncState::Off => "Stopping".to_string(),
+        _ => state_word(sync, &place.mode),
+    };
+    let word = link(eid("place-sync", index), word)
         .when(sync.state == SyncState::Error, |l| l.text_color(rgb(c().red)))
         .tip(tip("Sync diagnostics"))
         .on_click(cx.listener({
@@ -629,12 +669,8 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
         .position(|p| p.name == sheet.place)
         .filter(|_| sheet.lane == 0 && sync.state == SyncState::Off && mode != SyncMode::None)
         .map(|place| {
-            button("sync-start", "Start sync", Tone::Secondary, Some("play")).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.run(Command::Sync { workspace: this.workspace_id(), place, on: true });
-                    cx.notify();
-                },
-            ))
+            button("sync-start", "Start sync", Tone::Secondary, Some("play"))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_sync(place, true, cx)))
         });
     div()
         .pb(px(20.))

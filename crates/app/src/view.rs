@@ -185,6 +185,9 @@ pub struct Hangar {
     pub github_seq: u64,
     /// What the last checks of linked skills found, by source URL.
     pub skill_checks: HashMap<String, SourceCheck>,
+    /// Places whose sync the user just started (true) or stopped (false), by game and place name,
+    /// until a snapshot shows it (see `set_sync`). Starting a sync can take a few seconds.
+    pub sync_pending: HashMap<(WorkspaceId, String), bool>,
     /// Skills Claude Code and Codex keep that the current game's list lacks (`skills::find`).
     pub found: Vec<hangar_core::skills::Found>,
     /// A Check for updates is on its way.
@@ -373,6 +376,7 @@ impl Hangar {
             guidance_editor: None,
             github_seq: 0,
             skill_checks: HashMap::new(),
+            sync_pending: HashMap::new(),
             found: Vec::new(),
             checking: false,
             gh: None,
@@ -780,6 +784,13 @@ impl Hangar {
         let (offset, max) = (self.output_scroll.offset(), self.output_scroll.max_offset());
         let at_bottom = -offset.y >= max.y - px(4.);
         self.account = account;
+        // A place stays starting or stopping until its sync is on or off.
+        let account = &self.account;
+        self.sync_pending.retain(|(id, name), starting| {
+            let place =
+                account.workspaces.iter().find(|w| w.id == *id).and_then(|w| w.places.iter().find(|p| &p.name == name));
+            place.is_some_and(|p| (p.sync.state == SyncState::Off) == *starting)
+        });
         self.studios = snapshot.studios;
         self.open = snapshot.open;
         self.notice = snapshot.notice;
