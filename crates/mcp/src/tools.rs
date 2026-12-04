@@ -85,15 +85,17 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::App,
             json!({
                 "name": "lane",
-                "description": "Your lane of a place: its folder in your working copy, synced into a Studio of its \
-                    own. open gives the folder; edit files there; open again to change hidden or keep_cursor. close \
-                    closes its Studio. Playtests leave the user's cursor alone while its Studio is hidden; \
-                    keep_cursor true does so in a shown one too, so mouse lock never grabs the user's mouse.",
+                "description": "Where you work on a place. In the game folder itself, open gives you the place's own \
+                    Studio while the user has it open and syncing; otherwise your lane: the place's folder in your \
+                    working copy, synced into a Studio of its own. open gives the folder; edit files there; open again \
+                    to change hidden or keep_cursor. close closes a lane's Studio; the place's own stays open. \
+                    Playtests leave the user's cursor alone while its Studio is hidden; keep_cursor true does so in a \
+                    shown one too, so mouse lock never grabs the user's mouse.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["open", "close"]},
                     "place": {"type": "string", "description": "For open"},
-                    "hidden": {"type": "boolean", "description": "For open: Studio without a window. Omit for the \
-                        user's setting."},
+                    "hidden": {"type": "boolean", "description": "For open: a lane's Studio without a window. Omit \
+                        for the user's setting."},
                     "keep_cursor": {"type": "boolean", "description": "For open: playtests leave the user's cursor \
                         alone, hidden or shown. Omit to keep it only while hidden. The user's setting can overrule \
                         it."}}},
@@ -456,6 +458,14 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             _ => Ok(places(cwd, &session.call(&ListPlaces)?, true)),
         },
         "lane" => Ok(match session.call(&parse::<LaneCall>(args)?)? {
+            Some(lane) if lane.lane == 0 => {
+                let folder = studio::shown(cwd, &lane.folder.to_string_lossy());
+                format!(
+                    "You work in {}'s own Studio, the user's: edit files in {folder}. Each save syncs into it, where \
+                     the Studio tools work. The user may watch, and other agents in this folder share it.",
+                    lane.place
+                )
+            }
             Some(lane) => {
                 let studio = match lane.studio {
                     Studio::Shown => "its Studio, which the user sees",

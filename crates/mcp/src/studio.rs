@@ -39,8 +39,8 @@ pub fn hint(session: &Session, error: String) -> String {
         return error;
     }
     match session.host() {
-        HostKind::App => "Your lane's Studio is not open: the user closed it, or it closed after sitting idle. \
-            lane open opens it again."
+        HostKind::App => "Your Studio is not open: the user closed it, or it closed after sitting idle. lane open \
+            opens one again."
             .into(),
         _ => format!(
             "No Studio is connected. In Studio, click Hangar in the Plugins tab, then Connect on port {}.",

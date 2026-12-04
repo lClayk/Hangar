@@ -281,7 +281,7 @@ impl Hub {
         }
         let mut studios: Vec<LaneStudio> = Vec::new();
         for session in state.sessions.values() {
-            let Some(lane) = &session.lane else { continue };
+            let Some(lane) = session.lane.as_ref().filter(|l| l.target.lane.is_some()) else { continue };
             let status = self.engine.status(&lane.target);
             let open = status.as_ref().map(|s| studio(s.studio)).filter(|s| *s != Studio::Closed);
             let known = studios
@@ -320,7 +320,7 @@ impl Hub {
         let state = self.lock();
         let mut lanes: Vec<(WorkspaceId, String, u8, TargetId, bool)> = Vec::new();
         for session in state.sessions.values() {
-            let Some(lane) = &session.lane else { continue };
+            let Some(lane) = session.lane.as_ref().filter(|l| l.target.lane.is_some()) else { continue };
             let Some(status) = self.engine.status(&lane.target) else { continue };
             let open = studio(status.studio);
             if open != Studio::Closed && !lanes.iter().any(|(.., target, _)| *target == lane.target) {
@@ -806,8 +806,9 @@ impl Hub {
             state.settings = settings;
             state.sessions.values().filter_map(|s| Some(s.lane.as_ref()?.target.clone())).collect()
         };
-        for lane in lanes {
-            let _ = self.engine.set_idle_close(&lane, minutes);
+        // Not a place's own Studio: that one is the user's.
+        for lane in lanes.iter().filter(|lane| lane.lane.is_some()) {
+            let _ = self.engine.set_idle_close(lane, minutes);
         }
     }
 
@@ -987,7 +988,7 @@ impl Hub {
     }
 
     /// Removes the lanes no live session uses any more, off this thread: closes their Studios and
-    /// stops their servers. Their files stay.
+    /// stops their servers. Their files stay, and a place's own Studio (lane 0) stays open.
     fn close_lanes(&self, lanes: Vec<TargetId>) {
         let unused: Vec<TargetId> = {
             let state = self.lock();
@@ -1002,8 +1003,10 @@ impl Hub {
         std::thread::spawn(move || {
             let Some(hub) = hub else { return };
             for lane in unused {
-                if let Some(name) = &lane.lane {
-                    let _ = hub.engine.remove_lane(&lane.place, name);
+                match &lane.lane {
+                    Some(name) => _ = hub.engine.remove_lane(&lane.place, name),
+                    // A place's own Studio stays open; only its agents' cursor choice goes.
+                    None => _ = hub.engine.set_agent_keep_cursor(&lane, None),
                 }
             }
         });
@@ -1670,15 +1673,26 @@ impl Handler for Hub {
             let folder = lane_folder(game, &found.folder, &copy).ok_or_else(|| {
                 ControlError::bad(format!("{place}'s project folder is outside the game folder, so it has no lane."))
             })?;
-            let target = TargetId::lane(&place_key(workspace, &place), &lane_key(&copy));
+            let key = place_key(workspace, &place);
+            // In the game folder itself an agent works in the place's own Studio (lane 0) while it is
+            // open and syncing, as the user does; files must reach it, so never a protected one.
+            let own = lane_key(&copy) == lane_key(game)
+                && !w.protects(found)
+                && self.engine.studios().iter().any(|s| s.syncs.as_deref() == Some(key.as_str()));
+            let target = match own {
+                true => TargetId::place(&key),
+                false => TargetId::lane(&key, &lane_key(&copy)),
+            };
             // Sessions in the same working copy share a lane and its number.
             let others = state.sessions.iter().filter(|(id, s)| **id != session && s.workspace == workspace);
             let lanes: Vec<&SessionLane> =
                 others.filter_map(|(_, s)| s.lane.as_ref()).filter(|l| l.place == place).collect();
-            let number =
-                lanes.iter().find(|l| l.target == target).map(|l| l.number).unwrap_or_else(|| {
+            let number = match own {
+                true => 0,
+                false => lanes.iter().find(|l| l.target == target).map(|l| l.number).unwrap_or_else(|| {
                     (1..=u8::MAX).find(|n| !lanes.iter().any(|l| l.number == *n)).unwrap_or(u8::MAX)
-                });
+                }),
+            };
             let mode = found.mode.clone();
             let flags = (found.two_way, found.playtest_sync);
             let lane = SessionLane { place: place.clone(), number, folder, target };
@@ -1697,6 +1711,15 @@ impl Handler for Hub {
         };
         if let Some(previous) = previous {
             self.close_lanes(vec![previous.target]);
+        }
+        // The place's own Studio is the user's: it stays as they left it, shown or hidden, and open.
+        if lane.target.lane.is_none() {
+            self.engine.set_agent_keep_cursor(&lane.target, keep_cursor).map_err(ControlError::bad)?;
+            (self.changed)();
+            let status =
+                self.engine.status(&lane.target).ok_or_else(|| ControlError::bad("The place stopped syncing."))?;
+            self.record(session, EventKind::Lane { place: lane.place.clone(), lane: 0, open: true });
+            return Ok(Some(Lane { place: lane.place, lane: 0, folder: lane.folder, studio: studio(status.studio) }));
         }
         let (place_name, lane_name) = (lane.target.place.clone(), lane.target.lane.clone().unwrap_or_default());
         self.engine.add_lane(&place_name, &lane_name, &lane.folder, mode).map_err(ControlError::bad)?;
@@ -1731,7 +1754,11 @@ impl Handler for Hub {
                 };
                 // The session's lane, and the places that sync.
                 let lane = lane.and_then(|l| {
-                    self.engine.status(&l.target).map(|s| target_sync(format!("{} lane {}", l.place, l.number), s))
+                    let name = match l.number {
+                        0 => l.place.clone(),
+                        n => format!("{} lane {n}", l.place),
+                    };
+                    self.engine.status(&l.target).map(|s| target_sync(name, s))
                 });
                 let places = places
                     .into_iter()
@@ -2100,6 +2127,7 @@ impl Hub {
                     .values()
                     .filter(|s| s.workspace == w.id)
                     .filter_map(|s| s.lane.as_ref().filter(|l| l.place == place.name).map(|l| l.number))
+                    .filter(|number| *number > 0)
                     .collect();
                 // Sessions sharing a working copy share its lane.
                 lanes.sort_unstable();
