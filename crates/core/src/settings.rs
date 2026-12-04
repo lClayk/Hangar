@@ -121,9 +121,9 @@ choice!(
 );
 
 choice!(
-    /// What the title bar's switcher picks: one game at a time, or a workspace of games shown
-    /// together (`Workspace::group`).
-    Switcher { Games => "Games", Workspaces => "Workspaces" }
+    /// What the title bar's switcher picks: a workspace of games shown together
+    /// (`Workspace::group`), the default, or one game at a time.
+    Switcher default Workspaces { Games => "Games", Workspaces => "Workspaces" }
 );
 
 choice!(
@@ -323,9 +323,9 @@ mod tests {
         assert!(settings.theme == Theme::Obsidian && settings.welcomed && settings.count_installs);
         assert_eq!(settings.pictures, ["background.jpg"]);
         assert_eq!(settings.expiry_warning, ExpiryWarning::TwoWeeks, "the default, though listed second");
-        assert_eq!(settings.switcher, Switcher::Games, "games one at a time, as before workspaces");
-        let grouped = Settings::read(br#"{"switcher": "workspaces"}"#).unwrap();
-        assert_eq!(grouped.switcher, Switcher::Workspaces);
+        assert_eq!(settings.switcher, Switcher::Workspaces, "the default, though listed second");
+        let single = Settings::read(br#"{"switcher": "games"}"#).unwrap();
+        assert_eq!(single.switcher, Switcher::Games);
     }
 
     #[test]

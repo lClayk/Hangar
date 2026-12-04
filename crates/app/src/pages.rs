@@ -1358,7 +1358,8 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
     let mut page = column();
     match section {
         Section::Appearance => {
-            page = page.children(appearance::themes(view, cx)).child(h2("Sidebar")).child(card([
+            // The sidebar's settings come first; the themes follow, a long run of tiles.
+            page = page.child(h2("Sidebar").mt_0()).child(card([
                 setting(
                     "Switch between",
                     Some("Games shows one game at a time. Workspaces shows a group of games together."),
@@ -1372,6 +1373,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 )
                 .into_any_element(),
             ]));
+            page = page.children(appearance::themes(view, cx));
         }
         Section::Agents => {
             page = page

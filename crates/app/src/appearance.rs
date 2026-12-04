@@ -2,7 +2,6 @@
 //! small window in that theme's look. Tiles draw from gradients and thumbnails, never the full
 //! pictures. The user's own pictures come last, with a tile that adds more.
 
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{Choice, ColorMode, Command, Theme};
 
@@ -19,12 +18,12 @@ const TILE: (f32, f32) = (152., 86.);
 /// The theme groups, each a heading over a row of tiles.
 pub fn themes(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
     let mut out = Vec::new();
-    for (index, name) in ["Solid", "Gradient", "Halftone"].into_iter().enumerate() {
+    for name in ["Solid", "Gradient", "Halftone"] {
         let mut row = div().flex().flex_wrap().gap(px(14.));
         for &theme in Theme::ALL.iter().filter(|&&theme| group(theme) == name) {
             row = row.child(tile(view, theme, cx));
         }
-        let heading = h2(name).when(index == 0, |d| d.mt_0());
+        let heading = h2(name);
         // Solid and gradient themes come in dark and light; the switch sits after the first heading.
         let heading = match name {
             "Solid" => heading.flex().items_center().gap(px(12.)).child(mode_switch(view, cx)),
