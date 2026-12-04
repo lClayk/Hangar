@@ -561,7 +561,7 @@ impl Hangar {
 
     /// The agents the sidebar lists, as (game, agent), in Overview's order: those of the games in
     /// `scope` but settled ones, or, with "Hide finished agents" on, those still going. The open
-    /// one always shows.
+    /// one always shows (a settled one under Settled, `settled_agents`).
     pub fn visible_agents(&self) -> Vec<(usize, usize)> {
         let hide = self.settings.hide_finished;
         let games = &self.account.workspaces;
@@ -569,20 +569,16 @@ impl Hangar {
             .into_iter()
             .filter(|&(w, i)| {
                 let agent = &games[w].agents[i];
-                let hidden = agent.settled || (hide && finished(agent.status()));
-                !hidden || self.is_open(w, Page::Agent(i))
+                // A settled one lists under Settled, even while open.
+                !agent.settled && (!(hide && finished(agent.status())) || self.is_open(w, Page::Agent(i)))
             })
             .collect()
     }
 
-    /// The settled agents of the games in `scope`, in Overview's order, but the one open, which
-    /// `visible_agents` lists.
+    /// The settled agents of the games in `scope`, in Overview's order.
     pub fn settled_agents(&self) -> Vec<(usize, usize)> {
         let games = &self.account.workspaces;
-        by_attention_in(&self.account, &self.scope())
-            .into_iter()
-            .filter(|&(w, i)| games[w].agents[i].settled && !self.is_open(w, Page::Agent(i)))
-            .collect()
+        by_attention_in(&self.account, &self.scope()).into_iter().filter(|&(w, i)| games[w].agents[i].settled).collect()
     }
 
     /// Whether `page` of game `w` is the one showing.
@@ -1300,7 +1296,8 @@ impl Hangar {
         // Settled agents wait folded at the end, a click away.
         let settled = self.settled_agents();
         if !settled.is_empty() {
-            let open = self.settled_open;
+            // It unfolds while one of its agents is open, so that one keeps its place.
+            let open = self.settled_open || settled.iter().any(|&(w, i)| self.is_open(w, Page::Agent(i)));
             agents = agents.child(
                 div()
                     .id("nav-settled")
