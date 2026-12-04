@@ -75,7 +75,9 @@ jobs:
           cache-on-failure: true
       # Optimized dependencies are for using dev builds; the lint and tests only pay for them.
       - name: Leave dependencies unoptimized
-        run: printf "[profile.dev.package.'*']\nopt-level = 0\n" >> ~/.cargo/config.toml
+        run: |
+          mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
+          printf "[profile.dev.package.'*']\nopt-level = 0\n" >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
