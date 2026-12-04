@@ -66,7 +66,9 @@ impl Watcher {
                     pending.retain(|p| skip.remove(p).is_none());
                     drop(skip);
                     if !pending.is_empty() {
-                        on_change(std::mem::take(pending).into_iter().collect());
+                        let batch = std::mem::take(pending).into_iter().collect();
+                        // A panic handling one batch must not end this thread, or sync stops for good.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_change(batch)));
                     }
                 };
                 // Blocks with no timeout while nothing is pending, so an idle watcher costs nothing.
