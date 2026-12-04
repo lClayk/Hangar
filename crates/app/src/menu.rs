@@ -485,7 +485,7 @@ impl Hangar {
             MenuAction::EditKey(key) => self.open_key(Some(key), window, cx),
             MenuAction::RecheckKey(key) => self.recheck_key(key, cx),
             MenuAction::RemoveKey(key) => self.confirm(crate::forms::Confirm::RemoveKey(key), window, cx),
-            MenuAction::SyncPlace(place, on) => self.run(Command::Sync { workspace: self.workspace_id(), place, on }),
+            MenuAction::SyncPlace(place, on) => self.set_sync(place, on, cx),
             MenuAction::EditPlace(place) => self.open_place(Some(place), window, cx),
             MenuAction::OpenInStudio(place) => self.open_in_studio(place, cx),
             MenuAction::PlaceFlag(place, flag) => {
