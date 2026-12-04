@@ -645,6 +645,16 @@ fn strip_ansi(line: &str) -> String {
     out
 }
 
+/// The log line for what a Studio edit wrote: the first few files, then how many more, so a batch
+/// of hundreds stays one readable line (the full list travels with the line's `StudioWrite`).
+fn edit_line(files: &[String]) -> String {
+    const SHOWN: usize = 5;
+    match files.len().checked_sub(SHOWN).filter(|more| *more > 0) {
+        Some(more) => format!("Studio edit: {} and {more} more", files[..SHOWN].join(", ")),
+        None => format!("Studio edit: {}", files.join(", ")),
+    }
+}
+
 /// FNV-1a, for short stable names derived from paths.
 pub fn short_hash(text: &str) -> String {
     let hash = text.bytes().fold(0x811c_9dc5u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
@@ -1355,7 +1365,7 @@ impl Server {
         // "Studio edit: wrote ..." then a "Not written: ..." line per skipped change; the first
         // line carries the batch.
         let lines: Vec<String> = (!files.is_empty())
-            .then(|| format!("Studio edit: {}", files.join(", ")))
+            .then(|| edit_line(&files))
             .into_iter()
             .chain(skipped.iter().map(|line| format!("Not written: {line}")))
             .collect();

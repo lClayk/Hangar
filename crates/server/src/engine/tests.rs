@@ -680,3 +680,14 @@ fn an_upload_is_kept_only_for_a_command_waiting_on_it() {
     server.link.poll(1, Some((command.id, Ok(json!({})))), Duration::ZERO);
     assert_eq!(waiting.join().unwrap(), Ok(json!({ "rgba": "image" })));
 }
+
+#[test]
+fn a_large_studio_edit_logs_one_short_line() {
+    let files: Vec<String> = (1..=300).map(|n| format!("wrote src/Module{n}.luau")).collect();
+    assert_eq!(
+        edit_line(&files),
+        "Studio edit: wrote src/Module1.luau, wrote src/Module2.luau, wrote src/Module3.luau, wrote src/Module4.luau, \
+         wrote src/Module5.luau and 295 more"
+    );
+    assert_eq!(edit_line(&files[..5]).matches("wrote").count(), 5);
+}
