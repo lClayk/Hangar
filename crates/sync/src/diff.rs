@@ -131,6 +131,12 @@ pub(crate) fn diff(old: &Node, new: &Node, id: &str, patch: &mut Patch, errors: 
         patch.updated.push(Updated { id, name, source, model, properties, attributes, material_colors });
     }
 
+    // A model file's children come from its cached parse, so an unchanged model hands the same
+    // children to every build; skip working out ids for (often thousands of) them.
+    let same = |(a, b): (&Arc<Node>, &Arc<Node>)| Arc::ptr_eq(a, b);
+    if old.children.len() == new.children.len() && old.children.iter().zip(&new.children).all(same) {
+        return;
+    }
     let old_ids = child_ids(id, &old.children);
     let new_ids = child_ids(id, &new.children);
     let old_by_id: HashMap<&str, &Arc<Node>> = old_ids.iter().map(String::as_str).zip(&old.children).collect();
