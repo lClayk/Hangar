@@ -21,7 +21,7 @@ use crate::ipc::{self, ToHost, ToWindow, Unclean};
 use crate::telemetry::{self, Usage};
 use crate::tray::{self, Tray};
 use crate::updates::{self, Updater};
-use crate::{instance, log, platform, startup};
+use crate::{connect, instance, log, platform, startup};
 
 /// What the tray, second launches, the hub and the window process ask of the host.
 pub enum Msg {
@@ -425,9 +425,8 @@ pub fn run() {
     updates::remove_replaced(&app_dir);
     let Some(data) = hangar_core::data_dir() else { return platform::show_error("Hangar has no data folder.") };
     let store = Store::new(data.clone());
-    let first_run = !store.has_account();
-    let account = match Hub::load(&store) {
-        Ok(account) => account,
+    let (account, account_aside) = match Hub::load(&store) {
+        Ok(loaded) => loaded,
         Err(error) => {
             log::line(&format!("could not load the keys and games: {error}"));
             return platform::show_error(&format!(
@@ -436,7 +435,7 @@ pub fn run() {
             ));
         }
     };
-    let settings = Settings::load();
+    let (settings, settings_aside) = Settings::load_or_set_aside(SystemTime::now());
     let beta = settings.beta_updates;
     telemetry::init(data.clone(), &settings);
     let hub = Hub::new(store, account, settings, data, || {
@@ -454,7 +453,19 @@ pub fn run() {
             .map(|_| Unclean::Host);
     telemetry::track(Usage::AppStarted { os_build: telemetry::os_build(), debug: cfg!(debug_assertions), beta });
     telemetry::scan_crashes();
-    if let Some(what) = startup::on_start(first_run) {
+    for (what, aside) in [("keys and games", account_aside), ("settings", settings_aside)] {
+        let Some(aside) = aside else { continue };
+        let name = aside.path.file_name().unwrap_or_default().to_string_lossy();
+        log::line(&format!("could not read the {what}, kept the file as {name}: {}", aside.error));
+        hub.notice(format!(
+            "Your {what} could not be read. The file was kept as {name} in Hangar's data folder, and Hangar started without it."
+        ));
+    }
+    // Run from inside the ZIP, Hangar.exe is alone in a temp folder: nothing may point at it.
+    if !connect::extracted() {
+        log::line("HangarMCP is not beside Hangar.exe, so startup and agent connections are off");
+        hub.notice(connect::EXTRACT.into());
+    } else if let Some(what) = startup::on_start() {
         log::line(what);
     }
     let handler: Arc<dyn Handler> = hub.clone();

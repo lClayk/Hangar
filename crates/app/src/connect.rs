@@ -152,6 +152,16 @@ pub fn server() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(&name))
 }
 
+/// What to do when HangarMCP is not beside Hangar: Explorer runs an exe opened inside a ZIP from a
+/// temp folder, alone.
+pub const EXTRACT: &str = "Extract the whole ZIP first, then run Hangar from that folder.";
+
+/// Whether HangarMCP is beside the running Hangar. When it is not, nothing may point at this exe:
+/// not Start with Windows, not an agent's MCP config.
+pub fn extracted() -> bool {
+    server().is_file()
+}
+
 /// Where `client` stands against `server` (this Hangar's HangarMCP.exe). Reads its config file.
 pub fn hookup(client: Client, server: &Path) -> Result<Hookup, String> {
     if cli::on_path(client.cli()).is_none() {
@@ -198,6 +208,9 @@ fn same_path(a: &str, b: &str) -> bool {
 }
 
 fn add(client: Client, server: &Path) -> Result<(), String> {
+    if !server.is_file() {
+        return Err(EXTRACT.into());
+    }
     let args = client.add_args(server);
     run(client, &args.iter().map(String::as_str).collect::<Vec<_>>())
 }
