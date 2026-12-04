@@ -1365,6 +1365,15 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                         choice(view, "idle-close", s.idle_close, |s, v| s.idle_close = v, cx),
                     )
                     .into_any_element(),
+                    setting(
+                        "Keep your cursor",
+                        Some(
+                            "Playtests in a hidden Studio leave your mouse alone. Agents can ask for it in a shown \
+                             one too, and with Agent turn it off.",
+                        ),
+                        choice(view, "keep-cursor", s.keep_cursor, |s, v| s.keep_cursor = v, cx),
+                    )
+                    .into_any_element(),
                     editor_row(view, cx).into_any_element(),
                 ]))
                 .child(h2("Approvals"))

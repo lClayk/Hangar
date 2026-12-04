@@ -459,6 +459,10 @@ pub enum LaneCall {
         /// Studio without a window; None leaves it to the user's setting.
         #[serde(default)]
         hidden: Option<bool>,
+        /// Playtests in the lane's Studio keep the user's cursor, hidden or shown; None keeps it while
+        /// hidden. The user's keep cursor setting can overrule it. Each open says it again.
+        #[serde(default)]
+        keep_cursor: Option<bool>,
     },
     Close,
 }

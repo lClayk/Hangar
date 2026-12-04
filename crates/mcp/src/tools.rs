@@ -86,12 +86,17 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "lane",
                 "description": "Your lane of a place: its folder in your working copy, synced into a Studio of its \
-                    own. open gives the folder; edit files there. close closes its Studio.",
+                    own. open gives the folder; edit files there; open again to change hidden or keep_cursor. close \
+                    closes its Studio. Playtests leave the user's cursor alone while its Studio is hidden; \
+                    keep_cursor true does so in a shown one too, so mouse lock never grabs the user's mouse.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["open", "close"]},
                     "place": {"type": "string", "description": "For open"},
                     "hidden": {"type": "boolean", "description": "For open: Studio without a window. Omit for the \
-                        user's setting."}}},
+                        user's setting."},
+                    "keep_cursor": {"type": "boolean", "description": "For open: playtests leave the user's cursor \
+                        alone, hidden or shown. Omit to keep it only while hidden. The user's setting can overrule \
+                        it."}}},
             }),
         ),
         (

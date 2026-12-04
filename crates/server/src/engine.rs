@@ -271,8 +271,15 @@ pub trait Host: Send + Sync + 'static {
     fn activate(&self, _token: &str) -> bool {
         false
     }
-    /// Whether a playtest asking runs in a hidden Studio, so its client keeps the cursor free.
+    /// Whether the playtest asking keeps the user's cursor, so its client keeps the mouse free (as
+    /// in a hidden Studio). Asked every few seconds while a playtest runs.
     fn keep_cursor(&self, _connection: Option<Connection>) -> bool {
+        false
+    }
+    /// Whether a playtest an Edit-mode bridge's Studio starts now keeps the user's cursor; its
+    /// answers say so, and the bridge starts a solo playtest already keeping it. Asked for each poll
+    /// and answer; call `Server::recheck_keep_cursor` when it may have changed.
+    fn bridge_keeps_cursor(&self, _bridge: u64) -> bool {
         false
     }
 }
@@ -1844,9 +1851,18 @@ impl Server {
 
     // ------------------------------------------------------------- the bridge port
 
-    /// A bridge's poll: record what it says, then answer at once with a sync it lacks, or hold it
-    /// until its next command or sync (BRIDGE_HOLD at most). Answers {"command", "sync"|"hydrate",
-    /// "owned", "writeback", "rojo", "host", "project", "revision", "applied", "pending"}.
+    /// Have every Edit-mode bridge look at `Host::bridge_keeps_cursor` again, as after its Studio
+    /// was hidden or shown or the keep cursor choice changed. One whose answer changed hears at once.
+    pub fn recheck_keep_cursor(&self) {
+        let edits: Vec<u64> =
+            self.lock().bridges.iter().filter(|(_, b)| b.context == Context::Edit).map(|(id, _)| *id).collect();
+        edits.into_iter().for_each(|bridge| self.link.nudge(bridge));
+    }
+
+    /// A bridge's poll: record what it says, then answer at once with a sync it lacks, or with a
+    /// keepCursor it has wrong, or hold it until its next command or sync (BRIDGE_HOLD at most).
+    /// Answers {"command", "sync"|"hydrate", "owned", "writeback", "keepCursor", "rojo", "host",
+    /// "project", "revision", "applied", "pending"}.
     pub(crate) fn poll_bridge(self: &Arc<Self>, id: u64, mut poll: Poll, connection: Option<Connection>) -> Value {
         let mut result = poll.result.take().map(|result| {
             let outcome = match result.ok {
@@ -1859,17 +1875,24 @@ impl Server {
         // so its widget shows them.
         let choosing = |server: &Self| server.lock().bridges.get(&id).map(|b| b.sync.choosing);
         let before = choosing(self);
+        let (edit, told) = (poll.context == Context::Edit, poll.keep_cursor);
         self.report_bridge(id, poll, connection);
         let tell = before.is_none() || (choosing(self) == Some(true) && before == Some(false));
         let deadline = Instant::now() + BRIDGE_HOLD;
         loop {
             let mut answer = self.sync_answer(id);
-            let urgent = tell || !answer.is_empty();
+            // A bridge with the wrong idea of keepCursor hears at once: a playtest may start any time.
+            let keep = || edit.then(|| self.host.bridge_keeps_cursor(id));
+            let outdated = told.zip(keep()).is_some_and(|(told, keep)| told != keep);
+            let urgent = tell || outdated || !answer.is_empty();
             let hold = if urgent { Duration::ZERO } else { deadline.saturating_duration_since(Instant::now()) };
             let command = self.link.poll(id, result.take(), hold);
             // A nudge with nothing new for this bridge (another Studio's patch) holds on.
             if command.is_some() || urgent || Instant::now() >= deadline {
                 answer.insert("command".into(), json!(command));
+                if let Some(keep) = keep() {
+                    answer.insert("keepCursor".into(), json!(keep));
+                }
                 if let Some(on) = self.writeback_for(id) {
                     answer.insert("writeback".into(), json!(on));
                 }

@@ -12,8 +12,8 @@ const STARTUP: std::time::Duration = std::time::Duration::from_secs(45);
 mod platform {
     use std::collections::HashMap;
     use std::io;
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::Instant;
 
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
@@ -28,22 +28,25 @@ mod platform {
         JobObjectAssociateCompletionPortInformation, JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
     use windows::Win32::System::Threading::{
-        GetProcessId, INFINITE, OpenProcess, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-        WaitForSingleObject,
+        GetProcessId, INFINITE, OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
     };
+    use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GW_OWNER, GetForegroundWindow, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-        IsWindowVisible, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync,
+        CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_SHOW, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
+        GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+        IsWindowVisible, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW, QS_ALLINPUT, SW_HIDE,
+        SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
     };
     use windows::core::{BOOL, HSTRING, w};
 
     /// The windows `hide` hid, by process, so `show` brings back the same ones.
     static HIDDEN: Mutex<Option<HashMap<u32, Vec<isize>>>> = Mutex::new(None);
-    /// Processes opened hidden that are still starting, each with the number of its hiding loop;
-    /// `show` takes one out to end its hiding.
-    static STARTING: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+    /// Processes opened hidden that are still starting, each with when its hiding ends. `show` takes
+    /// one out to end its hiding, and windows are only hidden under this lock, so a show is never undone.
+    static STARTING: Mutex<Starting> = Mutex::new(Starting { processes: Vec::new(), hooked: false });
     /// Hidden Studios in a job of ours, by process, with the Studios they started since: a
     /// multiplayer playtest's server and clients.
     static FAMILIES: Mutex<Option<HashMap<u32, Family>>> = Mutex::new(None);
@@ -61,14 +64,24 @@ mod platform {
         adopted: Vec<(u32, isize)>,
     }
 
+    struct Starting {
+        processes: Vec<(u32, Instant)>,
+        /// The `hide_as_shown` thread runs; it ends once no process is starting.
+        hooked: bool,
+    }
+
     // Job notifications, from winnt.h.
     const ACTIVE_PROCESS_ZERO: u32 = 4;
     const NEW_PROCESS: u32 = 6;
     const EXIT_PROCESS: u32 = 7;
     const ABNORMAL_EXIT_PROCESS: u32 = 8;
 
-    fn families() -> std::sync::MutexGuard<'static, Option<HashMap<u32, Family>>> {
+    fn families() -> MutexGuard<'static, Option<HashMap<u32, Family>>> {
         FAMILIES.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn starting() -> MutexGuard<'static, Starting> {
+        STARTING.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// The Studios this one started that are still running.
@@ -258,32 +271,33 @@ mod platform {
                     }
                 }
                 NEW_PROCESS if pid != root && crate::procs::is_studio(pid) => {
-                    // A running Studio `watch` added is reported too; it is not starting.
-                    let Some(new) = families().as_mut().and_then(|families| families.get_mut(&root)).map(|family| {
-                        let new = !family.members.contains(&pid);
-                        if new {
-                            family.members.push(pid);
-                        }
-                        new
-                    }) else {
+                    // A running Studio `watch` added is reported too; it is not starting. Hidden
+                    // under the lock `show` takes first, so a playtest starting as it runs stays shown.
+                    let mut families = families();
+                    let Some(family) = families.as_mut().and_then(|families| families.get_mut(&root)) else {
                         continue;
                     };
-                    if new && hidden(root) != Some(false) {
+                    if family.members.contains(&pid) {
+                        continue;
+                    }
+                    family.members.push(pid);
+                    if family.hidden && hidden(root) != Some(false) {
                         hide_while_starting(pid, Instant::now() + super::STARTUP);
                     }
-                    if new {
-                        crate::studio_sound::sync(); // in case its sound started before this
-                    }
+                    drop(families);
+                    crate::studio_sound::sync(); // in case its sound started before this
                 }
                 EXIT_PROCESS | ABNORMAL_EXIT_PROCESS if pid != root => {
                     if let Some(family) = families().as_mut().and_then(|families| families.get_mut(&root)) {
                         family.members.retain(|member| *member != pid);
                         family.heard.retain(|member| *member != pid);
                     }
+                    forget_windows(pid);
                 }
                 // The family ends with its Studio, whose process number may be reused, even when a
                 // process it started (such as an updater relaunching Studio) lives on.
                 EXIT_PROCESS | ABNORMAL_EXIT_PROCESS | ACTIVE_PROCESS_ZERO => {
+                    forget_windows(root);
                     if let Some(family) = families().as_mut().and_then(|families| families.remove(&root)) {
                         for job in family.adopted.iter().map(|(_, job)| *job).chain([family.job]) {
                             // SAFETY: each job handle came from CreateJobObjectW and is closed once.
@@ -294,6 +308,11 @@ mod platform {
                 _ => {}
             }
         }
+    }
+
+    /// Drop the windows `hide` remembered for a process that exited.
+    fn forget_windows(pid: u32) {
+        HIDDEN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(|hidden| hidden.remove(&pid));
     }
 
     fn owner(window: HWND) -> u32 {
@@ -322,16 +341,37 @@ mod platform {
         unsafe { IsWindowVisible(window) }.as_bool()
     }
 
+    fn title(window: HWND) -> String {
+        let mut text = [0u16; 2048];
+        // SAFETY: `text` is a writable buffer of its own length.
+        let length = unsafe { GetWindowTextW(window, &mut text) };
+        String::from_utf16_lossy(&text[..length.max(0) as usize])
+    }
+
+    fn owned(window: HWND) -> bool {
+        // SAFETY: a plain query.
+        unsafe { GetWindow(window, GW_OWNER) }.is_ok_and(|owner| !owner.is_invalid())
+    }
+
     /// Studio's main window: the unowned one titled "<place> - Roblox Studio".
     fn main_window(pid: u32) -> Option<HWND> {
-        windows_of(pid).into_iter().find(|window| {
-            let mut text = [0u16; 2048];
-            // SAFETY: `text` is a writable buffer of its own length; GetWindow only reads.
-            let (length, owned) = unsafe {
-                (GetWindowTextW(*window, &mut text), GetWindow(*window, GW_OWNER).is_ok_and(|o| !o.is_invalid()))
-            };
-            !owned && String::from_utf16_lossy(&text[..length.max(0) as usize]).ends_with(" - Roblox Studio")
-        })
+        windows_of(pid).into_iter().find(|window| !owned(*window) && title(*window).ends_with(" - Roblox Studio"))
+    }
+
+    /// The hidden windows of a Studio that has no main window, as one stuck on a sign-in or error
+    /// window while it started hidden: unowned, titled, with a title bar, and not tool windows.
+    fn startup_windows(pid: u32) -> Vec<HWND> {
+        let window_like = |window: &HWND| {
+            // SAFETY: plain queries; a closed window reads as having no style.
+            let (style, extended) =
+                unsafe { (GetWindowLongW(*window, GWL_STYLE) as u32, GetWindowLongW(*window, GWL_EXSTYLE) as u32) };
+            !visible(*window)
+                && !owned(*window)
+                && style & WS_CAPTION.0 == WS_CAPTION.0
+                && extended & WS_EX_TOOLWINDOW.0 == 0
+                && !title(*window).is_empty()
+        };
+        windows_of(pid).into_iter().filter(window_like).collect()
     }
 
     /// Open a file or link, without showing its window when `hidden`; answers the process it started,
@@ -415,18 +455,22 @@ mod platform {
     }
 
     /// Show Studio's main window and the windows `hide` hid, with those of the playtest Studios it
-    /// started, and any dialog of theirs that waits for an answer, and bring it to the front.
+    /// started, and any dialog of theirs that waits for an answer, and bring it to the front. A
+    /// Studio with no main window yet shows the windows it started with instead.
     pub fn show(pid: u32) {
+        // First, so a playtest that starts meanwhile is not hidden.
+        set_family_hidden(pid, false);
         let mut front = None;
         for member in members(pid).into_iter().chain([pid]) {
-            STARTING.lock().unwrap_or_else(|p| p.into_inner()).retain(|(starting, _)| *starting != member);
+            starting().processes.retain(|(starting, _)| *starting != member);
             let remembered = HIDDEN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().and_then(|h| h.remove(&member));
             let remembered = remembered.unwrap_or_default().into_iter().map(|window| HWND(window as *mut _));
             let main = main_window(member);
+            let started = if main.is_none() { startup_windows(member) } else { Vec::new() };
             // Hidden while Studio started, which is not remembered, or opened by a hidden window.
             let dialogs = waiting_dialogs(member);
-            front = dialogs.last().copied().or(main);
-            for window in remembered.chain(main).chain(dialogs) {
+            front = dialogs.last().copied().or(main).or(started.last().copied());
+            for window in remembered.chain(main).chain(started).chain(dialogs) {
                 // SAFETY: plain calls; a window that is gone or belongs to another process now is skipped.
                 if unsafe { IsWindow(Some(window)) }.as_bool() && owner(window) == member {
                     let _ = unsafe { ShowWindow(window, SW_SHOW) };
@@ -437,7 +481,6 @@ mod platform {
             // SAFETY: a plain call; Windows may refuse, which only leaves the window behind others.
             let _ = unsafe { SetForegroundWindow(front) };
         }
-        set_family_hidden(pid, false);
     }
 
     /// Whether the user is in one of this process's windows. A hidden window can stay the
@@ -448,48 +491,91 @@ mod platform {
         !window.is_invalid() && visible(window) && owner(window) == pid
     }
 
-    /// Wait up to `timeout` for the process to exit; true once it is gone.
-    fn exited(pid: u32, timeout: Duration) -> bool {
-        // SAFETY: plain Win32 calls; the handle is closed below. A process that cannot be opened is gone.
-        let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else { return true };
-        let waited = unsafe { WaitForSingleObject(handle, timeout.as_millis() as u32) };
-        let _ = unsafe { CloseHandle(handle) };
-        waited.0 == 0
+    /// Hide the windows a Studio opened hidden shows while it starts, the moment they show: until
+    /// `until`, or until it is shown. One that exits just expires. A call while the process is being
+    /// hidden does nothing.
+    pub fn hide_while_starting(pid: u32, until: Instant) {
+        let mut starting = starting();
+        if starting.processes.iter().any(|(other, _)| *other == pid) {
+            return; // already being hidden
+        }
+        starting.processes.push((pid, until));
+        if !std::mem::replace(&mut starting.hooked, true) {
+            std::thread::spawn(hide_as_shown);
+        }
+        // The windows it already shows. Not remembered: Studio hides most of these itself, and a
+        // later show would bring those back as stray windows.
+        hide(pid, false);
     }
 
-    /// Keep hiding the windows a Studio opened hidden shows while it starts: until `until`, or
-    /// until it is shown or exits. A call while one runs for the process does nothing.
-    pub fn hide_while_starting(pid: u32, until: Instant) {
-        static LOOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let starting = || STARTING.lock().unwrap_or_else(|p| p.into_inner());
-        // Its own number, so a loop a show ended never ends one a later hide started.
-        let this = (pid, LOOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        {
-            let mut starting = starting();
-            if starting.iter().any(|(other, _)| *other == pid) {
-                return; // already being hidden
-            }
-            starting.push(this);
+    /// Runs while any process is starting, so it costs nothing at rest: hooks the showing of every
+    /// window on the desktop, and unhooks once the last starting process expires or is shown.
+    fn hide_as_shown() {
+        // SAFETY: an out-of-context hook; its callback runs on this thread while it pumps messages below.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_SHOW,
+                None,
+                Some(on_show),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        // Windows shown after `hide_while_starting` looked but before the hook was in place.
+        let starting_now = starting();
+        for (pid, _) in &starting_now.processes {
+            hide(*pid, false);
         }
-        std::thread::spawn(move || {
-            while Instant::now() < until && !exited(pid, Duration::from_millis(100)) {
-                // Checked and hidden under the lock `show` takes first, so a show is never undone.
-                let starting = starting();
-                if !starting.contains(&this) {
+        drop(starting_now);
+        loop {
+            let wait = {
+                let mut starting = starting();
+                let now = Instant::now();
+                starting.processes.retain(|(_, until)| *until > now);
+                let Some(wait) = starting.processes.iter().map(|(_, until)| *until - now).min() else {
+                    starting.hooked = false;
                     break;
+                };
+                wait
+            };
+            let mut message = MSG::default();
+            // SAFETY: waits on no handles, only for this thread's messages, which deliver the hook's
+            // events; `message` is a valid out pointer.
+            unsafe {
+                MsgWaitForMultipleObjects(None, false, wait.as_millis() as u32 + 1, QS_ALLINPUT);
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
                 }
-                // Not remembered: Studio hides most of these itself, and a later show would bring
-                // those back as stray windows.
-                hide(pid, false);
             }
-            starting().retain(|other| *other != this);
-        });
+        }
+        // SAFETY: the hook made above, removed once.
+        let _ = unsafe { UnhookWinEvent(hook) };
+    }
+
+    /// The hook's callback. It runs for every window shown on the desktop while hooked, so it is cheap
+    /// for windows not ours: a top-level window of a starting process is hidden at once.
+    unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, window: HWND, object: i32, child: i32, _: u32, _: u32) {
+        if object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
+            return;
+        }
+        // SAFETY: a plain query; a closed window reads as having no style.
+        if unsafe { GetWindowLongW(window, GWL_STYLE) } as u32 & WS_CHILD.0 != 0 {
+            return;
+        }
+        let pid = owner(window);
+        let starting = starting();
+        if starting.processes.iter().any(|(starting, until)| *starting == pid && *until > Instant::now()) {
+            // SAFETY: a plain call; a window closed meanwhile is ignored.
+            let _ = unsafe { ShowWindowAsync(window, SW_HIDE) };
+        }
     }
 }
 
 /// Open `target`, a place file or a roblox-studio: link, in Studio. With `hidden`, Studio shows no
-/// window and is muted, and its splash and startup dialogs are hidden too. The answer is the process
-/// it started, when Windows says.
+/// window and is muted, and its splash and startup dialogs are hidden the moment they show. The
+/// answer is the process it started, when Windows says.
 pub fn open(target: &str, hidden: bool) -> io::Result<Option<u32>> {
     #[cfg(windows)]
     {
@@ -540,7 +626,8 @@ pub fn root(pid: u32) -> u32 {
 }
 
 /// Hide or show this Studio's windows, with the playtest Studios it started, and mute or unmute
-/// them. Errors where that is not supported.
+/// them. Showing also brings back a dialog that waits for an answer, or the windows of a Studio
+/// stuck starting. Errors where that is not supported.
 pub fn set_hidden(pid: u32, hide: bool) -> Result<(), String> {
     #[cfg(windows)]
     {

@@ -174,6 +174,7 @@ impl Hub {
                     hub.on_engine(event);
                 }
             });
+            engine.set_keep_cursor(settings.keep_cursor);
             let state = State {
                 account,
                 settings,
@@ -798,6 +799,7 @@ impl Hub {
 
     fn set_settings(&self, settings: Settings) {
         let minutes = idle_minutes(settings.idle_close);
+        self.engine.set_keep_cursor(settings.keep_cursor);
         let lanes: Vec<TargetId> = {
             let mut state = self.lock();
             crate::telemetry::set(&settings);
@@ -1644,7 +1646,7 @@ impl Handler for Hub {
 
     fn lane(&self, session: SessionId, call: LaneCall) -> Result<Option<Lane>, ControlError> {
         self.refresh_diff(session);
-        let LaneCall::Open { place, hidden } = call else {
+        let LaneCall::Open { place, hidden, keep_cursor } = call else {
             let lane = {
                 let mut state = self.lock();
                 Self::session(&state, session)?;
@@ -1708,6 +1710,7 @@ impl Handler for Hub {
             return Err(ControlError::bad(missing));
         }
         let _ = self.engine.set_idle_close(&lane.target, minutes);
+        self.engine.set_agent_keep_cursor(&lane.target, keep_cursor).map_err(ControlError::bad)?;
         (self.changed)();
         let status = self.engine.open_studio(&lane.target, hidden).map_err(ControlError::bad)?;
         self.record(session, EventKind::Lane { place: lane.place.clone(), lane: lane.number, open: true });

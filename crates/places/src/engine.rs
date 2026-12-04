@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use hangar_core::{
-    OpenStudio, Pulled, RojoAction, RojoBackup, RojoDone, RojoSync, ScriptRef, StudioWrite, SyncMode, SyncState,
-    SyncStatus,
+    KeepCursor, OpenStudio, Pulled, RojoAction, RojoBackup, RojoDone, RojoSync, ScriptRef, StudioWrite, SyncMode,
+    SyncState, SyncStatus,
 };
 use hangar_server::rojo::ROJO_PLUGIN;
 use hangar_server::{
@@ -162,6 +162,9 @@ struct Target {
     /// A pull is under way.
     pulling: bool,
     idle_close: Option<u32>,
+    /// Whether its agent asked for playtests in its Studio to keep the user's cursor; None when it
+    /// did not say (see `KeepCursor`).
+    keep_cursor: Option<bool>,
     opened: Option<Opened>,
 }
 
@@ -190,9 +193,17 @@ struct State {
     tokens: HashMap<String, Instant>,
     server_seq: u64,
     closing: bool,
+    /// The user's keep cursor setting.
+    keep_cursor: KeepCursor,
 }
 
 impl State {
+    /// Whether a playtest in a Studio of `target`, hidden or shown, keeps the user's cursor.
+    fn keeps_cursor(&self, target: Option<&TargetId>, hidden: bool) -> bool {
+        let agent = target.and_then(|t| self.targets.get(t)).and_then(|t| t.keep_cursor);
+        self.keep_cursor.keeps(agent, hidden)
+    }
+
     /// The target whose place a bridge reports; the one Hangar opened in that process first.
     fn resolve(&self, place_id: u64, place_name: Option<&str>, pid: Option<u32>) -> Option<TargetId> {
         let mut matching = self.targets.iter().filter(|(_, t)| t.place.matches(place_id, place_name));
@@ -204,9 +215,12 @@ impl State {
     /// The target of the Edit-mode bridge in one of `owners`, the Studio processes a playtest's
     /// DataModel may belong to (see `owners`).
     fn target_of(&self, owners: &[u32]) -> Option<TargetId> {
-        let edit =
-            self.bridges.values().find(|b| b.context == Context::Edit && b.pid.is_some_and(|p| owners.contains(&p)));
-        edit.and_then(|b| b.target.clone())
+        self.edit_bridge_of(owners).and_then(|b| b.target.clone())
+    }
+
+    /// The Edit-mode bridge in one of `owners` (see `target_of`).
+    fn edit_bridge_of(&self, owners: &[u32]) -> Option<&Bridge> {
+        self.bridges.values().find(|b| b.context == Context::Edit && b.pid.is_some_and(|p| owners.contains(&p)))
     }
 
     /// The Rojo server for the Rojo in a bridge's Studio to connect to, while it answers. In a Studio
@@ -412,9 +426,21 @@ impl Host for AppHost {
     }
 
     fn keep_cursor(&self, connection: Option<Connection>) -> bool {
+        let Some(engine) = self.0.upgrade() else { return false };
+        let Some(pid) = connection_studio(connection) else { return false };
         // A multiplayer playtest's server is its own process; the Studio that started it decides.
-        let root = connection_studio(connection).map(studio_process::root);
-        root.is_some_and(|root| studio_process::hidden(root) == Some(true))
+        let owners = owners(Some(pid));
+        let edit = engine.lock().edit_bridge_of(&owners).and_then(|b| Some((b.pid?, b.target.clone())));
+        let (studio, target) = edit.unwrap_or_else(|| (studio_process::root(pid), None));
+        let hidden = studio_process::hidden(studio) == Some(true);
+        engine.lock().keeps_cursor(target.as_ref(), hidden)
+    }
+
+    fn bridge_keeps_cursor(&self, bridge: u64) -> bool {
+        let Some(engine) = self.0.upgrade() else { return false };
+        let state = engine.lock();
+        let Some(b) = state.bridges.get(&bridge) else { return false };
+        state.keeps_cursor(b.target.as_ref(), b.hidden)
     }
 }
 
@@ -1194,8 +1220,23 @@ impl Engine {
                 opened.hidden = hidden;
             }
         }
+        self.server.recheck_keep_cursor();
         self.save_studios();
         self.changed(id);
+        Ok(())
+    }
+
+    /// The user's keep cursor setting, for every Studio.
+    pub fn set_keep_cursor(&self, setting: KeepCursor) {
+        self.lock().keep_cursor = setting;
+        self.server.recheck_keep_cursor();
+    }
+
+    /// Whether the target's agent wants playtests in its Studio to keep the user's cursor, hidden or
+    /// shown; None leaves it to the setting. The user's setting still decides (see `KeepCursor`).
+    pub fn set_agent_keep_cursor(&self, id: &TargetId, keep: Option<bool>) -> Result<(), String> {
+        self.lock().target(id)?.keep_cursor = keep;
+        self.server.recheck_keep_cursor();
         Ok(())
     }
 
@@ -1502,6 +1543,7 @@ impl Target {
             backups: Vec::new(),
             pulling: false,
             idle_close: None,
+            keep_cursor: None,
             opened,
         }
     }

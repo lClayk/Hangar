@@ -100,6 +100,9 @@ local function quietly(f: () -> ())
 	end
 end
 
+-- For the bridge's own changes to the place, such as the early unlock script, which are never edits.
+Sync.quietly = quietly
+
 -- Record and remove the HangarId of `root` and everything in it.
 local function take(root: Instance)
 	local function one(instance: Instance)

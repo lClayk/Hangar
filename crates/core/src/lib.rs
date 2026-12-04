@@ -23,8 +23,8 @@ pub use changes::{ChangeOp, StudioChange};
 pub use command::{Applied, Command};
 pub use rojo::{Pulled, RojoAction, RojoBackup, RojoChanges, RojoDone, RojoPending, RojoState, RojoSync};
 pub use settings::{
-    Choice, ColorMode, Editor, ExpiryWarning, IdleClose, NewPlaces, Notify, Settings, SyncTool, Theme, Unanswered,
-    custom_background, data_dir,
+    Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, Notify, Settings, SyncTool, Theme,
+    Unanswered, custom_background, data_dir,
 };
 pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, RojoPlugin, RojoPluginState, Snapshot};
 pub use store::Store;

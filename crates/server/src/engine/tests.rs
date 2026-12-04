@@ -8,6 +8,7 @@ struct TestHost {
     places: Mutex<Vec<(u64, Option<String>, TargetId)>>,
     events: Mutex<Vec<Event>>,
     rojo: Mutex<Option<RojoOffer>>,
+    keep_cursor: std::sync::atomic::AtomicBool,
 }
 
 impl TestHost {
@@ -34,6 +35,9 @@ impl Host for Arc<TestHost> {
     }
     fn route_output(&self, batch: &OutputBatch, _: Option<Connection>) -> Option<TargetId> {
         self.find(batch.place_id, batch.place_name.as_deref())
+    }
+    fn bridge_keeps_cursor(&self, _: u64) -> bool {
+        self.keep_cursor.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -519,6 +523,33 @@ fn a_studio_only_target_takes_studios_without_syncing() {
     assert_eq!(server.writeback_for(1), Some(false), "it never watches Studio");
     assert_eq!(server.sync_barrier(&studio, Duration::from_secs(5)), Ok(0), "the barrier passes at once");
     assert!(!server.connection_answer(1).contains_key("revision"));
+}
+
+/// A playtest may start any moment, so an Edit-mode bridge never waits out a held poll to learn it.
+#[test]
+fn a_bridge_hears_a_keep_cursor_change_at_once() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(TestHost::default());
+    let server = Server::new(dir.path().join("data"), Arc::clone(&host));
+    let told = |keep| Poll { keep_cursor: Some(keep), ..poll(0, Some(FILE), Context::Edit) };
+    assert_eq!(server.poll_bridge(1, told(false), None)["keepCursor"], false);
+
+    host.keep_cursor.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    assert_eq!(server.poll_bridge(1, told(false), None)["keepCursor"], true, "told wrong: answered at once");
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let held = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.poll_bridge(1, told(true), None))
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    host.keep_cursor.store(false, Ordering::SeqCst);
+    let started = Instant::now();
+    server.recheck_keep_cursor();
+    assert_eq!(held.join().unwrap()["keepCursor"], false, "a recheck ends the held poll");
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[test]

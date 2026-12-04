@@ -12,7 +12,7 @@
 //! - POST /selection/<id> what is selected in a bridge's Studio, when it changes
 //! - POST /resolve/<id> the widget's Use files or Keep Studio, for every divergence of its Studio
 //! - POST /disconnect/<id> the widget's Disconnect: forget the bridge now
-//! - GET  /keep-cursor  whether the playtest asking runs in a hidden Studio
+//! - GET  /keep-cursor  whether the playtest asking keeps the user's cursor (see `Host::keep_cursor`)
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
@@ -85,6 +85,9 @@ pub struct Poll {
     /// Team Create: the user whose Studio holds the sync lock, when it is not this one (bridge 6).
     #[serde(default)]
     pub locked_by: Option<String>,
+    /// Edit mode: the keepCursor of the last answer it took (bridge 16).
+    #[serde(default)]
+    pub keep_cursor: Option<bool>,
 }
 
 /// What is selected in a bridge's Studio: the ids of synced instances, and the paths of others.

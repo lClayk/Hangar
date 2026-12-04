@@ -85,6 +85,25 @@ choice!(
 );
 
 choice!(
+    /// Whether a playtest in a Studio Hangar runs keeps the user's cursor, so Studio's mouse lock
+    /// never moves it into the game view: as each agent chooses for its lane, or always, or never.
+    KeepCursor { Agent => "Agent", Always => "Always", Never => "Never" }
+);
+
+impl KeepCursor {
+    /// Whether a Studio keeps the cursor, hidden or shown, given what its agent chose, if anything.
+    /// An agent that did not say keeps it while hidden. Always keeps every hidden one, and a shown
+    /// one only when its agent asked.
+    pub fn keeps(self, agent: Option<bool>, hidden: bool) -> bool {
+        match self {
+            KeepCursor::Agent => agent.unwrap_or(hidden),
+            KeepCursor::Always => hidden || agent == Some(true),
+            KeepCursor::Never => false,
+        }
+    }
+}
+
+choice!(
     /// Where a script an Output line names opens: Detect picks the first editor found, System
     /// opens the file without its line.
     Editor { Detect => "Detect", VsCode => "VS Code", Cursor => "Cursor", Zed => "Zed", Windsurf => "Windsurf", System => "System" }
@@ -195,6 +214,7 @@ pub struct Settings {
     /// Show a new agent's Studio instead of keeping it hidden.
     pub show_new_studios: bool,
     pub idle_close: IdleClose,
+    pub keep_cursor: KeepCursor,
     pub editor: Editor,
     pub unanswered: Unanswered,
     pub expiry_warning: ExpiryWarning,
@@ -291,5 +311,24 @@ mod tests {
         assert!(settings.theme == Theme::Obsidian && settings.welcomed && settings.count_off);
         assert_eq!(settings.pictures, ["background.jpg"]);
         assert_eq!(settings.expiry_warning, ExpiryWarning::TwoWeeks, "the default, though listed second");
+    }
+
+    #[test]
+    fn keep_cursor_follows_the_agent_within_the_users_setting() {
+        use KeepCursor::*;
+        // (setting, agent's choice, hidden, keeps)
+        let cases = [
+            (Agent, None, true, true),
+            (Agent, None, false, false),
+            (Agent, Some(true), false, true),
+            (Agent, Some(false), true, false),
+            (Always, Some(false), true, true),
+            (Always, None, false, false),
+            (Always, Some(true), false, true),
+            (Never, Some(true), true, false),
+        ];
+        for (setting, agent, hidden, keeps) in cases {
+            assert_eq!(setting.keeps(agent, hidden), keeps, "{setting:?} {agent:?} hidden {hidden}");
+        }
     }
 }

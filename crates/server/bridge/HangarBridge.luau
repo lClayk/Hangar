@@ -58,9 +58,16 @@
 -- server and N clients, each a Studio process of its own), all through StudioTestService.
 --
 -- In a Studio Hangar hides, Studio moves the user's cursor to the hidden game view when a
--- playtest's client starts with mouse lock on. So the playtest's server asks Hangar whether its
--- Studio is hidden, and until it is shown flags each player; the client then keeps an invisible
--- modal button, which frees the mouse.
+-- playtest's client starts with mouse lock on (first person, shift lock). So the playtest's server
+-- asks Hangar every few seconds whether to keep the cursor (its Studio is hidden, or its agent
+-- asked, as the keep cursor setting allows), and while it says so flags each player and gives them
+-- an invisible modal button, which frees the mouse. The client keeps that button, and undoes every
+-- mouse lock, because the button does nothing while the right mouse button is down.
+-- A client's plugins load after its camera script first locks the mouse. In a multiplayer playtest
+-- the server's button is there before that. In a solo one the server's plugin is late too, so the
+-- Edit-mode bridge, which learns from each poll answer (keepCursor) whether a playtest started now
+-- keeps the cursor, slips a small script into Studio's copy of the place, which undoes locks until
+-- the client's plugin takes over (see EARLY_UNLOCK).
 
 local AssetService = game:GetService("AssetService")
 local CaptureService = game:GetService("CaptureService")
@@ -73,12 +80,13 @@ local Selection = game:GetService("Selection")
 local SerializationService = game:GetService("SerializationService")
 local ServerStorage = game:GetService("ServerStorage")
 local StudioTestService = game:GetService("StudioTestService")
+local UserInputService = game:GetService("UserInputService")
 
 local Sync = require(script.Sync)
 local Tools = require(script.Tools)
 local Widget = require(script.Widget)
 
-local VERSION = 15
+local VERSION = 16
 -- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
@@ -86,10 +94,43 @@ local hangarPort = DEFAULT_PORT_HANGAR
 local function url(path: string): string
 	return `http://localhost:{hangarPort}/{path}`
 end
--- Set on each Player in a hidden Studio's playtest; the client then keeps a ScreenGui of this name.
+-- Set on each Player in a playtest that keeps the cursor; the client then keeps a ScreenGui of this
+-- name in PlayerGui. Both exist only while the playtest runs.
 local KEEP_CURSOR_ATTRIBUTE = "HangarKeepCursor"
--- How often a hidden playtest's server asks whether its Studio has been shown.
+-- How often a playtest's server asks whether to keep the cursor, and how many unanswered asks in a
+-- row (Hangar closed) clear the flags.
 local HIDDEN_RECHECK_SECONDS = 2
+local HIDDEN_RECHECK_MISSES = 3
+-- How many mouse locks a playtest's client undoes per frame. A game that locks again each time it is
+-- undone would otherwise run into Roblox's event re-entrancy limit and fill the Output with errors.
+local MAX_UNLOCKS_PER_FRAME = 4
+-- The LocalScript a solo playtest that keeps the cursor gets in ReplicatedFirst, which runs before the
+-- camera script. It is in the edited place only while Studio copies it, and does nothing outside Studio.
+local EARLY_UNLOCK_NAME = "HangarEarlyUnlock"
+local EARLY_UNLOCK_SECONDS = 5
+local EARLY_UNLOCK = string.format(
+	[[
+local RunService = game:GetService("RunService")
+if not RunService:IsStudio() then
+	return
+end
+local UserInputService = game:GetService("UserInputService")
+local unlocks = 0
+local function unlock()
+	if UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default and unlocks < %d then
+		unlocks += 1
+		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+	end
+end
+UserInputService:GetPropertyChangedSignal("MouseBehavior"):Connect(unlock)
+RunService.Heartbeat:Connect(function()
+	unlocks = 0
+	unlock()
+end)
+unlock()
+]],
+	MAX_UNLOCKS_PER_FRAME
+)
 -- How long new Output lines wait to be sent together, and how many wait at most.
 local OUTPUT_DELAY = 0.5
 local MAX_OUTPUT_LINES = 500
@@ -215,6 +256,9 @@ local lastActivity = os.clock()
 local function markActive()
 	lastActivity = os.clock()
 end
+
+-- In Edit mode: whether a playtest started now keeps the user's cursor, from the last poll answer.
+local keepCursorNext = false
 
 -- The playtest this Studio runs, "play", "run" or "multi", and its clients, while StudioTestService
 -- runs it.
@@ -997,6 +1041,7 @@ local function poll(context: string, mine: number)
 			diverged = diverged,
 			gameId = game.GameId,
 			lockedBy = if edit then syncLock() else nil,
+			keepCursor = if edit then keepCursorNext else nil,
 		}
 		local encoded, json = pcall(HttpService.JSONEncode, HttpService, report)
 		if result and (not encoded or #json > MAX_POLL_BYTES) then
@@ -1054,15 +1099,22 @@ local function poll(context: string, mine: number)
 		if edit and body then
 			offerRojo(body.rojo)
 		end
+		local keepChanged = false
 		if edit then
 			showAnswer(body, report.lockedBy)
 			-- Only a host that syncs this Studio makes its synced instances the files'.
 			Tools.setHostSyncs(body ~= nil and body.revision ~= nil)
+			local keep = body ~= nil and body.keepCursor == true
+			keepChanged = keep ~= keepCursorNext
+			keepCursorNext = keep
 		end
 		if body and type(body.command) == "table" then
 			result = run(if edit then actions else serverActions, body.command)
-		elseif body == nil or (os.clock() - started < 1 and body.sync == nil and body.hydrate == nil) then
-			-- Hangar is not running, or did not hold the poll.
+		elseif
+			body == nil
+			or (os.clock() - started < 1 and body.sync == nil and body.hydrate == nil and not keepChanged)
+		then
+			-- Hangar is not running, or did not hold the poll. It answers at once when keepCursor changes.
 			task.wait(RETRY_SECONDS)
 		end
 	end
@@ -1184,8 +1236,8 @@ local function forwardClientOutput()
 	end
 end
 
--- Whether Hangar says to keep the user's cursor: this Studio's window is hidden. nil when it does
--- not answer.
+-- Whether Hangar says to keep the user's cursor: this Studio's window is hidden, or its agent asked,
+-- as the keep cursor setting allows. nil when it does not answer.
 local function keepCursor(): boolean?
 	local ok, response = pcall(HttpService.RequestAsync, HttpService, { Url = url("keep-cursor"), Method = "GET" })
 	if not ok or not response.Success then
@@ -1211,59 +1263,148 @@ local function modalGui(): ScreenGui
 	return screen
 end
 
--- In a playtest's server: while Hangar says to keep the cursor, flag each player. Asked again every
--- few seconds only while flagged; once the window is shown, the flags go.
+-- In a playtest's server, for as long as it runs: while Hangar says to keep the cursor, flag each
+-- player, as when an agent hides the Studio mid-playtest. Once Hangar says otherwise or is gone, the
+-- flags go, or turn false in a playtest with the early unlock script, whose client keeps the mouse
+-- free until it is told. The button is there before the flag, so the client adopts it.
 local function keepCursorWhileHidden()
-	if keepCursor() ~= true then
-		return
-	end
-	local playerService = game:GetService("Players")
+	local early = game:GetService("ReplicatedFirst"):FindFirstChild(EARLY_UNLOCK_NAME) ~= nil
+	local keeping: boolean?, misses = nil, 0
 	local function flag(player: Player)
-		player:SetAttribute(KEEP_CURSOR_ATTRIBUTE, true)
+		local playerGui = player:FindFirstChildOfClass("PlayerGui")
+		local screen = playerGui and playerGui:FindFirstChild(KEEP_CURSOR_ATTRIBUTE)
+		if keeping and playerGui and not screen then
+			modalGui().Parent = playerGui
+		end
+		player:SetAttribute(KEEP_CURSOR_ATTRIBUTE, if early then keeping else keeping or nil)
+		if not keeping and screen then
+			screen:Destroy()
+		end
 	end
-	local added = playerService.PlayerAdded:Connect(flag)
-	for _, player in playerService:GetPlayers() do
-		flag(player)
-	end
-	while loaded and keepCursor() ~= false do
+	Players.PlayerAdded:Connect(flag)
+	while loaded do
+		local answer = keepCursor()
+		misses = if answer == nil then misses + 1 else 0
+		local keep = if answer ~= nil then answer elseif misses < HIDDEN_RECHECK_MISSES then keeping else false
+		if keep ~= keeping then
+			keeping = keep
+			for _, player in Players:GetPlayers() do
+				flag(player)
+			end
+		end
 		task.wait(HIDDEN_RECHECK_SECONDS)
-	end
-	added:Disconnect()
-	for _, player in playerService:GetPlayers() do
-		player:SetAttribute(KEEP_CURSOR_ATTRIBUTE, nil)
 	end
 end
 
--- In a playtest's client: while the local player is flagged, keep the modal button in PlayerGui, so
--- mouse lock never starts. A removed button is made again and a disabled one enabled.
+-- In a playtest's client: while the local player is flagged, keep the modal button in PlayerGui and
+-- undo every mouse lock, so Studio leaves the user's cursor alone. The game's own UI code may clear
+-- PlayerGui or turn its ScreenGuis off, so a removed button is made again and a disabled one enabled.
 local function freeMouseWhileFlagged()
-	local playerService = game:GetService("Players")
-	local player = playerService.LocalPlayer or playerService:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	-- The signal's Wait gives no value, so LocalPlayer is read again after it.
+	while not Players.LocalPlayer do
+		Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	end
+	local player = Players.LocalPlayer :: Player
 	local playerGui = player:WaitForChild("PlayerGui")
+	local early = game:GetService("ReplicatedFirst"):FindFirstChild(EARLY_UNLOCK_NAME)
+	-- Unflagged means no, except until the server's first answer in a playtest that started unlocked.
+	local function keeps(): boolean
+		local flag = player:GetAttribute(KEEP_CURSOR_ATTRIBUTE)
+		return flag == true or flag == nil and early ~= nil
+	end
 	local gui: ScreenGui? = nil
+	-- On the change itself: a lock set as the right button goes down moves the cursor before the next
+	-- frame. The modal button still covers a game that locks again past the cap.
+	local unlocks = 0
+	local function unlock()
+		if
+			keeps()
+			and UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default
+			and unlocks < MAX_UNLOCKS_PER_FRAME
+		then
+			unlocks += 1
+			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+		end
+	end
+	UserInputService:GetPropertyChangedSignal("MouseBehavior"):Connect(unlock)
+	-- A lock left past the cap changes nothing more, so it is undone here.
+	RunService.Heartbeat:Connect(function()
+		unlocks = 0
+		unlock()
+	end)
 	local function update()
-		local keep = player:GetAttribute(KEEP_CURSOR_ATTRIBUTE) == true
+		-- Not while the playtest ends and takes PlayerGui with it.
+		if not playerGui:IsDescendantOf(game) then
+			return
+		end
+		unlock()
+		local keep = keeps()
 		if keep and not gui then
-			local screen = modalGui()
+			local screen = (playerGui:FindFirstChild(KEEP_CURSOR_ATTRIBUTE) or modalGui()) :: ScreenGui
 			gui = screen
+			screen.Enabled = true
 			screen:GetPropertyChangedSignal("Enabled"):Connect(function()
 				screen.Enabled = true
 			end)
 			screen.AncestryChanged:Connect(function()
 				if gui == screen and screen.Parent ~= playerGui then
 					gui = nil
-					task.defer(update)
+					-- Moved elsewhere by the game: made again, so this one goes.
+					task.defer(function()
+						screen:Destroy()
+						update()
+					end)
 				end
 			end)
 			screen.Parent = playerGui
-		elseif not keep and gui then
-			local screen = gui
+		elseif not keep then
+			local screen = gui or playerGui:FindFirstChild(KEEP_CURSOR_ATTRIBUTE)
 			gui = nil
-			screen:Destroy()
+			if screen then
+				screen:Destroy()
+			end
 		end
 	end
 	player:GetAttributeChangedSignal(KEEP_CURSOR_ATTRIBUTE):Connect(update)
 	update()
+	-- Taken over from here on.
+	if early then
+		early:Destroy()
+	end
+end
+
+-- In Edit mode: as a solo playtest starts while a playtest keeps the cursor, put the early unlock
+-- script in the place just long enough for Studio to copy it. EditModeActive turns false before Studio
+-- makes that copy, and stays true for a multiplayer playtest. Hangar Sync never sees the script, and
+-- in Team Create, where collaborators would, it is left out.
+local function unlockPlaytestsEarly(): RBXScriptConnection
+	local replicatedFirst = game:GetService("ReplicatedFirst")
+	local function remove()
+		local left = replicatedFirst:FindFirstChild(EARLY_UNLOCK_NAME)
+		if left then
+			Sync.quietly(function()
+				left:Destroy()
+			end)
+		end
+	end
+	remove() -- from a Studio that crashed as a playtest started
+	return StudioTestService:GetPropertyChangedSignal("EditModeActive"):Connect(function()
+		remove()
+		if StudioTestService.EditModeActive or not keepCursorNext or #Players:GetPlayers() > 0 then
+			return
+		end
+		local early = Instance.new("LocalScript")
+		early.Name = EARLY_UNLOCK_NAME
+		early.Source = EARLY_UNLOCK
+		Sync.quietly(function()
+			early.Parent = replicatedFirst
+		end)
+		task.delay(EARLY_UNLOCK_SECONDS, function()
+			Sync.quietly(function()
+				early:Destroy()
+			end)
+		end)
+	end)
 end
 
 -- Take the one-time token out of a place file Hangar built, so it is never saved or published.
@@ -1316,11 +1457,12 @@ local function startEdit()
 	skipStep()
 	table.insert(connections, history.OnUndo:Connect(skipStep))
 	table.insert(connections, history.OnRedo:Connect(skipStep))
+	table.insert(connections, unlockPlaytestsEarly())
 	task.spawn(poll, "edit", session)
 end
 
--- Start an active playtest's server: relay its clients' Output, poll, and in a hidden Studio keep
--- the user's cursor where it is.
+-- Start an active playtest's server: relay its clients' Output, poll, and keep the user's cursor
+-- where it is while Hangar says so.
 local function startServer()
 	relayClientOutput()
 	table.insert(connections, forwardOutput("server"))
@@ -1588,7 +1730,7 @@ disconnect = function()
 	if not active then
 		return
 	end
-	active, answer, lockedBy, choosing, syncProblem = false, nil, nil, false, nil
+	active, answer, lockedBy, choosing, syncProblem, keepCursorNext = false, nil, nil, false, nil, false
 	session += 1
 	Sync.unwatch()
 	offerRojo(nil)
