@@ -691,3 +691,25 @@ fn a_large_studio_edit_logs_one_short_line() {
     );
     assert_eq!(edit_line(&files[..5]).matches("wrote").count(), 5);
 }
+
+#[test]
+fn kept_patches_stay_under_their_byte_budget() {
+    let mut target = Target::new(PathBuf::from("MyGame"), None);
+    let queued = |revision: u64, size: usize| Queued {
+        revision,
+        patch: json!({ "revision": revision }),
+        origin: None,
+        touched: HashSet::new(),
+        size,
+    };
+    // A model a fifth of the budget, added again and again, and small edits between.
+    for revision in 1..=20 {
+        target.queue(queued(revision, if revision % 2 == 0 { PATCH_BYTES / 5 } else { 10 }));
+    }
+    assert!(target.patches.iter().map(|q| q.size).sum::<usize>() <= PATCH_BYTES);
+    assert_eq!(target.patches.back().map(|q| q.revision), Some(20));
+    assert_eq!(target.patches.front().map(|q| q.revision), Some(13));
+    // One patch bigger than the whole budget is still kept, alone.
+    target.queue(queued(21, PATCH_BYTES * 2));
+    assert_eq!(target.patches.iter().map(|q| q.revision).collect::<Vec<_>>(), vec![21]);
+}
