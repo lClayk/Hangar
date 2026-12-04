@@ -31,7 +31,7 @@ Start with Windows (Open at login on macOS) is only on if you leave it on in set
 - Studio's Output, DataStore reads and playtests
 - anything waiting on you
 
-Agents may name their work with the `task` tool; nothing requires it. **End session** revokes its tools and closes its Studio.
+Agents may name their work with the `task` tool; nothing requires it. **End session** revokes its tools and closes its Studio. A finished agent's menu has **Archive**, which takes it out of the sidebar; it stays in Overview and Activity.
 
 **Guidance.** Agents start knowing the game's places, experiences, keys and rules. Settings > Advanced holds the instructions they get on connect; edit any block, or Reset it.
 
@@ -61,7 +61,7 @@ Defaults for new places are in Settings > Places. Click a place's sync status fo
 ## Lanes
 
 - **One agent:** an agent in the game folder uses your open Studio, like you would. Agents there share it, and it stays open when they leave.
-- **Several agents:** an agent in its own working copy, like a git worktree, gets a **lane**: its own Studio, synced from its copy and hidden unless you show it. Agents in the same folder share a lane.
+- **Several agents:** an agent in its own working copy, like a git worktree, gets a **lane**: its own Studio, synced from its copy. It opens shown unless the agent hides it; Settings > Agents > New Studio windows can force shown or hidden. Agents in the same folder share a lane.
 
 Lanes show under their place on the Places page, with their changed files. The eye in the title bar counts hidden Studios and lets you show or close them; the tray lists them too.
 
@@ -77,7 +77,7 @@ Each game sets a rule per action (read or write DataStores, publish, run Luau, u
 - **Ask**: an approval waits in your Inbox. Allow once or for the session.
 - **Deny**: refused.
 
-Agents act on the test experience unless they name live.
+A new game allows everything on test. On live it allows reading DataStores and running Luau, and asks for the rest. Agents act on the test experience unless they name live.
 
 When several keys reach an experience, Hangar picks, per action, a key with that action's scope there, preferring the one that expires last. Rules shows that key under each rule, "+N" for other keys (hover to compare them), and "No key" in orange when nothing can do an action you allow. Agents are told the same gaps.
 
