@@ -20,7 +20,8 @@ use crate::ui::*;
 use crate::view::{Hangar, TITLE_BAR, eid, game_mark};
 use crate::{appearance, backdrop, pages};
 
-const POLICY: &str = "https://github.com/lClayk/Hangar/blob/main/PRIVACY.md";
+/// The privacy policy, linked from the setup and Settings > Privacy.
+pub const POLICY: &str = "https://clayk.me/hangar/privacy/";
 /// Four theme tiles and their gaps.
 const WIDTH: f32 = 674.;
 /// How long the finish takes to lift the screen away.
@@ -116,7 +117,7 @@ impl Hangar {
         self.update_settings(
             |s| {
                 if share_all {
-                    (s.count_off, s.usage_data, s.crash_reports) = (false, true, true);
+                    (s.count_installs, s.usage_data, s.crash_reports) = (true, true, true);
                 }
                 s.welcomed = true;
             },

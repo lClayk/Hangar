@@ -226,8 +226,9 @@ pub struct Settings {
     pub playtest_sync: bool,
     /// The setup was finished once, its privacy step answered. Nothing is sent before that, whatever the switches say.
     pub welcomed: bool,
-    /// The daily count of active installs (no ID) is off. It is on by default.
-    pub count_off: bool,
+    /// The daily count of active installs (no ID). Off until the user opts in, like the others: it
+    /// keeps `count.json` on the device, which needs consent.
+    pub count_installs: bool,
     /// Anonymous usage analytics. Off until the user opts in.
     pub usage_data: bool,
     pub crash_reports: bool,
@@ -309,10 +310,10 @@ mod tests {
     #[test]
     fn older_settings_keep_everything_but_a_removed_theme() {
         let settings = Settings::read(
-            br#"{"theme": "colosseum", "background": "background.jpg", "welcomed": true, "count_off": true}"#,
+            br#"{"theme": "colosseum", "background": "background.jpg", "welcomed": true, "count_installs": true}"#,
         )
         .unwrap();
-        assert!(settings.theme == Theme::Obsidian && settings.welcomed && settings.count_off);
+        assert!(settings.theme == Theme::Obsidian && settings.welcomed && settings.count_installs);
         assert_eq!(settings.pictures, ["background.jpg"]);
         assert_eq!(settings.expiry_warning, ExpiryWarning::TwoWeeks, "the default, though listed second");
     }

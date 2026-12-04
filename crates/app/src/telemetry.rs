@@ -1,8 +1,8 @@
-//! Anonymous telemetry for the host, sent to PostHog's EU cloud in batches over plain HTTP:
-//! - the daily count (Settings > Privacy > Count active installs), on by default: one event a day
-//!   with no install ID (`DailyCount`). `count.json` holds only the first and last day counted.
-//! - usage events (Share anonymous usage data) and crash reports (Send crash reports), both off
-//!   until the user turns them on.
+//! Anonymous telemetry for the host, sent to PostHog's EU cloud in batches over HTTPS, without an SDK.
+//! All three kinds are off until the user turns them on:
+//! - the daily count (Settings > Privacy > Count active installs): one event a day with no install
+//!   ID (`DailyCount`). `count.json` holds only the first and last day counted.
+//! - usage events (Share anonymous usage data) and crash reports (Send crash reports).
 //!
 //! Nothing at all is sent until the user finished the setup (`Settings::welcomed`).
 //!
@@ -310,7 +310,7 @@ pub fn set(settings: &Settings) {
     let mut state = t.lock();
     let crashes = settings.welcomed && settings.crash_reports;
     let crashes_on = crashes && (!state.crashes || state.saved.crashes_after.is_none());
-    state.count = settings.welcomed && !settings.count_off;
+    state.count = settings.welcomed && settings.count_installs;
     state.usage = settings.welcomed && settings.usage_data;
     state.crashes = crashes;
     let queue = std::mem::take(&mut state.queue);

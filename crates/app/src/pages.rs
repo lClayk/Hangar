@@ -1307,7 +1307,7 @@ pub fn sharing(view: &Hangar, cx: &mut Context<Hangar>) -> [AnyElement; 3] {
                 "Once a day: Hangar's version, roughly how old this install is, and whether it's the first count \
                  this week or month. No ID.",
             ),
-            toggle(view, "count-installs", !s.count_off, |s, on| s.count_off = !on, cx),
+            toggle(view, "count-installs", s.count_installs, |s, on| s.count_installs = on, cx),
         )
         .into_any_element(),
         setting(
@@ -1453,7 +1453,13 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
             ]));
         }
         Section::Privacy => {
-            let rows = sharing(view, cx).into_iter().chain([sent_row().into_any_element()]);
+            let policy = setting(
+                "Privacy policy",
+                Some("What Hangar and its website process, why, and your rights."),
+                button("privacy-policy", "Open", Tone::Off, None)
+                    .on_click(|_, _, cx| cx.open_url(crate::setup::POLICY)),
+            );
+            let rows = sharing(view, cx).into_iter().chain([sent_row().into_any_element(), policy.into_any_element()]);
             page = page.child(h2("Data").mt_0()).child(card(rows));
         }
         Section::Advanced => page = page.child(crate::guidance_view::section(view, cx)),
