@@ -1300,6 +1300,8 @@ impl Handler for Hub {
                 })
             });
             let sides = sides.collect();
+            let guidance =
+                state.settings.guidance.iter().map(|(block, custom)| (*block, custom.text.clone())).collect();
             // Saved at once, so a host that restarts never hands the id out again: HangarMCP keeps it.
             let session = SessionId(state.account.next_id());
             let w = &mut state.account.workspaces[index];
@@ -1311,6 +1313,7 @@ impl Handler for Hub {
                 host: HostKind::App,
                 sides,
                 places: Vec::new(),
+                guidance,
             };
             track(Usage::AgentConnected { client: Client::of(&call.client.name) });
             // The session shows at once, under its client's name until it names a task.

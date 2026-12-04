@@ -4,9 +4,11 @@
 //! the reply body is `Call::Reply` as JSON, or `{"error": message}` with an error status.
 //! `register` is the only call without a session.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use hangar_core::guidance::Block;
 pub use hangar_core::{
     Action, Divergence, DivergenceKind, Env, Keep, Level, OpenStudio, PlaceIds, RojoAction, RojoDone, RojoSync, Rule,
     Studio, StudioWrite, SyncMode, SyncState,
@@ -89,6 +91,9 @@ pub struct Registered {
     /// The game's places, as `places` lists them. Empty from hosts without places.
     #[serde(default)]
     pub places: Vec<PlaceInfo>,
+    /// The guidance blocks the user rewrote; the rest read Hangar's text (`Block::default_text`).
+    #[serde(default)]
+    pub guidance: BTreeMap<Block, String>,
 }
 
 /// One of the game's experiences, as an agent learns of it at registration.

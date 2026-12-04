@@ -8,6 +8,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 
 use hangar_control::{Action, ClientInfo, Env, HostKind, PlaceInfo, Rule, Side, SyncMode};
+use hangar_core::guidance::Block;
 use serde_json::{Map, Value, json};
 
 use crate::session::Session;
@@ -15,36 +16,6 @@ use crate::tools;
 
 /// Supported MCP versions, newest first; the newest is offered when a client asks for another.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
-
-/// What every session reads about the Studio tools.
-const STUDIO: &str = "Studio tools work on the connected Studio's place. Instances are named by their path from the \
-DataModel, Workspace/Map/Door, as tree and search show them (Studio's dotted Workspace.Map.Door works too); \
-inspect's values go back into instance set as they are. Every Studio tool and run_luau in Edit mode first waits until \
-Studio has your latest file edits. Use tree, search and inspect to look, instance and script to change, run_luau for \
-anything else. Batch changes: instance ops, create with children, set and move on paths. playtest run plays, runs your code in the server, stops, and returns the Output in \
-one call; studio_output returns only lines since your last read. In Output, a client's lines start with [its \
-player's name] and the rest come from the server or Edit; (x5) is one line 5 times in a row. While a playtest you \
-started runs, pass context server to work in its server.";
-
-/// For a host that syncs files with Studio.
-const SYNCED: &str = "Files and Studio stay in step both ways (Hangar Sync). Edit the project's files: each save \
-reaches Studio. tree, search and inspect name the file each synced instance comes from. A change you make in Studio \
-(instance, run_luau) to an instance synced from files is written to those files, and the reply names them; script \
-edits on a synced script go to its file. Read a file again before you edit it after such a change. Where Studio and \
-the files disagree (sync status lists them with their keys), Studio's edits are held until resolved; sync resolve settles them.";
-
-/// For the Hangar app.
-const APP: &str = "Hangar runs this Roblox game for the user (places, Studio, Open Cloud, skills) and shows \
-them what you do here.
-- When you start something, you may name it with task title; at the end, task outcome with a summary.
-- lane open gives you your lane of a place: its folder in your working copy, synced into a Studio of its own, \
-where the Studio tools work. sync status shows what synced and which files failed to load; check type checks them. \
-A lane's Studio opens a local copy of the place, so DataStores and other services that need a published place fail \
-in its playtests.
-- places open opens a place in a Studio the user sees, when they ask to see it.
-- cloud runs Open Cloud actions on the game's experiences, listed below with their rules. While it says waiting, \
-call wait with its approval. Hangar holds the keys; never ask for one.
-- skill reads a skill by name; read the ones that fit your work. Only the user updates skills, in Hangar.";
 
 /// Reads requests until `input` closes, then ends the session. Tool calls run on their own threads
 /// so pings and quick calls stay responsive while one waits on the user or Studio; those still
@@ -132,30 +103,36 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
 fn instructions(session: &Session) -> String {
     let Some(registered) = session.registered() else {
         let error = session.error().unwrap_or_default();
+        let [app, studio, sync] = [Block::Hangar, Block::Studio, Block::Sync].map(Block::default_text);
         return format!(
-            "Not connected to Hangar yet: {error} Tools connect once it is.\n\n{APP}\n\n{STUDIO}\n\n{SYNCED}"
+            "Not connected to Hangar yet: {error} Tools connect once it is.\n\n{app}\n\n{studio}\n\n{sync}"
         );
     };
+    let say = |block: Block| registered.guidance.get(&block).map_or(block.default_text(), String::as_str);
     let mut text = match registered.host {
-        HostKind::App => format!("{APP}\n\n{STUDIO}{}", synced(&registered.places)),
+        HostKind::App => format!("{}\n\n{}{}", say(Block::Hangar), say(Block::Studio), synced(&registered.places, say)),
         HostKind::Sync => format!(
             "hangar-sync serves {} to Studio. Studios connect from the Hangar button in Studio's Plugins tab, with port \
-             {}.\n\n{STUDIO}\n\n{SYNCED}",
+             {}.\n\n{}\n\n{}",
             registered.workspace,
-            session.port()
+            session.port(),
+            say(Block::Studio),
+            say(Block::Sync)
         ),
         HostKind::Studio => format!(
             "No project syncs here: changes live in Studio's place, so save it in Studio to keep them. Studios \
-             connect from the Hangar button in Studio's Plugins tab, with port {}.{}\n\n{STUDIO}",
+             connect from the Hangar button in Studio's Plugins tab, with port {}.{}\n\n{}",
             session.port(),
-            if session.hosting() { " This session hosts that port for the others." } else { "" }
+            if session.hosting() { " This session hosts that port for the others." } else { "" },
+            say(Block::Studio)
         ),
     };
     if registered.host != HostKind::App {
         return text;
     }
     let places = tools::places(session.cwd(), &registered.places, false);
-    let _ = write!(text, "\n\nGame: {}.\n{places}\n{}", registered.workspace, sides(&registered.sides));
+    let sides = sides(&registered.sides, say(Block::TestFirst));
+    let _ = write!(text, "\n\nGame: {}.\n{places}\n{sides}", registered.workspace);
     if !registered.skills.is_empty() {
         text.push_str("\nSkills:");
         for skill in &registered.skills {
@@ -165,18 +142,16 @@ fn instructions(session: &Session) -> String {
     text
 }
 
-/// How the game's places sync, for the ones it has: Hangar Sync both ways, Rojo one way.
-fn synced(places: &[PlaceInfo]) -> String {
+/// How the game's places sync, for the ones it has: Hangar Sync both ways, Rojo one way. `say`
+/// gives a guidance block's text.
+fn synced<'a>(places: &[PlaceInfo], say: impl Fn(Block) -> &'a str) -> String {
     let uses = |mode: SyncMode| places.iter().any(|place| place.mode == mode);
     let mut text = String::new();
     if uses(SyncMode::Hangar) {
-        let _ = write!(text, "\n\n{SYNCED}");
+        let _ = write!(text, "\n\n{}", say(Block::Sync));
     }
     if uses(SyncMode::Rojo) {
-        text.push_str(
-            "\n\nRojo places sync files into Studio one way: a change made in Studio reaches the files only \
-            with sync rojo pull.",
-        );
+        let _ = write!(text, "\n\n{}", say(Block::Rojo));
     }
     text
 }
@@ -184,7 +159,7 @@ fn synced(places: &[PlaceInfo]) -> String {
 /// The game's experiences and their rules, as the instructions put them: which ones there are, a
 /// line per experience grouping its actions by rule, and, only when the game has both, a nudge to
 /// try things on test first. A game without a test experience gets no advice about one.
-fn sides(sides: &[Side]) -> String {
+fn sides(sides: &[Side], test_first: &str) -> String {
     let what = |env| match env {
         Env::Test => "test (a copy for trying changes)",
         Env::Live => "live (what players use)",
@@ -210,7 +185,7 @@ fn sides(sides: &[Side]) -> String {
         }
     }
     if sides.len() > 1 {
-        text.push_str("\nTry changes on test first; take them to live once they work there, or when the user asks.");
+        let _ = write!(text, "\n{test_first}");
     }
     text
 }

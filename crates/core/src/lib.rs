@@ -12,6 +12,7 @@ pub mod changes;
 mod command;
 pub mod demo;
 pub mod discover;
+pub mod guidance;
 pub mod rojo;
 mod settings;
 pub mod skills;

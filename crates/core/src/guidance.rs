@@ -1,0 +1,160 @@
+//! The guidance agents read when they connect: fixed blocks of advice around the facts Hangar
+//! generates (the game, its places, experiences and rules). Users may rewrite any block in
+//! Settings > Advanced; a rewrite remembers Hangar's text it started from, so when a later Hangar
+//! changes that text the user is asked instead of the change being lost or silently applied.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// One block of guidance, and when agents get it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Block {
+    /// What Hangar does and its tools, for agents connected to the app.
+    Hangar,
+    /// How the Studio tools work, for every agent.
+    Studio,
+    /// Two-way Hangar Sync, for games with a place it syncs.
+    Sync,
+    /// One-way Rojo sync, for games with a Rojo place.
+    Rojo,
+    /// Try on test before live, for games with both experiences.
+    TestFirst,
+}
+
+impl Block {
+    pub const ALL: [Block; 5] = [Block::Hangar, Block::Studio, Block::Sync, Block::Rojo, Block::TestFirst];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Block::Hangar => "Hangar and its tools",
+            Block::Studio => "Studio tools",
+            Block::Sync => "Hangar Sync",
+            Block::Rojo => "Rojo places",
+            Block::TestFirst => "Test first",
+        }
+    }
+
+    /// Which agents read it.
+    pub fn when(self) -> &'static str {
+        match self {
+            Block::Hangar => "Every agent connected to Hangar.",
+            Block::Studio => "Every agent, wherever it connects.",
+            Block::Sync => "Agents on a game with a place Hangar syncs.",
+            Block::Rojo => "Agents on a game with a Rojo place.",
+            Block::TestFirst => "Agents on a game with both a live and a test experience.",
+        }
+    }
+
+    /// Hangar's own text.
+    pub fn default_text(self) -> &'static str {
+        match self {
+            Block::Hangar => HANGAR,
+            Block::Studio => STUDIO,
+            Block::Sync => SYNC,
+            Block::Rojo => ROJO,
+            Block::TestFirst => TEST_FIRST,
+        }
+    }
+}
+
+/// A block the user rewrote, with Hangar's text it was rewritten from.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Custom {
+    pub text: String,
+    pub base: String,
+}
+
+impl Custom {
+    /// Whether Hangar's text for `block` changed since the user rewrote it, so they should pick.
+    pub fn outdated(&self, block: Block) -> bool {
+        self.base != block.default_text()
+    }
+}
+
+/// The blocks the user rewrote. Blocks left out read Hangar's text.
+pub type Guidance = BTreeMap<Block, Custom>;
+
+/// What agents read for `block`: the user's text, else Hangar's.
+pub fn text(guidance: &Guidance, block: Block) -> &str {
+    guidance.get(&block).map_or(block.default_text(), |custom| &custom.text)
+}
+
+/// `guidance` after the user's text for `block` became `text`: Hangar's own text drops the
+/// rewrite; otherwise it keeps the base it had, or takes Hangar's current text as its base.
+pub fn rewrite(guidance: &mut Guidance, block: Block, text: &str) {
+    let text = text.trim();
+    if text == block.default_text() {
+        guidance.remove(&block);
+        return;
+    }
+    let base = guidance.get(&block).map_or_else(|| block.default_text().to_string(), |c| c.base.clone());
+    guidance.insert(block, Custom { text: text.to_string(), base });
+}
+
+const HANGAR: &str = "Hangar runs this Roblox game for the user (places, Studio, Open Cloud, skills) and shows \
+them what you do here.
+- When you start something, you may name it with task title; at the end, task outcome with a summary.
+- lane open gives you your lane of a place: its folder in your working copy, synced into a Studio of its own, \
+where the Studio tools work. sync status shows what synced and which files failed to load; check type checks them. \
+A lane's Studio opens a local copy of the place, so DataStores and other services that need a published place fail \
+in its playtests.
+- places open opens a place in a Studio the user sees, when they ask to see it.
+- cloud runs Open Cloud actions on the game's experiences, listed below with their rules. While it says waiting, \
+call wait with its approval. Hangar holds the keys; never ask for one.
+- skill reads a skill by name; read the ones that fit your work. Only the user updates skills, in Hangar.";
+
+const STUDIO: &str = "Studio tools work on the connected Studio's place. Instances are named by their path from the \
+DataModel, Workspace/Map/Door, as tree and search show them (Studio's dotted Workspace.Map.Door works too); \
+inspect's values go back into instance set as they are. Every Studio tool and run_luau in Edit mode first waits until \
+Studio has your latest file edits. Use tree, search and inspect to look, instance and script to change, run_luau for \
+anything else. Batch changes: instance ops, create with children, set and move on paths. playtest run plays, runs your code in the server, stops, and returns the Output in \
+one call; studio_output returns only lines since your last read. In Output, a client's lines start with [its \
+player's name] and the rest come from the server or Edit; (x5) is one line 5 times in a row. While a playtest you \
+started runs, pass context server to work in its server.";
+
+const SYNC: &str = "Files and Studio stay in step both ways (Hangar Sync). Edit the project's files: each save \
+reaches Studio. tree, search and inspect name the file each synced instance comes from. A change you make in Studio \
+(instance, run_luau) to an instance synced from files is written to those files, and the reply names them; script \
+edits on a synced script go to its file. Read a file again before you edit it after such a change. Where Studio and \
+the files disagree (sync status lists them with their keys), Studio's edits are held until resolved; sync resolve settles them.";
+
+const ROJO: &str =
+    "Rojo places sync files into Studio one way: a change made in Studio reaches the files only with sync rojo pull.";
+
+const TEST_FIRST: &str = "Try changes on test first; take them to live once they work there, or when the user asks.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rewrite_keeps_its_base_until_hangar_changes_and_resets_to_hangars_text() {
+        let mut guidance = Guidance::new();
+        rewrite(&mut guidance, Block::Rojo, "  Pull after Studio edits.  ");
+        let custom = &guidance[&Block::Rojo];
+        assert_eq!((custom.text.as_str(), custom.base.as_str()), ("Pull after Studio edits.", ROJO));
+        assert!(!custom.outdated(Block::Rojo));
+        assert_eq!(text(&guidance, Block::Rojo), "Pull after Studio edits.");
+        assert_eq!(text(&guidance, Block::Studio), STUDIO);
+
+        // Hangar's text moved on: the rewrite is outdated, and editing it again keeps the old base.
+        guidance.get_mut(&Block::Rojo).unwrap().base = "Older text".into();
+        assert!(guidance[&Block::Rojo].outdated(Block::Rojo));
+        rewrite(&mut guidance, Block::Rojo, "Pull often.");
+        assert_eq!(guidance[&Block::Rojo].base, "Older text");
+
+        rewrite(&mut guidance, Block::Rojo, ROJO);
+        assert!(guidance.is_empty(), "Hangar's own text is no rewrite");
+    }
+
+    #[test]
+    fn rewrites_save_by_block_name() {
+        let mut guidance = Guidance::new();
+        rewrite(&mut guidance, Block::TestFirst, "Live only when asked.");
+        let json = serde_json::to_value(&guidance).unwrap();
+        assert_eq!(json["test_first"]["text"], "Live only when asked.");
+        assert_eq!(serde_json::from_value::<Guidance>(json).unwrap(), guidance);
+    }
+}

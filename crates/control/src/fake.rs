@@ -73,6 +73,7 @@ impl Handler for Fake {
             host: self.host,
             sides,
             places: vec![lobby()],
+            guidance: Default::default(),
         })
     }
 

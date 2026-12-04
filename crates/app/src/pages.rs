@@ -1438,6 +1438,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
             let rows = sharing(view, cx).into_iter().chain([sent_row().into_any_element()]);
             page = page.child(h2("Data").mt_0()).child(card(rows));
         }
+        Section::Advanced => page = page.child(crate::guidance_view::section(view, cx)),
         Section::About => {
             let data = hangar_core::data_dir().map_or("Unknown".to_string(), |dir| dir.display().to_string());
             let [version, beta, logs] = crate::update_view::settings_rows(view, cx);

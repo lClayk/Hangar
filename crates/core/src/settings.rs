@@ -211,6 +211,8 @@ pub struct Settings {
     pub beta_updates: bool,
     /// Games whose setup checklist on Overview the user put away.
     pub setup_hidden: Vec<crate::WorkspaceId>,
+    /// The guidance blocks the user rewrote (Settings > Advanced).
+    pub guidance: crate::guidance::Guidance,
 }
 
 /// A theme this version doesn't have (a removed picture) reads as the default, so the other

@@ -53,16 +53,19 @@ pub enum Section {
     Places,
     Notifications,
     Privacy,
+    /// Agent guidance, rewritable: last before About, as few need it.
+    Advanced,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [
+    pub const ALL: [Section; 7] = [
         Section::Appearance,
         Section::Agents,
         Section::Places,
         Section::Notifications,
         Section::Privacy,
+        Section::Advanced,
         Section::About,
     ];
 
@@ -73,6 +76,7 @@ impl Section {
             Section::Places => "Places",
             Section::Notifications => "Notifications",
             Section::Privacy => "Privacy",
+            Section::Advanced => "Advanced",
             Section::About => "About",
         }
     }
@@ -84,6 +88,7 @@ impl Section {
             Section::Places => "cube",
             Section::Notifications => "bell",
             Section::Privacy => "lock",
+            Section::Advanced => "terminal",
             Section::About => "info",
         }
     }
@@ -155,6 +160,7 @@ pub struct Hangar {
     /// What each lane Studio used when the hidden Studio list last opened, and that request's number.
     pub lane_memory: crate::hidden::LaneMemory,
     pub memory_seq: u64,
+    pub guidance_editor: Option<crate::guidance_view::GuidanceEditor>,
     /// Numbers Add from GitHub's requests to the host, so a late answer is ignored.
     pub github_seq: u64,
     /// What the last checks of linked skills found, by source URL.
@@ -333,6 +339,7 @@ impl Hangar {
             game_fields: None,
             lane_memory: Default::default(),
             memory_seq: 0,
+            guidance_editor: None,
             github_seq: 0,
             skill_checks: HashMap::new(),
             found: Vec::new(),
@@ -1207,6 +1214,7 @@ impl Render for Hangar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_skill_editor(window, cx);
         self.sync_game_fields(window, cx);
+        self.sync_guidance_editor(window, cx);
         orb::begin_frame(window);
         self.width = window.viewport_size().width;
         self.height = window.viewport_size().height;
