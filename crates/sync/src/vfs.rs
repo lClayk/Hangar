@@ -2,7 +2,7 @@
 //! refresh invalidates only the changed paths, so rebuilding the tree reads and parses only those.
 //! A file that fails to parse keeps its last good content and reports the error.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -125,23 +125,36 @@ impl Vfs {
         entry.parsed.clone()
     }
 
-    /// Forgets what is cached for `path`, everything under it and its parent's listing. Returns
-    /// whether the tree had read anything there, so unrelated changes can be skipped.
-    pub fn invalidate(&mut self, path: &Path) -> bool {
-        let parent = path.parent();
+    /// Forgets what is cached for each of `paths`, everything under them and their parents'
+    /// listings. Returns whether the tree had read anything there, so unrelated changes can be
+    /// skipped. One pass over the cache for the whole batch: a checkout touching hundreds of files
+    /// must not scan it once per file.
+    pub fn invalidate(&mut self, paths: &[PathBuf]) -> bool {
+        // Paths are normalized, so comparing their bytes at separators matches `starts_with`, and
+        // hashing bytes is far cheaper than hashing a Path's components.
+        fn bytes(p: &Path) -> &[u8] {
+            p.as_os_str().as_encoded_bytes()
+        }
+        let changed: HashSet<&[u8]> = paths.iter().map(|p| bytes(p)).collect();
+        let parents: HashSet<&[u8]> = paths.iter().filter_map(|p| p.parent()).map(bytes).collect();
+        let under = |p: &Path| {
+            let p = bytes(p);
+            changed.contains(p)
+                || p.iter().enumerate().any(|(i, b)| std::path::is_separator(*b as char) && changed.contains(&p[..i]))
+        };
         let mut relevant = false;
         self.kinds.retain(|p, _| {
-            let hit = p.starts_with(path);
+            let hit = under(p);
             relevant |= hit;
             !hit
         });
         self.dirs.retain(|p, _| {
-            let hit = p.starts_with(path) || Some(p.as_path()) == parent;
+            let hit = under(p) || parents.contains(bytes(p));
             relevant |= hit;
             !hit
         });
         for (p, entry) in &mut self.files {
-            if p.starts_with(path) {
+            if under(p) {
                 entry.fresh = false;
                 relevant = true;
             }
@@ -161,5 +174,30 @@ impl Vfs {
     /// Files that failed to load, with the reason.
     pub fn errors(&self) -> impl Iterator<Item = (&Path, &str)> {
         self.files.iter().filter_map(|(p, e)| Some((p.as_path(), e.error.as_deref()?)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalidate_hits_paths_under_a_change_and_its_parent_listing_only() {
+        let dir = normalize(Path::new("project"));
+        let (src, a, ab) = (dir.join("src"), dir.join("src/a"), dir.join("src/ab"));
+        let mut vfs = Vfs::default();
+        for path in [&src, &a, &ab] {
+            vfs.dirs.insert(path.clone(), Arc::default());
+        }
+        for file in [a.join("x.luau"), ab.join("y.luau")] {
+            vfs.files.insert(file, FileEntry { parsed: None, error: None, fresh: true, used: true });
+        }
+        assert!(vfs.invalidate(std::slice::from_ref(&a)));
+        let mut dirs: Vec<_> = vfs.dirs.keys().cloned().collect();
+        dirs.sort();
+        assert_eq!(dirs, vec![ab.clone()], "a and its parent's listing go, ab stays");
+        assert!(!vfs.files[&a.join("x.luau")].fresh);
+        assert!(vfs.files[&ab.join("y.luau")].fresh);
+        assert!(!vfs.invalidate(&[dir.join("elsewhere")]));
     }
 }
