@@ -55,6 +55,8 @@ pub enum Overlay {
     /// The place's backups of what Rojo removed.
     Backups(String),
     Shortcuts,
+    /// The hidden lane Studios of every game (`hidden`).
+    Hidden,
 }
 
 /// Which field a form's problem is about, so it shows under that field; `Form` for one that is
@@ -188,6 +190,8 @@ pub enum Confirm {
     DeleteSkill(usize),
     ReplaceRojoManager,
     RemovePicture(usize),
+    /// Close a hidden lane Studio, or with None every hidden one.
+    CloseStudio(Option<crate::hidden::LaneRef>),
 }
 
 pub struct Palette {
@@ -653,7 +657,8 @@ impl Hangar {
                 | Overlay::RojoManager(_)
                 | Overlay::Pull(_)
                 | Overlay::Backups(_)
-                | Overlay::Shortcuts,
+                | Overlay::Shortcuts
+                | Overlay::Hidden,
             )
             | None => Vec::new(),
         };
@@ -792,7 +797,8 @@ impl Hangar {
             | Overlay::Diff(_)
             | Overlay::Sync(_)
             | Overlay::Backups(_)
-            | Overlay::Shortcuts => Ok(()),
+            | Overlay::Shortcuts
+            | Overlay::Hidden => Ok(()),
         }
     }
 
@@ -916,6 +922,8 @@ impl Hangar {
             }
             Confirm::ReplaceRojoManager => self.install_rojo_plugin(true, cx),
             Confirm::RemovePicture(index) => self.remove_picture(index, cx),
+            Confirm::CloseStudio(Some(lane)) => self.set_lane_studio(lane, hangar_core::Studio::Closed, cx),
+            Confirm::CloseStudio(None) => self.set_all_hidden(hangar_core::Studio::Closed, cx),
             _ => {}
         }
     }
@@ -1349,6 +1357,7 @@ impl Hangar {
             Overlay::Pull(sheet) => self.pull_dialog(sheet, cx),
             Overlay::Backups(place) => self.backups_dialog(place, cx),
             Overlay::Shortcuts => self.floating(SMALL, shortcuts_sheet(cx), cx),
+            Overlay::Hidden => self.floating(560., crate::hidden::sheet(self, cx), cx),
         })
     }
 
@@ -1531,6 +1540,20 @@ impl Hangar {
                 "Remove picture",
                 "Hangar deletes its copy. The file you added it from stays where it is.".into(),
                 "Remove",
+            ),
+            Confirm::CloseStudio(Some(lane)) => {
+                let game = self.account.workspaces.iter().find(|w| w.id == lane.workspace);
+                let place = name(game.and_then(|g| g.places.get(lane.place)).map(|p| &p.name));
+                (
+                    "Close Studio",
+                    format!("{place} lane {}'s Studio closes. Anything unsaved in it is lost.", lane.lane),
+                    "Close",
+                )
+            }
+            Confirm::CloseStudio(None) => (
+                "Close hidden Studios",
+                "Every hidden lane Studio closes. Anything unsaved in them is lost.".into(),
+                "Close all",
             ),
         }
     }
@@ -1881,31 +1904,29 @@ fn shortcuts_sheet(cx: &mut Context<Hangar>) -> Div {
             .child(div().flex_1().text_color(rgb(c().text)).child(label))
             .child(keycaps(combo))
     });
+    div().child(sheet_header("Shortcuts", "shortcuts-close", cx)).child(div().py(px(8.)).children(rows))
+}
+
+/// A sheet's title, with a close button.
+pub fn sheet_header(title: &'static str, close: &'static str, cx: &mut Context<Hangar>) -> Div {
     div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .pl(px(20.))
+        .pr(px(12.))
+        .pt(px(16.))
+        .pb(px(14.))
+        .border_b_1()
+        .border_color(rgb(c().divider))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .pl(px(20.))
-                .pr(px(12.))
-                .pt(px(16.))
-                .pb(px(14.))
-                .border_b_1()
-                .border_color(rgb(c().divider))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(15.))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(c().title))
-                        .child("Shortcuts"),
-                )
-                .child(
-                    close_button("shortcuts-close")
-                        .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
-                ),
+                .flex_1()
+                .text_size(px(15.))
+                .line_height(px(20.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(c().title))
+                .child(title),
         )
-        .child(div().py(px(8.)).children(rows))
+        .child(close_button(close).on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))))
 }

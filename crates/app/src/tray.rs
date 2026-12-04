@@ -1,11 +1,13 @@
-//! The host's tray icon: Open Hangar and Quit, an "N waiting" entry while approvals wait, and
-//! Windows notifications. A left click opens the window; clicking a notification or the waiting
+//! The host's tray icon: Open Hangar and Quit, an "N waiting" entry while approvals wait, a
+//! "Hidden Studios (N)" submenu while lane Studios are hidden, and Windows notifications. A left click opens the window; clicking a notification or the waiting
 //! entry opens it on the Inbox. The icon is Hangar's Gate glyph, white on a dark taskbar and black
 //! on a light one.
 
 use std::cell::Cell;
 
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use std::cell::RefCell;
+
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -29,6 +31,9 @@ pub struct Tray {
     /// "N waiting", at the top of the menu while approvals wait.
     waiting: MenuItem,
     waiting_shown: Cell<bool>,
+    /// "Hidden Studios (N)", under Open Hangar while lane Studios are hidden, and what it lists.
+    hidden: Submenu,
+    hidden_shown: RefCell<Vec<String>>,
     guid: u128,
 }
 
@@ -66,14 +71,31 @@ impl Tray {
         unsafe {
             let _ = SetWindowSubclass(HWND(icon.window_handle() as *mut _), Some(clicks), 7, 0);
         }
-        Ok(Tray { icon, menu, waiting, waiting_shown: Cell::new(false), guid })
+        let hidden = Submenu::with_id("hangar-hidden", "", true);
+        Ok(Tray {
+            icon,
+            menu,
+            waiting,
+            waiting_shown: Cell::new(false),
+            hidden,
+            hidden_shown: RefCell::new(Vec::new()),
+            guid,
+        })
     }
 
-    /// Shows how many approvals wait, as a menu entry that opens the Inbox and in the tooltip.
-    pub fn set_waiting(&self, waiting: usize) {
-        let text = match waiting {
-            0 => "Hangar".to_string(),
-            count => format!("Hangar: {count} waiting"),
+    /// Shows how many approvals wait, as a menu entry that opens the Inbox, and the hidden lane
+    /// Studios (`hidden`, their labels), as a submenu that shows them; both counts go in the tooltip.
+    pub fn set_status(&self, waiting: usize, hidden: &[String]) {
+        let mut parts = Vec::new();
+        if waiting > 0 {
+            parts.push(format!("{waiting} waiting"));
+        }
+        if !hidden.is_empty() {
+            parts.push(format!("{} hidden", hidden.len()));
+        }
+        let text = match parts.is_empty() {
+            true => "Hangar".to_string(),
+            false => format!("Hangar: {}", parts.join(", ")),
         };
         self.waiting.set_text(format!("{waiting} waiting"));
         if self.waiting_shown.get() != (waiting > 0) {
@@ -84,11 +106,42 @@ impl Tray {
                 Err(error) => eprintln!("Could not update the tray menu: {error}"),
             }
         }
+        if let Err(error) = self.set_hidden(hidden) {
+            eprintln!("Could not update the tray menu: {error}");
+        }
         // tray-icon's set_tooltip leaves out the GUID, which Windows needs to find this icon.
         shell_notify(self.guid, Some(&self.icon), NIM_MODIFY, |data| {
             data.uFlags |= NIF_TIP | NIF_SHOWTIP;
             copy_into(&mut data.szTip, &text);
         });
+    }
+
+    /// Rebuilds the hidden Studio submenu when its list changed: a Studio each, then Show all.
+    fn set_hidden(&self, hidden: &[String]) -> Result<(), tray_icon::menu::Error> {
+        let mut shown = self.hidden_shown.borrow_mut();
+        if shown.as_slice() == hidden {
+            return Ok(());
+        }
+        while self.hidden.remove_at(0).is_some() {}
+        if !hidden.is_empty() {
+            self.hidden.set_text(format!("Hidden Studios ({})", hidden.len()));
+            for (index, label) in hidden.iter().enumerate() {
+                self.hidden.append(&MenuItem::with_id(format!("hangar-hidden-{index}"), label, true, None))?;
+            }
+            if hidden.len() > 1 {
+                self.hidden.append(&PredefinedMenuItem::separator())?;
+                self.hidden.append(&MenuItem::with_id("hangar-hidden-all", "Show all", true, None))?;
+            }
+        }
+        // Under Open Hangar, which follows the waiting entry while that shows.
+        let at = 1 + usize::from(self.waiting_shown.get());
+        match (shown.is_empty(), hidden.is_empty()) {
+            (true, false) => self.menu.insert(&self.hidden, at)?,
+            (false, true) => self.menu.remove(&self.hidden)?,
+            _ => {}
+        }
+        *shown = hidden.to_vec();
+        Ok(())
     }
 
     /// Loads the glyph again for the taskbar's theme, after it switched between light and dark.
@@ -148,7 +201,12 @@ pub fn forward_events() {
         "hangar-open" => host::post(Msg::Show(None)),
         "hangar-waiting" => host::post(Msg::ShowWaiting),
         "hangar-quit" => host::post(Msg::Quit("Quit")),
-        _ => {}
+        "hangar-hidden-all" => host::post(Msg::ShowHidden(None)),
+        id => {
+            if let Some(index) = id.strip_prefix("hangar-hidden-").and_then(|index| index.parse().ok()) {
+                host::post(Msg::ShowHidden(Some(index)));
+            }
+        }
     }));
 }
 

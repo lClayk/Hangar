@@ -76,6 +76,31 @@ mod platform {
         families().as_ref().and_then(|families| families.get(&pid)).map(|f| f.members.clone()).unwrap_or_default()
     }
 
+    /// Private working set in bytes (Task Manager's Memory) of this Studio and the playtest Studios
+    /// it started; None when the process cannot be read.
+    pub fn memory(pid: u32) -> Option<u64> {
+        use windows::Win32::System::ProcessStatus::{
+            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+        };
+        use windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+        let read = |pid: u32| -> Option<u64> {
+            // SAFETY: the counters are sized as passed, and the handle is closed after the read.
+            unsafe {
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+                let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+                    cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+                    ..Default::default()
+                };
+                let read =
+                    GetProcessMemoryInfo(process, &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS, counters.cb);
+                let _ = CloseHandle(process);
+                read.ok().map(|()| counters.PrivateWorkingSetSize as u64)
+            }
+        };
+        let own = read(pid)?;
+        Some(own + members(pid).into_iter().filter_map(read).sum::<u64>())
+    }
+
     /// The Studio a playtest process belongs to: the hidden Studio that started it, else itself.
     pub fn root(pid: u32) -> u32 {
         let families = families();
@@ -530,6 +555,18 @@ pub fn set_hidden(pid: u32, hide: bool) -> Result<(), String> {
     {
         let _ = (pid, hide);
         Err("Hiding Studio is Windows only for now.".into())
+    }
+}
+
+/// Memory in bytes this Studio uses, with its playtest Studios; None where it cannot be read (off
+/// Windows). Read on demand only, never polled.
+pub fn memory(pid: u32) -> Option<u64> {
+    #[cfg(windows)]
+    return platform::memory(pid);
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
     }
 }
 

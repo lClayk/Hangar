@@ -23,6 +23,10 @@ pub enum ToHost {
     Command {
         command: Command,
     },
+    /// The memory each open lane Studio uses; the answer is `LaneMemory`, carrying `id`.
+    LaneMemory {
+        id: u64,
+    },
     /// Ask Roblox about a pasted secret; the answer carries the same `id`.
     CheckKey {
         id: u64,
@@ -100,6 +104,10 @@ pub enum ToWindow {
     State {
         snapshot: Value,
     },
+    LaneMemory {
+        id: u64,
+        memory: Vec<LaneMemory>,
+    },
     KeyChecked {
         id: u64,
         result: Result<KeyCheck, String>,
@@ -152,6 +160,15 @@ pub enum ToWindow {
     Unclean {
         what: Unclean,
     },
+}
+
+/// The memory one lane Studio uses, with its playtest Studios, for the hidden Studio list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneMemory {
+    pub workspace: WorkspaceId,
+    pub place: String,
+    pub lane: u8,
+    pub bytes: u64,
 }
 
 /// What ended without a clean exit.

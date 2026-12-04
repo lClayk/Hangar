@@ -313,6 +313,46 @@ impl Hub {
         Snapshot::encode(&state.account, &studios, notice.as_deref(), &state.bridge, &open)
     }
 
+    /// The open lane Studios, once each (sessions in one working copy share one), as (game, place,
+    /// lane, target, whether it is hidden).
+    fn lane_studios(&self) -> Vec<(WorkspaceId, String, u8, TargetId, bool)> {
+        let state = self.lock();
+        let mut lanes: Vec<(WorkspaceId, String, u8, TargetId, bool)> = Vec::new();
+        for session in state.sessions.values() {
+            let Some(lane) = &session.lane else { continue };
+            let Some(status) = self.engine.status(&lane.target) else { continue };
+            let open = studio(status.studio);
+            if open != Studio::Closed && !lanes.iter().any(|(.., target, _)| *target == lane.target) {
+                let hidden = open == Studio::Hidden;
+                lanes.push((session.workspace, lane.place.clone(), lane.number, lane.target.clone(), hidden));
+            }
+        }
+        lanes
+    }
+
+    /// The memory each open lane Studio uses, with its playtest Studios. Read when asked, never
+    /// polled.
+    pub fn lane_memory(&self) -> Vec<crate::ipc::LaneMemory> {
+        let lanes = self.lane_studios().into_iter();
+        let read = |(workspace, place, lane, target, _): (WorkspaceId, String, u8, TargetId, bool)| {
+            Some(crate::ipc::LaneMemory { workspace, place, lane, bytes: self.engine.memory(&target)? })
+        };
+        lanes.filter_map(read).collect()
+    }
+
+    /// The hidden lane Studios for the tray, as (game, place, lane, "MyGame: Lobby lane 2").
+    pub fn hidden_lanes(&self) -> Vec<(WorkspaceId, String, u8, String)> {
+        let lanes = self.lane_studios().into_iter().filter(|(.., hidden)| *hidden);
+        let state = self.lock();
+        let game = |id: WorkspaceId| state.account.workspaces.iter().find(|w| w.id == id).map(|w| w.name.clone());
+        lanes
+            .map(|(workspace, place, lane, ..)| {
+                let label = format!("{}: {place} lane {lane}", game(workspace).unwrap_or_default());
+                (workspace, place, lane, label)
+            })
+            .collect()
+    }
+
     /// Reads the bridge plugin and the tools its install needs again, such as when a window opens.
     pub fn refresh_bridge(&self) {
         let fresh = bridge_status(&self.data);

@@ -35,6 +35,7 @@ icons![
     "pulse",
     "cube",
     "window",
+    "eye-off",
     "key",
     "book",
     "bot",

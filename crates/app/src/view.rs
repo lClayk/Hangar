@@ -152,6 +152,9 @@ pub struct Hangar {
     pub form_error_seq: usize,
     pub skill_editor: Option<SkillEditor>,
     pub game_fields: Option<GameFields>,
+    /// What each lane Studio used when the hidden Studio list last opened, and that request's number.
+    pub lane_memory: crate::hidden::LaneMemory,
+    pub memory_seq: u64,
     /// Numbers Add from GitHub's requests to the host, so a late answer is ignored.
     pub github_seq: u64,
     /// What the last checks of linked skills found, by source URL.
@@ -328,6 +331,8 @@ impl Hangar {
             form_error_seq: 0,
             skill_editor: None,
             game_fields: None,
+            lane_memory: Default::default(),
+            memory_seq: 0,
             github_seq: 0,
             skill_checks: HashMap::new(),
             found: Vec::new(),
@@ -590,6 +595,7 @@ impl Hangar {
             ToWindow::Diff { id, result, path } => self.diff_answer(id, result, path, cx),
             ToWindow::Rojo { id, result } => self.rojo_answer(id, result, cx),
             ToWindow::SyncLog { id, lines } => self.sync_log_answer(id, lines, cx),
+            ToWindow::LaneMemory { id, memory } => self.lane_memory_answer(id, memory, cx),
             ToWindow::Reverted { result: Ok(done) } => self.toast(done, cx),
             ToWindow::Reverted { result: Err(why) } => {
                 self.show_notice(why);
@@ -966,6 +972,7 @@ impl Hangar {
                         .gap(px(2.))
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(crate::hidden::eye(self, cx))
                         .child(
                             tool_button("search", "search")
                                 .tip(tip_keys("Search", "Ctrl K"))

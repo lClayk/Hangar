@@ -14,6 +14,7 @@ mod connect;
 mod editor;
 mod forms;
 mod gh;
+mod hidden;
 mod host;
 mod hub;
 mod imports;

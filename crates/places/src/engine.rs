@@ -1173,6 +1173,12 @@ impl Engine {
         }
     }
 
+    /// The memory the target's Studio uses, with its playtest Studios; None without one, or where it
+    /// cannot be read. Read when asked, never polled.
+    pub fn memory(&self, id: &TargetId) -> Option<u64> {
+        studio_process::memory(self.studio(id).ok()?.1?)
+    }
+
     /// Hide or show the target's Studio, with the playtest windows it started.
     pub fn set_hidden(&self, id: &TargetId, hidden: bool) -> Result<(), String> {
         let (_, pid) = self.studio(id)?;

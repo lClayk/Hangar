@@ -29,6 +29,8 @@ pub enum Msg {
     Show(Option<WorkspaceId>),
     /// Open the window on the Inbox of the game with the oldest waiting approval.
     ShowWaiting,
+    /// Show the hidden lane Studio the tray lists at this index, or with None every hidden one.
+    ShowHidden(Option<usize>),
     NotificationClicked,
     /// The taskbar switched between light and dark: redraw the tray glyph to match.
     TaskbarTheme,
@@ -130,6 +132,18 @@ impl Host {
                     let first = self.hub.alerts(SystemTime::now()).waiting.first().map(|w| w.workspace);
                     self.show(first);
                 }
+                Msg::ShowHidden(index) => {
+                    let hidden = self.hub.hidden_lanes().into_iter().enumerate();
+                    let picked = hidden.filter(|(at, _)| index.is_none_or(|index| index == *at));
+                    for (_, (workspace, place, lane, _)) in picked {
+                        self.hub.command(hangar_core::Command::Studio {
+                            workspace,
+                            place,
+                            lane,
+                            studio: hangar_core::Studio::Shown,
+                        });
+                    }
+                }
                 Msg::NotificationClicked => self.show(self.notified),
                 Msg::TaskbarTheme => {
                     if let Some(tray) = &self.tray {
@@ -218,7 +232,8 @@ impl Host {
             self.notified = approval;
         }
         if let Some(tray) = &self.tray {
-            tray.set_waiting(alerts.waiting.len());
+            let hidden: Vec<String> = self.hub.hidden_lanes().into_iter().map(|(.., label)| label).collect();
+            tray.set_status(alerts.waiting.len(), &hidden);
         }
         self.seen = alerts.waiting.iter().map(|w| (w.agent, w.event)).collect();
         self.finished = alerts.finished.into_iter().map(|(agent, ..)| agent).collect();
@@ -297,6 +312,13 @@ impl Host {
                         std::thread::spawn(move || {
                             let result = hub.revert(workspace, agent, changes);
                             let _ = replies.send(ipc::line(&ToWindow::Reverted { result }));
+                        });
+                    }
+                    Ok(ToHost::LaneMemory { id }) => {
+                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
+                        std::thread::spawn(move || {
+                            let memory = hub.lane_memory();
+                            let _ = replies.send(ipc::line(&ToWindow::LaneMemory { id, memory }));
                         });
                     }
                     Ok(ToHost::SyncLog { id, workspace, place, lane }) => {
