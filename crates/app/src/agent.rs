@@ -577,6 +577,18 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         button("remove-agent", "Remove", Tone::Danger, Some("trash"))
             .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemoveAgent(index), window, cx)))
     };
+    // Settle sits beside End session or Remove: the way to clear an agent off the sidebar.
+    let (id, settled) = (agent.id, agent.settled);
+    let settle = button("settle-agent", if settled { "Unsettle" } else { "Settle" }, Tone::Secondary, Some("check"))
+        .tip(tip(if settled {
+            "Bring it back to the sidebar and Overview"
+        } else {
+            "Hide it from the sidebar and Overview"
+        }))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.run(Command::SettleAgent { workspace: this.workspace_id(), agent: id, settled: !settled });
+            cx.notify();
+        }));
     div()
         .w(px(300.))
         .flex_shrink_0()
@@ -593,7 +605,17 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         .children(allows)
         .children(output)
         .when(!open, |d| d.child(div().flex_1()))
-        .child(div().flex().mt(px(12.)).pt(px(16.)).border_t_1().border_color(rgb(c().divider)).child(end))
+        .child(
+            div()
+                .flex()
+                .gap(px(8.))
+                .mt(px(12.))
+                .pt(px(16.))
+                .border_t_1()
+                .border_color(rgb(c().divider))
+                .child(settle)
+                .child(end),
+        )
 }
 
 /// Studio's Output for the agent's lane, docked in the panel: counts in its header, a filter for

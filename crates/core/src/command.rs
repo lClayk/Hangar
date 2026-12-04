@@ -131,8 +131,8 @@ pub enum Command {
         agent: AgentId,
         title: String,
     },
-    /// Settles a finished agent, so it leaves the sidebar and Overview (its events stay in Activity),
-    /// or brings it back (`settled` false).
+    /// Settles an agent, so it leaves the sidebar and Overview until it asks for an approval (its
+    /// events stay in Activity), or brings it back (`settled` false).
     SettleAgent {
         workspace: WorkspaceId,
         agent: AgentId,
@@ -327,7 +327,7 @@ impl Command {
                 true
             }),
             Command::SettleAgent { workspace: id, agent, settled } => with_agent(account, *id, *agent, |a| {
-                let changed = a.settled != *settled && !a.live();
+                let changed = a.settled != *settled;
                 if changed {
                     a.settled = *settled;
                 }
@@ -391,7 +391,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{ApprovalState, EventKind, NewPlaces, NewStudios, Phase, SyncTool, demo};
+    use crate::{Action, ApprovalState, Ask, Env, EventKind, NewPlaces, NewStudios, Outcome, Phase, SyncTool, demo};
 
     fn account() -> (Account, SystemTime) {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
@@ -501,17 +501,23 @@ mod tests {
         assert_eq!(decide.apply(&mut account, now), Applied::Nothing, "an answered approval stays answered");
 
         let settle = |settled| Command::SettleAgent { workspace, agent, settled };
-        assert_eq!(settle(true).apply(&mut account, now), Applied::Nothing, "a working agent is never settled");
+        assert_eq!(settle(true).apply(&mut account, now), Applied::Agent(workspace, agent), "working ones too");
+        assert_eq!(settle(true).apply(&mut account, now), Applied::Nothing, "already settled");
+        // Asking for an approval brings it back, so nothing waits unseen.
+        let index = account.workspaces[0].agents.iter().position(|a| a.id == agent).unwrap();
+        let keys = account.keys.clone();
+        let ask = Ask { action: Action::Publish, env: Env::Live, target: "Lobby".into(), detail: None };
+        let asked = account.workspaces[0].request(index, &keys, ask, now);
+        assert!(matches!(asked, Outcome::Asked(_)));
+        assert!(!account.workspaces[0].agents[index].settled);
         let end = Command::EndSession { workspace, agent };
         assert_eq!(end.apply(&mut account, now), Applied::Agent(workspace, agent));
         assert_eq!(end.apply(&mut account, now), Applied::Nothing, "an ended agent stays ended");
         let ended = account.workspaces[0].agents.iter().find(|a| a.id == agent).unwrap();
         assert_eq!(ended.phase, Phase::Ended);
-        assert!(!ended.settled);
         let EventKind::Approval(approval) = &ended.events[event].kind else { panic!() };
         assert_eq!(approval.state, ApprovalState::Allowed);
         assert_eq!(settle(true).apply(&mut account, now), Applied::Agent(workspace, agent));
-        assert_eq!(settle(true).apply(&mut account, now), Applied::Nothing, "already settled");
     }
 
     #[test]

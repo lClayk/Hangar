@@ -293,6 +293,8 @@ impl Workspace {
             }
             Some(_) => (ApprovalState::Pending, Outcome::Asked(agent.events.len())),
         };
+        // A settled agent that asks comes back, so its approval is seen.
+        agent.settled &= state != ApprovalState::Pending;
         let approval = Approval { action, env, target, detail, key: key.unwrap_or_default(), state };
         agent.events.push(Event { at: now, kind: EventKind::Approval(approval) });
         outcome
@@ -974,8 +976,8 @@ pub struct Agent {
     /// Studio's Output from the agent's lane, oldest first. Runtime only, never saved.
     #[serde(skip)]
     pub output: Vec<OutputLine>,
-    /// The user settled it once it finished: it leaves the sidebar and Overview, and its events
-    /// stay in Activity.
+    /// The user settled it: it leaves the sidebar and Overview until it asks for an approval, and
+    /// its events stay in Activity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settled: bool,
 }
