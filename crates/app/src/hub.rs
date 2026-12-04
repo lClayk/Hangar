@@ -8,7 +8,7 @@
 //! non-blocking reads (`status`, `output`) under the hub lock. Anything that can emit an event or
 //! block (adding targets, serving, Studio) runs with the hub lock released.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -68,7 +68,7 @@ struct State {
     sessions: HashMap<SessionId, Session>,
     /// Sessions ended by the agent, the user, or their process going away: every further call is
     /// refused, and HangarMCP must not register again on their behalf.
-    ended: HashSet<SessionId>,
+    ended: HashMap<SessionId, Ended>,
     /// Approvals agents wait on, by the id the agent was given.
     approvals: HashMap<ApprovalId, Asked>,
     next_approval: u64,
@@ -186,7 +186,7 @@ impl Hub {
                 account,
                 settings,
                 sessions: HashMap::new(),
-                ended: HashSet::new(),
+                ended: HashMap::new(),
                 approvals: HashMap::new(),
                 next_approval: 0,
                 bridge,
@@ -685,12 +685,12 @@ impl Hub {
             match (&command, &applied) {
                 (_, Applied::Nothing) => {}
                 (Command::EndSession { agent, .. }, _) => {
-                    close = end_sessions(&mut state, |s| s.agent() == *agent);
+                    close = end_sessions(&mut state, Ended::ByUser, |s| s.agent() == *agent);
                     self.notifier.notify();
                 }
                 (Command::Decide { .. }, _) => self.notifier.notify(),
                 (Command::RemoveWorkspace { workspace }, _) => {
-                    close = end_sessions(&mut state, |s| s.workspace == *workspace);
+                    close = end_sessions(&mut state, Ended::GameRemoved, |s| s.workspace == *workspace);
                     self.notifier.notify();
                 }
                 _ => {}
@@ -1133,8 +1133,12 @@ impl Hub {
     fn session(state: &State, session: SessionId) -> Result<&Session, ControlError> {
         match state.sessions.get(&session) {
             Some(s) => Ok(s),
-            None if state.ended.contains(&session) => Err(ControlError::new("This session has ended.", 410)),
-            None => Err(ControlError::new("Hangar restarted, so this session is gone.", ControlError::UNKNOWN_SESSION)),
+            None => match state.ended.get(&session) {
+                Some(ended) => Err(ControlError::new(ended.message(), 410)),
+                None => {
+                    Err(ControlError::new("Hangar restarted, so this session is gone.", ControlError::UNKNOWN_SESSION))
+                }
+            },
         }
     }
 
@@ -1241,7 +1245,7 @@ impl Hub {
             let mut state = self.lock();
             let Some(s) = state.sessions.get(&session) else { return };
             let (workspace, agent, named, lane) = (s.workspace, s.agent(), s.named, s.lane.clone());
-            end_sessions(&mut state, |s| s.id == session);
+            end_sessions(&mut state, Ended::Left, |s| s.id == session);
             if let Some((w, a)) = find(&state.account, workspace, agent) {
                 let entry = &mut state.account.workspaces[w].agents[a];
                 if !named && entry.idle() {
@@ -2042,16 +2046,37 @@ fn inside(cwd: &Path, path: &Path) -> Option<PathBuf> {
     (plain && !rest.as_os_str().is_empty()).then_some(out)
 }
 
-/// Ends the sessions `which` picks: they leave for `State::ended` and their approvals go. Answers
-/// their lanes, whose Studios may close.
-fn end_sessions(state: &mut State, which: impl Fn(&Session) -> bool) -> Vec<TargetId> {
+/// Why a session ended, which a later call from it is told.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ended {
+    /// Its HangarMCP went away or ended it.
+    Left,
+    /// End session in the window.
+    ByUser,
+    /// Its game was removed in the window.
+    GameRemoved,
+}
+
+impl Ended {
+    fn message(self) -> &'static str {
+        match self {
+            Ended::Left => "This session has ended.",
+            Ended::ByUser => "The user ended this session in Hangar.",
+            Ended::GameRemoved => "The user removed this game from Hangar, which ended this session.",
+        }
+    }
+}
+
+/// Ends the sessions `which` picks, for `why`: they leave for `State::ended` and their approvals
+/// go. Answers their lanes, whose Studios may close.
+fn end_sessions(state: &mut State, why: Ended, which: impl Fn(&Session) -> bool) -> Vec<TargetId> {
     let ending: Vec<SessionId> = state.sessions.values().filter(|s| which(s)).map(|s| s.id).collect();
     let mut lanes = Vec::new();
     for id in ending {
         if let Some(session) = state.sessions.remove(&id) {
             lanes.extend(session.lane.map(|l| l.target));
         }
-        state.ended.insert(id);
+        state.ended.insert(id, why);
         state.approvals.retain(|_, asked| asked.session != id);
     }
     lanes
@@ -2671,6 +2696,7 @@ mod tests {
         hub.command(Command::EndSession { workspace, agent: asked.agent });
         let refused = hub.request(session, read("live")).unwrap_err();
         assert_eq!(refused.status, 410);
+        assert_eq!(refused.message, "The user ended this session in Hangar.");
         let tree: StudioCall = serde_json::from_value(json!({"tool": "tree"})).unwrap();
         assert_eq!(hub.studio(session, tree).unwrap_err().status, 410);
     }
