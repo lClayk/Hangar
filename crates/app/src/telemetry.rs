@@ -704,9 +704,10 @@ fn scrub_message(message: &str, user: &[String]) -> Option<String> {
 
 /// The user's account name and home folder name, which a message must not contain.
 fn user_names() -> Vec<String> {
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
     let folder = home.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
-    std::env::var("USERNAME").ok().into_iter().chain(folder).filter(|name| name.len() >= 3).collect()
+    let account = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).ok();
+    account.into_iter().chain(folder).filter(|name| name.len() >= 3).collect()
 }
 
 fn crash_event(crash: &Crash, id: &str, version: &str, user: &[String]) -> Value {
@@ -816,7 +817,14 @@ fn civil(days: u64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(month <= 2), month, day)
 }
 
+/// Windows' build number, for the app started event. 0 on macOS, which sends none.
+#[cfg(target_os = "macos")]
+pub fn os_build() -> u32 {
+    0
+}
+
 /// Windows' build number, for the app started event.
+#[cfg(windows)]
 pub fn os_build() -> u32 {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};

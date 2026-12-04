@@ -1,5 +1,5 @@
 //! Hangar's places engine: sync for places and lanes, and the Studio windows Hangar opens for them
-//! (shown or hidden, muted while hidden, closed when idle). Hangar Sync itself, the bridge port and
+//! (shown or hidden, muted while hidden on Windows, closed when idle). Hangar Sync itself, the bridge port and
 //! the bridge plugin are `hangar_server`'s, shared with the standalone hangar-sync CLI. No UI.
 //!
 //! # Model
@@ -83,10 +83,12 @@
 //!
 //! # Safety on a shared machine
 //!
-//! Every tool server runs in a kill-on-close job, so stopping it, or Hangar ending in any way, ends
-//! the real rojo.exe behind Rokit's shim too. Hangar only closes Studio processes it launched, checked
-//! to still be Studio, and never ends a process by name. Studios Hangar opened are recorded in
-//! studios.json in the data folder, so a restarted Hangar can still close them.
+//! Every tool server runs in a kill-on-close job on Windows, so stopping it, or Hangar ending in any
+//! way, ends the real rojo.exe behind Rokit's shim too. On macOS it runs in a process group of its
+//! own, which stopping it ends; one left by a crashed Hangar keeps running. Hangar only closes
+//! Studio processes it launched, checked to still be Studio, and never ends a process by name.
+//! Studios Hangar opened are recorded in studios.json in the data folder, so a restarted Hangar can
+//! still close them.
 
 mod backups;
 mod engine;

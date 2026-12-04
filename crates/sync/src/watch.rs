@@ -28,6 +28,8 @@ pub struct Watcher {
     watcher: Mutex<(RecommendedWatcher, Vec<(PathBuf, RecursiveMode)>)>,
     tx: Sender<Message>,
     ignored: Arc<Mutex<HashMap<PathBuf, Instant>>>,
+    /// Watched folders whose real path differs (reached through a symlink), as (real, watched).
+    aliases: Arc<Mutex<Vec<(PathBuf, PathBuf)>>>,
 }
 
 impl Watcher {
@@ -37,12 +39,16 @@ impl Watcher {
         let (tx, rx) = mpsc::channel::<Message>();
         let ignored: Arc<Mutex<HashMap<PathBuf, Instant>>> = Arc::default();
         let events = tx.clone();
+        let aliases: Arc<Mutex<Vec<(PathBuf, PathBuf)>>> = Arc::default();
+        let real = aliases.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else { return };
             if matches!(event.kind, EventKind::Access(_)) {
                 return;
             }
-            let _ = events.send(Message::Changed(event.paths.iter().map(|p| normalize(p)).collect()));
+            let real = real.lock().unwrap_or_else(|e| e.into_inner());
+            let paths = event.paths.iter().map(|p| watched_path(&normalize(p), &real)).collect();
+            let _ = events.send(Message::Changed(paths));
         })
         .map_err(|e| format!("Could not watch files: {e}"))?;
 
@@ -89,7 +95,7 @@ impl Watcher {
             })
             .map_err(|e| format!("Could not start the file watcher: {e}"))?;
 
-        let this = Watcher { watcher: Mutex::new((watcher, Vec::new())), tx, ignored };
+        let this = Watcher { watcher: Mutex::new((watcher, Vec::new())), tx, ignored, aliases };
         this.set_roots(roots)?;
         Ok(this)
     }
@@ -109,6 +115,15 @@ impl Watcher {
                 watcher.watch(path, *mode).map_err(|e| format!("Could not watch {}: {e}", path.display()))?;
             }
         }
+        // macOS reports changes by real path (a temp folder's /var is /private/var), so changes
+        // under a symlinked folder are mapped back to the path it is watched by.
+        if cfg!(target_os = "macos") {
+            let aliases = wanted.iter().filter_map(|(path, _)| {
+                let real = std::fs::canonicalize(path).ok().filter(|real| real != path)?;
+                Some((real, path.clone()))
+            });
+            *self.aliases.lock().unwrap_or_else(|e| e.into_inner()) = aliases.collect();
+        }
         *watched = wanted;
         Ok(())
     }
@@ -127,6 +142,13 @@ impl Watcher {
             let _ = wait.recv();
         }
     }
+}
+
+/// `path` as reported, under the watched folder it belongs to when it came by a real path (see
+/// `Watcher::aliases`).
+fn watched_path(path: &Path, aliases: &[(PathBuf, PathBuf)]) -> PathBuf {
+    let mapped = aliases.iter().find_map(|(real, watched)| Some(watched.join(path.strip_prefix(real).ok()?)));
+    mapped.unwrap_or_else(|| path.to_path_buf())
 }
 
 /// What to watch for `roots`: existing directories recursively, anything else through its folder,
@@ -154,4 +176,17 @@ fn plan(roots: &[PathBuf]) -> Vec<(PathBuf, RecursiveMode)> {
         .map(|p| (p, RecursiveMode::Recursive))
         .chain(flat.into_iter().map(|p| (p, RecursiveMode::NonRecursive)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_reported_by_real_path_maps_to_the_watched_folder() {
+        let aliases = [(PathBuf::from("/private/var/game"), PathBuf::from("/var/game"))];
+        let mapped = watched_path(Path::new("/private/var/game/src/a.luau"), &aliases);
+        assert_eq!(mapped, Path::new("/var/game/src/a.luau"));
+        assert_eq!(watched_path(Path::new("/other/b.luau"), &aliases), Path::new("/other/b.luau"));
+    }
 }

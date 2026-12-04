@@ -530,7 +530,7 @@ fn skills(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
             .gap(px(10.))
             .mt(px(32.))
             .mb(px(12.))
-            .child(h2_count("Found on this PC", view.found.len()).my_0())
+            .child(h2_count("Found on this computer", view.found.len()).my_0())
             .child(meta("Adding copies a skill in; the original stays").text_color(rgb(c().faint)));
         list = list.child(head).child(list_card(rows));
     }
@@ -1000,7 +1000,7 @@ pub fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
                 .id(eid("hookup", index))
                 .min_w_0()
                 .tip(tip(path.clone()))
-                .child(status_line(Some(("status-alert", c().yellow)), "Points at another HangarMCP.exe")),
+                .child(status_line(Some(("status-alert", c().yellow)), "Points at another copy of HangarMCP")),
         };
         let hook = match row.hookup {
             Some(Hookup::NotAdded) => Some((Hook::Add, Tone::Primary)),
@@ -1244,12 +1244,15 @@ fn editor_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     )
 }
 
-/// "Start with Windows": a switch over the registry's Run value (`startup.rs`), or a plain note in
-/// an isolated profile, which cannot start with Windows.
+/// "Start with Windows" ("Open at login" on macOS): a switch over the sign-in entry (`startup.rs`),
+/// or a plain note in an isolated profile, which cannot start at sign-in.
 pub fn startup_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
-    let hint = Some("Hangar starts in the tray when you sign in, so agents can always reach it.");
+    let hint = Some(match cfg!(windows) {
+        true => "Hangar starts in the tray when you sign in, so agents can always reach it.",
+        false => "Hangar starts in the menu bar when you sign in, so agents can always reach it.",
+    });
     let Some(on) = view.startup else {
-        return setting("Start with Windows", hint, status_line(None, "Unavailable in isolated profiles"));
+        return setting(crate::startup::LABEL, hint, status_line(None, "Unavailable in isolated profiles"));
     };
     let id = "start-with-windows";
     let control = div()
@@ -1258,13 +1261,13 @@ pub fn startup_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         .on_click(cx.listener(move |this, _, _, cx| {
             this.flipped = Some(id.into());
             if let Err(error) = crate::startup::set(!on) {
-                this.toast(format!("Could not change Start with Windows: {error}"), cx);
+                this.toast(format!("Could not change {}: {error}", crate::startup::LABEL), cx);
             }
             this.startup = crate::startup::enabled();
             cx.notify();
         }))
         .child(switch(on, (view.flipped.as_deref() == Some(id)).then(|| eid("switch-slide", on as usize))));
-    setting("Start with Windows", hint, control)
+    setting(crate::startup::LABEL, hint, control)
 }
 
 /// "Restart Hangar": quits the host cleanly and starts it again, window included.
@@ -1428,7 +1431,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
             page = page.child(h2("Notify me when").mt_0()).child(card([
                 setting(
                     "An agent asks for approval",
-                    Some("Windows notifications, shown while Hangar is not in front."),
+                    Some("System notifications, shown while Hangar is not in front."),
                     toggle(view, "notify-approvals", n.approvals, |s, on| s.notify.approvals = on, cx),
                 )
                 .into_any_element(),

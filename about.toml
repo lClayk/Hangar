@@ -1,5 +1,6 @@
-# cargo-about: license notices for the Rust crates linked into the release executables.
-targets = ["x86_64-pc-windows-msvc"]
+# cargo-about: license notices for the Rust crates linked into the release executables. One list
+# covers the Windows and macOS downloads both.
+targets = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin", "x86_64-apple-darwin"]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
 accepted = [

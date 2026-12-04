@@ -472,8 +472,10 @@ impl Hub {
     /// What Roblox says now about the secret stored for key `id`, which never leaves the host. Blocks.
     pub fn recheck_key(&self, id: &str) -> Result<KeyCheck, String> {
         let secret =
-            secrets::load(id).map_err(|error| format!("Could not read it from Credential Manager: {error}"))?;
-        self.introspect(&secret.ok_or("Its secret is missing from Credential Manager. Paste it again.")?)
+            secrets::load(id).map_err(|error| format!("Could not read it from {}: {error}", secrets::STORE))?;
+        self.introspect(
+            &secret.ok_or_else(|| format!("Its secret is missing from {}. Paste it again.", secrets::STORE))?,
+        )
     }
 
     fn introspect(&self, secret: &ApiKey) -> Result<KeyCheck, String> {
@@ -566,16 +568,16 @@ impl Hub {
     pub fn command(&self, command: Command) {
         let now = SystemTime::now();
         match &command {
-            // The secret goes to Credential Manager first, so a key is never listed without one.
+            // The secret goes to the credential store first, so a key is never listed without one.
             Command::SaveKey { key, secret: Some(secret) } => {
                 if let Err(error) = secrets::store(&key.id, &ApiKey::new(secret.0.clone())) {
-                    self.notice(format!("Could not save the key in Credential Manager: {error}"));
+                    self.notice(format!("Could not save the key in {}: {error}", secrets::STORE));
                     return;
                 }
             }
             Command::RemoveKey { key } => {
                 if let Err(error) = secrets::delete(key) {
-                    self.set_notice(format!("Could not remove the key from Credential Manager: {error}"));
+                    self.set_notice(format!("Could not remove the key from {}: {error}", secrets::STORE));
                 }
             }
             Command::ClearNotice => {
@@ -2319,8 +2321,9 @@ fn execute(
     call: &CloudCall,
 ) -> Result<Value, String> {
     let secret =
-        secrets::load(key).map_err(|error| format!("Could not read the key from Credential Manager: {error}"))?;
-    let secret = secret.ok_or("No key: its secret is missing from Credential Manager. Paste it again under Keys.")?;
+        secrets::load(key).map_err(|error| format!("Could not read the key from {}: {error}", secrets::STORE))?;
+    let missing = || format!("No key: its secret is missing from {}. Paste it again under Keys.", secrets::STORE);
+    let secret = secret.ok_or_else(missing)?;
     let fail = |error: hangar_cloud::Error| error.to_string();
     fn data_store<'a>(universe: u64, name: &'a str, scope: &'a Option<String>) -> hangar_cloud::Store<'a> {
         let store = hangar_cloud::Store::new(universe, name);
@@ -2748,14 +2751,15 @@ mod tests {
 
     #[test]
     fn a_lane_is_the_place_folder_in_the_working_copy() {
-        let game = Path::new(r"C:\Games\MyGame");
-        let copy = Path::new(r"C:\Work\MyGame-fix");
+        let root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
+        let (game, copy) = (root.join("Games").join("MyGame"), root.join("Work").join("MyGame-fix"));
         assert_eq!(
-            lane_folder(game, &game.join("places").join("Lobby"), copy),
+            lane_folder(&game, &game.join("places").join("Lobby"), &copy),
             Some(copy.join("places").join("Lobby"))
         );
-        assert_eq!(lane_folder(game, game, copy), Some(copy.to_path_buf()));
-        assert_eq!(lane_folder(game, Path::new(r"D:\Elsewhere\Lobby"), copy), None);
-        assert_eq!(lane_key(copy), lane_key(Path::new(r"c:\work\mygame-fix")), "one lane per working copy");
+        assert_eq!(lane_folder(&game, &game, &copy), Some(copy.clone()));
+        assert_eq!(lane_folder(&game, &root.join("Elsewhere").join("Lobby"), &copy), None);
+        let shouted = root.join("work").join("mygame-fix");
+        assert_eq!(lane_key(&copy), lane_key(&shouted), "one lane per working copy");
     }
 }

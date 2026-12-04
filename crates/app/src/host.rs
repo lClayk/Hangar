@@ -1,8 +1,9 @@
-//! The host (`Hangar.exe`): one per data folder, in the tray. It owns the hub (account, store,
-//! keys, places engine, agent sessions and approvals) and the control server HangarMCP calls. It
-//! runs a plain Win32 message loop on the main thread (the tray icon needs one) and never loads the
-//! GPU. The window is a separate process (`Hangar.exe --window`) started on demand, so closing it
-//! gives all of its memory back while agents keep working.
+//! The host (`Hangar.exe`): one per data folder, in the tray (the menu bar on macOS). It owns the
+//! hub (account, store, keys, places engine, agent sessions and approvals) and the control server
+//! HangarMCP calls. Its main thread runs the system's loop, which the tray icon needs (a plain
+//! Win32 message loop, or NSApplication on macOS; see `platform`), and it never loads the GPU. The
+//! window is a separate process (`Hangar.exe --window`) started on demand, so closing it gives all
+//! of its memory back while agents keep working.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -12,7 +13,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, SystemTime};
 
-use hangar_cloud::secrets;
 use hangar_control::{ControlServer, Handler};
 use hangar_core::{AgentId, Settings, Store, WorkspaceId};
 
@@ -31,8 +31,11 @@ pub enum Msg {
     ShowWaiting,
     /// Show the hidden lane Studio the tray lists at this index, or with None every hidden one.
     ShowHidden(Option<usize>),
+    /// A notification was clicked: open the window where it points. Windows' tray tells.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     NotificationClicked,
-    /// The taskbar switched between light and dark: redraw the tray glyph to match.
+    /// The taskbar switched between light and dark: redraw the tray glyph to match. Windows only.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     TaskbarTheme,
     /// Quit, and why (for the log): the tray's Quit or `Hangar.exe --quit`.
     Quit(&'static str),
@@ -85,10 +88,11 @@ fn on_wake() {
             log::exit(reason);
             // The new host waits for this one to exit, so it can take the single-instance lock.
             let started = std::env::current_exe().and_then(|exe| {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let pid = std::process::id().to_string();
-                Command::new(exe).arg("--after").arg(pid).creation_flags(CREATE_NO_WINDOW).spawn()
+                let mut command = Command::new(exe);
+                command.arg("--after").arg(std::process::id().to_string());
+                #[cfg(windows)]
+                std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
+                command.spawn()
             });
             if let Err(error) = started {
                 log::line(&format!("could not start Hangar again: {error}"));
@@ -397,16 +401,6 @@ impl Host {
     }
 }
 
-/// An error dialog, for when the host cannot start.
-fn show_error(text: &str) {
-    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-    use windows::core::HSTRING;
-    // SAFETY: both strings outlive the call, and no owner window is needed.
-    unsafe {
-        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from("Hangar could not start"), MB_OK | MB_ICONERROR);
-    }
-}
-
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|arg| arg == "--quit") {
@@ -419,7 +413,7 @@ pub fn run() {
     platform::init(on_wake);
     let (tx, inbox) = mpsc::channel();
     let _ = INBOX.set(tx);
-    // A start with Windows goes straight to the tray.
+    // A start at sign-in goes straight to the tray.
     let background = args.iter().any(|arg| arg == startup::BACKGROUND);
     // A second launch asks this host to show its window, and exits.
     if !instance::claim(background) {
@@ -429,14 +423,17 @@ pub fn run() {
     let app_dir =
         std::env::current_exe().ok().and_then(|exe| exe.parent().map(std::path::Path::to_path_buf)).unwrap_or_default();
     updates::remove_replaced(&app_dir);
-    let Some(data) = hangar_core::data_dir() else { return show_error("Hangar has no data folder.") };
+    let Some(data) = hangar_core::data_dir() else { return platform::show_error("Hangar has no data folder.") };
     let store = Store::new(data.clone());
     let first_run = !store.has_account();
     let account = match Hub::load(&store) {
         Ok(account) => account,
         Err(error) => {
             log::line(&format!("could not load the keys and games: {error}"));
-            return show_error(&format!("Could not load your keys and games in {}:\n\n{error}", data.display()));
+            return platform::show_error(&format!(
+                "Could not load your keys and games in {}:\n\n{error}",
+                data.display()
+            ));
         }
     };
     let settings = Settings::load();
@@ -469,7 +466,8 @@ pub fn run() {
     // What was already waiting or finished notified before, and so did the key warnings in warned.json.
     let alerts = hub.alerts(SystemTime::now());
     // GitHub calls use the GitHub CLI's sign-in now (`gh`); a token older versions saved goes.
-    let _ = secrets::delete_old_github_token();
+    #[cfg(windows)]
+    let _ = hangar_cloud::secrets::delete_old_github_token();
     let host = Host {
         hub,
         inbox,

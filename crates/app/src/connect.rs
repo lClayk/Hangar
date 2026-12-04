@@ -143,12 +143,13 @@ pub struct Row {
     pub error: Option<String>,
 }
 
-/// This Hangar's HangarMCP.exe, beside the running exe.
+/// This Hangar's HangarMCP.exe (HangarMCP on macOS), beside the running exe.
 pub fn server() -> PathBuf {
+    let name = format!("HangarMCP{}", std::env::consts::EXE_SUFFIX);
     std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("HangarMCP.exe")))
-        .unwrap_or_else(|| PathBuf::from("HangarMCP.exe"))
+        .and_then(|exe| exe.parent().map(|dir| dir.join(&name)))
+        .unwrap_or_else(|| PathBuf::from(&name))
 }
 
 /// Where `client` stands against `server` (this Hangar's HangarMCP.exe). Reads its config file.

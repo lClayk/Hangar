@@ -1387,7 +1387,9 @@ impl Hangar {
             Check::Checking => Note::Hint("Checking with Roblox".into()),
             Check::Checked => Note::Hint("Checked with Roblox".into()),
             Check::Idle if form.index.is_some() => Note::Hint("Left empty, the key keeps its secret.".into()),
-            Check::Idle => Note::Hint("Stored in Windows Credential Manager, never shown to agents.".into()),
+            Check::Idle => {
+                Note::Hint(format!("Stored in {}, never shown to agents.", hangar_cloud::secrets::STORE).into())
+            }
         };
         let total = reach.len();
         let on = form.reach.len().min(total);

@@ -2,11 +2,12 @@
 //! thread that sleeps in between, so nothing runs at idle), and installs the newest on request.
 //!
 //! A release is tagged `vX.Y.Z` and carries `Hangar-X.Y.Z-windows-x64.zip`, which holds
-//! `Hangar.exe`, `HangarMCP.exe` and `hangar-sync.exe` at its root, and `SHA256SUMS.txt` with the
-//! zip's SHA-256 (GitHub's own asset digest is used when the API gives one). Installing renames
-//! each running exe aside (`Hangar.exe.<pid>.old`, which Windows allows), moves the new one into
-//! place and restarts the host. HangarMCP sessions keep running from their renamed file, and
-//! `remove_replaced` deletes the old files on a later start once nothing runs them.
+//! `Hangar.exe`, `HangarMCP.exe` and `hangar-sync.exe` at its root, `Hangar-X.Y.Z-macos.zip`, which
+//! holds `Hangar.app`, and `SHA256SUMS.txt` with the zips' SHA-256 (GitHub's own asset digest is
+//! used when the API gives one). On Windows installing renames each running exe aside
+//! (`Hangar.exe.<pid>.old`, which Windows allows), moves the new one into place and restarts the
+//! host. HangarMCP sessions keep running from their renamed file, and `remove_replaced` deletes the
+//! old files on a later start once nothing runs them. On macOS the whole .app is replaced.
 //!
 //! Beta updates also offer pre-releases. `HANGAR_UPDATE_FEED` names a local JSON file shaped like
 //! GitHub's releases list to test with; its assets' `browser_download_url` are then local paths.
@@ -26,7 +27,16 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 const REPO_URL: &str = "https://github.com/lClayk/Hangar";
 const RELEASES_API: &str = "https://api.github.com/repos/lClayk/Hangar/releases?per_page=30";
 /// The files a release may replace, at the zip's root. Anything else in the zip is ignored.
-pub const FILES: [&str; 3] = ["Hangar.exe", "HangarMCP.exe", "hangar-sync.exe"];
+#[cfg(windows)]
+const FILES: [&str; 3] = ["Hangar.exe", "HangarMCP.exe", "hangar-sync.exe"];
+/// The release download for this system, `Hangar-X.Y.Z-<ASSET>.zip`, and the system's name.
+#[cfg(windows)]
+const ASSET: (&str, &str) = ("windows-x64", "Windows");
+#[cfg(target_os = "macos")]
+const ASSET: (&str, &str) = ("macos", "macOS");
+/// The app bundle in the macOS zip, the only part of it that is installed.
+#[cfg(target_os = "macos")]
+const BUNDLE: &str = "Hangar.app";
 /// Replaced executables end with this; see `remove_replaced`.
 const ASIDE: &str = ".old";
 /// How long between checks after the first.
@@ -293,11 +303,13 @@ pub fn agent() -> ureq::Agent {
         .into()
 }
 
-/// Downloads `release`'s zip, checks its SHA-256, and swaps its files into `app_dir`.
+/// Downloads `release`'s zip, checks its SHA-256, and swaps its files into `app_dir` (on macOS, the
+/// bundle around it).
 fn install(release: &Release, app_dir: &Path, progress: &dyn Fn(String)) -> Result<(), String> {
     let version = release.tag_name.trim_start_matches('v');
-    let name = format!("Hangar-{version}-windows-x64.zip");
-    let asset = release.assets.iter().find(|a| a.name == name).ok_or("The release has no download for Windows")?;
+    let name = format!("Hangar-{version}-{}.zip", ASSET.0);
+    let missing = || format!("The release has no download for {}", ASSET.1);
+    let asset = release.assets.iter().find(|a| a.name == name).ok_or_else(missing)?;
     let data = download(release, asset, progress)?;
     let expected = match asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")) {
         Some(hex) => hex.to_string(),
@@ -307,13 +319,23 @@ fn install(release: &Release, app_dir: &Path, progress: &dyn Fn(String)) -> Resu
         return Err("The download's checksum did not match, so nothing was changed".into());
     }
     progress("Installing".into());
-    let staged = app_dir.join(format!(".update-{}", std::process::id()));
+    // A bundle is staged beside itself, so it can be renamed into place.
+    #[cfg(target_os = "macos")]
+    let bundle = bundle_of(app_dir)?;
+    #[cfg(target_os = "macos")]
+    let place = bundle.parent().unwrap_or(app_dir);
+    #[cfg(windows)]
+    let place = app_dir;
+    let staged = place.join(format!(".update-{}", std::process::id()));
     let _ = fs::remove_dir_all(&staged);
     fs::create_dir_all(&staged).map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => "Hangar's folder is not writable".to_string(),
         _ => format!("Could not prepare the update: {e}"),
     })?;
+    #[cfg(windows)]
     let result = unpack(&data, &staged).and_then(|()| swap(&staged, app_dir));
+    #[cfg(target_os = "macos")]
+    let result = unpack_bundle(&data, &staged).and_then(|()| replace_bundle(&staged, bundle));
     let _ = fs::remove_dir_all(&staged);
     result
 }
@@ -372,6 +394,7 @@ fn sha256(data: &[u8]) -> String {
 }
 
 /// Writes the zip's known files (`FILES`, at its root) into `into`. Hangar.exe must be there.
+#[cfg(windows)]
 fn unpack(data: &[u8], into: &Path) -> Result<(), String> {
     let mut zipped = zip::ZipArchive::new(Cursor::new(data)).map_err(|e| format!("The download is unreadable: {e}"))?;
     for index in 0..zipped.len() {
@@ -392,6 +415,7 @@ fn unpack(data: &[u8], into: &Path) -> Result<(), String> {
 /// Moves each staged file into `app_dir`, renaming the one it replaces aside. On failure the
 /// files already moved are put back; on success the ones aside are deleted where possible (a
 /// running exe's is left for `remove_replaced`).
+#[cfg(windows)]
 fn swap(staged: &Path, app_dir: &Path) -> Result<(), String> {
     let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     let result = FILES.iter().filter(|name| staged.join(name).is_file()).try_for_each(|name| {
@@ -419,6 +443,61 @@ fn swap(staged: &Path, app_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The .app bundle the running executable is in, given its folder (`Contents/MacOS`).
+#[cfg(target_os = "macos")]
+fn bundle_of(app_dir: &Path) -> Result<&Path, String> {
+    let bundle = app_dir.parent().and_then(Path::parent).filter(|_| app_dir.ends_with("Contents/MacOS"));
+    let bundle = bundle.filter(|bundle| bundle.extension().is_some_and(|extension| extension == "app"));
+    bundle.ok_or_else(|| "Hangar is not running from its app, so it cannot update itself".to_string())
+}
+
+/// Writes the zip's `Hangar.app` folder into `into`, keeping executables executable. Entries
+/// outside it are skipped. The app's executable must be there.
+#[cfg(target_os = "macos")]
+fn unpack_bundle(data: &[u8], into: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut zipped = zip::ZipArchive::new(Cursor::new(data)).map_err(|e| format!("The download is unreadable: {e}"))?;
+    for index in 0..zipped.len() {
+        let mut file = zipped.by_index(index).map_err(|e| format!("The download is unreadable: {e}"))?;
+        let Some(path) = file.enclosed_name() else { continue };
+        let Ok(relative) = path.strip_prefix(BUNDLE) else { continue };
+        if file.is_dir() || relative.as_os_str().is_empty() {
+            continue;
+        }
+        let target = into.join(relative);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut output = fs::File::create(&target).map_err(|e| e.to_string())?;
+        std::io::copy(&mut file, &mut output).and_then(|_| output.flush()).map_err(|e| e.to_string())?;
+        if let Some(mode) = file.unix_mode() {
+            output.set_permissions(fs::Permissions::from_mode(mode & 0o777)).map_err(|e| e.to_string())?;
+        }
+    }
+    if !into.join("Contents/MacOS/Hangar").is_file() {
+        return Err("The download does not contain Hangar".into());
+    }
+    Ok(())
+}
+
+/// Replaces the whole bundle with `staged`, so no file of the old version stays behind to break
+/// the bundle's signature. The old bundle is renamed aside and deleted (macOS allows that while it
+/// runs; HangarMCP sessions keep their open executable); if the new one cannot take its place, the
+/// old one is put back.
+#[cfg(target_os = "macos")]
+fn replace_bundle(staged: &Path, bundle: &Path) -> Result<(), String> {
+    let mut name = bundle.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}{ASIDE}", std::process::id()));
+    let aside = bundle.with_file_name(name);
+    fs::rename(bundle, &aside).map_err(|e| format!("Could not replace Hangar: {e}"))?;
+    if let Err(error) = fs::rename(staged, bundle) {
+        let _ = fs::rename(&aside, bundle);
+        return Err(format!("Could not replace Hangar: {error}"));
+    }
+    let _ = fs::remove_dir_all(&aside);
+    Ok(())
+}
+
 /// A name `swap` gives a replaced exe: `<name>.exe.<pid>.old`.
 fn moved_aside(name: &str) -> bool {
     let split = name.strip_suffix(ASIDE).and_then(|rest| rest.rsplit_once('.'));
@@ -428,7 +507,8 @@ fn moved_aside(name: &str) -> bool {
 }
 
 /// Deletes the exes an earlier update moved aside. One a HangarMCP session still runs cannot be
-/// deleted yet and stays for the next start. Only `app_dir` itself is looked at.
+/// deleted yet and stays for the next start. Only `app_dir` itself is looked at. macOS replaces
+/// the whole bundle at once, so this finds nothing there.
 pub fn remove_replaced(app_dir: &Path) {
     let Ok(entries) = fs::read_dir(app_dir) else { return };
     for entry in entries.flatten() {
@@ -618,6 +698,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn an_update_swaps_only_hangars_files_and_cleans_up_what_it_moved_aside() {
         let app = tempfile::tempdir().unwrap();
         fs::write(app.path().join("Hangar.exe"), "old").unwrap();
@@ -636,6 +717,35 @@ mod tests {
         let aside = app.path().join(format!("Hangar.exe.{}.old", std::process::id()));
         assert!(!aside.exists(), "a file nothing runs is deleted at once");
         assert!(unpack(&zip(&[("README.md", "")]), &staged).is_err(), "a zip without Hangar is refused");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_update_replaces_the_whole_bundle_with_only_the_zips_app() {
+        let folder = tempfile::tempdir().unwrap();
+        let bundle = folder.path().join("Hangar.app");
+        fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        fs::write(bundle.join("Contents/MacOS/Hangar"), "old").unwrap();
+        fs::write(bundle.join("Contents/MacOS/stale"), "old").unwrap();
+        let data = zip(&[
+            ("Hangar.app/Contents/MacOS/Hangar", "new"),
+            ("Hangar.app/Contents/Info.plist", "plist"),
+            ("__MACOSX/Hangar.app/._Info.plist", "x"),
+            ("other.txt", "x"),
+        ]);
+        let staged = folder.path().join(".update");
+        fs::create_dir(&staged).unwrap();
+        unpack_bundle(&data, &staged).unwrap();
+        replace_bundle(&staged, &bundle).unwrap();
+        assert_eq!(fs::read_to_string(bundle.join("Contents/MacOS/Hangar")).unwrap(), "new");
+        assert!(bundle.join("Contents/Info.plist").is_file());
+        assert!(!bundle.join("Contents/MacOS/stale").exists(), "nothing of the old bundle stays");
+        let mut left: Vec<_> = fs::read_dir(folder.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["Hangar.app"], "the old bundle is deleted");
+        assert!(unpack_bundle(&zip(&[("README.md", "")]), &staged).is_err(), "a zip without Hangar is refused");
+        assert_eq!(bundle_of(&bundle.join("Contents/MacOS")).unwrap(), bundle);
+        assert!(bundle_of(folder.path()).is_err());
     }
 
     #[test]

@@ -6,12 +6,33 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// `name` on PATH as Windows runs it: name.exe, name.cmd or name.bat.
+/// `name` on PATH as the system runs it: name.exe, name.cmd or name.bat on Windows, name itself on
+/// macOS.
 pub fn on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).find_map(|dir| {
-        ["exe", "cmd", "bat"].iter().map(|ext| dir.join(format!("{name}.{ext}"))).find(|file| file.is_file())
-    })
+    let files: Vec<String> = match cfg!(windows) {
+        true => ["exe", "cmd", "bat"].iter().map(|ext| format!("{name}.{ext}")).collect(),
+        false => vec![name.to_string()],
+    };
+    std::env::split_paths(&path).find_map(|dir| files.iter().map(|file| dir.join(file)).find(|file| file.is_file()))
+}
+
+/// Opens Terminal running `body` as the shell script `script`, for the user to follow and finish
+/// there; the script is written and made executable first. Returns once Terminal is asked.
+#[cfg(target_os = "macos")]
+pub fn terminal(script: &Path, body: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(script, body)?;
+    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755))?;
+    let mut open = hidden(Command::new("open").arg("-a").arg("Terminal").arg(script)).spawn()?;
+    std::thread::spawn(move || open.wait());
+    Ok(())
+}
+
+/// `text` as one shell word, in single quotes.
+#[cfg(target_os = "macos")]
+pub fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// What a finished command printed.

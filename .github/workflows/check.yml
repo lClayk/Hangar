@@ -2,6 +2,7 @@ name: Check
 
 # Pull requests are checked before they merge, so main runs again only when the dependencies change,
 # which keeps the build cache that pull requests start from current. Docs alone check nothing.
+# Windows only: macOS runners bill tenfold, so macOS is checked in release.yml instead.
 on:
   push:
     branches: [main]

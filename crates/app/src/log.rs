@@ -1,6 +1,6 @@
 //! Hangar's log, `<data folder>/logs/hangar.log`, shared by the host and the window process (each
 //! line names its process). It records starts, clean exits and their reason, panics, and fatal
-//! exceptions, so a run that ended on its own leaves a trace. Nothing is written on hot paths or at
+//! exceptions (on Windows), so a run that ended on its own leaves a trace. Nothing is written on hot paths or at
 //! idle. The host rolls the file to `hangar.old.log` past `ROLL` bytes when it starts.
 //!
 //! The host also keeps `hangar.live` beside it while it runs: `begin_run` writes it and `exit`
@@ -99,6 +99,7 @@ pub fn exit(reason: &str) {
     }
 }
 
+#[cfg(windows)]
 mod platform {
     use std::fmt::Write as _;
     use std::io::Write as _;
@@ -213,4 +214,41 @@ mod platform {
         super::line(&format!("ending: {why}"));
         BOOL(0)
     }
+}
+
+/// macOS keeps no handler for faults: a crash there leaves Apple's own crash report, and the log
+/// only shows that the run ended without a clean exit.
+#[cfg(target_os = "macos")]
+mod platform {
+    /// The local time, shown as "2026-12-01 17:06:03.120". Formatting it needs no heap.
+    pub struct Now(libc::tm, u32);
+
+    impl Now {
+        pub fn get() -> Now {
+            let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            let seconds = since.as_secs() as libc::time_t;
+            // SAFETY: `tm` is plain data, so all zeroes is a valid value, and localtime_r fills it.
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            unsafe { libc::localtime_r(&seconds, &mut tm) };
+            Now(tm, since.subsec_millis())
+        }
+    }
+
+    impl std::fmt::Display for Now {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            let t = &self.0;
+            write!(f, "{}-{:02}-{:02} ", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday)?;
+            write!(f, "{:02}:{:02}:{:02}.{:03}", t.tm_hour, t.tm_min, t.tm_sec, self.1)
+        }
+    }
+
+    /// Where the executable is loaded, so a crash address in the log can be found in its symbols.
+    pub fn base() -> usize {
+        // SAFETY: `info` is plain data, which dladdr fills for an address in this executable.
+        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        let found = unsafe { libc::dladdr(base as *const std::ffi::c_void, &mut info) };
+        if found == 0 { 0 } else { info.dli_fbase as usize }
+    }
+
+    pub fn install() {}
 }

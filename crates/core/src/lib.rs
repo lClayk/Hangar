@@ -6,7 +6,8 @@
 //!
 //! The model is saved by [`Store`] (`store.rs`): account.json for keys and workspaces, one jsonl
 //! file per agent. Skills are markdown files in the game's repo (`skills.rs`). Key secrets are
-//! never in the model; the host keeps them in Windows Credential Manager under each `Key::id`.
+//! never in the model; the host keeps them in Windows Credential Manager or the macOS Keychain
+//! under each `Key::id`.
 
 pub mod changes;
 mod command;

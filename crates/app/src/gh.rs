@@ -54,21 +54,31 @@ fn login(status: &str) -> Option<String> {
     first
 }
 
-/// Opens a console running `gh auth login`, for the user to finish there. `start` gives gh a
-/// console of its own; a child of the window would otherwise get the window's pipes to the host.
+/// Opens a console running `gh auth login` (Terminal on macOS), for the user to finish there.
+/// `start` gives gh a console of its own; a child of the window would otherwise get the window's
+/// pipes to the host.
 pub fn sign_in() -> Result<(), String> {
     let gh = cli::on_path("gh").ok_or("GitHub CLI is not installed")?;
-    let mut command = std::process::Command::new("cmd");
+    #[cfg(target_os = "macos")]
+    {
+        let data = hangar_core::data_dir().ok_or("No data folder found")?;
+        let body = format!("#!/bin/sh\nexec {} auth login --hostname github.com\n", cli::quoted(&gh.to_string_lossy()));
+        let script = data.join("github-sign-in.command");
+        std::fs::create_dir_all(&data)
+            .and_then(|()| cli::terminal(&script, &body))
+            .map_err(|error| format!("Could not start GitHub CLI: {error}"))
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
+        let mut command = std::process::Command::new("cmd");
         // Through `cmd /c`, so the console closes when gh is done, even for a gh.cmd.
         command.raw_arg(format!(
             "/c start \"GitHub sign in\" cmd /c \"\"{}\" auth login --hostname github.com\"",
             gh.display()
         ));
+        cli::hidden(&mut command).spawn().map(drop).map_err(|error| format!("Could not start GitHub CLI: {error}"))
     }
-    cli::hidden(&mut command).spawn().map(drop).map_err(|error| format!("Could not start GitHub CLI: {error}"))
 }
 
 /// A token for GitHub calls from the signed-in GitHub CLI, or None without one (public

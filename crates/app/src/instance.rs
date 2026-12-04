@@ -1,7 +1,8 @@
-//! One Hangar host per data folder. The first launch holds a named mutex and waits on two named
-//! events; a later launch sets the show event (asking the first to show its window) and exits, and
-//! `Hangar.exe --quit` sets the quit event. The names carry "Hangar" and a hash of the data folder,
-//! so isolated profiles (HANGAR_DATA_DIR) get their own host and nothing is shared with Rojo Manager.
+//! One Hangar host per data folder. On Windows the first launch holds a named mutex and waits on
+//! two named events; a later launch sets the show event (asking the first to show its window) and
+//! exits, and `Hangar.exe --quit` sets the quit event. On macOS a file lock plays the mutex and a
+//! Unix socket the events. The names carry "Hangar" and a hash of the data folder, so isolated
+//! profiles (HANGAR_DATA_DIR) get their own host and nothing is shared with Rojo Manager.
 
 use std::time::Duration;
 
@@ -15,6 +16,7 @@ fn hash() -> u64 {
 }
 
 /// The mutex and the show and quit events of this data folder's host.
+#[cfg(windows)]
 fn names() -> [String; 3] {
     let base = format!(r"Local\HangarHost-{:016x}", hash());
     [base.clone(), format!("{base}-show"), format!("{base}-quit")]
@@ -23,6 +25,7 @@ fn names() -> [String; 3] {
 /// True when this is the first instance; it then forwards show requests as `Msg::Show` and quit
 /// requests as `Msg::Quit`. A later launch asks the first to show its window unless `quiet` (a
 /// start with Windows), and answers false.
+#[cfg(windows)]
 pub fn claim(quiet: bool) -> bool {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
@@ -64,6 +67,7 @@ pub fn claim(quiet: bool) -> bool {
 /// `Hangar.exe --quit`: asks this data folder's host to quit the way the tray's Quit does, and waits
 /// up to `timeout` for its process to end. The exit code: 0 it quit, 1 none was running, 2 it is
 /// still running (or too old to be asked).
+#[cfg(windows)]
 pub fn quit(timeout: Duration) -> i32 {
     use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
@@ -90,4 +94,86 @@ pub fn quit(timeout: Duration) -> i32 {
         let _ = CloseHandle(mutex);
         if ended { 0 } else { 2 }
     }
+}
+
+/// The lock file and socket of this data folder's host, in the temporary folder.
+#[cfg(target_os = "macos")]
+fn paths() -> (std::path::PathBuf, std::path::PathBuf) {
+    let base = std::env::temp_dir().join(format!("HangarHost-{:016x}", hash()));
+    (base.with_extension("lock"), base.with_extension("sock"))
+}
+
+/// Takes this data folder's lock without waiting: Some(file) holding it, None when a host holds it.
+#[cfg(target_os = "macos")]
+fn lock() -> std::io::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::create(paths().0)?;
+    // SAFETY: a plain call on an open file. The lock lasts until the file is closed.
+    let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    Ok(taken.then_some(file))
+}
+
+/// True when this is the first instance; it then forwards show requests as `Msg::Show` and quit
+/// requests as `Msg::Quit`. A later launch asks the first to show its window unless `quiet` (a
+/// start at sign-in), and answers false. A file lock plays the mutex and a Unix socket the events.
+#[cfg(target_os = "macos")]
+pub fn claim(quiet: bool) -> bool {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let socket = paths().1;
+    let lock = match lock() {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            if !quiet && let Ok(mut first) = UnixStream::connect(&socket) {
+                let _ = first.write_all(b"show");
+            }
+            return false;
+        }
+        Err(_) => return true,
+    };
+    // Held until the process ends, which is what `quit` waits for.
+    std::mem::forget(lock);
+    // A socket left by a host that has exited answers nothing; replace it.
+    let _ = std::fs::remove_file(&socket);
+    let Ok(listener) = UnixListener::bind(&socket) else { return true };
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut request = String::new();
+            if stream.take(16).read_to_string(&mut request).is_err() {
+                continue;
+            }
+            match request.as_str() {
+                "show" => host::post(Msg::Show(None)),
+                "quit" => {
+                    host::post(Msg::Quit("Quit (--quit)"));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+    true
+}
+
+/// `Hangar --quit`: asks this data folder's host to quit the way the menu's Quit does, and waits up
+/// to `timeout` for it to let go of its lock, which it does as its process ends. The exit code: 0 it
+/// quit, 1 none was running, 2 it is still running.
+#[cfg(target_os = "macos")]
+pub fn quit(timeout: Duration) -> i32 {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    if lock().is_ok_and(|lock| lock.is_some()) {
+        return 1; // taken and let go at once, so a host starting next is never turned away
+    }
+    let asked = UnixStream::connect(paths().1).and_then(|mut host| host.write_all(b"quit")).is_ok();
+    let end = std::time::Instant::now() + timeout;
+    while asked && std::time::Instant::now() < end {
+        if lock().is_ok_and(|lock| lock.is_some()) {
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    2
 }

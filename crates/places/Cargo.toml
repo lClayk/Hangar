@@ -41,5 +41,13 @@ windows = { version = "0.62", features = [
 # For `#[implement]`, which the audio session callback in studio_sound.rs needs.
 windows-core = "0.62"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+# Hiding a Studio app (NSRunningApplication) and hearing apps launch and unhide (NSWorkspace), in
+# studio_process_macos.rs.
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSRunningApplication", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSKeyValueObserving", "NSNotification", "NSString"] }
+
 [dev-dependencies]
 tempfile = "3"

@@ -164,3 +164,13 @@ pub fn animations() -> bool {
         read.is_err() || on.as_bool()
     })
 }
+
+/// An error dialog, for when the host cannot start.
+pub fn show_error(text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::HSTRING;
+    // SAFETY: both strings outlive the call, and no owner window is needed.
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from("Hangar could not start"), MB_OK | MB_ICONERROR);
+    }
+}
