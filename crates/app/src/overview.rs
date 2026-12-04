@@ -1,12 +1,15 @@
 //! The game-level pages: Overview, Inbox and Activity, and how an agent's events read as rows,
-//! which the agent page's timeline shares.
+//! which the agent page's timeline shares. In Workspaces mode they cover every game of the picked
+//! workspace (`Hangar::scope`), each row naming its game.
 
 use std::ops::Range;
 use std::time::SystemTime;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::{Agent, AgentId, ApprovalState, Decision, Event, EventKind, Finish, Rule, Status, ago, pick_key};
+use hangar_core::{
+    Account, Agent, AgentId, ApprovalState, Decision, Event, EventKind, Finish, Rule, Status, ago, pick_key,
+};
 
 use crate::forms::FolderFor;
 use crate::hub::verb;
@@ -271,13 +274,15 @@ pub fn finished(status: Status) -> bool {
     rank(status) == 2
 }
 
-/// The agents' indexes as Overview and the sidebar list them: Waiting, Running, then finished,
-/// each group newest first. Activity never reorders a group, so a working agent's
-/// row stays put under the pointer; only a status change moves it.
-pub fn by_attention(agents: &[Agent]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..agents.len()).collect();
-    // Agents are kept in the order they started.
-    order.sort_by(|&a, &b| rank(agents[a].status()).cmp(&rank(agents[b].status())).then(b.cmp(&a)));
+/// The agents of `games` as (game, agent), as Overview and the sidebar list them: Waiting,
+/// Running, then finished, each group newest first. Activity never reorders a group, so a working
+/// agent's row stays put under the pointer; only a status change moves it.
+pub fn by_attention_in(account: &Account, games: &[usize]) -> Vec<(usize, usize)> {
+    let agent = |&(w, a): &(usize, usize)| &account.workspaces[w].agents[a];
+    let mut order: Vec<(usize, usize)> =
+        games.iter().flat_map(|&w| (0..account.workspaces[w].agents.len()).map(move |a| (w, a))).collect();
+    // Ids grow, so the newest agent has the highest.
+    order.sort_by_key(|key| (rank(agent(key).status()), std::cmp::Reverse(agent(key).id)));
     order
 }
 
@@ -325,18 +330,22 @@ pub fn event_row(icon_name: &'static str, color: u32, content: impl IntoElement,
         })
 }
 
-/// The approvals the Inbox lists, as (game, agent, event): this game's, or with its All games
-/// switch on, every game's.
+/// The approvals the Inbox lists, as (game, agent, event): those of the games in scope, or with
+/// its All games switch on (Games mode), every game's.
 pub fn pending(view: &Hangar) -> Vec<(usize, usize, usize)> {
     pending_in(view, view.inbox_all)
 }
 
-/// The games `all` covers: every one, or the current one.
+/// The games a page covers: those in scope (this game, or the picked workspace's), or with `all`
+/// in Games mode, every one.
 fn games(view: &Hangar, all: bool) -> Vec<usize> {
-    (0..view.account.workspaces.len()).filter(|&w| all || w == view.current).collect()
+    match all && !view.grouped() {
+        true => (0..view.account.workspaces.len()).collect(),
+        false => view.scope(),
+    }
 }
 
-/// The approvals waiting in this game, or with `all` in every game, as (game, agent, event).
+/// The approvals waiting in the games `games(all)` covers, as (game, agent, event).
 fn pending_in(view: &Hangar, all: bool) -> Vec<(usize, usize, usize)> {
     games(view, all)
         .into_iter()
@@ -344,14 +353,15 @@ fn pending_in(view: &Hangar, all: bool) -> Vec<(usize, usize, usize)> {
         .collect()
 }
 
-/// The keys about to expire, by index: those this game uses, or with `all` those any game uses.
+/// The keys about to expire, by index: those the games `games(all)` covers use.
 pub fn expiring(view: &Hangar, all: bool, now: SystemTime) -> Vec<usize> {
     let warn = view.settings.expiry_warning.days();
     let account = &view.account;
+    let games = games(view, all);
     (0..account.keys.len())
         .filter(|&k| {
             let key = &account.keys[k];
-            let used = if all { account.workspaces.iter().any(|w| w.uses(key)) } else { view.workspace().uses(key) };
+            let used = games.iter().any(|&w| account.workspaces[w].uses(key));
             used && key.days_left(now).is_some_and(|days| days < warn)
         })
         .collect()
@@ -466,8 +476,8 @@ pub fn link(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful
 }
 
 /// The waiting approvals as cards, each entering when it just arrived, then the ones decided since
-/// the last navigation left in place as their one-line result (from every game with `all`).
-/// Overview and Inbox show these.
+/// the last navigation left in place as their one-line result (from the games `games(all)`
+/// covers). Overview and Inbox show these.
 fn approvals(
     view: &Hangar,
     items: &[(usize, usize, usize)],
@@ -478,6 +488,7 @@ fn approvals(
     let top = view.top_approval();
     let focus = (view.page == Page::Inbox).then(|| items.get(view.inbox_focus.min(items.len().saturating_sub(1))));
     let mut shown = Vec::new();
+    let covered = games(view, all);
     for &(w, agent, event) in items {
         let a = &view.account.workspaces[w].agents[agent];
         let context = context(view, w, a);
@@ -494,7 +505,7 @@ fn approvals(
             .enumerate()
             .find_map(|(w, ws)| ws.agents.iter().position(|a| a.id == id).map(|a| (w, a)));
         let Some((w, agent)) = found else { continue };
-        if (!all && w != view.current) || view.account.workspaces[w].agents[agent].events.len() <= event {
+        if !covered.contains(&w) || view.account.workspaces[w].agents[agent].events.len() <= event {
             continue;
         }
         let row = activity_row(view, (w, agent, event), now, cx).my(px(6.));
@@ -503,9 +514,9 @@ fn approvals(
     shown
 }
 
-/// "Shop fix", or "Obby Rush · Shop fix" for another game's agent.
+/// "Shop fix", or "Obby Rush · Shop fix" for another game's agent and in Workspaces mode.
 fn context(view: &Hangar, w: usize, agent: &Agent) -> String {
-    if w == view.current {
+    if w == view.current && !view.grouped() {
         agent.title.clone()
     } else {
         format!("{} · {}", view.account.workspaces[w].name, agent.title)
@@ -537,7 +548,7 @@ fn expiring_rows(view: &Hangar, keys: &[usize], now: SystemTime, cx: &mut Contex
 
 /// A step of setting a game up, for Overview's checklist.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Step {
+pub enum Step {
     Bridge,
     Folder,
     Places,
@@ -546,7 +557,7 @@ enum Step {
 }
 
 /// Each setup step and whether it is done.
-fn steps(view: &Hangar, now: SystemTime) -> [(Step, bool); 5] {
+pub fn steps(view: &Hangar, now: SystemTime) -> [(Step, bool); 5] {
     let w = view.workspace();
     let keyed = !w.experiences.is_empty()
         && w.experiences.iter().all(|e| pick_key(&view.account.keys, e.universe_id, now).is_some());
@@ -572,8 +583,9 @@ impl Step {
 }
 
 /// The checklist while setup is incomplete: each step, done or with the one click that does it.
-/// It opens the page, so its heading sits at the top.
-fn checklist(view: &Hangar, steps: [(Step, bool); 5], cx: &mut Context<Hangar>) -> Div {
+/// It opens the page (Overview, or the Game page in Workspaces mode), so its heading sits at the
+/// top.
+pub fn checklist(view: &Hangar, steps: [(Step, bool); 5], cx: &mut Context<Hangar>) -> Div {
     let w = view.workspace();
     let rows = steps.into_iter().map(|(step, done)| {
         let (label, action): (String, Option<Stateful<Div>>) = match step {
@@ -690,21 +702,20 @@ fn chips(steps: [(Step, bool); 5], cx: &mut Context<Hangar>) -> Div {
     row
 }
 
-/// An agent as an Overview row: its orb and title, what it did last, and when.
-fn agent_row(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
-    let agent = &view.workspace().agents[index];
+/// Agent `index` of game `w` as an Overview row: its orb and title (with its game in Workspaces
+/// mode), what it did last, and when.
+fn agent_row(view: &Hangar, (w, index): (usize, usize), now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+    let agent = &view.account.workspaces[w].agents[index];
     let last = agent.events.last();
     let summary = last.map(|e| plain(&line_of(agent, e).parts)).unwrap_or_default();
-    link_row(eid("overview-agent", index))
-        .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(index), cx)))
+    link_row(eid("overview-agent", w * 1000 + index))
+        .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(index), cx)))
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                this.open_menu(MenuKind::Agent(index), e.position, Anchor::TopLeft, cx)
-            }),
+            cx.listener(move |this, e: &MouseDownEvent, _, cx| this.menu_in(w, MenuKind::Agent(index), e.position, cx)),
         )
-        .child(view.glyph(index, agent.status(), 16.))
-        .child(row_title(agent.title.clone()).max_w(px(240.)).truncate())
+        .child(view.glyph_in(w, index, agent.status(), 16.))
+        .child(row_title(context(view, w, agent)).max_w(px(240.)).truncate())
         .child(meta(summary).flex_1().min_w_0().truncate())
         .child(div().w(px(72.)).flex().justify_end().children(last.map(|e| time(ago(e.at, now)))))
         .into_any_element()
@@ -787,24 +798,33 @@ fn glance(view: &Hangar, steps: Option<[(Step, bool); 5]>, now: SystemTime, cx: 
         .children(keys)
 }
 
+/// Whether the current game's setup checklist shows: setup is incomplete and the user has not put
+/// it away.
+pub fn show_checklist(view: &Hangar, steps: &[(Step, bool); 5]) -> bool {
+    steps.iter().any(|(_, done)| !done) && !view.settings.setup_hidden.contains(&view.workspace_id())
+}
+
+/// What needs the user, then the agents, of the games in scope. In Games mode the game's setup
+/// checklist leads and its glance sits beside; a workspace leaves those to each game's pages.
 pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
-    let workspace = view.workspace();
+    let grouped = view.grouped();
     let steps = steps(view, now);
-    let incomplete = steps.iter().any(|(_, done)| !done);
-    let show_list = incomplete && !view.settings.setup_hidden.contains(&workspace.id);
+    let show_list = !grouped && show_checklist(view, &steps);
 
     let items = pending_in(view, false);
     let waiting = approvals(view, &items, false, now, cx);
     let keys = expiring(view, false, now);
     let needs = waiting.len() + keys.len();
 
-    let order = by_attention(&workspace.agents);
-    let (active, done): (Vec<usize>, Vec<usize>) =
-        order.into_iter().partition(|&i| !finished(workspace.agents[i].status()));
-    let mut rows: Vec<AnyElement> = active.iter().map(|&i| agent_row(view, i, now, cx)).collect();
+    let games = &view.account.workspaces;
+    let order = by_attention_in(&view.account, &view.scope());
+    let (active, done): (Vec<_>, Vec<_>) =
+        order.into_iter().partition(|&(w, i)| !finished(games[w].agents[i].status()));
+    let count = active.len() + done.len();
+    let mut rows: Vec<AnyElement> = active.iter().map(|&key| agent_row(view, key, now, cx)).collect();
     if active.is_empty() {
         // With nothing going, the finished ones are all there is to show, so no fold.
-        rows.extend(done.iter().map(|&i| agent_row(view, i, now, cx)));
+        rows.extend(done.iter().map(|&key| agent_row(view, key, now, cx)));
     } else if !done.is_empty() {
         let open = view.show_finished;
         rows.push(
@@ -818,7 +838,7 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
                 .into_any_element(),
         );
         if open {
-            rows.extend(done.iter().map(|&i| agent_row(view, i, now, cx)));
+            rows.extend(done.iter().map(|&key| agent_row(view, key, now, cx)));
         }
     }
 
@@ -835,7 +855,7 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
                 .children(waiting)
                 .children(expiring_rows(view, &keys, now, cx))
         })
-        .child(h2_count("Agents", workspace.agents.len()).when(!show_list && needs == 0, |d| d.mt_0()))
+        .child(h2_count("Agents", count).when(!show_list && needs == 0, |d| d.mt_0()))
         .child(if rows.is_empty() {
             empty(
                 "No agents yet.",
@@ -847,10 +867,13 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
         } else {
             list_card(rows)
         });
-    // The chips stand in for the checklist while it is put away or done.
-    let side = glance(view, (!show_list).then_some(steps), now, cx);
+    // Games mode's glance sits beside or under; its chips stand in for the checklist while it is
+    // put away or done.
     let wide = view.width >= px(WIDE);
-    let page = if wide {
+    let page = if grouped {
+        column().child(main)
+    } else if wide {
+        let side = glance(view, (!show_list).then_some(steps), now, cx);
         div()
             .flex()
             .items_start()
@@ -861,7 +884,7 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
             .child(main)
             .child(side.w(px(280.)).flex_shrink_0().pt(px(3.)))
     } else {
-        column().child(main).child(side.mt(px(28.)))
+        column().child(main).child(glance(view, (!show_list).then_some(steps), now, cx).mt(px(28.)))
     };
     div()
         .flex()
@@ -876,6 +899,7 @@ pub fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEle
     let items = pending(view);
     let waiting = approvals(view, &items, view.inbox_all, now, cx);
     let keys = expiring(view, view.inbox_all, now);
+    // Workspaces mode has no switch: the switcher picks the games.
     let on = Some(usize::from(view.inbox_all));
     let scope = segmented(
         "inbox-scope",
@@ -970,7 +994,7 @@ pub fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEle
                             .child(meta("to move").text_color(rgb(c().faint))),
                     )
                 })
-                .child(scope),
+                .when(!view.grouped(), |d| d.child(scope)),
         )
         .child(body("inbox").child(list))
         .into_any_element()
@@ -1029,22 +1053,23 @@ fn activity_row(
         .child(event_row(line.icon, line.color, text, Some(ago(e.at, now))).flex_1().min_w_0())
 }
 
+/// What agents did in the games in scope, newest first, filtered by kind, agent and errors.
 pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
-    let workspace = view.workspace();
+    let games = &view.account.workspaces;
     let filter = view.activity;
-    let mut all: Vec<(usize, usize)> = workspace
-        .agents
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| filter.agent.is_none_or(|id| a.id == id))
-        .flat_map(|(agent, a)| {
+    let mut all: Vec<(usize, usize, usize)> = view
+        .scope()
+        .into_iter()
+        .flat_map(|w| games[w].agents.iter().enumerate().map(move |(agent, a)| (w, agent, a)))
+        .filter(|(.., a)| filter.agent.is_none_or(|id| a.id == id))
+        .flat_map(|(w, agent, a)| {
             a.events.iter().enumerate().filter_map(move |(event, e)| {
                 let kind = filter.kind.is_none_or(|kind| Kind::of(&e.kind) == Some(kind));
-                (kind && (!filter.errors || is_error(&e.kind))).then_some((agent, event))
+                (kind && (!filter.errors || is_error(&e.kind))).then_some((w, agent, event))
             })
         })
         .collect();
-    all.sort_by_key(|&(agent, event)| std::cmp::Reverse(workspace.agents[agent].events[event].at));
+    all.sort_by_key(|&(w, agent, event)| std::cmp::Reverse(games[w].agents[agent].events[event].at));
 
     let on = Some(filter.kind.map_or(0, |kind| Kind::ALL.iter().position(|k| *k == kind).unwrap_or(0) + 1));
     let kinds = segmented(
@@ -1063,7 +1088,7 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
     );
     let agent_name = filter
         .agent
-        .and_then(|id| workspace.agents.iter().find(|a| a.id == id))
+        .and_then(|id| games.iter().flat_map(|w| &w.agents).find(|a| a.id == id))
         .map_or("All agents".to_string(), |a| a.title.clone());
     let filters = div()
         .flex()
@@ -1120,13 +1145,9 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
         ));
     }
     let count = all.len();
-    for (agent, event) in all {
-        let id = workspace.agents[agent].id;
-        list = list.child(view.settle(
-            id,
-            event,
-            activity_row(view, (view.current, agent, event), now, cx).into_any_element(),
-        ));
+    for (w, agent, event) in all {
+        let id = games[w].agents[agent].id;
+        list = list.child(view.settle(id, event, activity_row(view, (w, agent, event), now, cx).into_any_element()));
     }
     div()
         .flex()
@@ -1150,16 +1171,20 @@ mod tests {
     use hangar_core::{Event, EventKind, Finish, Status, demo};
 
     // Not `super::*`: GPUI's own `test` attribute would come with it.
-    use super::{by_attention, entries};
+    use super::{by_attention_in, entries};
 
     #[test]
     fn agents_sort_by_what_needs_the_user() {
         let now = SystemTime::now();
         let account = demo::account(now, Path::new("games"));
-        let agents = &account.workspaces[0].agents;
-        let statuses: Vec<Status> = by_attention(agents).into_iter().map(|i| agents[i].status()).collect();
+        let status = |(w, a): (usize, usize)| account.workspaces[w].agents[a].status();
+        let statuses: Vec<Status> = by_attention_in(&account, &[0]).into_iter().map(status).collect();
         // The shop agent waits on an approval, the UI pass runs, the migration is done.
         assert_eq!(statuses, [Status::Waiting, Status::Running, Status::Done]);
+        // Across games, Tycoon Tower's waiting agent is newer than MyGame's, so it leads.
+        let across: Vec<(usize, Status)> =
+            by_attention_in(&account, &[0, 2]).into_iter().map(|key| (key.0, status(key))).collect();
+        assert_eq!(&across[..2], [(2, Status::Waiting), (0, Status::Waiting)]);
     }
 
     #[test]
@@ -1170,12 +1195,13 @@ mod tests {
         // The running agent finishes, so two agents are done.
         let running = agents.iter().position(|a| a.status() == Status::Running).unwrap();
         agents[running].finish(Finish::Done, None, now);
-        let before = by_attention(agents);
+        let before = by_attention_in(&account, &[0]);
         // The done agent listed last does something new; it stays where it was.
-        let last = *before.last().unwrap();
+        let (_, last) = *before.last().unwrap();
         let later = now + std::time::Duration::from_secs(1);
-        agents[last].events.push(Event { at: later, kind: EventKind::Playtest { players: 1, result: "ok".into() } });
-        assert_eq!(by_attention(agents), before);
+        let event = Event { at: later, kind: EventKind::Playtest { players: 1, result: "ok".into() } };
+        account.workspaces[0].agents[last].events.push(event);
+        assert_eq!(by_attention_in(&account, &[0]), before);
     }
 
     #[test]

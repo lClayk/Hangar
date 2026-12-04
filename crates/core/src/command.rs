@@ -48,6 +48,12 @@ pub enum Command {
         workspace: WorkspaceId,
         icon: Option<String>,
     },
+    /// Puts the game in the workspace `group`, or in none. The name is trimmed, blank is none, and
+    /// a name another game's workspace has in other letter case takes that one's spelling.
+    SetGroup {
+        workspace: WorkspaceId,
+        group: Option<String>,
+    },
     SetRule {
         workspace: WorkspaceId,
         env: Env,
@@ -237,6 +243,22 @@ impl Command {
                 account.workspaces[index].icon = icon.clone();
                 Applied::Account
             }
+            Command::SetGroup { workspace: id, group } => {
+                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
+                let group = group.as_deref().map(str::trim).filter(|g| !g.is_empty());
+                let group = group.map(|g| {
+                    let lower = g.to_lowercase();
+                    let others = account.workspaces.iter().enumerate().filter(|(i, _)| *i != index);
+                    let known =
+                        others.filter_map(|(_, w)| w.group.as_ref()).find(|known| known.to_lowercase() == lower);
+                    known.cloned().unwrap_or(g.to_string())
+                });
+                if account.workspaces[index].group == group {
+                    return Applied::Nothing;
+                }
+                account.workspaces[index].group = group;
+                Applied::Account
+            }
             Command::SetRule { workspace: id, env, action, rule } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 account.workspaces[index].rules.set(*env, *action, *rule);
@@ -362,6 +384,9 @@ mod tests {
         assert_eq!(account.workspaces[0].id, second);
         let rule = Command::SetRule { workspace: first, env: Env::Live, action: Action::Publish, rule: Rule::Deny };
         assert_eq!(rule.apply(&mut account, now), Applied::Nothing);
+        // The last workspace stays.
+        let third = account.workspaces[1].id;
+        Command::RemoveWorkspace { workspace: third }.apply(&mut account, now);
         assert_eq!(Command::RemoveWorkspace { workspace: second }.apply(&mut account, now), Applied::Nothing);
 
         let ids = PlaceIds { live: Some(1), test: None };
@@ -369,6 +394,24 @@ mod tests {
         let add = NewPlaces::default().add(second, "main".into(), ids, "C:/MyGame-2".into(), None);
         assert_eq!(add.apply(&mut account, now), Applied::Account);
         assert_eq!(account.workspaces[0].places.last().unwrap().name, "main 2");
+    }
+
+    #[test]
+    fn a_game_joins_a_workspace_by_name() {
+        let (mut account, now) = account();
+        let (my_game, obby) = (account.workspaces[0].id, account.workspaces[1].id);
+        let set = |workspace, group: &str| Command::SetGroup { workspace, group: Some(group.into()) };
+        // Other letter case and spaces join the workspace MyGame is in, under its spelling. Obby
+        // Rush was the last game in Prototypes, so that workspace is gone.
+        assert_eq!(set(obby, " main ").apply(&mut account, now), Applied::Account);
+        assert_eq!(account.workspaces[1].group.as_deref(), Some("Main"));
+        assert_eq!(set(obby, "Main").apply(&mut account, now), Applied::Nothing, "already there");
+        assert_eq!(account.groups(), ["Main"]);
+        // A blank name leaves every workspace.
+        assert_eq!(set(obby, "  ").apply(&mut account, now), Applied::Account);
+        assert_eq!(account.workspaces[1].group, None);
+        Command::SetGroup { workspace: my_game, group: None }.apply(&mut account, now);
+        assert_eq!(account.groups(), ["Main"], "Tycoon Tower is still in it");
     }
 
     #[test]

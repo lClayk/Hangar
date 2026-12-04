@@ -802,7 +802,8 @@ fn source_props(view: &Hangar, skill: &Skill, index: usize, cx: &mut Context<Han
 }
 
 /// The game: its live and test experiences with the key that reaches each, its folder, and a way
-/// to delete it.
+/// to delete it. In Workspaces mode also its setup checklist and its workspace, which Overview
+/// leaves to each game.
 fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
     let current = view.current;
@@ -842,6 +843,20 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
             cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteWorkspace(current), window, cx)),
         )
     };
+    let grouped = view.grouped();
+    let steps = overview::steps(view, now);
+    let checklist = (grouped && overview::show_checklist(view, &steps)).then(|| overview::checklist(view, steps, cx));
+    let group = fields.filter(|_| grouped).map(|fields| {
+        let pick = menu_button(tool_button("game-group-pick", "chevron-down"), "game-group-pick")
+            .tip(tip("Pick a workspace"))
+            .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                let at = under("game-group-pick", Anchor::TopRight, e.position());
+                this.open_menu(MenuKind::GameGroup, at, Anchor::TopRight, cx);
+            }));
+        let control = div().flex().items_center().gap(px(4.)).child(div().w(px(200.)).child(field(&fields.group)));
+        setting("Workspace", Some("Its games show together. Type a name to start a new one."), control.child(pick))
+            .into_any_element()
+    });
     let top = top_bar(icon("gamepad", 16., c().muted), "Game", None);
     // The name is the heading, and a field: click it to rename the game.
     let name = match fields {
@@ -871,6 +886,7 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
         top,
         body("game").child(
             column()
+                .children(checklist.map(|list| list.mb(px(32.))))
                 .child(name)
                 .child(
                     div().mt(px(20.)).child(card(rows.into_iter().chain([
@@ -882,7 +898,9 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                         .into_any_element(),
                         setting("Icon", Some("Shown in place of the game's letter."), icon_row(view, cx))
                             .into_any_element(),
-                    ]))),
+                    ]
+                    .into_iter()
+                    .chain(group)))),
                 )
                 .child(
                     div()
@@ -1340,12 +1358,22 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
     let mut page = column();
     match section {
         Section::Appearance => {
-            page = page.children(appearance::themes(view, cx)).child(h2("Sidebar")).child(card([setting(
-                "Hide finished agents",
-                Some("Done and ended agents leave the sidebar. They stay in Overview and Activity."),
-                toggle(view, "hide-finished", s.hide_finished, |s, on| s.hide_finished = on, cx),
-            )
-            .into_any_element()]));
+            // The sidebar's settings come first; the themes follow, a long run of tiles.
+            page = page.child(h2("Sidebar").mt_0()).child(card([
+                setting(
+                    "Switch between",
+                    Some("Games shows one game at a time. Workspaces shows a group of games together."),
+                    choice(view, "switcher", s.switcher, |s, v| s.switcher = v, cx),
+                )
+                .into_any_element(),
+                setting(
+                    "Hide finished agents",
+                    Some("Done and ended agents leave the sidebar. They stay in Overview and Activity."),
+                    toggle(view, "hide-finished", s.hide_finished, |s, on| s.hide_finished = on, cx),
+                )
+                .into_any_element(),
+            ]));
+            page = page.children(appearance::themes(view, cx));
         }
         Section::Agents => {
             page = page

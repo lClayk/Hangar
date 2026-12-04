@@ -724,15 +724,19 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
     let agent = &view.workspace().agents[index];
     let status = agent.status();
     let order = view.visible_agents();
-    let position = order.iter().position(|&i| i == index).unwrap_or(0);
+    let here = (view.current, index);
+    let position = order.iter().position(|&key| key == here).unwrap_or(0);
 
-    let nav = |id: &'static str, name: &'static str, to: usize, hint: &'static str, keys: &'static str| {
-        tool_button(id, name)
-            .tip(tip_keys(hint, keys))
-            .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(to), cx)))
-    };
+    let nav =
+        |id: &'static str, name: &'static str, (w, to): (usize, usize), hint: &'static str, keys: &'static str| {
+            tool_button(id, name)
+                .tip(tip_keys(hint, keys))
+                .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(to), cx)))
+        };
     let open = view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Agent(index));
-    let top = top_bar(view.glyph(index, status, 16.), agent.title.clone(), None)
+    // In Workspaces mode agents of several games sit side by side, so the bar names the game.
+    let game = view.grouped().then(|| view.workspace().name.clone());
+    let top = top_bar(view.glyph(index, status, 16.), agent.title.clone(), game)
         .child(div().flex_1())
         .child(
             menu_button(tool_button("agent-more", "dots"), "agent-more")
@@ -745,8 +749,8 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
                 })),
         )
         .child(div().mx(px(8.)).child(time(format!("{} / {}", position + 1, order.len()))))
-        .child(nav("prev-agent", "arrow-up", view.agent_after(-1).unwrap_or(index), "Previous agent", "["))
-        .child(nav("next-agent", "arrow-down", view.agent_after(1).unwrap_or(index), "Next agent", "]"));
+        .child(nav("prev-agent", "arrow-up", view.agent_after(-1).unwrap_or(here), "Previous agent", "["))
+        .child(nav("next-agent", "arrow-down", view.agent_after(1).unwrap_or(here), "Next agent", "]"));
 
     let doc = div()
         .id("agent-doc")

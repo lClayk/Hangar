@@ -29,7 +29,7 @@ use crate::rojo_view::PullSheet;
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
-use crate::view::{Hangar, Page, Section, SkillSave, eid};
+use crate::view::{Hangar, Page, Picked, Section, SkillSave, eid};
 
 pub enum Overlay {
     Key(KeyForm),
@@ -57,6 +57,8 @@ pub enum Overlay {
     Shortcuts,
     /// The hidden lane Studios of every game (`hidden`).
     Hidden,
+    /// New workspace or Edit workspace (`groups`).
+    Group(crate::groups::GroupForm),
 }
 
 /// Which field a form's problem is about, so it shows under that field; `Form` for one that is
@@ -220,6 +222,10 @@ impl Palette {
 enum Target {
     Page(Page),
     Workspace(usize),
+    /// Agent `.1` of game `.0`.
+    Agent(usize, usize),
+    /// A workspace in the switcher, by its index in `Account::groups`; None for All games.
+    Group(Option<usize>),
     AddKey,
     AddPlace,
     NewGame,
@@ -233,13 +239,15 @@ struct Hit {
 }
 
 /// The open skill page's fields; every edit saves into the skill.
-/// The Game page's name and universe IDs, edited in place: each saves on Enter or when it loses
-/// focus. Made for the current game while its page shows (`sync_game_fields`).
+/// The Game page's name, universe IDs and workspace (shown in Workspaces mode), edited in place:
+/// each saves on Enter or when it loses focus. Made for the current game while its page shows
+/// (`sync_game_fields`).
 pub struct GameFields {
     workspace: WorkspaceId,
     pub name: Entity<InputState>,
     pub live: Entity<InputState>,
     pub test: Entity<InputState>,
+    pub group: Entity<InputState>,
     _events: Vec<Subscription>,
 }
 
@@ -476,13 +484,30 @@ impl Hangar {
             cx.new(|cx| InputState::new(window, cx).placeholder("Not set").default_value(value).validate(digits))
         };
         let (live, test) = (universe(live), universe(test));
-        let events = [&name, &live, &test].map(|state| cx.subscribe_in(state, window, on_game_field)).into();
-        self.game_fields = Some(GameFields { workspace: id, name, live, test, _events: events });
+        let group = input("None", workspace.group.clone().unwrap_or_default(), window, cx);
+        let events = [&name, &live, &test, &group].map(|state| cx.subscribe_in(state, window, on_game_field)).into();
+        self.game_fields = Some(GameFields { workspace: id, name, live, test, group, _events: events });
+    }
+
+    /// Shows the current game's workspace, as saved, in the Game page's Workspace field.
+    pub fn refresh_group_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = self.workspace().group.clone().unwrap_or_default();
+        if let Some(fields) = &self.game_fields {
+            fields.group.update(cx, |state, cx| state.set_value(saved, window, cx));
+        }
     }
 
     /// Saves the Game page's fields when they differ from the game. An emptied name goes back to
-    /// the saved one; an emptied universe ID unlinks that experience.
+    /// the saved one; an emptied universe ID unlinks that experience; an emptied workspace leaves
+    /// it.
     fn save_game_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fields) = &self.game_fields else { return };
+        let group = Some(text(&fields.group, cx)).filter(|g| !g.is_empty());
+        if group != self.workspace().group {
+            self.set_group(self.current, group);
+            self.refresh_group_field(window, cx);
+            cx.notify();
+        }
         let Some(fields) = &self.game_fields else { return };
         let workspace = self.workspace();
         let name = text(&fields.name, cx);
@@ -649,6 +674,7 @@ impl Hangar {
             Some(Overlay::Rename { title, .. }) => vec![title.focus_handle(cx)],
             Some(Overlay::Github(form)) => vec![form.url.focus_handle(cx)],
             Some(Overlay::Palette(palette)) => vec![palette.query.focus_handle(cx)],
+            Some(Overlay::Group(form)) => vec![form.name().focus_handle(cx)],
             Some(
                 Overlay::Confirm(_)
                 | Overlay::Diff(_)
@@ -708,7 +734,17 @@ impl Hangar {
                 let test = number(&form.test, (Field::Test, "Universe IDs are numbers."), cx)?;
                 let folder = form.folder.clone();
                 self.run(Command::SaveWorkspace { workspace: None, name, live, test, folder });
-                self.switch_workspace(self.account.workspaces.len() - 1, cx);
+                let new = self.account.workspaces.len() - 1;
+                // In Workspaces mode the game joins the picked workspace and opens on its Game
+                // page, where its setup checklist is.
+                if self.grouped() {
+                    if let Picked::Group(group) = self.picked.clone() {
+                        self.set_group(new, Some(group));
+                    }
+                    self.open_in(new, Page::Game, cx);
+                } else {
+                    self.switch_workspace(new, cx);
+                }
                 // The place folders the user kept ticked, named by their project files.
                 let workspace = self.workspace_id();
                 for (folder, found, on) in &form.found {
@@ -764,6 +800,7 @@ impl Hangar {
                 self.confirmed(*confirm, cx);
                 Ok(())
             }
+            Overlay::Group(form) => self.apply_group(form, cx),
             Overlay::SkillUpdate(update) => self.take_update(update, cx),
             Overlay::RojoManager(form) => self.import_rojo_manager(form, cx),
             Overlay::Import(form) => {
@@ -922,15 +959,23 @@ impl Hangar {
     fn go_to(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         match target {
             Target::Page(page) => self.go(page, cx),
+            // In Workspaces mode a game opens on its Game page.
+            Target::Workspace(index) if self.grouped() => self.open_in(index, Page::Game, cx),
             Target::Workspace(index) => self.switch_workspace(index, cx),
+            Target::Agent(w, agent) => self.open_in(w, Page::Agent(agent), cx),
+            Target::Group(index) => {
+                let group = index.and_then(|i| self.account.groups().get(i).cloned());
+                self.pick_workspace(group.map_or(Picked::All, Picked::Group), cx);
+            }
             Target::AddKey => self.open_key(None, window, cx),
             Target::AddPlace => self.open_place(None, window, cx),
             Target::NewGame => self.open_workspace(window, cx),
         }
     }
 
-    /// What the palette finds for `query`: pages and actions, then this game's agents, skills and
-    /// places, then keys, games and settings sections.
+    /// What the palette finds for `query`: pages and actions, then the agents in scope (this
+    /// game's, or the picked workspace's), this game's skills and places, then keys, games,
+    /// workspaces (Workspaces mode) and settings sections.
     fn hits(&self, query: &str) -> Vec<Hit> {
         let workspace = self.workspace();
         let hit = |label: String, kind, icon, target| Hit { label, kind, icon, target };
@@ -951,13 +996,14 @@ impl Hangar {
         let mut all: Vec<Hit> =
             pages.into_iter().map(|(label, icon, page)| hit(label.into(), "Page", icon, Target::Page(page))).collect();
         all.extend(actions.into_iter().map(|(label, icon, target)| hit(label.into(), "Action", icon, target)));
-        all.extend(
-            workspace
+        let games = &self.account.workspaces;
+        all.extend(self.scope().into_iter().flat_map(|w| {
+            games[w]
                 .agents
                 .iter()
                 .enumerate()
-                .map(|(i, a)| hit(a.title.clone(), "Agent", "bot", Target::Page(Page::Agent(i)))),
-        );
+                .map(move |(i, a)| hit(a.title.clone(), "Agent", "bot", Target::Agent(w, i)))
+        }));
         all.extend(
             workspace
                 .skills
@@ -974,6 +1020,14 @@ impl Hangar {
                 .enumerate()
                 .map(|(i, w)| hit(w.name.clone(), "Game", "gamepad", Target::Workspace(i))),
         );
+        if self.grouped() {
+            let groups = self.account.groups().into_iter().enumerate().map(|(i, g)| (g, Some(i)));
+            all.extend(
+                std::iter::once((Picked::All.label().to_string(), None))
+                    .chain(groups)
+                    .map(|(name, index)| hit(name, "Workspace", "gamepad", Target::Group(index))),
+            );
+        }
         all.extend(
             Section::ALL
                 .into_iter()
@@ -1349,6 +1403,7 @@ impl Hangar {
             Overlay::Backups(place) => self.backups_dialog(place, cx),
             Overlay::Shortcuts => self.floating(SMALL, shortcuts_sheet(cx), cx),
             Overlay::Hidden => self.floating(560., crate::hidden::sheet(self, cx), cx),
+            Overlay::Group(form) => self.group_dialog(form, cx),
         })
     }
 

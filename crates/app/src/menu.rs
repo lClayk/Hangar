@@ -1,4 +1,4 @@
-//! Menus: the games menu, the agent menu (the agent page's More, and right-click on an agent),
+//! Menus: the games menu (games, or workspaces in Workspaces mode), the agent menu (the agent page's More, and right-click on an agent),
 //! Activity's agent filter, a place's menu, Settings' editor picker, and right-click menus anchored
 //! at the cursor. One is open at a time (`Hangar::menu`). Up and Down move its one highlight, which the
 //! pointer moves too; Enter picks, Escape or a click outside closes.
@@ -20,7 +20,7 @@ use hangar_core::{AgentId, Choice, Command, Editor, PlaceFlag, RojoAction, RojoS
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
-use crate::view::{Hangar, Page, Section, TITLE_BAR, TITLE_INSET, eid, game_mark};
+use crate::view::{Hangar, Page, Picked, Section, TITLE_BAR, TITLE_INSET, all_games_mark, eid, game_mark};
 
 thread_local! {
     /// Where each menu button was drawn last, by its id.
@@ -55,8 +55,10 @@ pub fn under(id: &str, corner: Anchor, click: Point<Pixels>) -> Point<Pixels> {
 /// Which menu is open.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
-    /// Under the game name in the title bar.
+    /// Under the game name in the title bar: the games, or in Workspaces mode the workspaces.
     Games,
+    /// The Game page's Workspace picker (Workspaces mode).
+    GameGroup,
     /// What can be done with agent `index`: the agent page's More, or right-click on an agent row.
     Agent(usize),
     /// Activity's agent filter.
@@ -75,7 +77,7 @@ impl MenuKind {
     fn width(self) -> f32 {
         match self {
             MenuKind::Games => 250.,
-            MenuKind::Agent(_) | MenuKind::RulePresets => 210.,
+            MenuKind::Agent(_) | MenuKind::RulePresets | MenuKind::GameGroup => 210.,
             MenuKind::ActivityAgent => 230.,
             MenuKind::Key(_) | MenuKind::Place(_) | MenuKind::Editor => 190.,
         }
@@ -96,6 +98,13 @@ pub struct OpenMenu {
 #[derive(Clone, Copy)]
 pub enum MenuAction {
     Workspace(usize),
+    /// Picks a workspace in the switcher, by its index in `Account::groups`; None for All games.
+    Group(Option<usize>),
+    NewGroup,
+    /// Edits the picked workspace: its name and games.
+    EditGroup,
+    /// Puts the current game in a workspace, by its index in `Account::groups`, or in none.
+    SetGroup(Option<usize>),
     NewGame,
     Settings,
     Help,
@@ -136,6 +145,8 @@ pub enum Lead {
     Icon(&'static str),
     /// A game's mark: its name and icon (see `game_mark`).
     Avatar(String, Option<String>),
+    /// All games' mark in the Workspaces switcher.
+    AllGames,
     /// An agent's status orb.
     Status(hangar_core::Status),
 }
@@ -194,6 +205,31 @@ impl Hangar {
     /// The rows of menu `kind`, as they are now.
     fn menu_rows(&self, kind: MenuKind) -> Vec<Row> {
         match kind {
+            MenuKind::Games if self.grouped() => self.workspace_rows(),
+            MenuKind::GameGroup => {
+                let mine = self.workspace().group.as_ref();
+                let mut rows: Vec<Row> = (self.account.groups().into_iter().enumerate())
+                    .map(|(index, name)| Row::Item {
+                        lead: Lead::Avatar(name.clone(), None),
+                        checked: mine == Some(&name),
+                        label: name.into(),
+                        keys: None,
+                        danger: false,
+                        badge: 0,
+                        action: MenuAction::SetGroup(Some(index)),
+                    })
+                    .collect();
+                rows.push(Row::Item {
+                    lead: Lead::Icon("minus"),
+                    label: "None".into(),
+                    keys: None,
+                    danger: false,
+                    checked: mine.is_none(),
+                    badge: 0,
+                    action: MenuAction::SetGroup(None),
+                });
+                rows
+            }
             MenuKind::Games => {
                 let mut rows = vec![Row::Label("Games")];
                 rows.extend(self.account.workspaces.iter().enumerate().map(|(index, workspace)| Row::Item {
@@ -245,6 +281,9 @@ impl Hangar {
             }
             MenuKind::ActivityAgent => {
                 let on = self.activity.agent;
+                let games = &self.account.workspaces;
+                // In Workspaces mode the agents of every game in it, each naming its game.
+                let agents = self.scope().into_iter().flat_map(|w| games[w].agents.iter().map(move |a| (w, a)));
                 let mut rows = vec![Row::Item {
                     lead: Lead::Icon("bot"),
                     label: "All agents".into(),
@@ -254,9 +293,12 @@ impl Hangar {
                     badge: 0,
                     action: MenuAction::FilterAgent(None),
                 }];
-                rows.extend(self.workspace().agents.iter().map(|agent| Row::Item {
+                rows.extend(agents.map(|(w, agent)| Row::Item {
                     lead: Lead::Status(agent.status()),
-                    label: agent.title.clone().into(),
+                    label: match self.grouped() {
+                        true => format!("{} · {}", games[w].name, agent.title).into(),
+                        false => agent.title.clone().into(),
+                    },
                     keys: None,
                     danger: false,
                     checked: on == Some(agent.id),
@@ -401,6 +443,21 @@ impl Hangar {
         self.menu = None;
         match action {
             MenuAction::Workspace(index) => self.switch_workspace(index, cx),
+            MenuAction::Group(index) => {
+                let group = index.and_then(|i| self.account.groups().get(i).cloned());
+                self.pick_workspace(group.map_or(Picked::All, Picked::Group), cx);
+            }
+            MenuAction::NewGroup => self.open_group(None, window, cx),
+            MenuAction::EditGroup => {
+                if let Picked::Group(name) = self.picked.clone() {
+                    self.open_group(Some(name), window, cx);
+                }
+            }
+            MenuAction::SetGroup(index) => {
+                let group = index.and_then(|i| self.account.groups().get(i).cloned());
+                self.set_group(self.current, group);
+                self.refresh_group_field(window, cx);
+            }
             MenuAction::NewGame => self.open_workspace(window, cx),
             MenuAction::Settings => self.go(Page::Settings(Section::Appearance), cx),
             MenuAction::Help => cx.open_url("https://github.com/lClayk/Hangar/issues"),
@@ -474,6 +531,59 @@ impl Hangar {
         cx.notify();
     }
 
+    /// The Workspaces switcher's rows: All games and each workspace, with the approvals waiting in
+    /// those not picked, then New workspace, Edit workspace for a picked one, and the rest of the
+    /// games menu.
+    fn workspace_rows(&self) -> Vec<Row> {
+        let games = &self.account.workspaces;
+        let waiting = |name: &str| -> usize {
+            games.iter().filter(|w| w.group.as_deref() == Some(name)).map(|w| w.pending().count()).sum()
+        };
+        let mut rows = vec![
+            Row::Label("Workspaces"),
+            Row::Item {
+                lead: Lead::AllGames,
+                label: Picked::All.label().to_string().into(),
+                keys: None,
+                danger: false,
+                checked: self.picked == Picked::All,
+                badge: 0,
+                action: MenuAction::Group(None),
+            },
+        ];
+        rows.extend(self.account.groups().into_iter().enumerate().map(|(index, name)| {
+            let picked = self.picked == Picked::Group(name.clone());
+            Row::Item {
+                lead: Lead::Avatar(name.clone(), None),
+                badge: if picked { 0 } else { waiting(&name) },
+                label: name.into(),
+                keys: None,
+                danger: false,
+                checked: picked,
+                action: MenuAction::Group(Some(index)),
+            }
+        }));
+        rows.push(item(Lead::Icon("plus"), "New workspace", MenuAction::NewGroup));
+        if self.picked != Picked::All {
+            rows.push(item(Lead::Icon("pencil"), "Edit workspace", MenuAction::EditGroup));
+        }
+        rows.extend([
+            item(Lead::Icon("plus"), "New game", MenuAction::NewGame),
+            Row::Rule,
+            Row::Item {
+                lead: Lead::Icon("gear"),
+                label: "Settings".into(),
+                keys: Some("Ctrl ,"),
+                danger: false,
+                checked: false,
+                badge: 0,
+                action: MenuAction::Settings,
+            },
+            item(Lead::Icon("help"), "Help and feedback", MenuAction::Help),
+        ]);
+        rows
+    }
+
     /// The folder of agent `agent`'s lane while its Studio is open: the place's folder in its
     /// working copy.
     fn lane_folder(&self, agent: usize) -> Option<std::path::PathBuf> {
@@ -519,6 +629,7 @@ impl Hangar {
                     let lead = match lead {
                         Lead::Icon(name) => icon(name, 14., color).into_any_element(),
                         Lead::Avatar(name, icon) => game_mark(&name, icon.as_deref(), 16.),
+                        Lead::AllGames => all_games_mark(16.),
                         Lead::Status(status) => crate::orb::orb(status, 14.).into_any_element(),
                     };
                     panel.child(

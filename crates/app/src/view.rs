@@ -10,14 +10,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
     Account, Action, AgentId, BridgeStatus, ColorMode, Command, Decision, Env, Key, LaneStudio, Level, OpenStudio,
-    Rule, Settings, Snapshot, Status, Studio, SyncState, Workspace, WorkspaceId, after_removal,
+    Rule, Settings, Snapshot, Status, Studio, Switcher, SyncState, Workspace, WorkspaceId, after_removal,
 };
 
 use crate::forms::{Field, GameFields, Overlay, SkillEditor};
 use crate::ipc::{Link, ToHost, ToWindow};
 use crate::menu::{MenuKind, OpenMenu};
 use crate::motion::{Motion, SyncKey, diff};
-use crate::overview::{self, Filter, by_attention, finished};
+use crate::overview::{self, Filter, by_attention_in, finished};
 use crate::sources::SourceCheck;
 use crate::theme;
 use crate::theme::rgb;
@@ -94,6 +94,23 @@ impl Section {
     }
 }
 
+/// What the title bar's switcher picked in Workspaces mode: every game, or one workspace's.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Picked {
+    All,
+    Group(String),
+}
+
+impl Picked {
+    /// Its name in the switcher.
+    pub fn label(&self) -> &str {
+        match self {
+            Picked::All => "All games",
+            Picked::Group(name) => name,
+        }
+    }
+}
+
 pub struct Hangar {
     /// The host's account as of its last snapshot, with this window's commands applied since.
     pub account: Account,
@@ -115,6 +132,8 @@ pub struct Hangar {
     /// Numbers key checks, so a late answer for an older secret is ignored.
     pub key_check: u64,
     pub current: usize,
+    /// The workspace the switcher picked; only Workspaces mode reads it (see `scope`).
+    pub picked: Picked,
     pub page: Page,
     pub settings: Settings,
     /// App updates and the unclean-exit banner (`update_view`).
@@ -124,7 +143,8 @@ pub struct Hangar {
     pub height: Pixels,
     /// Overview lists finished agents too, under their fold.
     pub show_finished: bool,
-    /// The Inbox lists every game's approvals, not only this game's.
+    /// The Inbox lists every game's approvals, not only this game's (Games mode; in Workspaces
+    /// mode the switcher picks the games).
     pub inbox_all: bool,
     /// The Inbox card J and K move to, which the approval shortcuts answer.
     pub inbox_focus: usize,
@@ -293,6 +313,7 @@ impl Hangar {
                 experiences: Vec::new(),
                 folder: None,
                 icon: None,
+                group: None,
                 rules: Default::default(),
                 places: Vec::new(),
                 skills: Vec::new(),
@@ -324,6 +345,7 @@ impl Hangar {
             last_fold: None,
             unfolds: 0,
             current: 0,
+            picked: Picked::All,
             page: Page::Overview,
             width: px(0.),
             height: px(0.),
@@ -507,15 +529,86 @@ impl Hangar {
         cx.notify();
     }
 
-    /// The agents the sidebar lists, in Overview's order: all of them, or, with "Hide finished
-    /// agents" on, those still going and the one open.
-    pub fn visible_agents(&self) -> Vec<usize> {
+    /// The agents the sidebar lists, as (game, agent), in Overview's order: those of the games in
+    /// `scope`, or, with "Hide finished agents" on, those still going and the one open.
+    pub fn visible_agents(&self) -> Vec<(usize, usize)> {
         let hide = self.settings.hide_finished;
-        let agents = &self.workspace().agents;
-        by_attention(agents)
+        let games = &self.account.workspaces;
+        by_attention_in(&self.account, &self.scope())
             .into_iter()
-            .filter(|&i| !hide || !finished(agents[i].status()) || self.page == Page::Agent(i))
+            .filter(|&(w, i)| !hide || !finished(games[w].agents[i].status()) || self.is_open(w, Page::Agent(i)))
             .collect()
+    }
+
+    /// Whether `page` of game `w` is the one showing.
+    pub fn is_open(&self, w: usize, page: Page) -> bool {
+        w == self.current && self.page == page
+    }
+
+    /// Whether the switcher picks workspaces (Settings > Appearance): Overview, Inbox, Activity and
+    /// the sidebar then cover the picked workspace's games, and a game's own pages open from it.
+    pub fn grouped(&self) -> bool {
+        self.settings.switcher == Switcher::Workspaces
+    }
+
+    /// The games Overview, Inbox, Activity and the sidebar's agents cover: the picked workspace's
+    /// in Workspaces mode, else the current game.
+    pub fn scope(&self) -> Vec<usize> {
+        let games = &self.account.workspaces;
+        match (self.grouped(), &self.picked) {
+            (false, _) => (0..games.len()).filter(|&w| w == self.current).collect(),
+            (true, Picked::All) => (0..games.len()).collect(),
+            (true, Picked::Group(name)) => {
+                (0..games.len()).filter(|&w| games[w].group.as_ref() == Some(name)).collect()
+            }
+        }
+    }
+
+    /// `games` with the most recently active first, by their agents' last event; games no agent
+    /// has worked in keep their order, last.
+    pub fn by_recent(&self, games: &[usize]) -> Vec<usize> {
+        let last =
+            |w: usize| self.account.workspaces[w].agents.iter().filter_map(|a| a.events.last()).map(|e| e.at).max();
+        let mut order = games.to_vec();
+        order.sort_by_key(|&w| std::cmp::Reverse(last(w)));
+        order
+    }
+
+    /// Picks `picked` in the switcher and shows its Overview. The current game moves to its most
+    /// recently active game when it is not one of them, so game shortcuts stay inside it.
+    pub fn pick_workspace(&mut self, picked: Picked, cx: &mut Context<Self>) {
+        self.picked = picked;
+        let scope = self.scope();
+        if let Some(&first) = self.by_recent(&scope).first()
+            && !scope.contains(&self.current)
+        {
+            self.select_game(first);
+        }
+        self.inbox_focus = 0;
+        self.go(Page::Overview, cx);
+    }
+
+    /// Keeps game `w` in the switcher's pick: when the picked workspace lacks it, picks the game's
+    /// own workspace, or All games. Games mode has nothing to keep.
+    fn reveal(&mut self, w: usize) {
+        if self.grouped() && !self.scope().contains(&w) {
+            let group = self.account.workspaces.get(w).and_then(|g| g.group.clone());
+            self.picked = group.map_or(Picked::All, Picked::Group);
+        }
+    }
+
+    /// Puts game `w` in workspace `group`, or none. When that empties the picked workspace, the
+    /// switcher follows the game: a workspace renamed from a game's page stays picked.
+    pub fn set_group(&mut self, w: usize, group: Option<String>) {
+        let Some(game) = self.account.workspaces.get(w) else { return };
+        let (id, was) = (game.id, game.group.clone());
+        self.run(Command::SetGroup { workspace: id, group });
+        let games = &self.account.workspaces;
+        let emptied = matches!(&self.picked, Picked::Group(name)
+            if was.as_ref() == Some(name) && !games.iter().any(|w| w.group.as_ref() == Some(name)));
+        if emptied {
+            self.picked = games[w].group.clone().map_or(Picked::All, Picked::Group);
+        }
     }
 
     /// Whether a text field has the caret, so single-key shortcuts leave it be.
@@ -530,13 +623,13 @@ impl Hangar {
         cx.notify();
     }
 
-    /// The visible agent `step` places from the open one, wrapping around; from any other page,
-    /// the first or last.
-    pub fn agent_after(&self, step: isize) -> Option<usize> {
+    /// The visible agent `step` places from the open one, as (game, agent), wrapping around; from
+    /// any other page, the first or last.
+    pub fn agent_after(&self, step: isize) -> Option<(usize, usize)> {
         let visible = self.visible_agents();
         let count = visible.len() as isize;
         let at = match self.page {
-            Page::Agent(index) => visible.iter().position(|&i| i == index),
+            Page::Agent(index) => visible.iter().position(|&(w, i)| w == self.current && i == index),
             _ => None,
         };
         let next = match at {
@@ -548,22 +641,23 @@ impl Hangar {
     }
 
     fn step_agent(&mut self, step: isize, cx: &mut Context<Self>) {
-        if let Some(agent) = self.agent_after(step) {
-            self.go(Page::Agent(agent), cx);
+        if let Some((w, agent)) = self.agent_after(step) {
+            self.open_in(w, Page::Agent(agent), cx);
         }
     }
 
     /// The approval the shortcuts answer, as (game, agent, event): the Inbox's focused one, the
-    /// open agent's oldest, or else the game's.
+    /// open agent's oldest, or else the first in `scope`'s games.
     pub fn top_approval(&self) -> Option<(usize, usize, usize)> {
-        let w = self.current;
-        let mut pending = self.workspace().pending().map(|(agent, event)| (w, agent, event));
+        let games = &self.account.workspaces;
+        let mut pending =
+            self.scope().into_iter().flat_map(|w| games[w].pending().map(move |(agent, event)| (w, agent, event)));
         match self.page {
             Page::Inbox => {
                 let items = overview::pending(self);
                 items.get(self.inbox_focus.min(items.len().saturating_sub(1))).copied()
             }
-            Page::Agent(agent) => pending.find(|&(_, a, _)| a == agent),
+            Page::Agent(agent) => pending.find(|&(w, a, _)| w == self.current && a == agent),
             _ => pending.next(),
         }
     }
@@ -582,15 +676,35 @@ impl Hangar {
         self.go(page, cx);
     }
 
-    pub fn switch_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// Makes game `index` the current one, which its pages and agent pages show, without leaving
+    /// the page.
+    fn select_game(&mut self, index: usize) {
         self.drop_blank_skill();
         self.flush_skill();
         self.current = index;
+        self.workspace_mut().reload_skills();
+    }
+
+    /// Switches to game `index` and its Overview; in Workspaces mode the switcher keeps it picked.
+    pub fn switch_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.select_game(index);
+        self.reveal(index);
         self.page = Page::Overview;
         self.motion.clear();
         self.menu = None;
-        self.workspace_mut().reload_skills();
         cx.notify();
+    }
+
+    /// Opens menu `kind` of game `w` (an agent's) at `at`. Another game's menu opens only while
+    /// no page of the current game shows, since its rows act on the current game.
+    pub fn menu_in(&mut self, w: usize, kind: MenuKind, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if w != self.current {
+            if !matches!(self.page, Page::Overview | Page::Inbox | Page::Activity | Page::Keys) {
+                return;
+            }
+            self.select_game(w);
+        }
+        self.open_menu(kind, at, Anchor::TopLeft, cx);
     }
 
     /// Makes a change: to this window's copy at once, so the page follows, and through the host,
@@ -635,7 +749,9 @@ impl Hangar {
                 cx.activate(true);
                 window.activate_window();
                 if let Some(index) = inbox.and_then(|id| self.account.workspaces.iter().position(|w| w.id == id)) {
-                    if index != self.current {
+                    if self.grouped() {
+                        self.reveal(index);
+                    } else if index != self.current {
                         self.switch_workspace(index, cx);
                     }
                     self.go(Page::Inbox, cx);
@@ -670,6 +786,12 @@ impl Hangar {
         self.bridge = snapshot.bridge;
         let found = current.and_then(|id| self.account.workspaces.iter().position(|w| w.id == id));
         self.current = found.unwrap_or(self.current).min(self.account.workspaces.len().saturating_sub(1));
+        // A workspace whose last game left it is gone.
+        if let Picked::Group(name) = &self.picked
+            && !self.account.workspaces.iter().any(|w| w.group.as_ref() == Some(name))
+        {
+            self.picked = Picked::All;
+        }
         // The Output drawer keeps to the newest line while it is scrolled to the bottom.
         if let Page::Agent(index) = self.page
             && at_bottom
@@ -744,10 +866,16 @@ impl Hangar {
         }
     }
 
-    /// The agent's status orb. When its status just changed, by the user or not, the new orb
-    /// arrives once (`orb::arrive`).
+    /// The status orb of agent `agent` of the current game (see `glyph_in`).
     pub fn glyph(&self, agent: usize, status: Status, size: f32) -> AnyElement {
-        match self.workspace().agents.get(agent).and_then(|a| self.motion.status(a.id)) {
+        self.glyph_in(self.current, agent, status, size)
+    }
+
+    /// The status orb of agent `agent` of game `w`. When its status just changed, by the user or
+    /// not, the new orb arrives once (`orb::arrive`).
+    pub fn glyph_in(&self, w: usize, agent: usize, status: Status, size: f32) -> AnyElement {
+        let agent = self.account.workspaces.get(w).and_then(|g| g.agents.get(agent));
+        match agent.and_then(|a| self.motion.status(a.id)) {
             Some(seq) => orb::arrive(status, size, seq).into_any_element(),
             None => orb::orb(status, size).into_any_element(),
         }
@@ -862,6 +990,7 @@ impl Hangar {
             .id(match group {
                 Group::Workspace => "group-workspace",
                 Group::Agents => "group-agents",
+                Group::Games => "group-games",
             })
             .flex()
             .items_center()
@@ -881,6 +1010,7 @@ impl Hangar {
             .child(match group {
                 Group::Workspace => "Game",
                 Group::Agents => "Agents",
+                Group::Games => "Games",
             })
             .child({
                 // The chevron points right while folded and turns down to open, over 140 ms.
@@ -935,7 +1065,15 @@ impl Hangar {
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (name, mark) = (self.workspace().name.clone(), self.workspace().icon.clone());
+        // Workspaces mode names the picked workspace: a letter tile, or for All games a gamepad.
+        let (name, mark) = match self.grouped() {
+            false => {
+                let w = self.workspace();
+                (w.name.clone(), game_mark(&w.name, w.icon.as_deref(), 20.))
+            }
+            true if self.picked == Picked::All => (self.picked.label().to_string(), all_games_mark(20.)),
+            true => (self.picked.label().to_string(), game_mark(self.picked.label(), None, 20.)),
+        };
         TitleBar::new().h(px(TITLE_BAR)).child(
             div()
                 .flex()
@@ -965,8 +1103,8 @@ impl Hangar {
                         .child(
                             div()
                                 .relative()
-                                .child(game_mark(&name, mark.as_deref(), 20.))
-                                // Another game has approvals waiting.
+                                .child(mark)
+                                // A game outside the switcher's pick has approvals waiting.
                                 .when(self.others_waiting() > 0, |d| {
                                     d.child(
                                         div()
@@ -1036,9 +1174,11 @@ impl Hangar {
         sidebar
     }
 
-    /// Approvals waiting in the games other than this one.
+    /// Approvals waiting in the games outside `scope`: other than this one, or than the picked
+    /// workspace's.
     pub fn others_waiting(&self) -> usize {
-        let others = self.account.workspaces.iter().enumerate().filter(|(w, _)| *w != self.current);
+        let scope = self.scope();
+        let others = self.account.workspaces.iter().enumerate().filter(|(w, _)| !scope.contains(w));
         others.map(|(_, w)| w.pending().count()).sum()
     }
 
@@ -1046,28 +1186,59 @@ impl Hangar {
         if matches!(self.page, Page::Settings(_)) {
             return div().flex().child(self.render_settings_sidebar(cx).h_full());
         }
-        let workspace = self.workspace();
+        let scope = self.scope();
+        let games = &self.account.workspaces;
         // The Inbox lists expiring keys beside approvals, and its badge counts both.
-        let waiting = workspace.pending().count() + overview::expiring(self, false, now).len();
+        let waiting = scope.iter().map(|&w| games[w].pending().count()).sum::<usize>()
+            + overview::expiring(self, false, now).len();
         let mut agents = div().flex().flex_col();
-        if workspace.agents.is_empty() {
+        if scope.iter().all(|&w| games[w].agents.is_empty()) {
             agents =
                 agents.child(div().h(px(28.)).flex().items_center().text_color(rgb(c().faint)).child("No agents yet"));
         }
-        for index in self.visible_agents() {
-            let agent = &workspace.agents[index];
+        for (w, index) in self.visible_agents() {
+            let agent = &games[w].agents[index];
+            // In Workspaces mode each agent names its game, faint, after its title.
+            let label = match self.grouped() {
+                false => agent.title.clone().into_any_element(),
+                true => div()
+                    .flex()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .child(div().min_w_0().truncate().child(agent.title.clone()))
+                    // The game's name gives way first, so the title keeps most of the row.
+                    .child(
+                        div()
+                            .flex_shrink(6.)
+                            .min_w(px(36.))
+                            .truncate()
+                            .text_size(TEXT_SM)
+                            .text_color(rgb(c().faint))
+                            .child(games[w].name.clone()),
+                    )
+                    .into_any_element(),
+            };
             agents = agents.child(self.nav_row(
-                format!("nav-agent-{index}"),
-                NavLead::Glyph(self.glyph(index, agent.status(), 16.)),
-                agent.title.clone(),
-                Page::Agent(index),
+                format!("nav-agent-{w}-{index}"),
+                NavLead::Glyph(self.glyph_in(w, index, agent.status(), 16.)),
+                label,
+                (w, Page::Agent(index)),
                 None,
-                agent.events.last().map(|e| short_ago(e.at, now)),
+                agent.events.last().map(|e| time(short_ago(e.at, now)).into_any_element()),
                 Some(MenuKind::Agent(index)),
                 cx,
             ));
         }
-        let scroll = sidebar_frame()
+        let unfold = |group: Group, items: Div| {
+            let key = match group {
+                Group::Workspace => "unfold-workspace",
+                Group::Agents => "unfold-agents",
+                Group::Games => "unfold-games",
+            };
+            (!self.collapsed.contains(&group))
+                .then(|| items.with_animation(eid(key, self.unfolds), ease(180), |el, t| el.opacity(t)))
+        };
+        let top = sidebar_frame()
             .flex_1()
             .min_h_0()
             .child(self.nav("nav-overview", NavLead::Icon("home"), "Overview", Page::Overview, None, cx))
@@ -1079,20 +1250,21 @@ impl Hangar {
                 (waiting > 0).then_some(waiting),
                 cx,
             ))
-            .child(self.nav("nav-activity", NavLead::Icon("pulse"), "Activity", Page::Activity, None, cx))
-            .child(self.group(Group::Workspace, cx))
-            .when(!self.collapsed.contains(&Group::Workspace), |d| {
-                d.child(div().flex().flex_col().children(self.workspace_nav(cx)).with_animation(
-                    eid("unfold-workspace", self.unfolds),
-                    ease(180),
-                    |el, t| el.opacity(t),
-                ))
-            })
-            .child(self.group(Group::Agents, cx))
-            .when(!self.collapsed.contains(&Group::Agents), |d| {
-                d.child(agents.with_animation(eid("unfold-agents", self.unfolds), ease(180), |el, t| el.opacity(t)))
-            })
-            .child(div().h(px(12.)));
+            .child(self.nav("nav-activity", NavLead::Icon("pulse"), "Activity", Page::Activity, None, cx));
+        // Games mode: the game's pages, then its agents. Workspaces mode: the workspace's agents,
+        // then its games, each opening onto its own pages.
+        let scroll = if self.grouped() {
+            top.child(self.group(Group::Agents, cx))
+                .children(unfold(Group::Agents, agents))
+                .child(self.group(Group::Games, cx))
+                .children(unfold(Group::Games, div().flex().flex_col().children(self.games_nav(&scope, cx))))
+        } else {
+            top.child(self.group(Group::Workspace, cx))
+                .children(unfold(Group::Workspace, div().flex().flex_col().children(self.workspace_nav(cx))))
+                .child(self.group(Group::Agents, cx))
+                .children(unfold(Group::Agents, agents))
+        }
+        .child(div().h(px(12.)));
         // Keys belong to the account, not the game, so they sit apart at the bottom.
         div().w(px(SIDEBAR)).flex_shrink_0().flex().flex_col().child(scroll).child(
             div()
@@ -1134,6 +1306,57 @@ impl Hangar {
         .collect()
     }
 
+    /// Workspaces mode's Games: the picked workspace's games, most recently active first, each
+    /// row opening its Game page, with a dot while one of its agents waits (orange) or runs. The
+    /// open game's other pages sit indented under it.
+    fn games_nav(&self, scope: &[usize], cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        for w in self.by_recent(scope) {
+            let game = &self.account.workspaces[w];
+            let statuses: Vec<Status> = game.agents.iter().map(|a| a.status()).collect();
+            let dot = [(Status::Waiting, c().orange), (Status::Running, c().yellow)]
+                .into_iter()
+                .find(|(status, _)| statuses.contains(status))
+                .map(|(_, color)| {
+                    let dot = div().size(px(7.)).rounded_full().bg(rgb(color));
+                    div().size(px(16.)).flex().items_center().justify_center().child(dot).into_any_element()
+                });
+            rows.push(self.nav_row(
+                format!("nav-game-{w}"),
+                NavLead::Glyph(game_mark(&game.name, game.icon.as_deref(), 16.)),
+                game.name.clone(),
+                (w, Page::Game),
+                None,
+                dot,
+                None,
+                cx,
+            ));
+            let open = w == self.current
+                && matches!(self.page, Page::Game | Page::Places | Page::Rules | Page::Skills | Page::Skill(_));
+            if open {
+                let pages = [
+                    ("places", "cube", "Places", Page::Places),
+                    ("rules", "shield", "Rules", Page::Rules),
+                    ("skills", "book", "Skills", Page::Skills),
+                ];
+                for (key, name, label, page) in pages {
+                    let row = self.nav_row(
+                        format!("nav-game-{w}-{key}"),
+                        NavLead::Icon(name),
+                        label,
+                        (w, page),
+                        None,
+                        None,
+                        None,
+                        cx,
+                    );
+                    rows.push(div().pl(px(18.)).child(row).into_any_element());
+                }
+            }
+        }
+        rows
+    }
+
     /// A sidebar row. Its label is `nav` and its icon muted, both `title` while its page is open;
     /// `badge` is the Inbox count, in orange, rising in when it grows. Its tooltip names the
     /// page's shortcut, if it has one.
@@ -1146,25 +1369,26 @@ impl Hangar {
         badge: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.nav_row(key, lead, label, page, badge, None, None, cx)
+        self.nav_row(key, lead, label.into(), (self.current, page), badge, None, None, cx)
     }
 
-    /// A sidebar row as `nav` draws it, with `trail` (an agent's last activity) in faint at the
-    /// right, and `menu` opening on right-click.
+    /// A sidebar row as `nav` draws it, opening page `to.1` of game `to.0`, with `trail` (an
+    /// agent's last activity, a game's status dot) at the right, and `menu` opening on right-click.
     #[allow(clippy::too_many_arguments)]
     fn nav_row(
         &self,
         key: impl Into<SharedString>,
         lead: NavLead,
-        label: impl Into<SharedString>,
-        page: Page,
+        label: impl IntoElement,
+        (w, page): (usize, Page),
         badge: Option<usize>,
-        trail: Option<String>,
+        trail: Option<AnyElement>,
         menu: Option<MenuKind>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key: SharedString = key.into();
-        let on = self.page == page || (page == Page::Skills && matches!(self.page, Page::Skill(_)));
+        let on =
+            w == self.current && (self.page == page || (page == Page::Skills && matches!(self.page, Page::Skill(_))));
         let lead = match lead {
             NavLead::Icon(name) => icon(name, 16., if on { c().title } else { c().muted }).into_any_element(),
             NavLead::Glyph(glyph) => glyph,
@@ -1183,19 +1407,17 @@ impl Hangar {
             .cursor_pointer()
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(if on { c().title } else { c().nav }))
-            .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, page, cx)))
             .when_some(chord_key(page), |d, (name, keys)| d.tip(tip_keys(name, keys).right()))
             .when_some(menu, |d, menu| {
                 d.on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        this.open_menu(menu, e.position, Anchor::TopLeft, cx)
-                    }),
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| this.menu_in(w, menu, e.position, cx)),
                 )
             })
             .child(lead)
-            .child(div().flex_1().min_w_0().truncate().child(label.into()))
-            .children(trail.map(time))
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .children(trail)
             .when_some(badge, |d, count| {
                 let badge = div()
                     .relative()
@@ -1312,6 +1534,20 @@ pub fn game_mark(name: &str, icon: Option<&str>, size: f32) -> AnyElement {
     }
 }
 
+/// All games' mark in the Workspaces switcher: a gamepad on a tile, as round as `game_mark`'s.
+pub fn all_games_mark(size: f32) -> AnyElement {
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(size / 4.))
+        .bg(rgb(c().border_2))
+        .child(icon("gamepad", size * 0.7, c().title))
+        .into_any_element()
+}
+
 /// The sidebar's scrolling column.
 fn sidebar_frame() -> Stateful<Div> {
     div()
@@ -1378,8 +1614,11 @@ pub fn shortcuts() -> Vec<(&'static str, &'static str)> {
 /// A foldable sidebar group.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Group {
+    /// The current game's pages (Games mode).
     Workspace,
     Agents,
+    /// The picked workspace's games (Workspaces mode).
+    Games,
 }
 
 /// What leads a sidebar row: an icon the row colors, or an agent's status orb.

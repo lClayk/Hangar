@@ -121,6 +121,12 @@ choice!(
 );
 
 choice!(
+    /// What the title bar's switcher picks: a workspace of games shown together
+    /// (`Workspace::group`), the default, or one game at a time.
+    Switcher default Workspaces { Games => "Games", Workspaces => "Workspaces" }
+);
+
+choice!(
     /// How early keys show as expiring.
     ExpiryWarning default TwoWeeks { Week => "1 week", TwoWeeks => "2 weeks", Month => "1 month" }
 );
@@ -212,6 +218,7 @@ pub struct Settings {
     pub pictures: Vec<String>,
     /// Leave done and ended agents out of the sidebar.
     pub hide_finished: bool,
+    pub switcher: Switcher,
     /// Show a new agent's Studio instead of keeping it hidden.
     pub show_new_studios: bool,
     pub idle_close: IdleClose,
@@ -316,6 +323,9 @@ mod tests {
         assert!(settings.theme == Theme::Obsidian && settings.welcomed && settings.count_installs);
         assert_eq!(settings.pictures, ["background.jpg"]);
         assert_eq!(settings.expiry_warning, ExpiryWarning::TwoWeeks, "the default, though listed second");
+        assert_eq!(settings.switcher, Switcher::Workspaces, "the default, though listed second");
+        let single = Settings::read(br#"{"switcher": "games"}"#).unwrap();
+        assert_eq!(single.switcher, Switcher::Games);
     }
 
     #[test]

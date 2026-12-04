@@ -53,6 +53,8 @@ const MY_GAME_LIVE: u64 = 1_111_111;
 const MY_GAME_TEST: u64 = 2_222_222;
 const OBBY_LIVE: u64 = 3_333_333;
 const OBBY_TEST: u64 = 4_444_444;
+const TYCOON_LIVE: u64 = 5_555_555;
+const TYCOON_TEST: u64 = 6_666_666;
 
 fn scope(name: &str, operations: &[&str]) -> Scope {
     Scope { name: name.into(), operations: operations.iter().map(|op| op.to_string()).collect() }
@@ -60,15 +62,15 @@ fn scope(name: &str, operations: &[&str]) -> Scope {
 
 /// The demo account, its games' folders under `folders`. The demo keys have no secrets.
 pub fn account(now: SystemTime, folders: &Path) -> Account {
-    // One key reaches both games' live experiences and MyGame's test one; Obby Rush's test
-    // experience has no key yet.
+    // One key reaches every game's live experience and MyGame's test one; Obby Rush's and Tycoon
+    // Tower's test experiences have no key yet.
     let keys = vec![
         Key {
             id: random_id(),
             name: "Main key".into(),
             owner: "You".into(),
             user: None,
-            universes: vec![MY_GAME_LIVE, MY_GAME_TEST, OBBY_LIVE],
+            universes: vec![MY_GAME_LIVE, MY_GAME_TEST, OBBY_LIVE, TYCOON_LIVE],
             scopes: vec![
                 scope("universe-datastores.objects", &["read", "update"]),
                 scope("universe-places", &["write"]),
@@ -94,7 +96,14 @@ pub fn account(now: SystemTime, folders: &Path) -> Account {
         Ask { action: Action::Publish, env: Env::Live, target: "Lobby".into(), detail: None },
         now,
     );
-    Account { workspaces: vec![my_game, obby(&folders.join("Obby Rush"))], keys, next_id: 6 }
+    let mut tycoon = tycoon(now, &folders.join("Tycoon Tower"));
+    tycoon.request(
+        0,
+        &keys,
+        Ask { action: Action::WriteData, env: Env::Live, target: "PlayerData".into(), detail: None },
+        now,
+    );
+    Account { workspaces: vec![my_game, obby(&folders.join("Obby Rush")), tycoon], keys, next_id: 8 }
 }
 
 fn experiences(live: u64, test: u64) -> Vec<Experience> {
@@ -195,6 +204,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         experiences: experiences(MY_GAME_LIVE, MY_GAME_TEST),
         folder: Some(folder.into()),
         icon: None,
+        group: Some("Main".into()),
         rules,
         places: vec![place(folder, "Lobby", 123456), place(folder, "Arena", 234567), place(folder, "Tutorial", 345678)],
         skills: vec![
@@ -215,9 +225,47 @@ fn obby(folder: &Path) -> Workspace {
         experiences: experiences(OBBY_LIVE, OBBY_TEST),
         folder: Some(folder.into()),
         icon: None,
+        group: Some("Prototypes".into()),
         rules: Rules::default(),
         places: vec![place(folder, "Main", 456789)],
         skills: vec![skill("roblox-brain", "Roblox engine, Luau and Rojo basics every agent needs")],
         agents: vec![],
+    }
+}
+
+/// A third game in MyGame's workspace, whose one agent waits to write live data.
+fn tycoon(now: SystemTime, folder: &Path) -> Workspace {
+    let rebalance = Agent {
+        id: AgentId(7),
+        client: "Claude Code".into(),
+        title: "Cash rebalance".into(),
+        goal: "Halve the late-game dropper payouts and migrate saved upgrade levels to match.".into(),
+        place: "Tower".into(),
+        lane: 1,
+        studio: Studio::Hidden,
+        skills: vec!["roblox-brain".into()],
+        phase: Phase::Running,
+        events: vec![
+            Event { at: mins(now, 9), kind: EventKind::Started },
+            Event {
+                at: mins(now, 2),
+                kind: EventKind::Changed { files: vec!["server/Droppers.luau".into()], added: 12, removed: 7 },
+            },
+        ],
+        session_allows: vec![],
+        cwd: None,
+        output: vec![],
+    };
+    Workspace {
+        id: WorkspaceId(6),
+        name: "Tycoon Tower".into(),
+        experiences: experiences(TYCOON_LIVE, TYCOON_TEST),
+        folder: Some(folder.into()),
+        icon: None,
+        group: Some("Main".into()),
+        rules: Rules::default(),
+        places: vec![place(folder, "Tower", 567890)],
+        skills: vec![skill("roblox-brain", "Roblox engine, Luau and Rojo basics every agent needs")],
+        agents: vec![rebalance],
     }
 }
