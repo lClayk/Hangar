@@ -1,6 +1,6 @@
 //! Watches a tree's files. Event driven (the OS reports changes, nothing polls) and debounced: a
-//! batch of changed paths goes out once nothing has changed for 50 ms. Idle, its thread sleeps on a
-//! channel.
+//! batch of changed paths goes out once nothing has changed for 50 ms, or 500 ms after its first
+//! change while changes keep coming. Idle, its thread sleeps on a channel.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,9 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use crate::vfs::normalize;
 
 const QUIET: Duration = Duration::from_millis(50);
+/// The longest a change waits: a file rewritten faster than QUIET (a tool's log or output beside
+/// the project) must not hold back every other edit for as long as it keeps going.
+const MOST: Duration = Duration::from_millis(500);
 /// How long an ignored write waits for its change to arrive. A write the OS never reports (it can
 /// fold events together) must not swallow a real edit to that file later.
 const IGNORE_FOR: Duration = Duration::from_secs(2);
@@ -68,6 +71,7 @@ impl Watcher {
                 };
                 // Blocks with no timeout while nothing is pending, so an idle watcher costs nothing.
                 while let Ok(first) = rx.recv() {
+                    let deadline = Instant::now() + MOST;
                     let mut message = Some(first);
                     loop {
                         match message.take() {
@@ -79,7 +83,7 @@ impl Watcher {
                             }
                             None => {}
                         }
-                        match rx.recv_timeout(QUIET) {
+                        match rx.recv_timeout(QUIET.min(deadline.saturating_duration_since(Instant::now()))) {
                             Ok(next) => message = Some(next),
                             Err(RecvTimeoutError::Timeout) => {
                                 deliver(&mut pending);
