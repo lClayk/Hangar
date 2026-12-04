@@ -1350,12 +1350,12 @@ impl Hangar {
         .collect()
     }
 
-    /// Workspaces mode's Games: the picked workspace's games, most recently active first, each
-    /// row opening its Game page, with a dot while one of its agents waits (orange) or runs. The
-    /// open game's other pages sit indented under it.
+    /// Workspaces mode's Games: the picked workspace's games in the account's order, which a drag
+    /// changes, each row opening its Game page, with a dot while one of its agents waits (orange)
+    /// or runs. The open game's other pages sit indented under it.
     fn games_nav(&self, scope: &[usize], cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = Vec::new();
-        for w in self.by_recent(scope) {
+        for &w in scope {
             let game = &self.account.workspaces[w];
             let statuses: Vec<Status> = game.agents.iter().map(|a| a.status()).collect();
             let dot = [(Status::Waiting, c().orange), (Status::Running, c().yellow)]
@@ -1365,7 +1365,7 @@ impl Hangar {
                     let dot = div().size(px(7.)).rounded_full().bg(rgb(color));
                     div().size(px(16.)).flex().items_center().justify_center().child(dot).into_any_element()
                 });
-            rows.push(self.nav_row(
+            let row = self.nav_row(
                 format!("nav-game-{w}"),
                 NavLead::Glyph(game_mark(&game.name, game.icon.as_deref(), 16.)),
                 game.name.clone(),
@@ -1374,7 +1374,8 @@ impl Hangar {
                 dot,
                 None,
                 cx,
-            ));
+            );
+            rows.push(self.draggable_game(w, row, cx));
             let open =
                 w == self.current && matches!(self.nav_page(), Page::Game | Page::Places | Page::Rules | Page::Skills);
             if open {
@@ -1399,6 +1400,35 @@ impl Hangar {
             }
         }
         rows
+    }
+
+    /// Game `w`'s sidebar row, made draggable: dropped on another game's row, it takes that row's
+    /// place (`Command::MoveWorkspace`). The row it would land on shows a line on the side it
+    /// lands.
+    fn draggable_game(&self, w: usize, row: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let game = &self.account.workspaces[w];
+        let dragged = DraggedGame { id: game.id, index: w, name: game.name.clone().into(), icon: game.icon.clone() };
+        let target = game.id;
+        div()
+            .id(eid("drag-game", w))
+            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+            // The border takes the margin's room, so nothing moves while it shows.
+            .drag_over::<DraggedGame>(move |style, dragged, _, _| match dragged.index.cmp(&w) {
+                std::cmp::Ordering::Greater => style.border_t_2().mt(px(-2.)).border_color(rgb(c().focus)),
+                std::cmp::Ordering::Less => style.border_b_2().mb(px(-2.)).border_color(rgb(c().focus)),
+                std::cmp::Ordering::Equal => style,
+            })
+            .on_drop(cx.listener(move |this, dragged: &DraggedGame, _, cx| this.move_game(dragged.id, target, cx)))
+            .child(row)
+            .into_any_element()
+    }
+
+    /// Moves game `id` to where game `to` is, keeping the current game current.
+    fn move_game(&mut self, id: WorkspaceId, to: WorkspaceId, cx: &mut Context<Self>) {
+        let current = self.workspace_id();
+        self.run(Command::MoveWorkspace { workspace: id, to });
+        self.current = self.account.workspaces.iter().position(|w| w.id == current).unwrap_or(self.current);
+        cx.notify();
     }
 
     /// A sidebar row. Its label is `nav` and its icon muted, both `title` while its page is open;
@@ -1574,6 +1604,38 @@ pub fn game_mark(name: &str, icon: Option<&str>, size: f32) -> AnyElement {
             .object_fit(ObjectFit::Cover)
             .into_any_element(),
         None => avatar(name, size).rounded(px(size / 4.)).into_any_element(),
+    }
+}
+
+/// A game dragged in the sidebar's Games, drawn under the pointer as its row.
+#[derive(Clone)]
+struct DraggedGame {
+    id: WorkspaceId,
+    /// Its index in the account when the drag began, to tell up from down.
+    index: usize,
+    name: SharedString,
+    icon: Option<String>,
+}
+
+impl Render for DraggedGame {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // Drawn outside the window's root, so it sets its own text; the row's -8 margin is left out.
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .w(px(SIDEBAR - 16.))
+            .h(px(28.))
+            .px(px(8.))
+            .ml(px(-8.))
+            .rounded(px(6.))
+            .bg(rgb(c().nav_on))
+            .font_family(FONT)
+            .text_size(TEXT_BASE)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(c().title))
+            .child(game_mark(&self.name, self.icon.as_deref(), 16.))
+            .child(div().flex_1().min_w_0().truncate().child(self.name.clone()))
     }
 }
 
