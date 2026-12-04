@@ -2036,19 +2036,22 @@ impl Server {
     /// A bridge whose Studio disconnected from its widget: forget it now.
     pub(crate) fn disconnect(&self, bridge: u64) {
         let gone = self.lock().bridges.remove(&bridge);
+        self.link.abandon(bridge);
         self.after_leaving(gone.and_then(|b| b.studio_event(false)).into_iter().collect());
     }
 
     /// Forget the bridges of a Studio process that closed.
     pub fn forget_process(&self, pid: u32) {
-        let mut events = Vec::new();
-        self.lock().bridges.retain(|_, b| {
-            let gone = b.pid == Some(pid);
-            if gone {
+        let (mut events, mut gone) = (Vec::new(), Vec::new());
+        self.lock().bridges.retain(|id, b| {
+            let closed = b.pid == Some(pid);
+            if closed {
                 events.extend(b.studio_event(false));
+                gone.push(*id);
             }
-            !gone
+            !closed
         });
+        gone.into_iter().for_each(|bridge| self.link.abandon(bridge));
         self.after_leaving(events);
     }
 

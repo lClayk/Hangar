@@ -97,6 +97,19 @@ impl Link {
         self.wake.notify_all();
     }
 
+    /// Fail every command waiting on `bridge`, whose Studio is gone, so callers hear it now rather
+    /// than at their timeout.
+    pub fn abandon(&self, bridge: u64) {
+        let mut inner = self.lock();
+        inner.queued.remove(&bridge);
+        for (waiting, result) in inner.results.values_mut() {
+            if *waiting == bridge && result.is_none() {
+                *result = Some(Err("Studio disconnected before it answered.".into()));
+            }
+        }
+        self.wake.notify_all();
+    }
+
     /// Whether someone still waits on a command for `bridge`. A bridge runs a command before it polls
     /// again, so a long one is not a sign that its Studio closed.
     pub fn busy(&self, bridge: u64) -> bool {
@@ -138,6 +151,17 @@ mod tests {
         link.poll(7, Some((command.id, Err("boom".into()))), Duration::ZERO);
         assert_eq!(caller.join().unwrap(), Err("boom".into()));
         assert!(!link.busy(7));
+
+        // A Studio that goes mid-command fails it at once, not at the timeout.
+        let caller = {
+            let link = Arc::clone(&link);
+            std::thread::spawn(move || link.run(7, "luau", json!({}), Duration::from_secs(60)))
+        };
+        link.poll(7, None, Duration::from_secs(5)).unwrap();
+        let started = Instant::now();
+        link.abandon(7);
+        assert_eq!(caller.join().unwrap(), Err("Studio disconnected before it answered.".into()));
+        assert!(started.elapsed() < Duration::from_secs(5) && !link.busy(7));
     }
 
     #[test]
