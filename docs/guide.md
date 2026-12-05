@@ -73,13 +73,27 @@ Playtests in a hidden Studio never grab your cursor. Keep your cursor in Setting
 
 Paste an Open Cloud key and Hangar reads its expiry, scopes and the experiences it reaches, and names its owner (@user or group) and those experiences. Secrets are stored in Windows Credential Manager or the macOS Keychain. Agents never see them. When a key reaches experiences that aren't a game yet, Keys offers to add them.
 
-Each game sets a rule per action (read or write DataStores, publish, run Luau, upload assets, edit products), separately for live and test:
+Each game sets a rule per action, separately for live and test:
+
+| Action | Covers |
+| --- | --- |
+| Read DataStores | Stores, entries, an entry's revisions |
+| Write DataStores | Writing and deleting entries |
+| Publish places | Building a place from its folder and publishing it |
+| Execute Luau | Luau in the place on Roblox's servers |
+| Upload assets | New assets from files |
+| Read products and settings | Developer products, game passes, the experience's and its places' settings |
+| Edit products and passes | Creating and changing them, prices and icons included |
+| Edit experience settings | Name, description, devices, voice chat, private servers, social links, server size |
+| Message live servers | MessagingService messages |
+
+Each rule is one of:
 
 - **Allow**: the agent goes ahead.
 - **Ask**: an approval waits in your Inbox. Allow once or for the session.
 - **Deny**: refused.
 
-A new game allows everything on test. On live it allows reading DataStores and running Luau, and asks for the rest. Agents act on the test experience unless they name live.
+A new game allows everything on test. On live it allows reading DataStores, products and settings and running Luau, and asks for the rest. Rules saved before an action existed start it at these defaults. Agents act on the test experience unless they name live.
 
 When several keys reach an experience, Hangar picks, per action, a key with that action's scope there, preferring the one that expires last. Rules shows that key under each rule, "+N" for other keys (hover to compare them), and "No key" in orange when nothing can do an action you allow. Agents are told the same gaps.
 

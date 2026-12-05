@@ -384,6 +384,7 @@ impl Default for Rules {
         let mut live = [Rule::Ask; Action::ALL.len()];
         live[Action::ReadData as usize] = Rule::Allow;
         live[Action::ExecuteLuau as usize] = Rule::Allow;
+        live[Action::ReadConfig as usize] = Rule::Allow;
         Rules { live, test: [Rule::Allow; Action::ALL.len()] }
     }
 }
@@ -408,7 +409,7 @@ impl Rules {
         let live = |action| match (preset, action) {
             (RulePreset::AskLive, _) => Rule::Ask,
             (RulePreset::LockDownLive, _) => Rule::Deny,
-            (RulePreset::ReadOnlyLive, Action::ReadData) => Rule::Allow,
+            (RulePreset::ReadOnlyLive, Action::ReadData | Action::ReadConfig) => Rule::Allow,
             (RulePreset::ReadOnlyLive, _) => Rule::Deny,
         };
         for action in Action::ALL {
@@ -428,7 +429,7 @@ pub enum RulePreset {
     AskLive,
     /// Deny everything on live.
     LockDownLive,
-    /// Allow reading DataStores on live, deny the rest.
+    /// Allow reading DataStores, products and settings on live, deny the rest.
     ReadOnlyLive,
 }
 
@@ -755,8 +756,9 @@ pub fn find_tool(executable: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// What agents do with Open Cloud. Each game sets a rule per action and environment. The serde
-/// names are what agents send over MCP.
+/// What agents do with Open Cloud. Each game sets a rule per action and environment; one rule may
+/// gate several of the cloud tool's actions (`calls`). The serde names are how rules are saved, so
+/// they never change.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub enum Action {
     #[serde(rename = "read_datastore")]
@@ -769,13 +771,45 @@ pub enum Action {
     ExecuteLuau,
     #[serde(rename = "upload_asset")]
     Assets,
+    /// Reading developer products, game passes and experience settings.
+    #[serde(rename = "read_config")]
+    ReadConfig,
+    /// Creating and changing developer products and game passes.
     #[serde(rename = "edit_product")]
     Products,
+    #[serde(rename = "edit_settings")]
+    Settings,
+    #[serde(rename = "publish_message")]
+    Message,
 }
 
 impl Action {
-    pub const ALL: [Action; 6] =
-        [Action::ReadData, Action::WriteData, Action::Publish, Action::ExecuteLuau, Action::Assets, Action::Products];
+    pub const ALL: [Action; 9] = [
+        Action::ReadData,
+        Action::WriteData,
+        Action::Publish,
+        Action::ExecuteLuau,
+        Action::Assets,
+        Action::ReadConfig,
+        Action::Products,
+        Action::Settings,
+        Action::Message,
+    ];
+
+    /// The cloud tool's actions this rule gates, as agents name them.
+    pub fn calls(self) -> &'static [&'static str] {
+        match self {
+            Action::ReadData => &["read_datastore"],
+            Action::WriteData => &["write_datastore", "delete_entry"],
+            Action::Publish => &["publish"],
+            Action::ExecuteLuau => &["execute_luau"],
+            Action::Assets => &["upload_asset"],
+            Action::ReadConfig => &["list_products", "get_product", "list_passes", "get_pass", "read_settings"],
+            Action::Products => &["create_product", "edit_product", "create_pass", "edit_pass"],
+            Action::Settings => &["edit_settings"],
+            Action::Message => &["publish_message"],
+        }
+    }
 
     /// The Open Cloud scopes, as (name, operation), any one of which lets a key do the action.
     pub fn scopes(self) -> &'static [(&'static str, &'static str)] {
@@ -784,14 +818,21 @@ impl Action {
                 ("universe-datastores.objects", "read"),
                 ("universe-datastores.objects", "list"),
                 ("universe-datastores.control", "list"),
+                ("universe-datastores.versions", "list"),
+                ("universe-datastores.versions", "read"),
             ],
-            Action::WriteData => {
-                &[("universe-datastores.objects", "create"), ("universe-datastores.objects", "update")]
-            }
+            Action::WriteData => &[
+                ("universe-datastores.objects", "create"),
+                ("universe-datastores.objects", "update"),
+                ("universe-datastores.objects", "delete"),
+            ],
             Action::Publish => &[("universe-places", "write")],
             Action::ExecuteLuau => &[("universe.place.luau-execution-session", "write")],
             Action::Assets => &[("asset", "write")],
-            Action::Products => &[("developer-product", "write")],
+            Action::ReadConfig => &[("developer-product", "read"), ("game-pass", "read"), ("universe", "write")],
+            Action::Products => &[("developer-product", "write"), ("game-pass", "write")],
+            Action::Settings => &[("universe", "write"), ("universe.place", "write")],
+            Action::Message => &[("universe-messaging-service", "publish")],
         }
     }
 
@@ -802,7 +843,10 @@ impl Action {
             Action::Publish => "Publish places",
             Action::ExecuteLuau => "Execute Luau",
             Action::Assets => "Upload assets",
-            Action::Products => "Edit products",
+            Action::ReadConfig => "Read products and settings",
+            Action::Products => "Edit products and passes",
+            Action::Settings => "Edit experience settings",
+            Action::Message => "Message live servers",
         }
     }
 }
@@ -1517,7 +1561,7 @@ mod tests {
         // Gaps are the actions agents may try that no key can do; a denied one is no gap.
         let mut game = game("First", 1, 2);
         game.rules.set(Env::Live, Action::Assets, Rule::Deny);
-        let lacking = [Action::ExecuteLuau, Action::Products];
+        let lacking = [Action::ExecuteLuau, Action::ReadConfig, Action::Products, Action::Settings, Action::Message];
         assert_eq!(game.gaps(&keys, Env::Live, now), lacking);
         assert_eq!(game.gaps(&keys, Env::Test, now), Action::ALL, "test only reaches a key without these scopes");
     }

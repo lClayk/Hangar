@@ -159,14 +159,16 @@ pub struct ActionRequest {
     pub call: CloudCall,
 }
 
-/// A keyed Open Cloud action with its params, one variant per `Action`, shaped after the
-/// hangar-cloud call the host makes for it. The host resolves names (places) and picks the key;
-/// the universe is the experience `ActionRequest::env` resolves to.
+/// A keyed Open Cloud action with its params, shaped after the hangar-cloud call the host makes
+/// for it; `action` names the rule that gates it, and its tag is among that rule's
+/// `Action::calls`. The host resolves names (places) and picks the key; the universe is the
+/// experience `ActionRequest::env` resolves to.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", content = "params", rename_all = "snake_case")]
 pub enum CloudCall {
     /// No `datastore`: the experience's data stores (`list_data_stores`). No `entry`: the store's
-    /// entry keys (`list_entries`; scope `-` lists every scope). Both: one entry (`get_entry`).
+    /// entry keys (`list_entries`; scope `-` lists every scope). Both: one entry (`get_entry`), as
+    /// it was at `revision` (`get_revision`), or with `revisions`, its revisions (`list_revisions`).
     ReadDatastore {
         #[serde(default)]
         datastore: Option<String>,
@@ -180,6 +182,10 @@ pub enum CloudCall {
         /// For lists: the next page, from the previous reply.
         #[serde(default)]
         page_token: Option<String>,
+        #[serde(default)]
+        revision: Option<String>,
+        #[serde(default)]
+        revisions: bool,
     },
     /// Writes one entry, creating it if missing (`set_entry`). Roblox replaces an entry's users and
     /// attributes on every write, so the host keeps the entry's own for any left out (None).
@@ -195,11 +201,18 @@ pub enum CloudCall {
         #[serde(default)]
         attributes: Option<Value>,
     },
+    /// Deletes one entry (`delete_entry`).
+    DeleteEntry {
+        datastore: String,
+        entry: String,
+        #[serde(default)]
+        scope: Option<String>,
+    },
     /// Builds the place from its project folder and uploads it as a new version (`publish_place`).
     Publish {
         place: String,
         #[serde(default)]
-        version: VersionType,
+        version_type: VersionType,
     },
     /// Runs Luau in the place on Roblox's servers and waits for it (`run_luau`).
     ExecuteLuau {
@@ -224,17 +237,59 @@ pub enum CloudCall {
         #[serde(default)]
         group: Option<u64>,
     },
-    /// Changes the given fields of a developer product (`update_product`).
+    /// The experience's developer products, a page at a time (`list_items`).
+    ListProducts {
+        #[serde(default)]
+        page_token: Option<String>,
+    },
+    GetProduct {
+        product: u64,
+    },
+    /// A new developer product; `fields` must name it (`create_item`).
+    CreateProduct {
+        #[serde(flatten)]
+        fields: ItemFields,
+    },
+    /// Changes the given fields of a developer product (`update_item`).
     EditProduct {
         product: u64,
+        #[serde(flatten)]
+        fields: ItemFields,
+    },
+    ListPasses {
         #[serde(default)]
-        name: Option<String>,
+        page_token: Option<String>,
+    },
+    GetPass {
+        pass: u64,
+    },
+    CreatePass {
+        #[serde(flatten)]
+        fields: ItemFields,
+    },
+    EditPass {
+        pass: u64,
+        #[serde(flatten)]
+        fields: ItemFields,
+    },
+    /// The experience's settings, and a place's: one of the game's by name, else the root place,
+    /// whose name and description are the experience's (`get_universe`, `get_place`).
+    ReadSettings {
         #[serde(default)]
-        description: Option<String>,
+        place: Option<String>,
+    },
+    /// Changes the given settings (`update_universe`); `name`, `description` and `server_size` are
+    /// the place's, as `ReadSettings` picks it (`update_place`).
+    EditSettings {
         #[serde(default)]
-        price: Option<u64>,
-        #[serde(default)]
-        for_sale: Option<bool>,
+        place: Option<String>,
+        #[serde(flatten)]
+        settings: SettingsChange,
+    },
+    /// Sends a message to the experience's live servers (`publish_message`).
+    PublishMessage {
+        topic: String,
+        message: String,
     },
 }
 
@@ -243,13 +298,138 @@ impl CloudCall {
     pub fn action(&self) -> Action {
         match self {
             CloudCall::ReadDatastore { .. } => Action::ReadData,
-            CloudCall::WriteDatastore { .. } => Action::WriteData,
+            CloudCall::WriteDatastore { .. } | CloudCall::DeleteEntry { .. } => Action::WriteData,
             CloudCall::Publish { .. } => Action::Publish,
             CloudCall::ExecuteLuau { .. } => Action::ExecuteLuau,
             CloudCall::UploadAsset { .. } => Action::Assets,
-            CloudCall::EditProduct { .. } => Action::Products,
+            CloudCall::ListProducts { .. }
+            | CloudCall::GetProduct { .. }
+            | CloudCall::ListPasses { .. }
+            | CloudCall::GetPass { .. }
+            | CloudCall::ReadSettings { .. } => Action::ReadConfig,
+            CloudCall::CreateProduct { .. }
+            | CloudCall::EditProduct { .. }
+            | CloudCall::CreatePass { .. }
+            | CloudCall::EditPass { .. } => Action::Products,
+            CloudCall::EditSettings { .. } => Action::Settings,
+            CloudCall::PublishMessage { .. } => Action::Message,
         }
     }
+}
+
+/// A developer product's or game pass's fields to set; `None` leaves one as it is.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct ItemFields {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// In Robux.
+    #[serde(default)]
+    pub price: Option<u64>,
+    #[serde(default)]
+    pub for_sale: Option<bool>,
+    /// Roblox's price optimization sets the price.
+    #[serde(default)]
+    pub managed_pricing: Option<bool>,
+    /// A PNG, JPEG or BMP file for its icon, relative to the agent's working directory.
+    #[serde(default)]
+    pub icon: Option<PathBuf>,
+}
+
+/// Experience and place settings to change; `None` leaves one as it is.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct SettingsChange {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub server_size: Option<u32>,
+    #[serde(default)]
+    pub voice_chat: Option<bool>,
+    /// Turns private servers on at this price in Robux.
+    #[serde(default)]
+    pub private_server_price: Option<u64>,
+    /// false turns private servers off.
+    #[serde(default)]
+    pub private_servers: Option<bool>,
+    /// The devices players may join from, those given set on or off.
+    #[serde(default)]
+    pub devices: BTreeMap<Device, bool>,
+    /// Social links to set; null removes one.
+    #[serde(default)]
+    pub social_links: BTreeMap<SocialLink, Option<Link>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Device {
+    Desktop,
+    Mobile,
+    Tablet,
+    Console,
+    Vr,
+}
+
+impl Device {
+    pub const ALL: [Device; 5] = [Device::Desktop, Device::Mobile, Device::Tablet, Device::Console, Device::Vr];
+
+    /// Its field in Open Cloud's universe.
+    pub fn field(self) -> &'static str {
+        match self {
+            Device::Desktop => "desktopEnabled",
+            Device::Mobile => "mobileEnabled",
+            Device::Tablet => "tabletEnabled",
+            Device::Console => "consoleEnabled",
+            Device::Vr => "vrEnabled",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SocialLink {
+    Facebook,
+    Twitter,
+    Youtube,
+    Twitch,
+    Discord,
+    RobloxGroup,
+    Guilded,
+}
+
+impl SocialLink {
+    pub const ALL: [SocialLink; 7] = [
+        SocialLink::Facebook,
+        SocialLink::Twitter,
+        SocialLink::Youtube,
+        SocialLink::Twitch,
+        SocialLink::Discord,
+        SocialLink::RobloxGroup,
+        SocialLink::Guilded,
+    ];
+
+    /// Its field in Open Cloud's universe.
+    pub fn field(self) -> &'static str {
+        match self {
+            SocialLink::Facebook => "facebookSocialLink",
+            SocialLink::Twitter => "twitterSocialLink",
+            SocialLink::Youtube => "youtubeSocialLink",
+            SocialLink::Twitch => "twitchSocialLink",
+            SocialLink::Discord => "discordSocialLink",
+            SocialLink::RobloxGroup => "robloxGroupSocialLink",
+            SocialLink::Guilded => "guildedSocialLink",
+        }
+    }
+}
+
+/// A social link as Open Cloud takes it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Link {
+    #[serde(default)]
+    pub title: String,
+    pub uri: String,
 }
 
 /// `saved` keeps the new version unpublished; `published` also makes it live.
@@ -785,10 +965,48 @@ mod tests {
         assert_eq!(back, wire);
 
         let publish = json!({"action": "publish", "env": "test", "target": "Lobby", "params": {"place": "Lobby"}});
-        let CloudCall::Publish { version, .. } = serde_json::from_value::<ActionRequest>(publish).unwrap().call else {
+        let CloudCall::Publish { version_type, .. } = serde_json::from_value::<ActionRequest>(publish).unwrap().call
+        else {
             panic!()
         };
-        assert_eq!(version, VersionType::Published);
+        assert_eq!(version_type, VersionType::Published);
+        // Products, passes and settings take their fields beside the id, and null removes a link.
+        let edit = json!({"action": "edit_pass", "params": {"pass": 9, "price": 50, "icon": "vip.png"}});
+        let CloudCall::EditPass { pass, fields } = serde_json::from_value::<ActionRequest>(edit).unwrap().call else {
+            panic!()
+        };
+        assert_eq!((pass, fields.price, fields.icon), (9, Some(50), Some("vip.png".into())));
+        let settings = json!({"action": "edit_settings", "params": {"name": "MyGame", "devices": {"vr": false},
+            "social_links": {"discord": null, "roblox_group": {"uri": "https://example.com/g"}}}});
+        let CloudCall::EditSettings { place: None, settings } =
+            serde_json::from_value::<ActionRequest>(settings).unwrap().call
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (settings.name.as_deref(), &settings.devices),
+            (Some("MyGame"), &BTreeMap::from([(Device::Vr, false)]))
+        );
+        assert_eq!(settings.social_links[&SocialLink::Discord], None);
+        // Every call's name is one its rule lists, which is how agents learn the rules.
+        for call in [
+            json!({"action": "delete_entry", "params": {"datastore": "D", "entry": "1"}}),
+            json!({"action": "list_products", "params": {}}),
+            json!({"action": "get_product", "params": {"product": 1}}),
+            json!({"action": "create_product", "params": {"name": "Gems"}}),
+            json!({"action": "edit_product", "params": {"product": 1}}),
+            json!({"action": "list_passes", "params": {}}),
+            json!({"action": "get_pass", "params": {"pass": 1}}),
+            json!({"action": "create_pass", "params": {"name": "VIP"}}),
+            json!({"action": "edit_pass", "params": {"pass": 1}}),
+            json!({"action": "read_settings", "params": {}}),
+            json!({"action": "edit_settings", "params": {}}),
+            json!({"action": "publish_message", "params": {"topic": "t", "message": "m"}}),
+        ] {
+            let name = call["action"].as_str().unwrap();
+            let request: ActionRequest = serde_json::from_value(call.clone()).unwrap();
+            assert!(request.call.action().calls().contains(&name), "{name}");
+        }
         let unknown = json!({"action": "delete_universe", "env": "live", "target": "x", "params": {}});
         assert!(serde_json::from_value::<ActionRequest>(unknown).is_err());
 

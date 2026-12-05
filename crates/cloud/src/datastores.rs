@@ -1,12 +1,13 @@
 //! Standard data stores through Open Cloud v2.
 //! Docs: create.roblox.com/docs/cloud/reference/features/storage (Cloud_ListDataStores,
-//! Cloud_ListDataStoreEntries, Cloud_GetDataStoreEntry, Cloud_UpdateDataStoreEntry).
+//! Cloud_ListDataStoreEntries, Cloud_GetDataStoreEntry, Cloud_UpdateDataStoreEntry,
+//! Cloud_DeleteDataStoreEntry, Cloud_ListDataStoreEntryRevisions).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ureq::http::Method;
 
-use crate::client::{Error, Page, enc, token};
+use crate::client::{Auth, Error, Page, enc, token};
 use crate::{ApiKey, Client};
 
 /// A data store in an experience, optionally narrowed to one scope. Without a scope, entries
@@ -74,6 +75,28 @@ struct ListEntries {
 #[derive(Deserialize)]
 struct Id {
     id: String,
+}
+
+/// One revision of an entry, without its value (`get_revision` reads that).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Revision {
+    #[serde(default)]
+    pub revision_id: String,
+    /// RFC 3339.
+    #[serde(default)]
+    pub revision_create_time: String,
+    /// `ACTIVE`, or `DELETED` for a revision that deleted the entry.
+    #[serde(default)]
+    pub state: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListRevisions {
+    #[serde(default)]
+    data_store_entries: Vec<Revision>,
+    next_page_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -151,5 +174,32 @@ impl Client {
         let path = format!("{}/{}?allowMissing=true", store.entries_path(), enc(entry_id));
         let body = EntryWrite { value, users: users.iter().map(|id| format!("users/{id}")).collect(), attributes };
         self.send_json(key, Method::PATCH, &path, &body)
+    }
+
+    /// Deletes an entry. Roblox keeps its revisions for 30 days, so `list_revisions` still finds it.
+    pub fn delete_entry(&self, key: &ApiKey, store: &Store, entry_id: &str) -> Result<(), Error> {
+        self.send(key, Auth::Header, Method::DELETE, &format!("{}/{}", store.entries_path(), enc(entry_id)), None)?;
+        Ok(())
+    }
+
+    /// An entry's revisions, newest first, up to 100 per page.
+    pub fn list_revisions(
+        &self,
+        key: &ApiKey,
+        store: &Store,
+        entry_id: &str,
+        page_token: Option<&str>,
+    ) -> Result<Page<Revision>, Error> {
+        let mut path = format!("{}/{}:listRevisions?maxPageSize=100", store.entries_path(), enc(entry_id));
+        if let Some(page_token) = page_token {
+            path.push_str(&format!("&pageToken={}", enc(page_token)));
+        }
+        let list: ListRevisions = self.get(key, &path)?;
+        Ok(Page { items: list.data_store_entries, next_page_token: token(list.next_page_token) })
+    }
+
+    /// An entry as it was at `revision`, an ID from `list_revisions`.
+    pub fn get_revision(&self, key: &ApiKey, store: &Store, entry_id: &str, revision: &str) -> Result<Entry, Error> {
+        self.get(key, &format!("{}/{}@{}", store.entries_path(), enc(entry_id), enc(revision)))
     }
 }

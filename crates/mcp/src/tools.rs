@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use hangar_control::{
-    ActionReply, ActionRequest, Call, DivergenceKind, GetSkill, HostKind, LaneCall, ListPlaces, ListSkills,
+    Action, ActionReply, ActionRequest, Call, DivergenceKind, GetSkill, HostKind, LaneCall, ListPlaces, ListSkills,
     LuauContext, OpenPlace, OpenStudio, PlaceInfo, Playtest, PlaytestStatus, Render, RunLuau, SetTask, Studio,
     StudioTool, SyncCall, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
 };
@@ -298,21 +298,21 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "cloud",
                 "description": "An Open Cloud action on one of the game's experiences. The game's rules allow, \
-                    deny, or ask the user, so this may wait. params by action: \
-                    read_datastore {datastore?, entry?, scope?, prefix?, page_token?} (no datastore lists the stores, \
-                    no entry lists a store's entries); write_datastore {datastore, entry, value, scope?, users?, \
-                    attributes?} (users and attributes keep their current values unless given); publish {place, \
-                    version?: saved|published, built from your working copy}; execute_luau {place, code, version?, \
-                    timeout_secs?}; upload_asset {file, name, type: image|decal|audio|model|mesh|animation|video, \
-                    description?, group? (else the key's own user)}; edit_product {product, name?, description?, price?, for_sale?}.",
-                "inputSchema": {"type": "object", "required": ["action", "params"],
+                    deny, or ask the user, so this may wait. Each param says which actions take it. \
+                    read_datastore: no datastore lists the stores, no entry lists a store's entries, else one entry \
+                    (at revision, or its revisions). write_datastore keeps an entry's users and attributes unless \
+                    given; delete_entry deletes one. publish builds the place from your working copy. \
+                    list_, get_, create_ and edit_ product or pass manage developer products and game passes. \
+                    read_settings and edit_settings: the experience's settings, and a place's (name, description, \
+                    server_size; the root place's name and description are the experience's). publish_message \
+                    reaches the live servers' MessagingService.",
+                "inputSchema": {"type": "object", "required": ["action"],
                     "additionalProperties": false,
                     "properties": {
-                        "action": {"type": "string", "enum":
-                            ["read_datastore", "write_datastore", "publish", "execute_luau", "upload_asset", "edit_product"]},
+                        "action": {"type": "string", "enum": cloud_actions()},
                         "env": {"type": "string", "enum": ["live", "test"], "description": "Omit for the game's test \
                             experience, or its only one"},
-                        "params": {"type": "object"}}},
+                        "params": cloud_params()}},
             }),
         ),
         (
@@ -334,6 +334,66 @@ fn all() -> Vec<(Offered, Value)> {
             }),
         ),
     ]
+}
+
+/// Every action the cloud tool takes, in the order its rules list them.
+fn cloud_actions() -> Vec<&'static str> {
+    Action::ALL.iter().flat_map(|action| action.calls().iter().copied()).collect()
+}
+
+/// The cloud tool's params: one flat object, each field naming the actions that take it, since
+/// MCP clients differ in how much JSON Schema they read.
+fn cloud_params() -> Value {
+    let string = |description: &str| json!({"type": "string", "description": description});
+    let integer = |description: &str| json!({"type": "integer", "minimum": 0, "description": description});
+    let boolean = |description: &str| json!({"type": "boolean", "description": description});
+    let link =
+        json!({"type": ["object", "null"], "properties": {"title": {"type": "string"}, "uri": {"type": "string"}}});
+    json!({"type": "object", "additionalProperties": false, "description": "The action's fields", "properties": {
+        "datastore": string("read_datastore, write_datastore, delete_entry"),
+        "entry": string("read_datastore, write_datastore, delete_entry: the entry's key"),
+        "scope": string("Datastore actions; default global, - lists every scope's entries"),
+        "prefix": string("read_datastore lists: names starting with this"),
+        "page_token": string("Lists: the next page, from the previous reply"),
+        "revision": string("read_datastore: the entry as it was then, a revision from revisions"),
+        "revisions": boolean("read_datastore: list the entry's revisions, newest first"),
+        "value": {"description": "write_datastore: the entry's new value, any JSON"},
+        "users": {"type": "array", "items": {"type": ["integer", "string"]},
+            "description": "write_datastore: user IDs, as numbers or users/123"},
+        "attributes": {"type": "object", "description": "write_datastore"},
+        "place": string("publish, execute_luau: one of the game's places. read_settings, edit_settings: the place \
+            whose name, description and server_size; default the root place"),
+        "version_type": {"type": "string", "enum": ["published", "saved"],
+            "description": "publish: saved keeps the new version unpublished; default published"},
+        "code": string("execute_luau"),
+        "version": integer("execute_luau: a place version; default the latest"),
+        "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 300, "description": "execute_luau; default 300"},
+        "file": string("upload_asset: relative to your working directory; the format comes from its extension"),
+        "type": {"type": "string", "enum": ["image", "decal", "audio", "model", "mesh", "animation", "video"],
+            "description": "upload_asset"},
+        "group": integer("upload_asset: the owning group; default the key's own user"),
+        "product": integer("get_product, edit_product: its ID"),
+        "pass": integer("get_pass, edit_pass: its ID"),
+        "name": string("upload_asset, create_ and edit_ product or pass, edit_settings (the place's name)"),
+        "description": string("upload_asset, create_ and edit_ product or pass, edit_settings (the place's)"),
+        "price": integer("create_ and edit_ product or pass: in Robux"),
+        "for_sale": boolean("create_ and edit_ product or pass"),
+        "managed_pricing": boolean("create_ and edit_ product or pass: Roblox's price optimization sets the price"),
+        "icon": string("create_ and edit_ product or pass: a .png, .jpg or .bmp, relative to your working directory"),
+        "server_size": {"type": "integer", "minimum": 1, "description": "edit_settings: the place's players per server"},
+        "voice_chat": boolean("edit_settings"),
+        "private_server_price": integer("edit_settings: private servers on, at this price in Robux"),
+        "private_servers": boolean("edit_settings: false turns private servers off"),
+        "devices": {"type": "object", "description": "edit_settings: devices players may join from, on or off",
+            "additionalProperties": false, "properties": {
+                "desktop": {"type": "boolean"}, "mobile": {"type": "boolean"}, "tablet": {"type": "boolean"},
+                "console": {"type": "boolean"}, "vr": {"type": "boolean"}}},
+        "social_links": {"type": "object", "description": "edit_settings: {title, uri} sets a link, null removes it",
+            "additionalProperties": false, "properties": {
+                "facebook": link, "twitter": link, "youtube": link, "twitch": link, "discord": link,
+                "roblox_group": link, "guilded": link}},
+        "topic": string("publish_message: at most 80 characters"),
+        "message": string("publish_message: at most 1 kB")}})
 }
 
 /// The sync actions a host serves: without a project there is nothing to resolve or build.
@@ -533,7 +593,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             }
         }
         "check" => check(session, parse::<CheckArgs>(args)?.files),
-        "cloud" => match session.call(&parse::<ActionRequest>(args)?)? {
+        "cloud" => match session.call(&parse::<ActionRequest>(&with_params(args))?)? {
             // Wait right away, so most approvals settle within this one call.
             ActionReply::Pending { approval } => settled(session.call(&WaitApproval { approval })?),
             reply => settled(reply),
@@ -688,6 +748,13 @@ fn sync_status(cwd: &Path, targets: &[TargetSync], studios: &[OpenStudio]) -> St
         true => "Nothing syncs and no Studio is connected.".into(),
         false => lines.join("\n"),
     }
+}
+
+/// `args` with empty `params` when it has none, for the cloud actions that need none.
+fn with_params(args: &Args) -> Args {
+    let mut args = args.clone();
+    args.entry("params").or_insert_with(|| json!({}));
+    args
 }
 
 /// `args` with `action` "get" when it has none.

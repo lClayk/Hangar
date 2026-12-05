@@ -6,7 +6,7 @@ use std::thread;
 
 use serde_json::{Value, json};
 
-use crate::{ApiKey, AssetType, Client, Creator, Error, NewAsset, Reach, Store};
+use crate::{ApiKey, AssetType, Client, Creator, Error, ItemKind, ItemUpdate, NewAsset, Reach, Store};
 
 const FAKE_KEY: &str = "FAKE-KEY-0123456789abcdef";
 
@@ -110,6 +110,106 @@ fn set_entry_sends_the_documented_request() {
         serde_json::from_slice::<Value>(&request.body).unwrap(),
         json!({ "value": { "coins": 5 }, "users": ["users/1"] })
     );
+}
+
+#[test]
+fn deletes_and_revisions_address_the_entry() {
+    let revisions = json!({ "dataStoreEntries": [
+        { "id": "Player_1@r2", "revisionId": "r2", "revisionCreateTime": "2026-01-02T00:00:00Z", "state": "ACTIVE" }
+    ], "nextPageToken": "next" });
+    let (client, seen) = serve(vec![
+        (200, vec![], String::new()),
+        (200, vec![], revisions.to_string()),
+        (200, vec![], json!({ "id": "Player_1@r2", "value": 3 }).to_string()),
+    ]);
+    let (key, store) = (ApiKey::new(FAKE_KEY), Store::new(123456, "PlayerData"));
+
+    client.delete_entry(&key, &store, "Player 1").unwrap();
+    let page = client.list_revisions(&key, &store, "Player_1", None).unwrap();
+    assert_eq!((page.items[0].revision_id.as_str(), page.next_page_token.as_deref()), ("r2", Some("next")));
+    assert_eq!(client.get_revision(&key, &store, "Player_1", "r2").unwrap().value, json!(3));
+
+    let urls: Vec<_> = seen.try_iter().map(|s| format!("{} {}", s.method, s.url)).collect();
+    let entries = "/cloud/v2/universes/123456/data-stores/PlayerData/entries";
+    assert_eq!(
+        urls,
+        [
+            format!("DELETE {entries}/Player%201"),
+            format!("GET {entries}/Player_1:listRevisions?maxPageSize=100"),
+            format!("GET {entries}/Player_1@r2"),
+        ]
+    );
+}
+
+#[test]
+fn products_and_passes_share_one_shape() {
+    let passes = json!({ "gamePasses": [
+        { "gamePassId": 9, "name": "VIP", "iconAssetId": 0, "isForSale": true,
+          "priceInformation": { "defaultPriceInRobux": 100 }, "isManagedPricingEnabled": false }
+    ]});
+    let created = json!({ "productId": 7, "name": "Gems", "iconImageAssetId": 55, "isManagedPricingEnabled": true });
+    let (client, seen) = serve(vec![(200, vec![], passes.to_string()), (200, vec![], created.to_string())]);
+    let key = ApiKey::new(FAKE_KEY);
+
+    let page = client.list_items(&key, 123456, ItemKind::Pass, None).unwrap();
+    let pass = &page.items[0];
+    assert_eq!((pass.id, pass.price_in_robux, pass.icon_asset_id), (9, Some(100), None), "0 is no icon");
+    let fields = ItemUpdate {
+        name: Some("Gems".into()),
+        price_in_robux: Some(25),
+        icon: Some(("gem.png", "image/png", b"PNG")),
+        ..ItemUpdate::default()
+    };
+    let product = client.create_item(&key, 123456, ItemKind::Product, &fields).unwrap();
+    assert_eq!((product.id, product.icon_asset_id, product.managed_pricing), (7, Some(55), true));
+
+    let list = seen.recv().unwrap();
+    assert_eq!(list.url, "/game-passes/v1/universes/123456/game-passes/creator?pageSize=50");
+    let create = seen.recv().unwrap();
+    assert_eq!(
+        (create.method.as_str(), create.url.as_str()),
+        ("POST", "/developer-products/v2/universes/123456/developer-products")
+    );
+    let body = String::from_utf8(create.body).unwrap();
+    for part in [
+        "name=\"name\"\r\n\r\nGems\r\n",
+        "name=\"price\"\r\n\r\n25\r\n",
+        "name=\"imageFile\"; filename=\"gem.png\"\r\nContent-Type: image/png\r\n\r\nPNG\r\n",
+    ] {
+        assert!(body.contains(part), "{part:?} in {body}");
+    }
+    assert!(!body.contains("isForSale"), "fields left out are not sent");
+}
+
+#[test]
+fn settings_patches_name_cleared_fields_in_the_mask() {
+    let (client, seen) = serve(vec![
+        (200, vec![], json!({ "voiceChatEnabled": true }).to_string()),
+        (200, vec![], "{}".into()),
+        (200, vec![], json!({ "universeId": 123456 }).to_string()),
+    ]);
+    let key = ApiKey::new(FAKE_KEY);
+    let changes = json!({ "voiceChatEnabled": true, "privateServerPriceRobux": null });
+
+    client.update_universe(&key, 123456, changes.as_object().unwrap()).unwrap();
+    client.publish_message(&key, 123456, "Shutdown", "in 5").unwrap();
+    assert_eq!(client.place_universe(654321).unwrap(), 123456);
+
+    let patch = seen.recv().unwrap();
+    let (path, mask) = patch.url.split_once("?updateMask=").unwrap();
+    assert_eq!((patch.method.as_str(), path), ("PATCH", "/cloud/v2/universes/123456"));
+    let mask: BTreeSet<&str> = mask.split("%2C").collect();
+    assert_eq!(mask, BTreeSet::from(["voiceChatEnabled", "privateServerPriceRobux"]));
+    // A null leaves the body, so Roblox clears the field the mask names.
+    assert_eq!(serde_json::from_slice::<Value>(&patch.body).unwrap(), json!({ "voiceChatEnabled": true }));
+    let message = seen.recv().unwrap();
+    assert_eq!(message.url, "/cloud/v2/universes/123456:publishMessage");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&message.body).unwrap(),
+        json!({ "topic": "Shutdown", "message": "in 5" })
+    );
+    let lookup = seen.recv().unwrap();
+    assert_eq!((lookup.url.as_str(), lookup.header("x-api-key")), ("/universes/v1/places/654321/universe", None));
 }
 
 #[test]
