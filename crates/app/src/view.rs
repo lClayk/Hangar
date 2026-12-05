@@ -238,6 +238,8 @@ pub struct Hangar {
     last_fold: Option<Group>,
     /// Sidebar groups the user folded away.
     collapsed: Vec<Group>,
+    /// The settled agents are unfolded under the sidebar's agents.
+    settled_open: bool,
     pub focus: FocusHandle,
     /// Hangar's shortcuts, seen before any focused input (see `on_key`).
     _keys: Subscription,
@@ -349,6 +351,7 @@ impl Hangar {
             _activation: activation,
             _appearance: appearance,
             collapsed: Vec::new(),
+            settled_open: false,
             motion: Motion::default(),
             flipped: None,
             startup: crate::startup::enabled(),
@@ -557,14 +560,25 @@ impl Hangar {
     }
 
     /// The agents the sidebar lists, as (game, agent), in Overview's order: those of the games in
-    /// `scope`, or, with "Hide finished agents" on, those still going and the one open.
+    /// `scope` but settled ones, or, with "Hide finished agents" on, those still going. The open
+    /// one always shows (a settled one under Settled, `settled_agents`).
     pub fn visible_agents(&self) -> Vec<(usize, usize)> {
         let hide = self.settings.hide_finished;
         let games = &self.account.workspaces;
         by_attention_in(&self.account, &self.scope())
             .into_iter()
-            .filter(|&(w, i)| !hide || !finished(games[w].agents[i].status()) || self.is_open(w, Page::Agent(i)))
+            .filter(|&(w, i)| {
+                let agent = &games[w].agents[i];
+                // A settled one lists under Settled, even while open.
+                !agent.settled && (!(hide && finished(agent.status())) || self.is_open(w, Page::Agent(i)))
+            })
             .collect()
+    }
+
+    /// The settled agents of the games in `scope`, in Overview's order.
+    pub fn settled_agents(&self) -> Vec<(usize, usize)> {
+        let games = &self.account.workspaces;
+        by_attention_in(&self.account, &self.scope()).into_iter().filter(|&(w, i)| games[w].agents[i].settled).collect()
     }
 
     /// Whether `page` of game `w` is the one showing.
@@ -1243,7 +1257,7 @@ impl Hangar {
             agents =
                 agents.child(div().h(px(28.)).flex().items_center().text_color(rgb(c().faint)).child("No agents yet"));
         }
-        for (w, index) in self.visible_agents() {
+        let row = |this: &Self, (w, index): (usize, usize), cx: &mut Context<Self>| {
             let agent = &games[w].agents[index];
             // In Workspaces mode each agent names its game, faint, after its title.
             let label = match self.grouped() {
@@ -1265,16 +1279,48 @@ impl Hangar {
                     )
                     .into_any_element(),
             };
-            agents = agents.child(self.nav_row(
+            this.nav_row(
                 format!("nav-agent-{w}-{index}"),
-                NavLead::Glyph(self.glyph_in(w, index, agent.status(), 16.)),
+                NavLead::Glyph(this.glyph_in(w, index, agent.status(), 16.)),
                 label,
                 (w, Page::Agent(index)),
                 None,
                 agent.events.last().map(|e| time(short_ago(e.at, now)).into_any_element()),
                 Some(MenuKind::Agent(index)),
                 cx,
-            ));
+            )
+        };
+        for found in self.visible_agents() {
+            agents = agents.child(row(self, found, cx));
+        }
+        // Settled agents wait folded at the end, a click away.
+        let settled = self.settled_agents();
+        if !settled.is_empty() {
+            // It unfolds while one of its agents is open, so that one keeps its place.
+            let open = self.settled_open || settled.iter().any(|&(w, i)| self.is_open(w, Page::Agent(i)));
+            agents = agents.child(
+                div()
+                    .id("nav-settled")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(28.))
+                    .cursor_pointer()
+                    .text_size(TEXT_SM)
+                    .text_color(rgb(c().faint))
+                    .hover(|s| s.text_color(rgb(c().text)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settled_open = !this.settled_open;
+                        cx.notify();
+                    }))
+                    .child(format!("Settled {}", settled.len()))
+                    .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., c().faint)),
+            );
+            if open {
+                for found in settled {
+                    agents = agents.child(row(self, found, cx));
+                }
+            }
         }
         let unfold = |group: Group, items: Div| {
             let key = match group {

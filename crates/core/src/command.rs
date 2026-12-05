@@ -131,6 +131,13 @@ pub enum Command {
         agent: AgentId,
         title: String,
     },
+    /// Settles an agent, so it leaves the sidebar and Overview until it asks for an approval (its
+    /// events stay in Activity), or brings it back (`settled` false).
+    SettleAgent {
+        workspace: WorkspaceId,
+        agent: AgentId,
+        settled: bool,
+    },
     /// Only an agent that is not working is removed.
     RemoveAgent {
         workspace: WorkspaceId,
@@ -319,6 +326,13 @@ impl Command {
                 a.title = title.clone();
                 true
             }),
+            Command::SettleAgent { workspace: id, agent, settled } => with_agent(account, *id, *agent, |a| {
+                let changed = a.settled != *settled;
+                if changed {
+                    a.settled = *settled;
+                }
+                changed
+            }),
             Command::RemoveAgent { workspace: id, agent } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 let w = &mut account.workspaces[index];
@@ -377,7 +391,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{ApprovalState, EventKind, NewPlaces, Phase, SyncTool, demo};
+    use crate::{Action, ApprovalState, Ask, Env, EventKind, NewPlaces, NewStudios, Outcome, Phase, SyncTool, demo};
 
     fn account() -> (Account, SystemTime) {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
@@ -486,6 +500,16 @@ mod tests {
         assert_eq!(decide.apply(&mut account, now), Applied::Agent(workspace, agent));
         assert_eq!(decide.apply(&mut account, now), Applied::Nothing, "an answered approval stays answered");
 
+        let settle = |settled| Command::SettleAgent { workspace, agent, settled };
+        assert_eq!(settle(true).apply(&mut account, now), Applied::Agent(workspace, agent), "working ones too");
+        assert_eq!(settle(true).apply(&mut account, now), Applied::Nothing, "already settled");
+        // Asking for an approval brings it back, so nothing waits unseen.
+        let index = account.workspaces[0].agents.iter().position(|a| a.id == agent).unwrap();
+        let keys = account.keys.clone();
+        let ask = Ask { action: Action::Publish, env: Env::Live, target: "Lobby".into(), detail: None };
+        let asked = account.workspaces[0].request(index, &keys, ask, now);
+        assert!(matches!(asked, Outcome::Asked(_)));
+        assert!(!account.workspaces[0].agents[index].settled);
         let end = Command::EndSession { workspace, agent };
         assert_eq!(end.apply(&mut account, now), Applied::Agent(workspace, agent));
         assert_eq!(end.apply(&mut account, now), Applied::Nothing, "an ended agent stays ended");
@@ -493,13 +517,14 @@ mod tests {
         assert_eq!(ended.phase, Phase::Ended);
         let EventKind::Approval(approval) = &ended.events[event].kind else { panic!() };
         assert_eq!(approval.state, ApprovalState::Allowed);
+        assert_eq!(settle(true).apply(&mut account, now), Applied::Agent(workspace, agent));
     }
 
     #[test]
     fn commands_cross_the_pipe() {
-        let command = Command::Settings(Settings { show_new_studios: true, ..Settings::default() });
+        let command = Command::Settings(Settings { new_studios: NewStudios::Hidden, ..Settings::default() });
         let back: Command = serde_json::from_str(&serde_json::to_string(&command).unwrap()).unwrap();
         let Command::Settings(settings) = back else { panic!() };
-        assert!(settings.show_new_studios);
+        assert_eq!(settings.new_studios, NewStudios::Hidden);
     }
 }

@@ -24,8 +24,8 @@ pub use changes::{ChangeOp, StudioChange};
 pub use command::{Applied, Command};
 pub use rojo::{Pulled, RojoAction, RojoBackup, RojoChanges, RojoDone, RojoPending, RojoState, RojoSync};
 pub use settings::{
-    Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, Notify, Settings, Switcher, SyncTool,
-    Theme, Unanswered, custom_background, data_dir,
+    Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, NewStudios, Notify, Settings, Switcher,
+    SyncTool, Theme, Unanswered, custom_background, data_dir,
 };
 pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, RojoPlugin, RojoPluginState, Snapshot};
 pub use store::{SetAside, Store};
@@ -293,6 +293,8 @@ impl Workspace {
             }
             Some(_) => (ApprovalState::Pending, Outcome::Asked(agent.events.len())),
         };
+        // A settled agent that asks comes back, so its approval is seen.
+        agent.settled &= state != ApprovalState::Pending;
         let approval = Approval { action, env, target, detail, key: key.unwrap_or_default(), state };
         agent.events.push(Event { at: now, kind: EventKind::Approval(approval) });
         outcome
@@ -379,7 +381,10 @@ pub struct Rules {
 
 impl Default for Rules {
     fn default() -> Self {
-        Rules { live: [Rule::Ask; Action::ALL.len()], test: [Rule::Allow; Action::ALL.len()] }
+        let mut live = [Rule::Ask; Action::ALL.len()];
+        live[Action::ReadData as usize] = Rule::Allow;
+        live[Action::ExecuteLuau as usize] = Rule::Allow;
+        Rules { live, test: [Rule::Allow; Action::ALL.len()] }
     }
 }
 
@@ -971,6 +976,10 @@ pub struct Agent {
     /// Studio's Output from the agent's lane, oldest first. Runtime only, never saved.
     #[serde(skip)]
     pub output: Vec<OutputLine>,
+    /// The user settled it: it leaves the sidebar and Overview until it asks for an approval, and
+    /// its events stay in Activity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settled: bool,
 }
 
 /// The agent's own Studio window.
@@ -1192,6 +1201,7 @@ impl Agent {
             phase: Phase::Running,
             events: vec![Event { at: now, kind: EventKind::Started }],
             session_allows: Vec::new(),
+            settled: false,
             cwd: Some(cwd),
             output: Vec::new(),
         }
@@ -1389,6 +1399,7 @@ mod tests {
                 phase: Phase::Running,
                 events: vec![],
                 session_allows: vec![],
+                settled: false,
                 cwd: None,
                 output: vec![],
             }],

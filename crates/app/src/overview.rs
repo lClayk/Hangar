@@ -817,7 +817,8 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
     let needs = waiting.len() + keys.len();
 
     let games = &view.account.workspaces;
-    let order = by_attention_in(&view.account, &view.scope());
+    let mut order = by_attention_in(&view.account, &view.scope());
+    order.retain(|&(w, i)| !games[w].agents[i].settled);
     let (active, done): (Vec<_>, Vec<_>) =
         order.into_iter().partition(|&(w, i)| !finished(games[w].agents[i].status()));
     let count = active.len() + done.len();

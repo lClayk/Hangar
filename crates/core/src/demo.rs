@@ -167,6 +167,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
             Event { at: mins(now, 3), kind: EventKind::Playtest { players: 2, result: "purchase succeeded".into() } },
         ],
         session_allows: vec![],
+        settled: false,
         cwd: None,
         output: vec![
             line(mins(now, 3), Level::Output, "Shop loaded 12 products"),
@@ -198,6 +199,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
             },
         ],
         session_allows: vec![],
+        settled: false,
         cwd: None,
         output: vec![],
     };
@@ -221,6 +223,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
             },
         ],
         session_allows: vec![],
+        settled: false,
         cwd: None,
         output: vec![],
     };
@@ -283,6 +286,7 @@ fn tycoon(now: SystemTime, folder: &Path) -> Workspace {
             },
         ],
         session_allows: vec![],
+        settled: false,
         cwd: None,
         output: vec![],
     };

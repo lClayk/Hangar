@@ -1751,7 +1751,7 @@ impl Handler for Hub {
             let mode = found.mode.clone();
             let flags = (found.two_way, found.playtest_sync && state.settings.playtest_sync);
             let lane = SessionLane { place: place.clone(), number, folder, target };
-            let hidden = hidden.unwrap_or(!state.settings.show_new_studios);
+            let hidden = state.settings.new_studios.hidden(hidden);
             let minutes = idle_minutes(state.settings.idle_close);
             // A lane on another place (or working copy) replaces the session's old one.
             let previous = state.sessions.get_mut(&session).expect("checked above").lane.replace(lane.clone());
