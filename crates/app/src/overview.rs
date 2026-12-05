@@ -469,15 +469,12 @@ pub fn approval_card(
             )
             .child(div().flex_1())
             .child(
-                link(eid("approval-rule", key), rule)
-                    .flex_shrink(1.)
-                    .min_w_0()
-                    .truncate()
-                    .text_size(TEXT_SM)
-                    .on_click(cx.listener(move |this, _, _, cx| match places {
+                link(eid("approval-rule", key), rule).flex_shrink(1.).min_w_0().truncate().text_size(TEXT_SM).on_click(
+                    cx.listener(move |this, _, _, cx| match places {
                         true => this.go(Page::Settings(Section::Agents), cx),
                         false => this.open_in(w, Page::Rules, cx),
-                    })),
+                    }),
+                ),
             )
             .into_any_element()]),
     )

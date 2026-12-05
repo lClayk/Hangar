@@ -197,8 +197,17 @@ enum Job {
 #[derive(Clone, Debug)]
 enum PlaceEdit {
     /// `ids` are the place's; `universes` the game's experiences it links.
-    Add { name: String, folder: PathBuf, ids: PlaceIds, universes: PlaceIds },
-    Link { place: String, ids: PlaceIds, universes: PlaceIds },
+    Add {
+        name: String,
+        folder: PathBuf,
+        ids: PlaceIds,
+        universes: PlaceIds,
+    },
+    Link {
+        place: String,
+        ids: PlaceIds,
+        universes: PlaceIds,
+    },
 }
 
 /// Where an asked call's run stands (see `Hub::start`).
