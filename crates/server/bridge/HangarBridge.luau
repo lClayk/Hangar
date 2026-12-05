@@ -9,7 +9,9 @@
 -- The bridge is dormant until activated, so Studios nobody connected are left alone: no requests,
 -- no loops, only a Hangar toolbar button that opens the Hangar Sync widget. The widget's Connect
 -- activates the bridge on the port it shows (remembered, 34881 by default) until Disconnect or the
--- Studio closes. A place file Hangar built for a Studio it opens holds a one-time token (an
+-- Studio closes. A published place connected so is remembered (until Disconnect): a later Studio of
+-- it asks Hangar once as it loads whether it serves the place (POST /serves), and activates if so.
+-- A place file Hangar built for a Studio it opens holds a one-time token (an
 -- attribute on ServerStorage); the plugin removes it on load and activates once Hangar confirms it.
 -- An active Studio remembers so on CoreGui, which is never saved, so a reloaded plugin (an updated
 -- bridge) activates again. A playtest's server is active when its Edit Studio was: ServerStorage's
@@ -1924,10 +1926,37 @@ hangarPort = if remembered
 	else DEFAULT_PORT_HANGAR
 -- The port the widget connects to, remembered between Studio sessions.
 local PORT_SETTING = "HangarPort"
+local function validPort(value: any): boolean
+	return type(value) == "number" and value >= 1 and value <= 65535 and value % 1 == 0
+end
 local function savedPort(): number
 	local value = plugin:GetSetting(PORT_SETTING)
-	local valid = type(value) == "number" and value >= 1 and value <= 65535 and value % 1 == 0
-	return if valid then value else DEFAULT_PORT_HANGAR
+	return if validPort(value) then value else DEFAULT_PORT_HANGAR
+end
+
+-- Published places the user connected, by PlaceId, with their port. A later Studio of one asks that
+-- port once as it loads whether Hangar serves it, and connects on its own if so (nothing more while
+-- Hangar is not running). Disconnect forgets the place.
+local PLACES_SETTING = "HangarPlaces"
+local function rememberedPlaces(): { [string]: number }
+	local value = plugin:GetSetting(PLACES_SETTING)
+	local places = {}
+	if type(value) == "table" then
+		for place, port in value do
+			if type(place) == "string" and validPort(port) then
+				places[place] = port
+			end
+		end
+	end
+	return places
+end
+local function rememberPlace(port: number?)
+	if game.PlaceId == 0 then
+		return
+	end
+	local places = rememberedPlaces()
+	places[tostring(game.PlaceId)] = port
+	plugin:SetSetting(PLACES_SETTING, places)
 end
 
 local active = false
@@ -2079,12 +2108,14 @@ local widget = Widget.new(plugin, {
 		portProblem = nil
 		plugin:SetSetting(PORT_SETTING, port)
 		hangarPort = port
+		rememberPlace(port)
 		activate()
 	end,
 	choose = function(keep)
 		choose(keep)
 	end,
 	stop = function()
+		rememberPlace(nil)
 		disconnect()
 	end,
 })
@@ -2170,8 +2201,18 @@ widget.gui:GetPropertyChangedSignal("Enabled"):Connect(function()
 	toolbarButton:SetActive(widget.gui.Enabled)
 end)
 
+local placePort = if game.PlaceId ~= 0 then rememberedPlaces()[tostring(game.PlaceId)] else nil
 if remembered or (token and confirmed(token)) then
 	activate()
+elseif placePort then
+	-- A published place the user connected before: one probe, then connect if Hangar serves it.
+	hangarPort = placePort
+	task.spawn(function()
+		local reply = ask("serves", { placeId = game.PlaceId })
+		if reply and reply.serves == true and not active then
+			activate()
+		end
+	end)
 else
 	hangarPort = savedPort()
 end

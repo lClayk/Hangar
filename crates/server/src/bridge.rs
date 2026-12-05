@@ -4,6 +4,7 @@
 //! can send it.
 //!
 //! - POST /activate     whether a token from a place file is one the host issued (once each)
+//! - POST /serves       whether the host has a target for a published place (see `Host::serves`)
 //! - POST /bridge/<id>  a bridge's poll; held until a command or a sync for it, or BRIDGE_HOLD
 //! - POST /output       new lines of Studio's Output
 //! - POST /changes/<id> edits made in a bridge's Studio, written back to files (see docs/sync.md)
@@ -204,6 +205,13 @@ struct Activate {
     token: String,
 }
 
+/// A bridge asking whether the host serves its published place before it connects on its own.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Serves {
+    place_id: u64,
+}
+
 /// The widget's pick for every divergence of its Studio.
 #[derive(Debug, Deserialize)]
 struct Resolve {
@@ -323,6 +331,10 @@ fn route(engine: &Arc<Server>, port: u16, request: &mut tiny_http::Request) -> (
         }
         (true, "activate", None) if rest.is_empty() => match parse::<Activate>(request, MAX_BODY) {
             Ok(activate) => (200, json!({ "ok": engine.host().activate(&activate.token) })),
+            Err(error) => (400, json!({ "error": error })),
+        },
+        (true, "serves", None) if rest.is_empty() => match parse::<Serves>(request, MAX_BODY) {
+            Ok(Serves { place_id }) => (200, json!({ "serves": place_id != 0 && engine.host().serves(place_id) })),
             Err(error) => (400, json!({ "error": error })),
         },
         (true, "output", None) if rest.is_empty() => match parse::<OutputBatch>(request, MAX_BODY) {

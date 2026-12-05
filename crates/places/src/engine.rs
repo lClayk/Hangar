@@ -457,6 +457,10 @@ impl Host for AppHost {
         self.0.upgrade().is_some_and(|engine| engine.activate(token))
     }
 
+    fn serves(&self, place_id: u64) -> bool {
+        self.0.upgrade().is_some_and(|engine| engine.lock().resolve(place_id, None, None).is_some())
+    }
+
     fn keep_cursor(&self, connection: Option<Connection>) -> bool {
         let Some(engine) = self.0.upgrade() else { return false };
         let Some(pid) = connection_studio(connection) else { return false };
@@ -1199,7 +1203,7 @@ impl Engine {
                 self.changed(id);
             }
             let fix = match place {
-                StudioPlace::Published { .. } => "Click Hangar in its toolbar, then Connect",
+                StudioPlace::Published { .. } => "Click Hangar in its toolbar, then Connect (once)",
                 StudioPlace::Local { .. } => "Install the bridge, then try again",
             };
             return Err(format!(
@@ -1773,6 +1777,9 @@ mod tests {
         // A place file of the same name under a published ID, or another file, is not the lane's.
         assert_eq!(engine.route(2, &poll(0, Some("Other-00000000.rbxl")), None).target, None);
         assert_eq!(engine.route(3, &poll(123456, Some(&file)), None).target, Some(lobby.clone()));
+        // A remembered published place's bridge asks before it connects on its own.
+        let host = AppHost(Arc::downgrade(&engine));
+        assert!(host.serves(123456) && !host.serves(1));
 
         let batch = |place_id: u64, place_name: Option<&str>| -> OutputBatch {
             serde_json::from_value(serde_json::json!({

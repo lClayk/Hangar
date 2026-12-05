@@ -303,6 +303,11 @@ pub trait Host: Send + Sync + 'static {
     fn activate(&self, _token: &str) -> bool {
         false
     }
+    /// Whether a Studio of the published place `place_id` would find a target here. A bridge the
+    /// user connected in that place before asks once as it loads, and connects on its own if so.
+    fn serves(&self, _place_id: u64) -> bool {
+        false
+    }
     /// Whether the playtest asking keeps the user's cursor, so its client keeps the mouse free (as
     /// in a hidden Studio). Asked every few seconds while a playtest runs.
     fn keep_cursor(&self, _connection: Option<Connection>) -> bool {

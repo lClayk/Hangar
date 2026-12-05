@@ -144,7 +144,7 @@ Profiling with `profile scene` and breakpoints need Studio beta features (Scene 
 
 ## Studio plugin
 
-Install or update it in Settings > Agents. It does nothing in a Studio Hangar didn't open, apart from a Hangar button in the Plugins tab: click it, then Connect. Lane Studios connect on their own. Hangar carries plugin version 18; when a feature needs a newer plugin than yours, Hangar says so.
+Install or update it in Settings > Agents. It does nothing in a Studio Hangar didn't open, apart from a Hangar button in the Plugins tab: click it, then Connect. A published place connected once connects on its own in later Studios while Hangar serves it, until you Disconnect. Lane Studios connect on their own. Hangar carries plugin version 20; when a feature needs a newer plugin than yours, Hangar says so.
 
 ## Skills
 
