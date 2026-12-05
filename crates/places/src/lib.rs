@@ -66,7 +66,7 @@
 //! engine.start_playtest(&id, Playtest::Play)?;         // Run, or Multiplayer(players): a local
 //!                                                      // server and clients, Studios of their own
 //! engine.stop_playtest(&id)?;
-//! engine.output(&id, since, Level::Warning, 100)?;     // OutputPage { lines, next }; also Event::Output
+//! engine.output(&id, &ReadOutput { .. })?;             // OutputPage { lines, next }; also Event::Output
 //! engine.script_refs(&id, &line.text);                 // Vec<ScriptRef>: the synced files a line names
 //! engine.studio_tool(&id, "tree", args, Context::Edit)?;  // Hangar MCP's Studio tools (bridge 8);
 //!                                                      // Context::Client runs them in a client

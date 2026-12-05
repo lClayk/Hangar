@@ -13,8 +13,9 @@
 -- references to what it touched (the last MAX_HISTORY changes, for as long as this Studio runs) so
 -- `revert` can take changes back. The host's Revert sends `revert`; agents never do.
 --
--- Instances are named by their path of names from the DataModel, "Workspace/Map/Door". Results
--- carry `hangarId` for instances Hangar syncs; the host swaps it for the file they come from.
+-- Instances are named by their path of names from the DataModel, "Workspace/Map/Door", with "/"
+-- and "\" in a name escaped by "\" ("HP\/MP"). Results carry `hangarId` for instances Hangar
+-- syncs; the host swaps it for the file they come from.
 --
 -- In Edit mode a change is one undo step ("Hangar MCP"), undone whole when it fails. With two-way
 -- sync on, the edits it makes to synced instances go back to Hangar before the result does
@@ -88,11 +89,43 @@ local BATCHED = { set = true, create = true, delete = true, clone = true, move =
 
 -- ------------------------------------------------------------- paths
 
+-- A name as a path writes it: "/" and "\" escaped by "\", so "HP/MP" is "HP\/MP".
+local function escaped(name: string): string
+	return (string.gsub(name, "[\\/]", "\\%0"))
+end
+
+-- The names in `path` split at each `separator` that "\" does not escape ("\/" is a "/" in a name,
+-- "\\" a "\"), empty ones left out, and whether a separator was found.
+local function split(path: string, separator: string): ({ string }, boolean)
+	local names, name, found = {}, {}, false
+	local index = 1
+	while index <= #path do
+		local char = string.sub(path, index, index)
+		if char == "\\" and index < #path then
+			index += 1
+			table.insert(name, string.sub(path, index, index))
+		elseif char == separator then
+			found = true
+			if #name > 0 then
+				table.insert(names, table.concat(name))
+			end
+			name = {}
+		else
+			table.insert(name, char)
+		end
+		index += 1
+	end
+	if #name > 0 then
+		table.insert(names, table.concat(name))
+	end
+	return names, found
+end
+
 local function pathOf(instance: Instance): string
 	local names = {}
 	local at: Instance? = instance
 	while at and at ~= game do
-		table.insert(names, 1, at.Name)
+		table.insert(names, 1, escaped(at.Name))
 		at = at.Parent
 	end
 	return if at == game then table.concat(names, "/") else "(not in the place) " .. table.concat(names, "/")
@@ -114,12 +147,12 @@ local function missing(at: Instance, walked: { string }, name: string): string
 				table.insert(names, "...")
 				break
 			end
-			table.insert(names, each.Name)
+			table.insert(names, escaped(each.Name))
 		end
 	end
 	local where = if #walked == 0 then "The place" else table.concat(walked, "/")
 	local has = if #names == 0 then "nothing" else table.concat(names, ", ")
-	return `{where} has no child named {name}. It has: {has}`
+	return `{where} has no child named {escaped(name)}. It has: {has}`
 end
 
 -- Whether `resolve` refuses a name several siblings share: set while a tool changes the place, or
@@ -152,9 +185,10 @@ local function childNamed(at: Instance, name: string): Instance?
 		end
 		if count > 1 then
 			local where = if at == game then "The place" else pathOf(at)
+			local shown = escaped(name)
 			error(
-				`{where} has {count} children named {name}, so a change could land on the wrong one. Name one as `
-					.. `{name}[1] to {name}[{count}], in the order they are in Studio, or rename them.`,
+				`{where} has {count} children named {shown}, so a change could land on the wrong one. Name one as `
+					.. `{shown}[1] to {shown}[{count}], in the order they are in Studio, or rename them.`,
 				0
 			)
 		end
@@ -162,18 +196,19 @@ local function childNamed(at: Instance, name: string): Instance?
 	return child
 end
 
--- The instance at `path`, "Workspace/Map/Door". "game" or "" is the DataModel. A path without a
--- slash may use dots as Studio writes them in errors and stacks ("Workspace.Map.Door"), and a
--- service may go by its class name ("RunService"). A name siblings share takes "[n]" (see
--- childNamed). Fails naming what is there instead.
+-- The instance at `path`, "Workspace/Map/Door", a "/" or "\" in a name escaped by "\" as pathOf
+-- writes it. "game" or "" is the DataModel. A path without a slash may use dots as Studio writes
+-- them in errors and stacks ("Workspace.Map.Door"), and a service may go by its class name
+-- ("RunService"). A name siblings share takes "[n]" (see childNamed). Fails naming what is there
+-- instead.
 local function resolve(path: any): Instance
 	if type(path) ~= "string" then
 		error("path must be a string such as Workspace/Map/Door", 0)
 	end
-	local dotted = not string.find(path, "/", 1, true)
-	local names = {}
-	for name in string.gmatch(path, if dotted then "[^%.]+" else "[^/]+") do
-		table.insert(names, name)
+	local names, slashed = split(path, "/")
+	local dotted = not slashed
+	if dotted then
+		names = split(path, ".")
 	end
 	if names[1] == "game" then
 		table.remove(names, 1)
@@ -200,7 +235,7 @@ local function resolve(path: any): Instance
 		if not child then
 			error(missing(at, walked, names[index]), 0)
 		end
-		table.insert(walked, name)
+		table.insert(walked, escaped(name))
 		at = child
 		index += used
 	end
@@ -221,9 +256,24 @@ local function hex(color: Color3): string
 	return string.format("#%02X%02X%02X", color.R * 255 + 0.5, color.G * 255 + 0.5, color.B * 255 + 0.5)
 end
 
+-- Faces and Axes as Rojo writes them: the names of those set, in this order.
+local FACES = { "Right", "Top", "Back", "Left", "Bottom", "Front" }
+local AXES = { "X", "Y", "Z" }
+
+local function namesSet(value: any, names: { string }): { string }
+	local out = {}
+	for _, name in names do
+		if value[name] then
+			table.insert(out, name)
+		end
+	end
+	return out
+end
+
 -- A property or attribute value as JSON carries it, readable and accepted back by `set`: numbers,
 -- text and booleans as they are, an Instance as its path, an enum by its name, a Color3 as hex,
--- and anything else as Type(text), "Vector3(1, 2, 3)".
+-- Faces and Axes as lists of names (["Top", "Front"]), and anything else as Type(text),
+-- "Vector3(1, 2, 3)".
 local function encode(value: any): any
 	local kind = typeof(value)
 	if kind == "nil" or kind == "boolean" or kind == "string" then
@@ -240,8 +290,18 @@ local function encode(value: any): any
 		return value.Name
 	elseif kind == "Font" then
 		return `Font({value.Family}, {value.Weight.Name}, {value.Style.Name})`
+	elseif kind == "Faces" then
+		return namesSet(value, FACES)
+	elseif kind == "Axes" then
+		return namesSet(value, AXES)
 	end
 	return `{kind}({tostring(value)})`
+end
+
+-- An encoded value as one line of text, for messages.
+local function encodedText(value: any): string
+	local shown = encode(value)
+	return if type(shown) == "table" then `[{table.concat(shown, ", ")}]` else tostring(shown)
 end
 
 -- The fields of a value written as an object, in the order its numbers go: {"X": 0.5, "Y": 0},
@@ -295,6 +355,8 @@ local FORMS = {
 	ColorSequence = 'a Color3, or keypoints [[time, color], ...] from time 0 to 1, such as [[0, "#FF0000"], [1, "#0000FF"]]',
 	PhysicalProperties = "PhysicalProperties(density, friction, elasticity, frictionWeight, elasticityWeight)",
 	Vector3int16 = "[x, y, z], whole numbers",
+	Faces = 'a list of faces, such as ["Top", "Front"], from Right, Top, Back, Left, Bottom and Front',
+	Axes = 'a list of axes, such as ["X", "Z"]',
 }
 
 local function need(found: { number }, counts: { number }, kind: string): { number }
@@ -321,11 +383,42 @@ local SAMPLES = {
 	ColorSequence = ColorSequence.new(Color3.new()),
 	PhysicalProperties = PhysicalProperties.new(0.7, 0.3, 0.5),
 	Vector3int16 = Vector3int16.new(),
+	Faces = Faces.new(),
+	Axes = Axes.new(),
 }
 
 -- Keypoints written as a list of lists ([[0, 1], [1, 0]]), or nil for any other form.
 local function keypointList(value: any): { any }?
 	return if type(value) == "table" and type(value[1]) == "table" then value else nil
+end
+
+-- The enum items of Faces or Axes (`kind`, whose names are `names`, items of `enum`) that `value`
+-- names: a list of names in any case, as encode writes them, or text ("Top, Front").
+local function namedItems(value: any, kind: string, names: { string }, enum: any): { any }
+	local given: { any } = {}
+	if type(value) == "string" then
+		for name in string.gmatch(string.match(value, "^%a+%((.*)%)$") or value, "%a+") do
+			table.insert(given, name)
+		end
+	elseif type(value) == "table" then
+		given = value
+	else
+		error(`{kind} are {FORMS[kind]}`, 0)
+	end
+	local items = {}
+	for _, each in given do
+		local found = nil
+		for _, name in names do
+			if type(each) == "string" and string.lower(each) == string.lower(name) then
+				found = enum[name]
+			end
+		end
+		if not found then
+			error(`{kind} are {FORMS[kind]}; {tostring(each)} is not one`, 0)
+		end
+		table.insert(items, found)
+	end
+	return items
 end
 
 -- `value` (from JSON) as the type of `current`, the property's value now. Accepts what `encode`
@@ -446,6 +539,10 @@ local function decode(value: any, current: any, refs: boolean?): any
 	elseif kind == "Vector3int16" then
 		local n = need(numbers(value), { 3 }, "Vector3int16")
 		return Vector3int16.new(n[1], n[2], n[3])
+	elseif kind == "Faces" then
+		return Faces.new(table.unpack(namedItems(value, "Faces", FACES, Enum.NormalId)))
+	elseif kind == "Axes" then
+		return Axes.new(table.unpack(namedItems(value, "Axes", AXES, Enum.Axis)))
 	elseif kind == "Content" and type(value) == "string" then
 		return Content.fromUri(string.match(value, "^Content%((.*)%)$") or value)
 	elseif kind == "Font" and type(value) == "string" then
@@ -551,7 +648,7 @@ function handlers.tree(args)
 		budget -= 1
 		local entry = brief(instance)
 		entry.path = nil
-		entry.name = instance.Name
+		entry.name = escaped(instance.Name)
 		local children = instance:GetChildren()
 		if level >= depth or budget <= 0 then
 			entry.more = if #children > 0 then #children else nil
@@ -571,7 +668,7 @@ function handlers.tree(args)
 			if group.count > 1 then
 				budget -= 1
 				local first = group.first
-				local shownGroup = { name = first.Name, class = first.ClassName, count = group.count, named = group.named }
+				local shownGroup = { name = escaped(first.Name), class = first.ClassName, count = group.count, named = group.named }
 				table.insert(shownChildren, shownGroup)
 			else
 				local child = node(group.first, level + 1)
@@ -706,8 +803,8 @@ function handlers.search(args)
 	return { results = found, total = total }
 end
 
--- A class's shown properties as a new instance of it has them, encoded; nil for a class Studio
--- cannot create (a service, Terrain).
+-- A class's shown properties as a new instance of it has them, as encodedText writes them; nil
+-- for a class Studio cannot create (a service, Terrain).
 local defaults: { [string]: { [string]: any } | false } = {}
 local function defaultsOf(className: string): { [string]: any }?
 	local known = defaults[className]
@@ -723,7 +820,7 @@ local function defaultsOf(className: string): { [string]: any }?
 		for _, name in propertyNames(className) do
 			local readable, value = read(fresh, name)
 			if readable then
-				values[name] = encode(value)
+				values[name] = encodedText(value)
 			end
 		end
 		fresh:Destroy()
@@ -805,7 +902,7 @@ function handlers.inspect(args)
 		if type(name) == "string" and (named or not mirrored(instance, name)) then
 			local ok, value = read(instance, name)
 			local shown = if ok then encode(value) else `(cannot read: {value})`
-			if fresh and ok and fresh[name] == shown then
+			if fresh and ok and fresh[name] == encodedText(value) then
 				hidden += 1
 			else
 				properties[name] = shown
@@ -831,7 +928,8 @@ function handlers.inspect(args)
 			table.insert(childNames, "...")
 			break
 		end
-		table.insert(childNames, if group.count > 1 then `{group.first.Name} x{group.count}` else group.first.Name)
+		local name = escaped(group.first.Name)
+		table.insert(childNames, if group.count > 1 then `{name} x{group.count}` else name)
 	end
 	result.childNames = if #childNames > 0 then childNames else nil
 	if instance:IsA("LuaSourceContainer") then
@@ -928,7 +1026,7 @@ local function described(op: any): { [string]: any }
 	if kind == "created" then
 		return { op = "created", path = pathOf(op.instance), class = op.instance.ClassName, count = op.count }
 	elseif kind == "removed" then
-		return { op = "removed", path = pathOf(op.parent) .. "/" .. op.instance.Name, class = op.instance.ClassName }
+		return { op = "removed", path = pathOf(op.parent) .. "/" .. escaped(op.instance.Name), class = op.instance.ClassName }
 	elseif kind == "moved" then
 		return { op = "moved", path = pathOf(op.instance), class = op.instance.ClassName, from = pathOf(op.from) }
 	elseif kind == "source" then
@@ -1257,7 +1355,7 @@ local function pathInAsset(instance: Instance): string
 	local names = {}
 	local at: Instance? = instance
 	while at do
-		table.insert(names, 1, at.Name)
+		table.insert(names, 1, escaped(at.Name))
 		at = at.Parent
 	end
 	return table.concat(names, "/")
@@ -2297,7 +2395,7 @@ local function undo(op: any, state: { parents: { [Instance]: any }, values: { [I
 			return instance:GetAttribute(op.name)
 		end)
 		if value ~= op.after then
-			error(`{path}'s attribute {op.name} changed since ({tostring(encode(value))} now)`, 0)
+			error(`{path}'s attribute {op.name} changed since ({encodedText(value)} now)`, 0)
 		end
 		set(`attribute {op.name}`, op.before, function()
 			instance:SetAttribute(op.name, op.before)
@@ -2307,7 +2405,7 @@ local function undo(op: any, state: { parents: { [Instance]: any }, values: { [I
 			return select(2, read(instance, op.name))
 		end)
 		if value ~= op.after then
-			error(`{path}'s {op.name} changed since ({tostring(encode(value))} now)`, 0)
+			error(`{path}'s {op.name} changed since ({encodedText(value)} now)`, 0)
 		end
 		set(op.name, op.before, function()
 			local target: any = instance

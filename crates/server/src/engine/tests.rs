@@ -102,11 +102,20 @@ fn output_and_playtests_reach_the_target_of_their_studio() {
         lines: lines.iter().map(|(text, kind)| ReportedLine { text: text.to_string(), kind: *kind }).collect(),
     };
     server.report_output(batch(&[("hello", Level::Output), ("oops", Level::Error)]), None);
-    let page = server.output(&lane, 0, Level::Output, 10).unwrap();
-    assert_eq!(page.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["hello", "oops"]);
-    let errors = server.output(&lane, 0, Level::Warning, 10).unwrap();
-    assert_eq!(errors.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["oops"]);
-    assert!(server.output(&lane, page.next, Level::Output, 10).unwrap().lines.is_empty());
+    let read = |after: u64, level: Level, oldest: bool| {
+        let read = ReadOutput { after: Some(after), limit: Some(10), level: Some(level), oldest };
+        let page = server.output(&lane, &read).unwrap();
+        (page.lines.into_iter().map(|l| l.text).collect::<Vec<_>>(), page.next)
+    };
+    let (lines, next) = read(0, Level::Output, false);
+    assert_eq!(lines, ["hello", "oops"]);
+    assert_eq!(read(0, Level::Warning, false).0, ["oops"]);
+    assert!(read(next, Level::Output, false).0.is_empty());
+    // A game printing every frame pushes the first error out of the newest lines, never out of reach.
+    let spam: Vec<(&str, Level)> = vec![("tick", Level::Output); OUTPUT_CAP];
+    server.report_output(batch(&spam), None);
+    assert_eq!(read(0, Level::Output, true).0[0], "oops");
+    assert_eq!(read(0, Level::Warning, true).0, ["oops"]);
 
     // A multiplayer playtest and the bridge version show in the status; bridges before 4 report
     // them as `rojo`.

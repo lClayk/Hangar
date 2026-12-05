@@ -397,7 +397,8 @@ end
 
 -- `plain(value)`: a value Luau code returned, as JSON can carry it. Tables are walked, MAX_DEPTH deep
 -- and MAX_VALUES values in all, and each Roblox value in them is written as Tools' encode writes it
--- (an Instance as its path, an enum by its name, a Color3 as hex, anything else as Type(text)), so
+-- (an Instance as its path, an enum by its name, a Color3 as hex, Faces and Axes as lists of names,
+-- anything else as Type(text)), so
 -- `{pos = part.Position}` does not come back as null. The game runner (GAME_RUNNER) defines it among
 -- the game's scripts too, so it is source text.
 local PLAIN_SOURCE = [[
@@ -411,7 +412,7 @@ local function leaf(value)
 	elseif kind == "Instance" then
 		local names, at = {}, value
 		while at and at ~= game do
-			table.insert(names, 1, at.Name)
+			table.insert(names, 1, (string.gsub(at.Name, "[\\/]", "\\%0")))
 			at = at.Parent
 		end
 		return table.concat(names, "/")
@@ -419,6 +420,14 @@ local function leaf(value)
 		return value.Name
 	elseif kind == "Color3" then
 		return string.format("#%02X%02X%02X", value.R * 255 + 0.5, value.G * 255 + 0.5, value.B * 255 + 0.5)
+	elseif kind == "Faces" or kind == "Axes" then
+		local out = {}
+		for _, name in if kind == "Faces" then { "Right", "Top", "Back", "Left", "Bottom", "Front" } else { "X", "Y", "Z" } do
+			if value[name] then
+				table.insert(out, name)
+			end
+		end
+		return out
 	end
 	return kind .. "(" .. tostring(value) .. ")"
 end

@@ -7,9 +7,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use hangar_control::{
-    Action, ActionReply, ActionRequest, DivergenceKind, GetSkill, HostKind, Lane, LaneCall, ListPlaces, ListSkills,
-    LuauContext, OpenPlace, OpenStudio, PlaceInfo, PlaceSync, Render, RojoPluginState, RunLuau, SetTask, Setup,
-    SetupInfo, Studio, StudioTool, SyncCall, SyncLog, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
+    Action, ActionReply, ActionRequest, DivergenceKind, GetSkill, HostKind, Lane, LaneCall, Level, ListPlaces,
+    ListSkills, LuauContext, OpenPlace, OpenStudio, PlaceInfo, PlaceSync, Render, RojoPluginState, RunLuau, SetTask,
+    Setup, SetupInfo, Studio, StudioTool, SyncCall, SyncLog, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -99,9 +99,9 @@ fn all() -> Vec<(Offered, Value)> {
                     copy, synced into a Studio of its own. Sessions in one working copy share it; separate true gives \
                     you a Studio of your own. open gives the folder; edit files there; open again to change hidden or \
                     keep_cursor. studio puts you in another open Studio instead, such as a baseplate. close closes a \
-                    lane's Studio; the place's own stays open. Playtests leave the user's cursor alone while its \
-                    Studio is hidden; keep_cursor true does so in a shown one too, so mouse lock never grabs the \
-                    user's mouse.",
+                    lane's Studio, ending its playtest first; the place's own stays open. Playtests leave the user's \
+                    cursor alone while its Studio is hidden; keep_cursor true does so in a shown one too, so mouse \
+                    lock never grabs the user's mouse.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["open", "close"]},
                     "place": {"type": "string", "description": "For open: one of the game's places"},
@@ -195,8 +195,9 @@ fn all() -> Vec<(Offered, Value)> {
                     directory. load: file's instances under parent. ops: several of these, each {action, ...}, in \
                     order, all or nothing; a save among them runs on its own, between the ops around it. Where \
                     Hangar syncs the place with two-way sync on, changes to synced instances are written to their \
-                    files. Siblings sharing a name are Door[1], Door[2] in Studio's order; a change refuses a name \
-                    siblings share without one.",
+                    files; under Rojo or Argon they stay in Studio until the next sync of their file. Siblings \
+                    sharing a name are Door[1], Door[2] in Studio's order; a change refuses a name siblings share \
+                    without one. In a path, a / or \\ in a name is escaped with \\, as in StarterGui/Hud/HP\\/MP.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["set", "create", "delete", "clone", "move", "save", "load"]},
                     "path": {"type": "string"},
@@ -206,7 +207,8 @@ fn all() -> Vec<(Offered, Value)> {
                     "name": {"type": "string"},
                     "properties": {"type": "object", "description": "{\"Anchored\": true, \"Color\": \"#FF8800\", \
                         \"Size\": [4, 1, 2], \"Position\": [0.5, 0, 0.5, -20], \"Material\": \"Neon\"}: a UDim2 is \
-                        [xScale, xOffset, yScale, yOffset], a ref is a path; inspect shows each type's form"},
+                        [xScale, xOffset, yScale, yOffset], a ref is a path, Faces and Axes are lists of names \
+                        ([\"Top\", \"Front\"]); inspect shows each type's form"},
                     "attributes": {"type": "object"},
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "source": {"type": "string"},
@@ -226,8 +228,8 @@ fn all() -> Vec<(Offered, Value)> {
                     replace: old with new (old must match once, or pass all). lines: replace lines start to end with \
                     text. insert: text before line (one past the last appends). delete: lines start to end. \
                     find_replace: find in every script (under, class, match as search) and put replace there, \
-                    %1 a pattern's capture; preview lists the changes first. A script Hangar syncs is changed in its \
-                    file; under Rojo or Argon, in Studio only, where their next sync can undo it. read gives the \
+                    %1 a pattern's capture; preview lists the changes first. A script synced from a Luau file \
+                    (by Hangar, Rojo or Argon) is changed in that file; any other in Studio. read gives the \
                     script's version; an edit given that version is refused if the script changed since.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false,
                     "properties": {
@@ -295,7 +297,8 @@ fn all() -> Vec<(Offered, Value)> {
                 "name": "playtest",
                 "description": "run: start a playtest, wait until its players have joined and spawned (45 s at \
                     most), wait seconds more, run code in its server and client_code in each client, stop it, and \
-                    return what each returned and printed and the playtest's Output. start waits for its players \
+                    return what each returned and printed and the playtest's Output, its first warnings and errors \
+                    too when more came than fit. start waits for its players \
                     too, and leaves it running until stop; tools then take context server or client. \
                     players 0 runs the server only; 1 is solo; 2 to 8 start a server and that many clients. args: \
                     what game scripts read with StudioTestService:GetTestArgs(); value: what the playtest returns as \
@@ -439,10 +442,14 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "studio_output",
                 "description": "Studio's Output (Edit, playtest server and clients) since your last read, oldest \
-                    first.",
+                    first; once a playtest prints, each run of lines starts with [edit], [server] or [client]. \
+                    Warnings and errors are kept longer than other lines, so level error finds the first ones \
+                    even after a game printed a lot.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "all": {"type": "boolean", "description": "Everything kept, not just new lines"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Default 200, the newest"}}},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Default 200, the newest"},
+                    "level": {"type": "string", "enum": ["output", "info", "warning", "error"], "description": "Only \
+                        lines at least this severe; default output, every line"}}},
             }),
         ),
         (
@@ -709,6 +716,8 @@ struct OutputArgs {
     all: bool,
     #[serde(default)]
     limit: Option<u32>,
+    #[serde(default)]
+    level: Option<Level>,
 }
 
 #[derive(Deserialize)]
@@ -820,8 +829,8 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         "profile" => studio::profile(session, parse(args)?, value),
         "breakpoint" => studio::breakpoint(session, value),
         "studio_output" => {
-            let OutputArgs { all, limit } = parse(args)?;
-            studio::read_output(session, all, limit)
+            let OutputArgs { all, limit, level } = parse(args)?;
+            studio::read_output(session, all, limit, level)
         }
         "sync" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or_default();

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use hangar_control::{Render, Rendered, RunLuau};
+use hangar_control::{LuauContext, ReadOutput, Render, Rendered, RunLuau};
 pub use hangar_core::discover::project_file;
 pub use hangar_core::{Divergence, DivergenceKind, Keep, StudioWrite};
 use hangar_core::{OpenStudio, Selected, StudioSync, SyncState, SyncStatus};
@@ -34,6 +34,11 @@ const LOG_SHOWN: usize = 4;
 /// Output lines kept per target, and characters kept per line.
 const OUTPUT_CAP: usize = 2000;
 const OUTPUT_TEXT: usize = 2000;
+/// Warnings and errors kept per target once newer lines push them out of the OUTPUT_CAP.
+const PROBLEMS_CAP: usize = 500;
+/// Output lines one read answers by default, and at most.
+const OUTPUT_READ: u32 = 200;
+const OUTPUT_READ_MAX: u32 = 500;
 /// A bridge polls every few seconds; one silent this long has unloaded with its Studio.
 pub const BRIDGE_TTL: Duration = Duration::from_secs(15);
 /// How long a bridge's poll waits for a command or a sync before the bridge reports again.
@@ -196,6 +201,18 @@ pub struct OutputLine {
     pub level: Level,
     pub context: Context,
     pub text: String,
+}
+
+impl OutputLine {
+    /// The line as the control API carries it.
+    pub fn into_control(self) -> hangar_control::OutputLine {
+        let context = match self.context {
+            Context::Edit => LuauContext::Edit,
+            Context::Server => LuauContext::Server,
+            Context::Client => LuauContext::Client,
+        };
+        hangar_control::OutputLine { seq: self.seq, level: self.level, context, text: self.text }
+    }
 }
 
 /// The newest Output lines a reader asked for, oldest first, and the `since` for its next read.
@@ -380,6 +397,8 @@ struct Target {
     logs: VecDeque<LogLine>,
     log_seq: u64,
     output: VecDeque<OutputLine>,
+    /// Warnings and errors pushed out of `output`, all older than what it holds.
+    problems: VecDeque<OutputLine>,
 }
 
 impl Target {
@@ -398,6 +417,7 @@ impl Target {
             logs: VecDeque::new(),
             log_seq: 0,
             output: VecDeque::new(),
+            problems: VecDeque::new(),
         }
     }
 
@@ -1595,7 +1615,7 @@ impl Server {
             return Ok(None);
         }
         let failed = |e: String| format!("Could not keep a copy of Studio's scripts first, so nothing changed: {e}");
-        let roots: Vec<Vec<&str>> = scripts.iter().map(|d| d.instance.split('/').collect()).collect();
+        let roots: Vec<Vec<String>> = scripts.iter().map(|d| hangar_core::path_names(&d.instance)).collect();
         let upload = self.run_for_upload(bridge, "capture", json!({ "roots": roots })).map_err(failed)?;
         let data = upload.get("data").and_then(Value::as_str).unwrap_or_default();
         if data.is_empty() {
@@ -1901,16 +1921,24 @@ impl Server {
         stopped.then_some(()).ok_or_else(|| format!("The playtest in {id}'s Studio did not stop"))
     }
 
-    /// The target's Studio Output, oldest first: the newest `count` lines after `since` that are at
-    /// least as severe as `level`, and `next`, the `since` for the next read.
-    pub fn output(&self, id: &TargetId, since: u64, level: Level, count: usize) -> Result<OutputPage, String> {
+    /// The target's Studio Output for `read`, oldest first: of the lines after its `after` at least
+    /// as severe as its `level`, the newest `limit` (the oldest with `oldest`), and `next`, the
+    /// `after` for the next read. Warnings and errors outlast other lines (PROBLEMS_CAP), so a
+    /// game that prints a lot never pushes out its first errors.
+    pub fn output(&self, id: &TargetId, read: &ReadOutput) -> Result<OutputPage, String> {
+        let since = read.after.unwrap_or(0);
+        let level = read.level.unwrap_or(Level::Output);
+        let count = read.limit.unwrap_or(OUTPUT_READ).clamp(1, OUTPUT_READ_MAX) as usize;
         let state = self.lock();
         let target = state.targets.get(id).ok_or_else(|| missing(id))?;
-        let lines: Vec<&OutputLine> =
-            target.output.iter().filter(|line| line.seq > since && line.level >= level).collect();
+        let all = target.problems.iter().chain(&target.output);
+        let lines: Vec<&OutputLine> = all.filter(|line| line.seq > since && line.level >= level).collect();
         let next = target.output.back().map_or(since, |line| line.seq.max(since));
-        let lines = lines[lines.len().saturating_sub(count)..].iter().map(|line| (*line).clone()).collect();
-        Ok(OutputPage { lines, next })
+        let kept = match read.oldest {
+            true => &lines[..count.min(lines.len())],
+            false => &lines[lines.len().saturating_sub(count)..],
+        };
+        Ok(OutputPage { lines: kept.iter().map(|line| (*line).clone()).collect(), next })
     }
 
     // ------------------------------------------------------------- Studio places
@@ -2087,7 +2115,7 @@ impl Server {
             args = json!({ "captures": taken["captures"], "width": call.width });
         }
         let upload = self.run_for_upload(edit, "render", args)?;
-        let last = instance.and_then(|i| i.rsplit('/').find(|n| !n.is_empty()));
+        let last = instance.and_then(|i| hangar_core::path_parts(i).pop());
         let last = last.or(call.player.as_deref()).unwrap_or("view");
         let name: String =
             last.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(40).collect();
@@ -2403,7 +2431,13 @@ impl Server {
                     text,
                 };
                 if target.output.len() == OUTPUT_CAP {
-                    target.output.pop_front();
+                    let old = target.output.pop_front();
+                    if let Some(old) = old.filter(|old| old.level >= Level::Warning) {
+                        if target.problems.len() == PROBLEMS_CAP {
+                            target.problems.pop_front();
+                        }
+                        target.problems.push_back(old);
+                    }
                 }
                 target.output.push_back(line.clone());
                 added.push(line);

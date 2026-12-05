@@ -1462,9 +1462,57 @@ pub fn ago(at: SystemTime, now: SystemTime) -> String {
     }
 }
 
+/// An instance's name as the Studio tools write it in a path: "/" and "\" escaped by "\", so the
+/// path "StarterGui/Hud/HP\/MP" names "HP/MP" inside Hud.
+pub fn path_name(name: &str) -> String {
+    name.replace('\\', "\\\\").replace('/', "\\/")
+}
+
+/// The parts of an instance path as the Studio tools write it, split at each "/" no "\" escapes,
+/// escapes kept: what to compare, or join again with "/". Empty parts are left out.
+pub fn path_parts(path: &str) -> Vec<&str> {
+    let (mut parts, mut start, mut escaped) = (Vec::new(), 0, false);
+    for (at, c) in path.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '/' => {
+                parts.push(&path[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&path[start..]);
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+/// The instance names an instance path holds (see `path_parts`), escapes undone.
+pub fn path_names(path: &str) -> Vec<String> {
+    let unescape = |part: &str| {
+        let mut name = String::with_capacity(part.len());
+        let mut chars = part.chars();
+        while let Some(c) = chars.next() {
+            name.push(if c == '\\' { chars.next().unwrap_or(c) } else { c });
+        }
+        name
+    };
+    path_parts(path).into_iter().map(unescape).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_paths_round_trip_names_with_slashes() {
+        let names = ["StarterGui", "HP/MP", "a\\b", "1/2\\"];
+        let path = names.map(path_name).join("/");
+        assert_eq!(path, "StarterGui/HP\\/MP/a\\\\b/1\\/2\\\\");
+        assert_eq!(path_parts(&path), ["StarterGui", "HP\\/MP", "a\\\\b", "1\\/2\\\\"]);
+        assert_eq!(path_names(&path), names);
+    }
 
     #[test]
     fn live_presets_leave_test_rules_alone() {

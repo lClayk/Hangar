@@ -579,7 +579,7 @@ fn selection(id: ElementId, folder: &Path, selected: &[hangar_core::Selected]) -
         _ => 0,
     };
     let items = selected.iter().enumerate().map(|(i, s)| {
-        let name = s.instance.rsplit('/').next().unwrap_or(&s.instance).to_string();
+        let name = hangar_core::path_names(&s.instance).pop().unwrap_or_else(|| s.instance.clone());
         match s.file.clone() {
             Some(file) => {
                 let path: PathBuf = folder.join(&file);
