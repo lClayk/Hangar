@@ -116,6 +116,21 @@ fn output_and_playtests_reach_the_target_of_their_studio() {
     server.report_bridge(1, old, None);
     let status = server.status(&lane).unwrap();
     assert_eq!((status.playtest, status.bridge), (Some(Playtest::Multiplayer(3)), Some(3)));
+
+    // One the user started in Studio shows through its server, with the players it has now, and its
+    // server goes as soon as its Edit Studio says it is over.
+    let studio = |playtest: Option<&str>| Poll {
+        status: Reported { bridge: Some(20), playtest: playtest.map(str::to_string), ..Reported::default() },
+        ..poll(0, Some(FILE), Context::Edit)
+    };
+    server.report_bridge(1, studio(Some("studio")), None);
+    assert_eq!(server.status(&lane).unwrap().playtest, None, "not before its server reports");
+    let status = Reported { bridge: Some(20), players: Some(2), ..Reported::default() };
+    server.report_bridge(2, Poll { status, ..poll(0, Some(FILE), Context::Server) }, None);
+    assert_eq!(server.status(&lane).unwrap().playtest, Some(Playtest::Multiplayer(2)));
+    server.report_bridge(1, studio(None), None);
+    assert_eq!(server.status(&lane).unwrap().playtest, None);
+    assert!(server.server_bridge(&lane).is_err(), "its server is gone");
 }
 
 #[test]
@@ -236,6 +251,25 @@ fn the_barrier_waits_for_every_studio_and_names_why_one_cannot_sync() {
     let error = server.sync_barrier(&lane, Duration::from_secs(5)).unwrap_err();
     assert!(error.contains("runs Hangar bridge 3"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_tool_that_only_reads_runs_while_sync_is_stuck_and_says_so() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    server.report_bridge(1, writer(None, TOOLS_BRIDGE), None);
+    let failed = Poll { sync_error: Some("Hydrate failed: boom".into()), ..writer(None, TOOLS_BRIDGE) };
+    server.report_bridge(1, failed, None);
+    let refused = server.studio(&lane, "set", json!({ "path": "Workspace" }), Context::Edit).unwrap_err();
+    assert!(refused.contains("Hydrate failed: boom"), "{refused}");
+
+    let reading = {
+        let (server, lane) = (Arc::clone(&server), lane.clone());
+        std::thread::spawn(move || server.studio(&lane, "tree", json!({}), Context::Edit))
+    };
+    let command = server.link.poll(1, None, Duration::from_secs(5)).unwrap();
+    server.link.poll(1, Some((command.id, Ok(json!({ "roots": [] })))), Duration::ZERO);
+    let (result, _) = reading.join().unwrap().unwrap();
+    assert!(result["unsynced"].as_str().is_some_and(|note| note.contains("Hydrate failed: boom")), "{result}");
 }
 
 /// The lane's Main script id, from its tree.
@@ -679,6 +713,11 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
     for (tool, args) in [("insert", json!({ "asset": 1 })), ("batch", json!({ "ops": [{ "action": "insert" }] }))] {
         let refused = server.studio(&lane, tool, args, Context::Edit).unwrap_err();
         assert!(refused.starts_with("This Studio tool needs Hangar bridge 18; this Studio runs 8."), "{refused}");
+    }
+    // An older bridge would leave out a batch's loads, or a search's tag.
+    for (tool, args) in [("batch", json!({ "ops": [{ "action": "load" }] })), ("search", json!({ "tag": "Lava" }))] {
+        let refused = server.studio(&lane, tool, args, Context::Edit).unwrap_err();
+        assert!(refused.starts_with("This Studio tool needs Hangar bridge 20; this Studio runs 8."), "{refused}");
     }
     server.sync_answer(1); // owned
     let write = |path: &'static str| {

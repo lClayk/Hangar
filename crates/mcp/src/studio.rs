@@ -31,8 +31,9 @@ const OUTPUT_SETTLE: Duration = Duration::from_millis(700);
 
 thread_local! {
     /// Why a Studio call on this thread could not confirm Studio had the latest file edits (Rojo or
-    /// Argon syncs the place). Each tool call runs on a thread of its own; `tools::run` adds the note
-    /// to that tool's reply once.
+    /// Argon syncs the place, or a tool that only reads ran while Hangar sync could not finish).
+    /// Each tool call runs on a thread of its own; `tools::run` adds the note to that tool's reply
+    /// once.
     static UNVERIFIED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -44,8 +45,9 @@ pub fn take_unverified() -> Option<String> {
 /// Runs a Studio tool. A missing Studio, outside the app, gets how to connect one.
 pub fn call(session: &Session, tool: StudioTool, args: Value, context: LuauContext) -> Result<StudioReply, String> {
     let reply = session.call(&StudioCall { tool, args, context }).map_err(|error| hint(session, error))?;
-    if reply.unverified.is_some() {
-        UNVERIFIED.set(reply.unverified.clone());
+    let unsynced = reply.result.get("unsynced").and_then(Value::as_str).map(str::to_string);
+    if let Some(note) = reply.unverified.clone().or(unsynced) {
+        UNVERIFIED.set(Some(note));
     }
     Ok(reply)
 }
@@ -119,6 +121,8 @@ fn syncs(session: &Session) -> bool {
 pub fn luau(session: &Session, result: LuauResult) -> Result<String, String> {
     let mut out = match (&result.ok, &result.value) {
         (true, Value::Null) => "Returned nothing.".to_string(),
+        // Text of several lines reads as it is, not as one escaped JSON string.
+        (true, Value::String(text)) if text.contains('\n') => format!("Returned:\n{text}"),
         (true, value) => format!("Returned {value}"),
         (false, Value::String(error)) => error.clone(),
         (false, value) => value.to_string(),
@@ -187,13 +191,23 @@ fn frame(text: &str) -> String {
 /// Studio's Output since the session last read it (or all Hangar keeps, with `all`), at most
 /// `limit` lines, the newest.
 pub fn read_output(session: &Session, all: bool, limit: Option<u32>) -> Result<String, String> {
-    let limit = limit.unwrap_or(OUTPUT_LINES);
     let after = if all { None } else { Some(session.output_seen()) };
-    let lines = session.call(&ReadOutput { after, limit: Some(limit) })?.lines;
+    let (lines, cut) = newest(session, after, limit.unwrap_or(OUTPUT_LINES))?;
     if let Some(last) = lines.last() {
         session.saw_output(last.seq);
     }
-    Ok(output(&lines, lines.len() as u32 >= limit))
+    Ok(output(&lines, cut))
+}
+
+/// The newest `limit` Output lines after `after`, and whether older ones were left out: one more is
+/// asked for, to tell.
+fn newest(session: &Session, after: Option<u64>, limit: u32) -> Result<(Vec<OutputLine>, bool), String> {
+    let mut lines = session.call(&ReadOutput { after, limit: Some(limit + 1) })?.lines;
+    let cut = lines.len() > limit as usize;
+    if cut {
+        lines = lines.split_off(lines.len() - limit as usize);
+    }
+    Ok((lines, cut))
 }
 
 /// The `playtest` tool's actions.
@@ -257,7 +271,7 @@ pub fn playtest(session: &Session, args: PlaytestArgs) -> Result<String, String>
                 call(session, StudioTool::Test, json!({ "args": test_args }), LuauContext::Edit)?;
             }
             let players = args.players.unwrap_or(1);
-            let (_, note) = start(session, players)?;
+            let (_, note) = start(session, players).inspect_err(|_| forget_args(session, &args))?;
             let running = match players {
                 0 => "Playtest running, the server only. It takes context server.".to_string(),
                 1 => "Playtest running, solo. Its server takes context server, its client context client.".into(),
@@ -279,7 +293,7 @@ pub fn playtest(session: &Session, args: PlaytestArgs) -> Result<String, String>
         }
         PlaytestAction::Status => match call(session, StudioTool::Players, json!({}), LuauContext::Server) {
             Ok(reply) => Ok(format!("Playtest running. {}", players_line(&reply.result["players"]))),
-            Err(error) if error.starts_with("No playtest is running") => Ok("No playtest is running.".into()),
+            Err(error) if ended(&error) => Ok("No playtest is running.".into()),
             Err(error) => Err(error),
         },
         PlaytestAction::Add => {
@@ -292,6 +306,18 @@ pub fn playtest(session: &Session, args: PlaytestArgs) -> Result<String, String>
             Ok(format!("{}'s client leaves the playtest.", text(&reply.result["leaving"])))
         }
         PlaytestAction::Simulate => simulate(session, &args),
+    }
+}
+
+/// Whether a playtest call failed because no playtest runs (any more).
+fn ended(error: &str) -> bool {
+    error.starts_with("No playtest is running")
+}
+
+/// Drop the test args set for a playtest that did not start, so the next one does not take them.
+fn forget_args(session: &Session, args: &PlaytestArgs) {
+    if args.args.is_some() {
+        let _ = call(session, StudioTool::Test, json!({ "args": {} }), LuauContext::Edit);
     }
 }
 
@@ -399,6 +425,7 @@ fn ran(out: &mut String, who: &str, ran: Result<LuauResult, String>) {
         Ok(result) => {
             match (result.ok, &result.value) {
                 (true, Value::Null) => _ = write!(out, "\n{who} returned nothing."),
+                (true, Value::String(text)) if text.contains('\n') => _ = write!(out, "\n{who} returned:\n{text}"),
                 (true, value) => _ = write!(out, "\n{who} returned {value}"),
                 (false, value) => {
                     let _ = write!(out, "\n{who} failed: {}", value.as_str().map_or(value.to_string(), str::to_string));
@@ -451,9 +478,20 @@ fn wait_for_players(session: &Session, players: u8) -> (Vec<String>, String) {
     }
 }
 
+/// How a playtest run ended.
+enum Ended {
+    /// Hangar stopped it.
+    Stopped,
+    /// The game ended it (StudioTestService:EndTest), as a test runner does.
+    Itself,
+    /// Stopping it failed, with why.
+    Failed(String),
+}
+
 /// Start a playtest, wait until its players have joined and spawned, then `seconds` more, run
 /// `code` in its server and `client_code` in each client, stop it whatever happened, and answer
-/// with each result and what the playtest printed.
+/// with each result, what the playtest returned and what it printed. A game that ends the playtest
+/// itself skips what is left, and its result is answered.
 fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String> {
     let players = args.players.unwrap_or(1);
     let seconds = args.seconds.unwrap_or(0).min(MAX_RUN_SECONDS);
@@ -462,14 +500,19 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
     }
     let before = session.call(&ReadOutput { after: None, limit: Some(1) })?.lines;
     let mark = before.last().map_or(0, |line| line.seq).max(session.output_seen());
-    let (names, loaded) = start(session, players)?;
+    let (names, loaded) = start(session, players).inspect_err(|_| {
+        // One that got going after all ends too.
+        let _ = session.call(&Playtest::Stop);
+        forget_args(session, args);
+    })?;
     std::thread::sleep(Duration::from_secs(seconds));
-    let server = args
-        .code
-        .clone()
-        .map(|code| session.call(&RunLuau { code, context: LuauContext::Server, player: None, game: false }));
+    let over = || call(session, StudioTool::Players, json!({}), LuauContext::Server).is_err_and(|e| ended(&e));
+    let mut itself = over();
+    let server = args.code.clone().filter(|_| !itself);
+    let server =
+        server.map(|code| session.call(&RunLuau { code, context: LuauContext::Server, player: None, game: false }));
     let mut clients = Vec::new();
-    if let Some(code) = &args.client_code {
+    if let Some(code) = args.client_code.as_ref().filter(|_| !itself) {
         let targets: Vec<Option<String>> =
             if names.is_empty() { vec![None] } else { names.iter().cloned().map(Some).collect() };
         for player in targets {
@@ -479,20 +522,28 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
             clients.push((who, session.call(&call)));
         }
     }
-    let ended = args
-        .value
-        .as_ref()
-        .map(|value| call(session, StudioTool::Test, json!({ "value": value }), LuauContext::Server));
+    // The end value is the playtest's only when Hangar ends it.
+    let value = args.value.as_ref().filter(|_| !itself);
+    let value = value.map(|value| call(session, StudioTool::Test, json!({ "value": value }), LuauContext::Server));
     std::thread::sleep(OUTPUT_SETTLE);
-    let stopped = session.call(&Playtest::Stop);
+    itself = itself || over();
+    let end = match itself {
+        true => Ended::Itself,
+        false => match session.call(&Playtest::Stop) {
+            Ok(_) => Ended::Stopped,
+            Err(error) if ended(&error) => Ended::Itself,
+            Err(error) => Ended::Failed(error),
+        },
+    };
     let who = match players {
         0 => "the server only".to_string(),
         1 => "solo".into(),
         players => format!("with {players} players"),
     };
-    let mut out = match &stopped {
-        Ok(_) => format!("Played {who}, then stopped. {loaded}"),
-        Err(error) => format!("Played {who}, but it did not stop: {error}. {loaded}"),
+    let mut out = match &end {
+        Ended::Stopped => format!("Played {who}, then stopped. {loaded}"),
+        Ended::Itself => format!("Played {who}; the game ended the playtest itself. {loaded}"),
+        Ended::Failed(error) => format!("Played {who}, but it did not stop: {error}. {loaded}"),
     };
     if seconds > 0 {
         let _ = write!(out, " Ran {seconds} s more before the code.");
@@ -503,19 +554,20 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
     for (who, result) in clients {
         ran(&mut out, &who, result);
     }
-    match ended {
-        Some(Err(error)) => _ = write!(out, "\nThe end value was not set: {error}"),
-        Some(Ok(_)) if stopped.is_ok() => returned(session, &mut out),
-        _ => {}
+    if let Some(Err(error)) = value {
+        let _ = write!(out, "\nThe end value was not set: {error}");
     }
-    let lines = session.call(&ReadOutput { after: Some(mark), limit: Some(OUTPUT_LINES) })?.lines;
+    if !matches!(end, Ended::Failed(_)) {
+        returned(session, &mut out);
+    }
+    let (lines, cut) = newest(session, Some(mark), OUTPUT_LINES)?;
     if let Some(last) = lines.last() {
         session.saw_output(last.seq);
     }
     match lines.is_empty() {
         true => out.push_str("\nNo output."),
         false => {
-            let _ = write!(out, "\nOutput:\n{}", output(&lines, lines.len() as u32 >= OUTPUT_LINES));
+            let _ = write!(out, "\nOutput:\n{}", output(&lines, cut));
         }
     }
     Ok(out)
@@ -766,15 +818,23 @@ fn script_lines(scripts: &[Value]) -> String {
 
 pub fn tree(cwd: &Path, result: &Value) -> String {
     fn node(out: &mut String, cwd: &Path, item: &Value, depth: usize, parent: Option<&str>, cut: &mut bool) {
-        let name = text(&item["name"]);
+        let base = text(&item["name"]);
+        // Where siblings of other classes share its name, the index a path takes (bridge 20).
+        let name = match item["nth"].as_u64() {
+            Some(nth) => format!("{base}[{nth}]"),
+            None => base.to_string(),
+        };
         let mut entry = Value::Object(item.as_object().cloned().unwrap_or_default());
         // A file shows where it starts, not on everything inside it.
         if item["file"].as_str().is_some_and(|file| Some(file) == parent) {
             entry["file"] = Value::Null;
         }
-        let _ = write!(out, "{}{}", "  ".repeat(depth), line(cwd, name, &entry));
+        let _ = write!(out, "{}{}", "  ".repeat(depth), line(cwd, &name, &entry));
         if let Some(count) = item["count"].as_u64() {
             let _ = write!(out, "  x{count}");
+            if let Some(named) = item["named"].as_u64() {
+                let _ = write!(out, " ({base}[1] to {base}[{named}])");
+            }
         }
         if let Some(more) = item["more"].as_u64() {
             *cut = true;
@@ -925,30 +985,89 @@ struct Op {
     action: InstanceAction,
 }
 
-/// A change to instances in Studio, or several (`ops`) in one undo step.
+/// A change to instances in Studio, or several (`ops`) in one undo step. A save in ops runs on its
+/// own, in its turn, between the undo steps of the ops around it.
 pub fn instance(session: &Session, mut args: Value) -> Result<String, String> {
     // Beside ops, a top-level action means nothing; agents send "set" or "ops" there.
     if let Some(args) = args.as_object_mut().filter(|args| args.contains_key("ops")) {
         args.remove("action");
     }
     let InstanceArgs { action, ops, context } = serde_json::from_value(args.clone()).map_err(invalid)?;
-    match action {
-        Some(InstanceAction::Save) if ops.is_none() => return save_model(session, args, context),
-        Some(InstanceAction::Load) if ops.is_none() => return load_model(session, args, context),
-        _ => {}
+    match (action, ops) {
+        (Some(InstanceAction::Save), None) => save_model(session, args, context),
+        (Some(InstanceAction::Load), None) => load_model(session, args, context),
+        (_, Some(ops)) if ops.is_empty() => Err("ops is empty".into()),
+        (_, Some(ops)) if ops.iter().any(|op| matches!(op.action, InstanceAction::Save)) => {
+            in_turn(session, &args, &ops, context)
+        }
+        (_, Some(ops)) => {
+            let actions = ops.iter().map(|op| op.action).collect();
+            change_with(session, StudioTool::Batch, actions, loaded_ops(session, args)?, context)
+        }
+        (Some(action), None) => change_with(session, action.tool(), vec![action], args, context),
+        (None, None) => Err("instance needs action, or ops".into()),
     }
-    if ops
-        .as_ref()
-        .is_some_and(|ops| ops.iter().any(|op| matches!(op.action, InstanceAction::Save | InstanceAction::Load)))
-    {
-        return Err("save and load run on their own, not in ops".into());
+}
+
+/// `ops` with a save among them: each save on its own, and each run of other ops between them as
+/// one batch, in order. Stops at the first that fails, saying what was done before it.
+fn in_turn(session: &Session, args: &Value, ops: &[Op], context: LuauContext) -> Result<String, String> {
+    let raw = args["ops"].as_array().cloned().unwrap_or_default();
+    let mut done: Vec<String> = Vec::new();
+    let mut start = 0;
+    while start < ops.len() {
+        let saving = matches!(ops[start].action, InstanceAction::Save);
+        let next_save = ops[start + 1..].iter().position(|op| matches!(op.action, InstanceAction::Save));
+        let end = if saving { start + 1 } else { next_save.map_or(ops.len(), |at| start + 1 + at) };
+        let step = match saving {
+            true => save_model(session, raw[start].clone(), context),
+            false => {
+                let actions = ops[start..end].iter().map(|op| op.action).collect();
+                loaded_ops(session, json!({ "ops": raw[start..end] }))
+                    .and_then(|batch| change_with(session, StudioTool::Batch, actions, batch, context))
+            }
+        };
+        match step {
+            Ok(text) => done.push(text),
+            Err(error) if done.is_empty() => return Err(error),
+            Err(error) => return Err(format!("{}\nThen op {} failed: {error}", done.join("\n"), start + 1)),
+        }
+        start = end;
     }
-    let (tool, actions) = match (action, ops) {
-        (_, Some(ops)) if ops.is_empty() => return Err("ops is empty".into()),
-        (_, Some(ops)) => (StudioTool::Batch, ops.iter().map(|op| op.action).collect()),
-        (Some(action), None) => (action.tool(), vec![action]),
-        (None, None) => return Err("instance needs action, or ops".into()),
-    };
+    Ok(done.join("\n"))
+}
+
+/// A batch's ops with each load's model file read into its `data`, as the bridge takes it.
+fn loaded_ops(session: &Session, mut args: Value) -> Result<Value, String> {
+    let mut total = 0;
+    for op in args["ops"].as_array_mut().into_iter().flatten() {
+        if op["action"] == "load" {
+            let (data, size) = model_data(session, op)?;
+            total += size;
+            op["data"] = json!(data);
+            if let Some(op) = op.as_object_mut() {
+                op.remove("file");
+            }
+        }
+    }
+    if total > hangar_control::MAX_MODEL {
+        return Err(format!(
+            "The model files come to {} MB; one call loads up to {} MB. Load them over several calls.",
+            total.div_ceil(1024 * 1024),
+            hangar_control::MAX_MODEL / (1024 * 1024)
+        ));
+    }
+    Ok(args)
+}
+
+/// Run a change (`tool`, the `actions` it holds) and say what it did and wrote.
+fn change_with(
+    session: &Session,
+    tool: StudioTool,
+    actions: Vec<InstanceAction>,
+    mut args: Value,
+    context: LuauContext,
+) -> Result<String, String> {
     unset_nulls(&mut args);
     let reply = call(session, tool, args, context)?;
     let results = match tool {
@@ -959,7 +1078,7 @@ pub fn instance(session: &Session, mut args: Value) -> Result<String, String> {
     let changes: Vec<String> =
         actions.iter().zip(&results).map(|(action, result)| change(cwd, *action, result)).collect();
     let mut out = changes.join("\n");
-    if context == LuauContext::Server {
+    if context != LuauContext::Edit {
         out.push_str("\nIn the running playtest only; it ends with the playtest.");
     } else {
         // A change to one instance that has no file lives only in Studio.
@@ -970,18 +1089,20 @@ pub fn instance(session: &Session, mut args: Value) -> Result<String, String> {
     Ok(out)
 }
 
-/// Attributes set to null, which removes them, travel as `unset` (their names): a Luau table drops
-/// JSON nulls.
+/// Attributes set to null, which removes them, travel as `unset` (their names), and properties set
+/// to null (a PrimaryPart cleared) as `clear` (bridge 20): a Luau table drops JSON nulls.
 fn unset_nulls(args: &mut Value) {
     if let Some(ops) = args.get_mut("ops").and_then(Value::as_array_mut) {
         ops.iter_mut().for_each(unset_nulls);
     }
-    let Some(attributes) = args.get_mut("attributes").and_then(Value::as_object_mut) else { return };
-    let removed: Vec<String> =
-        attributes.iter().filter(|(_, value)| value.is_null()).map(|(name, _)| name.clone()).collect();
-    if !removed.is_empty() {
-        attributes.retain(|_, value| !value.is_null());
-        args["unset"] = json!(removed);
+    for (values, names) in [("attributes", "unset"), ("properties", "clear")] {
+        let Some(map) = args.get_mut(values).and_then(Value::as_object_mut) else { continue };
+        let nulls: Vec<String> =
+            map.iter().filter(|(_, value)| value.is_null()).map(|(name, _)| name.clone()).collect();
+        if !nulls.is_empty() {
+            map.retain(|_, value| !value.is_null());
+            args[names] = json!(nulls);
+        }
     }
 }
 
@@ -1011,7 +1132,16 @@ fn change(cwd: &Path, action: InstanceAction, result: &Value) -> String {
             let them = if removed.len() == 1 { "it" } else { "them" };
             format!("Removed {}. Undo in Studio brings {them} back.", removed.join(", "))
         }
-        InstanceAction::Save | InstanceAction::Load => String::new(),
+        InstanceAction::Load => {
+            let loaded: Vec<String> = result["loaded"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| line(cwd, text(&item["path"]), item))
+                .collect();
+            format!("Loaded {}", loaded.join(", "))
+        }
+        InstanceAction::Save => String::new(),
     }
 }
 
@@ -1049,11 +1179,13 @@ fn save_model(session: &Session, args: Value, context: LuauContext) -> Result<St
     Ok(format!("Saved {count} instances (with all they hold) to {}.", shown(session.cwd(), &path.to_string_lossy())))
 }
 
-/// Put a model file's instances under `parent`, one undo step; synced ones are written to files.
-fn load_model(session: &Session, args: Value, context: LuauContext) -> Result<String, String> {
+/// The model file a load names (`file`), as the bridge takes it: binary, base64. Answers its size too.
+fn model_data(session: &Session, args: &Value) -> Result<(String, usize), String> {
     use base64::Engine as _;
-    let (path, xml) = model_file(session, &args)?;
-    let parent = args["parent"].as_str().ok_or("load needs parent")?;
+    let (path, xml) = model_file(session, args)?;
+    if !args["parent"].is_string() {
+        return Err("load needs parent".into());
+    }
     let bytes = std::fs::read(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     let model = if xml { to_binary(&bytes)? } else { bytes };
     if model.len() > hangar_control::MAX_MODEL {
@@ -1064,11 +1196,14 @@ fn load_model(session: &Session, args: Value, context: LuauContext) -> Result<St
             hangar_control::MAX_MODEL / (1024 * 1024)
         ));
     }
-    let data = base64::engine::general_purpose::STANDARD.encode(model);
-    let reply = call(session, StudioTool::Load, json!({ "parent": parent, "data": data }), context)?;
-    let loaded = reply.result["loaded"].as_array().cloned().unwrap_or_default();
-    let lines: Vec<String> = loaded.iter().map(|item| line(session.cwd(), text(&item["path"]), item)).collect();
-    let mut out = format!("Loaded {}", lines.join(", "));
+    Ok((base64::engine::general_purpose::STANDARD.encode(&model), model.len()))
+}
+
+/// Put a model file's instances under `parent`, one undo step; synced ones are written to files.
+fn load_model(session: &Session, args: Value, context: LuauContext) -> Result<String, String> {
+    let (data, _) = model_data(session, &args)?;
+    let reply = call(session, StudioTool::Load, json!({ "parent": args["parent"], "data": data }), context)?;
+    let mut out = change(session.cwd(), InstanceAction::Load, &reply.result);
     if context == LuauContext::Edit {
         wrote(&mut out, reply.wrote.as_ref(), syncs(session));
     }
@@ -1332,6 +1467,8 @@ fn numbered(source: &str, from: Option<usize>, to: Option<usize>) -> String {
     }
     if lines.is_empty() {
         out.push_str("(empty)");
+    } else if from > lines.len() {
+        let _ = write!(out, "(The script has {} lines.)", lines.len());
     }
     out.trim_end().to_string()
 }
@@ -1472,10 +1609,13 @@ mod tests {
         let result = json!({"roots": [{"name": "ServerScriptService", "class": "ServerScriptService", "children": [
             {"name": "Main", "class": "Script", "file": "/game/src/Main", "children": [
                 {"name": "Util", "class": "ModuleScript", "file": "/game/src/Main"}]},
-            {"name": "Map", "class": "Model", "more": 12}]}]});
+            {"name": "Map", "class": "Model", "more": 12},
+            {"name": "Door", "class": "Model", "nth": 1}, {"name": "Door", "class": "Part", "nth": 2},
+            {"name": "Crate", "class": "Part", "count": 3, "named": 3}]}]});
         assert_eq!(
             tree(Path::new("/game"), &result),
-            "ServerScriptService\n  Main [Script]  src/Main\n    Util [ModuleScript]\n  Map [Model]  +12 more\n\
+            "ServerScriptService\n  Main [Script]  src/Main\n    Util [ModuleScript]\n  Map [Model]  +12 more\n  \
+             Door[1] [Model]\n  Door[2] [Part]\n  Crate [Part]  x3 (Crate[1] to Crate[3])\n\
              (Pass a deeper path, or a larger depth or limit, to see more.)"
         );
         let empty = json!({"roots": [{"name": "StarterGui", "class": "StarterGui", "file": "/game/src/gui"}]});
@@ -1496,11 +1636,13 @@ mod tests {
     #[test]
     fn attributes_set_to_null_travel_as_unset_in_ops_too() {
         let mut args = json!({"ops": [{"action": "set", "path": "A", "attributes": {"Gone": null, "Kept": 1}}],
-            "attributes": {"Kept": true}});
+            "attributes": {"Kept": true}, "properties": {"PrimaryPart": null, "Anchored": true}});
         unset_nulls(&mut args);
         assert_eq!(args["ops"][0]["attributes"], json!({"Kept": 1}));
         assert_eq!(args["ops"][0]["unset"], json!(["Gone"]));
         assert!(args.get("unset").is_none(), "nothing to remove at the top");
+        // A property set to null is cleared.
+        assert_eq!((&args["properties"], &args["clear"]), (&json!({"Anchored": true}), &json!(["PrimaryPart"])));
     }
 
     #[test]
@@ -1529,5 +1671,6 @@ mod tests {
         assert!(read.starts_with("  10  line 10\n"));
         assert!(read.ends_with(" 409  line 409\n... 41 more lines; pass from=410 to read on."));
         assert_eq!(numbered("a\nb", Some(2), Some(2)), "   2  b");
+        assert_eq!(numbered("a\nb", Some(5), None), "(The script has 2 lines.)");
     }
 }

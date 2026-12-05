@@ -65,7 +65,9 @@ pub fn luau_result(result: Result<Value, String>) -> LuauResult {
             let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(true);
             let wrote = reply.get("wrote").and_then(|wrote| serde_json::from_value::<StudioWrite>(wrote.clone()).ok());
             let value = reply.get("returnValue").cloned().unwrap_or(Value::Null);
-            LuauResult { ok, value, output, wrote, unverified: None }
+            // Why Studio may lack the latest file edits, when it ran anyway (see `Server::run_luau`).
+            let unverified = reply.get("unsynced").and_then(Value::as_str).map(str::to_string);
+            LuauResult { ok, value, output, wrote, unverified }
         }
         Err(error) => {
             LuauResult { ok: false, value: Value::String(error), output: Vec::new(), wrote: None, unverified: None }

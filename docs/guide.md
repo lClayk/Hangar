@@ -131,12 +131,12 @@ Hangar MCP gives agents Studio itself:
 | Tool | Does |
 | --- | --- |
 | `tree`, `search`, `inspect` | Look around. Synced instances name their file. Search matches source as exact text, any case, or a Lua pattern. `inspect game` shows the place's IDs and main settings. |
-| `instance` | Create, change, move and delete, in one undo step. Save instances to an .rbxm or .rbxmx file, or load one (up to 32 MB). A change refuses a name siblings share; `Door[2]` picks one. |
+| `instance` | Create, change, move and delete, in one undo step. Save instances to an .rbxm or .rbxmx file, or load one (up to 32 MB), several in one call. A change refuses a name siblings share; `Door[2]` picks one. |
 | `script` | Read and edit scripts: whole, by text, by lines (replace, insert, delete), or find and replace across every script. An edit can name the version it read, and is refused if the script changed since. |
-| `run_luau` | Run Luau in Edit mode, a playtest's server or one of its clients, with plugin permissions or among the game's own scripts (their required modules, as they are now). |
-| `playtest` | The server only, solo, or 2 to 8 clients. `run` and `start` wait for the players to load; `run` then runs code in the server and each client, and returns the results and Output. Also stop, status, add players, make a client leave, test args and an end value, and device and network simulation. |
+| `run_luau` | Run Luau in Edit mode, a playtest's server or one of its clients, with plugin permissions or among the game's own scripts (their required modules, as they are now). Code still running near a minute in is stopped, so it never holds Studio up. |
+| `playtest` | The server only, solo, or 2 to 8 clients. `run` and `start` wait for the players to load; `run` then runs code in the server and each client, and returns the results, what the playtest ended with and Output. Also stop, status, add players, make a client leave, test args and an end value, and device and network simulation. A playtest you start in Studio works with the tools too. |
 | `input` | Keys, typing, mouse clicks, moves and scrolls at positions in a client's render, and walking its character, all through Roblox's virtual input. |
-| `render` | An image of the viewport: in Edit mode a part, a model, a GUI or the camera; in a solo playtest, what its player sees. PNG or JPEG, and one image per simulated device. |
+| `render` | An image of the viewport: in Edit mode a part, a model, a folder of parts, a GUI or the camera; in a solo playtest, what its player sees. PNG or JPEG, and one image per simulated device. A Studio that stopped drawing is an error rather than an old frame. |
 | `profile` | The script profiler in a playtest's server or client, memory by tag, and Scene Analysis. |
 | `breakpoint` | Breakpoints and logpoints through Studio's debugger. A breakpoint pauses the playtest only when asked to. |
 | `asset` | Search the Creator Store, read an asset's details, see its thumbnail, look inside it, insert it, or generate a model from a prompt. |
@@ -144,7 +144,7 @@ Hangar MCP gives agents Studio itself:
 | `docs` | Roblox's engine reference for a class, datatype, enum, library, global or one member, fetched from Roblox's docs and kept a week in the data folder. |
 | `check` | Type check with luau-lsp. Listed only when luau-lsp runs in the agent's folder: installed on PATH, or named in the project's `rokit.toml`. |
 
-A change to a synced instance is written to its file. Every tool waits until Studio has the agent's latest edits.
+A change to a synced instance is written to its file. Every tool waits until Studio has the agent's latest edits; while sync cannot finish (a choice waits in the widget, a patch failed), changes are refused and the tools that only look still answer, with a note.
 
 `render` shows the Studio the agent works in: its lane's Studio, or in the game folder the place's own Studio, yours. In Edit mode it captures that Studio's viewport; with `context client` it captures a solo playtest's screen, and that client's input then takes positions in the image (a multiplayer test's clients run in Studios of their own, which Studio does not let Hangar read). Input never moves your cursor.
 

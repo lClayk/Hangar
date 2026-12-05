@@ -177,7 +177,10 @@ until every Studio of the target reports `synced >= revision`. An agent that edi
 runs Luau always runs against its edit. A Studio handed a hydrate counts once its next poll says how
 the hydrate went, so nothing runs before it matched or before it has to choose a side (Bridge 7). A
 Studio with an old bridge or a failed patch fails the barrier at once with that reason; a timeout
-names the revision the Studio is at. With Rojo, Argon or a custom command syncing the place, Hangar
+names the revision the Studio is at. A barrier that fails stops a Studio tool that changes the place
+and a playtest; `run_luau` and the tools that only read run anyway, their reply carrying why
+(`unsynced`), so an agent can look into a sync that is stuck. A render waits for the barrier but
+never fails on it. With Rojo, Argon or a custom command syncing the place, Hangar
 hears nothing back, so `sync barrier` answers `{ unverified }` with why, and Edit-mode Studio tools,
 run_luau and a playtest an agent starts say so too.
 
@@ -372,8 +375,9 @@ Studio; a host that does not sync (Hangar MCP on its own) never refuses. In Edit
 `run_luau` runs ModuleScripts from their Source, once per run, so it sees files synced since Studio
 first required them.
 
-`Server::studio` needs bridge 8 and passes the barrier first, like `run_luau`; an older bridge gets
-"This Studio tool needs Hangar bridge 8; this Studio runs N. Update the Hangar plugin ...".
+`Server::studio` needs bridge 8 and passes the barrier first, like `run_luau` (see Sync barrier); an
+older bridge gets "This Studio tool needs Hangar bridge 8; this Studio runs N. Update the Hangar
+plugin ...".
 
 ## Bridge 9: batches and a themed widget
 
@@ -528,6 +532,28 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
 - Each viewport capture waits for its own screenshot. Before, every render after a Studio's first
   (and every device of a `devices` render after the first) handed back the first capture, so
   render needs bridge 19 (`RENDER_BRIDGE`).
+
+## Bridge 20: commands that end, and playtests Studio started
+
+- **Deadlines.** A command carries `seconds`, how long the host waits for it. The bridge runs it in a
+  thread of its own and stops it 3 s before then, answering why, so code that never returns cannot
+  hold up the poll loop; a stopped Studio tool's undo step is cancelled. The host counts a bridge busy
+  while it runs a command it was handed, even after its caller gave up, so a long command never makes
+  its Studio look closed.
+- **Playtests.** An Edit bridge reports `playtest: "studio"` while Studio runs a solo playtest the
+  user started (`StudioTestService.EditModeActive` is false), and `playtestError` when one Hangar
+  asked for did not start; a playtest's server reports its live `players`. The host's playtest is the
+  Edit bridge's, else, while a playtest server reports, one with that server's players. When the
+  Edit bridge reports its playtest over, the host drops the target's server bridges, and a server
+  bridge posts `/disconnect` as it unloads. A start refuses while a playtest runs, ignores server
+  bridges from before it, and ends early on `playtestError`.
+- **Values.** Luau's return values are walked (8 deep, 5000 values), Roblox values written as `set`
+  takes them, so a table of Vector3s does not come back as nulls.
+- **Tools.** `batch` takes `load`; `set` takes `clear` (properties to set to nil, from Hangar MCP's
+  nulls); `search` takes `tag` and `attribute` and refuses a class name Studio does not know. These
+  need bridge 20 (`LOAD_OPS_BRIDGE`). `render` takes `instance`, a path as the tools take it, and
+  frames a folder by its parts; a capture that repeats the last one after the camera moved is refused
+  as stale. Polls carry up to 32 MB.
 
 ## Attach
 

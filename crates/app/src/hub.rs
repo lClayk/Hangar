@@ -1985,7 +1985,7 @@ impl Handler for Hub {
         self.refresh_diff_soon(session);
         let target = self.playing_target(session, call.context)?;
         let mut result = hangar_server::luau_result(self.engine.run_luau(&target, &call));
-        result.unverified = self.unverified(&target, call.context);
+        result.unverified = self.unverified(&target, call.context).or(result.unverified.take());
         let error = (!result.ok).then(|| match &result.value {
             Value::String(text) => text.clone(),
             other => other.to_string(),

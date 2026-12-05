@@ -53,6 +53,10 @@
 -- Hangar MCP's Studio tools (bridge 8) run in the child ModuleScript Tools: the `tool` action, in
 -- Edit mode or in a playtest's server, and since bridge 18 in its clients.
 --
+-- A command runs in a thread of its own. Since bridge 20 one names the seconds Hangar waits for it,
+-- and one that runs past them (less a margin) is stopped and answered as such, so code that never
+-- returns cannot hold up the poll loop, and with it the Studio and its playtest.
+--
 -- In Edit mode it posts what is selected (synced instances by id) whenever the selection changes,
 -- and large results (an export for Import place, a render of the viewport, a saved model) to
 -- /upload before answering their command.
@@ -157,8 +161,10 @@ local OUTPUT_KINDS = {
 -- How long to wait before trying again when Hangar does not answer, doubling while it stays away up
 -- to the most, so an open Studio connects within seconds of Hangar starting.
 local RETRY_SECONDS, MAX_RETRY_SECONDS = 5, 10
--- The largest poll Hangar accepts, results included.
-local MAX_POLL_BYTES = 1024 * 1024
+-- The largest poll Hangar accepts, results included (it takes 32 MB).
+local MAX_POLL_BYTES = 30 * 1024 * 1024
+-- How long before Hangar stops waiting for a command it is stopped, so its answer still arrives.
+local COMMAND_MARGIN = 3
 -- The largest batch of edits sent at once; Hangar accepts 32 MB. A larger one goes edit by edit.
 local MAX_CHANGES_BYTES = 30 * 1024 * 1024
 -- How long a playtest's server waits after answering stop, so the answer reaches Hangar first.
@@ -272,9 +278,10 @@ end
 local keepCursorNext = false
 
 -- The playtest this Studio runs, "play", "run" or "multi", and its clients, while StudioTestService
--- runs it.
+-- runs it; and why the last one Hangar asked for did not start.
 local playing: string? = nil
 local players = 0
+local playtestError: string? = nil
 
 -- The Folder in CoreGui that HangarRojo keeps, when the Rojo plugin has one.
 local ROJO_FOLDER = "RojoLink"
@@ -368,7 +375,9 @@ local function checkStep()
 	end
 end
 
--- What the poll reports in its `status` field (bridges before 4 called it `rojo`).
+-- What the poll reports in its `status` field (bridges before 4 called it `rojo`). A playtest the
+-- user started is "studio": Edit mode is off during a solo one (a multiplayer one shows only through
+-- its server, which reports how many players it has now).
 local function status()
 	local edit = RunService:IsEdit()
 	if edit then
@@ -376,23 +385,91 @@ local function status()
 	end
 	return {
 		bridge = VERSION,
-		playtest = playing,
-		players = if playing then players else nil,
+		playtest = playing or (if edit and not StudioTestService.EditModeActive then "studio" else nil),
+		players = if playing then players elseif not edit then #Players:GetPlayers() else nil,
+		playtestError = if edit then playtestError else nil,
 		rojo = if edit then rojoStatus() else nil,
 		otherSync = if os.clock() - otherSyncAt < OTHER_SYNC_SECONDS then otherSync else nil,
 	}
 end
 
--- A value as JSON can carry it; an Instance as its full name, and anything else as its text.
-local function encodable(value: any): any
-	local kind = type(value)
-	if kind == "nil" or kind == "boolean" or kind == "number" or kind == "string" then
+-- `plain(value)`: a value Luau code returned, as JSON can carry it. Tables are walked, MAX_DEPTH deep
+-- and MAX_VALUES values in all, and each Roblox value in them is written as Tools' encode writes it
+-- (an Instance as its path, an enum by its name, a Color3 as hex, anything else as Type(text)), so
+-- `{pos = part.Position}` does not come back as null. The game runner (GAME_RUNNER) defines it among
+-- the game's scripts too, so it is source text.
+local PLAIN_SOURCE = [[
+local MAX_DEPTH, MAX_VALUES = 8, 5000
+local function leaf(value)
+	local kind = typeof(value)
+	if kind == "nil" or kind == "boolean" or kind == "string" then
 		return value
-	elseif kind == "table" and pcall(HttpService.JSONEncode, HttpService, value) then
-		return value
+	elseif kind == "number" then
+		return if value == value and math.abs(value) ~= math.huge then value else tostring(value)
+	elseif kind == "Instance" then
+		local names, at = {}, value
+		while at and at ~= game do
+			table.insert(names, 1, at.Name)
+			at = at.Parent
+		end
+		return table.concat(names, "/")
+	elseif kind == "EnumItem" or kind == "BrickColor" then
+		return value.Name
+	elseif kind == "Color3" then
+		return string.format("#%02X%02X%02X", value.R * 255 + 0.5, value.G * 255 + 0.5, value.B * 255 + 0.5)
 	end
-	return if typeof(value) == "Instance" then value:GetFullName() else tostring(value)
+	return kind .. "(" .. tostring(value) .. ")"
 end
+local function plain(value)
+	local count, open = 0, {}
+	local function walk(each, depth)
+		count += 1
+		if type(each) ~= "table" then
+			return leaf(each)
+		elseif open[each] then
+			return "(the table it is in)"
+		elseif depth > MAX_DEPTH then
+			return "(too deep)"
+		end
+		-- An array when its keys are 1 to its length; else an object with text keys.
+		local length, array = #each, true
+		for key in each do
+			if type(key) ~= "number" or key % 1 ~= 0 or key < 1 or key > length then
+				array = false
+				break
+			end
+		end
+		open[each] = true
+		local out = {}
+		for key, item in each do
+			if count >= MAX_VALUES then
+				out[if array then #out + 1 else "..."] = "(cut: too many values)"
+				break
+			end
+			out[if array then key else tostring(key)] = walk(item, depth + 1)
+		end
+		open[each] = nil
+		return out
+	end
+	return walk(value, 1)
+end
+]]
+
+-- A value as JSON can carry it (see PLAIN_SOURCE). Compiled as agent code is (see compile): Edit mode
+-- has loadstring, a playtest requires a ModuleScript.
+local encodable: (any) -> any = (function()
+	local source = PLAIN_SOURCE .. "\nreturn plain"
+	local available, chunk = pcall(loadstring, source)
+	if available and chunk then
+		return (chunk :: any)()
+	end
+	local module = Instance.new("ModuleScript")
+	module.Name = "HangarPlain"
+	module.Source = source
+	local made = require(module) :: any
+	module:Destroy()
+	return made
+end)()
 
 -- An error from code run as the HangarLuau ModuleScript, with the code's own line numbers: the
 -- module's first line wraps the code.
@@ -404,14 +481,26 @@ local function codeLines(message: string): string
 	)
 end
 
+-- The newest line of the Output now, to tell later lines from it (see compileFailed).
+local function lastLogged(): any
+	local history = LogService:GetLogHistory()
+	return history[#history]
+end
+
 -- Fail with the compile error the Output shows for a HangarLuau module that would not load, or
--- with `problem` when none shows within a few frames.
-local function compileFailed(problem: any): never
+-- with `problem` when none shows within a few frames. Only lines after `since` (lastLogged before the
+-- module loaded) count, so an earlier run's error is never taken for this one's.
+local function compileFailed(problem: any, since: any): never
+	local function same(a: any, b: any): boolean
+		return a ~= nil and b ~= nil and a.message == b.message and a.timestamp == b.timestamp
+	end
 	for _ = 1, 10 do
 		local history = LogService:GetLogHistory()
 		for index = #history, math.max(1, #history - 20), -1 do
 			local entry = history[index]
-			if
+			if same(entry, since) then
+				break
+			elseif
 				entry.messageType == Enum.MessageType.MessageError
 				and string.find(entry.message, "HangarLuau:", 1, true)
 			then
@@ -437,12 +526,13 @@ local function compile(code: string): (...any) -> ...any
 	local module = Instance.new("ModuleScript")
 	module.Name = "HangarLuau"
 	module.Source = `return function(...)\n{code}\nend`
+	local since = lastLogged()
 	local loaded, result = pcall(require, module)
 	module:Destroy()
 	if loaded and type(result) == "function" then
 		return result
 	end
-	compileFailed(result)
+	compileFailed(result, since)
 end
 
 -- In a playtest (bridge 18), agent code can run among the game's own scripts instead of the
@@ -451,17 +541,7 @@ end
 -- bridge adds while the playtest runs requires each run's ModuleScript and answers through its
 -- BindableFunction, values made plain for JSON there. It ends with the playtest.
 local GAME_RUNNER = "HangarGameLuau"
-local GAME_RUNNER_SOURCE = [[
-local HttpService = game:GetService("HttpService")
-local function plain(value)
-	local kind = type(value)
-	if kind == "nil" or kind == "boolean" or kind == "number" or kind == "string" then
-		return value
-	elseif kind == "table" and pcall(HttpService.JSONEncode, HttpService, value) then
-		return value
-	end
-	return if typeof(value) == "Instance" then value:GetFullName() else tostring(value)
-end
+local GAME_RUNNER_SOURCE = PLAIN_SOURCE .. [[
 local run = Instance.new("BindableFunction")
 run.Name = "Run"
 run.OnInvoke = function(module)
@@ -535,6 +615,7 @@ local function gameLuau(args)
 	module.Name = "HangarLuau"
 	module.Source = `return function(print, warn)\n{args.code}\nend`
 	module.Parent = run.Parent
+	local since = lastLogged()
 	local ok, reply = pcall(run.Invoke, run, module)
 	module:Destroy()
 	if not ok or type(reply) ~= "table" then
@@ -542,7 +623,7 @@ local function gameLuau(args)
 	end
 	local output = if type(reply.output) == "table" then reply.output else {}
 	if reply.compile then
-		compileFailed(reply.error)
+		compileFailed(reply.error, since)
 	elseif not reply.ok then
 		local printed = if #output > 0 then "\nOutput:\n" .. table.concat(output, "\n") else ""
 		error(codeLines(tostring(reply.error)) .. printed, 0)
@@ -870,7 +951,8 @@ local function selectIds(args)
 	return { selected = #found }
 end
 
--- The instance at a path of names from the DataModel ({"Workspace", "Map", "Door"}).
+-- The instance at a path of names from the DataModel ({"Workspace", "Map", "Door"}), as hosts before
+-- bridge 20 name what a render frames.
 local function instanceAt(path: { any }): Instance
 	local at: Instance = game
 	for _, name in path do
@@ -883,10 +965,31 @@ local function instanceAt(path: { any }): Instance
 	return at
 end
 
+-- Wait until Studio drew a frame or two since now, so a capture shows what just changed (the camera
+-- moved, a GUI edited) rather than the frame before. A Studio that draws nothing moves on soon.
+local function settle()
+	for _ = 1, 2 do
+		local drawn = false
+		local ok, connection = pcall(function()
+			return RunService.RenderStepped:Connect(function()
+				drawn = true
+			end)
+		end)
+		local started = os.clock()
+		repeat
+			task.wait()
+		until drawn or not ok or os.clock() - started > 0.25
+		if ok then
+			connection:Disconnect()
+		end
+	end
+end
+
 -- The viewport captured by CaptureService, as its temporary content id. Only a plugin in Edit mode
 -- can read one (see snapshot), but any DataModel in the same Studio can take one: a solo
 -- playtest's client captures and its Edit mode reads.
 local function capture(): string
+	settle()
 	local captured: string? = nil
 	CaptureService:CaptureScreenshot(function(contentId: string)
 		captured = contentId
@@ -970,6 +1073,36 @@ local function snapshots(args, take: ((width: any) -> any)?): { any }
 	return taken
 end
 
+-- A Studio can stop drawing its viewport, as a hidden one was seen to after a playtest; its captures
+-- then repeat the last frame. So each source of captures (Edit mode, or a client) keeps a
+-- fingerprint of its last one and where its camera was, and a capture that repeats it after the
+-- camera moved is refused rather than shown as fresh.
+local STALE = "Studio is not redrawing its viewport: this render repeats the last one although the camera moved "
+	.. "(a hidden Studio can stop drawing after a playtest). Show the Studio (lane open with hidden false), then "
+	.. "render again."
+local lastShots: { [string]: { print: number, camera: CFrame } } = {}
+
+local function fingerprint(pixels: buffer): number
+	local hash = 0
+	for offset = 0, buffer.len(pixels) - 4, 64 do
+		hash = (hash * 31 + buffer.readu32(pixels, offset)) % 4294967291
+	end
+	return hash
+end
+
+local function checkFresh(source: string, shot: Snapshot, camera: CFrame)
+	local seen = fingerprint(shot.pixels)
+	local last = lastShots[source]
+	lastShots[source] = { print = seen, camera = camera }
+	if last and last.print == seen then
+		local moved = (last.camera.Position - camera.Position).Magnitude > 0.05
+			or last.camera.LookVector:Dot(camera.LookVector) < 0.9999
+		if moved then
+			error(STALE, 0)
+		end
+	end
+end
+
 -- Post snapshots to /upload as base64 RGBA, the form the host saves.
 local function postSnapshots(shots: { any })
 	local images = {}
@@ -983,11 +1116,35 @@ local function postSnapshots(shots: { any })
 	end
 end
 
--- Render what Studio's camera sees: with args.path, framed on that part or model from the front and
--- above, without the selection outline; the camera and selection come back after. A GUI in
--- StarterGui shows as it is, since Edit mode draws those over the camera's view. With
--- args.captures, a solo playtest client's captures instead (see clientActions.render). Posts the
--- images (see snapshots) to /upload.
+-- The box around every part under `target` (a Folder of a map, say), as its center and size; nil
+-- when there is none.
+local function partsBox(target: Instance): (CFrame?, Vector3?)
+	local low: Vector3?, high: Vector3? = nil, nil
+	for _, each in target:GetDescendants() do
+		if each:IsA("BasePart") then
+			local frame, half = each.CFrame, each.Size / 2
+			local x, y, z = frame.XVector, frame.YVector, frame.ZVector
+			local reach = Vector3.new(
+				math.abs(x.X) * half.X + math.abs(y.X) * half.Y + math.abs(z.X) * half.Z,
+				math.abs(x.Y) * half.X + math.abs(y.Y) * half.Y + math.abs(z.Y) * half.Z,
+				math.abs(x.Z) * half.X + math.abs(y.Z) * half.Y + math.abs(z.Z) * half.Z
+			)
+			local from, to = frame.Position - reach, frame.Position + reach
+			low = if low then low:Min(from) else from
+			high = if high then high:Max(to) else to
+		end
+	end
+	if not low or not high then
+		return nil, nil
+	end
+	return CFrame.new((low + high) / 2), high - low
+end
+
+-- Render what Studio's camera sees: with args.instance (a path as the Studio tools take it; from
+-- hosts before bridge 20, args.path), framed on what is there from the front and above, without the
+-- selection outline; the camera and selection come back after. A GUI in StarterGui shows as it is,
+-- since Edit mode draws those over the camera's view. With args.captures, a solo playtest client's
+-- captures instead (see clientActions.render). Posts the images (see snapshots) to /upload.
 local function render(args)
 	if type(args.captures) == "table" then
 		local shots = {}
@@ -999,10 +1156,19 @@ local function render(args)
 			shot.label = if type(taken.label) == "string" then taken.label else nil
 			table.insert(shots, shot)
 		end
+		local only = args.captures[1]
+		if #shots == 1 and type(only.camera) == "table" and #only.camera == 12 then
+			checkFresh(`client {only.player}`, shots[1], CFrame.new(table.unpack(only.camera)))
+		end
 		postSnapshots(shots)
 		return { images = #shots }
 	end
-	local target = if type(args.path) == "table" then instanceAt(args.path) else nil
+	local target: Instance? = nil
+	if type(args.instance) == "string" then
+		target = Tools.resolve(args.instance)
+	elseif type(args.path) == "table" then
+		target = instanceAt(args.path)
+	end
 	if target and target:IsA("GuiBase2d") and target:IsDescendantOf(game:GetService("StarterGui")) then
 		target = nil
 	end
@@ -1010,16 +1176,16 @@ local function render(args)
 	local saved, selected = camera.CFrame, Selection:Get()
 	local savedFocus = camera.Focus
 	if target then
-		local frame: CFrame, size: Vector3
+		local frame: CFrame?, size: Vector3?
 		if target:IsA("Model") then
 			frame, size = target:GetBoundingBox()
 		elseif target:IsA("BasePart") then
 			frame, size = target.CFrame, target.Size
 		else
-			error(
-				`Render frames a part or a model, or shows a GUI in StarterGui; {target:GetFullName()} is a {target.ClassName}`,
-				0
-			)
+			frame, size = partsBox(target)
+		end
+		if not frame or not size then
+			error(`{Tools.pathOf(target)} holds no parts to frame; render a part, a model, or what holds them`, 0)
 		end
 		local distance = (size.Magnitude / 2) / math.sin(math.rad(camera.FieldOfView / 2))
 		local direction = frame:VectorToWorldSpace(Vector3.new(0.6, 0.5, -1)).Unit
@@ -1028,6 +1194,7 @@ local function render(args)
 		Selection:Set({})
 		task.wait(0.2)
 	end
+	local shotFrom = camera.CFrame
 	local ok, shots = pcall(snapshots, args)
 	if target then
 		camera.CFrame, camera.Focus = saved, savedFocus
@@ -1035,6 +1202,9 @@ local function render(args)
 	end
 	if not ok then
 		error(shots, 0)
+	end
+	if #shots == 1 and type(args.devices) ~= "table" then
+		checkFresh("edit", shots[1], shotFrom)
 	end
 	postSnapshots(shots)
 	return { images = #shots }
@@ -1215,7 +1385,10 @@ local clientActions = {
 			if not devices then
 				Tools.state.viewScale = 1 / shrink(width, workspace.CurrentCamera.ViewportSize.X)
 			end
-			return { content = capture(), width = width }
+			local content = capture()
+			-- Where the camera was, so Edit mode can tell a repeated frame (see checkFresh).
+			local camera = { workspace.CurrentCamera.CFrame:GetComponents() }
+			return { content = content, width = width, camera = camera, player = (Players.LocalPlayer :: Player).Name }
 		end)
 		return { captures = captures }
 	end,
@@ -1294,10 +1467,12 @@ local actions = {
 		if type(count) ~= "number" or count % 1 ~= 0 or count < 0 or count > MAX_PLAYERS then
 			error(`players must be a whole number from 1 to {MAX_PLAYERS}`, 0)
 		end
-		if playing then
-			error(`A playtest is already running ({playing})`, 0)
+		-- Whoever started it; the test args set for this one would stay for the next otherwise.
+		if playing or not StudioTestService.EditModeActive then
+			Tools.state.testArgs = nil
+			error("A playtest already runs in this Studio. End it first with playtest stop.", 0)
 		end
-		playing, players = args.mode, count
+		playing, players, playtestError = args.mode, count, nil
 		markActive()
 		-- Test args the agent set for this playtest (Tools' test), which game scripts read with
 		-- GetTestArgs; what the playtest ends with is kept for the agent to read after.
@@ -1317,6 +1492,7 @@ local actions = {
 			Tools.state.lastResult = if ok then encodable(problem) else nil
 			markActive()
 			if not ok then
+				playtestError = tostring(problem)
 				warn(`Hangar could not run the playtest: {problem}`)
 			end
 		end)
@@ -1357,6 +1533,46 @@ local function run(handlers, command)
 	end
 	local ok, value = pcall(handler, if type(command.args) == "table" then command.args else {})
 	return { id = command.id, ok = ok, value = if ok then value else tostring(value) }
+end
+
+-- `run` in a thread of its own, stopped COMMAND_MARGIN before `command.seconds` (how long Hangar
+-- waits), when it names them: code that never returns (a WaitForChild on nothing, an InvokeClient
+-- nobody answers) then cannot hold up the poll loop. A stopped Studio tool's undo step is undone.
+local function runWithin(handlers, command)
+	local limit = tonumber(command.seconds)
+	if not limit then
+		return run(handlers, command)
+	end
+	local seconds = math.max(1, limit - COMMAND_MARGIN)
+	local caller = coroutine.running()
+	local answer = nil
+	local worker = task.spawn(function()
+		local result = run(handlers, command)
+		if answer == nil then
+			answer = result
+			if coroutine.status(caller) == "suspended" then
+				task.spawn(caller)
+			end
+		end
+	end)
+	if answer ~= nil then
+		return answer
+	end
+	local timer = task.delay(seconds, function()
+		if answer == nil then
+			answer = {
+				id = command.id,
+				ok = false,
+				value = `It ran past {seconds} seconds, so Hangar stopped it. Split long work into shorter calls.`,
+			}
+			pcall(task.cancel, worker)
+			pcall(Tools.cancel)
+			task.spawn(caller)
+		end
+	end)
+	coroutine.yield()
+	pcall(task.cancel, timer)
+	return answer
 end
 
 -- Whether the bridge is still loaded; the poll loop ends when it unloads.
@@ -1445,7 +1661,7 @@ local function poll(context: string, mine: number)
 		local encoded, json = pcall(HttpService.JSONEncode, HttpService, report)
 		if result and (not encoded or #json > MAX_POLL_BYTES) then
 			local problem = if encoded
-				then `The result is too large to send ({#json} bytes). Return less.`
+				then `The result is too large to send ({#json} bytes; at most {MAX_POLL_BYTES}). Return less.`
 				else `The result could not be sent: {json}`
 			report.result = { id = result.id, ok = false, value = problem }
 			json = HttpService:JSONEncode(report)
@@ -1509,7 +1725,7 @@ local function poll(context: string, mine: number)
 			keepCursorNext = keep
 		end
 		if body and type(body.command) == "table" then
-			result = run(if edit then actions else serverActions, body.command)
+			result = runWithin(if edit then actions else serverActions, body.command)
 		elseif body == nil then
 			-- Hangar is not running: ask again, further apart the longer it stays away.
 			task.wait(math.min(RETRY_SECONDS * 2 ^ (misses - 1), MAX_RETRY_SECONDS))
@@ -1861,9 +2077,13 @@ local function startEdit()
 	task.spawn(poll, "edit", session)
 end
 
+-- Whether this is an active playtest's server, which tells Hangar as it ends.
+local serving = false
+
 -- Start an active playtest's server: relay its clients' Output and commands, poll, and keep the
 -- user's cursor where it is while Hangar says so.
 local function startServer()
+	serving = true
 	relayClientOutput()
 	relayClients()
 	table.insert(connections, forwardOutput("server"))
@@ -1875,6 +2095,11 @@ plugin.Unloading:Connect(function()
 	loaded = false
 	Sync.unwatch()
 	pcall(Tools.resetSimulation)
+	-- The playtest ended (Stop in Studio, EndTest, an error): its server is gone at once for Hangar,
+	-- and calls waiting on it fail now instead of at their timeout.
+	if serving then
+		task.spawn(ask, `disconnect/{bridgeId}`, {})
+	end
 	if RunService:IsEdit() then
 		pcall(offerRojo, nil)
 		pcall(releaseLock)
