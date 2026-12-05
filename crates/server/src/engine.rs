@@ -476,8 +476,9 @@ struct State {
     closing: bool,
     /// What a bridge last posted to /upload (an export, a render), until taken.
     uploads: HashMap<u64, Value>,
-    /// What two-way sync wrote for the edits of a command running in a bridge's Studio.
-    writes: HashMap<u64, StudioWrite>,
+    /// What two-way sync wrote for the edits of the command running in a bridge's Studio, with how
+    /// many calls wait on that bridge's commands (see `run_writing`).
+    writes: HashMap<u64, (usize, StudioWrite)>,
 }
 
 impl State {
@@ -1361,7 +1362,7 @@ impl Server {
         let write = StudioWrite { files, skipped };
         // A command collecting what its edits wrote (see `run_writing`).
         if let Some(bridge) = origin
-            && let Some(collected) = self.lock().writes.get_mut(&bridge)
+            && let Some((_, collected)) = self.lock().writes.get_mut(&bridge)
         {
             collected.files.extend(write.files.iter().cloned());
             collected.skipped.extend(write.skipped.iter().cloned());
@@ -1603,7 +1604,8 @@ impl Server {
     }
 
     /// Run a command on `bridge`, with what two-way sync wrote for the edits it made. A bridge 8
-    /// sends its edits before it answers.
+    /// sends its edits before it answers and runs one command at a time, so what was collected when
+    /// the answer comes is this command's, even with others for the bridge waiting their turn.
     fn run_writing(
         &self,
         bridge: u64,
@@ -1611,10 +1613,16 @@ impl Server {
         args: Value,
         timeout: Duration,
     ) -> (Result<Value, String>, Option<StudioWrite>) {
-        self.lock().writes.insert(bridge, StudioWrite::default());
+        self.lock().writes.entry(bridge).or_default().0 += 1;
         let reply = self.link.run(bridge, action, args, timeout);
-        let wrote = self.lock().writes.remove(&bridge).filter(|w| !w.files.is_empty() || !w.skipped.is_empty());
-        (reply, wrote)
+        let mut state = self.lock();
+        let Some((calls, collected)) = state.writes.get_mut(&bridge) else { return (reply, None) };
+        let wrote = std::mem::take(collected);
+        *calls -= 1;
+        if *calls == 0 {
+            state.writes.remove(&bridge);
+        }
+        (reply, Some(wrote).filter(|w| !w.files.is_empty() || !w.skipped.is_empty()))
     }
 
     /// Start a playtest in the target's Studio once every file change has synced. Returns once its
@@ -1712,9 +1720,12 @@ impl Server {
         luau.then(|| file.to_path_buf())
     }
 
-    /// A bridge's large result, posted to /upload (see `run_for_upload`).
+    /// A bridge's large result, posted to /upload (see `run_for_upload`). Kept only while a command
+    /// for that bridge waits: a late one, or anything else posted here, would stay for good.
     pub(crate) fn upload(&self, bridge: u64, upload: Value) {
-        self.lock().uploads.insert(bridge, upload);
+        if self.link.busy(bridge) {
+            self.lock().uploads.insert(bridge, upload);
+        }
     }
 
     /// Run a command whose result is too large for a poll: the bridge posts it to /upload, then
@@ -2036,19 +2047,22 @@ impl Server {
     /// A bridge whose Studio disconnected from its widget: forget it now.
     pub(crate) fn disconnect(&self, bridge: u64) {
         let gone = self.lock().bridges.remove(&bridge);
+        self.link.abandon(bridge);
         self.after_leaving(gone.and_then(|b| b.studio_event(false)).into_iter().collect());
     }
 
     /// Forget the bridges of a Studio process that closed.
     pub fn forget_process(&self, pid: u32) {
-        let mut events = Vec::new();
-        self.lock().bridges.retain(|_, b| {
-            let gone = b.pid == Some(pid);
-            if gone {
+        let (mut events, mut gone) = (Vec::new(), Vec::new());
+        self.lock().bridges.retain(|id, b| {
+            let closed = b.pid == Some(pid);
+            if closed {
                 events.extend(b.studio_event(false));
+                gone.push(*id);
             }
-            !gone
+            !closed
         });
+        gone.into_iter().for_each(|bridge| self.link.abandon(bridge));
         self.after_leaving(events);
     }
 

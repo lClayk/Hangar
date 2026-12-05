@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use crate::protocol::{Call, SessionId};
 use crate::{ControlError, bridge_control_path, control_path};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// A live host's port accepts at once (the system completes the handshake), while Windows takes
+/// 2 s to refuse a connection to a port nothing listens on, as after a host crashed.
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -80,10 +82,13 @@ impl Client {
             return Err(ClientError::Unreachable("control.json has no port and token".into()));
         };
         let body = json!({ "op": C::OP, "session": session, "args": call }).to_string();
-        let (status, reply) = post(port, token, body.as_bytes(), C::TIMEOUT).map_err(|error| match error.kind() {
-            io::ErrorKind::ConnectionRefused => ClientError::NotRunning,
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(|error| match error.kind() {
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut => ClientError::NotRunning,
             _ => ClientError::Unreachable(error.to_string()),
         })?;
+        let (status, reply) = post(stream, port, token, body.as_bytes(), C::TIMEOUT)
+            .map_err(|error| ClientError::Unreachable(error.to_string()))?;
         if (200..300).contains(&status) {
             return serde_json::from_slice(&reply).map_err(|error| ClientError::Unreachable(error.to_string()));
         }
@@ -95,9 +100,9 @@ impl Client {
     }
 }
 
-/// One `POST /call` to 127.0.0.1:`port`; the server closes the connection after its reply.
-fn post(port: u16, token: &str, body: &[u8], timeout: Duration) -> io::Result<(u16, Vec<u8>)> {
-    let stream = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), CONNECT_TIMEOUT)?;
+/// One `POST /call` on `stream`, connected to 127.0.0.1:`port`; the server closes the connection
+/// after its reply.
+fn post(stream: TcpStream, port: u16, token: &str, body: &[u8], timeout: Duration) -> io::Result<(u16, Vec<u8>)> {
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     stream.set_nodelay(true)?;

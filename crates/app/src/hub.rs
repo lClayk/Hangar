@@ -98,6 +98,19 @@ struct Session {
     /// The experience a cloud call that names none reaches, fixed when the session registered
     /// (`Workspace::default_env`), so a game changed in Hangar never sends such a call elsewhere.
     default_env: Option<Env>,
+    /// The background diff refresh Studio calls ask for (`refresh_diff_soon`).
+    diffing: Diffing,
+    /// When the diff last recorded was started, so an older one finishing later never replaces it.
+    diffed: Option<Instant>,
+}
+
+/// Whether a background diff refresh runs for a session, and whether another was asked for
+/// while it ran.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Diffing {
+    Idle,
+    Running,
+    Again,
 }
 
 impl Session {
@@ -1238,8 +1251,14 @@ impl Hub {
             state.sessions.get(&session).map(|s| (s.cwd.clone(), s.workspace, s.agent()))
         };
         let Some((cwd, workspace, agent)) = found else { return };
+        let started = Instant::now();
         let Ok(diff) = lanes::diff_stats(&cwd) else { return };
         let mut state = self.lock();
+        // A refresh that started later already recorded a newer diff; an ended session records none.
+        let Some(s) = state.sessions.get_mut(&session).filter(|s| s.diffed.is_none_or(|at| at <= started)) else {
+            return;
+        };
+        s.diffed = Some(started);
         let Some((w, a)) = find(&state.account, workspace, agent) else { return };
         let events = &mut state.account.workspaces[w].agents[a].events;
         let changed = EventKind::Changed { files: diff.files, added: diff.added, removed: diff.removed };
@@ -1262,6 +1281,33 @@ impl Hub {
         }
         drop(state);
         (self.changed)();
+    }
+
+    /// `refresh_diff` on a thread of its own, so Studio calls never wait on git (two runs of it,
+    /// 100 ms or more each). One runs per session at a time; asked again meanwhile, it runs once more.
+    fn refresh_diff_soon(&self, session: SessionId) {
+        {
+            let mut state = self.lock();
+            let Some(s) = state.sessions.get_mut(&session) else { return };
+            let idle = s.diffing == Diffing::Idle;
+            s.diffing = if idle { Diffing::Running } else { Diffing::Again };
+            if !idle {
+                return;
+            }
+        }
+        let hub = self.me.clone();
+        std::thread::spawn(move || {
+            while let Some(hub) = hub.upgrade() {
+                hub.refresh_diff(session);
+                let mut state = hub.lock();
+                let Some(s) = state.sessions.get_mut(&session) else { return };
+                if s.diffing != Diffing::Again {
+                    s.diffing = Diffing::Idle;
+                    return;
+                }
+                s.diffing = Diffing::Running;
+            }
+        });
     }
 
     /// Ends a session once, when its HangarMCP process goes: an unfinished task ends, what it waited
@@ -1440,6 +1486,8 @@ impl Handler for Hub {
                 agents: vec![agent],
                 named: false,
                 lane: None,
+                diffing: Diffing::Idle,
+                diffed: None,
             };
             registered.places = self.place_infos(&state, &session_state);
             state.sessions.insert(session, session_state);
@@ -1648,7 +1696,7 @@ impl Handler for Hub {
     }
 
     fn run_luau(&self, session: SessionId, call: RunLuau) -> Result<LuauResult, ControlError> {
-        self.refresh_diff(session);
+        self.refresh_diff_soon(session);
         let target = self.playing_target(session, call.context)?;
         let context = hangar_server::context(call.context);
         let result = hangar_server::luau_result(self.engine.run_luau(&target, &call.code, context));
@@ -1661,7 +1709,7 @@ impl Handler for Hub {
     }
 
     fn studio(&self, session: SessionId, call: StudioCall) -> Result<StudioReply, ControlError> {
-        self.refresh_diff(session);
+        self.refresh_diff_soon(session);
         let target = self.playing_target(session, call.context)?;
         let tool = call.tool.name();
         let mut ran = self.engine.studio_tool(&target, tool, call.args, hangar_server::context(call.context));
@@ -1674,7 +1722,7 @@ impl Handler for Hub {
     }
 
     fn playtest(&self, session: SessionId, call: Playtest) -> Result<PlaytestStatus, ControlError> {
-        self.refresh_diff(session);
+        self.refresh_diff_soon(session);
         let target = self.lane_target(session)?;
         let (running, players, result) = match call {
             // One player is a solo playtest in the lane's Studio; more start a local server and that
@@ -2878,6 +2926,82 @@ mod tests {
         let old = json!({"id": "a", "name": "Main", "owner": "User 123456", "universes": [1], "expires": null,
             "last_used": null});
         assert_eq!(serde_json::from_value::<hangar_core::Key>(old).unwrap().user, None);
+    }
+
+    /// How long a snapshot holds the hub lock with a long history: 200 agents of 150 events.
+    #[test]
+    #[ignore = "benchmark"]
+    fn snapshot_cost() {
+        let (_dir, hub) = hub();
+        {
+            let mut state = hub.lock();
+            let w = &mut state.account.workspaces[0];
+            for n in 0..200 {
+                let mut agent = Agent::start(
+                    AgentId(10_000 + n),
+                    "Codex".into(),
+                    "Fix the shop".into(),
+                    "C:/MyGame".into(),
+                    Vec::new(),
+                    SystemTime::now(),
+                );
+                for _ in 0..75 {
+                    agent.events.push(Event {
+                        at: SystemTime::now(),
+                        kind: EventKind::StudioTool { tool: "inspect".into(), change: None },
+                    });
+                    let code =
+                        "local part = workspace:FindFirstChild('Door')\nreturn part and part.Position\n".repeat(4);
+                    agent.events.push(Event { at: SystemTime::now(), kind: EventKind::RanLuau { code, error: None } });
+                }
+                w.agents.push(agent);
+            }
+        }
+        let mut samples: Vec<Duration> = (0..20)
+            .map(|_| {
+                let started = Instant::now();
+                std::hint::black_box(hub.snapshot());
+                started.elapsed()
+            })
+            .collect();
+        samples.sort();
+        println!("snapshot: p50 {:?}, max {:?}", samples[10], samples[19]);
+        let started = Instant::now();
+        std::hint::black_box(hub.alerts(SystemTime::now()));
+        println!("alerts: {:?}", started.elapsed());
+    }
+
+    /// What the hub adds to each Studio call before and after the engine's: run with
+    /// `cargo test -p hangar --release -- --ignored studio_call_overhead --nocapture`.
+    #[test]
+    #[ignore = "benchmark; needs git"]
+    fn studio_call_overhead() {
+        use hangar_control::StudioTool;
+        let (_dir, hub) = hub();
+        let game = folder(&hub, 0);
+        let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&game).args(args).output().unwrap();
+        git(&["init", "-q"]);
+        for n in 0..300 {
+            std::fs::write(game.join(format!("Module{n}.luau")), "return {}\n".repeat(50)).unwrap();
+        }
+        git(&["add", "."]);
+        git(&["-c", "user.name=bench", "-c", "user.email=bench@example.com", "commit", "-qm", "files"]);
+        std::fs::write(game.join("Module1.luau"), "return 1\n").unwrap();
+        let session = register(&hub, &game).unwrap().session;
+        let target = TargetId::lane("MyGame-Lobby", "bench");
+        let lane = SessionLane { place: "Lobby".into(), number: 1, folder: game.clone(), target };
+        hub.lock().sessions.get_mut(&session).unwrap().lane = Some(lane);
+        let call =
+            || StudioCall { tool: StudioTool::Inspect, args: json!({"path": "Workspace"}), context: LuauContext::Edit };
+        let mut samples: Vec<Duration> = (0..50)
+            .map(|_| {
+                let started = Instant::now();
+                let _ = hub.studio(session, call());
+                started.elapsed()
+            })
+            .collect();
+        samples.sort();
+        println!("hub per Studio call: p50 {:?}, p90 {:?}, max {:?}", samples[25], samples[45], samples[49]);
     }
 
     #[test]

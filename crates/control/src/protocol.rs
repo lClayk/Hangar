@@ -725,7 +725,8 @@ calls! {
     ActionRequest => request -> ActionReply, CLOUD_TIMEOUT;
     RunLuau => run_luau -> LuauResult, 90;
     StudioCall => studio -> StudioReply, 90;
-    Playtest => playtest -> PlaytestStatus, 90;
+    /// Starting one can take the host 100 s: its barrier, the command and the server reporting.
+    Playtest => playtest -> PlaytestStatus, 120;
     ReadOutput => output -> Output, 15;
     ListPlaces => places -> Vec<PlaceInfo>, 15;
     /// A local place that syncs waits for its Studio to connect.

@@ -571,19 +571,36 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
         assert!(refused.starts_with("This Studio tool needs Hangar bridge 9; this Studio runs 8."), "{refused}");
     }
     server.sync_answer(1); // owned
-    let calling = Arc::clone(&server);
-    let target = lane.clone();
-    let call = std::thread::spawn(move || calling.studio(&target, "write", json!({ "path": "x" }), Context::Edit));
+    let write = |path: &'static str| {
+        let (calling, target) = (Arc::clone(&server), lane.clone());
+        std::thread::spawn(move || calling.studio(&target, "write", json!({ "path": path }), Context::Edit))
+    };
+    let call = write("x");
     // The bridge takes the command, sends its edit back before answering, then answers.
     let command = server.link.poll(1, None, Duration::from_secs(5)).unwrap();
     assert_eq!((command.action.as_str(), &command.args["tool"]), ("tool", &json!("write")));
+    // Another call for the same Studio is queued meanwhile, past its sync barrier.
+    let next = write("y");
+    std::thread::sleep(SETTLE * 5);
     server.studio_changes(1, source_change(&main, "print(2)", Some(0)));
+    server.report_bridge(1, writer(Some(1), TOOLS_BRIDGE), None);
     let answer = json!({ "path": "ServerScriptService/Main", "hangarId": main });
-    server.link.poll(1, Some((command.id, Ok(answer))), Duration::ZERO);
+    // Polls end early on a nudge (the revision the edit made); the bridge polls again.
+    let mut result = Some((command.id, Ok(answer.clone())));
+    let second = loop {
+        if let Some(command) = server.link.poll(1, result.take(), Duration::from_secs(5)) {
+            break command;
+        }
+    };
     let (result, wrote) = call.join().unwrap().unwrap();
     let file = dir.path().join("game").join("src").join("main.server.luau");
     assert_eq!(result, json!({ "path": "ServerScriptService/Main", "file": file.to_string_lossy() }));
     assert_eq!(wrote.unwrap().files, ["wrote src/main.server.luau"]);
+    // Each call hears what its own edits wrote.
+    server.studio_changes(1, source_change(&main, "print(3)", Some(1)));
+    server.link.poll(1, Some((second.id, Ok(answer))), Duration::ZERO);
+    let (_, wrote) = next.join().unwrap().unwrap();
+    assert_eq!(wrote.expect("the second call's writes").files, ["wrote src/main.server.luau"]);
 }
 
 /// Waits up to 5 s for the target's file errors to satisfy `done`.
@@ -645,4 +662,21 @@ fn a_sync_that_cannot_start_says_why_in_its_log() {
     std::fs::write(folder.join("lobby.project.json"), project).unwrap();
     server.start(&place).unwrap();
     assert!(server.syncing(&place));
+}
+
+#[test]
+fn an_upload_is_kept_only_for_a_command_waiting_on_it() {
+    let (_dir, server, _host, _lane) = hangar_lane();
+    // A late one (its command timed out), or anything a local program posts, is dropped.
+    server.upload(9, json!({ "rgba": "late" }));
+    assert!(server.lock().uploads.is_empty());
+
+    let waiting = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.run_for_upload(1, "render", json!({})))
+    };
+    let command = server.link.poll(1, None, Duration::from_secs(5)).unwrap();
+    server.upload(1, json!({ "rgba": "image" }));
+    server.link.poll(1, Some((command.id, Ok(json!({})))), Duration::ZERO);
+    assert_eq!(waiting.join().unwrap(), Ok(json!({ "rgba": "image" })));
 }
