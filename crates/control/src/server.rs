@@ -23,7 +23,7 @@ pub const MAX_BODY: usize = MAX_MODEL.div_ceil(3) * 4 + 1024 * 1024;
 pub const WAIT: Duration = Duration::from_secs(45);
 
 /// Wakes held approval waits. The host makes one, gives a clone to its handler state, and calls
-/// `notify` after the user decides an approval or a session ends.
+/// `notify` after the user decides an approval, an allowed action finishes, or a session ends.
 #[derive(Clone, Default)]
 pub struct Notifier(Arc<(Mutex<u64>, Condvar)>);
 
@@ -178,13 +178,14 @@ impl Route {
     }
 
     /// Asks the handler until the approval settles or the wait limit passes, sleeping between
-    /// notifications. Still pending at the limit answers Pending: the agent calls again.
+    /// notifications. Still pending or running at the limit answers so: the agent calls again.
     fn wait(&self, session: SessionId, approval: ApprovalId) -> Result<ActionReply, ControlError> {
         let deadline = Instant::now() + self.wait;
         loop {
             let seen = self.notifier.generation();
             let reply = self.handler.approval(session, approval)?;
-            if !matches!(reply, ActionReply::Pending { .. }) || !self.notifier.wait_past(seen, deadline) {
+            let waiting = matches!(reply, ActionReply::Pending { .. } | ActionReply::Running { .. });
+            if !waiting || !self.notifier.wait_past(seen, deadline) {
                 return Ok(reply);
             }
         }

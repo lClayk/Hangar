@@ -109,8 +109,10 @@ its playtests.
 - places open opens a place in a Studio the user sees, when they ask to see it, or a temporary baseplate or a place \
 file to try something in. setup says what is installed when Studio cannot reach Hangar, and installs its plugin.
 - cloud runs Open Cloud actions on the game's experiences, listed below with their rules. Without env it uses test, \
-or the game's only experience; changing a live-only game needs env live. While it says waiting, call wait with its \
-approval. Hangar holds the keys; never ask for one.
+or the game's only experience; changing a live-only game needs env live. While it says waiting or running, call \
+wait with its approval; asking again would run it twice. publish replaces the whole place with what the files hold, \
+as in a lane's Studio, so it takes replace true only when the files hold everything. Hangar holds the keys; never ask \
+for one.
 - skill reads a skill by name; read the ones that fit your work. Only the user updates skills, in Hangar.";
 
 const STUDIO: &str = "Studio tools work on the connected Studio's place. Instances are named by their path from the \

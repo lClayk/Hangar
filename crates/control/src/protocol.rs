@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use hangar_core::Scopes;
 use hangar_core::guidance::Block;
 pub use hangar_core::{
     Action, Divergence, DivergenceKind, Env, Keep, Level, OpenStudio, PlaceIds, RojoAction, RojoDone, RojoPluginState,
@@ -203,6 +204,9 @@ pub enum CloudCall {
         users: Option<Vec<u64>>,
         #[serde(default)]
         attributes: Option<Value>,
+        /// The etag a read gave: the write fails if the entry changed since.
+        #[serde(default)]
+        etag: Option<String>,
     },
     /// Deletes one entry (`delete_entry`).
     DeleteEntry {
@@ -211,11 +215,24 @@ pub enum CloudCall {
         #[serde(default)]
         scope: Option<String>,
     },
-    /// Builds the place from its project folder and uploads it as a new version (`publish_place`).
+    /// Builds the place from its project folder alone and uploads it as a new version
+    /// (`publish_place`), so it replaces the whole place: the host refuses it without `replace`.
     Publish {
         place: String,
         #[serde(default)]
         version_type: VersionType,
+        /// The agent confirms the place becomes only what the files hold.
+        #[serde(default)]
+        replace: bool,
+    },
+    /// Restarts the experience's servers that run an older version of one of the game's places,
+    /// else of every place, so players get the latest publish (`restart_servers`).
+    RestartServers {
+        #[serde(default)]
+        place: Option<String>,
+        /// Matchmaking stops at once but old servers stay up this long, 1 to 60.
+        #[serde(default)]
+        bleed_off_minutes: Option<u32>,
     },
     /// Runs Luau in the place on Roblox's servers and waits for it (`run_luau`).
     ExecuteLuau {
@@ -302,7 +319,7 @@ impl CloudCall {
         match self {
             CloudCall::ReadDatastore { .. } => Action::ReadData,
             CloudCall::WriteDatastore { .. } | CloudCall::DeleteEntry { .. } => Action::WriteData,
-            CloudCall::Publish { .. } => Action::Publish,
+            CloudCall::Publish { .. } | CloudCall::RestartServers { .. } => Action::Publish,
             CloudCall::ExecuteLuau { .. } => Action::ExecuteLuau,
             CloudCall::UploadAsset { .. } => Action::Assets,
             CloudCall::ListProducts { .. }
@@ -316,6 +333,42 @@ impl CloudCall {
             | CloudCall::EditPass { .. } => Action::Products,
             CloudCall::EditSettings { .. } => Action::Settings,
             CloudCall::PublishMessage { .. } => Action::Message,
+        }
+    }
+
+    /// The Open Cloud scopes the call needs, every one, from each endpoint's reference. The host
+    /// picks the key by them (`pick_key_for`).
+    pub fn scopes(&self) -> Scopes {
+        match self {
+            CloudCall::ReadDatastore { datastore: None, .. } => &[("universe-datastores.control", "list")],
+            CloudCall::ReadDatastore { entry: None, .. } => &[("universe-datastores.objects", "list")],
+            CloudCall::ReadDatastore { revisions: true, .. } => &[("universe-datastores.versions", "list")],
+            CloudCall::ReadDatastore { revision: Some(_), .. } => &[("universe-datastores.versions", "read")],
+            CloudCall::ReadDatastore { .. } => &[("universe-datastores.objects", "read")],
+            CloudCall::WriteDatastore { users: Some(_), attributes: Some(_), .. } => {
+                &[("universe-datastores.objects", "update")]
+            }
+            // The host reads the entry first to keep its users and attributes.
+            CloudCall::WriteDatastore { .. } => {
+                &[("universe-datastores.objects", "read"), ("universe-datastores.objects", "update")]
+            }
+            CloudCall::DeleteEntry { .. } => &[("universe-datastores.objects", "delete")],
+            CloudCall::Publish { .. } => &[("universe-places", "write")],
+            CloudCall::RestartServers { .. } => &[("universe", "write")],
+            CloudCall::ExecuteLuau { .. } => &[("universe.place.luau-execution-session", "write")],
+            CloudCall::UploadAsset { .. } => &[("asset", "write")],
+            CloudCall::ListProducts { .. } | CloudCall::GetProduct { .. } => &[("developer-product", "read")],
+            CloudCall::CreateProduct { .. } | CloudCall::EditProduct { .. } => &[("developer-product", "write")],
+            CloudCall::ListPasses { .. } | CloudCall::GetPass { .. } => &[("game-pass", "read")],
+            CloudCall::CreatePass { .. } | CloudCall::EditPass { .. } => &[("game-pass", "write")],
+            // Reading an experience's and a place's settings takes no scope.
+            CloudCall::ReadSettings { .. } => &[],
+            CloudCall::EditSettings { settings, .. } => match (settings.of_experience(), settings.of_place()) {
+                (true, true) => &[("universe", "write"), ("universe.place", "write")],
+                (false, true) => &[("universe.place", "write")],
+                _ => &[("universe", "write")],
+            },
+            CloudCall::PublishMessage { .. } => &[("universe-messaging-service", "publish")],
         }
     }
 }
@@ -363,6 +416,22 @@ pub struct SettingsChange {
     /// Social links to set; null removes one.
     #[serde(default)]
     pub social_links: BTreeMap<SocialLink, Option<Link>>,
+}
+
+impl SettingsChange {
+    /// Whether it changes the place's settings: name, description, server size.
+    pub fn of_place(&self) -> bool {
+        self.name.is_some() || self.description.is_some() || self.server_size.is_some()
+    }
+
+    /// Whether it changes the experience's settings: everything else.
+    pub fn of_experience(&self) -> bool {
+        self.voice_chat.is_some()
+            || self.private_server_price.is_some()
+            || self.private_servers.is_some()
+            || !self.devices.is_empty()
+            || !self.social_links.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
@@ -444,7 +513,8 @@ pub enum VersionType {
     Published,
 }
 
-/// The asset types Open Cloud takes uploads for. hangar-cloud has its own, named as Roblox wants.
+/// The asset types Open Cloud takes uploads of an agent's files for (Roblox takes meshes only as
+/// Asset Delivery data). hangar-cloud has its own, named as Roblox wants.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetType {
@@ -452,9 +522,21 @@ pub enum AssetType {
     Audio,
     Decal,
     Image,
-    Mesh,
     Model,
     Video,
+}
+
+impl AssetType {
+    /// The file extensions Roblox takes for it.
+    pub fn extensions(self) -> &'static [&'static str] {
+        match self {
+            AssetType::Animation => &["rbxm", "rbxmx"],
+            AssetType::Audio => &["mp3", "ogg", "wav", "flac"],
+            AssetType::Decal | AssetType::Image => &["png", "jpg", "jpeg", "bmp", "tga"],
+            AssetType::Model => &["fbx", "gltf", "glb", "rbxm", "rbxmx"],
+            AssetType::Video => &["mp4", "mov"],
+        }
+    }
 }
 
 /// Where a gated action stands.
@@ -467,6 +549,9 @@ pub enum ActionReply {
     Denied { reason: String },
     /// Waiting on the user. From `wait`, it means still waiting: call again.
     Pending { approval: ApprovalId },
+    /// Allowed and running on Roblox; `wait` answers `Done` once it finishes. Waiting again never
+    /// runs it twice.
+    Running { approval: ApprovalId },
 }
 
 /// Waits for an approval to settle. The server holds it up to its wait limit (about 45 s), then
@@ -1081,10 +1166,9 @@ impl Call for ImportFolder {
     type Reply = SyncReply;
 }
 
-/// How long a client waits on a call that may run an Open Cloud action: longer than the slowest
-/// (Luau: a 5 min script plus 2 min queued; uploads: 5 min processing) plus a held wait, so a
-/// retry never runs it twice.
-const CLOUD_TIMEOUT: u64 = 600;
+/// How long a client waits on a cloud call: the host answers within a held wait (about 45 s),
+/// since allowed actions run in the background (`ActionReply::Running`); this is a backstop.
+const CLOUD_TIMEOUT: u64 = 120;
 /// How long a call that opens a Studio waits: longer than the host waits for the Studio and its
 /// bridge (hangar-places checks it), so a bridge that never reports reaches the agent as the host's
 /// own error rather than a timeout.
@@ -1113,9 +1197,9 @@ macro_rules! calls {
         pub trait Handler: Send + Sync + 'static {
             /// Opens a session for an agent (see `Register`).
             fn register(&self, call: Register) -> Result<Registered, ControlError>;
-            /// Where an approval stands right now. It must not wait for the user: the server holds
-            /// waits and asks again after each `Notifier::notify`. It may run the action once the user
-            /// allowed it, answering `Done`.
+            /// Where an approval stands right now. It must not wait for the user or for Roblox: the
+            /// server holds waits and asks again after each `Notifier::notify`. It answers `Running`
+            /// while an allowed action runs, and `Done` once it finished.
             fn approval(&self, _session: SessionId, _approval: ApprovalId) -> Result<ActionReply, ControlError> {
                 Err(unoffered(WaitApproval::OP))
             }
@@ -1145,7 +1229,8 @@ macro_rules! calls {
 
 calls! {
     SetTask => task -> String, 15;
-    /// Applies the game's rule: runs an allowed action and answers `Done`, or `Denied`, or `Pending`.
+    /// Applies the game's rule: starts an allowed action and answers `Running`, or `Denied`, or
+    /// `Pending`.
     ActionRequest => request -> ActionReply, CLOUD_TIMEOUT;
     RunLuau => run_luau -> LuauResult, 90;
     /// Generating a model can take Roblox two minutes, after the host's sync barrier (10 s).
@@ -1211,16 +1296,20 @@ mod tests {
             panic!()
         };
         assert_eq!(users, Some(vec![5, 7]));
+        // Without users, the host reads the entry first to keep them, so the key needs both.
+        let both = [("universe-datastores.objects", "read"), ("universe-datastores.objects", "update")];
+        assert_eq!(request.call.scopes(), both);
         let mut back = serde_json::to_value(&request).unwrap();
         back["params"].as_object_mut().unwrap().retain(|_, value| !value.is_null() && value != &json!([]));
         assert_eq!(back, wire);
 
         let publish = json!({"action": "publish", "env": "test", "target": "Lobby", "params": {"place": "Lobby"}});
-        let CloudCall::Publish { version_type, .. } = serde_json::from_value::<ActionRequest>(publish).unwrap().call
+        let CloudCall::Publish { version_type, replace, .. } =
+            serde_json::from_value::<ActionRequest>(publish).unwrap().call
         else {
             panic!()
         };
-        assert_eq!(version_type, VersionType::Published);
+        assert_eq!((version_type, replace), (VersionType::Published, false), "nothing is replaced unless asked");
         // Products, passes and settings take their fields beside the id, and null removes a link.
         let edit = json!({"action": "edit_pass", "params": {"pass": 9, "price": 50, "icon": "vip.png"}});
         let CloudCall::EditPass { pass, fields } = serde_json::from_value::<ActionRequest>(edit).unwrap().call else {

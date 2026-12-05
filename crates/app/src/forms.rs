@@ -96,8 +96,11 @@ pub struct KeyForm {
     name: Entity<InputState>,
     secret: Entity<InputState>,
     owner: Entity<InputState>,
-    /// The key's Roblox user, from the last check or the saved key.
+    /// The key's Roblox user, and its group for a group's key, from the last check or the saved key.
     user: Option<u64>,
+    group: Option<u64>,
+    /// Roblox says it reaches every experience, so games added later too; unchecking one ends it.
+    all: bool,
     /// Days until the key expires, empty for never.
     expires: Entity<InputState>,
     /// What `expires` was last set to, so an untouched field keeps the exact expiry, `expires_at`.
@@ -431,6 +434,7 @@ impl Hangar {
             .map_or((String::new(), String::new(), None, Vec::new(), Vec::new(), None), |k| {
                 (k.name.clone(), k.owner.clone(), k.user, k.universes.clone(), k.scopes.clone(), k.expires)
             });
+        let (group, all) = key.map_or((None, false), |k| (k.group, k.all_universes));
         let experience_names = key.map(|k| k.experience_names.clone()).unwrap_or_default();
         let hint = if index.is_some() {
             "Secret set. Paste a new one to replace it"
@@ -446,6 +450,8 @@ impl Hangar {
             secret,
             owner: input("Filled in from the key", owner, window, cx),
             user,
+            group,
+            all,
             expires: input("Filled in from the key", expires_was.clone(), window, cx),
             expires_was,
             expires_at,
@@ -491,21 +497,12 @@ impl Hangar {
         let Some(key) = self.account.keys.iter().find(|k| k.id == id).cloned() else { return };
         match info {
             Ok(info) => {
-                let all = self.account.workspaces.iter().flat_map(|w| w.experiences.iter().map(|e| e.universe_id));
-                let universes = info.reach.unwrap_or_else(|| all.collect());
-                let key = Key {
-                    user: info.user,
-                    owner: info.owner.unwrap_or(key.owner.clone()),
-                    universes,
-                    scopes: info.scopes,
-                    expires: info.expires,
-                    experience_names: info.experience_names,
-                    ..key
-                };
+                let expired = info.expired;
+                let key = info.update(key, &self.account);
                 let name = key.name.clone();
                 self.run(Command::SaveKey { key, secret: None });
-                if info.expired {
-                    self.show_notice(format!("Roblox says {name} has expired. Rotate it under Keys."));
+                if expired {
+                    self.show_notice(format!("Roblox says {name} has expired or is turned off. Rotate it under Keys."));
                 } else {
                     self.toast(format!("{name} checked with Roblox"), cx);
                 }
@@ -929,6 +926,8 @@ impl Hangar {
             set(&form.owner, owner, window, cx);
         }
         form.user = info.user;
+        form.group = info.group;
+        form.all = info.reach.is_none();
         form.experience_names = info.experience_names;
         form.expires_was = info.expires.map(|at| days_until(at, SystemTime::now())).unwrap_or_default();
         form.expires_at = info.expires;
@@ -937,7 +936,7 @@ impl Hangar {
         form.reach = info.reach.unwrap_or(all);
         form.scopes = info.scopes;
         form.set_check(if info.expired {
-            Check::Failed("Roblox says this key has expired".into())
+            Check::Failed("Roblox says this key has expired or is turned off".into())
         } else {
             Check::Checked
         });
@@ -973,17 +972,17 @@ impl Hangar {
             name,
             owner,
             user: form.user,
+            group: form.group,
             universes: form.reach.clone(),
+            all_universes: form.all,
             scopes: form.scopes.clone(),
             expires,
             last_used: None,
             experience_names: form.experience_names.clone(),
         };
         // The host stores the secret in Credential Manager before it lists the key.
+        // The host stores the secret first and says so if it cannot; the key listed is the answer.
         self.run(Command::SaveKey { key, secret: (!secret.is_empty()).then_some(Secret(secret)) });
-        if form.index.is_none() {
-            self.toast("Key added", cx);
-        }
         Ok(())
     }
 
@@ -1528,6 +1527,7 @@ impl Hangar {
                     choice_row(eid("reach", id))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(Overlay::Key(form)) = &mut this.overlay {
+                                form.all = false;
                                 match form.reach.iter().position(|u| *u == universe) {
                                     Some(at) => _ = form.reach.remove(at),
                                     None => form.reach.push(universe),
@@ -1564,7 +1564,9 @@ impl Hangar {
             true => (total > 0).then(|| format!("{on} of {total}")),
             false => Some("Filled in from the key".to_string()),
         };
+        let uploads = form.scopes.iter().any(|s| s.name == "asset");
         let empty = match form.reachable {
+            Some(_) if uploads => "It reaches no experience. Hangar uses it for uploads.",
             Some(_) => "It reaches none of your games' experiences.",
             None => "No experiences yet. Add universe IDs to a game first.",
         };

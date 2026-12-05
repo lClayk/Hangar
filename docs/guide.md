@@ -94,9 +94,9 @@ Each game sets a rule per action, separately for live and test:
 | --- | --- |
 | Read DataStores | Stores, entries, an entry's revisions |
 | Write DataStores | Writing and deleting entries |
-| Publish places | Building a place from its folder and publishing it |
+| Publish places | Building a place from its folder alone and publishing it, and restarting servers that run an older version |
 | Execute Luau | Luau in the place on Roblox's servers |
-| Upload assets | New assets from files |
+| Upload assets | New assets from files, owned by the key's user or group unless the agent names a group |
 | Read products and settings | Developer products, game passes, the experience's and its places' settings |
 | Edit products and passes | Creating and changing them, prices and icons included |
 | Edit experience settings | Name, description, devices, voice chat, private servers, social links, server size |
@@ -108,11 +108,15 @@ Each rule is one of:
 - **Ask**: an approval waits in your Inbox. Allow once or for the session.
 - **Deny**: refused.
 
-A new game allows everything on test. On live it allows reading DataStores, products and settings, and asks for the rest, running Luau included. Rules saved before an action existed start it at these defaults. Agents act on the test experience unless they name live. On a game with only a live experience, they must name it for anything but reads.
+A new game allows everything on test. On live it allows reading DataStores, products and settings, and asks for the rest, running Luau included. Rules saved before an action existed start it at these defaults. Agents act on the test experience unless they name live. On a game with only a live experience, they must name it for anything but reads and uploads.
 
 Rules cover Open Cloud only. In the place's own Studio, an agent's Luau and playtests run without them, with whatever access Studio has, DataStores included when Studio's API access is on. Protected keeps agents out of that Studio: they get a lane instead.
 
-When several keys reach an experience, Hangar picks, per action, a key with that action's scope there, preferring the one that expires last. Rules shows that key under each rule, "+N" for other keys (hover to compare them), and "No key" in orange when nothing can do an action you allow. Agents are told the same gaps.
+A publish replaces the whole place with what its files hold, so anything kept only in the published place (a map, terrain, lighting) is removed. Agents must say the files hold everything (`replace`), the approval says what gets replaced, and a protected place's live version is never published. Roblox also skips unions, SurfaceAppearance and Editable instances in such a publish; publish those from Studio.
+
+Allowed actions run in Hangar's background, so a long Luau script or upload never outlasts an agent's tool call: the agent waits for the result instead of asking again.
+
+When several keys reach an experience, Hangar picks, per call, a key with the scopes that call needs there, preferring the one that expires last. A key whose scopes cover every experience also reaches games added later, and a key with only the asset scope uploads for every game. When Roblox refuses a key, Hangar checks it with Roblox again, so a scope or experience added in Creator Hub counts from the next call. Hangar warns when it has not used a key for 50 days, since Roblox expires keys unused for 60. Rules shows that key under each rule, "+N" for other keys (hover to compare them), and "No key" in orange when nothing can do an action you allow. Agents are told the same gaps.
 
 ## Workspaces
 

@@ -336,7 +336,8 @@ mod tests {
         let (id, events) = (game.agents[0].id, game.agents[0].events.len());
 
         // An approval is appended; deciding it rewrites the file.
-        let ask = Ask { action: Action::Publish, env: Env::Live, target: "Arena".into(), detail: None };
+        let scopes = Action::Publish.scopes();
+        let ask = Ask { action: Action::Publish, scopes, env: Env::Live, target: "Arena".into(), detail: None };
         let Outcome::Asked(event) = game.request(0, &keys, ask, now) else { panic!() };
         store.append_event(id, &game.agents[0].events[event]).unwrap();
         let mut reloaded = store.load().unwrap().unwrap();

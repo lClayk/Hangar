@@ -16,8 +16,9 @@ const UPLOAD_LIMIT: Duration = Duration::from_secs(300);
 /// The asset types Open Cloud accepts uploads for, each with its own file formats:
 /// Animation (`model/x-rbxm`), Audio (`audio/mpeg`, `audio/ogg`, `audio/wav`, `audio/flac`),
 /// Decal and Image (`image/png`, `image/jpeg`, `image/bmp`, `image/tga`),
-/// Mesh (`model/x-file-mesh-data`), Model (`model/fbx`, `model/gltf+json`, `model/gltf-binary`,
-/// `model/x-rbxm`), Video (`video/mp4`, `video/mov`). Files are at most 20 MB.
+/// Mesh (`model/x-file-mesh-data`, only data from Asset Delivery), Model (`model/fbx`,
+/// `model/gltf+json`, `model/gltf-binary`, `model/x-rbxm`), Video (`video/mp4`, `video/mov`).
+/// `.rbxmx` files go as `model/x-rbxm` too. Files are at most 20 MB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum AssetType {
     Animation,
@@ -27,6 +28,15 @@ pub enum AssetType {
     Mesh,
     Model,
     Video,
+}
+
+/// A finished upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Uploaded {
+    pub id: u64,
+    /// Roblox's moderation state (`Approved`, `Reviewing`, `Rejected`), when it sent one. An asset
+    /// still in review shows blank in game.
+    pub moderation: Option<String>,
 }
 
 /// Who will own the asset.
@@ -87,25 +97,35 @@ struct Status {
 #[serde(rename_all = "camelCase")]
 struct Asset {
     asset_id: String,
+    moderation_result: Option<Moderation>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Moderation {
+    moderation_state: Option<String>,
 }
 
 impl Operation {
-    /// The asset ID once the operation is done, `None` while it runs.
-    fn finished(self) -> Result<Option<u64>, Error> {
+    /// The asset once the operation is done, `None` while it runs.
+    fn finished(self) -> Result<Option<Uploaded>, Error> {
         if !self.done {
             return Ok(None);
         }
         if let Some(error) = self.error {
             return Err(Error::Failed(error.message));
         }
-        let id = self.response.and_then(|asset| asset.asset_id.parse().ok());
-        id.map(Some).ok_or_else(|| Error::InvalidResponse("a finished upload without an asset ID".into()))
+        let asset = self.response.and_then(|asset| {
+            let moderation = asset.moderation_result.and_then(|result| result.moderation_state);
+            Some(Uploaded { id: asset.asset_id.parse().ok()?, moderation })
+        });
+        asset.map(Some).ok_or_else(|| Error::InvalidResponse("a finished upload without an asset ID".into()))
     }
 }
 
 impl Client {
-    /// Creates an asset from `file` and waits for Roblox to process it. Returns the asset ID.
-    /// `content_type` is one of the formats listed on [`AssetType`].
+    /// Creates an asset from `file` and waits for Roblox to process it. `content_type` is one of
+    /// the formats listed on [`AssetType`].
     pub fn upload_asset(
         &self,
         key: &ApiKey,
@@ -113,7 +133,7 @@ impl Client {
         file_name: &str,
         content_type: &str,
         file: &[u8],
-    ) -> Result<u64, Error> {
+    ) -> Result<Uploaded, Error> {
         let creator = match asset.creator {
             Creator::User(id) => CreatorJson::UserId(id.to_string()),
             Creator::Group(id) => CreatorJson::GroupId(id.to_string()),

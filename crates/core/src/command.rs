@@ -423,7 +423,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{Action, ApprovalState, Ask, Env, EventKind, NewPlaces, NewStudios, Outcome, Phase, SyncTool, demo};
+    use crate::{
+        Action, ApprovalState, Ask, Env, EventKind, NewPlaces, NewStudios, Outcome, Phase, Scopes, SyncTool, demo,
+    };
 
     fn account() -> (Account, SystemTime) {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
@@ -534,7 +536,8 @@ mod tests {
         // Asking for an approval brings it back, so nothing waits unseen.
         let index = account.workspaces[0].agents.iter().position(|a| a.id == agent).unwrap();
         let keys = account.keys.clone();
-        let ask = Ask { action: Action::Publish, env: Env::Live, target: "Lobby".into(), detail: None };
+        let scopes: Scopes = &[("universe-places", "write")];
+        let ask = Ask { action: Action::Publish, scopes, env: Env::Live, target: "Lobby".into(), detail: None };
         let asked = account.workspaces[0].request(index, &keys, ask, now);
         assert!(matches!(asked, Outcome::Asked(_)));
         assert!(!account.workspaces[0].agents[index].settled);

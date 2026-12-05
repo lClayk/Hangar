@@ -526,17 +526,22 @@ fn all() -> Vec<(Offered, Value)> {
                     deny, or ask the user, so this may wait. Each param says which actions take it. \
                     read_datastore: no datastore lists the stores, no entry lists a store's entries, else one entry \
                     (at revision, or its revisions). write_datastore keeps an entry's users and attributes unless \
-                    given; delete_entry deletes one. publish builds the place from your working copy. \
+                    given; delete_entry deletes one. publish replaces the whole place with a build of your \
+                    working copy's files alone: anything kept only in the published place (map, terrain, \
+                    lighting, UI made in Studio) is lost, so it needs replace true. restart_servers moves \
+                    players on servers of older versions to the latest. \
                     list_, get_, create_ and edit_ product or pass manage developer products and game passes. \
                     read_settings and edit_settings: the experience's settings, and a place's (name, description, \
                     server_size; the root place's name and description are the experience's). publish_message \
-                    reaches the live servers' MessagingService.",
+                    reaches the live servers' MessagingService. Long actions keep running in Hangar: when one \
+                    is still running or waiting, call wait; never ask again, which would run it twice.",
                 "inputSchema": {"type": "object", "required": ["action"],
                     "additionalProperties": false,
                     "properties": {
                         "action": {"type": "string", "enum": cloud_actions()},
                         "env": {"type": "string", "enum": ["live", "test"], "description": "Omit for the game's test \
-                            experience, or its only one; changing a live-only game needs live"},
+                            experience, or its only one; changing a live-only game needs live. Uploads belong to \
+                            no experience: env only picks the rule"},
                         "params": cloud_params()}},
             }),
         ),
@@ -544,7 +549,7 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::App,
             json!({
                 "name": "wait",
-                "description": "Keep waiting for an approval cloud reported as waiting.",
+                "description": "Keep waiting for a cloud action reported as waiting or running.",
                 "inputSchema": {"type": "object", "required": ["approval"], "additionalProperties": false,
                     "properties": {"approval": {"type": "integer"}}},
             }),
@@ -587,17 +592,25 @@ fn cloud_params() -> Value {
         "users": {"type": "array", "items": {"type": ["integer", "string"]},
             "description": "write_datastore: user IDs, as numbers or users/123"},
         "attributes": {"type": "object", "description": "write_datastore"},
+        "etag": string("write_datastore: the etag read_datastore gave; the write fails if the entry changed since. \
+            Pass it when you edit what you read"),
         "place": string("publish, execute_luau: one of the game's places. read_settings, edit_settings: the place \
-            whose name, description and server_size; default the root place"),
+            whose name, description and server_size; default the root place. restart_servers: default every place"),
         "version_type": {"type": "string", "enum": ["published", "saved"],
             "description": "publish: saved keeps the new version unpublished; default published"},
+        "replace": boolean("publish: true confirms the place becomes only what your files hold. Only for places \
+            whose files hold everything, map included; Roblox also skips unions, SurfaceAppearance and \
+            Editable instances, so publish those from Studio"),
+        "bleed_off_minutes": {"type": "integer", "minimum": 1, "maximum": 60,
+            "description": "restart_servers: stop matchmaking at once but keep old servers up this long; default \
+            restart them now"},
         "code": string("execute_luau"),
         "version": integer("execute_luau: a place version; default the latest"),
         "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 300, "description": "execute_luau; default 300"},
         "file": string("upload_asset: relative to your working directory; the format comes from its extension"),
-        "type": {"type": "string", "enum": ["image", "decal", "audio", "model", "mesh", "animation", "video"],
-            "description": "upload_asset"},
-        "group": integer("upload_asset: the owning group; default the key's own user"),
+        "type": {"type": "string", "enum": ["image", "decal", "audio", "model", "animation", "video"],
+            "description": "upload_asset: image for textures and UI (a decal ID is not an image ID)"},
+        "group": integer("upload_asset: the owning group; default the key's owner, its group for a group's key"),
         "product": integer("get_product, edit_product: its ID"),
         "pass": integer("get_pass, edit_pass: its ID"),
         "name": string("upload_asset, create_ and edit_ product or pass, edit_settings (the place's name)"),
@@ -608,8 +621,9 @@ fn cloud_params() -> Value {
         "icon": string("create_ and edit_ product or pass: a .png, .jpg or .bmp, relative to your working directory"),
         "server_size": {"type": "integer", "minimum": 1, "description": "edit_settings: the place's players per server"},
         "voice_chat": boolean("edit_settings"),
-        "private_server_price": integer("edit_settings: private servers on, at this price in Robux"),
-        "private_servers": boolean("edit_settings: false turns private servers off"),
+        "private_server_price": integer("edit_settings: private servers on, at this price in Robux. Changing the \
+            price cancels every private server subscription"),
+        "private_servers": boolean("edit_settings: false turns private servers off and shuts down every active one"),
         "devices": {"type": "object", "description": "edit_settings: devices players may join from, on or off",
             "additionalProperties": false, "properties": {
                 "desktop": {"type": "boolean"}, "mobile": {"type": "boolean"}, "tablet": {"type": "boolean"},
@@ -834,8 +848,10 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             docs::lookup(&data, &name, section.as_deref())
         }
         "cloud" => match session.call(&parse::<ActionRequest>(&with_params(args))?)? {
-            // Wait right away, so most approvals settle within this one call.
-            ActionReply::Pending { approval } => settled(session.call(&WaitApproval { approval })?),
+            // Wait right away, so most approvals and actions settle within this one call.
+            ActionReply::Pending { approval } | ActionReply::Running { approval } => {
+                settled(session.call(&WaitApproval { approval })?)
+            }
             reply => settled(reply),
         },
         "wait" => settled(session.call(&parse::<WaitApproval>(args)?)?),
@@ -1177,6 +1193,10 @@ fn settled(reply: ActionReply) -> Result<String, String> {
         ActionReply::Denied { reason } => Err(format!("Denied: {reason}")),
         ActionReply::Pending { approval } => Ok(format!(
             "Waiting for the user to approve it in Hangar's Inbox. Call wait with approval {} to keep waiting.",
+            approval.0
+        )),
+        ActionReply::Running { approval } => Ok(format!(
+            "Still running on Roblox. Call wait with approval {} for its result; asking again would run it twice.",
             approval.0
         )),
     }
