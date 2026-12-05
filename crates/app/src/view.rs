@@ -10,7 +10,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
     Account, Action, AgentId, BridgeStatus, ColorMode, Command, Decision, Env, Key, LaneStudio, Level, OpenStudio,
-    Rule, Settings, SkillScope, Snapshot, Status, Studio, Switcher, SyncState, Workspace, WorkspaceId, after_removal,
+    OutputLine, Rule, Settings, SkillScope, Snapshot, Status, Studio, Switcher, SyncState, Workspace, WorkspaceId,
+    after_removal,
 };
 
 use crate::forms::{Field, GameFields, Overlay, SkillEditor};
@@ -164,6 +165,8 @@ pub struct Hangar {
     pub output_open: bool,
     pub output_filter: Option<Level>,
     pub output_lines: HashSet<usize>,
+    /// The Output lines selected for copying.
+    pub output_selection: crate::agent::LineSelection,
     pub output_scroll: ScrollHandle,
     /// G was pressed: the next key picks a page (see `on_key`).
     chord: bool,
@@ -379,6 +382,7 @@ impl Hangar {
             output_open: true,
             output_filter: None,
             output_lines: HashSet::new(),
+            output_selection: Default::default(),
             output_scroll: ScrollHandle::new(),
             chord: false,
             diff_seq: 0,
@@ -444,6 +448,10 @@ impl Hangar {
             "escape" if self.menu.is_some() => self.close_menu(cx),
             "escape" if self.updates.open => self.close_updates(cx),
             "escape" if matches!(self.page, Page::Settings(_)) => self.go(self.back, cx),
+            "escape" if free && self.output_selection.any() => {
+                self.output_selection.clear();
+                cx.notify();
+            }
             "up" if menu => self.menu_step(-1, cx),
             "down" if menu => self.menu_step(1, cx),
             "enter" if menu => self.menu_enter(window, cx),
@@ -460,6 +468,10 @@ impl Hangar {
             "up" if palette => self.palette_step(-1, cx),
             "down" if palette => self.palette_step(1, cx),
             "k" if ctrl && !self.setting_up() => self.open_palette(window, cx),
+            "c" if ctrl && bare && self.output_selection.any() => match self.page {
+                Page::Agent(index) => self.copy_output(index, cx),
+                _ => return,
+            },
             "," if ctrl && !self.setting_up() => self.go(Page::Settings(Section::Appearance), cx),
             "a" if free && ctrl_shift => self.decide_top(Decision::Allow, cx),
             "d" if free && ctrl_shift => self.decide_top(Decision::Deny, cx),
@@ -510,6 +522,7 @@ impl Hangar {
         self.page = page;
         self.motion.clear();
         self.output_lines.clear();
+        self.output_selection.clear();
         self.output_scroll.scroll_to_bottom();
         self.flipped = None;
         self.slid = None;
@@ -820,10 +833,14 @@ impl Hangar {
             }
         }
         self.motion.add(diff(&self.account, &self.studios, &account, &snapshot.studios));
-        let output_before = match self.page {
-            Page::Agent(index) => self.workspace().agents.get(index).map_or(0, |a| a.output.len()),
-            _ => 0,
-        };
+        // The agent page's Output length and newest line, to tell new lines from old.
+        let (len, last) = match self.page {
+            Page::Agent(index) => {
+                self.workspace().agents.get(index).map(|a| (a.output.len(), a.output.last().cloned()))
+            }
+            _ => None,
+        }
+        .unwrap_or_default();
         // Someone scrolled up to read an older line keeps their place.
         let (offset, max) = (self.output_scroll.offset(), self.output_scroll.max_offset());
         let at_bottom = -offset.y >= max.y - px(4.);
@@ -847,12 +864,26 @@ impl Hangar {
         {
             self.picked = Picked::All;
         }
-        // The Output drawer keeps to the newest line while it is scrolled to the bottom.
         if let Page::Agent(index) = self.page
-            && at_bottom
-            && self.workspace().agents.get(index).is_some_and(|a| a.output.len() != output_before)
+            && let Some(output) = self.workspace().agents.get(index).map(|a| &a.output)
         {
-            self.output_scroll.scroll_to_bottom();
+            let same = |a: &OutputLine, b: &OutputLine| a.at == b.at && a.text == b.text;
+            let moved = match (&last, output.last()) {
+                (Some(old), Some(new)) => !same(old, new),
+                (old, new) => old.is_some() != new.is_some(),
+            };
+            // Past its cap the host drops lines from the front: unfolded and selected lines keep
+            // to theirs.
+            let at = last.as_ref().and_then(|old| output.iter().rposition(|l| same(l, old)));
+            let dropped = at.map_or(0, |at| len.saturating_sub(1 + at));
+            if dropped > 0 {
+                self.output_lines = self.output_lines.iter().filter_map(|i| i.checked_sub(dropped)).collect();
+                self.output_selection.shift(dropped);
+            }
+            // The Output drawer keeps to the newest line while it is scrolled to the bottom.
+            if at_bottom && moved {
+                self.output_scroll.scroll_to_bottom();
+            }
         }
         self.refresh_sync_log();
         cx.notify();
@@ -1770,6 +1801,7 @@ pub fn shortcuts() -> Vec<(&'static str, &'static str)> {
         ("Ctrl Shift A", "Allow the approval in focus"),
         ("Ctrl Shift D", "Deny the approval in focus"),
         ("Ctrl ,", "Settings"),
+        ("Ctrl C", "Copy the selected Output lines"),
         ("?", "These shortcuts"),
     ];
     all.extend(CHORDS.iter().map(|(_, _, name, keys)| (*keys, *name)));

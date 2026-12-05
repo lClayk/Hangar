@@ -2,7 +2,7 @@
 //! summary, what it changed in Studio, timeline) beside a 300px panel of its properties, session
 //! allowances and Studio's Output; and the read-only diff sheet its changed files open.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -567,7 +567,7 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
             }))
     });
 
-    let output = (!agent.output.is_empty()).then(|| output(view, agent, cx));
+    let output = (!agent.output.is_empty()).then(|| output(view, index, cx));
     let open = output.is_some() && view.output_open;
     let end = if live {
         button("end-session", "End session", Tone::Danger, Some("stop"))
@@ -618,9 +618,130 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         )
 }
 
+/// The Output lines picked for copying, by index into the agent's output: a drag from one line
+/// to another or Shift+click picks the range between, Ctrl+click adds or removes one. A plain
+/// click picks nothing; it unfolds the line.
+#[derive(Default)]
+pub struct LineSelection {
+    lines: BTreeSet<usize>,
+    anchor: Option<usize>,
+    /// The left button went down on a line without Ctrl and is still held.
+    held: bool,
+    /// The held press reached another line, so its release is not a click.
+    dragged: bool,
+}
+
+impl LineSelection {
+    /// A plain or Shift press on `line`: Shift picks the range from the anchor, a plain press
+    /// starts over from `line`.
+    pub fn press(&mut self, line: usize, shift: bool) {
+        if shift {
+            self.extend(line);
+        } else {
+            self.lines.clear();
+            self.anchor = Some(line);
+        }
+        self.held = true;
+        self.dragged = false;
+    }
+
+    /// The mouse moved over `line`, `held` telling whether the left button is down; true when
+    /// the selection changed.
+    pub fn hover(&mut self, line: usize, held: bool) -> bool {
+        if !self.held || !held {
+            self.held = false;
+            return false;
+        }
+        if !self.dragged && self.anchor == Some(line) {
+            return false;
+        }
+        self.dragged = true;
+        self.extend(line)
+    }
+
+    /// The press ended in a drag across lines, not a click.
+    pub fn dragged(&self) -> bool {
+        self.dragged
+    }
+
+    pub fn toggle(&mut self, line: usize) {
+        if !self.lines.remove(&line) {
+            self.lines.insert(line);
+        }
+        self.anchor = Some(line);
+    }
+
+    /// Every line from the anchor to `line`, in either direction; false when that changed nothing.
+    fn extend(&mut self, line: usize) -> bool {
+        let anchor = *self.anchor.get_or_insert(line);
+        let lines: BTreeSet<usize> = (anchor.min(line)..=anchor.max(line)).collect();
+        let changed = lines != self.lines;
+        self.lines = lines;
+        changed
+    }
+
+    pub fn clear(&mut self) {
+        *self = LineSelection::default();
+    }
+
+    pub fn any(&self) -> bool {
+        !self.lines.is_empty()
+    }
+
+    pub fn contains(&self, line: usize) -> bool {
+        self.lines.contains(&line)
+    }
+
+    /// The output dropped `dropped` lines from its front: the rest stay selected.
+    pub fn shift(&mut self, dropped: usize) {
+        self.lines = self.lines.iter().filter_map(|i| i.checked_sub(dropped)).collect();
+        self.anchor = self.anchor.and_then(|i| i.checked_sub(dropped));
+    }
+
+    /// The lines Copy takes from output lines of `levels`: the selected ones `filter` shows, or
+    /// every one it shows when it shows none of those; and whether they are a selection.
+    pub fn copied(&self, levels: impl IntoIterator<Item = Level>, filter: Option<Level>) -> (Vec<usize>, bool) {
+        let shown: Vec<usize> = levels
+            .into_iter()
+            .enumerate()
+            .filter(|(_, level)| filter.is_none_or(|f| f == *level))
+            .map(|(i, _)| i)
+            .collect();
+        let picked: Vec<usize> = shown.iter().copied().filter(|i| self.lines.contains(i)).collect();
+        if picked.is_empty() { (shown, false) } else { (picked, true) }
+    }
+}
+
+impl Hangar {
+    /// The lines the Output's copy button takes for the agent at `index`, with its tooltip.
+    fn output_copy(&self, index: usize) -> (Vec<usize>, String) {
+        let Some(agent) = self.workspace().agents.get(index) else { return Default::default() };
+        let (lines, selected) = self.output_selection.copied(agent.output.iter().map(|l| l.level), self.output_filter);
+        let hint = match (selected, lines.len(), self.output_filter) {
+            (true, 1, _) => "Copy 1 selected line".to_string(),
+            (true, n, _) => format!("Copy {n} selected lines"),
+            (false, _, Some(Level::Warning)) => "Copy warnings".to_string(),
+            (false, _, Some(Level::Error)) => "Copy errors".to_string(),
+            (false, ..) => "Copy all".to_string(),
+        };
+        (lines, hint)
+    }
+
+    /// Copies the lines `output_copy` takes, one per line as shown; also Ctrl+C.
+    pub fn copy_output(&mut self, index: usize, cx: &mut Context<Hangar>) {
+        let (lines, _) = self.output_copy(index);
+        let Some(agent) = self.workspace().agents.get(index) else { return };
+        let text = lines.iter().map(|&i| agent.output[i].text.as_str()).collect::<Vec<_>>().join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.toast("Output copied", cx);
+    }
+}
+
 /// Studio's Output for the agent's lane, docked in the panel: counts in its header, a filter for
-/// warnings or errors, Copy all, and lines that unfold when clicked. It keeps to the newest line.
-fn output(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
+/// warnings or errors, a copy button for the selected or shown lines, and lines to select, which
+/// also unfold when clicked. It keeps to the newest line.
+fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
+    let agent = &view.workspace().agents[index];
     let open = view.output_open;
     let count = |level: Level| agent.output.iter().filter(|l| l.level == level).count();
     let (warnings, errors) = (count(Level::Warning), count(Level::Error));
@@ -639,7 +760,7 @@ fn output(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
             format!("{warnings} warn")
         }));
     }
-    let text: String = agent.output.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+    let (_, hint) = view.output_copy(index);
     let header = div()
         .id("output-head")
         .flex()
@@ -658,10 +779,9 @@ fn output(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
         .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child("Output"))
         .child(counts)
         .child(div().flex_1())
-        .child(icon_button("output-copy", "copy", "Copy all").on_click(cx.listener(move |this, _, _, cx| {
+        .child(icon_button("output-copy", "copy", hint).on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-            this.toast("Output copied", cx);
+            this.copy_output(index, cx);
         })))
         .child(icon(if open { "chevron-down" } else { "chevron-up" }, 14., c().muted));
     let drawer =
@@ -702,7 +822,15 @@ fn output(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
         .track_scroll(&view.output_scroll)
         .font_family(MONO)
         .text_size(TEXT_SM)
-        .line_height(px(19.));
+        .line_height(px(19.))
+        // A press between or below the lines clears the selection; a line's press stops here.
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.output_selection.clear();
+                cx.notify();
+            }),
+        );
     for (i, line) in agent.output.iter().enumerate() {
         if view.output_filter.is_some_and(|level| line.level != level) {
             continue;
@@ -713,6 +841,7 @@ fn output(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
             Level::Error => c().red,
         };
         let unfolded = view.output_lines.contains(&i);
+        let selected = view.output_selection.contains(i);
         log = log.child(
             div()
                 .id(eid("output-line", i))
@@ -723,8 +852,31 @@ fn output(view: &Hangar, agent: &Agent, cx: &mut Context<Hangar>) -> Div {
                 .mx(px(-4.))
                 .cursor_pointer()
                 .rounded(px(4.))
-                .hover(|s| s.bg(rgba(c().lift)))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .when(selected, |d| d.bg(rgba(c().selection)))
+                .when(!selected, |d| d.hover(|s| s.bg(rgba(c().lift))))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let sel = &mut this.output_selection;
+                        match e.modifiers.control || e.modifiers.platform {
+                            true => sel.toggle(i),
+                            false => sel.press(i, e.modifiers.shift),
+                        }
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                    if this.output_selection.hover(i, e.pressed_button == Some(MouseButton::Left)) {
+                        cx.notify();
+                    }
+                }))
+                // A plain click, not the end of a drag, unfolds the line.
+                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                    let m = e.modifiers();
+                    if m.control || m.platform || m.shift || this.output_selection.dragged() {
+                        return;
+                    }
                     if !this.output_lines.remove(&i) {
                         this.output_lines.insert(i);
                     }
@@ -925,4 +1077,41 @@ pub fn diff_sheet(sheet: &DiffSheet, height: f32, cx: &mut Context<Hangar>) -> D
                 .border_color(rgb(c().border_2))
                 .child(body),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Level, LineSelection};
+
+    #[test]
+    fn copy_takes_the_selected_lines_the_filter_shows() {
+        use Level::{Error as E, Output as O, Warning as W};
+        let levels = [O, W, E, O, W, O];
+        let mut sel = LineSelection::default();
+        // Nothing selected: everything the filter shows.
+        assert_eq!(sel.copied(levels, None), (vec![0, 1, 2, 3, 4, 5], false));
+        assert_eq!(sel.copied(levels, Some(W)), (vec![1, 4], false));
+        // A click picks nothing.
+        sel.press(4, false);
+        assert!(!sel.hover(4, true));
+        assert!(!sel.dragged() && !sel.any());
+        // A drag up from 4 to 1, then Ctrl+click drops 2 and adds 5.
+        sel.press(4, false);
+        assert!(sel.hover(1, true));
+        assert!(!sel.hover(1, true));
+        assert!(sel.dragged());
+        // Moving with the button up ends the drag.
+        assert!(!sel.hover(5, false));
+        assert!(!sel.hover(5, true));
+        sel.toggle(2);
+        sel.toggle(5);
+        assert_eq!(sel.copied(levels, None), (vec![1, 3, 4, 5], true));
+        // Warn on: only the selected warnings, even though the range spans other lines.
+        assert_eq!(sel.copied(levels, Some(W)), (vec![1, 4], true));
+        // None of the selected lines is an error: every error.
+        assert_eq!(sel.copied(levels, Some(E)), (vec![2], false));
+        // Two lines dropped from the front keep the rest selected.
+        sel.shift(2);
+        assert_eq!(sel.copied(levels[2..].iter().copied(), None).0, vec![1, 2, 3]);
+    }
 }
