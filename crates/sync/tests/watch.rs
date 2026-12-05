@@ -25,3 +25,39 @@ fn changes_arrive_in_batches_without_ignored_writes() {
     }
     assert!(!seen.contains(&ours), "{seen:?}");
 }
+
+#[test]
+fn a_file_rewritten_nonstop_does_not_hold_back_other_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::path::absolute(dir.path()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let _watcher = Watcher::new(vec![root.clone()], move |paths| {
+        let _ = tx.send(paths);
+    })
+    .unwrap();
+    let (noisy, edit) = (root.join("tool.log"), root.join("Edit.luau"));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let noise = std::thread::spawn({
+        let (noisy, stop) = (noisy.clone(), stop.clone());
+        move || {
+            for n in 0.. {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                std::fs::write(&noisy, format!("tick {n}")).unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let at = std::time::Instant::now();
+    std::fs::write(&edit, "return 1").unwrap();
+    let mut seen = false;
+    while !seen && at.elapsed() < Duration::from_secs(5) {
+        seen = rx.recv_timeout(Duration::from_secs(5)).is_ok_and(|batch| batch.contains(&edit));
+    }
+    let waited = at.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    noise.join().unwrap();
+    assert!(seen && waited < Duration::from_secs(2), "the edit arrived after {waited:?}");
+}

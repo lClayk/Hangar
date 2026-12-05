@@ -63,10 +63,10 @@ addition. Studio maps ids to instances:
 - Instances in an `added` model carry `HangarId` the same way.
 - A Studio that did not open Hangar's build gets a `hydrate` message on its first poll: the synced
   services as `{ id, name, className, children }`, scripts with `hash` (djb2 of their Source, mod
-  2^32). That is a published place, a reloaded plugin (a new
-  bridge id from a Studio Hangar knows), a Studio that outlived a restart of Hangar, a Studio of a
-  target whose sync restarted, one too far behind for the patches Hangar keeps (256), and one whose
-  patch failed. The bridge matches children by name and class in order, reports the counts
+  2^32). That is a published place, a reloaded plugin (a new bridge id from a Studio Hangar knows),
+  a Studio that outlived a restart of Hangar, a Studio of a target whose sync restarted, one too
+  far behind for the patches Hangar keeps (256, holding 64 MB of models and sources at most), and
+  one whose patch failed. The bridge matches children by name and class in order, reports the counts
   (`hydrated`), and changes nothing in the place: matched instances keep their Studio content until
   their file changes, and missing ones are not added. A hydrate resets the bridge's `synced`. Bridge 5
   also reports where they differ (`diverged`, see Divergence).

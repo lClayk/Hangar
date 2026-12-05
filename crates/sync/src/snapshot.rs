@@ -538,7 +538,7 @@ impl<'a> Builder<'a> {
             })?,
             Middleware::Csv => self.parsed(path, localization_table)?,
             Middleware::JsonModel => self.parsed(path, |t| json_model(&JsonModel::parse(t)?, true))?,
-            Middleware::Rbxm => self.binary(path, |b| rbx_binary::from_reader(b).map_err(|e| e.to_string()))?,
+            Middleware::Rbxm => self.binary(path, crate::dom::read_binary)?,
             Middleware::Rbxmx => self.binary(path, |b| rbx_xml::from_reader_default(b).map_err(|e| e.to_string()))?,
         };
         node.name = name.clone();

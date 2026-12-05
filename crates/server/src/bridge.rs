@@ -32,8 +32,10 @@ pub const BRIDGE_PORT: u16 = 34881;
 const MAX_BODY: usize = 1024 * 1024;
 /// Studio's changes can carry models of what was added; the bridge splits batches larger than this.
 const MAX_CHANGES_BODY: usize = 32 * 1024 * 1024;
-/// Each open Studio holds one worker with its poll, and its playtest another.
-const WORKERS: usize = 16;
+/// Each open Studio holds one worker with its poll, and its playtest another; once all are held,
+/// every other request waits for a poll to end (up to BRIDGE_HOLD). Enough for 32 Studios with
+/// playtests (lanes add up); an idle worker only waits on the listener.
+const WORKERS: usize = 64;
 
 /// The DataModel a bridge runs in: Edit mode, a playtest's server, or a playtest's client. A client
 /// cannot make HTTP requests: it never polls, and its Output arrives through its server.

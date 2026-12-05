@@ -13,6 +13,15 @@ use crate::snapshot::{Node, attribute_text};
 /// The attribute that carries a node's id into Studio.
 pub const ID_ATTRIBUTE: &str = "HangarId";
 
+/// Reads a binary model or place. rbx_binary panics on some damaged files, such as one cut short
+/// mid-save; that is an error here, so a bad file never takes down the thread reading it.
+pub fn read_binary(bytes: &[u8]) -> Result<WeakDom, String> {
+    match std::panic::catch_unwind(|| rbx_binary::from_reader(bytes)) {
+        Ok(read) => read.map_err(|e| e.to_string()),
+        Err(_) => Err("it is damaged or incomplete".into()),
+    }
+}
+
 /// Builds instances from nodes into one dom, then resolves references between them.
 pub(crate) struct DomBuilder<'a> {
     pub dom: WeakDom,

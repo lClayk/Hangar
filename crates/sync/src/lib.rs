@@ -47,7 +47,7 @@ use serde_json::{Value, json};
 use snapshot::{Builder, Node};
 use vfs::{Vfs, normalize};
 
-pub use dom::{ID_ATTRIBUTE, source_hash};
+pub use dom::{ID_ATTRIBUTE, read_binary, source_hash};
 pub use import::{ImportRoot, Imported, import};
 pub use journal::JOURNAL_ENTRIES;
 pub use watch::Watcher;
@@ -303,11 +303,8 @@ impl Tree {
     /// Reloads what the changed paths affect (files, directories, the project file or a nested one),
     /// and returns the change, or `None` when the tree did not change.
     pub fn refresh(&mut self, changed: &[PathBuf]) -> Option<Patch> {
-        let mut relevant = false;
-        for path in changed {
-            relevant |= self.vfs.invalidate(&normalize(path));
-        }
-        if !relevant {
+        let changed: Vec<PathBuf> = changed.iter().map(|p| normalize(p)).collect();
+        if !self.vfs.invalidate(&changed) {
             return None;
         }
         let new = self.snapshot()?; // the root project failed to load: keep the last tree

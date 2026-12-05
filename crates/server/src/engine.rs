@@ -48,6 +48,9 @@ pub const MAX_PLACE_NAME: usize = 255;
 const MAX_SELECTED: usize = 50;
 /// Patches kept per target for Studios catching up; one further behind matches the tree again.
 const PATCHES_KEPT: usize = 256;
+/// And the most bytes of models and sources they hold together (the newest is always kept): a big
+/// model file added again and again must not keep a copy per revision.
+const PATCH_BYTES: usize = 64 * 1024 * 1024;
 /// How long the sync barrier waits for every Studio to apply the latest change.
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a file just written has to reach the watcher before the barrier flushes it. The OS
@@ -359,6 +362,15 @@ impl Target {
             output: VecDeque::new(),
         }
     }
+
+    /// Keep a patch for Studios catching up, dropping the oldest past PATCHES_KEPT or PATCH_BYTES.
+    fn queue(&mut self, queued: Queued) {
+        self.patches.push_back(queued);
+        let mut size: usize = self.patches.iter().map(|q| q.size).sum();
+        while self.patches.len() > PATCHES_KEPT || (size > PATCH_BYTES && self.patches.len() > 1) {
+            size -= self.patches.pop_front().map_or(0, |q| q.size);
+        }
+    }
 }
 
 /// One revision of a target's tree, kept for Studios catching up.
@@ -371,12 +383,19 @@ struct Queued {
     /// Ids it updated or removed: a Studio's edit to one of them, made before it applied this,
     /// loses to the file.
     touched: HashSet<String>,
+    /// The bytes of models and sources it carries, for PATCH_BYTES.
+    size: usize,
 }
 
 impl Queued {
     fn new(patch: &Patch, origin: Option<u64>) -> Queued {
         let touched = patch.updated.iter().map(|u| u.id.clone()).chain(patch.removed.iter().cloned()).collect();
-        Queued { revision: patch.revision, patch: patch.to_json(), origin, touched }
+        let updated = patch.updated.iter().map(|u| {
+            let source = u.source.as_ref().map_or(0, String::len);
+            source + u.model.as_ref().map_or(0, Vec::len) + u.attributes.as_ref().map_or(0, Vec::len)
+        });
+        let size = patch.added.iter().map(|a| a.model.len()).chain(updated).sum();
+        Queued { revision: patch.revision, patch: patch.to_json(), origin, touched, size }
     }
 
     /// The `sync` message for `bridge`: the patch, or for the Studio that made it, only its revision.
@@ -643,6 +662,16 @@ fn strip_ansi(line: &str) -> String {
         }
     }
     out
+}
+
+/// The log line for what a Studio edit wrote: the first few files, then how many more, so a batch
+/// of hundreds stays one readable line (the full list travels with the line's `StudioWrite`).
+fn edit_line(files: &[String]) -> String {
+    const SHOWN: usize = 5;
+    match files.len().checked_sub(SHOWN).filter(|more| *more > 0) {
+        Some(more) => format!("Studio edit: {} and {more} more", files[..SHOWN].join(", ")),
+        None => format!("Studio edit: {}", files.join(", ")),
+    }
 }
 
 /// FNV-1a, for short stable names derived from paths.
@@ -1091,10 +1120,7 @@ impl Server {
                     patch.updated.len()
                 ));
                 target.revision = patch.revision;
-                target.patches.push_back(Queued::new(patch, origin));
-                if target.patches.len() > PATCHES_KEPT {
-                    target.patches.pop_front();
-                }
+                target.queue(Queued::new(patch, origin));
             }
             lines.extend(fresh.into_iter().map(|error| format!("Error: {error}")));
             if cleared {
@@ -1355,7 +1381,7 @@ impl Server {
         // "Studio edit: wrote ..." then a "Not written: ..." line per skipped change; the first
         // line carries the batch.
         let lines: Vec<String> = (!files.is_empty())
-            .then(|| format!("Studio edit: {}", files.join(", ")))
+            .then(|| edit_line(&files))
             .into_iter()
             .chain(skipped.iter().map(|line| format!("Not written: {line}")))
             .collect();

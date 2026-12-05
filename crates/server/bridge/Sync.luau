@@ -740,15 +740,31 @@ function Sync.hydrate(roots: any): (Counts, Diverged)
 			error("children must be a list", 0)
 		end
 		local claimed: { [Instance]: boolean } = {}
+		-- Children by class and name, in order: each node takes the first of its kind not taken
+		-- yet. Scanning every child per node froze Studio for minutes on a model with thousands.
+		local byKind: { [string]: { Instance } } = {}
+		local taken: { [string]: number } = {}
+		for _, child in children do
+			local kind = child.ClassName .. "\0" .. child.Name
+			local list = byKind[kind]
+			if list then
+				table.insert(list, child)
+			else
+				byKind[kind] = { child }
+			end
+		end
 		for _, node in ipairs(nodes) do
 			if type(node) ~= "table" or type(node.id) ~= "string" then
 				error("each node needs an id", 0)
 			end
 			local hit: Instance? = nil
-			for _, child in children do
-				if not claimed[child] and child.Name == node.name and child.ClassName == node.className then
-					hit = child
-					break
+			if type(node.name) == "string" and type(node.className) == "string" then
+				local kind = node.className .. "\0" .. node.name
+				local at = (taken[kind] or 0) + 1
+				local list = byKind[kind]
+				hit = list and list[at]
+				if hit then
+					taken[kind] = at
 				end
 			end
 			if hit then
