@@ -1252,8 +1252,9 @@ impl Server {
     }
 
     /// Whether a bridge that sends its Studio's edits back should: its target syncs with two-way
-    /// sync on, and it is not hydrating or choosing a side. False for a Studio without a target (a removed
-    /// place, a restarted host), so it stops watching. None for a bridge that does not send them.
+    /// sync on, and it is not hydrating or choosing a side. False for a Studio without a target (a
+    /// removed place, a restarted host), so it stops watching. None for a bridge that does not send
+    /// them.
     fn writeback_for(&self, bridge: u64) -> Option<bool> {
         let state = self.lock();
         let watches =
