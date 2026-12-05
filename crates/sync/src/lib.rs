@@ -47,7 +47,7 @@ use serde_json::{Value, json};
 use snapshot::{Builder, Node};
 use vfs::{Vfs, normalize};
 
-pub use dom::{ID_ATTRIBUTE, read_binary, source_hash};
+pub use dom::{ID_ATTRIBUTE, PIVOT_ATTRIBUTE, read_binary, source_hash};
 pub use import::{ImportRoot, Imported, import};
 pub use journal::JOURNAL_ENTRIES;
 pub use project::{ProjectInfo, is_project_file, project_info};
@@ -325,13 +325,14 @@ impl Tree {
         Some(patch)
     }
 
-    /// An rbxl of the whole DataModel, `HangarId` on every synced instance, and the given string
-    /// attributes on ServerStorage (added if the project has none and there are attributes).
+    /// An rbxl of the whole DataModel for Studio: `HangarId` on every synced instance, saved pivots
+    /// stamped, and the given string attributes on ServerStorage (added if the project has none and
+    /// there are attributes).
     pub fn place_file(&self, server_storage_attributes: &[(&str, &str)]) -> Result<Vec<u8>, String> {
         if self.root.class != "DataModel" {
             return Err(format!("{} is not a place: its root is a {}", self.root.name, self.root.class));
         }
-        let mut builder = dom::DomBuilder::new(InstanceBuilder::new("DataModel"));
+        let mut builder = dom::DomBuilder::for_studio(InstanceBuilder::new("DataModel"));
         let root = builder.dom.root_ref();
         let ids = diff::child_ids(diff::ROOT_ID, &self.root.children);
         for (child, id) in self.root.children.iter().zip(&ids) {
@@ -367,7 +368,7 @@ impl Tree {
         if self.root.class == "DataModel" {
             return Err(format!("{} is a place; build a place file instead", self.root.name));
         }
-        dom::model(&self.root, None, true)
+        self.build(Format::Rbxm)
     }
 
     /// The project as a file, as `rojo build` writes it: a place (.rbxl, .rbxlx) of a project whose

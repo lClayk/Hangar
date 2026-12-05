@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rbx_dom_weak::types::{Color3uint8, FontStyle, Ref, Variant};
+use rbx_dom_weak::types::{CFrame, Color3uint8, FontStyle, Matrix3, Ref, Variant, Vector3};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use rbx_reflection::Scriptability;
 use serde_json::{Value, json};
@@ -13,6 +13,10 @@ use crate::snapshot::{Node, attribute_text};
 
 /// The attribute that carries a node's id into Studio.
 pub const ID_ATTRIBUTE: &str = "HangarId";
+/// The attribute that carries a saved pivot into Studio, which may not load it from a place file
+/// (see `saved_pivot`); the bridge sets the pivot from it and removes it. A "__" name, so older
+/// bridges never write it back to files.
+pub const PIVOT_ATTRIBUTE: &str = "__HangarPivot";
 
 /// Reads a binary model or place. rbx_binary panics on some damaged files, such as one cut short
 /// mid-save; that is an error here, so a bad file never takes down the thread reading it.
@@ -23,12 +27,28 @@ pub fn read_binary(bytes: &[u8]) -> Result<WeakDom, String> {
     }
 }
 
+/// A pivot a model file saved: a Model's `WorldPivotData`, or a part's `PivotOffset` when it is
+/// not the identity. A place file Hangar builds holds them, yet Studio opening it can drop
+/// `WorldPivotData` (every Model's pivot at its bounding box center), so what Hangar sends to Studio
+/// also carries each as [`PIVOT_ATTRIBUTE`].
+fn saved_pivot(node: &Node) -> Option<CFrame> {
+    let identity = CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity());
+    match (node.props.get("WorldPivotData"), node.props.get("PivotOffset")) {
+        (Some(Variant::OptionalCFrame(pivot)), _) => *pivot,
+        (_, Some(Variant::CFrame(offset))) if *offset != identity => Some(*offset),
+        _ => None,
+    }
+}
+
 /// Builds instances from nodes into one dom, then resolves references between them.
 pub(crate) struct DomBuilder<'a> {
     pub dom: WeakDom,
     inserted: Vec<(Ref, &'a Node)>,
     by_file_index: HashMap<(&'a Path, u32), Ref>,
     by_rojo_id: HashMap<&'a str, Option<Ref>>,
+    /// Stamp saved pivots ([`PIVOT_ATTRIBUTE`]): set for what Studio loads from Hangar, never for a
+    /// build written as Rojo writes it.
+    pivots: bool,
 }
 
 impl<'a> DomBuilder<'a> {
@@ -38,7 +58,13 @@ impl<'a> DomBuilder<'a> {
             inserted: Vec::new(),
             by_file_index: HashMap::new(),
             by_rojo_id: HashMap::new(),
+            pivots: false,
         }
+    }
+
+    /// A builder for what Hangar sends to Studio, saved pivots stamped.
+    pub fn for_studio(root: InstanceBuilder) -> Self {
+        DomBuilder { pivots: true, ..DomBuilder::new(root) }
     }
 
     /// Inserts `node` under `parent`, with its descendants when `children` is set. With the node's
@@ -49,12 +75,18 @@ impl<'a> DomBuilder<'a> {
         for (key, value) in &node.props {
             builder.add_property(key.as_str(), value.clone());
         }
-        if let Some(id) = id {
+        let pivot = if self.pivots { saved_pivot(node) } else { None };
+        if id.is_some() || pivot.is_some() {
             let mut attributes = match node.props.get("Attributes") {
                 Some(Variant::Attributes(a)) => a.clone(),
                 _ => Default::default(),
             };
-            attributes.insert(ID_ATTRIBUTE.to_string(), Variant::String(id.to_string()));
+            if let Some(id) = id {
+                attributes.insert(ID_ATTRIBUTE.to_string(), Variant::String(id.to_string()));
+            }
+            if let Some(pivot) = pivot {
+                attributes.insert(PIVOT_ATTRIBUTE.to_string(), Variant::CFrame(pivot));
+            }
             builder.add_property("Attributes", attributes);
         }
         let referent = self.dom.insert(parent, builder);
@@ -117,9 +149,10 @@ pub(crate) fn write(dom: &WeakDom, roots: &[Ref]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// An rbxm of `node`: its whole subtree, or the instance alone. With its `id`, stamped with ids.
+/// An rbxm of `node` for Studio: its whole subtree, or the instance alone, saved pivots stamped.
+/// With its `id`, stamped with ids.
 pub(crate) fn model(node: &Node, id: Option<&str>, children: bool) -> Result<Vec<u8>, String> {
-    let mut builder = DomBuilder::new(InstanceBuilder::new("DataModel"));
+    let mut builder = DomBuilder::for_studio(InstanceBuilder::new("DataModel"));
     let root = builder.dom.root_ref();
     let referent = builder.insert(root, node, id, children);
     write(&builder.resolve_refs(), &[referent])
@@ -438,6 +471,42 @@ mod tests {
         let mut lighting = Node::new("Lighting", "Lighting");
         lighting.props.insert("ClockTime".into(), Variant::Float32(14.0));
         assert_eq!(compared(&lighting), ["ClockTime"]);
+    }
+
+    #[test]
+    fn what_studio_loads_carries_saved_pivots_and_builds_do_not() {
+        let pivot = CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity());
+        let offset = CFrame::new(Vector3::new(0.0, 2.0, 0.0), Matrix3::identity());
+        let mut part = Node::new("Panel", "Part");
+        part.props.insert("PivotOffset".into(), Variant::CFrame(offset));
+        let mut plain = Node::new("Trim", "Part");
+        plain.props.insert("PivotOffset".into(), Variant::CFrame(pivot));
+        let mut facade = Node::new("Facade", "Model");
+        facade.props.insert("WorldPivotData".into(), Variant::OptionalCFrame(Some(pivot)));
+        facade.children = vec![Arc::new(part), Arc::new(plain)];
+        let stamped = |dom: &WeakDom, referent: Ref| {
+            let attributes = dom.get_by_ref(referent)?.properties.get(&"Attributes".into())?;
+            match attributes {
+                Variant::Attributes(attributes) => attributes.get(PIVOT_ATTRIBUTE).cloned(),
+                _ => None,
+            }
+        };
+
+        let dom = read_binary(&model(&facade, None, true).unwrap()).unwrap();
+        let root = dom.root().children()[0];
+        let [panel, trim] = dom.get_by_ref(root).unwrap().children() else { panic!("two parts") };
+        // The pivot stays a property too; the attribute is what the bridge sets it from.
+        let properties = &dom.get_by_ref(root).unwrap().properties;
+        assert_eq!(properties.get(&"WorldPivotData".into()), Some(&Variant::OptionalCFrame(Some(pivot))));
+        assert_eq!(stamped(&dom, root), Some(Variant::CFrame(pivot)));
+        assert_eq!(stamped(&dom, *panel), Some(Variant::CFrame(offset)));
+        assert_eq!(stamped(&dom, *trim), None, "an identity offset is no saved pivot");
+
+        // A build is what Rojo writes: no markers.
+        let mut builder = DomBuilder::new(InstanceBuilder::new("DataModel"));
+        let root = builder.dom.root_ref();
+        let built = builder.insert(root, &facade, None, true);
+        assert_eq!(stamped(&builder.resolve_refs(), built), None);
     }
 
     #[test]

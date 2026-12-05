@@ -32,6 +32,11 @@ local ReflectionService = game:GetService("ReflectionService")
 local SerializationService = game:GetService("SerializationService")
 
 local ID_ATTRIBUTE = "HangarId"
+-- A saved pivot, which Hangar stamps on what it sends: a Model's WorldPivotData, a part's
+-- PivotOffset. A place file Studio opens can lose WorldPivotData (every pivot at the bounding box
+-- center), so the bridge sets each from it once the instance is in place. A "__" name: older
+-- bridges never send it back.
+local PIVOT_ATTRIBUTE = "__HangarPivot"
 -- Attributes the bridge itself keeps on ServerStorage (see HangarBridge.luau).
 local BRIDGE_MARKERS = {
 	HangarId = true,
@@ -107,8 +112,34 @@ end
 -- For the bridge's own changes to the place, such as the early unlock script, which are never edits.
 Sync.quietly = quietly
 
--- Record and remove the HangarId of `root` and everything in it.
-local function take(root: Instance)
+-- Remove the pivot Hangar stamped on `instance` (see PIVOT_ATTRIBUTE), answering it for a Model or
+-- a part.
+local function takePivot(instance: Instance): CFrame?
+	local pivot = instance:GetAttribute(PIVOT_ATTRIBUTE)
+	if pivot == nil then
+		return nil
+	end
+	instance:SetAttribute(PIVOT_ATTRIBUTE, nil)
+	local takes = instance:IsA("Model") or instance:IsA("BasePart")
+	return if typeof(pivot) == "CFrame" and takes then pivot else nil
+end
+
+-- Give each Model and part its saved pivot, once it and its children are in place. A Model with a
+-- PrimaryPart takes its pivot from that part's PivotOffset.
+local function setPivots(pivots: { [PVInstance]: CFrame })
+	for instance, pivot in pivots do
+		if instance:IsA("BasePart") then
+			(instance :: BasePart).PivotOffset = pivot
+		elseif instance:IsA("Model") and (instance :: Model).PrimaryPart == nil then
+			(instance :: Model).WorldPivot = pivot
+		end
+	end
+end
+
+-- Record and remove the HangarId of `root` and everything in it. Answers the pivots stamped in it,
+-- for setPivots once the subtree is in place.
+local function take(root: Instance): { [PVInstance]: CFrame }
+	local pivots: { [PVInstance]: CFrame } = {}
 	local function one(instance: Instance)
 		local id = instance:GetAttribute(ID_ATTRIBUTE)
 		if id ~= nil then
@@ -117,20 +148,42 @@ local function take(root: Instance)
 				setId(id, instance)
 			end
 		end
+		local pivot = takePivot(instance)
+		if pivot then
+			pivots[instance :: PVInstance] = pivot
+		end
 	end
 	one(root)
 	for _, instance in root:GetDescendants() do
 		one(instance)
 	end
+	return pivots
 end
 
--- Record the HangarIds of a place file Hangar built. Called once, when the bridge activates.
+-- Record the HangarIds of a place file Hangar built, and set its pivots. Called once, when the
+-- bridge activates.
 function Sync.collect()
+	local pivots: { [PVInstance]: CFrame } = {}
 	quietly(function()
 		for _, service in game:GetChildren() do
-			pcall(take, service) -- a service a plugin cannot read is skipped, not fatal
+			-- A service a plugin cannot read is skipped, not fatal.
+			pcall(function()
+				for model, pivot in take(service) do
+					pivots[model] = pivot
+				end
+			end)
 		end
 	end)
+	if next(pivots) ~= nil then
+		-- An undo step of its own: unrecorded, Studio would put it into the user's next one.
+		local recording = ChangeHistoryService:TryBeginRecording("Hangar pivots")
+		quietly(function()
+			setPivots(pivots)
+		end)
+		if recording then
+			ChangeHistoryService:FinishRecording(recording, Enum.FinishRecordingOperation.Commit)
+		end
+	end
 end
 
 -- Remove HangarId again where an undo or redo brought it back: Studio put Sync.collect's removal
@@ -1226,12 +1279,16 @@ local function update(change: any)
 		if not copy then
 			error(`The model for {change.id} is empty`, 0)
 		end
+		local pivot = takePivot(copy)
 		if needsReplace(live, copy) then
 			replace(change.id, live, copy)
 			live = copy
 		else
 			copyOnto(live, copy)
 			copy:Destroy()
+		end
+		if pivot then
+			setPivots({ [live :: PVInstance] = pivot })
 		end
 	end
 	-- A service's properties, written the way a project file holds them (Studio cannot load a
@@ -1294,8 +1351,9 @@ local function add(addition: any)
 		end
 	end
 	for _, root in instancesIn(addition.model) do
-		take(root)
+		local pivots = take(root)
 		root.Parent = parent
+		setPivots(pivots)
 		watchTree(root)
 	end
 end

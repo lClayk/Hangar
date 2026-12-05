@@ -41,7 +41,7 @@ pub fn read(bytes: &[u8]) -> WeakDom {
 }
 
 /// A canonical text form of a binary place or model for comparing builds: children sorted, Refs
-/// shown as the path they point at, the `HangarId` attribute dropped, and properties equal to their
+/// shown as the path they point at, the `HangarId` and pivot attributes dropped, and properties equal to their
 /// class default dropped (rbx_binary fills those in differently depending on what else is in the file).
 pub fn dump(bytes: &[u8]) -> Vec<String> {
     let dom = read(bytes);
@@ -99,6 +99,7 @@ fn walk(dom: &WeakDom, r: Ref, parent: &str, out: &mut Vec<String>) {
         let mut v = v.clone();
         if let Variant::Attributes(a) = &mut v {
             a.remove(hangar_sync::ID_ATTRIBUTE);
+            a.remove(hangar_sync::PIVOT_ATTRIBUTE);
         }
         if is_default(i.class.as_str(), k.as_str(), &v) {
             continue;
