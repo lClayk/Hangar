@@ -29,6 +29,9 @@ pub struct Search {
     pub roblox: bool,
     #[serde(default)]
     pub limit: Option<u32>,
+    /// The next page, as an earlier search's answer names it.
+    #[serde(default)]
+    pub page: Option<String>,
 }
 
 fn agent() -> ureq::Agent {
@@ -103,6 +106,9 @@ pub fn search(args: Search) -> Result<String, String> {
     if args.roblox {
         query.push(("userId", ROBLOX_USER.to_string()));
     }
+    if let Some(page) = args.page.filter(|page| !page.is_empty()) {
+        query.push(("pageToken", page));
+    }
     Ok(search_text(&get(&format!("{TOOLBOX}/assets:search"), &query)?))
 }
 
@@ -131,6 +137,9 @@ fn search_text(found: &Value) -> String {
             let more = if short.len() < description.len() { "..." } else { "" };
             let _ = write!(out, "\n  {short}{more}");
         }
+    }
+    if let Some(next) = found["nextPageToken"].as_str().filter(|next| !next.is_empty()) {
+        let _ = write!(out, "\nMore: search again with page {next}");
     }
     out
 }
@@ -224,14 +233,14 @@ mod tests {
 
     #[test]
     fn search_results_read_as_a_line_per_asset_with_its_id_first() {
-        let found = json!({"totalResults": 40, "creatorStoreAssets": [{
+        let found = json!({"totalResults": 40, "nextPageToken": "abc", "creatorStoreAssets": [{
             "asset": {"id": 123456, "name": "Wooden Door", "description": "A door.\nOpens  both ways."},
             "creator": {"name": "MyStudio"},
             "voting": {"voteCount": 200, "upVotePercent": 91}}]});
         assert_eq!(
             search_text(&found),
             "40 found, 1 shown (id: name, by creator, votes):\n123456: Wooden Door, by MyStudio, 91% of 200 votes\n  \
-             A door. Opens both ways."
+             A door. Opens both ways.\nMore: search again with page abc"
         );
         assert_eq!(category("Image").unwrap(), "Decal");
         assert!(sort("newest").is_err());

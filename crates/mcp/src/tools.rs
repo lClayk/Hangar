@@ -114,10 +114,12 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "run_luau",
-                "description": "Run Luau in Studio with plugin permissions; returns what it returns and prints. Edits \
-                    to synced instances are written to their files. In a playtest, game true runs it among the game's \
-                    own scripts instead: require gives the modules they hold, with their current state, without \
-                    plugin permissions.",
+                "description": "Run Luau in Studio with plugin permissions; returns what it returns (Roblox values \
+                    as text, an instance as its path) and prints. Hangar stops code still running near a minute in. \
+                    Where Hangar syncs the place with two-way sync on, edits to synced instances are written to \
+                    their files; elsewhere they live only in Studio. In a playtest, game true runs it among the \
+                    game's own scripts instead: require gives the modules they hold, with their current state, \
+                    without plugin permissions.",
                 "inputSchema": {"type": "object", "required": ["code"], "additionalProperties": false, "properties": {
                     "code": {"type": "string"},
                     "context": context,
@@ -130,7 +132,8 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "tree",
                 "description": "Instances as a tree: name, class, the file a synced one comes from. Siblings with \
-                    the same name and class show once with a count. Without path: the main services.",
+                    the same name and class show once with a count; a name siblings share shows the Name[n] a path \
+                    takes. Without path: the main services.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "path": {"type": "string", "description": "Workspace/Map"},
                     "depth": {"type": "integer", "minimum": 1, "maximum": 10, "description": "Default 2"},
@@ -143,12 +146,14 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "search",
-                "description": "Find instances by name (part, any case), class (IsA) or script source (shows \
-                    matching lines), in the main services or under a path. source matches a line as exact text, \
-                    any_case, or a Lua pattern (match).",
+                "description": "Find instances by name (part, any case), class (IsA), CollectionService tag, \
+                    attribute (has it) or script source (shows matching lines), in the main services or under a \
+                    path. source matches a line as exact text, any_case, or a Lua pattern (match).",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "name": {"type": "string"},
                     "class": {"type": "string", "description": "BasePart finds every part"},
+                    "tag": {"type": "string"},
+                    "attribute": {"type": "string", "description": "An attribute's name"},
                     "source": {"type": "string"},
                     "match": {"type": "string", "enum": ["exact", "any_case", "pattern"], "description": "For \
                         source; default exact"},
@@ -176,14 +181,16 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "instance",
-                "description": "Change instances in Studio, one undo step per call. set: properties, attributes \
-                    (null removes) and tags (the whole list) on path or paths. create: class under parent, with \
-                    name, properties, attributes, tags, source and children (each the same shape). delete: path or \
-                    paths. clone: path into parent (its own when omitted). move: path or paths into parent. ops: \
-                    several of these, each {action, ...}, in order, all or nothing. save: path or paths to file, a \
-                    .rbxm or .rbxmx in your working directory. load: file's instances under parent. Changes to \
-                    synced instances are written to their files. Siblings sharing a name are Door[1], Door[2] in \
-                    Studio's order; a change refuses a name siblings share without one.",
+                "description": "Change instances in Studio, one undo step per call. set: properties (null clears \
+                    a reference such as PrimaryPart), attributes (null removes) and tags (the whole list) on path or \
+                    paths. create: class under parent, with name, properties, attributes, tags, source and children \
+                    (each the same shape). delete: path or paths. clone: path into parent (its own when omitted). \
+                    move: path or paths into parent. save: path or paths to file, a .rbxm or .rbxmx in your working \
+                    directory. load: file's instances under parent. ops: several of these, each {action, ...}, in \
+                    order, all or nothing; a save among them runs on its own, between the ops around it. Where \
+                    Hangar syncs the place with two-way sync on, changes to synced instances are written to their \
+                    files. Siblings sharing a name are Door[1], Door[2] in Studio's order; a change refuses a name \
+                    siblings share without one.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["set", "create", "delete", "clone", "move", "save", "load"]},
                     "path": {"type": "string"},
@@ -213,9 +220,9 @@ fn all() -> Vec<(Offered, Value)> {
                     replace: old with new (old must match once, or pass all). lines: replace lines start to end with \
                     text. insert: text before line (one past the last appends). delete: lines start to end. \
                     find_replace: find in every script (under, class, match as search) and put replace there, \
-                    %1 a pattern's capture; preview lists the changes first. A synced script is changed in its file. \
-                    read gives the script's version; an edit given that version is refused if the script changed \
-                    since.",
+                    %1 a pattern's capture; preview lists the changes first. A script Hangar syncs is changed in its \
+                    file; under Rojo or Argon, in Studio only, where their next sync can undo it. read gives the \
+                    script's version; an edit given that version is refused if the script changed since.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false,
                     "properties": {
                         "action": {"type": "string", "enum":
@@ -258,8 +265,9 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "render",
                 "description": "An image of the viewport of the Studio you work in, also saved as a file. Edit mode \
-                    (default): framed on the part or model at instance, or what the camera sees, with StarterGui's \
-                    GUIs over it. context client: what a solo playtest's player sees, GUIs included (Studio reads a \
+                    (default): framed on what is at instance (a part, a model, or a folder of parts), or what the \
+                    camera sees, with StarterGui's GUIs over it. A Studio that stopped drawing is an error, not an \
+                    old frame. context client: what a solo playtest's player sees, GUIs included (Studio reads a \
                     client's capture only in its own window, so not in multiplayer); input then takes positions in \
                     this image. devices: one image per simulated device (at most 6), then the device goes back; \
                     in Edit mode each takes its device's shape, in a client the window's.",
@@ -283,10 +291,12 @@ fn all() -> Vec<(Offered, Value)> {
                     most), wait seconds more, run code in its server and client_code in each client, stop it, and \
                     return what each returned and printed and the playtest's Output. start waits for its players \
                     too, and leaves it running until stop; tools then take context server or client. \
-                    players 0 runs the server only; 1 is solo; 2 to 8 start a server and that many clients. args: what game scripts read with StudioTestService:GetTestArgs(); \
-                    value: what the playtest returns as it stops. status: its players. add: more players. leave: \
-                    player's client leaves. simulate: a device (Edit or a client) or network (a client) until the \
-                    playtest stops; neither lists the device ids.",
+                    players 0 runs the server only; 1 is solo; 2 to 8 start a server and that many clients. args: \
+                    what game scripts read with StudioTestService:GetTestArgs(); value: what the playtest returns as \
+                    Hangar stops it. A game that ends the playtest itself (EndTest) ends a run early, and run returns \
+                    what it ended with. status: its players, also of a playtest the user started. add: more \
+                    players. leave: player's client leaves. simulate: a device or network in a client until the \
+                    playtest stops, or a device in Edit until device off; neither lists the device ids.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["run", "start", "stop", "status", "add", "leave", "simulate"]},
                     "players": {"type": "integer", "minimum": 0, "maximum": 8, "description": "For run, start and \
@@ -367,9 +377,9 @@ fn all() -> Vec<(Offered, Value)> {
                 "name": "breakpoint",
                 "description": "Breakpoints and logpoints in Studio's debugger (its Luau API is a Studio beta). set: \
                     at path's line, with condition. It goes on unless pause is true, which holds the playtest until \
-                    someone resumes it in Studio. log makes it a logpoint that prints its Luau expressions. remove: \
-                    path, line. clear: the ones you set (all: every one). \
-                    list: the ones you set.",
+                    someone resumes it in Studio, so never pause in a hidden Studio. log makes it a logpoint that \
+                    prints its Luau expressions. remove: path, line. clear: the ones you set in that context (all: \
+                    every one). list: the ones you set in that context.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["set", "remove", "clear", "list"]},
                     "path": {"type": "string"},
@@ -400,6 +410,7 @@ fn all() -> Vec<(Offered, Value)> {
                         ["relevance", "trending", "top", "audio_duration", "created", "updated", "ratings"]},
                     "roblox": {"type": "boolean"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20"},
+                    "page": {"type": "string", "description": "For search: the next page a search named"},
                     "asset": {"type": "integer"},
                     "size": {"type": "string", "enum": ["150x150", "420x420", "768x432"], "description": "For \
                         thumbnail; default 420x420"},

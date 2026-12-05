@@ -29,9 +29,11 @@ use crate::engine::{Connection, Keep, Server};
 /// The bridge's default port, the Hangar app's and hangar-sync serve's alike, so one plugin finds
 /// whichever runs. Rojo Manager's is 34871.
 pub const BRIDGE_PORT: u16 = 34881;
-/// A poll can carry a command's result, such as the output of agent Luau.
+/// Requests that carry little: Output, a selection, a token.
 const MAX_BODY: usize = 1024 * 1024;
 /// Studio's changes can carry models of what was added; the bridge splits batches larger than this.
+/// A poll can as well: a command's result, such as a long script's source or a find and replace
+/// across many scripts.
 const MAX_CHANGES_BODY: usize = 32 * 1024 * 1024;
 /// Each open Studio holds one worker with its poll, and its playtest another; once all are held,
 /// every other request waits for a poll to end (up to BRIDGE_HOLD). Enough for 32 Studios with
@@ -143,11 +145,16 @@ pub(crate) struct Changes {
 pub struct Reported {
     #[serde(default)]
     pub bridge: Option<u32>,
-    /// "play", "run" or "multi".
+    /// The playtest an Edit bridge started, "play", "run" or "multi", or "studio" for one the user
+    /// started in Studio (bridge 20).
     #[serde(default)]
     pub playtest: Option<String>,
+    /// That playtest's players; a playtest server's bridge reports how many are in it now (bridge 20).
     #[serde(default)]
     pub players: Option<u64>,
+    /// Why the playtest an Edit bridge was last asked to start did not start (bridge 20).
+    #[serde(default)]
+    pub playtest_error: Option<String>,
     /// Where Rojo stands in its Studio, when its plugin has HangarRojo (bridge 13).
     #[serde(default)]
     pub rojo: Option<RojoLink>,
@@ -311,7 +318,7 @@ fn route(engine: &Arc<Server>, port: u16, request: &mut tiny_http::Request) -> (
             }
             Err(error) => (400, json!({ "error": error })),
         },
-        (true, "bridge", Some(id)) => match parse::<Poll>(request, MAX_BODY) {
+        (true, "bridge", Some(id)) => match parse::<Poll>(request, MAX_CHANGES_BODY) {
             Ok(poll) => (200, engine.poll_bridge(id, poll, connection)),
             Err(error) => (400, json!({ "error": error })),
         },

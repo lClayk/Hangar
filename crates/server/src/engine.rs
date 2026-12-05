@@ -89,6 +89,9 @@ const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 pub const CLIENT_BRIDGE: u32 = 18;
 /// The first bridge whose every render captures anew; an older one hands back its first capture.
 pub const RENDER_BRIDGE: u32 = 19;
+/// The first bridge whose batches take loads, whose set clears properties (`clear`), and whose
+/// search takes `tag` and `attribute`; an older one would ignore them and answer as if it had not.
+pub const LOAD_OPS_BRIDGE: u32 = 20;
 /// How long generating a model may take; Roblox takes up to two minutes.
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(170);
 
@@ -577,6 +580,7 @@ impl State {
         };
         let shown = target.logs.len().saturating_sub(LOG_SHOWN);
         let reported = edits.first().or(all.first()).map(|(_, b)| &b.status);
+        let server = self.bridge(id, Context::Server, link).map(|(_, b)| b.status.players.unwrap_or(0));
         let diverged = edits.iter().flat_map(|(_, b)| b.diverged.iter().cloned()).collect();
         let other_sync = edits.iter().find_map(|(_, b)| b.status.other_sync);
         let outdated = edits.iter().find(|(_, b)| b.sync.outdated).and_then(|(_, b)| b.status.bridge);
@@ -608,15 +612,7 @@ impl State {
                     .filter(|_| hangar),
                 rojo: None,
             },
-            playtest: match reported.and_then(|r| r.playtest.as_deref()) {
-                Some("play") => Some(Playtest::Play),
-                Some("run") => Some(Playtest::Run),
-                Some("multi") => {
-                    let players = reported.and_then(|r| r.players).unwrap_or(0);
-                    Some(Playtest::Multiplayer(players.min(u64::from(u8::MAX)) as u8))
-                }
-                _ => None,
-            },
+            playtest: running(reported.and_then(|r| r.playtest.as_deref()), reported.and_then(|r| r.players), server),
             bridge: reported.and_then(|r| r.bridge),
             writeback: target.writeback,
             protected: target.protected,
@@ -664,6 +660,21 @@ fn studio_sync(bridge: &Bridge, revision: u64) -> StudioSync {
     };
     let applied = bridge.sync.at.filter(|at| *at <= revision && !bridge.sync.hydrating);
     StudioSync { pid: bridge.pid, applied, problem }
+}
+
+/// The playtest a target's Studio runs: the one its Edit bridge started ("play", "run" or "multi",
+/// with its players), else, while a playtest's server reports (one the user started in Studio,
+/// which the Edit bridge calls "studio"), one with that server's players. A server's count is the
+/// live one, after players were added or left.
+fn running(edit: Option<&str>, players: Option<u64>, server: Option<u64>) -> Option<Playtest> {
+    let count = |n: u64| n.min(u64::from(u8::MAX)) as u8;
+    match (edit, server) {
+        (Some("play"), _) => Some(Playtest::Play),
+        (Some("run"), _) => Some(Playtest::Run),
+        (Some("multi"), live) => Some(Playtest::Multiplayer(count(live.or(players).unwrap_or(0)))),
+        (_, Some(live)) => Playtest::with_players(count(live).min(8)).ok(),
+        _ => None,
+    }
 }
 
 /// A bridge polled recently, or is running a command it was handed.
@@ -1715,18 +1726,24 @@ impl Server {
             args["client"] = client(call.player.as_deref());
         }
         let version = if call.game { CLIENT_BRIDGE } else { 0 };
-        let bridge = self.bridge_for(id, context, version, "Luau")?;
+        let (bridge, unsynced) = self.bridge_for(id, context, version, "Luau", false)?;
         let (reply, wrote) = self.run_writing(bridge, "luau", args, LUAU_TIMEOUT);
         let mut reply = reply?;
-        if let (Some(wrote), Some(object)) = (wrote, reply.as_object_mut()) {
-            object.insert("wrote".into(), json!(wrote));
+        if let Some(object) = reply.as_object_mut() {
+            if let Some(wrote) = wrote {
+                object.insert("wrote".into(), json!(wrote));
+            }
+            if let Some(unsynced) = unsynced {
+                object.insert("unsynced".into(), json!(unsynced));
+            }
         }
         Ok(reply)
     }
 
     /// Run one of Hangar MCP's Studio tools (Tools.luau, bridge 8) in the target's Studio, as
     /// `run_luau` runs Luau: `tool` names it, `args` are its arguments. Answers its result, with
-    /// each synced instance's `id` swapped for the file it comes from, and what two-way sync wrote
+    /// each synced instance's `id` swapped for the file it comes from, `unsynced` when a tool that
+    /// only reads ran without the latest file edits (see `bridge_for`), and what two-way sync wrote
     /// for its edits.
     pub fn studio(
         &self,
@@ -1740,7 +1757,8 @@ impl Server {
             Value::Null => Map::new(),
             _ => return Err("A Studio tool's arguments are an object".into()),
         };
-        let bridge = self.bridge_for(id, context, tool_bridge(tool, &args), "This Studio tool")?;
+        let changes = CHANGE_TOOLS.contains(&tool);
+        let (bridge, unsynced) = self.bridge_for(id, context, tool_bridge(tool, &args), "This Studio tool", changes)?;
         // A client is named as the server's bridge passes the tool on to it.
         let player = args.remove("player");
         if context == Context::Client {
@@ -1748,22 +1766,37 @@ impl Server {
         }
         args.insert("tool".into(), Value::String(tool.into()));
         // A saved model is too large for a poll, so the bridge posts it.
+        let note = |mut reply: Value| {
+            if let (Some(unsynced), Some(object)) = (&unsynced, reply.as_object_mut()) {
+                object.insert("unsynced".into(), json!(unsynced));
+            }
+            reply
+        };
         if tool == "save" {
             let upload = self.run_for_upload(bridge, "tool", Value::Object(args));
-            return Ok((upload.map_err(|error| self.unknown_to_old(bridge, error))?, None));
+            return Ok((note(upload.map_err(|error| self.unknown_to_old(bridge, error))?), None));
         }
         let timeout = if tool == "generate" { GENERATE_TIMEOUT } else { LUAU_TIMEOUT };
         let (reply, wrote) = self.run_writing(bridge, "tool", Value::Object(args), timeout);
         let mut reply = reply.map_err(|error| self.unknown_to_old(bridge, error))?;
         let sync = self.lock().targets.get(id).and_then(|t| t.hangar.clone());
         files_for_ids(&mut reply, sync.as_ref().map(|sync| sync.tree()).as_deref());
-        Ok((reply, wrote))
+        Ok((note(reply), wrote))
     }
 
     /// The bridge Luau and Studio tools run on: the target's Edit Studio, once every file change has
     /// synced, or the server of the playtest running in it, which passes a client's on. Fails at
-    /// once when that bridge is older than `version`, which `what` needs.
-    fn bridge_for(&self, id: &TargetId, context: Context, version: u32, what: &str) -> Result<u64, String> {
+    /// once when that bridge is older than `version`, which `what` needs. In Edit mode a change
+    /// (`changes`) fails with the sync barrier; anything else runs anyway and answers why Studio may
+    /// lack the latest file edits, so an agent can still look into a sync that is stuck.
+    fn bridge_for(
+        &self,
+        id: &TargetId,
+        context: Context,
+        version: u32,
+        what: &str,
+        changes: bool,
+    ) -> Result<(u64, Option<String>), String> {
         let (bridge, version) = match context {
             Context::Edit => (self.edit_bridge(id)?, version),
             Context::Server => (self.server_bridge(id)?, version),
@@ -1771,10 +1804,14 @@ impl Server {
         };
         let what = if context == Context::Client { format!("{what} in a client") } else { what.to_string() };
         self.require(bridge, version, &what)?;
-        if context == Context::Edit {
-            self.sync_barrier(id, SYNC_TIMEOUT)?;
+        if context != Context::Edit {
+            return Ok((bridge, None));
         }
-        Ok(bridge)
+        match self.sync_barrier(id, SYNC_TIMEOUT) {
+            Ok(_) => Ok((bridge, None)),
+            Err(problem) if changes => Err(problem),
+            Err(problem) => Ok((bridge, Some(format!("Studio may not have your latest file edits: {problem}")))),
+        }
     }
 
     /// Run a command on `bridge`, with what two-way sync wrote for the edits it made. A bridge 8
@@ -1800,27 +1837,64 @@ impl Server {
     }
 
     /// Start a playtest in the target's Studio once every file change has synced. Returns once its
-    /// server's bridge reports, so Luau can run there.
+    /// server's bridge reports, so Luau can run there, or as soon as Studio says it could not start
+    /// one (bridge 20) or closes.
     pub fn start_playtest(&self, id: &TargetId, mode: Playtest) -> Result<(), String> {
         let args = match mode {
             Playtest::Play => json!({ "mode": "play" }),
             Playtest::Run => json!({ "mode": "run" }),
             Playtest::Multiplayer(players) => json!({ "mode": "multi", "players": players }),
         };
-        self.edit_bridge(id)?;
+        let edit = self.edit_bridge(id)?;
+        if self.status(id).is_some_and(|s| s.playtest.is_some()) {
+            return Err(format!("A playtest already runs in {id}'s Studio. End it first with playtest stop."));
+        }
         self.sync_barrier(id, SYNC_TIMEOUT)?;
+        // A server still reporting from an earlier playtest is not this one's.
+        let servers = |server: &Self| -> HashSet<u64> {
+            let state = server.lock();
+            state.bridges_of(id, Context::Server, &server.link).into_iter().map(|(bridge, _)| bridge).collect()
+        };
+        let earlier = servers(self);
         self.command(id, "playtest", args, COMMAND_TIMEOUT)?;
-        let started = self.wait_until(PLAYTEST_TIMEOUT, || self.server_bridge(id).is_ok());
-        started.then_some(()).ok_or_else(|| {
-            format!("The playtest in {id}'s Studio started, but its server did not report within 75 seconds")
+        let outcome = || -> Option<Result<(), String>> {
+            if servers(self).difference(&earlier).next().is_some() {
+                return Some(Ok(()));
+            }
+            let state = self.lock();
+            let Some(found) = state.bridges.get(&edit).filter(|b| live(edit, b, &self.link)) else {
+                return Some(Err(format!("{id}'s Studio closed before its playtest's server reported")));
+            };
+            let error = found.status.playtest_error.as_ref()?;
+            Some(Err(format!("Studio did not start it: {error}")))
+        };
+        self.wait_until(PLAYTEST_TIMEOUT, || outcome().is_some());
+        outcome().unwrap_or_else(|| {
+            Err(format!(
+                "The playtest in {id}'s Studio did not report its server within {} seconds. It may still be \
+                 starting: playtest status shows when it is up, and playtest stop ends it then. Studio's Output may \
+                 say why.",
+                PLAYTEST_TIMEOUT.as_secs()
+            ))
         })
     }
 
     /// End the playtest running in the target's Studio, through the bridge in its server. Returns
-    /// once its Studio reports the playtest over.
+    /// once its Studio reports the playtest over. A command the server is running goes first, and
+    /// a bridge stops one that runs past its time, so stop waits as long as that may take.
     pub fn stop_playtest(&self, id: &TargetId) -> Result<(), String> {
-        let server = self.server_bridge(id)?;
-        self.link.run(server, "stop", json!({}), COMMAND_TIMEOUT)?;
+        let server = self.server_bridge(id).map_err(|error| {
+            let edit = self.lock().bridge(id, Context::Edit, &self.link).map(|(_, b)| b.status.playtest.is_some());
+            match edit {
+                Some(true) => format!(
+                    "The playtest in {id}'s Studio runs, but its server stopped answering (paused at a breakpoint, \
+                     or frozen). Show that Studio and press Stop there, or close the lane."
+                ),
+                _ => error,
+            }
+        })?;
+        let timeout = if self.link.busy(server) { LUAU_TIMEOUT + COMMAND_TIMEOUT } else { COMMAND_TIMEOUT };
+        self.link.run(server, "stop", json!({}), timeout)?;
         // It is ending; a playtest started next must not find it while it still counts as live.
         self.lock().bridges.remove(&server);
         let stopped = self.wait_until(COMMAND_TIMEOUT, || self.status(id).is_some_and(|s| s.playtest.is_none()));
@@ -1977,8 +2051,9 @@ impl Server {
     }
 
     /// Render the target's Studio viewport to images in the data folder's renders (see `Render`):
-    /// in Edit mode framed on the part or model at `instance` (its path in the place,
-    /// "Workspace/Map/Door") or what the camera sees, or what a playtest client's player sees.
+    /// in Edit mode, once file changes have synced as far as they can, framed on what is at
+    /// `instance` (a path as the other tools take it, "Workspace/Map/Door") or what the camera sees,
+    /// or what a playtest client's player sees.
     pub fn render(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
         let context = crate::context(call.context);
         match context {
@@ -1992,9 +2067,14 @@ impl Server {
         }
         let edit = self.edit_bridge(id)?;
         self.require(edit, RENDER_BRIDGE, "Render")?;
+        if context == Context::Edit {
+            // A render shows Studio as it is; a sync that cannot finish does not stop it.
+            let _ = self.sync_barrier(id, SYNC_TIMEOUT);
+        }
         let instance = call.instance.as_deref();
+        // Bridge 20 resolves `instance` as the other tools do; older ones take names split on "/".
         let path: Option<Vec<&str>> = instance.map(|i| i.split('/').filter(|n| !n.is_empty()).collect());
-        let mut args = json!({ "path": path, "width": call.width });
+        let mut args = json!({ "path": path, "instance": instance, "width": call.width });
         if let Some(devices) = &call.devices {
             args["devices"] = json!(devices);
         }
@@ -2123,12 +2203,13 @@ impl Server {
             Some(divergences(&tree, &folder, id, diverged))
         });
         let now = Instant::now();
-        let (changed, logs, events) = {
+        let (changed, logs, events, left) = {
             let mut guard = self.lock();
             let state = &mut *guard;
             let mut events = self.expire(state);
             let mut changed: HashSet<TargetId> = events.iter().filter_map(event_target).collect();
             let before = state.bridges.get(&id);
+            let was_playing = before.is_some_and(|b| b.status.playtest.is_some());
             let synced = target.as_ref().and_then(|t| state.targets.get_mut(t)).filter(|t| t.hangar.is_some());
             let syncs = synced.is_some();
             let mut logs = Vec::new();
@@ -2197,9 +2278,23 @@ impl Server {
                 events.extend(before.and_then(|b| b.studio_event(false)));
                 events.extend(bridge.studio_event(true));
             }
+            let ended = poll.context == Context::Edit && was_playing && bridge.status.playtest.is_none();
             state.bridges.insert(id, bridge);
-            (changed, target.map(|t| (t, logs)), events)
+            // The playtest its Edit Studio ran is over: its server's bridge goes now, so a playtest
+            // started next never takes it for its own while it would still count as live.
+            let mut left = Vec::new();
+            if let Some(t) = target.as_ref().filter(|_| ended) {
+                state.bridges.retain(|bridge, b| {
+                    let gone = b.context == Context::Server && b.target.as_ref() == Some(t);
+                    if gone {
+                        left.push(*bridge);
+                    }
+                    !gone
+                });
+            }
+            (changed, target.map(|t| (t, logs)), events, left)
         };
+        left.into_iter().for_each(|bridge| self.link.abandon(bridge));
         if let Some((target, logs)) = logs {
             for line in logs {
                 self.log(&target, &line);
@@ -2391,15 +2486,25 @@ fn divergences(tree: &Tree, folder: &Path, bridge: u64, diverged: &Diverged) -> 
     out
 }
 
+/// The Studio tools that change the place; the others only read it.
+const CHANGE_TOOLS: [&str; 11] =
+    ["set", "create", "delete", "clone", "move", "insert", "write", "batch", "load", "generate", "revert"];
+
 /// The bridge a Studio tool call needs. A bridge 8 would ignore `children`, `paths` and `unset` and
 /// answer as if it had made the whole change, so those calls need bridge 9. An insert before bridge
 /// 18 keeps the asset's scripts, and a search ignores `match`, so they need it too; tools it added
-/// an older bridge would only call unknown.
+/// an older bridge would only call unknown. What bridge 20 added needs it (see LOAD_OPS_BRIDGE).
 fn tool_bridge(tool: &str, args: &Map<String, Value>) -> u32 {
     let several = matches!(tool, "set" | "move" | "delete") && args.contains_key("paths");
     let matching = tool == "search" && args.get("match").is_some_and(|m| m != "exact");
     let ops = args.get("ops").and_then(Value::as_array);
     let inserts = tool == "insert" || ops.is_some_and(|ops| ops.iter().any(|op| op["action"] == "insert"));
+    let loads = ops.is_some_and(|ops| ops.iter().any(|op| op["action"] == "load"));
+    let clears = args.contains_key("clear") || ops.is_some_and(|ops| ops.iter().any(|op| op.get("clear").is_some()));
+    let tagged = tool == "search" && (args.contains_key("tag") || args.contains_key("attribute"));
+    if loads || clears || tagged {
+        return LOAD_OPS_BRIDGE;
+    }
     if inserts || matching {
         return CLIENT_BRIDGE;
     }

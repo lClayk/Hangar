@@ -1129,8 +1129,8 @@ calls! {
     /// Applies the game's rule: runs an allowed action and answers `Done`, or `Denied`, or `Pending`.
     ActionRequest => request -> ActionReply, CLOUD_TIMEOUT;
     RunLuau => run_luau -> LuauResult, 90;
-    /// Generating a model can take Roblox two minutes.
-    StudioCall => studio -> StudioReply, 180;
+    /// Generating a model can take Roblox two minutes, after the host's sync barrier (10 s).
+    StudioCall => studio -> StudioReply, 200;
     /// Starting one can take the host 100 s: its barrier, the command and the server reporting.
     Playtest => playtest -> PlaytestStatus, 120;
     ReadOutput => output -> Output, 15;
@@ -1144,7 +1144,9 @@ calls! {
     SyncLog => log -> Vec<String>, 15;
     /// Starting waits for a Rojo, Argon or custom server to listen.
     PlaceSync => place_sync -> String, 120;
-    Render => render -> Rendered, 90;
+    /// A client's render is captured in its playtest, then read in Edit mode: a minute each at most,
+    /// after the host's sync barrier.
+    Render => render -> Rendered, 150;
     ListSkills => skills -> Vec<SkillSummary>, 15;
     GetSkill => skill -> Skill, 15;
     Setup => setup -> SetupInfo, 30;

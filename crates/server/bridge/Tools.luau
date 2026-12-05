@@ -84,7 +84,7 @@ local CHANGES = {
 	revert = true,
 }
 -- The changes a batch can hold.
-local BATCHED = { set = true, create = true, delete = true, clone = true, move = true, insert = true }
+local BATCHED = { set = true, create = true, delete = true, clone = true, move = true, insert = true, load = true }
 
 -- ------------------------------------------------------------- paths
 
@@ -211,6 +211,10 @@ local function brief(instance: Instance): { [string]: any }
 	return { path = pathOf(instance), class = instance.ClassName, hangarId = Sync.idOf(instance) }
 end
 
+-- For the bridge: renders name what they frame as the tools do.
+Tools.resolve = resolve
+Tools.pathOf = pathOf
+
 -- ------------------------------------------------------------- values
 
 local function hex(color: Color3): string
@@ -287,7 +291,10 @@ local FORMS = {
 	Color3 = '"#FF8800", or [r, g, b] from 0 to 1 or 0 to 255',
 	Rect = "[minX, minY, maxX, maxY]",
 	NumberRange = "[min, max], or one number",
-	NumberSequence = "one number",
+	NumberSequence = "one number, [start, end], or keypoints [[time, value], ...] from time 0 to 1",
+	ColorSequence = 'a Color3, or keypoints [[time, color], ...] from time 0 to 1, such as [[0, "#FF0000"], [1, "#0000FF"]]',
+	PhysicalProperties = "PhysicalProperties(density, friction, elasticity, frictionWeight, elasticityWeight)",
+	Vector3int16 = "[x, y, z], whole numbers",
 }
 
 local function need(found: { number }, counts: { number }, kind: string): { number }
@@ -310,7 +317,16 @@ local SAMPLES = {
 	Color3 = Color3.new(),
 	Rect = Rect.new(0, 0, 0, 0),
 	NumberRange = NumberRange.new(0),
+	NumberSequence = NumberSequence.new(0),
+	ColorSequence = ColorSequence.new(Color3.new()),
+	PhysicalProperties = PhysicalProperties.new(0.7, 0.3, 0.5),
+	Vector3int16 = Vector3int16.new(),
 }
+
+-- Keypoints written as a list of lists ([[0, 1], [1, 0]]), or nil for any other form.
+local function keypointList(value: any): { any }?
+	return if type(value) == "table" and type(value[1]) == "table" then value else nil
+end
 
 -- `value` (from JSON) as the type of `current`, the property's value now. Accepts what `encode`
 -- writes, and plain JSON: [1, 2, 3] for a Vector3, "Neon" for an enum. With `refs`, text where
@@ -334,8 +350,15 @@ local function decode(value: any, current: any, refs: boolean?): any
 			table.insert(names, item.Name)
 		end
 		error(`{tostring(value)} is not a {tostring((current :: EnumItem).EnumType)}; it takes {table.concat(names, ", ")}`, 0)
-	elseif kind == "Instance" or (refs and current == nil and type(value) == "string") then
+	elseif kind == "Instance" then
 		return resolve(value)
+	elseif refs and current == nil and type(value) == "string" then
+		-- Nothing to go by but the text: an instance's path (a reference such as PrimaryPart).
+		local ok, found = pcall(resolve, value)
+		if not ok then
+			error(`{found}. A value that is not an instance is written with its type, such as Vector3(1, 2, 3)`, 0)
+		end
+		return found
 	elseif kind == "Color3" then
 		if type(value) == "string" and string.match(value, "^#?%x%x%x%x%x%x$") then
 			return Color3.fromHex(value)
@@ -367,9 +390,64 @@ local function decode(value: any, current: any, refs: boolean?): any
 		local n = need(numbers(value), { 1, 2 }, "NumberRange")
 		return NumberRange.new(n[1], n[2] or n[1])
 	elseif kind == "NumberSequence" then
-		return NumberSequence.new(need(numbers(value), { 1 }, "NumberSequence")[1])
+		-- [[time, value, envelope], ...], or numbers: one, start and end, or what encode writes, a
+		-- time, value and envelope per keypoint.
+		local list = keypointList(value)
+		local n = if list then {} else numbers(value)
+		if list then
+			for _, each in list do
+				local point = numbers(each)
+				table.insert(n, point[1] or 0)
+				table.insert(n, point[2] or 0)
+				table.insert(n, point[3] or 0)
+			end
+		end
+		if #n == 1 or #n == 2 then
+			return NumberSequence.new(n[1], n[2] or n[1])
+		elseif #n >= 6 and #n % 3 == 0 then
+			local points = {}
+			for index = 1, #n, 3 do
+				table.insert(points, NumberSequenceKeypoint.new(n[index], n[index + 1], n[index + 2]))
+			end
+			return NumberSequence.new(points)
+		end
+		error(`a NumberSequence is {FORMS.NumberSequence}; got {#n} numbers`, 0)
 	elseif kind == "ColorSequence" then
+		-- [[time, color], ...], a color, or what encode writes: time, r, g, b, envelope per keypoint.
+		local list = keypointList(value)
+		if list then
+			local points = {}
+			for _, each in list do
+				if type(each[1]) ~= "number" or each[2] == nil then
+					error(`a ColorSequence is {FORMS.ColorSequence}`, 0)
+				end
+				table.insert(points, ColorSequenceKeypoint.new(each[1], decode(each[2], Color3.new())))
+			end
+			return ColorSequence.new(points)
+		end
+		local n = if type(value) == "string" and string.find(value, "^#") then {} else numbers(value)
+		if #n >= 10 and #n % 5 == 0 then
+			local points = {}
+			for index = 1, #n, 5 do
+				local color = Color3.new(n[index + 1], n[index + 2], n[index + 3])
+				table.insert(points, ColorSequenceKeypoint.new(n[index], color))
+			end
+			return ColorSequence.new(points)
+		end
 		return ColorSequence.new(decode(value, Color3.new()))
+	elseif kind == "PhysicalProperties" then
+		local n = numbers(value)
+		if #n == 3 then
+			return PhysicalProperties.new(n[1], n[2], n[3])
+		elseif #n >= 5 then
+			return PhysicalProperties.new(n[1], n[2], n[3], n[4], n[5])
+		end
+		error(`PhysicalProperties are {FORMS.PhysicalProperties}; got {#n} numbers`, 0)
+	elseif kind == "Vector3int16" then
+		local n = need(numbers(value), { 3 }, "Vector3int16")
+		return Vector3int16.new(n[1], n[2], n[3])
+	elseif kind == "Content" and type(value) == "string" then
+		return Content.fromUri(string.match(value, "^Content%((.*)%)$") or value)
 	elseif kind == "Font" and type(value) == "string" then
 		-- "Font(rbxasset://fonts/families/GothamSSm.json, Bold, Normal)" as encode writes it, a
 		-- family's asset id, or a name ("Gotham").
@@ -440,26 +518,32 @@ local function bounded(value: any, default: number, most: number): number
 end
 
 -- `children` with siblings of the same name and class together, in order: a path names only the
--- first of them anyway.
-local function grouped(children: { Instance }): { { first: Instance, count: number } }
-	local groups, byKey = {}, {}
+-- first of them anyway. Each group also says how many siblings share its name (`named`, any class)
+-- and where its first one is among them (`nth`), as "Name[n]" counts them.
+local function grouped(children: { Instance }): { { first: Instance, count: number, named: number, nth: number } }
+	local groups, byKey, named = {}, {}, {}
 	for _, child in children do
+		named[child.Name] = (named[child.Name] or 0) + 1
 		local key = child.Name .. "\0" .. child.ClassName
 		local group = byKey[key]
 		if group then
 			group.count += 1
 		else
-			group = { first = child, count = 1 }
+			group = { first = child, count = 1, named = 0, nth = named[child.Name] }
 			byKey[key] = group
 			table.insert(groups, group)
 		end
+	end
+	for _, group in groups do
+		group.named = named[group.first.Name]
 	end
 	return groups
 end
 
 -- The tree under `path` (the main services without one), `depth` levels down, at most `limit`
 -- nodes. A node whose children are not shown counts them in `more`. Siblings of the same name and
--- class show once with their `count`, not opened.
+-- class show once with their `count`, not opened. Where siblings of other classes share a name, each
+-- says where it is among them (`nth`), and a group how many share it (`named`).
 function handlers.tree(args)
 	local depth = bounded(args.depth, 2, 10)
 	local budget = bounded(args.limit, 200, MAX_NODES)
@@ -487,9 +571,12 @@ function handlers.tree(args)
 			if group.count > 1 then
 				budget -= 1
 				local first = group.first
-				table.insert(shownChildren, { name = first.Name, class = first.ClassName, count = group.count })
+				local shownGroup = { name = first.Name, class = first.ClassName, count = group.count, named = group.named }
+				table.insert(shownChildren, shownGroup)
 			else
-				table.insert(shownChildren, node(group.first, level + 1))
+				local child = node(group.first, level + 1)
+				child.nth = if group.named > 1 then group.nth else nil
+				table.insert(shownChildren, child)
 			end
 		end
 		entry.children = if #shownChildren > 0 then shownChildren else nil
@@ -535,16 +622,29 @@ local function patternOf(find: any, match: any): string
 	error("match is exact, any_case or pattern", 0)
 end
 
+-- Whether ReflectionService knows a class named `name`. IsA with a name it does not know is just
+-- false, so a misspelled class would find nothing. Where it answers nothing for Part either, every
+-- name counts as known.
+local function knownClass(name: string): boolean
+	local function has(class: string): boolean
+		local ok, properties = pcall(ReflectionService.GetPropertiesOfClass, ReflectionService, class)
+		return ok and type(properties) == "table" and next(properties) ~= nil
+	end
+	return has(name) or not has("Part")
+end
+
 -- Instances under `under` (the main services without it) whose name contains `name` (any case),
--- that are a `class` (IsA), and, for scripts, whose Source has a line matching `source` (see
--- patternOf: plain text unless `match` says otherwise); with `source`, the matching lines. At most
--- `limit`; `total` counts them all.
+-- that are a `class` (IsA), have the CollectionService `tag`, have the `attribute`, and, for
+-- scripts, whose Source has a line matching `source` (see patternOf: plain text unless `match`
+-- says otherwise); with `source`, the matching lines. At most `limit`; `total` counts them all.
 function handlers.search(args)
 	local name = if type(args.name) == "string" then string.lower(args.name) else nil
 	local class = if type(args.class) == "string" then args.class else nil
+	local tag = if type(args.tag) == "string" and args.tag ~= "" then args.tag else nil
+	local attribute = if type(args.attribute) == "string" and args.attribute ~= "" then args.attribute else nil
 	local source = if type(args.source) == "string" and args.source ~= "" then patternOf(args.source, args.match) else nil
-	if not name and not class and not source then
-		error("search needs name, class or source", 0)
+	if not name and not class and not tag and not attribute and not source then
+		error("search needs name, class, tag, attribute or source", 0)
 	end
 	local limit = bounded(args.limit, 50, MAX_RESULTS)
 	local found, total = {}, 0
@@ -553,6 +653,9 @@ function handlers.search(args)
 			return
 		end
 		if class and not instance:IsA(class) then
+			return
+		end
+		if (tag and not instance:HasTag(tag)) or (attribute and instance:GetAttribute(attribute) == nil) then
 			return
 		end
 		local lines = nil
@@ -595,6 +698,10 @@ function handlers.search(args)
 		for _, each in root:GetDescendants() do
 			visit(each)
 		end
+	end
+	-- Nothing found may be a misspelled class.
+	if total == 0 and class and not knownClass(class) then
+		error(`No class is named {class}; class takes a class name, such as BasePart or Script`, 0)
 	end
 	return { results = found, total = total }
 end
@@ -798,6 +905,8 @@ local SESSION = string.sub(HttpService:GenerateGUID(false), 1, 8)
 local changeCount = 0
 -- The ops of the change running now, nil when none is recorded (a playtest, a read, a revert).
 local recording: { any }? = nil
+-- The undo step of the change running now, nil when it has none (a playtest, a read).
+local openStep: string? = nil
 
 local function note(op: { [string]: any })
 	if recording then
@@ -859,8 +968,9 @@ local function changeable(instance: Instance, children: boolean?)
 	if synced then
 		error(
 			`{pathOf(instance)} comes from the files, and this Studio does not send edits back to them (two-way \z
-			sync is off, or another Studio syncs in Team Create), so this change would only live in Studio. Edit \z
-			its files instead.`,
+			sync is off, or another Studio holds the sync in Team Create), so this change would only live in \z
+			Studio. Edit its file instead; a binary model file (.rbxm) changes only through two-way sync, which \z
+			the user turns on in Hangar.`,
 			0
 		)
 	end
@@ -872,10 +982,39 @@ local function guardRoot(instance: Instance)
 	end
 end
 
--- Set properties ({Name = value}), attributes ({name = value}; `unset` names those to remove, as
--- JSON null does not survive into a table) and tags (the whole list) on `instance`.
+-- An attribute's value from JSON: a new one given as [x, y, z] or [x, y] is a Vector3 or Vector2,
+-- since an attribute cannot hold a table.
+local function attributeValue(value: any, current: any): any
+	if current == nil and type(value) == "table" and (#value == 2 or #value == 3) then
+		local n = numbers(value)
+		if #n == #value then
+			return if #n == 3 then Vector3.new(n[1], n[2], n[3]) else Vector2.new(n[1], n[2])
+		end
+	end
+	return decode(value, current)
+end
+
+-- Set properties ({Name = value}; `clear` names those to set to nil, such as a PrimaryPart),
+-- attributes ({name = value}; `unset` names those to remove) and tags (the whole list) on
+-- `instance`. JSON null does not survive into a table, so nulls travel as `clear` and `unset`.
 local function apply(instance: Instance, args): { string }
 	local changed = {}
+	if type(args.clear) == "table" then
+		for _, name in args.clear do
+			local readable, current = read(instance, name)
+			if type(name) ~= "string" or not readable then
+				error(`{instance.ClassName} has no readable property {tostring(name)}`, 0)
+			end
+			local ok, problem = pcall(function()
+				(instance :: any)[name] = nil
+			end)
+			if not ok then
+				error(`Could not clear {name}: {problem}`, 0)
+			end
+			note({ kind = "set", instance = instance, name = name, before = current, after = nil })
+			table.insert(changed, name)
+		end
+	end
 	if type(args.properties) == "table" then
 		for name, value in args.properties do
 			if type(name) ~= "string" then
@@ -902,7 +1041,9 @@ local function apply(instance: Instance, args): { string }
 	if type(args.attributes) == "table" then
 		for name, value in args.attributes do
 			local current = instance:GetAttribute(name)
-			local ok, problem = pcall(instance.SetAttribute, instance, name, decode(value, current))
+			local ok, problem = pcall(function()
+				instance:SetAttribute(name, attributeValue(value, current))
+			end)
 			if not ok then
 				error(`Could not set attribute {name}: {problem}`, 0)
 			end
@@ -1102,7 +1243,11 @@ local function loadAsset(asset: any): { Instance }
 		return game:GetObjects(`rbxassetid://{id}`)
 	end)
 	if not ok then
-		error(`Could not load asset {id}: {objects}`, 0)
+		error(
+			`Could not load asset {id}: {objects}. Models, meshes and packages insert; audio, images, video and \z
+			fonts are used by their id instead, such as a Sound's SoundId.`,
+			0
+		)
 	end
 	return objects
 end
@@ -1266,7 +1411,9 @@ function handlers.batch(args)
 		end
 		local ok, finish = pcall(handlers[action], op)
 		if not ok then
-			error(`Op {index} ({action}) failed, so nothing changed: {finish}`, 0)
+			-- Undone with the undo step in Edit mode; a playtest keeps none.
+			local outcome = if openStep then "so nothing changed" else "and the ops before it stay applied"
+			error(`Op {index} ({action}) failed, {outcome}: {finish}`, 0)
 		end
 		table.insert(finishers, finish)
 	end
@@ -2244,12 +2391,18 @@ function Tools.run(args)
 	end
 	local label = if tool == "revert" then "Hangar revert" else "Hangar MCP"
 	local undoStep = if edit and CHANGES[tool] then ChangeHistoryService:TryBeginRecording(label) else nil
+	-- A batch is all or nothing only as one undo step, which Studio refuses while it records another.
+	if edit and tool == "batch" and not undoStep then
+		error("Studio is recording another change (a drag, or another plugin), so this batch could not be one undo step. Try again.", 0)
+	end
+	openStep = undoStep
 	recording = if edit and CHANGES[tool] and tool ~= "revert" then {} else nil
 	strict = CHANGES[tool] == true or args.strict == true
 	local ok, result = pcall(handler, args)
 	strict = false
 	local ops = recording
 	recording = nil
+	openStep = nil
 	if undoStep then
 		local operation = if ok then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
 		ChangeHistoryService:FinishRecording(undoStep, operation)
@@ -2266,6 +2419,17 @@ function Tools.run(args)
 		return answer
 	end
 	return result
+end
+
+-- The bridge stopped the tool running now, past its time: undo its change, as a failed one is.
+function Tools.cancel()
+	strict = false
+	recording = nil
+	local step = openStep
+	openStep = nil
+	if step then
+		ChangeHistoryService:FinishRecording(step, Enum.FinishRecordingOperation.Cancel)
+	end
 end
 
 return Tools
