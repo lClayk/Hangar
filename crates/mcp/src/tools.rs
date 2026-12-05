@@ -1257,7 +1257,7 @@ mod tests {
              Differs from Studio, edits there held until resolved (key, kind, instance, file):\n    \
              3:x1 studioOnly ReplicatedStorage/Spare\n  \
              Last log: Revision 7: 0 removed, 1 added, 0 updated\n\
-             Open Studios (import takes the number):\n  \
+             Open Studios (import and lane open studio take the number):\n  \
              3 Lobby.rbxl\n  \
              4 Arena, for Arena, sync off"
         );
