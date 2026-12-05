@@ -103,6 +103,9 @@ pub struct KeyForm {
     expires_was: String,
     expires_at: Option<SystemTime>,
     reach: Vec<u64>,
+    /// The experiences the last check found it reaches, the only ones the form lists; None lists
+    /// every game's.
+    reachable: Option<Vec<u64>>,
     scopes: Vec<hangar_core::Scope>,
     /// The names of experiences it reaches, from the last check or the saved key.
     experience_names: BTreeMap<u64, String>,
@@ -379,7 +382,7 @@ impl Hangar {
             key.and_then(|k| k.days_left(SystemTime::now())).map(|days| days.to_string()).unwrap_or_default();
         let id = key.map_or_else(hangar_core::random_id, |k| k.id.clone());
         let (name, owner, user, reach, scopes, expires_at) = key
-            .map_or((String::new(), "You".into(), None, Vec::new(), Vec::new(), None), |k| {
+            .map_or((String::new(), String::new(), None, Vec::new(), Vec::new(), None), |k| {
                 (k.name.clone(), k.owner.clone(), k.user, k.universes.clone(), k.scopes.clone(), k.expires)
             });
         let experience_names = key.map(|k| k.experience_names.clone()).unwrap_or_default();
@@ -395,12 +398,13 @@ impl Hangar {
             id,
             name: input("Main key", name, window, cx),
             secret,
-            owner: input("You, a user, or a group", owner, window, cx),
+            owner: input("Filled in from the key", owner, window, cx),
             user,
-            expires: input("Never", expires_was.clone(), window, cx),
+            expires: input("Filled in from the key", expires_was.clone(), window, cx),
             expires_was,
             expires_at,
             reach,
+            reachable: None,
             scopes,
             experience_names,
             check: Check::Idle,
@@ -879,6 +883,7 @@ impl Hangar {
         form.expires_was = info.expires.map(|at| days_until(at, SystemTime::now())).unwrap_or_default();
         form.expires_at = info.expires;
         set(&form.expires, form.expires_was.clone(), window, cx);
+        form.reachable = info.reach.clone();
         form.reach = info.reach.unwrap_or(all);
         form.scopes = info.scopes;
         form.set_check(if info.expired {
@@ -1421,10 +1426,15 @@ impl Hangar {
 
     fn key_body(&self, form: &KeyForm, cx: &mut Context<Self>) -> Div {
         let mut reach = Vec::new();
+        let mut on = 0;
         for (index, workspace) in self.account.workspaces.iter().enumerate() {
             for experience in &workspace.experiences {
                 let universe = experience.universe_id;
-                let on = form.reach.contains(&universe);
+                if form.reachable.as_ref().is_some_and(|found| !found.contains(&universe)) {
+                    continue;
+                }
+                let checked = form.reach.contains(&universe);
+                on += usize::from(checked);
                 let id = index * 2 + usize::from(experience.env == Env::Test);
                 reach.push(
                     choice_row(eid("reach", id))
@@ -1437,7 +1447,7 @@ impl Hangar {
                                 cx.notify();
                             }
                         }))
-                        .child(check(on))
+                        .child(check(checked))
                         .child(div().text_color(rgb(c().text)).child(workspace.name.clone()))
                         .child(meta(experience.env.label()).text_color(rgb(c().faint)))
                         .child(div().flex_1())
@@ -1459,7 +1469,17 @@ impl Hangar {
             }
         };
         let total = reach.len();
-        let on = form.reach.len().min(total);
+        // What Roblox says about a new key fills these in; each stays editable.
+        let checked = form.index.is_some() || form.check == Check::Checked;
+        let never = (checked && form.expires_at.is_none()).then_some("Never expires");
+        let count = match checked || total == 0 {
+            true => (total > 0).then(|| format!("{on} of {total}")),
+            false => Some("Filled in from the key".to_string()),
+        };
+        let empty = match form.reachable {
+            Some(_) => "It reaches none of your games' experiences.",
+            None => "No experiences yet. Add universe IDs to a game first.",
+        };
         div()
             .flex()
             .flex_col()
@@ -1472,12 +1492,12 @@ impl Hangar {
             .child(form_field("Name", field(&form.name), self.note(Field::Name, None)))
             .child(
                 div().flex().gap(px(12.)).child(form_field("Owner", field(&form.owner), Note::Empty).flex_1()).child(
-                    form_field("Expires in days", field(&form.expires), self.note(Field::Expires, None)).w(px(180.)),
+                    form_field("Expires in days", field(&form.expires), self.note(Field::Expires, never)).w(px(180.)),
                 ),
             )
-            .child(section("Reaches", (total > 0).then(|| format!("{on} of {total}"))))
+            .child(section("Reaches", count))
             .child(if reach.is_empty() {
-                meta("No experiences yet. Add universe IDs to a game first.").pb(px(12.))
+                meta(empty).pb(px(12.))
             } else {
                 div().flex().flex_col().pb(px(12.)).children(reach)
             })
