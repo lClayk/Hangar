@@ -538,7 +538,7 @@ impl Engine {
         let port = bridge_port();
         self.server.listen(port).map_err(|error| {
             let holder = procs::listeners().ok().and_then(|listening| listening.get(&port).copied());
-            match holder.and_then(|pid| Some((pid, procs::process_name(pid)?))) {
+            match holder.and_then(|pid| procs::process_name(pid).map(|name| (pid, name))) {
                 Some((pid, name)) => {
                     std::io::Error::new(error.kind(), format!("port {port} is held by {name} (process {pid})"))
                 }

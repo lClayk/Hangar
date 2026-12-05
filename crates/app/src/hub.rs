@@ -27,7 +27,7 @@ use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
     EventKind, Finish, IdleClose, Keep, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds,
     PlaceStudio, RojoAction, RojoDone, RojoPlugin, RojoPluginState, Settings, SkillScope, Snapshot, Store, Studio,
-    SyncMode, SyncStatus, Unanswered, Workspace, WorkspaceId, discover, pick_key, pick_key_for, skills,
+    SyncMode, SyncState, SyncStatus, Unanswered, Workspace, WorkspaceId, discover, pick_key, pick_key_for, skills,
 };
 use hangar_places::{
     Barrier, Engine, Event as EngineEvent, LANE_GRACE, StudioPlace, StudioState, TargetId, install, lanes,
@@ -2630,11 +2630,13 @@ impl Hub {
             Some((place, lane)) => TargetId { place: place.into(), lane: Some(lane.into()) },
             None => TargetId::place(syncs),
         };
-        let protects = |w: &Workspace| {
-            w.places.iter().any(|p| w.protects(p) && place_key(w.id, &p.name) == target.place)
-        };
+        let protects =
+            |w: &Workspace| w.places.iter().any(|p| w.protects(p) && place_key(w.id, &p.name) == target.place);
         if target.lane.is_none() && state.account.workspaces.iter().any(protects) {
-            return Err(ControlError::bad(format!("{} is protected, which keeps agents out of its Studio.", open.name)));
+            return Err(ControlError::bad(format!(
+                "{} is protected, which keeps agents out of its Studio.",
+                open.name
+            )));
         }
         let label = target_label(state, syncs).unwrap_or_else(|| open.name.clone());
         let lanes = state.sessions.values().filter_map(|s| s.lane.as_ref());
