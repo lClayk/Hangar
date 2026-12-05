@@ -804,40 +804,70 @@ local function canonical(value: any): string
 	return "?"
 end
 
--- An instance's state as Hangar computes the files' (dom.rs `state`): the sum mod 2^32 of the
--- sourceHash of an entry per property in `keys`, and for "@" per attribute (markers aside) and per
--- tag. A sum, so order does not matter.
-local function stateOf(instance: Instance, keys: { string }): number
-	local sum = 0
-	local function add(entry: string)
-		sum = (sum + sourceHash(entry)) % 4294967296
-	end
-	for _, key in keys do
+-- An instance's hash of each of `keys`, as Hangar hashes the files' (dom.rs `state`): for a
+-- property the sourceHash of "p<name>=<value>", for "@" the sum mod 2^32 of one per attribute
+-- (markers aside) and per tag, by the key's index. None where Studio cannot read the property or
+-- its type is one the state does not write, so comparisons skip that key.
+local function hashesOf(instance: Instance, keys: { string }): { [number]: number }
+	local hashes: { [number]: number } = {}
+	for index, key in keys do
 		if key == "@" then
+			local sum = 0
 			for name, value in instance:GetAttributes() do
 				if not isMarker(name) then
-					add(`a{name}=` .. canonical(value))
+					sum += sourceHash(`a{name}=` .. canonical(value))
 				end
 			end
 			for _, tag in CollectionService:GetTags(instance) do
-				add("t" .. tag)
+				sum += sourceHash("t" .. tag)
 			end
+			hashes[index] = sum % 4294967296
 		else
 			local ok, value = read(instance, key)
-			add(`p{key}=` .. (if ok then canonical(value) else "!"))
+			local written = if ok then canonical(value) else "?"
+			if written ~= "?" then
+				hashes[index] = sourceHash(`p{key}=` .. written)
+			end
 		end
 	end
-	return sum
+	return hashes
+end
+
+-- The keys both sides compare: Studio's `hashes` where the files' `state` has one too.
+local function comparable(hashes: { [number]: number }, state: { any }): { [number]: number }
+	local mask: { [number]: number } = {}
+	for index, hash in hashes do
+		if type(state[index]) == "number" then
+			mask[index] = hash
+		end
+	end
+	return mask
+end
+
+-- The sum mod 2^32 of `hashes` over the keys `mask` compares, so Studio's state and the files'
+-- cover the same keys.
+local function sumOver(hashes: { any }, mask: { [number]: number }): number
+	local sum = 0
+	for index in mask do
+		local value = hashes[index]
+		if type(value) == "number" then
+			sum += value
+		end
+	end
+	return sum % 4294967296
 end
 
 -- Children alike (same class and name) in order, and the first that may not be claimed yet.
 type Cursor = { list: { Instance }, at: number }
+-- Siblings alike by state: the keys compared (see comparable) and the cursor for each state.
+type States = { mask: { [number]: number }, states: { [number]: Cursor } }
 
 -- Match Hangar's tree to this Studio, children by name and class in order, and make it the map.
 -- `roots` are services as { id, name, className, children, ignoreUnknownInstances?, hash?, state?,
 -- keys? }; `keySets` (bridge 20) lists, for each node's `keys` (from 0), the properties its `state`
--- covers, "@" for attributes and tags (see stateOf). Siblings alike are matched by state first, so
--- reordered duplicates pair with the instance that holds their files' state; the rest by order.
+-- holds a hash of in order, "@" for attributes and tags (see hashesOf). Only keys Studio can read
+-- are compared. Siblings alike are matched by state first, so reordered duplicates pair with the
+-- instance that holds their files' state; the rest by order.
 -- Counts subtrees, not instances: missing are Hangar's nodes this Studio lacks, extra are
 -- Studio-only children of matched instances. Also lists where Studio and the files disagree:
 -- scripts whose Source hash differs and instances whose state differs (`differs`), missing nodes,
@@ -861,7 +891,7 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 	end
 	-- What a node compares of its instance; nil when it compares nothing.
 	local function keysOf(node: any): { string }?
-		return if type(node.state) == "number" and type(node.keys) == "number" then sets[node.keys] else nil
+		return if type(node.state) == "table" and type(node.keys) == "number" then sets[node.keys] else nil
 	end
 	local found: { [string]: Instance } = {}
 	local ownedFound: { [string]: boolean } = {}
@@ -893,8 +923,8 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 			end
 		end
 		-- Among siblings alike, those holding each state, by kind; worked out once per kind, with
-		-- the keys of its first node that compares any.
-		local byState: { [string]: { [number]: Cursor } } = {}
+		-- the keys of its first node that compares any, over those its first child can read.
+		local byState: { [string]: States } = {}
 		local function take(kind: string, node: any): Instance?
 			local cursor = byKind[kind]
 			if not cursor then
@@ -904,22 +934,25 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 			if keys and #cursor.list > 1 then
 				local states = byState[kind]
 				if not states then
-					local made: { [number]: Cursor } = {}
+					local ok, first = pcall(hashesOf, cursor.list[1], keys)
+					local made: States = { mask = comparable(if ok then first else {}, node.state), states = {} }
 					for _, child in cursor.list do
-						local ok, state = pcall(stateOf, child, keys)
-						if ok then
-							local same = made[state]
+						local fine, hashes = pcall(hashesOf, child, keys)
+						if fine then
+							local state = sumOver(hashes, made.mask)
+							local same = made.states[state]
 							if same then
 								table.insert(same.list, child)
 							else
-								made[state] = { list = { child }, at = 1 }
+								made.states[state] = { list = { child }, at = 1 }
 							end
 						end
 					end
 					byState[kind] = made
 					states = made
 				end
-				local same = (states :: { [number]: Cursor })[node.state]
+				local known = states :: States
+				local same = known.states[sumOver(node.state, known.mask)]
 				local hit = if same then nextFree(same) else nil
 				if hit then
 					return hit
@@ -951,8 +984,9 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 				end
 				local keys = keysOf(node)
 				if keys then
-					local ok, state = pcall(stateOf, hit, keys)
-					if ok and state ~= node.state then
+					local ok, hashes = pcall(hashesOf, hit, keys)
+					local mask = if ok then comparable(hashes, node.state) else {}
+					if ok and sumOver(mask, mask) ~= sumOver(node.state, mask) then
 						differs = true
 						statesFound[node.id] = true
 					end

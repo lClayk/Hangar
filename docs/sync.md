@@ -204,11 +204,12 @@ a `changes.txt` of what the batch did. The newest 200 entries per target are kep
 
 After a hydrate, a bridge 5 reports scripts whose Source hash differs from their file's, Hangar's
 instances Studio lacks, and Studio-only instances where the files own the children. A bridge 20 also
-reports, as `differs`, instances whose `state` differs: the sum (mod 2^32) of the djb2 of an entry
-per property the files set (`p<name>=<value>`), per attribute but markers (`a<name>=<value>`) and per
-tag (`t<tag>`), values written alike on both sides (`dom::canonical`, Sync.luau's `canonical`).
-Properties of model files (.rbxm, .rbxmx), properties Luau cannot read and types neither side writes
-are left out, and a service's attributes and tags count only where the files set them. The server lists
+reports, as `differs`, instances whose `state` differs: a djb2 hash per property the files set
+(`p<name>=<value>`), and one for attributes and tags, the sum (mod 2^32) of one per attribute but
+markers (`a<name>=<value>`) and per tag (`t<tag>`), values written alike on both sides
+(`dom::canonical`, Sync.luau's `canonical`). The bridge compares only the properties it can read in
+that Studio. Properties of model files (.rbxm, .rbxmx), properties Luau cannot read and types neither
+side writes are left out, and a service's attributes and tags count only where the files set them. The server lists
 them in `Status::diverged` (`Divergence { key, kind, instance, file }`, kind `Differs`, `FilesOnly`
 or `StudioOnly`, key `<bridge>:<id or extra key>`), and holds back Studio's edits to those
 instances until they are resolved. `Server::resolve(target, keys, Keep::Files | Keep::Studio)`

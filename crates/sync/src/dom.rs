@@ -186,7 +186,8 @@ pub fn source_hash(source: &str) -> u32 {
 /// `{ id, name, className, children }`, with `ignoreUnknownInstances` where it is set, `hash` (see
 /// [`source_hash`]) on scripts, and `state` with `keys` where the node has file-owned properties,
 /// attributes or tags to compare (see [`state`]). `keys` indexes `keySets` on the root: each set
-/// lists the properties compared, "@" for attributes and tags, so nodes alike share one.
+/// lists the properties compared, "@" for attributes and tags, so nodes alike share one, and
+/// `state` holds a hash for each of them in that order.
 pub(crate) fn hydrate(node: &Node, id: &str) -> Value {
     let mut sets = KeySets::default();
     let mut tree = hydrate_node(node, id, &mut sets);
@@ -273,19 +274,20 @@ fn readable(class: &str, property: &str) -> bool {
     false
 }
 
-/// A node's file-owned state for the hydrate to compare: the sum (mod 2^32) of the
-/// [`source_hash`] of an entry for each of `keys`: "p<name>=<value>" per property, and for "@"
-/// "a<name>=<value>" per attribute but markers ("?" for a type [`canonical`] skips) and "t<tag>"
-/// per tag. A sum, so order does not matter. The bridge (20) computes it the same way from the
-/// instance in Studio.
-fn state(node: &Node, keys: &[String]) -> u32 {
-    let mut entries: Vec<String> = Vec::new();
+/// A node's file-owned state for the hydrate to compare: a hash per key of `keys`, so the bridge
+/// compares only what Studio can read. A property's is the [`source_hash`] of "p<name>=<value>";
+/// "@"'s is the sum (mod 2^32, so order does not matter) of one of "a<name>=<value>" per attribute
+/// but markers ("?" for a type [`canonical`] skips) and one of "t<tag>" per tag. The bridge (20)
+/// hashes the instance in Studio the same way.
+fn state(node: &Node, keys: &[String]) -> Vec<u32> {
+    let mut hashes = Vec::with_capacity(keys.len());
     for key in keys {
         if key != "@" {
             let value = node.props.get(key).and_then(canonical).unwrap_or_else(|| "!".into());
-            entries.push(format!("p{key}={value}"));
+            hashes.push(source_hash(&format!("p{key}={value}")));
             continue;
         }
+        let mut entries: Vec<String> = Vec::new();
         if let Some(Variant::Attributes(attributes)) = node.props.get("Attributes") {
             for (name, value) in attributes.iter().filter(|(name, _)| !is_marker(name)) {
                 entries.push(format!("a{name}={}", canonical(value).unwrap_or_else(|| "?".into())));
@@ -295,8 +297,9 @@ fn state(node: &Node, keys: &[String]) -> u32 {
             let unique: std::collections::BTreeSet<&str> = tags.iter().collect();
             entries.extend(unique.into_iter().map(|tag| format!("t{tag}")));
         }
+        hashes.push(entries.iter().fold(0u32, |sum, entry| sum.wrapping_add(source_hash(entry))));
     }
-    entries.iter().fold(0u32, |sum, entry| sum.wrapping_add(source_hash(entry)))
+    hashes
 }
 
 /// A number as the state writes it: thousandths, rounded half up; "?" when not finite. Both sides
@@ -421,8 +424,8 @@ mod tests {
         let keys = compared(&part);
         assert_eq!(keys, ["Anchored", "Size", "@"]);
         let before = state(&part, &keys);
-        let entries = ["tDoor", "aLocked=t", "pSize=v4000,1000,2000", "pAnchored=t"];
-        assert_eq!(before, entries.iter().fold(0u32, |sum, entry| sum.wrapping_add(source_hash(entry))));
+        let attributes = source_hash("tDoor").wrapping_add(source_hash("aLocked=t"));
+        assert_eq!(before, [source_hash("pAnchored=t"), source_hash("pSize=v4000,1000,2000"), attributes]);
         // Markers are never the files'; anything else changes the state.
         part.attributes_mut().insert("__MCPTopologyMode".into(), Variant::Bool(true));
         assert_eq!(state(&part, &keys), before);
