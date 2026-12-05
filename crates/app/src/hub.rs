@@ -1090,10 +1090,10 @@ impl Hub {
     }
 
     /// Shows, hides or closes a lane's Studio from the window; showing a closed one opens it. Lane 0
-    /// is the place's own Studio, which the window only opens (see `place_studio`).
+    /// is the place's own Studio (see `place_studio`), which the Studios list hides or closes only
+    /// when Hangar opened it.
     fn lane_studio(&self, workspace: WorkspaceId, place: &str, lane: u8, studio: Studio) {
         self.set_notice(None);
-        // A place's own Studio: Show opens or shows it; Hide and Close act on one Hangar opened.
         if lane == 0 {
             let result = match studio {
                 Studio::Shown => self.place_studio(workspace, place),
@@ -1128,8 +1128,6 @@ impl Hub {
         }
     }
 
-    /// Removes the lanes no live session uses any more, off this thread: closes their Studios and
-    /// stops their servers. Their files stay, and a place's own Studio (lane 0) stays open.
     /// Gives a session that resumed after Hangar restarted its lane back while the lane's Studio,
     /// which the engine tracks across restarts, is still open, and starts the lane's sync again.
     /// Without that Studio the lane stays closed: the agent opens one as usual.
@@ -1164,6 +1162,8 @@ impl Hub {
         });
     }
 
+    /// Removes the lanes no live session uses any more, off this thread: closes their Studios and
+    /// stops their servers. Their files stay, and a place's own Studio (lane 0) stays open.
     fn close_lanes(&self, lanes: Vec<TargetId>) {
         let unused: Vec<TargetId> = {
             let state = self.lock();

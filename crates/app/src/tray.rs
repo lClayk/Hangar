@@ -490,4 +490,3 @@ mod tests {
         assert_eq!(image.get_pixel(24, 24).0, [0xeb, 0x63, 0x6b, 255], "the dot's center");
     }
 }
-
