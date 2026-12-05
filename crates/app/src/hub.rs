@@ -3219,6 +3219,8 @@ fn check_edit(game: &Workspace, edit: &PlaceEdit) -> Result<(), String> {
     }
     Ok(())
 }
+
+impl Hub {
     /// How many other sessions work in `target`'s Studio.
     fn sharing(&self, session: SessionId, target: &TargetId) -> usize {
         let state = self.lock();

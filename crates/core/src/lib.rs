@@ -223,9 +223,10 @@ impl Workspace {
         let place = self.places.iter().find(|p| p.name == name);
         let place = place.ok_or_else(|| format!("No place named {name}. See places."))?;
         let env_name = env.label().to_lowercase();
-        let id = place.ids.get(env).ok_or_else(|| {
-            format!("{name} has no {env_name} place ID in Hangar. places link sets it.")
-        })?;
+        let id = place
+            .ids
+            .get(env)
+            .ok_or_else(|| format!("{name} has no {env_name} place ID in Hangar. places link sets it."))?;
         Ok((place, id))
     }
 
