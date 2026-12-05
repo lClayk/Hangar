@@ -81,6 +81,8 @@ pub fn account(now: SystemTime, folders: &Path) -> Account {
             scopes: vec![
                 scope("universe-datastores.objects", &["read", "update"]),
                 scope("universe-places", &["write"]),
+                scope("developer-product", &["read"]),
+                scope("universe-messaging-service", &["publish"]),
             ],
             expires: Some(days(now, 120)),
             last_used: Some(mins(now, 11)),
