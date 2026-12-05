@@ -5,13 +5,14 @@
 //! gives the same ids in every run (a Studio opened from an earlier build still matches), and two
 //! builds match up by comparing ids. A renamed instance is a new node.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use rbx_dom_weak::types::Variant;
 
 use crate::snapshot::{Node, attribute_text};
-use crate::{Added, Id, Patch, Updated, dom, value, writeback};
+use crate::{Added, Id, Patch, SetRef, Updated, dom, value, writeback};
 
 /// The root node's id.
 pub(crate) const ROOT_ID: &str = "root";
@@ -51,6 +52,46 @@ fn same_except_apart(a: &Node, b: &Node) -> bool {
     a.props.iter().filter(kept).eq(b.props.iter().filter(kept))
 }
 
+/// Whether a class's changes travel as `properties` rather than a model: a service, which Studio
+/// cannot load from a model, and Terrain, which there is only one of.
+fn by_properties(class: &str) -> bool {
+    value::is_service(class) || class == "Terrain"
+}
+
+/// Saved properties Luau cannot write that still never call for a new instance: identity and
+/// caches Studio keeps itself, streaming meshes it remakes, and what travels apart (attributes,
+/// tags, Source, Terrain's colors, a pivot set from its marker).
+const NEVER_REPLACE: [&str; 14] = [
+    "Attributes",
+    "Tags",
+    "Source",
+    "MaterialColors",
+    "WorldPivotData",
+    "UniqueId",
+    "HistoryId",
+    "SourceAssetId",
+    "SerializedOverrides",
+    "ScriptGuid",
+    "SlimHash",
+    "ModelMeshData",
+    "ModelMeshCFrame",
+    "ModelMeshSize",
+];
+
+/// Whether `old` and `new` differ in a saved property Luau cannot write (a union's geometry), which
+/// only a new instance takes. A property left out is its default.
+fn needs_replace(old: &Node, new: &Node) -> bool {
+    fn of<'n>(node: &'n Node, key: &str) -> Option<&'n Variant> {
+        node.props.get(key).or_else(|| writeback::default(&node.class, key))
+    }
+    let keys: BTreeSet<&String> = old.props.keys().chain(new.props.keys()).collect();
+    keys.into_iter().any(|key| {
+        !NEVER_REPLACE.contains(&key.as_str())
+            && value::saved_unwritable(&new.class, key)
+            && of(old, key) != of(new, key)
+    })
+}
+
 /// Terrain's colors for every material, when they changed: a material left out of the project
 /// file is its default color.
 fn material_colors(old: &Node, new: &Node) -> Option<serde_json::Value> {
@@ -70,8 +111,9 @@ fn material_colors(old: &Node, new: &Node) -> Option<serde_json::Value> {
 /// A service's attributes and tags, which travel on a stand-in (see `service_attributes`).
 const ON_STAND_IN: [&str; 2] = ["Attributes", "Tags"];
 
-/// A service's changed properties as JSON, a removed one as its default. Studio cannot load a
-/// service from a model, so these travel instead of one; what JSON cannot hold is an error.
+/// A service's (or Terrain's) changed properties as JSON, a removed one as its default. Studio
+/// cannot load a service from a model, so these travel instead of one; what JSON cannot hold is an
+/// error.
 fn service_properties(old: &Node, new: &Node, errors: &mut Vec<String>) -> Option<serde_json::Value> {
     let mut out = serde_json::Map::new();
     let keys: std::collections::BTreeSet<&String> = old.props.keys().chain(new.props.keys()).collect();
@@ -85,7 +127,7 @@ fn service_properties(old: &Node, new: &Node, errors: &mut Vec<String>) -> Optio
             .and_then(|v| writeback::json_value(&new.class, key, v));
         match json {
             Some(json) => drop(out.insert(key.clone(), json)),
-            None => errors.push(format!("{}: Studio cannot take {key} on a service from files", new.name)),
+            None => errors.push(format!("{}: Studio cannot take {key} on a {} from files", new.name, new.class)),
         }
     }
     (!out.is_empty()).then_some(serde_json::Value::Object(out))
@@ -108,7 +150,7 @@ fn service_attributes(old: &Node, new: &Node, errors: &mut Vec<String>) -> Optio
 }
 
 /// A node's `Rojo_Target_<Property>` attributes, as (property, the `Rojo_Id` it points at). A model
-/// file's own refs are left out: they go by index in the file, which a rewrite from Studio shifts.
+/// file's own refs are apart (`Node::refs`): they go by index in the file.
 fn targets(node: &Node) -> Vec<(&str, &str)> {
     let Some(Variant::Attributes(attributes)) = node.props.get("Attributes") else { return Vec::new() };
     attributes
@@ -117,67 +159,234 @@ fn targets(node: &Node) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// Live sync sends an updated instance alone and the bridge keeps the references it has, so it
-/// cannot point one at another instance. Each it would need to is an error, never dropped silently.
-fn unsynced(node: &Node, property: &str) -> String {
-    format!(
-        "{}.{property} is a reference, which live sync does not set in Studio; a place built from files has it",
-        node.name
-    )
+/// A model-file instance: its file, and its index in it.
+type FileKey<'a> = (&'a Path, u32);
+
+/// What points at something: the referring node's id and the property.
+type Referrers<'a> = Vec<(Id, &'a str)>;
+
+/// Every `Rojo_Id` of the new tree with its node's id (None when two nodes share it), and what
+/// points at each through `Rojo_Target_` attributes.
+#[derive(Default)]
+struct RojoIds<'a> {
+    ids: HashMap<&'a str, Option<Id>>,
+    into: HashMap<&'a str, Referrers<'a>>,
 }
 
-/// References an update changed.
-fn changed_refs(old: &Node, new: &Node, errors: &mut Vec<String>) {
-    let (before, after) = (targets(old), targets(new));
-    let differ = after.iter().filter(|t| !before.contains(t)).chain(before.iter().filter(|t| !after.contains(t)));
-    let properties: BTreeSet<&str> = differ.map(|(property, _)| *property).collect();
-    errors.extend(properties.into_iter().map(|property| unsynced(new, property)));
+/// Resolves references to ids over one diff, and gathers the ones Studio must set (see
+/// [`Patch::refs`]): a model holds only the instances it carries, so references out of it, and
+/// those of and into an instance Studio replaces, need setting apart.
+struct Refs<'a> {
+    /// The new tree, for its `Rojo_Id`s.
+    root: &'a Node,
+    /// Each instance of the model files the diff entered by file and index, in the old tree and in
+    /// the new one, and what points at each in the new one.
+    old: HashMap<FileKey<'a>, Id>,
+    new: HashMap<FileKey<'a>, Id>,
+    into: HashMap<FileKey<'a>, Referrers<'a>>,
+    files: HashSet<&'a Path>,
+    /// Worked out the first time a `Rojo_Id` reference needs it.
+    rojo: Option<RojoIds<'a>>,
+    set: BTreeMap<(Id, String), Option<Id>>,
 }
 
-/// References from an added subtree to instances outside it; those inside travel in its model.
-fn outside_refs(root: &Node, errors: &mut Vec<String>) {
-    fn each<'a>(node: &'a Node, f: &mut dyn FnMut(&'a Node)) {
-        f(node);
-        for child in &node.children {
-            each(child, f);
+/// Indexes the model file rooted at `node`, the node `id`: each instance's id by its index in the
+/// file, and what points at each.
+fn index_file<'a>(
+    node: &'a Node,
+    id: &str,
+    ids: &mut HashMap<FileKey<'a>, Id>,
+    into: &mut HashMap<FileKey<'a>, Referrers<'a>>,
+) {
+    if let (Some(owner), Some(index)) = (node.owner.as_deref(), node.file_index) {
+        ids.insert((owner, index), id.to_string());
+        for (property, target) in &node.refs {
+            into.entry((owner, *target)).or_default().push((id.to_string(), property.as_str()));
         }
     }
-    let mut ids = HashSet::new();
-    each(root, &mut |node| ids.extend(node.reference_id()));
-    each(root, &mut |node| {
-        for (property, id) in targets(node) {
-            if !ids.contains(id) {
-                errors.push(unsynced(node, property));
+    for (child, child_id) in node.children.iter().zip(child_ids(id, &node.children)) {
+        index_file(child, &child_id, ids, into);
+    }
+}
+
+impl<'a> Refs<'a> {
+    fn new(root: &'a Node) -> Self {
+        Refs {
+            root,
+            old: HashMap::new(),
+            new: HashMap::new(),
+            into: HashMap::new(),
+            files: HashSet::new(),
+            rojo: None,
+            set: BTreeMap::new(),
+        }
+    }
+
+    fn set(&mut self, id: &str, property: &str, target: Option<Id>) {
+        self.set.insert((id.to_string(), property.to_string()), target);
+    }
+
+    /// The diff reached the node `id`, `old` and `new` versions of it; at a model file's root,
+    /// index both versions of the file.
+    fn enter(&mut self, old: &'a Node, new: &'a Node, id: &str) {
+        let (Some(owner), Some(0)) = (new.owner.as_deref(), new.file_index) else { return };
+        if self.files.insert(owner) {
+            index_file(new, id, &mut self.new, &mut self.into);
+            if old.owner.as_deref() == Some(owner) && old.file_index == Some(0) {
+                index_file(old, id, &mut self.old, &mut HashMap::new());
             }
         }
-    });
+    }
+
+    fn rojo(&mut self) -> &RojoIds<'a> {
+        fn walk<'a>(node: &'a Node, id: &str, rojo: &mut RojoIds<'a>) {
+            if let Some(reference) = node.reference_id() {
+                rojo.ids.entry(reference).and_modify(|slot| *slot = None).or_insert_with(|| Some(id.to_string()));
+            }
+            for (property, target) in targets(node) {
+                rojo.into.entry(target).or_default().push((id.to_string(), property));
+            }
+            for (child, child_id) in node.children.iter().zip(child_ids(id, &node.children)) {
+                walk(child, &child_id, rojo);
+            }
+        }
+        let root = self.root;
+        self.rojo.get_or_insert_with(|| {
+            let mut rojo = RojoIds::default();
+            walk(root, ROOT_ID, &mut rojo);
+            rojo
+        })
+    }
+
+    /// The node `rojo_id` names, if exactly one does.
+    fn rojo_target(&mut self, rojo_id: &str) -> Option<Id> {
+        self.rojo().ids.get(rojo_id).cloned().flatten()
+    }
+
+    /// The references of the node `id` (versions `old` and `new`) that changed, or with `sent`
+    /// (Studio got its model, and may replace the instance) all of its own and all into it.
+    fn update(&mut self, old: &'a Node, new: &'a Node, id: &str, sent: bool) {
+        let mut found: Vec<(&str, Option<Id>)> = Vec::new();
+        if let Some(owner) = new.owner.as_deref().filter(|owner| self.files.contains(owner)) {
+            let before = |index: &u32| old.owner.as_deref().and_then(|o| self.old.get(&(o, *index))).cloned();
+            let properties: BTreeSet<&String> = old.refs.keys().chain(new.refs.keys()).collect();
+            for property in properties {
+                let target = new.refs.get(property).and_then(|index| self.new.get(&(owner, *index))).cloned();
+                if sent || old.refs.get(property).and_then(before) != target {
+                    found.push((property.as_str(), target));
+                }
+            }
+            if let Some(index) = new.file_index.filter(|_| sent) {
+                for (referrer, property) in self.into.get(&(owner, index)).cloned().unwrap_or_default() {
+                    self.set(&referrer, property, Some(id.to_string()));
+                }
+            }
+        }
+        let (before, after) = (targets(old), targets(new));
+        let properties: BTreeSet<&str> = before.iter().chain(&after).map(|(property, _)| *property).collect();
+        for property in properties {
+            let target = after.iter().find(|(p, _)| *p == property).map(|(_, target)| *target);
+            if sent || before.iter().find(|(p, _)| *p == property).map(|(_, target)| *target) != target {
+                let resolved = target.and_then(|target| self.rojo_target(target));
+                found.push((property, resolved));
+            }
+        }
+        if let Some(reference) = new.reference_id().filter(|_| sent) {
+            for (referrer, property) in self.rojo().into.get(reference).cloned().unwrap_or_default() {
+                self.set(&referrer, property, Some(id.to_string()));
+            }
+        }
+        for (property, target) in found {
+            self.set(id, property, target);
+        }
+    }
+
+    /// The references of an added subtree (its root `root`, the node `id`) out of itself, and those
+    /// into it from outside; the ones inside travel in its model.
+    fn add(&mut self, root: &'a Node, id: &str) {
+        fn walk<'a>(node: &'a Node, id: &str, out: &mut Vec<(&'a Node, Id)>) {
+            out.push((node, id.to_string()));
+            for (child, child_id) in node.children.iter().zip(child_ids(id, &node.children)) {
+                walk(child, &child_id, out);
+            }
+        }
+        let mut nodes = Vec::new();
+        walk(root, id, &mut nodes);
+        let inside: HashSet<&str> = nodes.iter().map(|(_, id)| id.as_str()).collect();
+        let carried: HashSet<FileKey> =
+            nodes.iter().filter_map(|(node, _)| Some((node.owner.as_deref()?, node.file_index?))).collect();
+        let named: HashSet<&str> = nodes.iter().filter_map(|(node, _)| node.reference_id()).collect();
+        let mut found: Vec<(Id, &str, Option<Id>)> = Vec::new();
+        for (node, node_id) in &nodes {
+            if let Some(owner) = node.owner.as_deref().filter(|owner| self.files.contains(owner)) {
+                for (property, index) in node.refs.iter().filter(|(_, index)| !carried.contains(&(owner, **index))) {
+                    found.push((node_id.clone(), property.as_str(), self.new.get(&(owner, *index)).cloned()));
+                }
+                let referrers = node.file_index.and_then(|index| self.into.get(&(owner, index)));
+                for (referrer, property) in referrers.into_iter().flatten() {
+                    if !inside.contains(referrer.as_str()) {
+                        found.push((referrer.clone(), *property, Some(node_id.clone())));
+                    }
+                }
+            }
+            for (property, target) in targets(node).into_iter().filter(|(_, target)| !named.contains(target)) {
+                let resolved = self.rojo_target(target);
+                found.push((node_id.clone(), property, resolved));
+            }
+            if let Some(reference) = node.reference_id() {
+                for (referrer, property) in self.rojo().into.get(reference).cloned().unwrap_or_default() {
+                    if !inside.contains(referrer.as_str()) {
+                        found.push((referrer, property, Some(node_id.clone())));
+                    }
+                }
+            }
+        }
+        for (referrer, property, target) in found {
+            self.set(&referrer, property, target);
+        }
+    }
 }
 
 /// Diffs `old` against `new`, two versions of the node `id`, into `patch`. Errors are models that
-/// could not be written, and references live sync cannot set.
+/// could not be written, and properties Studio cannot take.
 pub(crate) fn diff(old: &Node, new: &Node, id: &str, patch: &mut Patch, errors: &mut Vec<String>) {
+    let mut refs = Refs::new(new);
+    diff_node(old, new, id, patch, errors, &mut refs);
+    patch.refs.extend(refs.set.into_iter().map(|((id, property), target)| SetRef { id, property, target }));
+}
+
+fn diff_node<'a>(
+    old: &'a Node,
+    new: &'a Node,
+    id: &str,
+    patch: &mut Patch,
+    errors: &mut Vec<String>,
+    refs: &mut Refs<'a>,
+) {
+    refs.enter(old, new, id);
     let source = match new.props.get("Source") {
         Some(Variant::String(s)) if old.props.get("Source") != new.props.get("Source") => Some(s.clone()),
         _ => None,
     };
     let changed = !same_except_apart(old, new);
-    let service = value::is_service(&new.class);
+    let service = by_properties(&new.class);
     let properties = if changed && service { service_properties(old, new, errors) } else { None };
     let attributes = if changed && service { service_attributes(old, new, errors) } else { None };
-    if changed && !service {
-        changed_refs(old, new, errors);
-    }
     let model = if changed && !service {
         dom::model(new, None, false).map_err(|e| errors.push(format!("{}: {e}", new.name))).ok()
     } else {
         None
     };
+    if !service {
+        refs.update(old, new, id, model.is_some());
+    }
+    let replace = model.is_some() && needs_replace(old, new);
     let material_colors = material_colors(old, new);
     let any =
         [source.is_some(), model.is_some(), properties.is_some(), attributes.is_some(), material_colors.is_some()];
     if any.contains(&true) {
         let (id, name) = (id.to_string(), None);
-        patch.updated.push(Updated { id, name, source, model, properties, attributes, material_colors });
+        patch.updated.push(Updated { id, name, source, model, properties, attributes, material_colors, replace });
     }
 
     // A model file's children come from its cached parse, so an unchanged model hands the same
@@ -194,10 +403,10 @@ pub(crate) fn diff(old: &Node, new: &Node, id: &str, patch: &mut Patch, errors: 
     for (child_id, child) in new_ids.iter().zip(&new.children) {
         match old_by_id.get(child_id.as_str()) {
             Some(before) if Arc::ptr_eq(before, child) => {}
-            Some(before) => diff(before, child, child_id, patch, errors),
+            Some(before) => diff_node(before, child, child_id, patch, errors, refs),
             None => match dom::model(child, Some(child_id), true) {
                 Ok(model) => {
-                    outside_refs(child, errors);
+                    refs.add(child, child_id);
                     let mut owned = Vec::new();
                     owned_ids(child, child_id, &mut owned);
                     patch.added.push(Added { parent: id.to_string(), model, owned });

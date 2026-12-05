@@ -12,8 +12,14 @@ connects.
   tree (rbx-dom `WeakDom`) where every node knows the file that owns it, reloads only what changed and
   turns it into a `Patch`, builds place and model files, writes the sourcemap. It follows Rojo 7's
   rules, including `emitLegacyScripts` defaulting to true (`.client.luau` is a LocalScript unless a
-  project sets it to false), `.project.jsonc` files, and a project without `name` taking its
-  folder's (a default project) or file's name. Turns Studio's edits into file writes
+  project sets it to false), Rojo 7.7's `.jsonc` files (project, model, meta and data files), and a
+  project without `name` taking its folder's (a default project) or file's name. `.rbxmx` files keep
+  properties newer than its reflection database. A property place files never save is kept as the
+  one that holds it (`Position`, `Orientation` and `Rotation` in `CFrame`, `Enabled` as `Disabled`,
+  `WorldPivot` as `WorldPivotData`, `Transparency` as `BackgroundTransparency`, `TextColor` as
+  `TextColor3`, `Pitch` as `PlaybackSpeed`, `Health` as `Health_XML`); any other is a file error, as
+  are attribute names and types Roblox refuses. A service's properties are kept as they are, since
+  the bridge sets them one by one. Turns Studio's edits into file writes
   (`Tree::write_back`), journaling what they overwrite. Its watcher never loses a burst: when the OS
   reports it dropped changes (a `git checkout`, `wally install`) or a watch fails, the next batch is
   every root, so everything under them is read again, a failed watch is made again, and a line is
@@ -112,21 +118,28 @@ The poll answer can carry `sync`, applied before any command:
     "removed": ["id"],
     "added":   [{ "parent": "id", "model": "<base64 rbxm, HangarId on every instance>" }],
     "updated": [{ "id": "id", "name": "New", "source": "print(1)",
-                  "model": "<base64 rbxm of the instance alone, no children>" }] } }
+                  "model": "<base64 rbxm of the instance alone, no children>", "replace": true }],
+    "refs":    [{ "id": "id", "property": "Part0", "target": "id" }] } }
 ```
 
-- Order: removed, then added (parents before children, each model a whole subtree), then updated.
+- Order: removed, then added (parents before children, each model a whole subtree), then updated,
+  then refs.
 - Revisions count the tree's changes since its sync started, from 1. Hangar sends a Studio one patch
   per poll answer, the next it lacks, and answers a held poll as soon as a patch is queued.
 - `removed` instances are parented to nil, not destroyed, so undo can bring them back.
 - `updated`: `source` when only that changed (`name` is never set yet: a rename is a new id);
   `model` when other properties, attributes or tags changed. The bridge copies writable properties
-  (not `Parent`), attributes and tags from the model onto the live instance. Ref properties are not
-  copied on update (the model holds the instance alone), nor set by an added subtree when they point
-  outside it. A `Rojo_Target_<Property>` attribute that changes, or that points out of an added
-  subtree, is a file error on the target ("Value.Value is a reference, which live sync does not set
-  in Studio"); a place built from files has it. When a readable but not writable property differs
-  (`MeshId`), it replaces the instance, moving its children and keeping its id.
+  (not `Parent`, nor unsaved world-space ones such as an Attachment's `WorldCFrame` or a Model's
+  `WorldPivot`, which the unparented copy works out wrong), attributes and tags from the model onto
+  the live instance. An attribute Studio refuses is a warning, never a failed patch. When a readable
+  but not writable property differs (`MeshId`), or Hangar marks the update `replace` (bridge 20: a
+  saved property Luau cannot read differs, such as a union's geometry or `Model.Scale`), it replaces
+  the instance, moving its children and keeping its id.
+- `refs` (bridge 20): reference properties to set once the rest is applied, `target` left out for
+  nil. A model carries no references out of itself, so Hangar lists those that changed (in a model
+  file, or a `Rojo_Target_<Property>` attribute), those an added subtree points at outside itself,
+  those pointing into it, and those of and into an instance whose model was sent, which Studio may
+  have replaced. One that cannot be set is a warning.
 - One `ChangeHistoryService` recording per patch ("Hangar sync"), so one undo reverts it, except
   script `Source` edits, which Studio keeps out of undo. An empty patch (the revision of the
   Studio's own edit, written back) records nothing, so the user's redo stays.
@@ -235,7 +248,8 @@ reports, as `differs`, instances whose `state` differs: a djb2 hash per property
 markers (`a<name>=<value>`) and per tag (`t<tag>`), values written alike on both sides
 (`dom::canonical`, Sync.luau's `canonical`). The bridge compares only the properties it can read in
 that Studio. Properties of model files (.rbxm, .rbxmx), properties Luau cannot read and types neither
-side writes are left out, and a service's attributes and tags count only where the files set them. The server lists
+side writes are left out, and a service's attributes and tags count only where the files set them.
+Each list holds 1000 at most, so the poll stays small; the rest are only counted. The server lists
 them in `Status::diverged` (`Divergence { key, kind, instance, file }`, kind `Differs`, `FilesOnly`
 or `StudioOnly`, key `<bridge>:<id or extra key>`), and holds back Studio's edits to those
 instances until they are resolved. `Server::resolve(target, keys, Keep::Files | Keep::Studio)`
@@ -258,7 +272,7 @@ Polls also report `gameId` (the universe, for Import place) and `lockedBy` (see 
 - `updated` entries can carry `materialColors` (`{"Grass": [r, g, b], ...}`, every material) for
   Terrain; the bridge applies it with `Terrain:SetMaterialColor`. `Terrain` under Workspace in a
   project file is a Terrain without `$className`, so its `MaterialColors` property reaches builds
-  and patches.
+  and patches. Terrain's other properties travel as `properties`, as a service's do.
 - `POST /selection/<bridgeId>` with `{ "ids": ["id"], "others": ["Workspace/Spare"] }`, sent 0.25 s
   after Studio's selection changes (50 instances at most). Hangar keeps it with the file each synced
   instance comes from (`SyncStatus::selection`). The `select` action (`{ "ids": [...] }`) selects

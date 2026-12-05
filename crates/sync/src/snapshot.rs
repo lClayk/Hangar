@@ -177,8 +177,11 @@ pub(crate) const DEFAULT_RULES: &[(&str, Middleware, &str)] = {
         ("*.project.json", Project, ".project.json"),
         ("*.project.jsonc", Project, ".project.jsonc"),
         ("*.model.json", JsonModel, ".model.json"),
+        ("*.model.jsonc", JsonModel, ".model.jsonc"),
         ("*.meta.json", Ignore, ".meta.json"),
+        ("*.meta.jsonc", Ignore, ".meta.jsonc"),
         ("*.json", Json, ".json"),
+        ("*.jsonc", Json, ".jsonc"),
         ("*.toml", Toml, ".toml"),
         ("*.csv", Csv, ".csv"),
         ("*.txt", Text, ".txt"),
@@ -188,6 +191,10 @@ pub(crate) const DEFAULT_RULES: &[(&str, Middleware, &str)] = {
         ("*.yml", Yaml, ".yml"),
     ]
 };
+
+/// A meta file's endings, in order of preference: `Door.meta.json` beside `Door.luau`,
+/// `init.meta.json` in a directory.
+const META_FILES: [&str; 2] = [".meta.json", ".meta.jsonc"];
 
 /// Files that turn their directory into the instance they describe, in order of preference.
 pub(crate) const INIT_FILES: &[&str] = &[
@@ -427,15 +434,11 @@ impl<'a> Builder<'a> {
             // A missing `$path` stays the owner, so writes there can say it is missing.
             node.owner = Some(missing.unwrap_or_else(|| file.to_path_buf()));
         }
-        for (key, value) in &spec.properties {
-            match value::property(&node.class, key, value) {
-                Ok(v) => {
-                    node.props.insert(key.clone(), v);
-                }
-                Err(e) => self.error(file, format!("{name}: {e}")),
-            }
+        let (keys, errors) = value::properties(&node.class, &spec.properties, &mut node.props);
+        for (_, e) in errors {
+            self.error(file, format!("{name}: {e}"));
         }
-        node.project_props = spec.properties.keys().cloned().collect();
+        node.project_props = keys;
         let mut errors = Vec::new();
         if !spec.attributes.is_empty() {
             value::attributes(node.attributes_mut(), &spec.attributes, &mut errors);
@@ -490,15 +493,14 @@ impl<'a> Builder<'a> {
             .unwrap_or_else(|| {
                 let mut node = Node::new(&name, "Folder");
                 node.owner = Some(dir.to_path_buf());
-                let meta = dir.join("init.meta.json");
-                if has("init.meta.json") {
-                    self.apply_meta(&mut node, &meta, hint.as_deref());
+                if let Some(meta) = META_FILES.iter().map(|ext| format!("init{ext}")).find(|meta| has(meta)) {
+                    self.apply_meta(&mut node, &dir.join(meta), hint.as_deref());
                 }
                 node
             });
         node.name = name;
         for (entry, _) in list.iter() {
-            if INIT_FILES.contains(&entry.as_str()) || entry == "init.meta.json" {
+            if INIT_FILES.contains(&entry.as_str()) || META_FILES.iter().any(|ext| *entry == format!("init{ext}")) {
                 continue;
             }
             if let Some(child) = self.path(ctx, &dir.join(entry)) {
@@ -540,14 +542,14 @@ impl<'a> Builder<'a> {
             Middleware::Csv => self.parsed(path, localization_table)?,
             Middleware::JsonModel => self.parsed(path, |t| json_model(&JsonModel::parse(t)?, true))?,
             Middleware::Rbxm => self.binary(path, crate::dom::read_binary)?,
-            Middleware::Rbxmx => self.binary(path, |b| rbx_xml::from_reader_default(b).map_err(|e| e.to_string()))?,
+            Middleware::Rbxmx => self.binary(path, read_xml)?,
         };
         node.name = name.clone();
         node.owner = Some(path.to_path_buf());
         node.paths = vec![path.to_path_buf()];
         if middleware.takes_meta() {
-            let meta = path.with_file_name(format!("{name}.meta.json"));
-            if self.vfs.kind(&meta) == Some(Kind::File) {
+            let mut metas = META_FILES.iter().map(|ext| path.with_file_name(format!("{name}{ext}")));
+            if let Some(meta) = metas.find(|meta| self.vfs.kind(meta) == Some(Kind::File)) {
                 self.apply_meta(&mut node, &meta, None);
             }
         }
@@ -596,23 +598,18 @@ impl<'a> Builder<'a> {
                 self.error(path, "className only applies to a directory without an init script");
             }
         }
-        for (key, value) in &meta.properties {
-            match value::property(&node.class, key, value) {
-                Ok(v) => {
-                    node.props.insert(key.clone(), v);
-                }
-                Err(e) => {
-                    let class = hint.filter(|c| node.class == "Folder" && *c != "Folder");
-                    let message = match class.filter(|class| value::property(class, key, value).is_ok()) {
-                        Some(class) => format!(
-                            "{key} is a {class} property, but without \"className\" this file describes a Folder; \
-                             add \"className\": \"{class}\" (Rojo needs it too)"
-                        ),
-                        None => e,
-                    };
-                    self.error(path, message);
-                }
-            }
+        let (_, errors) = value::properties(&node.class, &meta.properties, &mut node.props);
+        for (key, e) in errors {
+            let class = hint.filter(|c| node.class == "Folder" && *c != "Folder");
+            let fits = |class: &&str| value::property(class, &key, &meta.properties[key.as_str()]).is_ok();
+            let message = match class.filter(fits) {
+                Some(class) => format!(
+                    "{key} is a {class} property, but without \"className\" this file describes a Folder; \
+                     add \"className\": \"{class}\" (Rojo needs it too)"
+                ),
+                None => e,
+            };
+            self.error(path, message);
         }
         let mut errors = Vec::new();
         if !meta.attributes.is_empty() {
@@ -726,8 +723,9 @@ fn json_model(model: &JsonModel, root: bool) -> Result<Node, String> {
         (None, false) => return Err("a child in the model has no \"name\"".into()),
     };
     let mut node = Node::new(name, &model.class_name);
-    for (key, value) in &model.properties {
-        node.props.insert(key.clone(), value::property(&model.class_name, key, value)?);
+    let (_, errors) = value::properties(&model.class_name, &model.properties, &mut node.props);
+    if let Some((_, e)) = errors.into_iter().next() {
+        return Err(e);
     }
     if !model.attributes.is_empty() {
         let mut errors = Vec::new();
@@ -740,6 +738,13 @@ fn json_model(model: &JsonModel, root: bool) -> Result<Node, String> {
         node.children.push(Arc::new(json_model(child, false)?));
     }
     Ok(node)
+}
+
+/// Reads an XML model, keeping properties the reflection database does not know yet (a newer
+/// Studio's), as Rojo does: dropped, they would be lost from builds and from the file on writeback.
+fn read_xml(bytes: &[u8]) -> Result<WeakDom, String> {
+    let options = rbx_xml::DecodeOptions::new().property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown);
+    rbx_xml::from_reader(bytes, options).map_err(|e| e.to_string())
 }
 
 /// The single top-level instance of an `.rbxm`/`.rbxmx` file. Refs inside the file are kept as
