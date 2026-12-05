@@ -146,7 +146,7 @@ fn votes(voting: &Value) -> Option<String> {
     Some(format!("{percent}% of {count} votes"))
 }
 
-/// One asset's details: name, creator, type, when it was made and updated, votes, description.
+/// One asset's details: name, creator, type, when it was made and updated, votes, price, description.
 pub fn details(asset: u64) -> Result<String, String> {
     Ok(details_text(&get(&format!("{TOOLBOX}/assets/{asset}"), &[])?))
 }
@@ -169,14 +169,30 @@ fn details_text(found: &Value) -> String {
     if let Some(votes) = votes(&found["voting"]) {
         let _ = write!(out, "\nVotes: {votes}");
     }
-    if let Some(price) = found["creatorStoreProduct"]["purchasable"].as_bool() {
-        let _ = write!(out, "\n{}", if price { "Purchasable" } else { "Not for sale" });
+    if let Some(price) = price(&found["creatorStoreProduct"]) {
+        let _ = write!(out, "\nPrice: {price}");
     }
     let description = text(&asset["description"]).trim();
     if !description.is_empty() {
         let _ = write!(out, "\nDescription: {description}");
     }
     out
+}
+
+/// "Free", "2.99 USD" or "not for sale", from a Creator Store product (its price is a significand
+/// and a power of ten).
+fn price(product: &Value) -> Option<String> {
+    let purchasable = product["purchasable"].as_bool()?;
+    let price = &product["purchasePrice"];
+    let quantity = &price["quantity"];
+    Some(match (purchasable, quantity["significand"].as_i64().unwrap_or(0)) {
+        (false, _) => "not for sale".into(),
+        (true, 0) => "Free".into(),
+        (true, significand) => {
+            let amount = significand as f64 * 10f64.powi(quantity["exponent"].as_i64().unwrap_or(0) as i32);
+            format!("{amount:.2} {}", text(&price["currencyCode"]))
+        }
+    })
 }
 
 /// The asset's thumbnail, `size` 150x150, 420x420 (default) or 768x432, saved as a PNG in `folder`.
@@ -219,5 +235,16 @@ mod tests {
         );
         assert_eq!(category("Image").unwrap(), "Decal");
         assert!(sort("newest").is_err());
+    }
+
+    #[test]
+    fn details_tell_a_free_asset_from_a_paid_one() {
+        let details = |significand: i64, exponent: i64| {
+            let quantity = json!({"significand": significand, "exponent": exponent});
+            details_text(&json!({"asset": {"id": 123456, "name": "Wooden Door"}, "creatorStoreProduct": {
+                "purchasable": true, "purchasePrice": {"currencyCode": "USD", "quantity": quantity}}}))
+        };
+        assert_eq!(details(0, 0), "123456: Wooden Door\nPrice: Free");
+        assert_eq!(details(2_990_000_000, -9), "123456: Wooden Door\nPrice: 2.99 USD");
     }
 }
