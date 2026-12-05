@@ -77,7 +77,8 @@
 //! ```
 //!
 //! Edit-mode Luau and starting a playtest first wait until every Studio of the target has applied
-//! the latest file change (the sync barrier, 10 s at most).
+//! the latest file change (the sync barrier, 10 s at most). With a tool Hangar hears nothing from
+//! (Rojo, Argon, a custom command) syncing it, `engine.barrier` answers `Barrier::Unverified`.
 //!
 //! Events are emitted from engine threads, never while the engine holds a lock, so a handler may call
 //! back into the engine. Errors are plain messages written for people.
@@ -102,7 +103,7 @@ mod studio_process;
 #[cfg(windows)]
 mod studio_sound;
 
-pub use engine::{Engine, FIRST_PORT, MAX_IDLE_CLOSE, Status, StudioPlace, StudioState, bridge_port};
+pub use engine::{Barrier, Engine, FIRST_PORT, MAX_IDLE_CLOSE, Status, StudioPlace, StudioState, bridge_port};
 pub use hangar_core::{Level, StudioSync, data_dir};
 pub use hangar_server::{
     BRIDGE_PORT, CHOOSE_BRIDGE, Context, Divergence, DivergenceKind, Event, Keep, LogLine, OutputLine, OutputPage,

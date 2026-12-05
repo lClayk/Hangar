@@ -641,6 +641,10 @@ fn one() -> u8 {
 pub struct PlaytestStatus {
     pub running: bool,
     pub players: u8,
+    /// A started playtest's place syncs through a tool Hangar hears nothing from (Rojo, Argon): why
+    /// it cannot tell whether the playtest has the latest file edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified: Option<String>,
 }
 
 /// Reads the session's Studio Output, oldest first: lines after `after`, at most `limit`.
@@ -789,6 +793,10 @@ pub enum SyncReply {
     /// Every Studio has applied this revision.
     Synced {
         synced: u64,
+    },
+    /// A tool Hangar hears nothing from (Rojo, Argon) syncs the place: why the barrier cannot tell.
+    Unverified {
+        unverified: String,
     },
     Rojo {
         rojo: RojoDone,
@@ -1169,6 +1177,7 @@ mod tests {
             SyncReply::Selected { selected: vec!["Workspace/Door".into()] },
             SyncReply::Imported { imported: "C:/MyGame/Lobby".into(), files: 3, skipped: vec!["x: y".into()] },
             SyncReply::Synced { synced: 7 },
+            SyncReply::Unverified { unverified: "Rojo syncs this place".into() },
             SyncReply::Rojo { rojo: RojoDone { message: "Rojo is connected".into(), pulled: None } },
         ] {
             assert_eq!(serde_json::from_value::<SyncReply>(serde_json::to_value(&reply).unwrap()).unwrap(), reply);

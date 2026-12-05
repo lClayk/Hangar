@@ -237,7 +237,7 @@ pub fn playtest(session: &Session, args: PlaytestArgs) -> Result<String, String>
                 call(session, StudioTool::Test, json!({ "args": test_args }), LuauContext::Edit)?;
             }
             let players = args.players.unwrap_or(1);
-            let (_, loaded) = start(session, players)?;
+            let (_, note) = start(session, players)?;
             let running = match players {
                 0 => "Playtest running, the server only. It takes context server.".to_string(),
                 1 => "Playtest running, solo. Its server takes context server, its client context client.".into(),
@@ -246,7 +246,7 @@ pub fn playtest(session: &Session, args: PlaytestArgs) -> Result<String, String>
                      context client with player."
                 ),
             };
-            Ok(format!("{running} {loaded}").trim_end().to_string())
+            Ok(format!("{running} {note}").trim_end().to_string())
         }
         PlaytestAction::Stop => {
             if let Some(value) = &args.value {
@@ -397,14 +397,22 @@ fn ran(out: &mut String, who: &str, ran: Result<LuauResult, String>) {
 }
 
 /// Start a playtest with `players` (0: the server only) and wait until they have joined and spawned,
-/// PLAYER_WAIT at most. Answers their names and a line on how loading went (empty with none).
+/// PLAYER_WAIT at most. Answers their names and a note on how loading went, and on whether the
+/// playtest has the latest file edits when Hangar cannot tell (empty with nothing to say).
 fn start(session: &Session, players: u8) -> Result<(Vec<String>, String), String> {
-    session.call(&Playtest::Start { players }).map_err(|error| hint(session, error))?;
+    let started = session.call(&Playtest::Start { players }).map_err(|error| hint(session, error))?;
+    let (names, loaded) = wait_for_players(session, players);
+    let note = [loaded, started.unverified.unwrap_or_default()].join(" ");
+    Ok((names, note.trim().to_string()))
+}
+
+/// The names of a starting playtest's `players` once they joined and spawned, and how that went.
+fn wait_for_players(session: &Session, players: u8) -> (Vec<String>, String) {
     if players == 0 {
-        return Ok((Vec::new(), String::new()));
+        return (Vec::new(), String::new());
     }
     let wait = json!({ "count": players, "timeout": PLAYER_WAIT });
-    Ok(match call(session, StudioTool::Players, wait, LuauContext::Server) {
+    match call(session, StudioTool::Players, wait, LuauContext::Server) {
         Ok(reply) => {
             let list = &reply.result["players"];
             let names: Vec<String> =
@@ -420,7 +428,7 @@ fn start(session: &Session, players: u8) -> Result<(Vec<String>, String), String
             (Vec::new(), format!("Waited {OLD_BRIDGE_WAIT} s; this Studio's bridge cannot say when players load."))
         }
         Err(error) => (Vec::new(), format!("Could not tell whether players loaded: {error}")),
-    })
+    }
 }
 
 /// Start a playtest, wait until its players have joined and spawned, then `seconds` more, run
@@ -1190,6 +1198,7 @@ pub fn script(session: &Session, call: ScriptCall) -> Result<String, String> {
     let name = shown(cwd, &file.to_string_lossy());
     Ok(match session.call(&SyncCall::Barrier) {
         Ok(SyncReply::Synced { synced }) => format!("Edited {name}; Studio has it (revision {synced})."),
+        Ok(SyncReply::Unverified { unverified }) => format!("Edited {name}. {unverified}"),
         Ok(_) => format!("Edited {name}."),
         Err(error) => format!("Edited {name}, but Studio has not applied it yet: {error}"),
     })
@@ -1259,6 +1268,7 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
     if files > 0 {
         match session.call(&SyncCall::Barrier) {
             Ok(SyncReply::Synced { synced }) => _ = write!(out, "\nStudio has the file edits (revision {synced})."),
+            Ok(SyncReply::Unverified { unverified }) => _ = write!(out, "\n{unverified}"),
             Ok(_) => {}
             Err(error) => _ = write!(out, "\nStudio has not applied the file edits yet: {error}"),
         }

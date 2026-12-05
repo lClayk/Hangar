@@ -110,12 +110,12 @@ impl Handler for Attach {
             PlaytestCall::Start { players } => {
                 let mode = Playtest::with_players(players).map_err(ControlError::bad)?;
                 self.server.start_playtest(&self.target, mode).map_err(ControlError::bad)?;
-                Ok(PlaytestStatus { running: true, players })
+                Ok(PlaytestStatus { running: true, players, unverified: None })
             }
             PlaytestCall::Stop => {
                 let players = self.status()?.playtest.map_or(1, Playtest::players);
                 self.server.stop_playtest(&self.target).map_err(ControlError::bad)?;
-                Ok(PlaytestStatus { running: false, players })
+                Ok(PlaytestStatus { running: false, players, unverified: None })
             }
         }
     }

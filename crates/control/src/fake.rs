@@ -117,7 +117,7 @@ impl Handler for Fake {
 
     fn playtest(&self, session: SessionId, call: Playtest) -> Result<PlaytestStatus, ControlError> {
         self.record("playtest", Some(session), &call);
-        Ok(PlaytestStatus { running: matches!(call, Playtest::Start { .. }), players: 1 })
+        Ok(PlaytestStatus { running: matches!(call, Playtest::Start { .. }), players: 1, unverified: None })
     }
 
     fn output(&self, session: SessionId, call: ReadOutput) -> Result<Output, ControlError> {

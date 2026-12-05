@@ -27,7 +27,7 @@ use hangar_core::{
     PlaceStudio, RojoAction, RojoDone, RojoPlugin, RojoPluginState, Settings, SkillScope, Snapshot, Store, Studio,
     SyncMode, SyncStatus, Unanswered, Workspace, WorkspaceId, discover, pick_key, pick_key_for, skills,
 };
-use hangar_places::{Engine, Event as EngineEvent, StudioState, TargetId, install, lanes};
+use hangar_places::{Barrier, Engine, Event as EngineEvent, StudioState, TargetId, install, lanes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -1985,9 +1985,10 @@ impl Handler for Hub {
             }
         };
         result.map_err(ControlError::bad)?;
+        let unverified = if running { self.engine.unverified(&target).unwrap_or_default() } else { None };
         let result = if running { "started" } else { "stopped" }.to_string();
         self.record(session, EventKind::Playtest { players, result });
-        Ok(PlaytestStatus { running, players })
+        Ok(PlaytestStatus { running, players, unverified })
     }
 
     fn output(&self, session: SessionId, call: ReadOutput) -> Result<Output, ControlError> {
@@ -2249,7 +2250,10 @@ impl Handler for Hub {
             }
             SyncCall::Barrier => {
                 let target = self.lane_target(session)?;
-                Ok(SyncReply::Synced { synced: self.engine.barrier(&target).map_err(ControlError::bad)? })
+                Ok(match self.engine.barrier(&target).map_err(ControlError::bad)? {
+                    Barrier::Synced(synced) => SyncReply::Synced { synced },
+                    Barrier::Unverified(unverified) => SyncReply::Unverified { unverified },
+                })
             }
             // Only the session's own lane: a place's divergences are the user's to settle.
             SyncCall::Resolve { keys, keep } => {

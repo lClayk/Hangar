@@ -81,6 +81,15 @@ impl StudioPlace {
     }
 }
 
+/// What the sync barrier found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Barrier {
+    /// Every Studio of the target applied this revision, or nothing is sent to them.
+    Synced(u64),
+    /// A tool Hangar hears nothing from syncs the target, so this says the result is unverified.
+    Unverified(String),
+}
+
 /// A running tool server's progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -832,9 +841,27 @@ impl Engine {
     }
 
     /// Wait (10 s at most) until every Studio of the target has applied its latest file change.
-    /// Answers that revision.
-    pub fn barrier(&self, id: &TargetId) -> Result<u64, String> {
-        self.server.sync_barrier(id, SYNC_TIMEOUT)
+    /// A tool Hangar hears nothing from (Rojo, Argon, a custom command) answers at once, unverified.
+    pub fn barrier(&self, id: &TargetId) -> Result<Barrier, String> {
+        match self.unverified(id)? {
+            Some(why) => Ok(Barrier::Unverified(why)),
+            None => self.server.sync_barrier(id, SYNC_TIMEOUT).map(Barrier::Synced),
+        }
+    }
+
+    /// Why Hangar cannot tell whether the target's Studio has its latest files: a tool it hears
+    /// nothing from syncs it. None with Hangar sync or none.
+    pub fn unverified(&self, id: &TargetId) -> Result<Option<String>, String> {
+        let tool = match &self.lock().target(id)?.mode {
+            SyncMode::Rojo => "Rojo",
+            SyncMode::Argon => "Argon",
+            SyncMode::Custom { .. } => "Its custom sync command",
+            SyncMode::Hangar | SyncMode::None => return Ok(None),
+        };
+        Ok(Some(format!(
+            "{tool} syncs this place and Hangar cannot tell when it applies a change, so whether Studio has your \
+             latest file edits is unverified."
+        )))
     }
 
     /// Spawn the tool's server in a kill-on-close job and read its output on a thread of its own.
@@ -1775,10 +1802,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::new(dir.path().join("data"), |_| {});
         for mode in [SyncMode::Rojo, SyncMode::Argon, SyncMode::Hangar] {
+            let tool = mode != SyncMode::Hangar;
             let id = engine.add_place(&format!("Lobby {mode:?}"), &dir.path().join("gone"), None, mode).unwrap();
             let error = engine.serve(&id).unwrap_err();
             let plain = "the folder gone does not exist in";
             assert!(error.contains(plain) && error.contains("Create it or point the place"), "{error}");
+            // Hangar hears nothing from a tool, so its barrier never claims a synced revision.
+            let barrier = engine.barrier(&id).unwrap();
+            assert_eq!(matches!(barrier, Barrier::Unverified(_)), tool, "{barrier:?}");
         }
     }
 

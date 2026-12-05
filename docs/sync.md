@@ -138,7 +138,9 @@ until every Studio of the target reports `synced >= revision`. An agent that edi
 runs Luau always runs against its edit. A Studio handed a hydrate counts once its next poll says how
 the hydrate went, so nothing runs before it matched or before it has to choose a side (Bridge 7). A
 Studio with an old bridge or a failed patch fails the barrier at once with that reason; a timeout
-names the revision the Studio is at.
+names the revision the Studio is at. With Rojo, Argon or a custom command syncing the place, Hangar
+hears nothing back, so `sync barrier` answers `{ unverified }` with why, and a playtest an agent
+starts says so too.
 
 ## Studio to files (writeback)
 
