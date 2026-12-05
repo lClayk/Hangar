@@ -446,7 +446,7 @@ mod tests {
 
         let ids = PlaceIds { live: Some(1), test: None };
         // A name the workspace has, in any case, is numbered: two worktrees of one game share a folder name.
-        let add = NewPlaces::default().add(second, "main".into(), ids, "C:/MyGame-2".into(), None);
+        let add = NewPlaces::default().add(second, "main".into(), ids, "C:/MyGame-2".into(), None, None);
         assert_eq!(add.apply(&mut account, now), Applied::Account);
         assert_eq!(account.workspaces[0].places.last().unwrap().name, "main 2");
     }
@@ -491,7 +491,7 @@ mod tests {
         let ids = PlaceIds { live: Some(123456), test: None };
         let mine = NewPlaces { sync: SyncTool::Argon, two_way: false, protected: false };
         assert_eq!(
-            mine.add(workspace, "Docks".into(), ids, "C:/MyGame/Docks".into(), None).apply(&mut account, now),
+            mine.add(workspace, "Docks".into(), ids, "C:/MyGame/Docks".into(), None, None).apply(&mut account, now),
             Applied::Account
         );
         let docks = account.workspaces[0].places.last().unwrap();
@@ -499,7 +499,7 @@ mod tests {
         assert!(!account.workspaces[0].protects(docks), "a live place starts unprotected when the user says so");
 
         // A tool the folder asked for wins over the default; the switches still come from it.
-        let add = mine.add(workspace, "Harbor".into(), ids, "C:/MyGame/Harbor".into(), Some(SyncMode::Rojo));
+        let add = mine.add(workspace, "Harbor".into(), ids, "C:/MyGame/Harbor".into(), None, Some(SyncMode::Rojo));
         add.apply(&mut account, now);
         let harbor = account.workspaces[0].places.last().unwrap();
         assert_eq!((&harbor.mode, harbor.two_way), (&SyncMode::Rojo, false));
