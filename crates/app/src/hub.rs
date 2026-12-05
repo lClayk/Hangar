@@ -19,7 +19,7 @@ use hangar_control::{
     GetSkill, Handler, HostKind, ItemFields, Lane, LaneCall, ListPlaces, ListSkills, LuauContext, LuauResult, Notifier,
     OpenPlace, Output, PlaceInfo, Playtest, PlaytestStatus, ReadOutput, Register, Registered, Render, Rendered,
     RunLuau, SessionId, SetTask, SettingsChange, Side, Skill as SkillReply, SkillSummary, StudioCall, StudioReply,
-    SyncCall, SyncReply, TargetSync, TaskOutcome, VersionType,
+    SyncCall, SyncLog, SyncReply, TargetSync, TaskOutcome, VersionType,
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
@@ -1913,6 +1913,22 @@ impl Handler for Hub {
         let status = self.engine.open_studio(&lane.target, hidden).map_err(ControlError::bad)?;
         self.record(session, EventKind::Lane { place: lane.place.clone(), lane: lane.number, open: true });
         Ok(Some(Lane { place: lane.place, lane: lane.number, folder: lane.folder, studio: studio(status.studio) }))
+    }
+
+    fn log(&self, session: SessionId, call: SyncLog) -> Result<Vec<String>, ControlError> {
+        let target = match call.place {
+            Some(place) => {
+                let workspace = Self::session(&self.lock(), session)?.workspace;
+                let id = TargetId::place(&place_key(workspace, &place));
+                self.engine.status(&id).map(|_| id).ok_or_else(|| {
+                    ControlError::bad(format!("{place} has not synced since Hangar started, or is no place here."))
+                })?
+            }
+            None => self.lane_target(session)?,
+        };
+        let lines = self.engine.logs(&target);
+        let keep = call.limit.unwrap_or(200) as usize;
+        Ok(lines.into_iter().rev().take(keep).rev().map(|line| line.text).collect())
     }
 
     fn sync(&self, session: SessionId, call: SyncCall) -> Result<SyncReply, ControlError> {

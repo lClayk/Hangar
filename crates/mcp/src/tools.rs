@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use hangar_control::{
     Action, ActionReply, ActionRequest, Call, DivergenceKind, GetSkill, HostKind, LaneCall, ListPlaces, ListSkills,
     LuauContext, OpenPlace, OpenStudio, PlaceInfo, Playtest, PlaytestStatus, Render, RunLuau, SetTask, Studio,
-    StudioTool, SyncCall, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
+    StudioTool, SyncCall, SyncLog, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -267,9 +267,10 @@ fn all() -> Vec<(Offered, Value)> {
                     off, divergences, journal) and the Studios import can read. resolve: settle divergences by key \
                     (none for all), keep files or studio. build: a .rbxl of the project at path. import: a project in \
                     path (an empty folder) from a Studio listed by status. rojo: for a lane that syncs with Rojo, \
-                    where Studio edits reach files only with a pull.",
+                    where Studio edits reach files only with a pull. log: the whole log of your lane's sync, or a \
+                    place's, with a Rojo, Argon or custom server's own output, to see why it failed.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["status", "resolve", "build", "import", "rojo"]},
+                    "action": {"type": "string", "enum": ["status", "resolve", "build", "import", "rojo", "log"]},
                     "rojo": {"type": "string", "enum":
                         ["connect", "disconnect", "accept", "abort", "pull", "restore"],
                         "description": "For rojo. accept or abort answers Rojo's first sync. pull writes what Studio \
@@ -279,7 +280,9 @@ fn all() -> Vec<(Offered, Value)> {
                     "backup": {"type": "string", "description": "For restore: an id from status; the newest if \
                         omitted"},
                     "path": {"type": "string", "description": "Relative to your working directory"},
-                    "place": {"type": "string", "description": "For build in Hangar; omit for your lane's"},
+                    "place": {"type": "string", "description": "For build and log in Hangar; omit for your lane's"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000,
+                        "description": "For log: the newest lines; default 200"},
                     "keys": {"type": "array", "items": {"type": "string"}},
                     "keep": {"type": "string", "enum": ["files", "studio"]},
                     "studio": {"type": "integer", "description": "For import: a bridge id from status"},
@@ -404,7 +407,7 @@ fn cloud_params() -> Value {
 fn sync_actions(host: HostKind) -> &'static [&'static str] {
     match host {
         HostKind::Studio => &["status", "import"],
-        HostKind::App => &["status", "resolve", "build", "import", "rojo"],
+        HostKind::App => &["status", "resolve", "build", "import", "rojo", "log"],
         _ => &["status", "resolve", "build", "import"],
     }
 }
@@ -421,7 +424,7 @@ pub fn specs(host: HostKind, check: bool) -> Vec<Value> {
                 if host != HostKind::App
                     && let Some(properties) = spec["inputSchema"]["properties"].as_object_mut()
                 {
-                    properties.retain(|name, _| !["rojo", "preview", "backup"].contains(&name.as_str()));
+                    properties.retain(|name, _| !["rojo", "preview", "backup", "limit"].contains(&name.as_str()));
                 }
                 if host == HostKind::Studio {
                     spec["description"] = json!(
@@ -595,6 +598,10 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             if !sync_actions(host).contains(&action) {
                 return Err(format!("sync {action} needs a synced project; this session has none."));
             }
+            if action == "log" {
+                let lines = session.call(&parse::<SyncLog>(args)?)?;
+                return Ok(if lines.is_empty() { "The log is empty.".into() } else { lines.join("\n") });
+            }
             match session.call(&parse::<SyncCall>(args)?)? {
                 SyncReply::Status { targets, studios } => Ok(sync_status(session.cwd(), &targets, &studios)),
                 reply => serde_json::to_string(&reply).map_err(|error| error.to_string()),
@@ -737,9 +744,11 @@ fn sync_status(cwd: &Path, targets: &[TargetSync], studios: &[OpenStudio]) -> St
                 lines.push(format!("    {} {kind} {}{file}", d.key, d.instance));
             }
         }
-        // The newest log line explains a target that is not caught up.
+        // The newest log line explains a target that is not caught up; a tool server's whole output
+        // is a sync log away.
         if let Some(last) = t.log.last().filter(|_| t.state != SyncState::Connected || !t.errors.is_empty()) {
-            lines.push(format!("  Last log: {}", last.chars().take(200).collect::<String>()));
+            let more = if matches!(t.mode, SyncMode::Hangar | SyncMode::None) { "" } else { " (sync log has it all)" };
+            lines.push(format!("  Last log: {}{more}", last.chars().take(200).collect::<String>()));
         }
         if let Some(journal) = t.journal.as_ref().filter(|_| hangar && t.writeback) {
             lines.push(format!("  Journal (files two-way sync overwrote): {}", shown(journal)));

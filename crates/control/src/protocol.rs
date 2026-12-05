@@ -787,6 +787,17 @@ pub struct TargetSync {
     pub rojo: Option<RojoSync>,
 }
 
+/// A sync's whole log, oldest first, as far as Hangar keeps it (2000 lines): a tool server's own
+/// output (Rojo, Argon, a custom command) with its start and exit, or Hangar sync's. `place`: that
+/// place's own sync; else the session's lane. At most `limit` of the newest lines (default 200).
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct SyncLog {
+    #[serde(default)]
+    pub place: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
 /// A PNG of the session's lane's Studio viewport: framed on the part or model at `instance` (its
 /// path in the place, "Workspace/Map/Door"), or what the camera sees. `width` in pixels.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -923,6 +934,7 @@ calls! {
     LaneCall => lane -> Option<Lane>, 180;
     /// Import and resolve may wait on Studio for a minute.
     SyncCall => sync -> SyncReply, 120;
+    SyncLog => log -> Vec<String>, 15;
     Render => render -> Rendered, 90;
     ListSkills => skills -> Vec<SkillSummary>, 15;
     GetSkill => skill -> Skill, 15;
