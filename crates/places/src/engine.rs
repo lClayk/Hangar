@@ -44,6 +44,12 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 const REPORT_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long open_studio then waits for a Hangar-synced Studio to catch up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
+// Opening a Studio (starting its tool server, the bridge reporting, catching up) ends before the
+// agent's call gives up, so a bridge that never reports reaches the agent as open_studio's error.
+const _: () = assert!(
+    START_TIMEOUT.as_secs() + REPORT_TIMEOUT.as_secs() + BRIDGE_TTL.as_secs() + CONNECT_TIMEOUT.as_secs()
+        < hangar_control::STUDIO_OPEN_SECS
+);
 /// A Rojo or Argon server that stops by itself is started again, at most this often in the window.
 const CRASH_RESTARTS: usize = 3;
 const CRASH_WINDOW: Duration = Duration::from_secs(60);

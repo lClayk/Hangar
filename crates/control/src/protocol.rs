@@ -955,6 +955,10 @@ impl Call for Register {
 /// (Luau: a 5 min script plus 2 min queued; uploads: 5 min processing) plus a held wait, so a
 /// retry never runs it twice.
 const CLOUD_TIMEOUT: u64 = 600;
+/// How long a call that opens a Studio waits: longer than the host waits for the Studio and its
+/// bridge (hangar-places checks it), so a bridge that never reports reaches the agent as the host's
+/// own error rather than a timeout.
+pub const STUDIO_OPEN_SECS: u64 = 300;
 
 impl Call for WaitApproval {
     const OP: &'static str = "wait";
@@ -1016,10 +1020,10 @@ calls! {
     Playtest => playtest -> PlaytestStatus, 120;
     ReadOutput => output -> Output, 15;
     ListPlaces => places -> Vec<PlaceInfo>, 15;
-    /// A local place that syncs waits for its Studio to connect.
-    OpenPlace => open_place -> String, 180;
-    /// Opening may create the lane and open its Studio.
-    LaneCall => lane -> Option<Lane>, 180;
+    /// A local place that syncs waits for its Studio to connect (`STUDIO_OPEN_SECS`).
+    OpenPlace => open_place -> String, STUDIO_OPEN_SECS;
+    /// Opening may create the lane and open its Studio (`STUDIO_OPEN_SECS`).
+    LaneCall => lane -> Option<Lane>, STUDIO_OPEN_SECS;
     /// Import and resolve may wait on Studio for a minute.
     SyncCall => sync -> SyncReply, 120;
     SyncLog => log -> Vec<String>, 15;
