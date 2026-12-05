@@ -183,13 +183,21 @@ pub fn run() {
                 return;
             }
         };
+        let flush = view.downgrade();
         let _ = handle.update(cx, |_, window, cx| {
             // macOS leaves a new window behind the app in front. It comes forward once its first
             // frame is drawn, so it never shows up empty.
             #[cfg(target_os = "macos")]
             window.on_next_frame(|window, _| window.on_next_frame(|_, cx| cx.activate(true)));
-            window.on_window_should_close(cx, move |_, _| {
+            window.on_window_should_close(cx, move |_, cx| {
                 crate::log::line("exiting: window closed");
+                // What a field still holds saves before the window goes.
+                flush
+                    .update(cx, |view, cx| {
+                        view.flush_skill();
+                        view.flush_guidance(cx);
+                    })
+                    .ok();
                 closing.send(&ToHost::Closing);
                 true
             });

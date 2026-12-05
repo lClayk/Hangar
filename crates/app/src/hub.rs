@@ -51,6 +51,9 @@ pub struct Hub {
     /// The last thing that went wrong, shown in a banner until dismissed. Its own lock, so a save
     /// that fails under the state lock can still report it.
     notice: Mutex<Option<String>>,
+    /// The error the last window action (a sync, resolve, import, or a Studio shown or hidden) set
+    /// as the notice, so the next one clears that and leaves any other notice up.
+    failed: Mutex<Option<String>>,
     store: Store,
     engine: Arc<Engine>,
     /// The data folder the engine and the bridge install keep their files in.
@@ -228,6 +231,7 @@ impl Hub {
             Hub {
                 state: Mutex::new(state),
                 notice: Mutex::new(None),
+                failed: Mutex::new(None),
                 store,
                 engine,
                 data: engine_dir,
@@ -336,6 +340,9 @@ impl Hub {
             for place in &mut workspace.places {
                 place.sync = sync_status(self.engine.status(&TargetId::place(&place_key(id, &place.name))));
             }
+            for agent in &mut workspace.agents {
+                agent.connected = state.sessions.values().any(|s| s.agents.contains(&agent.id));
+            }
         }
         let mut studios: Vec<LaneStudio> = Vec::new();
         for session in state.sessions.values() {
@@ -429,8 +436,10 @@ impl Hub {
     /// Every game's places for the tray's Sync submenu, with whether each syncs and needs the user.
     pub fn tray_places(&self) -> Vec<crate::tray::TrayPlace> {
         let state = self.lock();
-        let games = state.account.workspaces.iter().filter(|w| !w.places.is_empty()).count();
-        let places = state.account.workspaces.iter().flat_map(|w| w.places.iter().map(move |p| (w, p)));
+        // A place with no sync has nothing to start.
+        let syncs = |p: &&hangar_core::Place| p.mode != SyncMode::None;
+        let games = state.account.workspaces.iter().filter(|w| w.places.iter().any(|p| syncs(&p))).count();
+        let places = state.account.workspaces.iter().flat_map(|w| w.places.iter().filter(syncs).map(move |p| (w, p)));
         places
             .map(|(w, p)| {
                 let sync = sync_status(self.engine.status(&TargetId::place(&place_key(w.id, &p.name))));
@@ -518,7 +527,13 @@ impl Hub {
         let hub = self.me.upgrade();
         std::thread::spawn(move || {
             let Some(hub) = hub else { return };
-            let result = crate::rojo::install(&hub.data, replace);
+            // Rojo answers for the version a Rojo place serves in its own folder.
+            let project = {
+                let state = hub.lock();
+                let mut places = state.account.workspaces.iter().flat_map(|w| &w.places);
+                places.find(|p| p.mode == SyncMode::Rojo && p.folder.is_dir()).map(|p| p.folder.clone())
+            };
+            let result = crate::rojo::install(&hub.data, replace, project.as_deref());
             let state = bridge_status(&hub.data).rojo.state;
             hub.lock().bridge.rojo = RojoPlugin { state, installing: false, last: Some(result) };
             (hub.changed)();
@@ -757,7 +772,11 @@ impl Hub {
         let mut close: Vec<TargetId> = Vec::new();
         // Places whose syncs, servers and Studios end: a removed place, or every place of a removed game.
         let mut forget: Vec<String> = Vec::new();
-        let mut edited: Option<(WorkspaceId, String, (PlaceIds, PathBuf))> = None;
+        // Places whose engine target may need making again, with what it was made from: an edited
+        // place, or every place of a game whose experiences may have changed.
+        let mut edited: Vec<(WorkspaceId, String, PlaceTarget)> = Vec::new();
+        // A place whose IDs may belong to an experience its game lacks (`link_experiences`).
+        let linking: Option<(WorkspaceId, String)>;
         let mut flagged: Option<(WorkspaceId, String)> = None;
         {
             let mut state = self.lock();
@@ -775,10 +794,24 @@ impl Hub {
             }
             if let Command::EditPlace { workspace, place, .. } = &command {
                 let w = state.account.workspaces.iter().find(|w| w.id == *workspace);
-                let p = w.and_then(|w| w.places.get(*place));
-                edited = p.map(|p| (*workspace, p.name.clone(), (p.ids, p.folder.clone())));
+                let p = w.and_then(|w| Some((w, w.places.get(*place)?)));
+                edited.extend(p.map(|(w, p)| (w.id, p.name.clone(), target_of(w, p))));
+            }
+            if let Command::SaveWorkspace { workspace: Some(id), .. } = &command {
+                edited.extend(state.account.workspaces.iter().filter(|w| w.id == *id).flat_map(place_targets));
             }
             let applied = command.apply(&mut state.account, now);
+            linking = match &command {
+                Command::AddPlace { workspace, .. } => {
+                    let w = state.account.workspaces.iter().find(|w| w.id == *workspace);
+                    w.and_then(|w| w.places.last()).map(|p| (*workspace, p.name.clone()))
+                }
+                Command::EditPlace { workspace, place, .. } => {
+                    let w = state.account.workspaces.iter().find(|w| w.id == *workspace);
+                    w.and_then(|w| w.places.get(*place)).map(|p| (*workspace, p.name.clone()))
+                }
+                _ => None,
+            };
             match &applied {
                 Applied::Nothing => {}
                 Applied::Account => self.save(&state),
@@ -796,11 +829,23 @@ impl Hub {
                 }
             }
             match (&command, &applied) {
-                (_, Applied::Nothing) => {}
-                (Command::EndSession { agent, .. }, _) => {
-                    close = end_sessions(&mut state, Ended::ByUser, |s| s.agent() == *agent);
+                // A finished entry's session may go on (to its next task or none yet): ending it
+                // from that entry ends the session, and its current entry when that one still works.
+                (Command::EndSession { workspace, agent }, _) => {
+                    let current: Vec<AgentId> =
+                        state.sessions.values().filter(|s| s.agents.contains(agent)).map(|s| s.agent()).collect();
+                    for entry in current.into_iter().filter(|entry| entry != agent) {
+                        if let Some((w, a)) = find(&state.account, *workspace, entry)
+                            && state.account.workspaces[w].agents[a].live()
+                        {
+                            state.account.workspaces[w].agents[a].end(now);
+                            self.save_agent(&state, *workspace, entry);
+                        }
+                    }
+                    close = end_sessions(&mut state, Ended::ByUser, |s| s.agents.contains(agent));
                     self.notifier.notify();
                 }
+                (_, Applied::Nothing) => {}
                 (Command::Decide { .. }, _) => self.notifier.notify(),
                 (Command::RemoveWorkspace { workspace }, _) => {
                     close = end_sessions(&mut state, Ended::GameRemoved, |s| s.workspace == *workspace);
@@ -817,7 +862,10 @@ impl Hub {
                 }
             });
         }
-        if let Some((workspace, name, before)) = edited {
+        if let Some((workspace, name)) = linking {
+            self.in_order(place_key(workspace, &name), move |hub| hub.link_experiences(workspace, &name));
+        }
+        for (workspace, name, before) in edited {
             self.in_order(place_key(workspace, &name), move |hub| hub.place_edited(workspace, &name, before));
         }
         if let Some((workspace, name)) = flagged {
@@ -894,7 +942,7 @@ impl Hub {
 
     /// Settles a place's or lane's divergences from the window.
     fn resolve(&self, workspace: WorkspaceId, place: &str, lane: Option<u8>, keys: &[String], keep: Keep) {
-        self.set_notice(None);
+        self.retry();
         let target = match lane {
             None => Some(TargetId::place(&place_key(workspace, place))),
             Some(number) => {
@@ -906,7 +954,7 @@ impl Hub {
         };
         let Some(target) = target else { return };
         if let Err(error) = self.engine.resolve(&target, keys, keep) {
-            self.notice(error);
+            self.action_failed(error);
         }
     }
 
@@ -930,27 +978,45 @@ impl Hub {
     /// Makes a project from the place open in a Studio, then adds it as a place of the workspace,
     /// with its place ID in the experience whose universe that Studio reports.
     fn import_place(&self, workspace: WorkspaceId, studio: u64, name: &str, folder: &Path) {
-        self.set_notice(None);
+        self.retry();
         let imported = match self.engine.import(studio, folder, name) {
             Ok(imported) => imported,
-            Err(error) => return self.notice(error),
+            Err(error) => return self.action_failed(error),
         };
         let open = self.engine.studios().into_iter().find(|s| s.bridge == studio);
-        let (ids, new_places) = {
-            let state = self.lock();
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            let env = w.and_then(|w| {
-                let open = open.as_ref().filter(|o| o.place_id != 0)?;
-                Env::ALL.into_iter().find(|env| w.experience(*env).is_some_and(|e| e.universe_id == open.universe_id))
-            });
-            let place_id = open.map(|o| o.place_id);
+        let reported = open.filter(|o| o.place_id != 0 && o.universe_id != 0);
+        let (ids, new_places, linked) = {
+            let mut state = self.lock();
+            let Some(w) = state.account.workspaces.iter_mut().find(|w| w.id == workspace) else { return };
+            // The experience whose universe the Studio reports. A game without one for it takes it as
+            // its live experience, or else test, so the place keeps its ID and opens published.
+            let (mut env, mut linked) = (None, None);
+            if let Some(open) = &reported {
+                let holds = |env: &Env| w.experience(*env).is_some_and(|e| e.universe_id == open.universe_id);
+                env = Env::ALL.into_iter().find(holds);
+                if env.is_none()
+                    && let Some(free) = Env::ALL.into_iter().find(|env| w.experience(*env).is_none())
+                {
+                    linked = Some(place_targets(w));
+                    w.set_experience(free, Some(open.universe_id));
+                    env = Some(free);
+                }
+            }
+            let place_id = reported.as_ref().map(|o| o.place_id);
             let ids = match env {
                 Some(Env::Live) => PlaceIds { live: place_id, test: None },
                 Some(Env::Test) => PlaceIds { live: None, test: place_id },
                 None => PlaceIds::default(),
             };
-            (ids, state.settings.new_places)
+            if linked.is_some() {
+                self.save(&state);
+            }
+            (ids, state.settings.new_places, linked.unwrap_or_default())
         };
+        // The game's other places may open their published places now.
+        for (workspace, name, before) in linked {
+            self.in_order(place_key(workspace, &name), move |hub| hub.place_edited(workspace, &name, before));
+        }
         self.command(new_places.add(workspace, name.into(), ids, folder.into(), None, None));
         if !imported.skipped.is_empty() {
             let lines: Vec<String> =
@@ -973,6 +1039,26 @@ impl Hub {
     /// Sets or clears the notice without telling the host; safe under the state lock.
     pub fn set_notice(&self, message: impl Into<Option<String>>) {
         *self.notice.lock().unwrap_or_else(PoisonError::into_inner) = message.into();
+    }
+
+    /// The notice the window's banner shows, if any.
+    pub fn current_notice(&self) -> Option<String> {
+        self.notice.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// A window action failed: its error is the notice, until the next window action clears it.
+    fn action_failed(&self, error: String) {
+        *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.clone());
+        self.notice(error);
+    }
+
+    /// A window action starts: the notice the last one failed with goes, and any other stays.
+    fn retry(&self) {
+        let failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let mut notice = self.notice.lock().unwrap_or_else(PoisonError::into_inner);
+        if failed.is_some() && *notice == failed {
+            *notice = None;
+        }
     }
 
     fn set_settings(&self, settings: Settings) {
@@ -1012,9 +1098,9 @@ impl Hub {
 
     /// Starts or stops a place's sync from its own folder, in its mode.
     fn sync(&self, workspace: WorkspaceId, name: &str, on: bool) {
-        self.set_notice(None);
+        self.retry();
         if let Err(error) = self.set_sync(workspace, name, on) {
-            self.notice(error);
+            self.action_failed(error);
         }
     }
 
@@ -1090,9 +1176,47 @@ impl Hub {
         Ok(id)
     }
 
-    /// Follows an edited place: a new folder or place IDs re-add its engine target (syncing again
-    /// if it was), and a new mode switches it and its lanes.
-    fn place_edited(&self, workspace: WorkspaceId, name: &str, (ids, folder): (PlaceIds, PathBuf)) {
+    /// Links the experience a place's ID belongs to when its game has none for that env yet, from
+    /// Roblox's public API, which takes no key. People know a place ID from its URL but rarely the
+    /// universe ID, and without it the place opens a local build and Protected does nothing. The
+    /// game's places then follow (`place_edited`). Blocks on Roblox; a failed lookup changes nothing.
+    fn link_experiences(&self, workspace: WorkspaceId, name: &str) {
+        let missing: Vec<(Env, u64)> = {
+            let state = self.lock();
+            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
+            let found = w.and_then(|w| Some((w, w.places.iter().find(|p| p.name == name)?)));
+            let missing = found.map(|(w, p)| {
+                let free = Env::ALL.into_iter().filter(|env| w.experience(*env).is_none());
+                free.filter_map(|env| Some((env, p.ids.get(env)?))).collect()
+            });
+            missing.unwrap_or_default()
+        };
+        for (env, place_id) in missing {
+            let Ok(universe) = self.cloud.place_universe(place_id) else { continue };
+            let before = {
+                let mut state = self.lock();
+                let Some(w) = state.account.workspaces.iter_mut().find(|w| w.id == workspace) else { return };
+                // The user may have set it meanwhile, or the universe is the game's other experience.
+                if w.experience(env).is_some() || w.experiences.iter().any(|e| e.universe_id == universe) {
+                    continue;
+                }
+                let before = place_targets(w);
+                w.set_experience(env, Some(universe));
+                self.save(&state);
+                before
+            };
+            for (workspace, name, before) in before {
+                self.in_order(place_key(workspace, &name), move |hub| hub.place_edited(workspace, &name, before));
+            }
+            (self.changed)();
+        }
+    }
+
+    /// Follows an edited place, or a change to its game's experiences: a target made from another
+    /// folder, project file or published place than `before` is made again, syncing again if it
+    /// was, with a Studio Hangar opened for it left open; a new mode switches it and its lanes; its
+    /// switches apply again (protection follows the place it opens).
+    fn place_edited(&self, workspace: WorkspaceId, name: &str, before: PlaceTarget) {
         let found = {
             let state = self.lock();
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);
@@ -1104,30 +1228,31 @@ impl Hub {
                     .filter(|s| s.workspace == workspace)
                     .filter_map(|s| s.lane.as_ref().filter(|l| l.place == name).map(|l| l.target.clone()))
                     .collect();
-                let project = place.project.clone();
-                Some((place.ids, place.folder.clone(), project, place.mode.clone(), w.published(place), lanes))
+                Some((target_of(w, place), place.mode.clone(), lanes))
             })
         };
-        let Some((new_ids, new_folder, project, mode, published, lanes)) = found else { return };
+        let Some((after, mode, lanes)) = found else { return };
         let (key, mut errors) = (place_key(workspace, name), Vec::new());
         let id = TargetId::place(&key);
         if let Some(status) = self.engine.status(&id) {
-            let result = if new_ids != ids || new_folder != folder {
+            let result = if after != before {
                 let running = status.sync.state != hangar_core::SyncState::Off;
-                // Removing it forgets it even when its Studio could not be closed, so it is added
-                // again either way, and that error still shows.
-                let removed = self.engine.remove_place(&key);
-                let added = self.engine.add_place(&key, &new_folder, project.as_deref(), published, mode.clone());
-                let added = added.and_then(|_| {
+                let (folder, project, published) = after;
+                // An edit never closes Studio on unsaved work: the target lets go of it, and the
+                // target made again takes it back.
+                self.engine.release_place(&key);
+                let added = self.engine.add_place(&key, &folder, project.as_deref(), published, mode.clone());
+                added.and_then(|_| {
                     self.apply_flags(workspace, name);
                     match running {
                         true => self.engine.serve(&id).map(drop),
                         false => Ok(()),
                     }
-                });
-                removed.and(added)
+                })
             } else {
-                self.engine.set_mode(&id, mode.clone())
+                let switched = self.engine.set_mode(&id, mode.clone());
+                self.apply_flags(workspace, name);
+                switched
             };
             errors.extend(result.err());
         }
@@ -1159,7 +1284,7 @@ impl Hub {
     /// is the place's own Studio (see `place_studio`), which the Studios list hides or closes only
     /// when Hangar opened it.
     fn lane_studio(&self, workspace: WorkspaceId, place: &str, lane: u8, studio: Studio) {
-        self.set_notice(None);
+        self.retry();
         if lane == 0 {
             let result = match studio {
                 Studio::Shown => self.place_studio(workspace, place).map(drop),
@@ -1168,7 +1293,7 @@ impl Hub {
             };
             match result {
                 Ok(()) => (self.changed)(),
-                Err(error) => self.notice(error),
+                Err(error) => self.action_failed(error),
             }
             return;
         }
@@ -1189,8 +1314,9 @@ impl Hub {
             Studio::Shown => self.engine.set_hidden(&target, false),
             Studio::Hidden => self.engine.set_hidden(&target, true),
         };
-        if let Err(error) = result {
-            self.notice(error);
+        match result {
+            Ok(()) => (self.changed)(),
+            Err(error) => self.action_failed(error),
         }
     }
 
@@ -1303,8 +1429,14 @@ impl Hub {
         }
     }
 
-    /// Stops every server. Studios stay open; the engine closes them on the next start.
-    pub fn shutdown(&self) {
+    /// Stops every server. Studios stay open; the engine closes them on the next start. On quit
+    /// (`show_hidden`) hidden ones are shown first, since with Hangar gone nothing could show them.
+    pub fn shutdown(&self, show_hidden: bool) {
+        for target in self.engine.targets().into_iter().filter(|_| show_hidden) {
+            if self.engine.status(&target).is_some_and(|s| s.studio == StudioState::Hidden) {
+                let _ = self.engine.set_hidden(&target, false);
+            }
+        }
         self.engine.shutdown();
     }
 
@@ -2696,6 +2828,19 @@ fn same_change(a: &EventKind, b: &EventKind) -> bool {
     }
 }
 
+/// What a place's engine target is made from: its folder, its project file, and the place its
+/// Studio opens (`Workspace::published`). A change to any of them makes the target again.
+type PlaceTarget = (PathBuf, Option<String>, Option<(u64, u64)>);
+
+fn target_of(game: &Workspace, place: &hangar_core::Place) -> PlaceTarget {
+    (place.folder.clone(), place.project.clone(), game.published(place))
+}
+
+/// Every place of `game` as `place_edited` takes it: (game, place name, what its target is made from).
+fn place_targets(game: &Workspace) -> Vec<(WorkspaceId, String, PlaceTarget)> {
+    game.places.iter().map(|p| (game.id, p.name.clone(), target_of(game, p))).collect()
+}
+
 /// The engine's name for a place: workspaces may share place names.
 fn place_key(workspace: WorkspaceId, place: &str) -> String {
     format!("{}:{place}", workspace.0)
@@ -3543,6 +3688,22 @@ mod tests {
         let (agent, title, phase) = current(&hub, session);
         assert!(agent.0 != session.0 && title.starts_with("Codex in ") && phase == Phase::Running);
         assert_eq!(hub.task(session, task(Some("Ship again"), None)).unwrap(), "Your task is now Ship again.");
+    }
+
+    #[test]
+    fn ending_a_finished_entry_ends_its_session_and_the_task_it_went_on_to() {
+        let (_dir, hub) = hub();
+        let workspace = hub.lock().account.workspaces[0].id;
+        let session = register(&hub, &folder(&hub, 0)).unwrap().session;
+        let first = AgentId(session.0);
+        hub.task(session, task(Some("Ship"), Some(TaskOutcome::Done))).unwrap();
+        hub.task(session, task(Some("Ship more"), None)).unwrap();
+        let (second, ..) = current(&hub, session);
+        hub.command(Command::EndSession { workspace, agent: first });
+        assert_eq!(hub.task(session, task(None, Some(TaskOutcome::Done))).unwrap_err().status, 410);
+        let state = hub.lock();
+        let phase = |id: AgentId| state.account.workspaces[0].agents.iter().find(|a| a.id == id).map(|a| a.phase);
+        assert_eq!((phase(first), phase(second)), (Some(Phase::Done), Some(Phase::Ended)));
     }
 
     #[test]

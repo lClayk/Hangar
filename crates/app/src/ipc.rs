@@ -12,6 +12,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::hub::KeyCheck;
+
+/// The page a shown window opens on: a game's Inbox, an agent's page, or Keys, as what a clicked
+/// notification was about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Open {
+    Inbox(WorkspaceId),
+    Agent(AgentId),
+    Keys,
+}
 use crate::sources::{Offered, SourceCheck};
 use crate::updates::UpdateState;
 use hangar_core::skills::Remote;
@@ -116,9 +125,9 @@ pub enum ToWindow {
         key: String,
         result: Result<KeyCheck, String>,
     },
-    /// Come to the front; with `inbox`, on that workspace's Inbox.
+    /// Come to the front, on the page `open` names, if any.
     Show {
-        inbox: Option<WorkspaceId>,
+        open: Option<Open>,
     },
     Diff {
         id: u64,

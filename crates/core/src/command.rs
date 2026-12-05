@@ -102,6 +102,9 @@ pub enum Command {
         place: usize,
         ids: PlaceIds,
         folder: PathBuf,
+        /// The project file it syncs from (see `Place::project`); None lets discovery pick.
+        #[serde(default)]
+        project: Option<String>,
         mode: SyncMode,
     },
     RemovePlace {
@@ -163,7 +166,8 @@ pub enum Command {
         event: usize,
         decision: Decision,
     },
-    /// Ends a working agent's session: the host revokes its tools and closes its Studio.
+    /// Ends the session an entry belongs to, working or finished: the host revokes its tools and
+    /// closes its lane's Studio.
     EndSession {
         workspace: WorkspaceId,
         agent: AgentId,
@@ -329,10 +333,10 @@ impl Command {
                 places.push(Place { two_way: *two_way, protected: *protected, project: project.clone(), ..place });
                 Applied::Account
             }
-            Command::EditPlace { workspace: id, place, ids, folder, mode } => {
+            Command::EditPlace { workspace: id, place, ids, folder, project, mode } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 let Some(p) = account.workspaces[index].places.get_mut(*place) else { return Applied::Nothing };
-                (p.ids, p.folder, p.mode) = (*ids, folder.clone(), mode.clone());
+                (p.ids, p.folder, p.project, p.mode) = (*ids, folder.clone(), project.clone(), mode.clone());
                 Applied::Account
             }
             Command::RemovePlace { workspace: id, place } => {

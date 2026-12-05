@@ -54,7 +54,7 @@ pub fn project(folder: &Path, game: Option<&Path>) -> Found {
 
 /// The `name` in `folder`'s project file `file` (comments allowed, as Rojo reads it), or for an
 /// unnamed default project the folder's name.
-fn project_name(folder: &Path, file: &str) -> Option<String> {
+pub fn project_name(folder: &Path, file: &str) -> Option<String> {
     let text = fs::read_to_string(folder.join(file)).ok()?;
     let json = jsonc_parser::parse_to_serde_value::<serde_json::Value>(&text, &Default::default()).ok()?;
     match json.get("name") {
@@ -81,13 +81,7 @@ pub fn project_file(folder: &Path) -> Result<String, String> {
         }
         _ => format!("could not open the folder {}: {e}", folder.display()),
     })?;
-    let mut files: Vec<String> = entries
-        .flatten()
-        .filter(|entry| entry.path().is_file())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".project.json") || name.ends_with(".project.jsonc"))
-        .collect();
-    files.sort();
+    let files = project_names(entries);
     match DEFAULT_PROJECTS.into_iter().find(|default| files.iter().any(|name| name == default)) {
         Some(default) => Ok(default.to_string()),
         None => files
@@ -95,6 +89,23 @@ pub fn project_file(folder: &Path) -> Result<String, String> {
             .next()
             .ok_or_else(|| format!("{} has no Rojo project file (default.project.json)", folder.display())),
     }
+}
+
+/// Every Rojo project file in `folder`, sorted; empty when it has none or cannot be read. A folder
+/// with several (`lobby.project.json`, `match.project.json`) holds a place for each.
+pub fn project_files(folder: &Path) -> Vec<String> {
+    fs::read_dir(folder).map(project_names).unwrap_or_default()
+}
+
+fn project_names(entries: fs::ReadDir) -> Vec<String> {
+    let mut files: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".project.json") || name.ends_with(".project.jsonc"))
+        .collect();
+    files.sort();
+    files
 }
 
 /// The place folders in a game folder, for New game to offer: the folder itself and folders up to

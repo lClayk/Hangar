@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use gpui_kit::*;
-use hangar_core::{Command, LaneStudio, OpenStudio, PlaceStudio, Studio, SyncState, WorkspaceId};
+use hangar_core::{LaneStudio, OpenStudio, PlaceStudio, Studio, SyncState, WorkspaceId};
 
 use crate::forms::{Confirm, Overlay, sheet_header};
 use crate::ipc::ToHost;
@@ -92,8 +92,7 @@ impl Hangar {
     pub fn set_lane_studio(&mut self, lane: LaneRef, studio: Studio, cx: &mut Context<Self>) {
         let game = self.account.workspaces.iter().find(|w| w.id == lane.workspace);
         let Some(place) = game.and_then(|g| g.places.get(lane.place)).map(|p| p.name.clone()) else { return };
-        self.run(Command::Studio { workspace: lane.workspace, place, lane: lane.lane, studio });
-        cx.notify();
+        self.studio_to(lane.workspace, place, lane.lane, studio, cx);
     }
 
     /// Shows or closes every hidden lane Studio.
@@ -153,7 +152,7 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         let agents: Vec<String> = game
             .agents
             .iter()
-            .filter(|a| a.live() && a.place == studio.place && a.lane == studio.lane)
+            .filter(|a| (a.live() || a.connected) && a.place == studio.place && a.lane == studio.lane)
             .map(|a| a.title.clone())
             .collect();
         let memory = view.lane_memory.get(&(studio.workspace, studio.place.clone(), studio.lane)).copied();
@@ -174,10 +173,11 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
                 .child(div().flex_shrink_0().text_color(rgb(c().text)).child(name))
                 .child(meta(agents.join(", ")).flex_1().min_w_0().truncate())
                 .children(memory.map(|bytes| mono(memory_text(bytes)).text_color(rgb(c().muted))))
-                .child(
-                    button_sm(eid("hidden-show", index), toggle, Tone::Secondary)
+                .child(match view.studio_pending(studio.workspace, &studio.place, studio.lane) {
+                    true => button_sm(eid("hidden-show", index), toggle, Tone::Off),
+                    false => button_sm(eid("hidden-show", index), toggle, Tone::Secondary)
                         .on_click(cx.listener(move |this, _, _, cx| this.set_lane_studio(lane, to, cx))),
-                )
+                })
                 .child(button_sm(eid("hidden-close", index), "Close", Tone::Secondary).on_click(
                     cx.listener(move |this, _, window, cx| this.confirm(Confirm::CloseStudio(Some(lane)), window, cx)),
                 )),

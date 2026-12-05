@@ -665,6 +665,19 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     key(a) == key(b)
 }
 
+/// The folder a game made from Rojo Manager projects in `folders` takes: the repo they all share,
+/// or the one project's own folder when it is in none. None when they are in different repos, so
+/// no game claims a folder that holds other projects.
+pub fn game_folder(folders: &[&Path]) -> Option<PathBuf> {
+    let repo = |folder: &Path| folder.ancestors().find(|d| d.join(".git").exists()).map(Path::to_path_buf);
+    let repos: Vec<Option<PathBuf>> = folders.iter().map(|folder| repo(folder)).collect();
+    match (folders, repos.as_slice()) {
+        ([folder], [None]) => Some(folder.to_path_buf()),
+        (_, [Some(first), rest @ ..]) if rest.iter().all(|r| r.as_ref() == Some(first)) => Some(first.clone()),
+        _ => None,
+    }
+}
+
 /// The Import from Rojo Manager dialog: every project it would bring, ticked, those already here
 /// or gone marked and left out.
 pub struct RmForm {
@@ -690,8 +703,19 @@ impl Hangar {
     }
 
     /// Adds the ticked projects as places where `rm_route` sends them: new games first, then the
-    /// live experience this game takes, then the places.
+    /// live experience this game takes, then the places. With no game yet, one is made first,
+    /// named after the first project. Each game made takes its projects' repo as its folder.
     pub fn import_rojo_manager(&mut self, form: &RmForm, cx: &mut Context<Self>) -> Result<(), Problem> {
+        if !form.offers.iter().any(|offer| offer.on) {
+            return Err((Field::Form, "Tick a project to import."));
+        }
+        if self.account.workspaces.is_empty() {
+            let picked: Vec<&RmOffer> = form.offers.iter().filter(|offer| offer.on).collect();
+            let folders: Vec<&Path> = picked.iter().map(|offer| offer.folder.as_path()).collect();
+            let (name, folder) = (picked[0].name.clone(), game_folder(&folders));
+            self.run(Command::SaveWorkspace { workspace: None, name, live: None, test: None, folder });
+            self.switch_workspace(0, cx);
+        }
         let workspace = self.workspace_id();
         let (dests, live) = rm_route(&form.offers, &self.account.workspaces, workspace);
         let picked: Vec<(&RmOffer, RmDest)> =
@@ -712,7 +736,13 @@ impl Hangar {
                 })
                 .collect();
             let name = rm_game_name(&self.account, universe, &places[0].0);
+            let folders: Vec<&Path> = places.iter().map(|(_, _, folder, _)| folder.as_path()).collect();
+            let folder = game_folder(&folders);
             self.run(self.settings.new_places.add_game(name, universe, places));
+            // Agents working in that repo then find this game.
+            if let (Some(folder), Some(game)) = (folder, self.account.workspaces.last().map(|w| w.id)) {
+                self.run(Command::SetFolder { workspace: game, folder });
+            }
         }
         if let Some(live) = live {
             let w = self.workspace();
@@ -821,9 +851,13 @@ impl Hangar {
         let tool = self.settings.new_places.sync.label();
         let description = match live {
             Some(live) => format!(
-                "Each ticked project becomes a place synced by {tool}. This game takes experience {live} as its live one."
+                "Each ticked project becomes a place synced by {tool}. This game takes experience {live} as its \
+                 live one. Quit Rojo Manager after, so the two never sync the same places."
             ),
-            None => format!("Each ticked project becomes a place synced by {tool}. Rojo Manager is left as it is."),
+            None => format!(
+                "Each ticked project becomes a place synced by {tool}. Quit Rojo Manager after, so the two never \
+                 sync the same places."
+            ),
         };
         let submit = if on == 1 { "Import 1 place".to_string() } else { format!("Import {on} places") };
         self.dialog(Dialog::new("Import from Rojo Manager", submit).describe(description).width(DEFAULT).body(body), cx)
@@ -837,7 +871,7 @@ mod rm_tests {
     use hangar_core::{Place, PlaceIds, SyncMode, Workspace, WorkspaceId};
 
     // Not `super::*`: gpui's `test` attribute would replace the standard one.
-    use super::{RmDest, RmSkip, rm_offers, rm_route};
+    use super::{RmDest, RmSkip, game_folder, rm_offers, rm_route};
 
     /// A Rojo Manager config with fake names and IDs, its folders in `dir`.
     fn config(dir: &Path) -> Vec<u8> {
@@ -857,6 +891,20 @@ mod rm_tests {
             project("Lobby-lane", "null", r#","lane":{"parent":"Lobby"}"#),
         ];
         format!(r#"{{"projects":[{}],"settings":{{"tray":true}}}}"#, projects.join(",")).into_bytes()
+    }
+
+    #[test]
+    fn a_game_from_rojo_manager_takes_the_repo_its_projects_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, lone) = (dir.path().join("MyGame"), dir.path().join("Sandbox"));
+        let (lobby, arena) = (repo.join("places").join("Lobby"), repo.join("places").join("Arena"));
+        for folder in [&lobby, &arena, &lone] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        assert_eq!(game_folder(&[&lobby, &arena]), Some(repo.clone()));
+        assert_eq!(game_folder(&[&lone]), Some(lone.clone()), "one project in no repo is its own folder");
+        assert_eq!(game_folder(&[&lobby, &lone]), None, "projects in different places claim no folder");
     }
 
     #[test]

@@ -17,7 +17,7 @@ use hangar_control::{ControlServer, Handler};
 use hangar_core::{AgentId, Settings, Store, WorkspaceId};
 
 use crate::hub::Hub;
-use crate::ipc::{self, ToHost, ToWindow, Unclean};
+use crate::ipc::{self, Open, ToHost, ToWindow, Unclean};
 use crate::telemetry::{self, Usage};
 use crate::tray::{self, Tray};
 use crate::updates::{self, Updater};
@@ -82,7 +82,7 @@ enum Exit {
 fn on_wake() {
     let Some(exit) = HOST.with(|host| host.borrow_mut().as_mut().and_then(Host::drain)) else { return };
     if let Some(host) = HOST.with(|host| host.borrow_mut().take()) {
-        host.shutdown();
+        host.shutdown(matches!(exit, Exit::Quit(_)));
     }
     match exit {
         Exit::Quit(reason) => log::exit(reason),
@@ -124,8 +124,10 @@ struct Host {
     /// a restart doesn't repeat them), so each notifies once.
     finished: HashSet<AgentId>,
     expiring: HashSet<String>,
-    /// The workspace of the last notification, which its click opens on.
-    notified: Option<WorkspaceId>,
+    /// What the last notification was about, which its click opens.
+    notified: Option<Open>,
+    /// The notice last seen, so a new one notifies once while the window is closed or behind.
+    noticed: Option<String>,
 }
 
 impl Host {
@@ -133,10 +135,10 @@ impl Host {
     fn drain(&mut self) -> Option<Exit> {
         while let Ok(msg) = self.inbox.try_recv() {
             match msg {
-                Msg::Show(inbox) => self.show(inbox),
+                Msg::Show(inbox) => self.show(inbox.map(Open::Inbox)),
                 Msg::ShowWaiting => {
                     let first = self.hub.alerts(SystemTime::now()).waiting.first().map(|w| w.workspace);
-                    self.show(first);
+                    self.show(first.map(Open::Inbox));
                 }
                 Msg::ShowHidden(index) => {
                     let hidden = self.hub.hidden_lanes().into_iter().enumerate();
@@ -212,38 +214,46 @@ impl Host {
 
     /// Shows the waiting count on the tray, and notifies about what is new while the window is
     /// closed or behind another, as the Notifications settings allow: approvals, agents that
-    /// finished or failed, keys about to expire. Runs on every change (and so at startup), never on
-    /// a timer.
+    /// finished or failed, keys about to expire; and a new problem in the banner, such as a sync the
+    /// tray started that failed. A click opens the first one's page. Runs on every change (and so
+    /// at startup), never on a timer.
     fn alerts(&mut self) {
         let alerts = self.hub.alerts(SystemTime::now());
         let notify = &alerts.notify;
-        let mut lines: Vec<(&str, String)> = Vec::new();
+        let mut lines: Vec<(&str, String, Option<Open>)> = Vec::new();
         let fresh: Vec<_> = alerts.waiting.iter().filter(|w| !self.seen.contains(&(w.agent, w.event))).collect();
-        let approval = fresh.first().filter(|_| notify.approvals).map(|first| first.workspace);
         if let Some(first) = fresh.first().filter(|_| notify.approvals) {
             let more = match fresh.len() {
                 1 => String::new(),
                 count => format!(" (and {} more)", count - 1),
             };
-            lines.push(("Approval needed", format!("{}{more}", first.text)));
+            lines.push(("Approval needed", format!("{}{more}", first.text), Some(Open::Inbox(first.workspace))));
         }
-        for (_, failed, text) in alerts.finished.iter().filter(|(agent, ..)| !self.finished.contains(agent)) {
+        for (agent, failed, text) in alerts.finished.iter().filter(|(agent, ..)| !self.finished.contains(agent)) {
             match failed {
-                true if notify.failed => lines.push(("Agent failed", text.clone())),
-                false if notify.finished => lines.push(("Agent finished", text.clone())),
+                true if notify.failed => lines.push(("Agent failed", text.clone(), Some(Open::Agent(*agent)))),
+                false if notify.finished => lines.push(("Agent finished", text.clone(), Some(Open::Agent(*agent)))),
                 _ => {}
             }
         }
         for (_, text) in alerts.expiring.iter().filter(|(key, _)| !self.expiring.contains(key) && notify.expiring) {
-            lines.push(("Key expiring", text.clone()));
+            lines.push(("Key expiring", text.clone(), Some(Open::Keys)));
         }
+        let notice = self.hub.current_notice();
+        if let Some(text) = notice.as_ref().filter(|_| notice != self.noticed) {
+            lines.push(("Hangar", text.clone(), None));
+        }
+        self.noticed = notice;
         let in_front = self.window.as_ref().is_some_and(|(_, child)| platform::in_front(child.id()));
         if let Some(tray) = self.tray.as_ref().filter(|_| !in_front && !lines.is_empty()) {
             match lines.as_slice() {
-                [(title, text)] => tray.notify(title, text),
-                _ => tray.notify("Hangar", &lines.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join("\n")),
+                [(title, text, _)] => tray.notify(title, text),
+                _ => {
+                    let texts: Vec<&str> = lines.iter().map(|(_, text, _)| text.as_str()).collect();
+                    tray.notify("Hangar", &texts.join("\n"))
+                }
             }
-            self.notified = approval;
+            self.notified = lines[0].2;
         }
         if let Some(tray) = &self.tray {
             let hidden: Vec<String> = self.hub.hidden_lanes().into_iter().map(|(.., label)| label).collect();
@@ -260,8 +270,8 @@ impl Host {
         }
     }
 
-    /// Focus the window, starting its process when it is not open.
-    fn show(&mut self, inbox: Option<WorkspaceId>) {
+    /// Focus the window, starting its process when it is not open, on the page `open` names.
+    fn show(&mut self, open: Option<Open>) {
         platform::allow_foreground();
         if self.window.is_none() {
             match self.open_window() {
@@ -269,7 +279,7 @@ impl Host {
                 Err(error) => return eprintln!("Could not open the window: {error}"),
             }
         }
-        self.send(&ToWindow::Show { inbox });
+        self.send(&ToWindow::Show { open });
     }
 
     /// Start `Hangar.exe --window` with the state to draw: one thread writes its input, one reads
@@ -395,8 +405,9 @@ impl Host {
         Ok((window, child))
     }
 
-    /// Quit: the window process, the control server and every sync stop.
-    fn shutdown(mut self) {
+    /// Quit or restart: the window process, the control server and every sync stop. On quit
+    /// (`show_hidden`) hidden Studios are shown, since they stay open.
+    fn shutdown(mut self, show_hidden: bool) {
         self.tray = None;
         *self.sink.lock().unwrap_or_else(PoisonError::into_inner) = None;
         if let Some((_, mut child)) = self.window.take() {
@@ -406,7 +417,7 @@ impl Host {
         if let Some(server) = self.control.take() {
             server.close();
         }
-        self.hub.shutdown();
+        self.hub.shutdown(show_hidden);
         telemetry::flush();
     }
 }
@@ -476,8 +487,24 @@ pub fn run() {
     if !connect::extracted() {
         log::line("HangarMCP is not beside Hangar.exe, so startup and agent connections are off");
         hub.notice(connect::EXTRACT.into());
-    } else if let Some(what) = startup::on_start() {
-        log::line(what);
+    } else {
+        if let Some(what) = startup::on_start() {
+            log::line(what);
+        }
+        // Moved since agents were connected, their entries still start the old HangarMCP.
+        let server = connect::server();
+        let stale: Vec<&str> = connect::Client::ALL
+            .into_iter()
+            .filter(|client| matches!(connect::hookup(*client, &server), Ok(connect::Hookup::Elsewhere(_))))
+            .map(connect::Client::label)
+            .collect();
+        if !stale.is_empty() {
+            let starts = if stale.len() == 1 { "starts" } else { "start" };
+            hub.notice(format!(
+                "{} {starts} another copy of HangarMCP. Update it in Settings > Agents.",
+                stale.join(" and ")
+            ));
+        }
     }
     let handler: Arc<dyn Handler> = hub.clone();
     let control = ControlServer::start(handler, hub.notifier(), bridge.ok())
@@ -507,6 +534,7 @@ pub fn run() {
             .and_then(|json| serde_json::from_slice(&json).ok())
             .unwrap_or_default(),
         notified: None,
+        noticed: None,
     };
     HOST.with(|slot| *slot.borrow_mut() = Some(host));
     if !background {

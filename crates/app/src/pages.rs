@@ -6,8 +6,8 @@ use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Action, Choice, Command, Coverage, Editor, Env, Key, RojoPluginState, Rule, Settings, Skill, SkillScope, ago,
-    coverage, pick_key, skills,
+    Action, AgentId, Choice, Command, Coverage, Editor, Env, Key, RojoPluginState, Rule, Settings, Skill, SkillScope,
+    ago, coverage, pick_key, skills,
 };
 
 use crate::agent::prop_row;
@@ -35,8 +35,11 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
         return no_game(cx);
     }
     match view.page {
-        Page::Agent(index) if index < view.workspace().agents.len() => agent::agent(view, index, now, cx),
-        Page::Agent(_) | Page::Overview => overview::overview(view, now, cx),
+        Page::Agent(id) => match view.agent_index(id) {
+            Some(index) => agent::agent(view, index, now, cx),
+            None => overview::overview(view, now, cx),
+        },
+        Page::Overview => overview::overview(view, now, cx),
         Page::Inbox => overview::inbox(view, now, cx),
         Page::Activity => overview::activity(view, now, cx),
         Page::Places => crate::places::render(view, cx),
@@ -55,11 +58,16 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
 fn no_game(cx: &mut Context<Hangar>) -> AnyElement {
     let create = button("first-game", "Create game", Tone::Primary, Some("plus"))
         .on_click(cx.listener(|this, _, window, cx| this.open_workspace(window, cx)));
+    // Someone coming from Rojo Manager brings their projects, and their games, at once.
+    let rojo_manager = crate::imports::rojo_manager_config().map(|_| {
+        button("first-rojo-manager", "Import from Rojo Manager", Tone::Secondary, Some("arrow-down"))
+            .on_click(cx.listener(|this, _, window, cx| this.open_rojo_manager(window, cx)))
+    });
     page(
         top_bar(icon("gamepad", 16., c().muted), "Add your game", None),
         body("no-game").child(column().child(empty(
             "Its name, repo folder and universe IDs. Places in the folder are found for you.",
-            Some(create),
+            Some(div().id("no-game-actions").flex().gap(px(8.)).child(create).children(rojo_manager)),
         ))),
     )
 }
@@ -337,28 +345,55 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
 /// How many experiences that are no game yet a key row offers to add.
 const UNCLAIMED_SHOWN: usize = 4;
 
-/// The experiences `key` reaches that are none of the account's games, each a link that adds a
-/// game with it as the live experience. None when there are none.
+/// The experiences `key` reaches that are none of the account's games, each a link. While the
+/// current game lacks a live or test experience, it links the experience there (a new user's
+/// game usually has none yet); otherwise it adds a game with it as the live experience. None when
+/// there are none.
 fn unclaimed(view: &Hangar, index: usize, key: &Key, cx: &mut Context<Hangar>) -> Option<Div> {
     let ids: Vec<u64> = key.unclaimed(&view.account).collect();
     if ids.is_empty() {
         return None;
     }
+    let game = (!view.account.workspaces.is_empty()).then(|| view.workspace());
+    let free = game.and_then(|g| {
+        let env = Env::ALL.into_iter().find(|e| g.experience(*e).is_none())?;
+        Some((g.id, g.name.clone(), env))
+    });
     let links = ids.iter().take(UNCLAIMED_SHOWN).enumerate().map(|(n, &universe)| {
         let name = key.experience_names.get(&universe).cloned().unwrap_or_else(|| format!("Experience {universe}"));
-        link(eid("add-unclaimed", index * 100 + n), format!("+ {name}"))
-            .text_size(TEXT_SM)
-            .tip(tip(format!("Add a game with universe {universe} as its live experience")))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.run(Command::SaveWorkspace {
-                    workspace: None,
-                    name: name.clone(),
-                    live: Some(universe),
-                    test: None,
-                    folder: None,
-                });
-                this.toast(format!("Added {name} as a game"), cx);
-            }))
+        let id = eid("add-unclaimed", index * 100 + n);
+        match free.clone() {
+            Some((game, game_name, env)) => {
+                let env_name = env.label().to_lowercase();
+                link(id, format!("+ {name} as {game_name} {env_name}"))
+                    .text_size(TEXT_SM)
+                    .tip(tip(format!("Link universe {universe} as {game_name}'s {env_name} experience")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let Some(g) = this.account.workspaces.iter().find(|g| g.id == game) else { return };
+                        let keep = |e: Env| g.experience(e).map(|x| x.universe_id);
+                        let (live, test) = match env {
+                            Env::Live => (Some(universe), keep(Env::Test)),
+                            Env::Test => (keep(Env::Live), Some(universe)),
+                        };
+                        let (name, folder) = (g.name.clone(), g.folder.clone());
+                        this.run(Command::SaveWorkspace { workspace: Some(game), name, live, test, folder });
+                        this.toast(format!("Linked to {game_name}"), cx);
+                    }))
+            }
+            None => link(id, format!("+ {name}"))
+                .text_size(TEXT_SM)
+                .tip(tip(format!("Add a game with universe {universe} as its live experience")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.run(Command::SaveWorkspace {
+                        workspace: None,
+                        name: name.clone(),
+                        live: Some(universe),
+                        test: None,
+                        folder: None,
+                    });
+                    this.toast(format!("Added {name} as a game"), cx);
+                })),
+        }
     });
     let more = ids.len().saturating_sub(UNCLAIMED_SHOWN);
     Some(
@@ -442,7 +477,14 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
                     None => mono(e.universe_id.to_string()),
                 }
             });
-            let universe = universe.unwrap_or_else(|| mono("Not set"));
+            let set = match env {
+                Env::Live => "set-live-universe",
+                Env::Test => "set-test-universe",
+            };
+            let universe = universe.unwrap_or_else(|| {
+                let link = link(set, "Not set").on_click(cx.listener(|this, _, _, cx| this.go(Page::Game, cx)));
+                div().child(link.tip(tip("Set it on the Game page")))
+            });
             div()
                 .w(px(RULE_CELL))
                 .flex()
@@ -784,12 +826,11 @@ fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     };
     // Roughly what it costs an agent to read: four characters a token.
     let tokens = (skill.name.len() + skill.summary.len() + skill.body.len()).div_ceil(4);
-    let users: Vec<(usize, String)> = workspace
+    let users: Vec<(AgentId, String)> = workspace
         .agents
         .iter()
-        .enumerate()
-        .filter(|(_, agent)| agent.skills.contains(&skill.name))
-        .map(|(agent, a)| (agent, a.title.clone()))
+        .filter(|agent| agent.skills.contains(&skill.name))
+        .map(|a| (a.id, a.title.clone()))
         .collect();
     let last = users.len().saturating_sub(1);
     let unused = match skill.scope {
@@ -802,7 +843,7 @@ fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         .gap_x(px(5.))
         .when(users.is_empty(), |d| d.child(meta(unused).text_color(rgb(c().faint))))
         .children(users.into_iter().enumerate().map(|(n, (agent, title))| {
-            link(eid("skill-user", agent), if n < last { format!("{title},") } else { title })
+            link(eid("skill-user", agent.0 as usize), if n < last { format!("{title},") } else { title })
                 .text_color(rgb(c().text))
                 .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(agent), cx)))
         }));
@@ -1016,7 +1057,16 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                         setting(
                             "Game folder",
                             Some("The game's repo. Its skills live in its .agents/skills."),
-                            folder_row(workspace.folder.as_ref(), FolderFor::Game, "Not set", cx).max_w(px(420.)),
+                            folder_row(workspace.folder.as_ref(), FolderFor::Game, "Not set", cx)
+                                .max_w(px(480.))
+                                .when(workspace.folder.is_some(), |row| {
+                                    row.child(
+                                        button("clear-game-folder", "Clear", Tone::Ghost, None)
+                                            .h(px(32.))
+                                            .tip(tip("Forget the folder; its files stay"))
+                                            .on_click(cx.listener(|this, _, _, cx| this.clear_game_folder(cx))),
+                                    )
+                                }),
                         )
                         .into_any_element(),
                         setting("Icon", Some("Shown in place of the game's letter."), icon_row(view, cx))
@@ -1114,6 +1164,19 @@ fn status_line(glyph: Option<(&'static str, u32)>, text: impl Into<SharedString>
 /// with Add, Update or Remove, which run the client's own CLI, and a copy of the add line.
 pub fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let server = crate::connect::server();
+    // Any other MCP client (Cursor, Claude Desktop, VS Code) takes the server as JSON.
+    let json = serde_json::json!({ "mcpServers": { "hangar": { "command": server.display().to_string() } } });
+    let json = json.to_string();
+    let copied = view.copied.is_some_and(|(copied, _)| copied == "Other clients");
+    let copy = ghost_icon("copy-setup-other", if copied { "check" } else { "copy" }, 26., 14., c().title)
+        .tip(tip_command("Copy the server as JSON", json.clone()))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(json.clone()));
+            this.copy_seq += 1;
+            this.copied = Some(("Other clients", this.copy_seq));
+            this.toast("Server JSON copied", cx);
+        }));
+    let other = setting("Other clients", Some("Add HangarMCP to their MCP servers."), copy).into_any_element();
     let rows = Client::ALL.into_iter().zip(&view.hookups).enumerate().map(|(index, (client, row))| {
         let status = match (&row.error, &row.hookup) {
             (Some(error), _) => div()
@@ -1175,7 +1238,7 @@ pub fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         )
         .into_any_element()
     });
-    card(rows)
+    card(rows.chain([other]))
 }
 
 impl Hangar {
@@ -1240,7 +1303,7 @@ impl Hangar {
                 };
                 match result {
                     Ok(()) if hook == Hook::Remove => this.toast(format!("Hangar removed from {}", client.label()), cx),
-                    Ok(()) => this.toast(format!("Hangar added to {}", client.label()), cx),
+                    Ok(()) => this.toast(format!("Added to {}. Restart open sessions to load it", client.label()), cx),
                     Err(error) => this.hookups[index].error = Some(error),
                 }
                 cx.notify();
@@ -1323,10 +1386,35 @@ fn rojo_plugin(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     card(rows)
 }
 
+/// What Settings pages show from disk and PATH: Rokit's global tools, whether the picked editor is
+/// installed, and whether telemetry.log exists. Read when Settings opens, a setting changes or the
+/// window comes back to the front (`read_disk`), never on each draw.
+#[derive(Default)]
+pub struct DiskReads {
+    tools: Vec<crate::tools::GlobalTool>,
+    editor: Option<EditorStatus>,
+    log: Option<std::path::PathBuf>,
+}
+
+impl Hangar {
+    /// Reads what Settings shows from disk again (see `DiskReads`); nothing outside Settings.
+    pub fn read_disk(&mut self) {
+        if !matches!(self.page, Page::Settings(_)) {
+            return;
+        }
+        self.disk = DiskReads {
+            tools: crate::tools::global_tools(),
+            editor: Some(crate::editor::status(self.settings.editor)),
+            log: crate::telemetry::log_file().filter(|log| log.is_file()),
+        };
+    }
+}
+
 /// Rokit's global tools as its manifest pins them, each with Update, then the common tools it
-/// lacks with Install. Both open a console that runs Rokit; the manifest is read again on each draw.
-fn tools(cx: &mut Context<Hangar>) -> Div {
-    let installed = crate::tools::global_tools();
+/// lacks with Install. Both open a console that runs Rokit; the manifest is read again when the
+/// window comes back to the front.
+fn tools(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
+    let installed = view.disk.tools.clone();
     let missing = crate::tools::missing(&installed);
     let mut rows: Vec<AnyElement> = installed
         .into_iter()
@@ -1384,7 +1472,7 @@ fn github(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
 fn editor_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let editor = view.settings.editor;
     let warn = Some(("status-alert", c().yellow));
-    let status = match crate::editor::status(editor) {
+    let status = match view.disk.editor.unwrap_or(EditorStatus::System) {
         EditorStatus::Found(found) if editor == Editor::Detect => {
             status_line(Some(("status-check", c().green)), format!("Found {}", found.label()))
         }
@@ -1452,8 +1540,8 @@ fn restart_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
 }
 
 /// Privacy's See what's sent: opens telemetry.log, where every event sent is written.
-fn sent_row() -> Div {
-    let log = crate::telemetry::log_file().filter(|log| log.is_file());
+fn sent_row(view: &Hangar) -> Div {
+    let log = view.disk.log.clone();
     let (hint, button) = match log {
         Some(log) => (
             "Every event sent is written to telemetry.log.",
@@ -1652,10 +1740,11 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 button("privacy-policy", "Open", Tone::Off, None)
                     .on_click(|_, _, cx| cx.open_url(crate::setup::POLICY)),
             );
-            let rows = sharing(view, cx).into_iter().chain([sent_row().into_any_element(), policy.into_any_element()]);
+            let rows =
+                sharing(view, cx).into_iter().chain([sent_row(view).into_any_element(), policy.into_any_element()]);
             page = page.child(h2("Data").mt_0()).child(card(rows));
         }
-        Section::Tools => page = page.child(h2("Rokit global tools").mt_0()).child(tools(cx)),
+        Section::Tools => page = page.child(h2("Rokit global tools").mt_0()).child(tools(view, cx)),
         Section::Advanced => page = page.child(crate::guidance_view::section(view, cx)),
         Section::About => {
             let data = hangar_core::data_dir().map_or("Unknown".to_string(), |dir| dir.display().to_string());

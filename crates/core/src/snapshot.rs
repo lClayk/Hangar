@@ -129,6 +129,7 @@ struct AgentOut<'a> {
     agent: &'a Agent,
     events: &'a [Event],
     output: &'a [OutputLine],
+    connected: bool,
 }
 
 #[derive(Deserialize)]
@@ -156,6 +157,8 @@ struct AgentIn {
     agent: Agent,
     events: Vec<Event>,
     output: Vec<OutputLine>,
+    #[serde(default)]
+    connected: bool,
 }
 
 impl Snapshot {
@@ -177,7 +180,12 @@ impl Snapshot {
                     .agents
                     .iter()
                     .filter(|agent| agent.started)
-                    .map(|agent| AgentOut { agent, events: &agent.events, output: &agent.output })
+                    .map(|agent| AgentOut {
+                        agent,
+                        events: &agent.events,
+                        output: &agent.output,
+                        connected: agent.connected,
+                    })
                     .collect(),
                 sync: w.places.iter().map(|p| &p.sync).collect(),
             })
@@ -191,9 +199,8 @@ impl Snapshot {
             workspace.agents = live
                 .agents
                 .into_iter()
-                .map(|AgentIn { mut agent, events, output }| {
-                    agent.events = events;
-                    agent.output = output;
+                .map(|AgentIn { mut agent, events, output, connected }| {
+                    (agent.events, agent.output, agent.connected) = (events, output, connected);
                     agent
                 })
                 .collect();
@@ -253,6 +260,7 @@ mod tests {
         assert_eq!(got.agents.len(), sent.agents.len());
         assert_eq!(got.agents[0].events.len(), sent.agents[0].events.len());
         assert_eq!(got.agents[0].output.len(), sent.agents[0].output.len());
+        assert_eq!(got.agents[0].connected, sent.agents[0].connected);
         assert_eq!(got.pending().count(), 1, "the demo's approval still waits");
         assert_eq!((back.studios, back.notice.as_deref()), (vec![studio], Some("Rojo is not installed")));
         assert_eq!((back.bridge, back.open, back.places), (bridge, vec![open], vec![place]));
