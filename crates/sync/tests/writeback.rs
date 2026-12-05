@@ -583,12 +583,13 @@ fn a_service_studio_cannot_copy_says_where_its_properties_go() {
             Change::Properties { id: id(t, "ServerScriptService"), model: None },
         ]
     });
-    let skipped: Vec<String> = done.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
+    let lines = |list: &[hangar_sync::Skipped]| list.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
+    let skipped: Vec<String> = lines(&done.skipped);
     assert_eq!(
         skipped,
-        [
-            "ReplicatedStorage: it is declared in default.project.json; change it there",
-            "ServerScriptService: Studio cannot copy a service's properties; set them in src/server/init.meta.json",
-        ]
+        ["ServerScriptService: Studio cannot copy a service's properties; set them in src/server/init.meta.json"]
     );
+    // A project file's refusal comes back with every edit there, so the host shows it once a session.
+    let declared: Vec<String> = lines(&done.declared);
+    assert_eq!(declared, ["ReplicatedStorage: it is declared in default.project.json; change it there"]);
 }

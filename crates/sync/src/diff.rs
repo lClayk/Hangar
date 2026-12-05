@@ -12,7 +12,7 @@ use std::sync::Arc;
 use rbx_dom_weak::types::Variant;
 
 use crate::snapshot::{Node, attribute_text};
-use crate::{Added, Id, Patch, SetRef, Updated, dom, value, writeback};
+use crate::{Added, Addition, Id, Patch, SetRef, Updated, dom, value, writeback};
 
 /// The root node's id.
 pub(crate) const ROOT_ID: &str = "root";
@@ -112,14 +112,22 @@ fn material_colors(old: &Node, new: &Node) -> Option<serde_json::Value> {
 const ON_STAND_IN: [&str; 2] = ["Attributes", "Tags"];
 
 /// A service's (or Terrain's) changed properties as JSON, a removed one as its default. Studio
-/// cannot load a service from a model, so these travel instead of one; what JSON cannot hold is an
-/// error.
+/// cannot load a service from a model, so these travel instead of one. What JSON cannot hold, and
+/// what Luau cannot set (`Lighting.Technology`), is an error: the place file takes it, an open
+/// Studio cannot.
 fn service_properties(old: &Node, new: &Node, errors: &mut Vec<String>) -> Option<serde_json::Value> {
     let mut out = serde_json::Map::new();
     let keys: std::collections::BTreeSet<&String> = old.props.keys().chain(new.props.keys()).collect();
     for key in keys {
         let after = new.props.get(key);
         if APART.contains(&key.as_str()) || ON_STAND_IN.contains(&key.as_str()) || old.props.get(key) == after {
+            continue;
+        }
+        if !value::scriptable(&new.class, key) {
+            errors.push(format!(
+                "{}.{key} cannot be set in an open Studio; it applies when Hangar builds the place",
+                new.name
+            ));
             continue;
         }
         let json = after
@@ -404,17 +412,54 @@ fn diff_node<'a>(
         match old_by_id.get(child_id.as_str()) {
             Some(before) if Arc::ptr_eq(before, child) => {}
             Some(before) => diff_node(before, child, child_id, patch, errors, refs),
-            None => match dom::model(child, Some(child_id), true) {
-                Ok(model) => {
-                    refs.add(child, child_id);
-                    let mut owned = Vec::new();
-                    owned_ids(child, child_id, &mut owned);
-                    patch.added.push(Added { parent: id.to_string(), model, owned });
+            None => {
+                for (root, root_id) in additions(child, child_id, id, &mut patch.added, errors) {
+                    refs.add(root, &root_id);
                 }
-                Err(e) => errors.push(format!("{}: {e}", child.name)),
-            },
+            }
         }
     }
+}
+
+/// Adds what brings the new node `id` under `parent` to Studio to `out`, in order: its whole
+/// subtree as one model, or for a service under the root, which Studio cannot load from a model,
+/// the service with its properties, attributes and tags and then each child the same way. Answers
+/// the nodes that went as models, with their ids.
+pub(crate) fn additions<'a>(
+    node: &'a Node,
+    id: &str,
+    parent: &str,
+    out: &mut Vec<Added>,
+    errors: &mut Vec<String>,
+) -> Vec<(&'a Node, Id)> {
+    if parent != ROOT_ID || !value::is_service(&node.class) {
+        return match dom::model(node, Some(id), true) {
+            Ok(model) => {
+                let mut owned = Vec::new();
+                owned_ids(node, id, &mut owned);
+                out.push(Added { parent: parent.to_string(), addition: Addition::Model(model), owned });
+                vec![(node, id.to_string())]
+            }
+            Err(e) => {
+                errors.push(format!("{}: {e}", node.name));
+                Vec::new()
+            }
+        };
+    }
+    let bare = Node::new(&node.name, &node.class);
+    let addition = Addition::Service {
+        id: id.to_string(),
+        class: node.class.clone(),
+        properties: service_properties(&bare, node, errors),
+        attributes: service_attributes(&bare, node, errors),
+    };
+    let owned = if node.ignore_unknown { vec![id.to_string()] } else { Vec::new() };
+    out.push(Added { parent: parent.to_string(), addition, owned });
+    let mut models = Vec::new();
+    for (child, child_id) in node.children.iter().zip(child_ids(id, &node.children)) {
+        models.extend(additions(child, &child_id, id, out, errors));
+    }
+    models
 }
 
 /// The ids in `node`'s subtree whose Studio-only children Studio owns (`$ignoreUnknownInstances`),

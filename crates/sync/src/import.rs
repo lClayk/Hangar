@@ -97,7 +97,7 @@ pub fn import(folder: &Path, name: &str, roots: &[ImportRoot]) -> Result<Importe
         }
     }
     let done = tree.write_back(&changes, None, &|_| {});
-    skipped.extend(done.skipped);
+    skipped.extend(done.skipped.into_iter().chain(done.declared));
     let mut files = vec![FileChange { path: project_file.clone(), action: crate::FileAction::Created }];
     files.extend(done.files);
     Ok(Imported { project_file, files, skipped })

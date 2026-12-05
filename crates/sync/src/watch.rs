@@ -117,6 +117,7 @@ impl Watcher {
                     if let Some(lost) = lost.take() {
                         pending.extend(rescan_roots(&rescan, &lost, &say));
                     }
+                    rewatch(&rescan, pending);
                     let mut skip = skip.lock().unwrap_or_else(|e| e.into_inner());
                     skip.retain(|_, at| at.elapsed() < IGNORE_FOR);
                     pending.retain(|p| skip.remove(p).is_none());
@@ -228,6 +229,21 @@ fn rescan_roots(os: &Weak<Mutex<Os>>, lost: &Lost, log: &Log) -> Vec<PathBuf> {
         None => eprintln!("hangar-sync: {line}"),
     }
     roots
+}
+
+/// Watch again each recursively watched root among `changed`, which was deleted or made: one
+/// deleted and made again within a batch (`wally install` remaking Packages) would leave the OS
+/// watching what is gone, while the roots the tree wants look the same as before.
+fn rewatch(os: &Weak<Mutex<Os>>, changed: &BTreeSet<PathBuf>) {
+    let Some(os) = os.upgrade() else { return };
+    let mut os = os.lock().unwrap_or_else(|e| e.into_inner());
+    let Os { watcher, watched, .. } = &mut *os;
+    for (path, mode) in watched.iter() {
+        if *mode == RecursiveMode::Recursive && changed.contains(path) {
+            let _ = watcher.unwatch(path);
+            let _ = watcher.watch(path, *mode);
+        }
+    }
 }
 
 /// `path` as reported, under the watched folder it belongs to when it came by a real path (see

@@ -119,6 +119,10 @@ pub struct Diverged {
     pub missing: Vec<String>,
     #[serde(default)]
     pub extra: Vec<Extra>,
+    /// A list stopped at the bridge's cap, so more remain than it names (bridge 20): Hangar matches
+    /// the Studio again once the listed ones are resolved.
+    #[serde(default)]
+    pub capped: bool,
 }
 
 /// A Studio-only instance, by the key the bridge gave it until its next hydrate.
@@ -305,39 +309,39 @@ fn route(engine: &Arc<Server>, port: u16, request: &mut tiny_http::Request) -> (
     match (post, route, id) {
         (true, "changes", Some(id)) => match parse::<Changes>(request, MAX_CHANGES_BODY) {
             Ok(changes) => (200, engine.studio_changes(id, changes)),
-            Err(error) => (400, json!({ "error": error })),
+            Err(refused) => refused.answer(),
         },
         (true, "upload", Some(id)) => match parse::<Value>(request, MAX_CHANGES_BODY) {
             Ok(upload) => {
                 engine.upload(id, upload);
                 (200, json!({}))
             }
-            Err(error) => (400, json!({ "error": error })),
+            Err(refused) => refused.answer(),
         },
         (true, "removed", Some(id)) => match parse::<Removed>(request, MAX_CHANGES_BODY) {
             Ok(removed) => {
                 engine.host().rojo_removed(id, removed);
                 (200, json!({}))
             }
-            Err(error) => (400, json!({ "error": error })),
+            Err(refused) => refused.answer(),
         },
         (true, "selection", Some(id)) => match parse::<Selection>(request, MAX_BODY) {
             Ok(selection) => {
                 engine.report_selection(id, selection);
                 (200, json!({}))
             }
-            Err(error) => (400, json!({ "error": error })),
+            Err(refused) => refused.answer(),
         },
         (true, "bridge", Some(id)) => match parse::<Poll>(request, MAX_CHANGES_BODY) {
             Ok(poll) => (200, engine.poll_bridge(id, poll, connection)),
-            Err(error) => (400, json!({ "error": error })),
+            Err(refused) => refused.answer(),
         },
         (true, "resolve", Some(id)) => match parse::<Resolve>(request, MAX_BODY) {
             Ok(resolve) => match engine.resolve_bridge(id, resolve.keep) {
                 Ok(message) => (200, json!({ "ok": true, "message": message })),
                 Err(error) => (200, json!({ "ok": false, "message": error })),
             },
-            Err(error) => (400, json!({ "error": error })),
+            Err(refused) => refused.answer(),
         },
         (true, "disconnect", Some(id)) => {
             engine.disconnect(id);
@@ -345,7 +349,7 @@ fn route(engine: &Arc<Server>, port: u16, request: &mut tiny_http::Request) -> (
         }
         (true, "activate", None) if rest.is_empty() => match parse::<Activate>(request, MAX_BODY) {
             Ok(activate) => (200, json!({ "ok": engine.host().activate(&activate.token) })),
-            Err(error) => (400, json!({ "error": error })),
+            Err(refused) => refused.answer(),
         },
         // A playtest copies its place, so nothing in it says whether its Edit Studio is connected:
         // an Edit bridge of the same place (any unpublished one for an unpublished place) is.
@@ -363,7 +367,7 @@ fn route(engine: &Arc<Server>, port: u16, request: &mut tiny_http::Request) -> (
                 engine.report_output(batch, connection);
                 (200, json!({}))
             }
-            Err(error) => (400, json!({ "error": error })),
+            Err(refused) => refused.answer(),
         },
         (false, "keep-cursor", None) if rest.is_empty() => {
             (200, json!({ "keep": engine.host().keep_cursor(connection) }))
@@ -373,15 +377,31 @@ fn route(engine: &Arc<Server>, port: u16, request: &mut tiny_http::Request) -> (
 }
 
 /// The request's JSON body as `T`; at most `max` bytes.
-fn parse<T: serde::de::DeserializeOwned>(request: &mut tiny_http::Request, max: usize) -> Result<T, String> {
+/// Why a request's body was refused: larger than its route takes, or not what it takes.
+enum Refused {
+    TooLarge,
+    Bad(String),
+}
+
+impl Refused {
+    /// The answer: 413 for a body too large, so the bridge knows to send less, else 400.
+    fn answer(self) -> (u16, Value) {
+        match self {
+            Refused::TooLarge => (413, json!({ "error": "Request body is too large" })),
+            Refused::Bad(error) => (400, json!({ "error": error })),
+        }
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(request: &mut tiny_http::Request, max: usize) -> Result<T, Refused> {
     let length = header(request, "Content-Length").and_then(|length| length.trim().parse::<usize>().ok());
-    let length = length.ok_or("Pass a Content-Length")?;
+    let length = length.ok_or_else(|| Refused::Bad("Pass a Content-Length".into()))?;
     if length > max {
-        return Err("Request body is too large".into());
+        return Err(Refused::TooLarge);
     }
     let mut data = Vec::new();
-    request.as_reader().take(length as u64).read_to_end(&mut data).map_err(|e| e.to_string())?;
-    serde_json::from_slice(&data).map_err(|e| e.to_string())
+    request.as_reader().take(length as u64).read_to_end(&mut data).map_err(|e| Refused::Bad(e.to_string()))?;
+    serde_json::from_slice(&data).map_err(|e| Refused::Bad(e.to_string()))
 }
 
 /// Send the whole reply in one write; split writes stall on Nagle plus delayed ACKs.

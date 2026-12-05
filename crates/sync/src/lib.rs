@@ -84,10 +84,21 @@ pub struct SetRef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Added {
     pub parent: Id,
-    /// rbxm of the new subtree, with a `HangarId` attribute on every instance.
-    pub model: Vec<u8>,
+    pub addition: Addition,
     /// Ids in the subtree whose Studio-only children Studio owns (`$ignoreUnknownInstances`).
     pub owned: Vec<Id>,
+}
+
+/// What an [`Added`] brings.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Addition {
+    /// rbxm of the new subtree, with a `HangarId` attribute on every instance.
+    Model(Vec<u8>),
+    /// A service under the root, which Studio cannot load from a model: the bridge takes it with
+    /// `GetService` as the node `id` (bridge 20) and sets the files' properties (JSON, as an update's
+    /// `properties`) and attributes and tags (as an update's `attributes`) on it. Its children follow
+    /// as additions of their own.
+    Service { id: Id, class: String, properties: Option<Value>, attributes: Option<Vec<u8>> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -116,10 +127,30 @@ pub struct Updated {
 }
 
 impl Added {
-    /// An addition as the bridge's `sync` message holds it; the model is base64.
+    /// An addition as the bridge's `sync` message holds it; models are base64.
     pub fn to_json(&self) -> Value {
-        let model = base64::engine::general_purpose::STANDARD.encode(&self.model);
-        json!({ "parent": self.parent, "model": model, "owned": self.owned })
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        match &self.addition {
+            Addition::Model(model) => json!({ "parent": self.parent, "model": b64(model), "owned": self.owned }),
+            Addition::Service { id, class, properties, attributes } => {
+                let mut message = json!({ "parent": self.parent, "service": class, "id": id, "owned": self.owned });
+                if let Some(properties) = properties {
+                    message["properties"] = properties.clone();
+                }
+                if let Some(attributes) = attributes {
+                    message["attributes"] = json!(b64(attributes));
+                }
+                message
+            }
+        }
+    }
+
+    /// How many bytes of models it carries.
+    pub fn size(&self) -> usize {
+        match &self.addition {
+            Addition::Model(model) => model.len(),
+            Addition::Service { attributes, .. } => attributes.as_ref().map_or(0, Vec::len),
+        }
     }
 }
 
@@ -519,15 +550,15 @@ impl Tree {
         out
     }
 
-    /// A node's subtree as the bridge adds it: its parent's id, an rbxm with `HangarId` on every
-    /// instance, and the owned ids in it (see [`Tree::owned`]). None for the root.
-    pub fn subtree(&self, id: &str) -> Option<Added> {
-        let parent = self.parent_id(id)?.to_string();
-        let node = self.node(id)?;
-        let model = dom::model(node, Some(id), true).ok()?;
-        let mut owned = Vec::new();
-        diff::owned_ids(node, id, &mut owned);
-        Some(Added { parent, model, owned })
+    /// A node's subtree as the bridge adds it, in order: an rbxm with `HangarId` on every instance
+    /// and the owned ids in it (see [`Tree::owned`]), or for a service, the service and then its
+    /// children (see [`Addition::Service`]). Nothing for the root.
+    pub fn subtree(&self, id: &str) -> Vec<Added> {
+        let mut out = Vec::new();
+        if let (Some(parent), Some(node)) = (self.parent_id(id), self.node(id)) {
+            diff::additions(node, id, parent, &mut out, &mut Vec::new());
+        }
+        out
     }
 
     /// Whether Studio-only children of the node are left alone (`$ignoreUnknownInstances`).

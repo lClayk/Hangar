@@ -4,7 +4,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use hangar_sync::{Format, ID_ATTRIBUTE, Patch, SetRef, Tree};
+use hangar_sync::{Addition, Format, ID_ATTRIBUTE, Patch, SetRef, Tree};
 use rbx_dom_weak::WeakDom;
 use rbx_dom_weak::types::Variant;
 use serde_json::Value;
@@ -83,7 +83,8 @@ fn a_new_file_arrives_as_a_stamped_subtree() {
     let patch = tree.refresh(&[dir.path().join("src/shared/Tools")]).unwrap();
     assert_eq!(patch.added.len(), 1);
     assert_eq!(patch.added[0].parent, shared);
-    let dom = common::read(&patch.added[0].model);
+    let Addition::Model(model) = &patch.added[0].addition else { panic!("a model") };
+    let dom = common::read(model);
     let [folder] = dom.root().children() else { panic!("one root") };
     let hammer = dom.get_by_ref(*folder).unwrap().children()[0];
     assert_eq!(dom.get_by_ref(hammer).unwrap().name, "Hammer");
@@ -147,6 +148,7 @@ fn editing_the_project_file_reloads_it() {
     let text = std::fs::read_to_string(&project).unwrap();
     let text = text
         .replace(r#""Gravity": 100"#, r#""Gravity": 50"#)
+        .replace(r#""Technology": "Future""#, r#""Technology": "Voxel""#)
         .replace(r#""Lib": { "$path": "lib" },"#, r#""Lib": { "$path": "lib" }, "Extra": { "$className": "Folder" },"#);
     write(&project, &text);
     let patch = tree.refresh(&[project]).unwrap();
@@ -157,6 +159,34 @@ fn editing_the_project_file_reloads_it() {
     assert!(workspace.model.is_none());
     assert_eq!(workspace.properties, Some(serde_json::json!({ "Gravity": 50 })));
     assert_eq!(patch.to_json()["updated"][0]["properties"]["Gravity"], 50);
+    // One Luau cannot set is an error of the target's, not a warning in Studio's Output.
+    assert!(patch.updated.iter().all(|u| u.id != id(&tree, "Lighting")), "{:?}", patch.updated);
+    let errors = tree.errors();
+    let unsettable = "Lighting.Technology cannot be set in an open Studio";
+    assert!(errors.iter().any(|e| e.message.contains(unsettable)), "{errors:?}");
+}
+
+#[test]
+fn a_service_new_to_the_project_is_taken_and_its_children_added() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let project = dir.path().join("default.project.json");
+    let text = std::fs::read_to_string(&project).unwrap().replace(
+        r#""ServerScriptService": { "$path": "src/server" },"#,
+        r#""ServerScriptService": { "$path": "src/server" },
+        "SoundService": { "$properties": { "RespectFilteringEnabled": true }, "Music": { "$className": "Folder" } },"#,
+    );
+    write(&project, &text);
+    let patch = tree.refresh(&[project]).unwrap();
+    // Studio cannot load a service from a model: the bridge takes it, then adds its children.
+    let [service, music] = &patch.added[..] else { panic!("{:?}", patch.added) };
+    let Addition::Service { id: taken, class, properties, .. } = &service.addition else { panic!("{service:?}") };
+    let sound = id(&tree, "SoundService");
+    assert_eq!((service.parent.as_str(), taken, class.as_str()), (tree.root_id(), &sound, "SoundService"));
+    assert_eq!(properties, &Some(serde_json::json!({ "RespectFilteringEnabled": true })));
+    assert_eq!(music.parent, sound);
+    assert!(matches!(music.addition, Addition::Model(_)));
+    assert_eq!(patch.to_json()["added"][0]["service"], "SoundService");
 }
 
 #[test]
@@ -250,7 +280,11 @@ fn patches_serialize_to_the_bridge_shape() {
     let patch = Patch {
         revision: 7,
         removed: vec!["3".into()],
-        added: vec![hangar_sync::Added { parent: "1".into(), model: vec![1, 2, 3], owned: vec!["2".into()] }],
+        added: vec![hangar_sync::Added {
+            parent: "1".into(),
+            addition: Addition::Model(vec![1, 2, 3]),
+            owned: vec!["2".into()],
+        }],
         updated: vec![hangar_sync::Updated {
             id: "4".into(),
             name: None,

@@ -192,16 +192,21 @@ pub struct WriteBack {
     pub adopted: Adopted,
     pub files: Vec<FileChange>,
     pub skipped: Vec<Skipped>,
+    /// Changes refused because a project file declares the instance or the property, which come
+    /// back with every edit there (a lighting plugin, a script's loop): the host shows each once per
+    /// Studio session and moves the rest into `skipped`.
+    pub declared: Vec<Skipped>,
 }
 
 impl WriteBack {
     /// The answer to the bridge that sent the changes: `{ revision, remap, adopted, skipped }`.
     pub fn reply(&self) -> Value {
+        let skipped = self.skipped.iter().chain(&self.declared);
         json!({
             "revision": self.patch.as_ref().map(|p| p.revision),
             "remap": self.remap.iter().map(|(old, new)| json!([old, new])).collect::<Vec<_>>(),
             "adopted": self.adopted.iter().map(|(change, ids)| json!({ "change": change + 1, "ids": ids })).collect::<Vec<_>>(),
-            "skipped": self.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect::<Vec<_>>(),
+            "skipped": skipped.map(|s| format!("{}: {}", s.instance, s.reason)).collect::<Vec<_>>(),
         })
     }
 }
@@ -220,6 +225,7 @@ impl Tree {
         for (index, change) in changes.iter().enumerate() {
             plan.change(index, change);
         }
+        let (declared, forgotten) = (std::mem::take(&mut plan.in_project), std::mem::take(&mut plan.forgotten));
         let (ops, follows, siblings, mut skipped) = plan.finish();
         let base = self.project_file.parent().unwrap_or(Path::new("")).to_path_buf();
         let mut run = Run {
@@ -238,12 +244,15 @@ impl Tree {
         }
         let Run { journal, files, touched, rewritten, .. } = run;
         self.rewritten = rewritten;
+        self.formers.extend(forgotten);
+        let past = self.formers.len().saturating_sub(FORMERS_KEPT);
+        self.formers.drain(..past);
         if let Some(journal) = journal {
             journal.finish();
         }
         let patch = if touched.is_empty() { None } else { self.refresh(&touched) };
         let (remap, adopted) = self.follow(follows, siblings);
-        WriteBack { patch, remap, adopted, files, skipped }
+        WriteBack { patch, remap, adopted, files, skipped, declared }
     }
 
     /// Find where renamed, moved and added instances ended up in the refreshed tree, and where the
@@ -480,6 +489,10 @@ struct Plan<'a> {
     follows: Vec<Follow>,
     siblings: BTreeMap<Id, Siblings>,
     skipped: Vec<Skipped>,
+    /// Refusals because a project file declares it (see `WriteBack::declared`).
+    in_project: Vec<Skipped>,
+    /// How what this batch deletes was laid out (see `Former`).
+    forgotten: Vec<Former>,
 }
 
 /// How far a [`Plan`] had got, to take back an addition that fails halfway: a change is written
@@ -507,6 +520,8 @@ impl<'a> Plan<'a> {
             follows: Vec::new(),
             siblings: BTreeMap::new(),
             skipped: Vec::new(),
+            in_project: Vec::new(),
+            forgotten: Vec::new(),
         }
     }
 
@@ -573,7 +588,10 @@ impl<'a> Plan<'a> {
                 },
                 _ => at,
             };
-            self.skip(instance, reason);
+            match reason == self.declared() || reason.ends_with(&self.set_there()) {
+                true => self.in_project.push(Skipped { instance, reason }),
+                false => self.skip(instance, reason),
+            }
         }
     }
 
@@ -623,6 +641,11 @@ impl<'a> Plan<'a> {
         format!("it is declared in {}; change it there", self.shown(&self.tree.project_file))
     }
 
+    /// How a refusal for a property the project file sets ends.
+    fn set_there(&self) -> String {
+        format!(" is set in {}; change it there", self.shown(&self.tree.project_file))
+    }
+
     fn source(&mut self, id: &str, source: &str) -> Result<(), String> {
         let (node, place) = self.locate(id)?;
         if !is_script(&node.class) {
@@ -670,7 +693,7 @@ impl<'a> Plan<'a> {
         // A project node with a `$path` keeps its properties in that path's meta file, except
         // what the project node sets itself.
         if let Some((key, _)) = changes.iter().find(|(key, _)| node.project_props.contains(key)) {
-            return Err(format!("its {key} is set in {}; change it there", self.shown(&self.tree.project_file)));
+            return Err(format!("its {key}{}", self.set_there()));
         }
         match place {
             Where::Model { file, root } => drop(self.model(&file, &root).props.insert(id.into(), changes)),
@@ -839,13 +862,25 @@ impl<'a> Plan<'a> {
                 if meta.is_file() {
                     self.push(REMOVE, Op::Delete { path: meta });
                 }
+                formers_of(node, &mut self.forgotten);
             }
-            Where::Dir(dir) => self.push(REMOVE, Op::Delete { path: dir }),
+            Where::Dir(dir) => {
+                self.push(REMOVE, Op::Delete { path: dir });
+                formers_of(node, &mut self.forgotten);
+            }
             Where::Project => return Err(self.declared()),
         }
         let tree = self.tree;
         self.shifts(tree.parent_id(id).unwrap_or_default(), Some(id));
         Ok(())
+    }
+
+    /// How the instance named `name` of `class` in `dir` was laid out before writeback deleted it,
+    /// in this batch or earlier (see `Former`).
+    fn former(&self, dir: &Path, name: &str, class: &str) -> Option<Form> {
+        let same = |former: &&Former| former.dir == dir && former.name == name && former.class == class;
+        let found = self.forgotten.iter().rev().find(same).or_else(|| self.tree.formers.iter().rev().find(same));
+        found.map(|former| former.form.clone())
     }
 
     fn added(&mut self, index: usize, parent: &str, model: &[u8], holds: bool) -> Result<(), String> {
