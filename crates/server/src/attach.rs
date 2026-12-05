@@ -95,6 +95,7 @@ impl Handler for Attach {
             sides: Vec::new(),
             places: Vec::new(),
             guidance: Default::default(),
+            no_game: false,
         })
     }
 

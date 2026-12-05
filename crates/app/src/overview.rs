@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Account, Agent, AgentId, ApprovalState, Decision, Event, EventKind, Finish, Rule, Status, ago, pick_key,
+    Account, Action, Agent, AgentId, ApprovalState, Decision, Event, EventKind, Finish, Rule, Status, ago, pick_key,
 };
 
 use crate::forms::FolderFor;
@@ -125,7 +125,11 @@ pub fn line_of(agent: &Agent, event: &Event) -> Line {
                         ApprovalState::AllowedForSession => ("Allowed for this session: ", p.green),
                         _ => ("Denied ", p.red),
                     };
-                    let by = if matches!(state, ApprovalState::ByRule(_)) { " by the game's rule" } else { "" };
+                    let by = match (state, approval.action) {
+                        (ApprovalState::ByRule(_), Action::Places) => " (Approve place changes is off)",
+                        (ApprovalState::ByRule(_), _) => " by the game's rule",
+                        _ => "",
+                    };
                     line(
                         "shield",
                         color,
@@ -416,7 +420,12 @@ pub fn approval_card(
             .child(mono(detail.replace('\t', "    ")))
             .into_any_element()
     });
-    let rule = format!("{} on {env} is set to Ask", approval.action.label());
+    // A place change asks by the user's setting, not a rule, and needs no key.
+    let places = approval.action == Action::Places;
+    let rule = match places {
+        true => "Approve place changes is on".to_string(),
+        false => format!("{} on {env} is set to Ask", approval.action.label()),
+    };
     card(
         [card_row()
             .text_color(rgb(c().muted))
@@ -433,12 +442,12 @@ pub fn approval_card(
                     }))
                     .child(div().min_w_0().child(rich(&wants.parts))),
             )
-            .child(
+            .children((!places).then(|| {
                 div().flex().gap(px(4.)).text_size(TEXT_SM).child("with").child(
                     link(eid("approval-key", key), approval.key.clone())
                         .on_click(cx.listener(|this, _, _, cx| this.go(Page::Keys, cx))),
-                ),
-            )
+                )
+            }))
             .child(time(ago(at, now)))
             .children(fold)
             .into_any_element()]
@@ -465,7 +474,10 @@ pub fn approval_card(
                     .min_w_0()
                     .truncate()
                     .text_size(TEXT_SM)
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Rules, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| match places {
+                        true => this.go(Page::Settings(Section::Agents), cx),
+                        false => this.open_in(w, Page::Rules, cx),
+                    })),
             )
             .into_any_element()]),
     )

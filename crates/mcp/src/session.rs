@@ -153,18 +153,22 @@ impl Session {
     }
 
     /// Connects again after the host answered that it does not know session `stale`, or went away.
-    /// Another call may have done it first; then that registration is used.
+    /// Another call may have done it first; then that registration is used. A session that moved
+    /// into a game (a game came to hold its folder) gets that game's guidance with its next reply.
     fn reconnect(&self, stale: SessionId) -> Result<Found, String> {
         let mut state = self.state();
-        let before = match &state.phase {
+        let (before, no_game) = match &state.phase {
             Phase::Live(live) if live.registered.session != stale => return Ok(live.found()),
-            Phase::Live(live) => live.registered.host,
+            Phase::Live(live) => (live.registered.host, live.registered.no_game),
             _ => return Err("This session has ended.".into()),
         };
         let live = self.connect(&state.info, Some(stale), true)?;
         let found = live.found();
         if found.2 != before {
             self.changed.store(true, Ordering::Relaxed);
+        }
+        if live.registered.no_game != no_game {
+            self.briefed.store(false, Ordering::Relaxed);
         }
         state.phase = Phase::Live(Box::new(live));
         Ok(found)

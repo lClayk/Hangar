@@ -17,11 +17,11 @@ use std::time::{Duration, Instant, SystemTime};
 use hangar_cloud::{ApiKey, ItemKind, Owner, Reach, key_owner, secrets};
 use hangar_control::{
     Action, ActionReply, ActionRequest, ApprovalId, AssetType, ClientInfo, CloudCall, ControlError, EndSession,
-    GetSkill, Handler, HostKind, ImportFolder, ItemFields, Lane, LaneCall, ListPlaces, ListSkills, LuauContext,
-    LuauResult, Notifier, OpenPlace, Output, PlaceInfo, PlaceSync, Playtest, PlaytestStatus, ReadOutput, Register,
-    Registered, Render, Rendered, RunLuau, SessionId, SetTask, SettingsChange, Setup, SetupInfo, Side,
-    Skill as SkillReply, SkillSummary, StudioCall, StudioReply, SyncCall, SyncLog, SyncReply, TargetSync, TaskOutcome,
-    VersionType,
+    GetSkill, Handler, HostKind, ImportFolder, ItemFields, Lane, LaneCall, ListPlaces, ListSkills, ListStudios,
+    LuauContext, LuauResult, Notifier, OpenPlace, Output, PlaceChange, PlaceInfo, PlaceLink, PlaceSync, Playtest,
+    PlaytestStatus, ReadOutput, Register, Registered, Render, Rendered, RunLuau, SessionId, SetTask, SettingsChange,
+    Setup, SetupInfo, Side, Skill as SkillReply, SkillSummary, StudioCall, StudioChoice, StudioReply, SyncCall,
+    SyncLog, SyncReply, TargetSync, TaskOutcome, VersionType, pick_studio,
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
@@ -108,15 +108,20 @@ struct State {
 /// entry named after its client and folder, where everything it does is recorded; the window lists
 /// it once the agent starts a task (`Agent::started`). Naming a task renames that entry; a task
 /// named after the last one finished starts a new entry. Its id is its first entry's.
+///
+/// A session whose folder is in no game has no game and no entries: it works only with the Studio
+/// tools, in a Studio connected to Hangar, which its `lane` keeps (see `Hub::studio_of`).
 struct Session {
     id: SessionId,
-    workspace: WorkspaceId,
+    /// None outside every game folder.
+    workspace: Option<WorkspaceId>,
     cwd: PathBuf,
     /// The game folder in the agent's working copy (`game_for`): lanes sync its places from here
     /// and publish builds them from here.
     copy: PathBuf,
     client: ClientInfo,
     /// Its entries, oldest first; the last is the current one, where what it does is recorded.
+    /// Empty outside every game.
     agents: Vec<AgentId>,
     lane: Option<SessionLane>,
     /// The experience a cloud call that names none reaches, fixed when the session registered
@@ -138,8 +143,9 @@ enum Diffing {
 }
 
 impl Session {
-    fn agent(&self) -> AgentId {
-        *self.agents.last().expect("a session starts with an entry")
+    /// Its current entry; None outside every game.
+    fn agent(&self) -> Option<AgentId> {
+        self.agents.last().copied()
     }
 }
 
@@ -172,11 +178,27 @@ struct Asked {
     agent: AgentId,
     event: usize,
     env: Env,
-    call: CloudCall,
+    job: Job,
     /// The session's working copy, which a publish builds from.
     copy: PathBuf,
     at: Instant,
     run: Run,
+}
+
+/// What an approval runs once allowed.
+enum Job {
+    Cloud(CloudCall),
+    /// A change to the game's places, already resolved (see `Hub::place_change`).
+    Places(PlaceEdit),
+}
+
+/// A place change an agent asked for, checked against the game as it was then and again when it
+/// runs. Only place entries and their IDs: never a place's sync mode or Protected switch.
+#[derive(Clone, Debug)]
+enum PlaceEdit {
+    /// `ids` are the place's; `universes` the game's experiences it links.
+    Add { name: String, folder: PathBuf, ids: PlaceIds, universes: PlaceIds },
+    Link { place: String, ids: PlaceIds, universes: PlaceIds },
 }
 
 /// Where an asked call's run stands (see `Hub::start`).
@@ -402,11 +424,12 @@ impl Hub {
         let mut studios: Vec<LaneStudio> = Vec::new();
         for session in state.sessions.values() {
             let Some(lane) = session.lane.as_ref().filter(|l| l.target.lane.is_some()) else { continue };
+            // A session outside every game is in another session's lane, which that one lists.
+            let Some(workspace) = session.workspace else { continue };
             let status = self.engine.status(&lane.target);
             let open = status.as_ref().map(|s| studio(s.studio)).filter(|s| *s != Studio::Closed);
-            let known = studios
-                .iter()
-                .any(|s| s.workspace == session.workspace && s.place == lane.place && s.lane == lane.number);
+            let known =
+                studios.iter().any(|s| s.workspace == workspace && s.place == lane.place && s.lane == lane.number);
             if let Some(studio) = open.filter(|_| !known) {
                 let playtest = status.as_ref().and_then(|s| s.playtest).map(|p| match p {
                     hangar_places::Playtest::Play => 1,
@@ -414,7 +437,7 @@ impl Hub {
                     hangar_places::Playtest::Multiplayer(players) => players,
                 });
                 studios.push(LaneStudio {
-                    workspace: session.workspace,
+                    workspace,
                     place: lane.place.clone(),
                     lane: lane.number,
                     folder: lane.folder.clone(),
@@ -455,11 +478,12 @@ impl Hub {
         let mut lanes: Vec<(WorkspaceId, String, u8, TargetId, bool)> = Vec::new();
         for session in state.sessions.values() {
             let Some(lane) = session.lane.as_ref().filter(|l| l.target.lane.is_some()) else { continue };
+            let Some(workspace) = session.workspace else { continue };
             let Some(status) = self.engine.status(&lane.target) else { continue };
             let open = studio(status.studio);
             if open != Studio::Closed && !lanes.iter().any(|(.., target, _)| *target == lane.target) {
                 let hidden = open == Studio::Hidden;
-                lanes.push((session.workspace, lane.place.clone(), lane.number, lane.target.clone(), hidden));
+                lanes.push((workspace, lane.place.clone(), lane.number, lane.target.clone(), hidden));
             }
         }
         lanes
@@ -741,7 +765,7 @@ impl Hub {
     pub fn revert(&self, workspace: WorkspaceId, agent: AgentId, ids: Vec<String>) -> Result<String, String> {
         let found = {
             let state = self.lock();
-            let session = state.sessions.values().find(|s| s.workspace == workspace && s.agents.contains(&agent));
+            let session = state.sessions.values().find(|s| s.workspace == Some(workspace) && s.agents.contains(&agent));
             session.and_then(|s| Some((s.id, s.lane.as_ref()?.target.clone())))
         };
         let (session, target) =
@@ -900,8 +924,8 @@ impl Hub {
                 // A finished entry's session may go on (to its next task or none yet): ending it
                 // from that entry ends the session, and its current entry when that one still works.
                 (Command::EndSession { workspace, agent }, _) => {
-                    let current: Vec<AgentId> =
-                        state.sessions.values().filter(|s| s.agents.contains(agent)).map(|s| s.agent()).collect();
+                    let sessions = state.sessions.values().filter(|s| s.agents.contains(agent));
+                    let current: Vec<AgentId> = sessions.filter_map(Session::agent).collect();
                     for entry in current.into_iter().filter(|entry| entry != agent) {
                         if let Some((w, a)) = find(&state.account, *workspace, entry)
                             && state.account.workspaces[w].agents[a].live()
@@ -930,7 +954,7 @@ impl Hub {
                     self.notifier.notify();
                 }
                 (Command::RemoveWorkspace { workspace }, _) => {
-                    close = end_sessions(&mut state, Ended::GameRemoved, |s| s.workspace == *workspace);
+                    close = end_sessions(&mut state, Ended::GameRemoved, |s| s.workspace == Some(*workspace));
                     self.notifier.notify();
                 }
                 _ => {}
@@ -997,7 +1021,7 @@ impl Hub {
                 let lanes: Vec<TargetId> = state
                     .sessions
                     .values()
-                    .filter(|s| s.workspace == workspace)
+                    .filter(|s| s.workspace == Some(workspace))
                     .filter_map(|s| s.lane.as_ref().filter(|l| l.place == name).map(|l| l.target.clone()))
                     .collect();
                 let playtest_sync = place.playtest_sync && state.settings.playtest_sync;
@@ -1034,7 +1058,7 @@ impl Hub {
             None => Some(TargetId::place(&place_key(workspace, place))),
             Some(number) => {
                 let state = self.lock();
-                state.sessions.values().filter(|s| s.workspace == workspace).find_map(|s| {
+                state.sessions.values().filter(|s| s.workspace == Some(workspace)).find_map(|s| {
                     s.lane.as_ref().filter(|l| l.place == place && l.number == number).map(|l| l.target.clone())
                 })
             }
@@ -1051,7 +1075,7 @@ impl Hub {
             0 => self.place_target(workspace, place)?,
             number => {
                 let state = self.lock();
-                let lanes = state.sessions.values().filter(|s| s.workspace == workspace);
+                let lanes = state.sessions.values().filter(|s| s.workspace == Some(workspace));
                 let mut lanes = lanes.filter_map(|s| s.lane.as_ref());
                 let found = lanes.find(|l| l.place == place && l.number == number).map(|l| l.target.clone());
                 found.ok_or_else(|| format!("{place} has no lane {number}"))?
@@ -1322,7 +1346,7 @@ impl Hub {
                 let lanes: Vec<TargetId> = state
                     .sessions
                     .values()
-                    .filter(|s| s.workspace == workspace)
+                    .filter(|s| s.workspace == Some(workspace))
                     .filter_map(|s| s.lane.as_ref().filter(|l| l.place == name).map(|l| l.target.clone()))
                     .collect();
                 Some((target_of(w, place), place.mode.clone(), lanes))
@@ -1369,7 +1393,7 @@ impl Hub {
             let state = self.lock();
             match lane {
                 0 => Some(TargetId::place(&place_key(workspace, place))),
-                _ => state.sessions.values().filter(|s| s.workspace == workspace).find_map(|s| {
+                _ => state.sessions.values().filter(|s| s.workspace == Some(workspace)).find_map(|s| {
                     s.lane.as_ref().filter(|l| l.place == place && l.number == lane).map(|l| l.target.clone())
                 }),
             }
@@ -1396,7 +1420,7 @@ impl Hub {
         }
         let target = {
             let state = self.lock();
-            state.sessions.values().filter(|s| s.workspace == workspace).find_map(|s| {
+            state.sessions.values().filter(|s| s.workspace == Some(workspace)).find_map(|s| {
                 s.lane.as_ref().filter(|l| l.place == place && l.number == lane).map(|l| l.target.clone())
             })
         };
@@ -1668,11 +1692,28 @@ impl Hub {
         }
     }
 
+    /// The session's game, for a call that needs one. A session outside every game is refused with
+    /// how it gets one; once a game holds its folder (the user set it since), the session goes as
+    /// unknown, so HangarMCP registers it again, into that game, and repeats the call.
+    fn in_game(state: &mut State, session: SessionId) -> Result<WorkspaceId, ControlError> {
+        let s = Self::session(state, session)?;
+        if let Some(workspace) = s.workspace {
+            return Ok(workspace);
+        }
+        if game_for(&state.account, &s.cwd).is_none() {
+            return Err(ControlError::bad(format!("This needs a game folder. {}", unlinked(&s.cwd))));
+        }
+        state.sessions.remove(&session);
+        Err(ControlError::new("A game holds this folder now.", ControlError::UNKNOWN_SESSION))
+    }
+
     /// The session's workspace and current entry. If the user removed that entry while the session
     /// went on, a fresh one under the client's name takes its place, so its work is still recorded.
+    /// A session outside every game has none (see `in_game`).
     fn working(&self, state: &mut State, session: SessionId) -> Result<(WorkspaceId, AgentId), ControlError> {
+        let workspace = Self::in_game(state, session)?;
         let s = Self::session(state, session)?;
-        let (workspace, agent) = (s.workspace, s.agent());
+        let agent = s.agent().ok_or_else(|| ControlError::bad("The session has no entry"))?;
         if find(&state.account, workspace, agent).is_some() {
             return Ok((workspace, agent));
         }
@@ -1696,12 +1737,17 @@ impl Hub {
     }
 
     /// The session's lane target, once it opened one. A session in the game folder that opened none
-    /// gets the place the user has open in Studio, as `lane open` would give it (see `user_place`).
+    /// gets the place the user has open in Studio, as `lane open` would give it (see `user_place`);
+    /// one outside every game, a connected Studio (see `studio_of`).
     fn lane_target(&self, session: SessionId) -> Result<TargetId, ControlError> {
         let first = || ControlError::bad("Open a lane first: lane action=open.");
         let place = {
             let state = self.lock();
             let s = Self::session(&state, session)?;
+            if s.workspace.is_none() {
+                drop(state);
+                return self.studio_of(session);
+            }
             if let Some(lane) = &s.lane {
                 return Ok(lane.target.clone());
             }
@@ -1714,11 +1760,51 @@ impl Hub {
         Self::session(&state, session)?.lane.as_ref().map(|l| l.target.clone()).ok_or_else(first)
     }
 
+    /// The Studio a session outside every game works in: the one it picked or was given, while
+    /// that Studio stays connected, else the only one connected, which it then keeps until it goes.
+    /// Several and none picked is an error listing them (`pick_studio`).
+    fn studio_of(&self, session: SessionId) -> Result<TargetId, ControlError> {
+        let kept = Self::session(&self.lock(), session)?.lane.clone();
+        if let Some(lane) = kept {
+            let id = lane.target.to_string();
+            if self.engine.studios().iter().any(|s| s.syncs.as_deref() == Some(id.as_str())) {
+                return Ok(lane.target);
+            }
+            // Its Studio went away: the session picks again.
+            if let Some(s) = self.lock().sessions.get_mut(&session).filter(|s| s.lane.as_ref() == Some(&lane)) {
+                s.lane = None;
+            }
+            self.close_lanes(vec![lane.target]);
+        }
+        let bridge = pick_studio(&self.studio_choices(), None).map_err(ControlError::bad)?;
+        self.studio_lane(session, bridge, None)?;
+        let lane = Self::session(&self.lock(), session)?.lane.as_ref().map(|l| l.target.clone());
+        lane.ok_or_else(|| ControlError::bad("That Studio went away. Try again."))
+    }
+
+    /// The Studios connected to Hangar a session outside every game may work in: every Edit
+    /// Studio but a protected place's own, which keeps agents out.
+    fn studio_choices(&self) -> Vec<StudioChoice> {
+        let state = self.lock();
+        let open = self.engine.studios().into_iter();
+        let choice = |open: OpenStudio| {
+            let lane = match open.syncs.as_deref() {
+                Some(syncs) => {
+                    let (label, _, target) = Self::studio_target(&state, &open, syncs).ok()?;
+                    target.lane.map(|_| label)
+                }
+                None => None,
+            };
+            Some(StudioChoice { studio: open.bridge, place_id: open.place_id, name: open.name, lane })
+        };
+        open.filter_map(choice).collect()
+    }
+
     /// The one place of the session's game the user has open in Studio, not a protected one, while
     /// the session works in the game folder itself. None for none, or a session in a working copy
     /// of its own; an error when the user has several open, so the agent picks with `lane open`.
     fn user_place(&self, state: &State, s: &Session) -> Result<Option<String>, String> {
-        let Some(w) = state.account.workspaces.iter().find(|w| w.id == s.workspace) else { return Ok(None) };
+        let Some(w) = state.account.workspaces.iter().find(|w| Some(w.id) == s.workspace) else { return Ok(None) };
         if lane_key(&s.copy) != lane_key(w.folder.as_deref().unwrap_or(&s.copy)) {
             return Ok(None);
         }
@@ -1756,7 +1842,7 @@ impl Hub {
     fn refresh_diff(&self, session: SessionId) {
         let found = {
             let state = self.lock();
-            state.sessions.get(&session).map(|s| (s.cwd.clone(), s.workspace, s.agent()))
+            state.sessions.get(&session).and_then(|s| Some((s.cwd.clone(), s.workspace?, s.agent()?)))
         };
         let Some((cwd, workspace, agent)) = found else { return };
         let started = Instant::now();
@@ -1828,7 +1914,7 @@ impl Hub {
         let idle = {
             let state = self.lock();
             let entry = state.sessions.get(&session).and_then(|s| {
-                let (w, a) = find(&state.account, s.workspace, s.agent())?;
+                let (w, a) = find(&state.account, s.workspace?, s.agent()?)?;
                 let entry = &state.account.workspaces[w].agents[a];
                 Some(!entry.started && entry.idle())
             });
@@ -1844,6 +1930,7 @@ impl Hub {
             end_sessions(&mut state, Ended::Left, |s| s.id == session);
             let now = SystemTime::now();
             for agent in agents {
+                let Some(workspace) = workspace else { break };
                 let Some((w, a)) = find(&state.account, workspace, agent) else { continue };
                 let entry = &mut state.account.workspaces[w].agents[a];
                 if !entry.started && entry.idle() {
@@ -1882,9 +1969,12 @@ impl Hub {
         asked.run = Run::Running;
         let Some(hub) = self.me.upgrade() else { return };
         let (workspace, agent, env) = (asked.workspace, asked.agent, asked.env);
-        let (copy, call) = (asked.copy.clone(), asked.call.clone());
+        let (copy, job) = (asked.copy.clone(), asked.job.clone());
         std::thread::spawn(move || {
-            let result = hub.run_call(workspace, agent, env, &copy, &call);
+            let result = match &job {
+                Job::Cloud(call) => hub.run_call(workspace, agent, env, &copy, call),
+                Job::Places(edit) => hub.edit_places(workspace, edit),
+            };
             if let Some(asked) = hub.lock().approvals.get_mut(&approval) {
                 asked.run = Run::Done(result);
             }
@@ -1972,10 +2062,12 @@ impl Hub {
 
     /// The game's skills, read fresh from its repo: every agent of the game gets them. Agents read
     /// the user's own skills, in `~/.agents/skills`, by themselves.
+    /// None outside every game.
     fn session_skills(&self, session: SessionId) -> Result<Vec<hangar_core::Skill>, ControlError> {
         let state = self.lock();
         let s = Self::session(&state, session)?;
-        let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
+        let Some(workspace) = s.workspace else { return Ok(Vec::new()) };
+        let w = state.account.workspaces.iter().find(|w| w.id == workspace);
         let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
         Ok(w.folder.as_deref().map(skills::load_game).unwrap_or_default())
     }
@@ -1989,7 +2081,8 @@ impl Handler for Hub {
         let (session, registered, relane) = {
             let mut state = self.lock();
             let Some((index, copy)) = game_for(&state.account, &call.cwd) else {
-                return Err(ControlError::new(unlinked(&call.cwd), 404));
+                drop(state);
+                return Ok(self.register_outside(call));
             };
             // Test first: it is the default when the game has it (`Workspace::default_env`).
             let (game, now) = (&state.account.workspaces[index], SystemTime::now());
@@ -2033,6 +2126,7 @@ impl Handler for Hub {
                 sides,
                 places: Vec::new(),
                 guidance,
+                no_game: false,
             };
             track(Usage::AgentConnected { client: Client::of(&call.client.name) });
             let agents = match resumed.last() {
@@ -2067,7 +2161,7 @@ impl Handler for Hub {
             self.save_agent(&state, workspace, agent);
             let session_state = Session {
                 id: session,
-                workspace,
+                workspace: Some(workspace),
                 cwd: call.cwd.clone(),
                 copy,
                 default_env,
@@ -2241,7 +2335,7 @@ impl Handler for Hub {
                 let other = Env::ALL.into_iter().find(|&other| linked(other));
                 let next = match other {
                     Some(other) => format!(" Pass env {}, its only one.", other.label().to_lowercase()),
-                    None => " Ask the user to add its universe ID on the game's page in Hangar.".into(),
+                    None => " places link adds its universe ID.".into(),
                 };
                 return Err(ControlError::bad(format!(
                     "This game has no {} experience in Hangar.{next}",
@@ -2264,7 +2358,7 @@ impl Handler for Hub {
             }
             (None, None) => {
                 return Err(ControlError::bad(
-                    "This game has no experience in Hangar yet. Ask the user to add its universe IDs on the game's page.",
+                    "This game has no experience in Hangar yet. places link adds its universe IDs.",
                 ));
             }
         };
@@ -2344,8 +2438,8 @@ impl Handler for Hub {
                 let approval = ApprovalId(state.next_approval);
                 // The approval just recorded, the user's to answer or already allowed by the rule.
                 let event = state.account.workspaces[w].agents[a].events.len() - 1;
-                let (call, at) = (call.call, Instant::now());
-                let mut asked = Asked { session, workspace, agent, event, env, call, copy, at, run: Run::Waiting };
+                let (job, at) = (Job::Cloud(call.call), Instant::now());
+                let mut asked = Asked { session, workspace, agent, event, env, job, copy, at, run: Run::Waiting };
                 let reply = match outcome {
                     hangar_core::Outcome::Allowed => {
                         self.start(&mut asked, approval);
@@ -2434,12 +2528,10 @@ impl Handler for Hub {
     }
 
     fn places(&self, session: SessionId, _: ListPlaces) -> Result<Vec<PlaceInfo>, ControlError> {
-        let state = self.lock();
-        let s = Self::session(&state, session)?;
-        if !state.account.workspaces.iter().any(|w| w.id == s.workspace) {
-            return Err(ControlError::bad("The game is gone"));
-        }
-        Ok(self.place_infos(&state, s))
+        let mut state = self.lock();
+        let workspace = Self::in_game(&mut state, session)?;
+        game(&state, workspace)?;
+        Ok(self.place_infos(&state, Self::session(&state, session)?))
     }
 
     fn open_place(&self, session: SessionId, call: OpenPlace) -> Result<String, ControlError> {
@@ -2447,15 +2539,24 @@ impl Handler for Hub {
             return self.open_file(session, call.file.as_deref());
         }
         let (workspace, found) = {
-            let state = self.lock();
-            let s = Self::session(&state, session)?;
-            let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
-            let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
-            (w.id, to_open(w, &call).map_err(ControlError::bad)?)
+            let mut state = self.lock();
+            let outside = Self::session(&state, session)?.workspace.is_none();
+            match (outside, call.place_id) {
+                // Outside every game, a place by ID is any published place's.
+                (true, Some(place_id)) if call.place.is_none() => {
+                    (None, ToOpen::Elsewhere { place_id, version: call.version })
+                }
+                _ => {
+                    let workspace = Self::in_game(&mut state, session)?;
+                    let w = game(&state, workspace)?;
+                    (Some(w.id), to_open(w, &call).map_err(ControlError::bad)?)
+                }
+            }
         };
         let (place_id, universe, version) = match found {
             // Answers once Studio connects for the Studio tools, synced or not.
             ToOpen::Own { name } => {
+                let workspace = workspace.ok_or_else(|| ControlError::bad("The game is gone"))?;
                 let id = self.place_studio(workspace, &name).map_err(ControlError::bad)?;
                 (self.changed)();
                 self.engine.wait_studio(&id).map_err(ControlError::bad)?;
@@ -2500,6 +2601,11 @@ impl Handler for Hub {
             LaneCall::Open { studio: Some(bridge), keep_cursor, .. } => {
                 return self.studio_lane(session, bridge, keep_cursor);
             }
+            // Outside every game a place is a connected Studio's, by its name or place ID.
+            LaneCall::Open { place, keep_cursor, .. } if Self::session(&self.lock(), session)?.workspace.is_none() => {
+                let bridge = pick_studio(&self.studio_choices(), place.as_deref()).map_err(ControlError::bad)?;
+                return self.studio_lane(session, bridge, keep_cursor);
+            }
             LaneCall::Open { place: None, .. } => {
                 return Err(ControlError::bad("Pass place, or studio with a Studio's number from sync status."));
             }
@@ -2509,10 +2615,11 @@ impl Handler for Hub {
         };
         let (lane, previous, hidden, minutes, (mode, project), (two_way, playtest_sync), (instead, open_own)) = {
             let mut state = self.lock();
+            let workspace = Self::in_game(&mut state, session)?;
             let s = Self::session(&state, session)?;
-            let (workspace, copy, agent) = (s.workspace, s.copy.clone(), s.agent());
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
+            let copy = s.copy.clone();
+            let agent = s.agent().ok_or_else(|| ControlError::bad("The session has no entry"))?;
+            let w = game(&state, workspace)?;
             let found = w.places.iter().find(|p| p.name == place);
             let found = found.ok_or_else(|| ControlError::bad(format!("No place named {place}. See places.")))?;
             // A game without a folder works from the place folder the session is in (see `game_for`).
@@ -2549,7 +2656,7 @@ impl Handler for Hub {
                 (false, true) => TargetId::lane(&key, &format!("{}-{}", lane_key(&copy), session.0)),
             };
             // Sessions in the same working copy share a lane and its number, unless separate.
-            let others = state.sessions.iter().filter(|(id, s)| **id != session && s.workspace == workspace);
+            let others = state.sessions.iter().filter(|(id, s)| **id != session && s.workspace == Some(workspace));
             let lanes: Vec<&SessionLane> =
                 others.filter_map(|(_, s)| s.lane.as_ref()).filter(|l| l.place == place).collect();
             let number = match own {
@@ -2655,7 +2762,7 @@ impl Handler for Hub {
     fn log(&self, session: SessionId, call: SyncLog) -> Result<Vec<String>, ControlError> {
         let target = match call.place {
             Some(place) => {
-                let workspace = Self::session(&self.lock(), session)?.workspace;
+                let workspace = Self::in_game(&mut self.lock(), session)?;
                 let id = TargetId::place(&place_key(workspace, &place));
                 self.engine.status(&id).map(|_| id).ok_or_else(|| {
                     ControlError::bad(format!("{place} has not synced since Hangar started, or is no place here."))
@@ -2674,7 +2781,7 @@ impl Handler for Hub {
                 let (lane, places) = {
                     let state = self.lock();
                     let s = Self::session(&state, session)?;
-                    let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
+                    let w = state.account.workspaces.iter().find(|w| Some(w.id) == s.workspace);
                     let places: Vec<(String, TargetId)> = w.map_or_else(Vec::new, |w| {
                         w.places.iter().map(|p| (p.name.clone(), TargetId::place(&place_key(w.id, &p.name)))).collect()
                     });
@@ -2702,10 +2809,9 @@ impl Handler for Hub {
             }
             SyncCall::Build { path, place } => {
                 let (folder, cwd) = {
-                    let state = self.lock();
-                    let s = Self::session(&state, session)?;
-                    let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
-                    let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
+                    let mut state = self.lock();
+                    let workspace = Self::in_game(&mut state, session)?;
+                    let (s, w) = (Self::session(&state, session)?, game(&state, workspace)?);
                     let name = place.or_else(|| s.lane.as_ref().map(|l| l.place.clone()));
                     let name = name.or_else(|| w.places.first().map(|p| p.name.clone()));
                     let name = name.ok_or_else(|| ControlError::bad("The game has no places."))?;
@@ -2792,11 +2898,7 @@ impl Handler for Hub {
     }
 
     fn skill(&self, session: SessionId, call: GetSkill) -> Result<SkillReply, ControlError> {
-        let state = self.lock();
-        let s = Self::session(&state, session)?;
-        let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
-        let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
-        let all = w.folder.as_deref().map(skills::load_game).unwrap_or_default();
+        let all = self.session_skills(session)?;
         let skill = all.into_iter().find(|skill| skill.name == call.name);
         let skill = skill.ok_or_else(|| ControlError::new(format!("No skill named {}", call.name), 404))?;
         // What the last update check found; agents only read it, the user updates in Hangar.
@@ -2815,10 +2917,9 @@ impl Handler for Hub {
 
     fn place_sync(&self, session: SessionId, call: PlaceSync) -> Result<String, ControlError> {
         let (workspace, name) = {
-            let state = self.lock();
-            let s = Self::session(&state, session)?;
-            let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
-            let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
+            let mut state = self.lock();
+            let workspace = Self::in_game(&mut state, session)?;
+            let (s, w) = (Self::session(&state, session)?, game(&state, workspace)?);
             let only = || match w.places.as_slice() {
                 [only] => Some(only.name.clone()),
                 _ => None,
@@ -2863,9 +2964,261 @@ impl Handler for Hub {
             installed,
         })
     }
+
+    fn studios(&self, session: SessionId, _: ListStudios) -> Result<Vec<StudioChoice>, ControlError> {
+        Self::session(&self.lock(), session)?;
+        Ok(self.studio_choices())
+    }
+
+    fn place_change(&self, session: SessionId, call: PlaceChange) -> Result<ActionReply, ControlError> {
+        let mut state = self.lock();
+        let (workspace, agent) = self.working(&mut state, session)?;
+        let (w, a) = find(&state.account, workspace, agent).ok_or_else(|| ControlError::bad("The agent is gone"))?;
+        let s = &state.sessions[&session];
+        let (cwd, copy) = (s.cwd.clone(), s.copy.clone());
+        let game = &state.account.workspaces[w];
+        let edit = place_edit(game, call, &cwd, &copy).map_err(ControlError::bad)?;
+        let (env, target, detail) = edit.describe(&game.name);
+        let (approve, now) = (!state.settings.place_changes_direct, SystemTime::now());
+        let outcome = state.account.workspaces[w].request_places(a, env, target, detail, approve, now);
+        self.append_last(&state, workspace, agent);
+        state.next_approval += 1;
+        let approval = ApprovalId(state.next_approval);
+        let event = state.account.workspaces[w].agents[a].events.len() - 1;
+        let (job, at) = (Job::Places(edit), Instant::now());
+        let mut asked = Asked { session, workspace, agent, event, env, job, copy, at, run: Run::Waiting };
+        let reply = match outcome {
+            hangar_core::Outcome::Allowed => {
+                self.start(&mut asked, approval);
+                ActionReply::Running { approval }
+            }
+            _ => ActionReply::Pending { approval },
+        };
+        state.approvals.insert(approval, asked);
+        drop(state);
+        (self.changed)();
+        Ok(reply)
+    }
 }
 
 impl Hub {
+    /// Registers a session whose folder is in no game: no game and no entry, only the Studio tools
+    /// on the Studios connected to Hangar (see `studio_of`).
+    fn register_outside(&self, call: Register) -> Registered {
+        let registered = {
+            let mut state = self.lock();
+            // Saved at once, so a host that restarts never hands the id out again.
+            let session = SessionId(state.account.next_id());
+            self.save(&state);
+            let guidance =
+                state.settings.guidance.iter().map(|(block, custom)| (*block, custom.text.clone())).collect();
+            let s = Session {
+                id: session,
+                workspace: None,
+                copy: normalize(&call.cwd),
+                cwd: call.cwd.clone(),
+                default_env: None,
+                client: call.client.clone(),
+                agents: Vec::new(),
+                lane: None,
+                diffing: Diffing::Idle,
+                diffed: None,
+            };
+            state.sessions.insert(session, s);
+            Registered {
+                session,
+                workspace: String::new(),
+                skills: Vec::new(),
+                host: HostKind::App,
+                sides: Vec::new(),
+                places: Vec::new(),
+                guidance,
+                no_game: true,
+            }
+        };
+        track(Usage::AgentConnected { client: Client::of(&call.client.name) });
+        if call.pid != 0 {
+            self.watch(registered.session, call.pid);
+        }
+        registered
+    }
+
+    /// Makes an allowed place change, checked again against the game as it is now, as the window's
+    /// Edit game, Add place and Edit place do. Answers what changed, in a sentence.
+    fn edit_places(&self, workspace: WorkspaceId, edit: &PlaceEdit) -> Result<Value, ControlError> {
+        let (commands, done) = {
+            let state = self.lock();
+            let w = game(&state, workspace)?;
+            check_edit(w, edit).map_err(ControlError::bad)?;
+            let mut commands = Vec::new();
+            let universes = edit.universes();
+            if universes != PlaceIds::default() {
+                let universe = |env| universes.get(env).or_else(|| w.experience(env).map(|e| e.universe_id));
+                let (live, test) = (universe(Env::Live), universe(Env::Test));
+                let (name, folder) = (w.name.clone(), w.folder.clone());
+                commands.push(Command::SaveWorkspace { workspace: Some(workspace), name, live, test, folder });
+            }
+            match edit {
+                PlaceEdit::Add { name, folder, ids, .. } => {
+                    let mode = discover::project(folder, w.folder.as_deref()).mode.map(|(mode, _)| mode);
+                    let new = state.settings.new_places;
+                    commands.push(new.add(workspace, name.clone(), *ids, folder.clone(), None, mode));
+                }
+                PlaceEdit::Link { place, ids, .. } => {
+                    let index = w.places.iter().position(|p| &p.name == place);
+                    let index = index.ok_or_else(|| ControlError::bad(format!("No place named {place}.")))?;
+                    let p = &w.places[index];
+                    let ids = PlaceIds { live: ids.live.or(p.ids.live), test: ids.test.or(p.ids.test) };
+                    let (folder, project, mode) = (p.folder.clone(), p.project.clone(), p.mode.clone());
+                    commands.push(Command::EditPlace { workspace, place: index, ids, folder, project, mode });
+                }
+            }
+            (commands, edit.describe(&w.name).1)
+        };
+        for command in commands {
+            self.command(command);
+        }
+        // The approval's line, "add Lobby to MyGame ...", as done.
+        let rest = done.split_once(' ').map_or(done.as_str(), |(_, rest)| rest);
+        let verb = if matches!(edit, PlaceEdit::Add { .. }) { "Added" } else { "Linked" };
+        Ok(Value::String(format!("{verb} {rest}.")))
+    }
+}
+
+/// The game `workspace`, or why it is gone.
+fn game(state: &State, workspace: WorkspaceId) -> Result<&Workspace, ControlError> {
+    state.account.workspaces.iter().find(|w| w.id == workspace).ok_or_else(|| ControlError::bad("The game is gone"))
+}
+
+impl PlaceEdit {
+    /// The game's experiences it links.
+    fn universes(&self) -> PlaceIds {
+        match self {
+            PlaceEdit::Add { universes, .. } | PlaceEdit::Link { universes, .. } => *universes,
+        }
+    }
+
+    /// For the approval: the experience it touches (live when anything live is), a line naming
+    /// the whole change in `game`, and the folder a new place syncs from.
+    fn describe(&self, game: &str) -> (Env, String, Option<String>) {
+        let (ids, universes) = match self {
+            PlaceEdit::Add { ids, universes, .. } | PlaceEdit::Link { ids, universes, .. } => (*ids, *universes),
+        };
+        let env = if ids.live.is_some() || universes.live.is_some() { Env::Live } else { Env::Test };
+        let mut parts = Vec::new();
+        for env in [Env::Live, Env::Test] {
+            let name = env.label().to_lowercase();
+            parts.extend(ids.get(env).map(|id| format!("{name} place {id}")));
+            parts.extend(universes.get(env).map(|id| format!("{name} experience {id}")));
+        }
+        let parts = parts.join(", ");
+        match self {
+            PlaceEdit::Add { name, folder, .. } => {
+                let with = if parts.is_empty() { String::new() } else { format!(" with {parts}") };
+                (env, format!("add {name} to {game}{with}"), Some(format!("Folder: {}", folder.display())))
+            }
+            PlaceEdit::Link { place, ids, .. } if *ids == PlaceIds::default() => {
+                (env, format!("link {parts} to {game}, for {place}"), None)
+            }
+            PlaceEdit::Link { place, .. } => (env, format!("link {parts} to {place} in {game}"), None),
+        }
+    }
+}
+
+/// The longest place name an agent may give.
+const MAX_PLACE_NAME: usize = 100;
+
+/// `call` as a change to `game`, from a session working in `cwd` with the game folder at `copy` in
+/// its working copy; or why it cannot be made. Every ID is a positive integer, a new place's name
+/// is unique in the game, and a folder is one inside `cwd`.
+fn place_edit(game: &Workspace, call: PlaceChange, cwd: &Path, copy: &Path) -> Result<PlaceEdit, String> {
+    let ids = |link: &PlaceLink| -> Result<(PlaceIds, PlaceIds), String> {
+        let ids = [link.place_id, link.live_universe, link.test_universe];
+        if ids.iter().flatten().any(|id| *id == 0) {
+            return Err("IDs are positive integers.".into());
+        }
+        let place = match (link.place_id, link.env) {
+            (Some(id), Some(Env::Live)) => PlaceIds { live: Some(id), test: None },
+            (Some(id), Some(Env::Test)) => PlaceIds { live: None, test: Some(id) },
+            (Some(_), None) => return Err("Pass env with place_id: the experience it is a place of.".into()),
+            (None, Some(_)) => return Err("env goes with place_id.".into()),
+            (None, None) => PlaceIds::default(),
+        };
+        Ok((place, PlaceIds { live: link.live_universe, test: link.test_universe }))
+    };
+    let edit = match call {
+        PlaceChange::Add { name, folder, link } => {
+            let (ids, universes) = ids(&link)?;
+            let name = name.trim().to_string();
+            let bad = |c: char| c.is_control() || matches!(c, '/' | '\\');
+            if name.is_empty() || name.chars().count() > MAX_PLACE_NAME || name.chars().any(bad) {
+                return Err(format!("A place name is 1 to {MAX_PLACE_NAME} characters, without / or \\."));
+            }
+            // A folder in the working copy is the same folder in the game's.
+            let root = game.folder.clone().unwrap_or_else(|| copy.to_path_buf());
+            let folder = match folder {
+                Some(folder) => {
+                    let inside = inside(cwd, &folder).filter(|f| f.is_dir());
+                    let inside = inside.ok_or("folder must be a folder inside your working directory.")?;
+                    relative(copy, &inside).map_or(inside, |rest| normalize(&root).join(rest))
+                }
+                None => root,
+            };
+            PlaceEdit::Add { name, folder, ids, universes }
+        }
+        PlaceChange::Link { place, link } => {
+            let (ids, universes) = ids(&link)?;
+            if ids == PlaceIds::default() && universes == PlaceIds::default() {
+                return Err("link needs place_id with env, live_universe or test_universe.".into());
+            }
+            PlaceEdit::Link { place, ids, universes }
+        }
+    };
+    check_edit(game, &edit)?;
+    Ok(edit)
+}
+
+/// Whether `edit` still fits `game`: a new place's name is free (in any case), a linked place is
+/// there, and nothing it sets replaces an ID the game has (that is the user's, in Hangar), or is
+/// another place's.
+fn check_edit(game: &Workspace, edit: &PlaceEdit) -> Result<(), String> {
+    let (ids, own) = match edit {
+        PlaceEdit::Add { name, ids, .. } => {
+            if game.places.iter().any(|p| p.name.eq_ignore_ascii_case(name)) {
+                return Err(format!("{} already has a place named {name}. Pick another name.", game.name));
+            }
+            (*ids, None)
+        }
+        PlaceEdit::Link { place, ids, .. } => {
+            let found = game.places.iter().find(|p| &p.name == place);
+            let found = found.ok_or_else(|| format!("No place named {place}. See places."))?;
+            (*ids, Some(found))
+        }
+    };
+    for env in [Env::Live, Env::Test] {
+        let name = env.label().to_lowercase();
+        if let Some(id) = ids.get(env) {
+            if let Some(had) = own.and_then(|p| p.ids.get(env)).filter(|had| *had != id) {
+                return Err(format!(
+                    "That place already has {name} place {had}; only the user changes it, on the Places page."
+                ));
+            }
+            let mut others = game.places.iter().filter(|p| own.is_none_or(|own| own.name != p.name));
+            if let Some(other) = others.find(|p| p.ids.get(env) == Some(id)) {
+                return Err(format!("{} already has {name} place {id}.", other.name));
+            }
+        }
+        if let Some(id) = edit.universes().get(env)
+            && let Some(had) = game.experience(env).map(|e| e.universe_id).filter(|had| *had != id)
+        {
+            return Err(format!(
+                "{} already has the {name} experience {had}; only the user changes it, on the game's page.",
+                game.name
+            ));
+        }
+    }
+    Ok(())
+}
     /// How many other sessions work in `target`'s Studio.
     fn sharing(&self, session: SessionId, target: &TargetId) -> usize {
         let state = self.lock();
@@ -2957,8 +3310,9 @@ impl Hub {
             Self::session(&state, session)?;
             let s = state.sessions.get_mut(&session).expect("checked above");
             let before = s.lane.replace(lane.clone());
-            let (workspace, agent) = (s.workspace, s.agent());
-            if let Some((w, a)) = find(&state.account, workspace, agent) {
+            if let Some((workspace, agent)) = s.workspace.zip(s.agent())
+                && let Some((w, a)) = find(&state.account, workspace, agent)
+            {
                 let entry = &mut state.account.workspaces[w].agents[a];
                 (entry.place, entry.lane) = (lane.place.clone(), lane.number);
                 self.save_agent(&state, workspace, agent);
@@ -3030,6 +3384,9 @@ impl Hub {
     /// Adds `kind` to the session's current entry's activity, and tells the window.
     fn record(&self, session: SessionId, kind: EventKind) {
         let mut state = self.lock();
+        if state.sessions.get(&session).is_some_and(|s| s.workspace.is_none()) {
+            return;
+        }
         if let Ok((workspace, agent)) = self.working(&mut state, session) {
             self.push_event(&mut state, workspace, agent, kind);
         }
@@ -3193,7 +3550,7 @@ fn ended_by_user(entry: &Agent) -> bool {
 /// The current entries of the sessions working in a lane.
 fn lane_agents(state: &State, target: &TargetId) -> Vec<(WorkspaceId, AgentId)> {
     let sessions = state.sessions.values().filter(|s| s.lane.as_ref().is_some_and(|l| &l.target == target));
-    sessions.map(|s| (s.workspace, s.agent())).collect()
+    sessions.filter_map(|s| s.workspace.zip(s.agent())).collect()
 }
 
 fn summary(skill: &hangar_core::Skill) -> SkillSummary {
@@ -3332,14 +3689,14 @@ fn place_for(account: &Account, cwd: &Path) -> Option<(usize, PathBuf)> {
 impl Hub {
     /// The places of `s`'s game, each with its folder in `s`'s working copy.
     fn place_infos(&self, state: &State, s: &Session) -> Vec<PlaceInfo> {
-        let Some(w) = state.account.workspaces.iter().find(|w| w.id == s.workspace) else { return Vec::new() };
+        let Some(w) = state.account.workspaces.iter().find(|w| Some(w.id) == s.workspace) else { return Vec::new() };
         w.places
             .iter()
             .map(|place| {
                 let mut lanes: Vec<u8> = state
                     .sessions
                     .values()
-                    .filter(|s| s.workspace == w.id)
+                    .filter(|s| s.workspace == Some(w.id))
                     .filter_map(|s| s.lane.as_ref().filter(|l| l.place == place.name).map(|l| l.number))
                     .filter(|number| *number > 0)
                     .collect();
@@ -3736,6 +4093,7 @@ pub fn verb(action: hangar_core::Action) -> &'static str {
         hangar_core::Action::Products => "edit",
         hangar_core::Action::Settings => "change",
         hangar_core::Action::Message => "send a message on",
+        hangar_core::Action::Places => "edit places:",
     }
 }
 
@@ -4096,9 +4454,16 @@ mod tests {
         let copy = |registered: &Registered| hub.lock().sessions[&registered.session].copy.clone();
         assert_eq!(copy(&inside), normalize(&game), "a subfolder works on the game folder itself");
         assert_eq!(register(&hub, &folder(&hub, 1)).unwrap().workspace, "Obby Rush");
-        let error = register(&hub, dir.path()).unwrap_err();
-        assert!(error.message.starts_with("No game in Hangar has its folder at"), "{}", error.message);
+
+        // Outside every game a session gets only the Studio tools, on the Studios connected to Hangar.
+        let outside = register(&hub, dir.path()).unwrap();
+        assert!(outside.no_game && outside.workspace.is_empty() && outside.places.is_empty());
+        let error = hub.task(outside.session, task(Some("Fix the door"), None)).unwrap_err();
+        assert!(error.message.starts_with("This needs a game folder. No game in Hangar has"), "{}", error.message);
         assert!(!error.message.contains("MyGame"), "other games stay private: {}", error.message);
+        let tree: StudioCall = serde_json::from_value(json!({"tool": "tree"})).unwrap();
+        let error = hub.studio(outside.session, tree).unwrap_err();
+        assert!(error.message.starts_with("No Studio is connected to Hangar"), "{}", error.message);
 
         // A linked git worktree of the game's repo is the game wherever it lies, and works on its copy.
         let gitdir = game.join(".git").join("worktrees").join("fix");
@@ -4125,6 +4490,11 @@ mod tests {
         std::fs::create_dir_all(main.join("src")).unwrap();
         let by_place = register(&hub, &main.join("src")).unwrap();
         assert_eq!((by_place.workspace.as_str(), copy(&by_place)), ("Obby Rush", normalize(&main)));
+
+        // Once a game holds its folder, a call that needs one sends the session to register again.
+        hub.lock().account.workspaces[0].folder = Some(dir.path().into());
+        let moved = hub.task(outside.session, task(Some("Fix the door"), None)).unwrap_err();
+        assert_eq!(moved.status, ControlError::UNKNOWN_SESSION);
     }
 
     #[test]
@@ -4149,21 +4519,21 @@ mod tests {
         assert_eq!(hub.lock().account.workspaces.len(), games + 1);
         // A folder without a project file is no game.
         std::fs::create_dir_all(dir.path().join("Notes")).unwrap();
-        assert_eq!(register(&hub, &dir.path().join("Notes")).unwrap_err().status, 404);
+        assert!(register(&hub, &dir.path().join("Notes")).unwrap().no_game);
         // Nor is a folder that only holds projects outside any repo, such as Downloads.
         let loose = dir.path().join("Downloads").join("Loose");
         std::fs::create_dir_all(&loose).unwrap();
         std::fs::write(loose.join("default.project.json"), r#"{"name":"Loose","tree":{"$className":"DataModel"}}"#)
             .unwrap();
-        assert_eq!(register(&hub, &dir.path().join("Downloads")).unwrap_err().status, 404);
+        assert!(register(&hub, &dir.path().join("Downloads")).unwrap().no_game);
         assert_eq!(hub.lock().account.workspaces.len(), games + 1);
     }
 
     /// The entry the session records into now, as (id, title, phase).
     fn current(hub: &Hub, session: SessionId) -> (AgentId, String, Phase) {
         let state = hub.lock();
-        let agent = state.sessions[&session].agent();
-        let (w, a) = find(&state.account, state.sessions[&session].workspace, agent).unwrap();
+        let agent = state.sessions[&session].agent().unwrap();
+        let (w, a) = find(&state.account, state.sessions[&session].workspace.unwrap(), agent).unwrap();
         let entry = &state.account.workspaces[w].agents[a];
         (entry.id, entry.title.clone(), entry.phase)
     }
@@ -4323,6 +4693,75 @@ mod tests {
                 Ok(ActionReply::Running { .. }) => std::thread::sleep(Duration::from_millis(10)),
                 reply => return reply,
             }
+        }
+    }
+
+    #[test]
+    fn agents_add_and_link_places_once_approved_or_at_once() {
+        let (_dir, hub) = hub();
+        let workspace = hub.lock().account.workspaces[0].id;
+        let game = folder(&hub, 0);
+        let session = register(&hub, &game).unwrap().session;
+        let change = |value: Value| -> PlaceChange { serde_json::from_value(value).unwrap() };
+        let events = || {
+            let state = hub.lock();
+            state.account.workspaces[0].agents.iter().find(|a| a.id.0 == session.0).unwrap().events.len()
+        };
+        let before = events();
+        // Every input is checked before the user is asked.
+        let refused = [
+            (json!({"action": "add", "name": " lobby "}), "already has a place named lobby"),
+            (json!({"action": "add", "name": "Shop", "place_id": 0, "env": "test"}), "positive integers"),
+            (json!({"action": "add", "name": "Shop", "place_id": 5}), "Pass env"),
+            (json!({"action": "add", "name": "Shop/Main"}), "without /"),
+            (json!({"action": "add", "name": "Shop", "folder": "../Elsewhere"}), "inside your working directory"),
+            (json!({"action": "add", "name": "Shop", "place_id": 234567, "env": "live"}), "Arena already has"),
+            (json!({"action": "add", "name": "Shop", "live_universe": 9}), "already has the live experience"),
+            (json!({"action": "link", "place": "Lobby"}), "link needs"),
+            (json!({"action": "link", "place": "Lobby", "place_id": 7, "env": "live"}), "already has live place"),
+            (json!({"action": "link", "place": "Shop", "place_id": 7, "env": "test"}), "No place named Shop"),
+        ];
+        for (call, error) in refused {
+            let message = hub.place_change(session, change(call)).unwrap_err().message;
+            assert!(message.contains(error), "{message}");
+        }
+        assert_eq!(events(), before);
+
+        // With Approve place changes off it applies at once, and Activity shows it. (Linking the test
+        // experience first keeps Hangar from asking Roblox for the place's.)
+        {
+            let mut state = hub.lock();
+            state.settings.place_changes_direct = true;
+            state.account.workspaces[0].set_experience(Env::Test, None);
+        }
+        let link = json!({"action": "link", "place": "Arena", "place_id": 999, "env": "test", "test_universe": 77});
+        let ActionReply::Running { approval } = hub.place_change(session, change(link)).unwrap() else { panic!() };
+        let done = json!("Linked test place 999, test experience 77 to Arena in MyGame.");
+        assert_eq!(finished(&hub, session, approval).unwrap(), ActionReply::Done { env: Env::Test, result: done });
+        {
+            let mut state = hub.lock();
+            let w = &state.account.workspaces[0];
+            assert_eq!(w.places.iter().find(|p| p.name == "Arena").unwrap().ids.test, Some(999));
+            assert_eq!(w.experience(Env::Test).map(|e| e.universe_id), Some(77));
+            let entry = w.agents.iter().find(|a| a.id.0 == session.0).unwrap();
+            let EventKind::Approval(approval) = &entry.events.last().unwrap().kind else { panic!() };
+            assert_eq!((approval.action, approval.state), (Action::Places, ApprovalState::ByRule(Rule::Allow)));
+            state.settings.place_changes_direct = false;
+        }
+
+        // Asked, as by default: nothing changes until the user allows it.
+        let add = json!({"action": "add", "name": "Shop", "place_id": 456, "env": "test"});
+        let ActionReply::Pending { approval } = hub.place_change(session, change(add)).unwrap() else { panic!() };
+        let asked = hub.alerts(SystemTime::now()).waiting.into_iter().find(|w| w.agent.0 == session.0).unwrap();
+        assert_eq!(asked.text, "Codex in MyGame wants to edit places: add Shop to MyGame with test place 456 on test");
+        assert!(!hub.lock().account.workspaces[0].places.iter().any(|p| p.name == "Shop"));
+        hub.command(Command::Decide { workspace, agent: asked.agent, event: asked.event, decision: Decision::Allow });
+        let done = ActionReply::Done { env: Env::Test, result: json!("Added Shop to MyGame with test place 456.") };
+        assert_eq!(finished(&hub, session, approval).unwrap(), done);
+        {
+            let state = hub.lock();
+            let shop = state.account.workspaces[0].places.iter().find(|p| p.name == "Shop").unwrap();
+            assert_eq!((shop.ids, &shop.folder), (PlaceIds { live: None, test: Some(456) }, &game));
         }
     }
 
@@ -4708,7 +5147,7 @@ mod tests {
         let state = hub.lock();
         let s = &state.sessions[&session];
         assert!(s.lane.is_none());
-        let (w, a) = find(&state.account, s.workspace, s.agent()).unwrap();
+        let (w, a) = find(&state.account, s.workspace.unwrap(), s.agent().unwrap()).unwrap();
         assert_eq!(state.account.workspaces[w].agents[a].lane, 0);
         assert!(hub.engine.targets().iter().all(|t| t.lane.is_none()), "no lane sync is left");
     }
