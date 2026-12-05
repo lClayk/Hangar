@@ -238,11 +238,8 @@ impl Command {
             }
             Command::RemoveWorkspace { workspace: id } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
-                let agents = account.workspaces[index].agents.iter().map(|a| a.id).collect();
-                match account.remove_workspace(index, 0) {
-                    Some(_) => Applied::Removed(agents),
-                    None => Applied::Nothing,
-                }
+                let removed = account.workspaces.remove(index);
+                Applied::Removed(removed.agents.iter().map(|a| a.id).collect())
             }
             Command::SetFolder { workspace: id, folder } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
@@ -415,10 +412,6 @@ mod tests {
         assert_eq!(account.workspaces[0].id, second);
         let rule = Command::SetRule { workspace: first, env: Env::Live, action: Action::Publish, rule: Rule::Deny };
         assert_eq!(rule.apply(&mut account, now), Applied::Nothing);
-        // The last workspace stays.
-        let third = account.workspaces[1].id;
-        Command::RemoveWorkspace { workspace: third }.apply(&mut account, now);
-        assert_eq!(Command::RemoveWorkspace { workspace: second }.apply(&mut account, now), Applied::Nothing);
 
         let ids = PlaceIds { live: Some(1), test: None };
         // A name the workspace has, in any case, is numbered: two worktrees of one game share a folder name.

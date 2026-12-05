@@ -939,10 +939,10 @@ impl Hangar {
                 let key = self.account.keys[index].id.clone();
                 self.run(Command::RemoveKey { key });
             }
-            Confirm::DeleteWorkspace(index)
-                if index < self.account.workspaces.len() && self.account.workspaces.len() > 1 =>
-            {
-                let next = after_removal(index, self.current).unwrap_or(index.min(self.account.workspaces.len() - 2));
+            // The last game may go too: the window then shows its no-game pages.
+            Confirm::DeleteWorkspace(index) if index < self.account.workspaces.len() => {
+                let next = after_removal(index, self.current)
+                    .unwrap_or(index.min(self.account.workspaces.len().saturating_sub(2)));
                 self.run(Command::RemoveWorkspace { workspace: self.account.workspaces[index].id });
                 self.skill_write = None;
                 self.switch_workspace(next, cx);
@@ -1624,11 +1624,11 @@ impl Hangar {
             Confirm::CloseStudio(Some(lane)) => {
                 let game = self.account.workspaces.iter().find(|w| w.id == lane.workspace);
                 let place = name(game.and_then(|g| g.places.get(lane.place)).map(|p| &p.name));
-                (
-                    "Close Studio",
-                    format!("{place} lane {}'s Studio closes. Anything unsaved in it is lost.", lane.lane),
-                    "Close",
-                )
+                let studio = match lane.lane {
+                    0 => format!("{place}'s Studio"),
+                    n => format!("{place} lane {n}'s Studio"),
+                };
+                ("Close Studio", format!("{studio} closes. Anything unsaved in it is lost."), "Close")
             }
             Confirm::CloseStudio(None) => (
                 "Close hidden Studios",

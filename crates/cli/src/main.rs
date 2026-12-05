@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use hangar_control::{Client, ClientError, ClientInfo, ControlServer, Register, SyncCall, SyncReply};
+use hangar_control::{Client, ClientError, ClientInfo, ControlServer, ImportFolder, Register, SyncCall, SyncReply};
 use hangar_server::{Attach, BRIDGE_PORT, Connection, Event, Host, OutputBatch, Poll, Route, Server, TargetId, plugin};
 use hangar_sync::{Format, Tree, Watcher};
 
@@ -363,8 +363,25 @@ fn import(args: Args) -> Result<(), String> {
     Ok(())
 }
 
-/// Import from the most recent Studio of the host that owns the port.
+/// Import from the most recent Studio of the host that owns the port: the app imports into any
+/// folder; hangar-sync serve, without `import`, through a session.
 fn import_through(client: &Client, folder: &Path, name: &str) -> Result<String, ClientError> {
+    let call = ImportFolder { folder: folder.to_path_buf(), name: name.into() };
+    let reply = match client.call(None, &call) {
+        Err(ClientError::Refused(error)) if error.status == 404 => import_in_session(client, folder, name)?,
+        reply => reply?,
+    };
+    match reply {
+        SyncReply::Imported { imported, files, skipped } => {
+            let mut message = format!("Imported {name} into {}: {files} files", imported.display());
+            skipped.iter().for_each(|line| message.push_str(&format!("\nSkipped {line}")));
+            Ok(message)
+        }
+        _ => Err(ClientError::Unreachable("an unexpected reply".into())),
+    }
+}
+
+fn import_in_session(client: &Client, folder: &Path, name: &str) -> Result<SyncReply, ClientError> {
     let client_info = ClientInfo { name: "hangar-sync".into(), version: VERSION.into() };
     let register = Register { client: client_info, cwd: folder.to_path_buf(), pid: std::process::id(), resume: None };
     let session = client.call(None, &register)?.session;
@@ -375,14 +392,7 @@ fn import_through(client: &Client, folder: &Path, name: &str) -> Result<String, 
         ClientError::Refused(hangar_control::ControlError::bad("No Studio is connected. Connect one first."))
     })?;
     let call = SyncCall::Import { studio: studio.bridge, path: folder.to_path_buf(), name: Some(name.into()) };
-    match client.call(Some(session), &call)? {
-        SyncReply::Imported { imported, files, skipped } => {
-            let mut message = format!("Imported {name} into {}: {files} files", imported.display());
-            skipped.iter().for_each(|line| message.push_str(&format!("\nSkipped {line}")));
-            Ok(message)
-        }
-        _ => Err(ClientError::Unreachable("an unexpected reply".into())),
-    }
+    client.call(Some(session), &call)
 }
 
 fn install_plugin() -> Result<(), String> {

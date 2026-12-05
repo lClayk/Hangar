@@ -10,8 +10,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
     Account, Action, AgentId, BridgeStatus, ColorMode, Command, Decision, Env, Key, LaneStudio, Level, OpenStudio,
-    OutputLine, Rule, Settings, SkillScope, Snapshot, Status, Studio, Switcher, SyncState, Workspace, WorkspaceId,
-    after_removal,
+    OutputLine, PlaceStudio, Rule, Settings, SkillScope, Snapshot, Status, Studio, Switcher, SyncState, Workspace,
+    WorkspaceId, after_removal,
 };
 
 use crate::forms::{Field, GameFields, Overlay, SkillEditor};
@@ -60,18 +60,21 @@ pub enum Section {
     Places,
     Notifications,
     Privacy,
+    /// Rokit's global tools: Rojo, Lune, Wally and the like.
+    Tools,
     /// Agent guidance, rewritable: last before About, as few need it.
     Advanced,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 8] = [
         Section::Appearance,
         Section::Agents,
         Section::Places,
         Section::Notifications,
         Section::Privacy,
+        Section::Tools,
         Section::Advanced,
         Section::About,
     ];
@@ -83,6 +86,7 @@ impl Section {
             Section::Places => "Places",
             Section::Notifications => "Notifications",
             Section::Privacy => "Privacy",
+            Section::Tools => "Tools",
             Section::Advanced => "Advanced",
             Section::About => "About",
         }
@@ -95,6 +99,7 @@ impl Section {
             Section::Places => "cube",
             Section::Notifications => "bell",
             Section::Privacy => "lock",
+            Section::Tools => "wrench",
             Section::Advanced => "terminal",
             Section::About => "info",
         }
@@ -130,6 +135,8 @@ pub struct Hangar {
     pub studios: Vec<LaneStudio>,
     /// Studios with an active Hangar bridge in Edit mode, which Import place reads from.
     pub open: Vec<OpenStudio>,
+    /// The ones of `open` that sync a place themselves.
+    pub place_studios: Vec<PlaceStudio>,
     /// The last thing that went wrong, in the host or here; a banner until dismissed.
     pub notice: Option<String>,
     /// Approvals whose whole call the user unfolded, as (agent, event).
@@ -345,6 +352,7 @@ impl Hangar {
             link,
             studios: snapshot.studios,
             open: snapshot.open,
+            place_studios: snapshot.places,
             notice: snapshot.notice,
             details: HashSet::new(),
             bridge: snapshot.bridge,
@@ -854,6 +862,7 @@ impl Hangar {
         });
         self.studios = snapshot.studios;
         self.open = snapshot.open;
+        self.place_studios = snapshot.places;
         self.notice = snapshot.notice;
         self.bridge = snapshot.bridge;
         let found = current.and_then(|id| self.account.workspaces.iter().position(|w| w.id == id));

@@ -934,7 +934,6 @@ fn source_props(view: &Hangar, skill: &Skill, index: usize, cx: &mut Context<Han
 fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
     let workspace = view.workspace();
     let current = view.current;
-    let only = view.account.workspaces.len() == 1;
     let fields = view.game_fields.as_ref();
     let universe = |env: Env, hint: &'static str| {
         let state = fields.map(|f| if env == Env::Live { &f.live } else { &f.test });
@@ -962,14 +961,8 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
     };
     let rows =
         [universe(Env::Live, "The experience players use."), universe(Env::Test, "A copy agents can work on freely.")];
-    let delete = button("delete-workspace", "Delete game", if only { Tone::Off } else { Tone::Danger }, Some("trash"));
-    let delete = if only {
-        delete.tip(tip("Your only game can't be deleted"))
-    } else {
-        delete.on_click(
-            cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteWorkspace(current), window, cx)),
-        )
-    };
+    let delete = button("delete-workspace", "Delete game", Tone::Danger, Some("trash"))
+        .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteWorkspace(current), window, cx)));
     let grouped = view.grouped();
     let steps = overview::steps(view, now);
     let checklist = (grouped && overview::show_checklist(view, &steps)).then(|| overview::checklist(view, steps, cx));
@@ -1327,6 +1320,30 @@ fn rojo_plugin(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     card(rows)
 }
 
+/// Rokit's global tools as its manifest pins them, each with Update, then the common tools it
+/// lacks with Install. Both open a console that runs Rokit; the manifest is read again on each draw.
+fn tools(cx: &mut Context<Hangar>) -> Div {
+    let installed = crate::tools::global_tools();
+    let missing = crate::tools::missing(&installed);
+    let mut rows: Vec<AnyElement> = installed
+        .into_iter()
+        .enumerate()
+        .map(|(index, tool)| {
+            let hint = format!("{} {}", tool.repository, tool.version);
+            let repository = tool.repository;
+            let update = button_sm(eid("tool-update", index), "Update", Tone::Secondary)
+                .on_click(cx.listener(move |this, _, _, cx| this.console(crate::tools::update(&repository), cx)));
+            setting(tool.alias, Some(&hint), update).into_any_element()
+        })
+        .collect();
+    rows.extend(missing.into_iter().enumerate().map(|(index, (alias, repository))| {
+        let install = button_sm(eid("tool-install", index), "Install", Tone::Secondary)
+            .on_click(cx.listener(move |this, _, _, cx| this.console(crate::tools::install(alias, repository), cx)));
+        setting(alias, Some(&format!("{repository}, not installed")), install).into_any_element()
+    }));
+    card(rows)
+}
+
 /// The GitHub CLI's state for private skill repos: signed in as someone, signed out with Sign in,
 /// or not installed with where to get it. Check asks again.
 fn github(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
@@ -1623,6 +1640,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
             let rows = sharing(view, cx).into_iter().chain([sent_row().into_any_element(), policy.into_any_element()]);
             page = page.child(h2("Data").mt_0()).child(card(rows));
         }
+        Section::Tools => page = page.child(h2("Rokit global tools").mt_0()).child(tools(cx)),
         Section::Advanced => page = page.child(crate::guidance_view::section(view, cx)),
         Section::About => {
             let data = hangar_core::data_dir().map_or("Unknown".to_string(), |dir| dir.display().to_string());

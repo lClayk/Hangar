@@ -31,6 +31,8 @@ pub enum Msg {
     ShowWaiting,
     /// Show the hidden lane Studio the tray lists at this index, or with None every hidden one.
     ShowHidden(Option<usize>),
+    /// Start a place's sync from the tray, or stop it while it runs.
+    ToggleSync(WorkspaceId, String),
     /// A notification was clicked: open the window where it points. Windows' tray tells.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     NotificationClicked,
@@ -148,6 +150,11 @@ impl Host {
                         });
                     }
                 }
+                Msg::ToggleSync(workspace, place) => {
+                    if let Some(command) = self.hub.toggle_sync(workspace, &place) {
+                        self.hub.command(command);
+                    }
+                }
                 Msg::NotificationClicked => self.show(self.notified),
                 Msg::TaskbarTheme => {
                     if let Some(tray) = &self.tray {
@@ -240,7 +247,7 @@ impl Host {
         }
         if let Some(tray) = &self.tray {
             let hidden: Vec<String> = self.hub.hidden_lanes().into_iter().map(|(.., label)| label).collect();
-            tray.set_status(alerts.waiting.len(), &hidden);
+            tray.set_status(alerts.waiting.len(), &hidden, &self.hub.tray_places());
         }
         self.seen = alerts.waiting.iter().map(|w| (w.agent, w.event)).collect();
         self.finished = alerts.finished.into_iter().map(|(agent, ..)| agent).collect();

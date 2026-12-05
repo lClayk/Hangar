@@ -948,10 +948,25 @@ pub struct Skill {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct EndSession;
 
+/// hangar-sync import: makes a Rojo project in `folder`, absolute and empty or new, from the place
+/// open in the Studio that connected last. Needs no session, like `register`, since the folder
+/// need not be in any game. Answers `SyncReply::Imported`; a host without it answers 404.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ImportFolder {
+    pub folder: PathBuf,
+    pub name: String,
+}
+
 impl Call for Register {
     const OP: &'static str = "register";
     const TIMEOUT: Duration = Duration::from_secs(15);
     type Reply = Registered;
+}
+
+impl Call for ImportFolder {
+    const OP: &'static str = "import";
+    const TIMEOUT: Duration = Duration::from_secs(120);
+    type Reply = SyncReply;
 }
 
 /// How long a client waits on a call that may run an Open Cloud action: longer than the slowest
@@ -991,6 +1006,10 @@ macro_rules! calls {
             /// allowed it, answering `Done`.
             fn approval(&self, _session: SessionId, _approval: ApprovalId) -> Result<ActionReply, ControlError> {
                 Err(unoffered(WaitApproval::OP))
+            }
+            /// Makes a project from a Studio's place (see `ImportFolder`).
+            fn import(&self, _call: ImportFolder) -> Result<SyncReply, ControlError> {
+                Err(unoffered(ImportFolder::OP))
             }
             $($(#[$doc])* fn $method(&self, _session: SessionId, _call: $call) -> Result<$reply, ControlError> {
                 Err(unoffered(stringify!($method)))

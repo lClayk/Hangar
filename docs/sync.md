@@ -537,7 +537,8 @@ with no `windows` crate in its tree.
 - `init [folder]`: a project file with server, client and shared folders, a script in each, and a
   `.gitignore`.
 - `import [folder] [--port N] [--name NAME]`: a project from the place open in Studio, through the
-  port's owner when one runs, else hosting the bridge until a Studio connects.
+  port's owner when one runs (the app imports into any empty folder, in a game or not), else hosting
+  the bridge until a Studio connects.
 - `plugin install`: writes `HangarBridge.rbxm` into Studio's Plugins folder (`HANGAR_PLUGINS_DIR`
   overrides it). Studio loads it on its next start.
 

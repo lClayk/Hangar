@@ -43,6 +43,7 @@ mod startup;
 mod telemetry;
 mod theme;
 mod tips;
+mod tools;
 mod tray;
 mod ui;
 mod update_view;
