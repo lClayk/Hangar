@@ -16,7 +16,7 @@ Hangar is new and unsigned, so Windows may show "Windows protected your PC". Cli
 
 1. Launch Hangar.
 2. Setup walks you through a theme, Claude Code and Codex, the Studio plugin, your first game, what Hangar may send and whether it starts with Windows. Settings > About > Setup runs it again.
-3. Hangar then lives in the tray (the menu bar on macOS). Closing the window frees its memory; agents keep working.
+3. Hangar then lives in the tray (the menu bar on macOS). Closing the window frees its memory; agents keep working. The tray's Sync menu starts and stops each place's sync, and a dot on its icon says a place's sync needs you (red) or an agent waits for approval (orange).
 
 Start with Windows (Open at login on macOS) is only on if you leave it on in setup's last step. Settings > About changes it later.
 
@@ -60,6 +60,8 @@ A place is a Rojo project folder, used as it is. Each place picks a sync tool:
 - **Protected**: keeps files out of the live place's Studio. Off by default.
 - **Playtest sync**: sends file edits into a running playtest. Running scripts keep their old code until restart. Turn it on first in Settings > Places > Advanced.
 
+**Tools.** Settings > Tools lists the tools in Rokit's global manifest with the version it pinned, and Rojo, Lune, Wally, Selene and StyLua while it lacks them. Install and Update run Rokit in a console, installing Rokit first when it is missing. A project's own `rokit.toml` pins stay as they are.
+
 Defaults for new places are in Settings > Places. Click a place's sync status for diagnostics: each Studio's revision, file errors and the sync log. In Team Create, one Studio syncs and the others show who.
 
 ## Lanes
@@ -67,7 +69,7 @@ Defaults for new places are in Settings > Places. Click a place's sync status fo
 - **One agent:** an agent in the game folder uses your open Studio, like you would. Agents there share it, and it stays open when they leave.
 - **Several agents:** an agent in its own working copy, like a git worktree, gets a **lane**: its own Studio, synced from its copy. It opens shown unless the agent hides it; Settings > Agents > New Studio windows can force shown or hidden. Agents in the same folder share a lane.
 
-Lanes show under their place on the Places page, with their changed files. While any Studio is open, the Studios button in the title bar counts them and how many are hidden. It lists every lane Studio to show, hide or close, then your own Studios with the place each syncs. The tray lists the hidden ones too.
+Lanes show under their place on the Places page, with their changed files. While any Studio is open, the Studios button in the title bar counts them and how many are hidden. It lists every lane Studio to show, hide or close, then your own Studios with the place each syncs, which it shows, hides or closes only when Hangar opened them. The tray lists the hidden lanes too. An agent that comes back after Hangar restarts gets its lane back while that lane's Studio is still open.
 
 Playtests in a hidden Studio never grab your cursor. Keep your cursor in Settings > Agents sets whether agents may ask for the same in a shown Studio.
 

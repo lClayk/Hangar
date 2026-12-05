@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::protocol::{self, ActionReply, ApprovalId, Call, Handler, Register, SessionId, WaitApproval};
+use crate::protocol::{self, ActionReply, ApprovalId, Call, Handler, ImportFolder, Register, SessionId, WaitApproval};
 use crate::{ControlError, bridge_control_path, control_path};
 
 /// The largest call body, enough for long Luau.
@@ -164,6 +164,9 @@ impl Route {
         if envelope.op == Register::OP {
             return protocol::run(envelope.args, |call| self.handler.register(call));
         }
+        if envelope.op == ImportFolder::OP {
+            return protocol::run(envelope.args, |call| self.handler.import(call));
+        }
         let session = envelope.session.ok_or_else(|| ControlError::bad("Pass session"))?;
         if envelope.op == WaitApproval::OP {
             return protocol::run(envelope.args, |call: WaitApproval| self.wait(session, call.approval));
@@ -264,6 +267,11 @@ mod tests {
             ControlServer::start_at(Arc::new(Fake::default()), Notifier::default(), path.clone(), WAIT).unwrap();
         let client = Client::new(path.clone());
         assert_eq!(client.call(None, &register()).unwrap().workspace, "MyGame");
+        // `import` needs no session; a host without it says so, and hangar-sync falls back.
+        match client.call(None, &ImportFolder { folder: "C:/MyGame/Lobby".into(), name: "Lobby".into() }) {
+            Err(ClientError::Refused(error)) => assert_eq!(error.status, 404),
+            other => panic!("{other:?}"),
+        }
 
         std::fs::write(&path, json!({"port": server.port, "token": "wrong"}).to_string()).unwrap();
         match client.call(None, &register()) {

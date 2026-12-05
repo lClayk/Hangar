@@ -27,7 +27,7 @@ pub use settings::{
     Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, NewStudios, Notify, Settings, Switcher,
     SyncTool, Theme, Unanswered, custom_background, data_dir,
 };
-pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, RojoPlugin, RojoPluginState, Snapshot};
+pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, PlaceStudio, RojoPlugin, RojoPluginState, Snapshot};
 pub use store::{SetAside, Store};
 
 use std::collections::BTreeMap;
@@ -85,16 +85,6 @@ impl Account {
         groups.sort_by_key(|g| g.to_lowercase());
         groups.dedup();
         groups
-    }
-
-    /// Removes workspace `index` and returns where `current` points now. The last workspace stays:
-    /// returns None and changes nothing.
-    pub fn remove_workspace(&mut self, index: usize, current: usize) -> Option<usize> {
-        if self.workspaces.len() < 2 || index >= self.workspaces.len() {
-            return None;
-        }
-        self.workspaces.remove(index);
-        Some(after_removal(index, current).unwrap_or(index.min(self.workspaces.len() - 1)))
     }
 }
 
@@ -1648,13 +1638,6 @@ mod tests {
         assert_eq!(after_removal(1, 0), Some(0));
         assert_eq!(after_removal(1, 1), None);
         assert_eq!(after_removal(1, 2), Some(1));
-
-        let workspaces = vec![game("A", 1, 2), game("B", 3, 4), game("C", 5, 6)];
-        let mut account = Account { keys: vec![], workspaces, next_id: 0 };
-        assert_eq!(account.remove_workspace(0, 2), Some(1), "the current workspace keeps pointing at C");
-        assert_eq!(account.remove_workspace(1, 1), Some(0), "removing the current one falls back to a neighbor");
-        assert_eq!(account.remove_workspace(0, 0), None, "the last workspace stays");
-        assert_eq!(account.workspaces[0].name, "B");
     }
 
     #[test]

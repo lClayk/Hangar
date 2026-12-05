@@ -59,6 +59,7 @@ icons![
     "play",
     "shield",
     "terminal",
+    "wrench",
     "minus",
     "x",
     "refresh",

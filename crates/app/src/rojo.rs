@@ -73,7 +73,7 @@ const ROKIT: &str = "https://raw.githubusercontent.com/rojo-rbx/rokit/main/scrip
 /// Runs `lines`, each in its folder, in a console that stays until a key is pressed. From a file, so
 /// no path has to survive cmd's quoting twice; `start` gives it a console of its own. On macOS the
 /// file is a shell script Terminal runs.
-fn console(lines: &[(Option<&Path>, &str)]) -> Result<(), String> {
+pub(crate) fn console(lines: &[(Option<&Path>, &str)]) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("Could not start the install: {e}");
     let data = hangar_core::data_dir().ok_or("No data folder found")?;
     std::fs::create_dir_all(&data).map_err(failed)?;

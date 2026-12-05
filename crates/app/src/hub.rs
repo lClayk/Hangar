@@ -16,16 +16,16 @@ use std::time::{Duration, Instant, SystemTime};
 use hangar_cloud::{ApiKey, ItemKind, Owner, Reach, key_owner, secrets};
 use hangar_control::{
     Action, ActionReply, ActionRequest, ApprovalId, AssetType, ClientInfo, CloudCall, ControlError, EndSession,
-    GetSkill, Handler, HostKind, ItemFields, Lane, LaneCall, ListPlaces, ListSkills, LuauContext, LuauResult, Notifier,
-    OpenPlace, Output, PlaceInfo, Playtest, PlaytestStatus, ReadOutput, Register, Registered, Render, Rendered,
-    RunLuau, SessionId, SetTask, SettingsChange, Side, Skill as SkillReply, SkillSummary, StudioCall, StudioReply,
-    SyncCall, SyncLog, SyncReply, TargetSync, TaskOutcome, VersionType,
+    GetSkill, Handler, HostKind, ImportFolder, ItemFields, Lane, LaneCall, ListPlaces, ListSkills, LuauContext,
+    LuauResult, Notifier, OpenPlace, Output, PlaceInfo, Playtest, PlaytestStatus, ReadOutput, Register, Registered,
+    Render, Rendered, RunLuau, SessionId, SetTask, SettingsChange, Side, Skill as SkillReply, SkillSummary, StudioCall,
+    StudioReply, SyncCall, SyncLog, SyncReply, TargetSync, TaskOutcome, VersionType,
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
-    EventKind, Finish, IdleClose, Keep, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds, RojoAction,
-    RojoDone, RojoPlugin, RojoPluginState, Settings, SkillScope, Snapshot, Store, Studio, SyncMode, SyncStatus,
-    Unanswered, Workspace, WorkspaceId, discover, pick_key, pick_key_for, skills,
+    EventKind, Finish, IdleClose, Keep, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds,
+    PlaceStudio, RojoAction, RojoDone, RojoPlugin, RojoPluginState, Settings, SkillScope, Snapshot, Store, Studio,
+    SyncMode, SyncStatus, Unanswered, Workspace, WorkspaceId, discover, pick_key, pick_key_for, skills,
 };
 use hangar_places::{Engine, Event as EngineEvent, StudioState, TargetId, install, lanes};
 use serde::{Deserialize, Serialize};
@@ -125,6 +125,15 @@ struct SessionLane {
     number: u8,
     folder: PathBuf,
     target: TargetId,
+}
+
+/// A resumed session's lane from before Hangar restarted, with its place's switches.
+struct Relane {
+    lane: SessionLane,
+    mode: SyncMode,
+    /// Two-way sync, and playtest sync with the setting applied.
+    flags: (bool, bool),
+    minutes: Option<u32>,
 }
 
 /// A cloud call waiting on the user.
@@ -341,14 +350,28 @@ impl Hub {
                 });
             }
         }
-        let open: Vec<OpenStudio> = self
-            .engine
-            .studios()
+        let open = self.engine.studios();
+        // The Studios that sync a place themselves, by the place target they sync.
+        let places: Vec<PlaceStudio> = open
+            .iter()
+            .filter_map(|open| {
+                let syncs = open.syncs.as_deref()?;
+                let (workspace, place) = state.account.workspaces.iter().find_map(|w| {
+                    let p = w.places.iter().find(|p| place_key(w.id, &p.name) == syncs)?;
+                    Some((w.id, p.name.clone()))
+                })?;
+                let id = TargetId::place(syncs);
+                let status = self.engine.status(&id)?;
+                let opened = self.engine.opened_by_hangar(&id);
+                Some(PlaceStudio { bridge: open.bridge, workspace, place, studio: studio(status.studio), opened })
+            })
+            .collect();
+        let open: Vec<OpenStudio> = open
             .into_iter()
             .map(|studio| OpenStudio { syncs: studio.syncs.as_deref().and_then(|t| target_label(state, t)), ..studio })
             .collect();
         let notice = self.notice.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        Snapshot::encode(&state.account, &studios, notice.as_deref(), &state.bridge, &open)
+        Snapshot::encode(&state.account, &studios, notice.as_deref(), &state.bridge, &open, &places)
     }
 
     /// The open lane Studios, once each (sessions in one working copy share one), as (game, place,
@@ -389,6 +412,37 @@ impl Hub {
                 (workspace, place, lane, label)
             })
             .collect()
+    }
+
+    /// Every game's places for the tray's Sync submenu, with whether each syncs and needs the user.
+    pub fn tray_places(&self) -> Vec<crate::tray::TrayPlace> {
+        let state = self.lock();
+        let games = state.account.workspaces.iter().filter(|w| !w.places.is_empty()).count();
+        let places = state.account.workspaces.iter().flat_map(|w| w.places.iter().map(move |p| (w, p)));
+        places
+            .map(|(w, p)| {
+                let sync = sync_status(self.engine.status(&TargetId::place(&place_key(w.id, &p.name))));
+                crate::tray::TrayPlace {
+                    workspace: w.id,
+                    place: p.name.clone(),
+                    label: if games > 1 { format!("{}: {}", w.name, p.name) } else { p.name.clone() },
+                    on: sync.state != hangar_core::SyncState::Off,
+                    problem: sync.state == hangar_core::SyncState::Error
+                        || !sync.errors.is_empty()
+                        || !sync.diverged.is_empty(),
+                }
+            })
+            .collect()
+    }
+
+    /// The command the tray's Sync entry for `place` runs: start its sync, or stop it while it runs.
+    pub fn toggle_sync(&self, workspace: WorkspaceId, place: &str) -> Option<Command> {
+        let state = self.lock();
+        let w = state.account.workspaces.iter().find(|w| w.id == workspace)?;
+        let index = w.places.iter().position(|p| p.name == place)?;
+        let id = TargetId::place(&place_key(workspace, place));
+        let on = sync_status(self.engine.status(&id)).state == hangar_core::SyncState::Off;
+        Some(Command::Sync { workspace, place: index, on })
     }
 
     /// Reads the bridge plugin and the tools its install needs again, such as when a window opens.
@@ -1039,12 +1093,16 @@ impl Hub {
     /// is the place's own Studio, which the window only opens (see `place_studio`).
     fn lane_studio(&self, workspace: WorkspaceId, place: &str, lane: u8, studio: Studio) {
         self.set_notice(None);
+        // A place's own Studio: Show opens or shows it; Hide and Close act on one Hangar opened.
         if lane == 0 {
-            if studio == Studio::Shown {
-                match self.place_studio(workspace, place) {
-                    Ok(()) => (self.changed)(),
-                    Err(error) => self.notice(error),
-                }
+            let result = match studio {
+                Studio::Shown => self.place_studio(workspace, place),
+                Studio::Hidden => self.place_target(workspace, place).and_then(|id| self.engine.set_hidden(&id, true)),
+                Studio::Closed => self.place_target(workspace, place).and_then(|id| self.engine.close_studio(&id)),
+            };
+            match result {
+                Ok(()) => (self.changed)(),
+                Err(error) => self.notice(error),
             }
             return;
         }
@@ -1072,6 +1130,40 @@ impl Hub {
 
     /// Removes the lanes no live session uses any more, off this thread: closes their Studios and
     /// stops their servers. Their files stay, and a place's own Studio (lane 0) stays open.
+    /// Gives a session that resumed after Hangar restarted its lane back while the lane's Studio,
+    /// which the engine tracks across restarts, is still open, and starts the lane's sync again.
+    /// Without that Studio the lane stays closed: the agent opens one as usual.
+    fn resume_lane(&self, session: SessionId, relane: Relane) {
+        let Relane { lane, mode, flags: (two_way, playtest_sync), minutes } = relane;
+        let target = lane.target.clone();
+        let name = target.lane.clone().unwrap_or_default();
+        if self.engine.add_lane(&target.place, &name, &lane.folder, mode).is_err() {
+            return;
+        }
+        if !self.engine.status(&target).is_some_and(|s| s.studio != StudioState::Closed) {
+            self.close_lanes(vec![target]);
+            return;
+        }
+        if !two_way {
+            let _ = self.engine.set_writeback(&target, false);
+        }
+        let _ = self.engine.set_playtest_sync(&target, playtest_sync);
+        let _ = self.engine.set_idle_close(&target, minutes);
+        let label = format!("{} lane {}", lane.place, lane.number);
+        if let Some(s) = self.lock().sessions.get_mut(&session) {
+            s.lane.get_or_insert(lane);
+        }
+        // Serving can wait 30 s on a tool's server; registering answers before that.
+        let hub = self.me.upgrade();
+        std::thread::spawn(move || {
+            let Some(hub) = hub else { return };
+            if let Err(error) = hub.engine.serve(&target) {
+                hub.notice(format!("{label}: {error}"));
+            }
+            (hub.changed)();
+        });
+    }
+
     fn close_lanes(&self, lanes: Vec<TargetId>) {
         let unused: Vec<TargetId> = {
             let state = self.lock();
@@ -1444,7 +1536,7 @@ impl Handler for Hub {
         if game_for(&self.lock().account, &call.cwd).is_none() {
             self.adopt(&call.cwd);
         }
-        let (session, registered) = {
+        let (session, registered, relane) = {
             let mut state = self.lock();
             let Some((index, copy)) = game_for(&state.account, &call.cwd) else {
                 return Err(ControlError::new(unlinked(&call.cwd), 404));
@@ -1475,6 +1567,7 @@ impl Handler for Hub {
                 _ => SessionId(state.account.next_id()),
             };
             state.ended.remove(&session);
+            let (playtest_sync, minutes) = (state.settings.playtest_sync, idle_minutes(state.settings.idle_close));
             let w = &mut state.account.workspaces[index];
             w.reload_skills();
             let mut registered = Registered {
@@ -1503,6 +1596,16 @@ impl Handler for Hub {
                 }
             };
             let agent = *agents.last().expect("a session has an entry");
+            // The lane a resumed session had before Hangar restarted, which `resume_lane` gives back;
+            // a new entry has none.
+            let relane = w.agents.iter().find(|a| a.id == agent).filter(|a| a.lane > 0).and_then(|entry| {
+                let place = w.places.iter().find(|p| p.name == entry.place)?;
+                let folder = lane_folder(w.folder.as_deref()?, &place.folder, &copy)?;
+                let target = TargetId::lane(&place_key(w.id, &place.name), &lane_key(&copy));
+                let lane = SessionLane { place: place.name.clone(), number: entry.lane, folder, target };
+                let flags = (place.two_way, place.playtest_sync && playtest_sync);
+                Some(Relane { lane, mode: place.mode.clone(), flags, minutes })
+            });
             let (workspace, default_env) = (w.id, w.default_env());
             self.save(&state);
             self.save_agent(&state, workspace, agent);
@@ -1520,13 +1623,30 @@ impl Handler for Hub {
             };
             registered.places = self.place_infos(&state, &session_state);
             state.sessions.insert(session, session_state);
-            (session, registered)
+            (session, registered, relane)
         };
+        if let Some(relane) = relane {
+            self.resume_lane(session, relane);
+        }
         (self.changed)();
         if call.pid != 0 {
             self.watch(session, call.pid);
         }
         Ok(registered)
+    }
+
+    fn import(&self, call: ImportFolder) -> Result<SyncReply, ControlError> {
+        if !call.folder.is_absolute() {
+            return Err(ControlError::bad("folder must be an absolute path."));
+        }
+        let studio = self.engine.studios().into_iter().next();
+        let studio = studio.ok_or_else(|| ControlError::bad("No Studio is connected. Connect one first."))?;
+        let imported = self.engine.import(studio.bridge, &call.folder, &call.name).map_err(ControlError::bad)?;
+        Ok(SyncReply::Imported {
+            imported: call.folder,
+            files: imported.files.len(),
+            skipped: imported.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect(),
+        })
     }
 
     fn approval(&self, session: SessionId, approval: ApprovalId) -> Result<ActionReply, ControlError> {
@@ -1774,8 +1894,11 @@ impl Handler for Hub {
                     2..=8 => hangar_places::Playtest::Multiplayer(players),
                     _ => return Err(ControlError::bad("players takes 1 to 8.")),
                 };
-                let loaded = self.engine.status(&target).and_then(|s| s.bridge);
-                if players > 1 && loaded.is_some_and(|version| version < MULTIPLAYER_BRIDGE) {
+                // Only a connected Studio's bridge; one that never said its version predates
+                // multiplayer too.
+                let status = self.engine.status(&target);
+                let connected = status.filter(|s| matches!(s.studio, StudioState::Shown | StudioState::Hidden));
+                if players > 1 && connected.is_some_and(|s| s.bridge.unwrap_or(0) < MULTIPLAYER_BRIDGE) {
                     return Err(ControlError::bad(
                         "This Studio runs an older Hangar bridge without multiplayer playtests. Update it in \
                          Settings > Agents, then close the lane and open it again.",
@@ -1821,16 +1944,15 @@ impl Handler for Hub {
     }
 
     fn open_place(&self, session: SessionId, call: OpenPlace) -> Result<String, ControlError> {
-        let found = {
+        let (workspace, found) = {
             let state = self.lock();
             let s = Self::session(&state, session)?;
             let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
             let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
-            to_open(w, &call).map_err(ControlError::bad)?
+            (w.id, to_open(w, &call).map_err(ControlError::bad)?)
         };
         let (place_id, universe, version) = match found {
             ToOpen::Own { name, published } => {
-                let workspace = self.lock().sessions[&session].workspace;
                 self.place_studio(workspace, &name).map_err(ControlError::bad)?;
                 (self.changed)();
                 let id = TargetId::place(&place_key(workspace, &name));

@@ -1212,6 +1212,12 @@ impl Engine {
         studio_process::memory(self.studio(id).ok()?.1?)
     }
 
+    /// Whether Hangar opened the target's open Studio, so it may hide and close it. A Studio the
+    /// user opened is theirs: hidden, it would be lost once Hangar quits.
+    pub fn opened_by_hangar(&self, id: &TargetId) -> bool {
+        self.studio(id).ok().and_then(|(_, pid)| pid).is_some_and(|pid| self.opened_by_us(id, pid))
+    }
+
     /// Hide or show the target's Studio, with the playtest windows it started.
     pub fn set_hidden(&self, id: &TargetId, hidden: bool) -> Result<(), String> {
         let (_, pid) = self.studio(id)?;

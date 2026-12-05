@@ -1,12 +1,13 @@
 //! Studios: every open Studio, across every game, behind the Studios button in the title bar
 //! (shown while one is open). Lane Studios come first, shown or hidden, with the memory each uses,
-//! read once when the list opens, never polled; then the user's own Studios. Closing always asks
-//! first: unsaved work in that Studio is lost.
+//! read once when the list opens, never polled; then the user's own Studios, which Hangar shows,
+//! hides and closes only when it opened them for a place. Closing always asks first: unsaved work
+//! in that Studio is lost.
 
 use std::collections::HashMap;
 
 use gpui_kit::*;
-use hangar_core::{Command, LaneStudio, OpenStudio, Studio, WorkspaceId};
+use hangar_core::{Command, LaneStudio, OpenStudio, PlaceStudio, Studio, WorkspaceId};
 
 use crate::forms::{Confirm, Overlay, sheet_header};
 use crate::ipc::ToHost;
@@ -16,8 +17,8 @@ use crate::tips::Tipped;
 use crate::ui::*;
 use crate::view::{Hangar, eid};
 
-/// One lane Studio, by game, place (its index in the game's places) and lane number; `Copy`, so a
-/// confirm can carry it.
+/// One lane Studio, by game, place (its index in the game's places) and lane number, 0 for the
+/// place's own Studio; `Copy`, so a confirm can carry it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LaneRef {
     pub workspace: WorkspaceId,
@@ -73,9 +74,18 @@ impl Hangar {
     }
 
     fn lane_ref(&self, studio: &LaneStudio) -> Option<LaneRef> {
-        let game = self.account.workspaces.iter().find(|w| w.id == studio.workspace)?;
-        let place = game.places.iter().position(|p| p.name == studio.place)?;
-        Some(LaneRef { workspace: studio.workspace, place, lane: studio.lane })
+        self.place_ref(studio.workspace, &studio.place, studio.lane)
+    }
+
+    fn place_ref(&self, workspace: WorkspaceId, place: &str, lane: u8) -> Option<LaneRef> {
+        let game = self.account.workspaces.iter().find(|w| w.id == workspace)?;
+        let place = game.places.iter().position(|p| p.name == place)?;
+        Some(LaneRef { workspace, place, lane })
+    }
+
+    /// What Hangar knows of an own Studio that syncs a place itself.
+    fn place_studio(&self, studio: &OpenStudio) -> Option<&PlaceStudio> {
+        self.place_studios.iter().find(|p| p.bridge == studio.bridge)
     }
 
     /// Shows, hides or closes a lane Studio of any game.
@@ -98,8 +108,10 @@ impl Hangar {
 /// The title bar's Studios button: how many Studios are open, and how many of them are hidden,
 /// opening their list. None while none is open.
 pub fn eye(view: &Hangar, cx: &mut Context<Hangar>) -> Option<Stateful<Div>> {
-    let count = view.lane_studios().len() + view.own_studios().len();
-    let hidden = view.hidden_studios().len();
+    let own = view.own_studios();
+    let own_hidden = own.iter().filter(|s| view.place_studio(s).is_some_and(|p| p.studio == Studio::Hidden)).count();
+    let count = view.lane_studios().len() + own.len();
+    let hidden = view.hidden_studios().len() + own_hidden;
     (count > 0).then(|| {
         let mut label = if count == 1 { "1 Studio open".to_string() } else { format!("{count} Studios open") };
         if hidden > 0 {
@@ -129,8 +141,8 @@ pub fn eye(view: &Hangar, cx: &mut Context<Hangar>) -> Option<Stateful<Div>> {
 }
 
 /// The Studio list: per lane Studio its game, place and lane, the agents in it and its memory, with
-/// Show or Hide and Close; then the user's own Studios with what each syncs; Show all and Close all
-/// for the hidden ones at the end.
+/// Show or Hide and Close; then the user's own Studios with what each syncs, and Show or Hide and
+/// Close where Hangar opened them; Show all and Close all for the hidden lanes at the end.
 pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let lanes = view.lane_studios();
     let hidden = view.hidden_studios().len();
@@ -172,17 +184,34 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         )
     });
     let mut rows: Vec<Div> = rows.collect();
-    rows.extend(view.own_studios().into_iter().map(|studio| {
+    rows.extend(view.own_studios().into_iter().enumerate().map(|(index, studio)| {
         let syncs = studio.syncs.as_ref().map_or("Not synced".to_string(), |syncs| format!("Syncs {syncs}"));
+        let place = view.place_studio(studio);
+        let lane = place.and_then(|p| view.place_ref(p.workspace, &p.place, 0));
+        let hidden = place.is_some_and(|p| p.studio == Studio::Hidden);
+        let opened = place.is_some_and(|p| p.opened);
+        // A hidden one always shows again; only one Hangar opened hides or closes.
+        let toggle = lane.filter(|_| hidden || opened).map(|lane| {
+            let (label, to) = if hidden { ("Show", Studio::Shown) } else { ("Hide", Studio::Hidden) };
+            button_sm(eid("own-show", index), label, Tone::Secondary)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_lane_studio(lane, to, cx)))
+        });
+        let close = lane.filter(|_| opened).map(|lane| {
+            button_sm(eid("own-close", index), "Close", Tone::Secondary).on_click(
+                cx.listener(move |this, _, window, cx| this.confirm(Confirm::CloseStudio(Some(lane)), window, cx)),
+            )
+        });
         div()
             .flex()
             .items_center()
             .gap(px(10.))
             .h(px(40.))
             .px(px(20.))
-            .child(icon("monitor", 14., c().muted))
+            .child(icon(if hidden { "eye-off" } else { "monitor" }, 14., c().muted))
             .child(div().flex_shrink_0().text_color(rgb(c().text)).child(studio.name.clone()))
             .child(meta(syncs).flex_1().min_w_0().truncate())
+            .children(toggle)
+            .children(close)
     }));
     let body = match rows.is_empty() {
         true => div().px(px(20.)).py(px(16.)).child(meta("No Studio is open.")),
