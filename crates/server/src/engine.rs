@@ -15,6 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use hangar_control::{Render, Rendered, RunLuau};
+pub use hangar_core::discover::project_file;
 pub use hangar_core::{Divergence, DivergenceKind, Keep, StudioWrite};
 use hangar_core::{OpenStudio, Selected, StudioSync, SyncState, SyncStatus};
 use hangar_sync::{Change, FileAction, FileError, Format, ImportRoot, Patch, Tree, Watcher, WriteBack};
@@ -724,35 +725,6 @@ pub fn short_hash(text: &str) -> String {
 /// `name` with only letters, digits and dashes, at most 40 characters.
 pub fn file_stem(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect()
-}
-
-/// The Rojo project file in `folder`: default.project.json, else the first *.project.json. Errors
-/// say what is missing in plain words.
-pub fn project_file(folder: &Path) -> Result<String, String> {
-    let entries = std::fs::read_dir(folder).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            // Name the part that is missing, from the deepest folder that exists.
-            let existing = folder.ancestors().skip(1).find(|a| a.is_dir());
-            match existing {
-                Some(base) => format!("the folder {} does not exist in {}", relative_to(base, folder), base.display()),
-                None => format!("the folder {} does not exist", folder.display()),
-            }
-        }
-        _ => format!("could not open the folder {}: {e}", folder.display()),
-    })?;
-    let mut files: Vec<String> = entries
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".project.json"))
-        .collect();
-    files.sort();
-    match files.iter().any(|name| name == "default.project.json") {
-        true => Ok("default.project.json".into()),
-        false => files
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("{} has no Rojo project file (default.project.json)", folder.display())),
-    }
 }
 
 /// The place file (rbxl) the Rojo project in `folder` builds, in process and with no token or
