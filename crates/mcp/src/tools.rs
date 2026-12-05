@@ -61,10 +61,11 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "task",
                 "description": "Optional: names your work in Hangar. title names or renames the current task, or \
-                    starts the next once one is finished. outcome finishes it.",
+                    starts the next once one is finished; goal says what done looks like, and the user sees it \
+                    under the title. outcome finishes it.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "title": {"type": "string", "description": "A few words"},
-                    "goal": {"type": "string", "description": "What done looks like"},
+                    "goal": {"type": "string", "description": "What done looks like, in a sentence"},
                     "outcome": {"type": "string", "enum": ["done", "failed"]},
                     "summary": {"type": "string", "description": "With outcome: what you did, or why it failed"}}},
             }),
@@ -286,7 +287,7 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "check",
                 "description": "Type check the project with luau-lsp, its sourcemap and Roblox's API types. Returns \
-                    file:line:column kind: message.",
+                    file:line:column kind: message. Listed only while luau-lsp runs in the project folder.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "files": {"type": "array", "items": {"type": "string"},
                         "description": "Relative to the project folder; omit for all"}}},

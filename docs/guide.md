@@ -107,7 +107,7 @@ Hangar MCP gives agents Studio itself:
 | `playtest` | Solo or 2 to 8 clients; run code and get its result and Output. |
 | `studio_output` | New Output lines since the last read. |
 | `render` | An image of a part, model, GUI or the camera. |
-| `check` | Type check with luau-lsp. |
+| `check` | Type check with luau-lsp. Listed only when luau-lsp runs in the agent's folder: installed on PATH, or named in the project's `rokit.toml`. |
 
 A change to a synced instance is written to its file. Every tool waits until Studio has the agent's latest edits.
 

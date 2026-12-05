@@ -98,7 +98,8 @@ them what you do here.
 - When you start something, you may name it with task title; at the end, task outcome with a summary.
 - lane open gives you a Studio for a place, where the Studio tools work: in the game folder itself, the place's own \
 Studio while the user has it open; otherwise your lane, the place's folder in your working copy synced into a Studio \
-of its own. sync status shows what synced and which files failed to load; check type checks them. \
+of its own. sync status shows what synced and which files failed to load; check, listed when luau-lsp is installed, \
+type checks them. \
 A lane's Studio opens a local copy of the place, so DataStores and other services that need a published place fail \
 in its playtests.
 - places open opens a place in a Studio the user sees, when they ask to see it.
