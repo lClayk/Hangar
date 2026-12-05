@@ -9,6 +9,7 @@
 #![recursion_limit = "256"]
 
 mod check;
+mod docs;
 mod rpc;
 mod session;
 mod studio;

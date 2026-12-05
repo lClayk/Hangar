@@ -16,6 +16,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::check;
+use crate::docs;
 use crate::session::Session;
 use crate::studio;
 
@@ -301,6 +302,21 @@ fn all() -> Vec<(Offered, Value)> {
             }),
         ),
         (
+            Offered::All,
+            json!({
+                "name": "docs",
+                "description": "Roblox's engine reference, as Roblox publishes it: a class, datatype, enum, library \
+                    or global (Part, Vector3, Enum.Material, math), one member (Part.Anchored, \
+                    BasePart:ApplyImpulse, Vector3.Lerp, Enum.Material.Neon, print), or a section of a page. Names \
+                    match in any case; an inherited member is read from the class that has it. Long pages are cut, \
+                    with their sections listed.",
+                "inputSchema": {"type": "object", "required": ["name"], "additionalProperties": false, "properties": {
+                    "name": {"type": "string"},
+                    "section": {"type": "string", "description": "A page's section: Description, Properties, \
+                        Methods, Events, Code Samples, Items..."}}},
+            }),
+        ),
+        (
             Offered::App,
             json!({
                 "name": "cloud",
@@ -490,6 +506,13 @@ struct PlaytestRun {
 }
 
 #[derive(Deserialize)]
+struct DocsArgs {
+    name: String,
+    #[serde(default)]
+    section: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct CheckArgs {
     #[serde(default)]
     files: Vec<PathBuf>,
@@ -608,6 +631,11 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             }
         }
         "check" => check(session, parse::<CheckArgs>(args)?.files),
+        "docs" => {
+            let DocsArgs { name, section } = parse(args)?;
+            let data = hangar_core::data_dir().ok_or("No data folder found; set HANGAR_DATA_DIR")?;
+            docs::lookup(&data, &name, section.as_deref())
+        }
         "cloud" => match session.call(&parse::<ActionRequest>(&with_params(args))?)? {
             // Wait right away, so most approvals settle within this one call.
             ActionReply::Pending { approval } => settled(session.call(&WaitApproval { approval })?),

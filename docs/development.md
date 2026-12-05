@@ -43,6 +43,7 @@ cargo test --workspace
 | `journal/` | Files two-way sync overwrote or deleted, newest 200 batches per place or lane. |
 | `renders/` | The newest 20 renders. |
 | `luau-lsp/` | Roblox type definitions (refreshed weekly) and sourcemaps. |
+| `docs/` | Roblox engine reference pages agents looked up (refreshed weekly). |
 | `bridge.json` | The installed Studio plugin's version. |
 | `control.json` | The running app's control API (port, token, bridge port). |
 | `logs/hangar.log` | Starts, exits, panics and crashes; `hangar.live` marks a running host. |
