@@ -491,7 +491,8 @@ pub struct Place {
     #[serde(default = "yes")]
     pub two_way: bool,
     /// Files never reach the Studio of its live place (see `Workspace::protects`); Studio's edits
-    /// still come back. On by default.
+    /// still come back. Off for a new place unless Settings > Places turns it on; places saved
+    /// before the switch existed stay protected.
     #[serde(default = "yes")]
     pub protected: bool,
     /// File edits also reach the server of a playtest running in its Studio, and its lanes'.
@@ -511,7 +512,7 @@ impl Place {
             folder,
             mode,
             two_way: true,
-            protected: true,
+            protected: false,
             playtest_sync: false,
             sync: SyncStatus::default(),
         }
@@ -1371,6 +1372,9 @@ mod tests {
         assert!(!game.protects(&arena), "the user turned it off");
         arena.set_flag(PlaceFlag::Protected, true);
         assert!(game.protects(&arena));
+        let new =
+            Place::new("Shop".into(), PlaceIds { live: Some(12), test: None }, "C:/MyGame".into(), SyncMode::Hangar);
+        assert!(!new.protected, "a new place starts unprotected, as Settings > Places does");
     }
 
     fn game(name: &str, live: u64, test: u64) -> Workspace {
