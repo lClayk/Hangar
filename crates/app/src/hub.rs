@@ -1992,6 +1992,62 @@ impl Hub {
         let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
         Ok(w.folder.as_deref().map(skills::load_game).unwrap_or_default())
     }
+
+    /// For a DataStore write or delete waiting on the user: reads the entry off this thread, with
+    /// the key the call would use when it can read entries, and shows it in the approval beside the
+    /// new value. Without that key, or when the read fails, the approval says it is unavailable.
+    fn show_current(&self, workspace: WorkspaceId, agent: AgentId, event: usize, env: Env, call: &CloudCall) {
+        if !matches!(call, CloudCall::WriteDatastore { .. } | CloudCall::DeleteEntry { .. }) {
+            return;
+        }
+        let Some(hub) = self.me.upgrade() else { return };
+        let call = call.clone();
+        std::thread::spawn(move || {
+            let current = hub.read_current(workspace, env, &call);
+            let mut state = hub.lock();
+            let Some((w, a)) = find(&state.account, workspace, agent) else { return };
+            let events = &mut state.account.workspaces[w].agents[a].events;
+            let Some(Event { kind: EventKind::Approval(approval), .. }) = events.get_mut(event) else { return };
+            if approval.state != ApprovalState::Pending {
+                return;
+            }
+            approval.detail = detail(&call, &current);
+            hub.save_agent(&state, workspace, agent);
+            drop(state);
+            (hub.changed)();
+        });
+    }
+
+    /// The entry a DataStore write or delete names, as it is now (see `show_current`). Blocks.
+    fn read_current(&self, workspace: WorkspaceId, env: Env, call: &CloudCall) -> Current {
+        let (datastore, entry, scope) = match call {
+            CloudCall::WriteDatastore { datastore, entry, scope, .. } => (datastore, entry, scope),
+            CloudCall::DeleteEntry { datastore, entry, scope } => (datastore, entry, scope),
+            _ => return Current::NotRead,
+        };
+        let found = {
+            let state = self.lock();
+            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
+            w.and_then(|w| {
+                let universe = w.experience(env)?.universe_id;
+                let key = pick_key_for(&state.account.keys, universe, call.action(), call.scopes(), SystemTime::now())?;
+                let reads = key.has(&[("universe-datastores.objects", "read")], universe) == Some(true);
+                reads.then(|| (key.id.clone(), universe))
+            })
+        };
+        let Some((key, universe)) = found else { return Current::Unavailable };
+        let Ok(Some(secret)) = secrets::load(&key) else { return Current::Unavailable };
+        let store = hangar_cloud::Store::new(universe, datastore);
+        let store = match scope {
+            Some(scope) => store.scope(scope),
+            None => store,
+        };
+        match self.cloud.get_entry(&secret, &store, entry) {
+            Ok(found) => Current::Value(found.value),
+            Err(hangar_cloud::Error::NotFound(_)) => Current::Missing,
+            Err(_) => Current::Unavailable,
+        }
+    }
 }
 
 impl Handler for Hub {
@@ -2376,62 +2432,6 @@ impl Handler for Hub {
         drop(state);
         (self.changed)();
         Ok(reply)
-    }
-
-    /// For a DataStore write or delete waiting on the user: reads the entry off this thread, with
-    /// the key the call would use when it can read entries, and shows it in the approval beside the
-    /// new value. Without that key, or when the read fails, the approval says it is unavailable.
-    fn show_current(&self, workspace: WorkspaceId, agent: AgentId, event: usize, env: Env, call: &CloudCall) {
-        if !matches!(call, CloudCall::WriteDatastore { .. } | CloudCall::DeleteEntry { .. }) {
-            return;
-        }
-        let Some(hub) = self.me.upgrade() else { return };
-        let call = call.clone();
-        std::thread::spawn(move || {
-            let current = hub.read_current(workspace, env, &call);
-            let mut state = hub.lock();
-            let Some((w, a)) = find(&state.account, workspace, agent) else { return };
-            let events = &mut state.account.workspaces[w].agents[a].events;
-            let Some(Event { kind: EventKind::Approval(approval), .. }) = events.get_mut(event) else { return };
-            if approval.state != ApprovalState::Pending {
-                return;
-            }
-            approval.detail = detail(&call, &current);
-            hub.save_agent(&state, workspace, agent);
-            drop(state);
-            (hub.changed)();
-        });
-    }
-
-    /// The entry a DataStore write or delete names, as it is now (see `show_current`). Blocks.
-    fn read_current(&self, workspace: WorkspaceId, env: Env, call: &CloudCall) -> Current {
-        let (datastore, entry, scope) = match call {
-            CloudCall::WriteDatastore { datastore, entry, scope, .. } => (datastore, entry, scope),
-            CloudCall::DeleteEntry { datastore, entry, scope } => (datastore, entry, scope),
-            _ => return Current::NotRead,
-        };
-        let found = {
-            let state = self.lock();
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            w.and_then(|w| {
-                let universe = w.experience(env)?.universe_id;
-                let key = pick_key_for(&state.account.keys, universe, call.action(), call.scopes(), SystemTime::now())?;
-                let reads = key.has(&[("universe-datastores.objects", "read")], universe) == Some(true);
-                reads.then(|| (key.id.clone(), universe))
-            })
-        };
-        let Some((key, universe)) = found else { return Current::Unavailable };
-        let Ok(Some(secret)) = secrets::load(&key) else { return Current::Unavailable };
-        let store = hangar_cloud::Store::new(universe, datastore);
-        let store = match scope {
-            Some(scope) => store.scope(scope),
-            None => store,
-        };
-        match self.cloud.get_entry(&secret, &store, entry) {
-            Ok(found) => Current::Value(found.value),
-            Err(hangar_cloud::Error::NotFound(_)) => Current::Missing,
-            Err(_) => Current::Unavailable,
-        }
     }
 
     fn run_luau(&self, session: SessionId, call: RunLuau) -> Result<LuauResult, ControlError> {
