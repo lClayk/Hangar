@@ -351,7 +351,8 @@ fn import(args: Args) -> Result<(), String> {
             Err(error) => return Err(error.to_string()),
         }
     }
-    let server = Server::new(data_dir()?, Cli { target: None, name: name.clone() });
+    let cli = Cli { target: None, name: name.clone(), place_ids: None, refused: Mutex::default() };
+    let server = Server::new(data_dir()?, cli);
     server.listen(port).map_err(|e| in_use(port, e))?;
     println!("Waiting for Studio: click Hangar in its toolbar, then Connect on port {port}.");
     server.wait_until(Duration::from_secs(24 * 3600), || !server.studios().is_empty());
