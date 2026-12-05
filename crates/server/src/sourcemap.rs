@@ -19,8 +19,8 @@ struct Kept {
 
 impl Sourcemap {
     /// Write the sourcemap of the project file `project`, and again after each change to its files.
-    /// Blocks while the project loads.
-    pub fn keep(project: &Path) -> Result<Sourcemap, String> {
+    /// Blocks while the project loads. `log` gets the watcher's rescan lines, for the place's log.
+    pub fn keep(project: &Path, log: impl Fn(String) + Send + Sync + 'static) -> Result<Sourcemap, String> {
         let tree = Tree::open(project)?;
         let roots = tree.watched_roots();
         let kept = Arc::new(Kept {
@@ -40,6 +40,7 @@ impl Sourcemap {
                 let _ = kept.write(&tree);
             }
         })?;
+        watcher.log_to(log);
         let _ = kept.watcher.set(watcher);
         kept.write(&kept.tree.lock().unwrap_or_else(PoisonError::into_inner))?;
         Ok(Sourcemap { _kept: kept })
@@ -73,7 +74,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("src")).unwrap();
         std::fs::write(&project, r#"{"name": "MyGame", "tree": {"$path": "src"}}"#).unwrap();
         let map = || std::fs::read_to_string(dir.path().join("sourcemap.json")).unwrap();
-        let _kept = Sourcemap::keep(&project).unwrap();
+        let _kept = Sourcemap::keep(&project, |_| {}).unwrap();
         assert!(map().contains("MyGame") && !map().contains("Door"));
         std::fs::write(dir.path().join("src/Door.luau"), "return 1").unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);

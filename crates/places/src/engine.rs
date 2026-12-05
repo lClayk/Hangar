@@ -920,7 +920,13 @@ impl Engine {
     /// while, so on a thread of its own.
     fn keep_sourcemap(self: &Arc<Self>, id: &TargetId, server: u64, project: PathBuf) {
         let (engine, id) = (Arc::clone(self), id.clone());
-        std::thread::spawn(move || match Sourcemap::keep(&project) {
+        let (server, target) = (Arc::downgrade(&self.server), id.clone());
+        let log = move |line: String| {
+            if let Some(server) = server.upgrade() {
+                server.log(&target, &line);
+            }
+        };
+        std::thread::spawn(move || match Sourcemap::keep(&project, log) {
             Ok(sourcemap) => {
                 let mut state = engine.lock();
                 let target = state.targets.get_mut(&id);

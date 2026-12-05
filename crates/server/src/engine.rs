@@ -1021,7 +1021,16 @@ impl Server {
             }
         });
         match watcher {
-            Ok(watcher) => drop(sync.watcher.set(watcher)),
+            Ok(watcher) => {
+                // A rescan shows in the target's log.
+                let (server, target) = (Arc::downgrade(self), id.clone());
+                watcher.log_to(move |line| {
+                    if let Some(server) = server.upgrade() {
+                        server.log(&target, &line);
+                    }
+                });
+                drop(sync.watcher.set(watcher));
+            }
             Err(error) => {
                 if let Some(target) = self.lock().targets.get_mut(id) {
                     target.hangar = None;
