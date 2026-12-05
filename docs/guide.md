@@ -60,6 +60,8 @@ A place is a Rojo project folder, used as it is. Each place picks a sync tool:
 - **Protected**: keeps files out of the live place's Studio. Off by default.
 - **Playtest sync**: sends file edits into a running playtest. Running scripts keep their old code until restart. Turn it on first in Settings > Places > Advanced.
 
+A place that syncs when Hangar quits or updates syncs again when it next starts; one you stopped stays off. Its journal and Rojo's Backups stay in its menu while it does not sync.
+
 Defaults for new places are in Settings > Places. Click a place's sync status for diagnostics: each Studio's revision, file errors and the sync log. In Team Create, one Studio syncs and the others show who.
 
 ## Lanes
@@ -69,7 +71,7 @@ Defaults for new places are in Settings > Places. Click a place's sync status fo
 
 Lanes show under their place on the Places page, with their changed files. While any Studio is open, the Studios button in the title bar counts them and how many are hidden. It lists every lane Studio to show, hide or close, then your own Studios with the place each syncs. The tray lists the hidden ones too.
 
-Playtests in a hidden Studio never grab your cursor. Keep your cursor in Settings > Agents sets whether agents may ask for the same in a shown Studio.
+Playtests in a hidden Studio never grab your cursor. Keep your cursor in Settings > Agents sets whether agents may ask for the same in a shown Studio. On Windows, hidden Studios are muted until shown; Mute hidden Studios in Settings > Agents turns that off.
 
 ## Keys and rules
 

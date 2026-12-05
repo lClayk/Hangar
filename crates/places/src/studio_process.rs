@@ -582,12 +582,22 @@ mod platform {
 /// answer is the process it started, when it is known.
 pub fn open(target: &str, hidden: bool) -> io::Result<Option<u32>> {
     let pid = platform::launch(target, hidden)?;
+    if let Some(pid) = pid {
+        follow(pid, hidden);
+    }
+    Ok(pid)
+}
+
+/// A Studio process standing for one `open` started, such as the real Studio its launcher started:
+/// opened `hidden`, its splash and startup dialogs are hidden too (and it is muted, on Windows).
+pub fn follow(pid: u32, hidden: bool) {
     #[cfg(windows)]
-    if let Some(pid) = pid.filter(|_| hidden) {
+    if hidden {
         platform::hide_while_starting(pid, std::time::Instant::now() + STARTUP);
         platform::watch(pid);
     }
-    Ok(pid)
+    #[cfg(not(windows))]
+    let _ = (pid, hidden);
 }
 
 #[cfg(windows)]

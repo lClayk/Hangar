@@ -8,7 +8,7 @@
 //! non-blocking reads (`status`, `output`) under the hub lock. Anything that can emit an event or
 //! block (adding targets, serving, Studio) runs with the hub lock released.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -62,7 +62,12 @@ pub struct Hub {
     /// Held while a project an agent started in is added as a game, so two agents starting there
     /// at once add it once.
     adopting: Mutex<()>,
+    /// The window's place commands waiting their turn, by place (see `in_order`).
+    queued: Mutex<HashMap<String, VecDeque<PlaceJob>>>,
 }
+
+/// A window command for a place, run off the window's thread (see `Hub::in_order`).
+type PlaceJob = Box<dyn FnOnce(&Hub) + Send>;
 
 struct State {
     account: Account,
@@ -196,6 +201,7 @@ impl Hub {
                 }
             });
             engine.set_keep_cursor(settings.keep_cursor);
+            engine.set_mute_hidden(!settings.hidden_sound);
             let state = State {
                 account,
                 settings,
@@ -217,6 +223,7 @@ impl Hub {
                 changed: Box::new(changed),
                 me: me.clone(),
                 adopting: Mutex::new(()),
+                queued: Mutex::default(),
             }
         })
     }
@@ -651,26 +658,31 @@ impl Hub {
             Command::Settings(settings) => return self.set_settings(settings.clone()),
             Command::AddPlace { mode, .. } => track(Usage::PlaceAdded { sync: mode.into() }),
             Command::Sync { workspace, place, on } => {
-                let (hub, workspace, place, on) = (self.me.upgrade(), *workspace, *place, *on);
-                std::thread::spawn(move || hub.map(|hub| hub.sync(workspace, place, on)));
+                let (workspace, on) = (*workspace, *on);
+                if let Some(name) = self.place_name(workspace, *place) {
+                    self.in_order(place_key(workspace, &name), move |hub| hub.sync(workspace, &name, on));
+                }
                 return;
             }
             Command::Studio { workspace, place, lane, studio } => {
-                let (hub, workspace, place, lane, studio) =
-                    (self.me.upgrade(), *workspace, place.clone(), *lane, *studio);
-                std::thread::spawn(move || hub.map(|hub| hub.lane_studio(workspace, &place, lane, studio)));
+                let (workspace, place, lane, studio) = (*workspace, place.clone(), *lane, *studio);
+                self.in_order(place_key(workspace, &place), move |hub| {
+                    hub.lane_studio(workspace, &place, lane, studio)
+                });
                 return;
             }
             Command::Resolve { workspace, place, lane, keys, keep } => {
-                let (hub, workspace, place, lane, keys, keep) =
-                    (self.me.upgrade(), *workspace, place.clone(), *lane, keys.clone(), *keep);
-                std::thread::spawn(move || hub.map(|hub| hub.resolve(workspace, &place, lane, &keys, keep)));
+                let (workspace, place, lane, keys, keep) = (*workspace, place.clone(), *lane, keys.clone(), *keep);
+                self.in_order(place_key(workspace, &place), move |hub| {
+                    hub.resolve(workspace, &place, lane, &keys, keep)
+                });
                 return;
             }
             Command::ImportPlace { workspace, studio, name, folder } => {
-                let (hub, workspace, studio, name, folder) =
-                    (self.me.upgrade(), *workspace, *studio, name.clone(), folder.clone());
-                std::thread::spawn(move || hub.map(|hub| hub.import_place(workspace, studio, &name, &folder)));
+                let (workspace, studio, name, folder) = (*workspace, *studio, name.clone(), folder.clone());
+                self.in_order(place_key(workspace, &name), move |hub| {
+                    hub.import_place(workspace, studio, &name, &folder)
+                });
                 return;
             }
             _ => {}
@@ -727,18 +739,48 @@ impl Hub {
         }
         self.close_lanes(close);
         if let Some(key) = forget {
-            let hub = self.me.upgrade();
-            std::thread::spawn(move || hub.map(|hub| hub.engine.remove_place(&key)));
+            self.in_order(key.clone(), move |hub| {
+                if let Err(error) = hub.engine.remove_place(&key) {
+                    hub.notice(error);
+                }
+            });
         }
         if let Some((workspace, name, before)) = edited {
-            let hub = self.me.upgrade();
-            std::thread::spawn(move || hub.map(|hub| hub.place_edited(workspace, &name, before)));
+            self.in_order(place_key(workspace, &name), move |hub| hub.place_edited(workspace, &name, before));
         }
         if let Some((workspace, name)) = flagged {
-            let hub = self.me.upgrade();
-            std::thread::spawn(move || hub.map(|hub| hub.apply_flags(workspace, &name)));
+            self.in_order(place_key(workspace, &name), move |hub| hub.apply_flags(workspace, &name));
         }
         (self.changed)();
+    }
+
+    /// Runs `job` off this thread once the window's earlier commands for the same place (`key`, see
+    /// `place_key`) are done, so a place's commands reach the engine in the order they were given.
+    /// Each place with commands waiting has one thread, which ends when they are done.
+    fn in_order(&self, key: String, job: impl FnOnce(&Hub) + Send + 'static) {
+        let Some(hub) = self.me.upgrade() else { return };
+        {
+            let mut queued = self.queued.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(waiting) = queued.get_mut(&key) {
+                return waiting.push_back(Box::new(job));
+            }
+            queued.insert(key.clone(), VecDeque::new());
+        }
+        std::thread::spawn(move || {
+            let mut job: PlaceJob = Box::new(job);
+            loop {
+                // A job that panics must not hold up the place's later ones.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&hub)));
+                let mut queued = hub.queued.lock().unwrap_or_else(PoisonError::into_inner);
+                match queued.get_mut(&key).and_then(VecDeque::pop_front) {
+                    Some(next) => job = next,
+                    None => {
+                        queued.remove(&key);
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     /// Passes a place's switches to the engine: two-way sync and playtest sync for the place and its
@@ -864,6 +906,7 @@ impl Hub {
     fn set_settings(&self, settings: Settings) {
         let minutes = idle_minutes(settings.idle_close);
         self.engine.set_keep_cursor(settings.keep_cursor);
+        self.engine.set_mute_hidden(!settings.hidden_sound);
         let (lanes, places) = {
             let mut state = self.lock();
             crate::telemetry::set(&settings);
@@ -896,20 +939,19 @@ impl Hub {
     }
 
     /// Starts or stops a place's sync from its own folder, in its mode.
-    fn sync(&self, workspace: WorkspaceId, place: usize, on: bool) {
+    fn sync(&self, workspace: WorkspaceId, name: &str, on: bool) {
         self.set_notice(None);
-        let Some(name) = self.place_name(workspace, place) else { return };
         let result = match on {
             false => {
-                self.engine.stop(&TargetId::place(&place_key(workspace, &name)));
+                self.engine.stop(&TargetId::place(&place_key(workspace, name)));
                 Ok(())
             }
-            true => self.place_target(workspace, &name).and_then(|id| self.engine.serve(&id).map(drop)),
+            true => self.place_target(workspace, name).and_then(|id| self.engine.serve(&id).map(drop)),
         };
         if on && result.is_ok() {
             let state = self.lock();
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            if let Some(place) = w.and_then(|w| w.places.get(place)) {
+            if let Some(place) = w.and_then(|w| w.places.iter().find(|p| p.name == name)) {
                 track(Usage::SyncStarted { sync: (&place.mode).into() });
             }
         }
@@ -1087,12 +1129,43 @@ impl Hub {
             let Some(hub) = hub else { return };
             for lane in unused {
                 match &lane.lane {
-                    Some(name) => _ = hub.engine.remove_lane(&lane.place, name),
+                    Some(name) => {
+                        if let Err(error) = hub.engine.remove_lane(&lane.place, name) {
+                            hub.notice(error);
+                        }
+                    }
                     // A place's own Studio stays open; only its agents' cursor choice goes.
                     None => _ = hub.engine.set_agent_keep_cursor(&lane, None),
                 }
             }
         });
+    }
+
+    /// At launch, off this thread: gives the engine every place, so what a place keeps (its journal,
+    /// Rojo's backups, a Studio Hangar opened before it restarted) shows while it does not sync, and
+    /// starts the sync of the places that synced when Hangar quit. Lanes end with their sessions,
+    /// so none starts.
+    pub fn start_places(&self) {
+        let places: Vec<(WorkspaceId, String)> = {
+            let state = self.lock();
+            let all = state.account.workspaces.iter().flat_map(|w| w.places.iter().map(|p| (w.id, p.name.clone())));
+            all.collect()
+        };
+        let syncing = self.engine.syncing();
+        for (workspace, name) in places {
+            let key = place_key(workspace, &name);
+            let resume = syncing.contains(&TargetId::place(&key));
+            self.in_order(key, move |hub| {
+                let resumed = hub.place_target(workspace, &name).and_then(|id| match resume {
+                    true => hub.engine.serve(&id).map(drop),
+                    false => Ok(()),
+                });
+                match resumed {
+                    Ok(()) => (hub.changed)(),
+                    Err(error) => hub.notice(format!("{name}: {error}")),
+                }
+            });
+        }
     }
 
     /// Stops every server. Studios stay open; the engine closes them on the next start.
@@ -1910,46 +1983,69 @@ impl Handler for Hub {
             let lane = SessionLane { place: place.clone(), number, folder, target };
             let hidden = state.settings.new_studios.hidden(hidden);
             let minutes = idle_minutes(state.settings.idle_close);
-            // A lane on another place (or working copy) replaces the session's old one.
-            let previous = state.sessions.get_mut(&session).expect("checked above").lane.replace(lane.clone());
-            let previous = previous.filter(|old| old.target != lane.target);
+            // A lane on another place (or working copy) replaces the session's old one once it opens;
+            // until then the session and its agent show the new one, so its Studio's state reaches them.
+            let before = state.sessions.get_mut(&session).expect("checked above").lane.replace(lane.clone());
+            let mut was = None;
             if let Some((w, a)) = find(&state.account, workspace, agent) {
                 let agent_state = &mut state.account.workspaces[w].agents[a];
-                agent_state.place = place.clone();
+                was = Some((std::mem::replace(&mut agent_state.place, place.clone()), agent_state.lane));
                 agent_state.lane = number;
                 self.save_agent(&state, workspace, agent);
             }
-            (lane, previous, hidden, minutes, mode, flags)
+            (lane, (before, was, workspace, agent), hidden, minutes, mode, flags)
         };
-        if let Some(previous) = previous {
-            self.close_lanes(vec![previous.target]);
-        }
-        // The place's own Studio is the user's: it stays as they left it, shown or hidden, and open.
-        if lane.target.lane.is_none() {
-            self.engine.set_agent_keep_cursor(&lane.target, keep_cursor).map_err(ControlError::bad)?;
+        let opened = (|| -> Result<StudioState, String> {
+            // The place's own Studio is the user's: it stays as they left it, shown or hidden, and open.
+            if lane.target.lane.is_none() {
+                self.engine.set_agent_keep_cursor(&lane.target, keep_cursor)?;
+                (self.changed)();
+                let status = self.engine.status(&lane.target).ok_or("The place stopped syncing.")?;
+                return Ok(status.studio);
+            }
+            let (place_name, lane_name) = (lane.target.place.clone(), lane.target.lane.clone().unwrap_or_default());
+            self.engine.add_lane(&place_name, &lane_name, &lane.folder, mode)?;
+            // A lane follows its place's switches, even while the place itself does not sync.
+            if !two_way {
+                self.engine.set_writeback(&lane.target, false)?;
+            }
+            self.engine.set_playtest_sync(&lane.target, playtest_sync)?;
+            if let Some(missing) = Self::bridge_missing() {
+                self.notice(format!("{}: {missing}", lane.place));
+                return Err(missing.to_string());
+            }
+            let _ = self.engine.set_idle_close(&lane.target, minutes);
+            self.engine.set_agent_keep_cursor(&lane.target, keep_cursor)?;
             (self.changed)();
-            let status =
-                self.engine.status(&lane.target).ok_or_else(|| ControlError::bad("The place stopped syncing."))?;
-            self.record(session, EventKind::Lane { place: lane.place.clone(), lane: 0, open: true });
-            return Ok(Some(Lane { place: lane.place, lane: 0, folder: lane.folder, studio: studio(status.studio) }));
+            Ok(self.engine.open_studio(&lane.target, hidden)?.studio)
+        })();
+        let (before, was, workspace, agent) = previous;
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                // Nothing of a lane that did not open stays: the session and its agent keep what they
+                // had, and its sync stops unless another session uses it.
+                {
+                    let mut state = self.lock();
+                    if let Some(s) = state.sessions.get_mut(&session).filter(|s| s.lane.as_ref() == Some(&lane)) {
+                        s.lane = before;
+                    }
+                    if let (Some((place, number)), Some((w, a))) = (was, find(&state.account, workspace, agent)) {
+                        let agent_state = &mut state.account.workspaces[w].agents[a];
+                        (agent_state.place, agent_state.lane) = (place, number);
+                        self.save_agent(&state, workspace, agent);
+                    }
+                }
+                self.close_lanes(vec![lane.target]);
+                (self.changed)();
+                return Err(ControlError::bad(error));
+            }
+        };
+        if let Some(before) = before.filter(|old| old.target != lane.target) {
+            self.close_lanes(vec![before.target]);
         }
-        let (place_name, lane_name) = (lane.target.place.clone(), lane.target.lane.clone().unwrap_or_default());
-        self.engine.add_lane(&place_name, &lane_name, &lane.folder, mode).map_err(ControlError::bad)?;
-        // A lane follows its place's switches, even while the place itself does not sync.
-        if !two_way {
-            self.engine.set_writeback(&lane.target, false).map_err(ControlError::bad)?;
-        }
-        self.engine.set_playtest_sync(&lane.target, playtest_sync).map_err(ControlError::bad)?;
-        if let Some(missing) = Self::bridge_missing() {
-            self.notice(format!("{}: {missing}", lane.place));
-            return Err(ControlError::bad(missing));
-        }
-        let _ = self.engine.set_idle_close(&lane.target, minutes);
-        self.engine.set_agent_keep_cursor(&lane.target, keep_cursor).map_err(ControlError::bad)?;
-        (self.changed)();
-        let status = self.engine.open_studio(&lane.target, hidden).map_err(ControlError::bad)?;
         self.record(session, EventKind::Lane { place: lane.place.clone(), lane: lane.number, open: true });
-        Ok(Some(Lane { place: lane.place, lane: lane.number, folder: lane.folder, studio: studio(status.studio) }))
+        Ok(Some(Lane { place: lane.place, lane: lane.number, folder: lane.folder, studio: studio(opened) }))
     }
 
     fn log(&self, session: SessionId, call: SyncLog) -> Result<Vec<String>, ControlError> {
@@ -3511,5 +3607,40 @@ mod tests {
         assert_eq!(lane_folder(&game, &root.join("Elsewhere").join("Lobby"), &copy), None);
         let shouted = root.join("work").join("mygame-fix");
         assert_eq!(lane_key(&copy), lane_key(&shouted), "one lane per working copy");
+    }
+
+    #[test]
+    fn a_lane_that_fails_to_open_leaves_nothing_behind() {
+        let (_dir, hub) = hub();
+        let session = register(&hub, &folder(&hub, 0)).unwrap().session;
+        let place = hub.lock().account.workspaces[0].places[0].clone();
+        // Without its project the lane is never added, before any Studio could open.
+        std::fs::remove_file(place.folder.join("default.project.json")).unwrap();
+        let open = LaneCall::Open { place: place.name.clone(), hidden: Some(true), keep_cursor: None };
+        assert!(hub.lane(session, open).is_err());
+        let state = hub.lock();
+        let s = &state.sessions[&session];
+        assert!(s.lane.is_none());
+        let (w, a) = find(&state.account, s.workspace, s.agent()).unwrap();
+        assert_eq!(state.account.workspaces[w].agents[a].lane, 0);
+        assert!(hub.engine.targets().iter().all(|t| t.lane.is_none()), "no lane sync is left");
+    }
+
+    #[test]
+    fn a_places_window_commands_run_in_the_order_given() {
+        let (_dir, hub) = hub();
+        let (ran, done) = (Arc::new(Mutex::new(Vec::new())), std::sync::mpsc::channel());
+        for n in 0..20 {
+            let (ran, done) = (Arc::clone(&ran), done.0.clone());
+            hub.in_order("1:Lobby".into(), move |_| {
+                std::thread::sleep(Duration::from_millis(u64::from(n % 3)));
+                ran.lock().unwrap().push(n);
+                let _ = done.send(());
+            });
+        }
+        for _ in 0..20 {
+            done.1.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        assert_eq!(*ran.lock().unwrap(), (0..20).collect::<Vec<_>>());
     }
 }

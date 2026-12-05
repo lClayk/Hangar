@@ -9,12 +9,12 @@
 //! Hangar's bridge still runs Luau and playtests.
 //! None syncs nothing.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use hangar_control::{Render, Rendered, RunLuau};
@@ -173,6 +173,9 @@ struct Target {
     /// did not say (see `KeepCursor`).
     keep_cursor: Option<bool>,
     opened: Option<Opened>,
+    /// Held while its Studio is opened, so a second open waits for the first instead of building
+    /// its place file again or launching a second Studio.
+    opening: Arc<Mutex<()>>,
 }
 
 /// What the app found of a bridge: its Studio process and window, and when it was last used.
@@ -196,6 +199,9 @@ struct State {
     watched: HashSet<u32>,
     /// Studios opened before Hangar last restarted, until their target is added again.
     restored: HashMap<TargetId, Opened>,
+    /// Places whose sync runs, kept in syncing.json: Hangar quitting leaves it as it was, so the
+    /// next start can sync them again (see `syncing`).
+    syncing: BTreeSet<TargetId>,
     /// One-time tokens in the place files of Studios Hangar opens, by when they were issued.
     tokens: HashMap<String, Instant>,
     server_seq: u64,
@@ -376,6 +382,14 @@ fn backups_folder(data_dir: &Path, id: &TargetId) -> PathBuf {
     data_dir.join("backups").join(format!("{}-{}", file_stem(&id), short_hash(&id)))
 }
 
+/// Where the server journals a target's writeback (`Server::journal`): "journal/1_Lobby-1a2b3c4d",
+/// one per target folder.
+fn journal_folder(data_dir: &Path, id: &TargetId, folder: &Path) -> PathBuf {
+    let key = folder.to_string_lossy().to_lowercase().replace('/', "\\");
+    let name = format!("{}-{}", file_stem(&id.to_string()), short_hash(key.trim_end_matches('\\')));
+    data_dir.join("journal").join(name)
+}
+
 /// A Studio Hangar opened, kept in studios.json so a restart of Hangar can still close it.
 #[derive(Serialize, Deserialize)]
 struct SavedStudio {
@@ -389,6 +403,8 @@ pub struct Engine {
     /// Hangar Sync, the bridge port and the Studio tools.
     server: Arc<Server>,
     state: Mutex<State>,
+    /// Held while studios.json or syncing.json is written, so an older snapshot never lands last.
+    saving: Mutex<()>,
     emit: Box<dyn Fn(Event) + Send + Sync>,
 }
 
@@ -466,10 +482,15 @@ impl Engine {
             .filter(|studio| procs::is_studio(studio.pid))
             .map(|studio| (studio.target, Opened { pid: Some(studio.pid), hidden: studio.hidden }))
             .collect();
+        let syncing = std::fs::read(data_dir.join("syncing.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
         Arc::new_cyclic(|engine| Engine {
             server: Server::new(data_dir.clone(), AppHost(engine.clone())),
             data_dir,
-            state: Mutex::new(State { restored, ..State::default() }),
+            state: Mutex::new(State { restored, syncing, ..State::default() }),
+            saving: Mutex::new(()),
             emit: Box::new(emit),
         })
     }
@@ -479,6 +500,17 @@ impl Engine {
     pub fn listen(self: &Arc<Self>) -> std::io::Result<u16> {
         let port = bridge_port();
         self.server.listen(port)?;
+        // A bridge that stops reporting without its Studio closing (a closed place tab, a reloaded
+        // plugin) leaves once it times out, which shows in the window and fails what it was asked.
+        // Sleeps until the next one is due or something changes; at least a second, as a bridge kept
+        // by a running command is due at once until that command ends.
+        let engine = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            while let Some(server) = engine.upgrade().filter(|e| !e.lock().closing).map(|e| Arc::clone(&e.server)) {
+                let next = server.prune();
+                server.wait_change(next.map(|next| next.max(Duration::from_secs(1))));
+            }
+        });
         Ok(port)
     }
 
@@ -579,11 +611,19 @@ impl Engine {
         self.forget(&TargetId::lane(place, lane))
     }
 
-    /// Close the target's Studio and stop its sync, then drop it with its place file.
+    /// Stop the target's sync and drop it with its place file, always. A Studio Hangar opened for it
+    /// closes; one the user opened stays open, no longer syncing. Fails only when Hangar's Studio
+    /// could not be closed: it is then kept in studios.json, so the next start can still close it.
+    /// A target the engine does not have is already forgotten.
     fn forget(&self, id: &TargetId) -> Result<(), String> {
-        self.close_studio(id).or_else(|error| if self.studio_open(id) { Err(error) } else { Ok(()) })?;
+        let opened = self.lock().targets.get(id).is_some_and(|t| t.opened.is_some());
+        let closed = if opened { self.close_studio(id) } else { Ok(()) };
         self.stop(id);
-        let target = self.lock().targets.remove(id).ok_or_else(|| missing(id))?;
+        let Some(target) = self.lock().targets.remove(id) else { return closed };
+        if let Some(opened) = target.opened.filter(|_| closed.is_err()) {
+            self.lock().restored.insert(id.clone(), opened);
+            self.save_studios();
+        }
         if let StudioPlace::Local { file } = &target.place {
             let path = self.data_dir.join("places").join(file);
             let _ = std::fs::remove_file(format!("{}.lock", path.display()));
@@ -594,7 +634,7 @@ impl Engine {
             let _ = std::fs::remove_dir_all(backups_folder(&self.data_dir, id));
         }
         self.server.remove_target(id);
-        Ok(())
+        closed
     }
 
     /// Switch the target to another sync mode, restarting its sync if it ran.
@@ -653,6 +693,10 @@ impl Engine {
         };
         let mut sync = synced.sync;
         sync.port = target.server.as_ref().and(target.port);
+        // The server names the journal only while it syncs; what two-way sync kept stays reachable.
+        if sync.journal.is_none() && target.mode == SyncMode::Hangar {
+            sync.journal = Some(journal_folder(&self.data_dir, id, &synced.folder)).filter(|j| j.is_dir());
+        }
         if target.mode == SyncMode::Rojo {
             let rojo = synced.rojo.as_ref().filter(|_| target.server.is_some());
             let rojo = rojo.map(|rojo| rojo_here(rojo, sync.port)).unwrap_or_default();
@@ -743,8 +787,8 @@ impl Engine {
             let running = target.server.as_ref().zip(target.port).map(|(server, port)| (port, server.id));
             (target.mode.clone(), running)
         };
-        match (mode, running) {
-            (SyncMode::None, _) => Ok(None),
+        let served = match (&mode, running) {
+            (SyncMode::None, _) => return Ok(None),
             (SyncMode::Hangar, _) => self.server.start(id).map(|()| None),
             (_, Some((port, server))) => self.wait_listening(id, server, port).map(Some),
             (_, None) => {
@@ -754,6 +798,38 @@ impl Engine {
                     false => Ok(Some(port)),
                 }
             }
+        };
+        if served.is_ok() {
+            self.note_syncing(id, true);
+        }
+        served
+    }
+
+    /// The places whose sync ran when Hangar last quit, to start again (see `State::syncing`).
+    pub fn syncing(&self) -> Vec<TargetId> {
+        self.lock().syncing.iter().cloned().collect()
+    }
+
+    /// Note that a place's sync runs or stopped, in syncing.json. Lanes end with their sessions, so
+    /// they are never noted.
+    fn note_syncing(&self, id: &TargetId, on: bool) {
+        if id.lane.is_some() {
+            return;
+        }
+        let _one = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let saved: Vec<TargetId> = {
+            let mut state = self.lock();
+            let changed = if on { state.syncing.insert(id.clone()) } else { state.syncing.remove(id) };
+            if !changed {
+                return;
+            }
+            state.syncing.iter().cloned().collect()
+        };
+        let written = serde_json::to_vec(&saved)
+            .map_err(std::io::Error::other)
+            .and_then(|data| hangar_core::write_atomic(&self.data_dir.join("syncing.json"), &data));
+        if let Err(error) = written {
+            self.server.log(id, &format!("[syncing.json not saved: {error}]"));
         }
     }
 
@@ -906,7 +982,9 @@ impl Engine {
     }
 
     /// Stop the target's sync: Hangar's watcher, or the tool's server and everything it started.
+    /// Hangar quitting stops them through `shutdown` instead, which leaves syncing.json as it was.
     pub fn stop(&self, id: &TargetId) {
+        self.note_syncing(id, false);
         let server = self.lock().targets.get_mut(id).and_then(|target| {
             target.sourcemap = None;
             target.server.take()
@@ -1080,6 +1158,9 @@ impl Engine {
                 self.server.wait_until(CONNECT_TIMEOUT, caught_up);
             }
         };
+        // One open at a time per target: a second waits for the first, then finds its Studio open.
+        let opening = Arc::clone(&self.lock().target(id)?.opening);
+        let _one = opening.lock().unwrap_or_else(PoisonError::into_inner);
         if self.studio_open(id) {
             self.set_hidden(id, hidden)?;
             // One that outlived a restart of Hangar reconnects within a few seconds of it.
@@ -1114,6 +1195,8 @@ impl Engine {
     /// its published place, or a place file built from its folder with no token, so Hangar's bridge
     /// stays dormant there until someone clicks Connect. A Studio already open is shown instead.
     pub fn launch_studio(self: &Arc<Self>, id: &TargetId) -> Result<(), String> {
+        let opening = Arc::clone(&self.lock().target(id)?.opening);
+        let _one = opening.lock().unwrap_or_else(PoisonError::into_inner);
         if self.studio_open(id) {
             return self.set_hidden(id, false);
         }
@@ -1121,7 +1204,8 @@ impl Engine {
     }
 
     /// Launch Studio on the target's place and record it as opened. A local place's file is built
-    /// first, with `token` for its bridge to activate with when given.
+    /// first, with `token` for its bridge to activate with when given. Callers hold the target's
+    /// `opening` lock.
     fn launch(
         self: &Arc<Self>,
         id: &TargetId,
@@ -1180,7 +1264,7 @@ impl Engine {
         let bytes = self.server.build_for_studio(id, &attributes)?;
         let places = path.parent().ok_or("Invalid place folder")?;
         std::fs::create_dir_all(places).map_err(|e| format!("Could not make {}: {e}", places.display()))?;
-        std::fs::write(path, bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+        hangar_core::write_atomic(path, &bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
         let file = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         self.server.log(id, &format!("Built {file}"));
         Ok(())
@@ -1335,12 +1419,36 @@ impl Engine {
                 return;
             }
             engine.lock().watched.remove(&pid);
-            engine.forget_studio(pid);
+            if !engine.follow_launcher(pid) {
+                engine.forget_studio(pid);
+            }
         });
     }
 
-    /// Write the Studios Hangar opened, so the next start can still close them.
+    /// The process Hangar opened may be Studio's launcher or updater, which starts the real Studio
+    /// and exits. When `pid` was one Hangar opened and it started a Studio, that one becomes the
+    /// opened Studio, watched (and hidden while it starts) in its place. Whether it did.
+    fn follow_launcher(self: &Arc<Self>, pid: u32) -> bool {
+        let opened = self.lock().targets.values().find_map(|t| t.opened.filter(|o| o.pid == Some(pid)));
+        let Some(opened) = opened else { return false };
+        let Some(studio) = procs::children(pid).into_iter().find(|child| procs::is_studio(*child)) else {
+            return false;
+        };
+        for target in self.lock().targets.values_mut() {
+            if let Some(o) = target.opened.as_mut().filter(|o| o.pid == Some(pid)) {
+                o.pid = Some(studio);
+            }
+        }
+        studio_process::follow(studio, opened.hidden);
+        self.save_studios();
+        self.watch_exit(studio);
+        true
+    }
+
+    /// Write the Studios Hangar opened, so the next start can still close them. Serialized, so the
+    /// newest snapshot is the one written last.
     fn save_studios(&self) {
+        let _one = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         let saved: Vec<SavedStudio> = {
             let state = self.lock();
             let opened = state.targets.iter().filter_map(|(id, t)| Some((id, t.opened?)));
@@ -1350,10 +1458,9 @@ impl Engine {
         let path = self.data_dir.join("studios.json");
         let _ = match saved.is_empty() {
             true => std::fs::remove_file(path),
-            false => serde_json::to_vec(&saved).map_err(std::io::Error::other).and_then(|data| {
-                std::fs::create_dir_all(&self.data_dir)?;
-                std::fs::write(path, data)
-            }),
+            false => serde_json::to_vec(&saved)
+                .map_err(std::io::Error::other)
+                .and_then(|data| hangar_core::write_atomic(&path, &data)),
         };
     }
 
@@ -1549,6 +1656,7 @@ impl Target {
             idle_close: None,
             keep_cursor: None,
             opened,
+            opening: Arc::default(),
         }
     }
 }
@@ -1674,6 +1782,46 @@ mod tests {
             let plain = "the folder gone does not exist in";
             assert!(error.contains(plain) && error.contains("Create it or point the place"), "{error}");
         }
+    }
+
+    #[test]
+    fn removing_a_place_whose_studio_hangar_cannot_close_still_forgets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("default.project.json"), "{}").unwrap();
+        let engine = Engine::new(dir.path().join("data"), |_| {});
+        let id = engine.add_place("Lobby", dir.path(), Some((123456, 654321)), SyncMode::None).unwrap();
+        // A process that is no Studio of Hangar's: closing it is refused.
+        let opened = Opened { pid: Some(std::process::id()), hidden: false };
+        engine.lock().targets.get_mut(&id).unwrap().opened = Some(opened);
+        assert!(engine.remove_place("Lobby").is_err());
+        assert!(engine.targets().is_empty());
+        assert_eq!(engine.lock().restored.get(&id), Some(&opened), "kept, so a later start can close it");
+        engine.add_place("Lobby", dir.path(), Some((123456, 654321)), SyncMode::None).unwrap();
+        assert!(engine.remove_place("Lobby").is_err(), "added again, it finds that Studio");
+        assert!(engine.remove_place("Lobby").is_ok(), "one the engine does not have is already gone");
+    }
+
+    #[test]
+    fn a_places_sync_survives_quitting_but_not_stopping() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = r#"{"name":"Lobby","tree":{"$className":"DataModel"}}"#;
+        std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+        let data = dir.path().join("data");
+        let engine = Engine::new(data.clone(), |_| {});
+        let id = engine.add_place("Lobby", dir.path(), None, SyncMode::Hangar).unwrap();
+        engine.serve(&id).unwrap();
+        // The journal the server names while syncing stays reachable once it stops.
+        let journal = engine.status(&id).unwrap().sync.journal.unwrap();
+        assert_eq!(journal, journal_folder(&data, &id, dir.path()));
+        std::fs::create_dir_all(&journal).unwrap();
+        engine.shutdown();
+        assert_eq!(Engine::new(data.clone(), |_| {}).syncing(), std::slice::from_ref(&id));
+
+        let engine = Engine::new(data.clone(), |_| {});
+        engine.add_place("Lobby", dir.path(), None, SyncMode::Hangar).unwrap();
+        engine.stop(&id);
+        assert_eq!(engine.status(&id).unwrap().sync.journal, Some(journal));
+        assert!(Engine::new(data, |_| {}).syncing().is_empty());
     }
 
     #[test]

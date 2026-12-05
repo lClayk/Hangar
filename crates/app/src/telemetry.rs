@@ -466,7 +466,7 @@ impl Telemetry {
 
     fn save(&self, state: &mut State) {
         if let Ok(bytes) = serde_json::to_vec_pretty(&state.saved) {
-            let _ = fs::write(self.data.join("telemetry.json"), bytes);
+            let _ = hangar_core::write_atomic(&self.data.join("telemetry.json"), &bytes);
         }
     }
 
@@ -477,7 +477,7 @@ impl Telemetry {
         let counted = Counted { first: state.counted.map_or(day, |c| c.first), last: day };
         state.counted = Some(counted);
         if let Ok(bytes) = serde_json::to_vec(&counted) {
-            let _ = fs::write(self.data.join("count.json"), bytes);
+            let _ = hangar_core::write_atomic(&self.data.join("count.json"), &bytes);
         }
     }
 
