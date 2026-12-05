@@ -3313,7 +3313,7 @@ impl From<hangar_cloud::Error> for Fail {
 impl std::fmt::Display for Fail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Fail::Cloud(error) => error.fmt(f),
+            Fail::Cloud(error) => std::fmt::Display::fmt(error, f),
             Fail::Other(message) => f.write_str(message),
         }
     }
