@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use hangar_control::{
-    Action, ActionReply, ActionRequest, Call, DivergenceKind, GetSkill, HostKind, LaneCall, ListPlaces, ListSkills,
+    Action, ActionReply, ActionRequest, DivergenceKind, GetSkill, HostKind, LaneCall, ListPlaces, ListSkills,
     LuauContext, OpenPlace, OpenStudio, PlaceInfo, Playtest, PlaytestStatus, Render, RunLuau, SetTask, Studio,
     StudioTool, SyncCall, SyncLog, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
 };
@@ -19,6 +19,7 @@ use crate::check;
 use crate::docs;
 use crate::session::Session;
 use crate::studio;
+use crate::studio_skills::studio_skills;
 
 /// A tool's arguments, as the agent sent them.
 pub type Args = Map<String, Value>;
@@ -348,10 +349,11 @@ fn all() -> Vec<(Offered, Value)> {
             }),
         ),
         (
-            Offered::App,
+            Offered::All,
             json!({
                 "name": "skill",
-                "description": "Read a skill by name. Without name: the game's skills.",
+                "description": "Read a skill by name. Without name: the game's skills, then the skills built into \
+                    the user's Roblox Studio Assistant (rbx-...).",
                 "inputSchema": {"type": "object", "additionalProperties": false,
                     "properties": {"name": {"type": "string"}}},
             }),
@@ -644,7 +646,19 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         "wait" => settled(session.call(&parse::<WaitApproval>(args)?)?),
         "skill" => match args.contains_key("name") {
             true => {
-                let skill = session.call(&parse::<GetSkill>(args)?)?;
+                let call = parse::<GetSkill>(args)?;
+                let game = match host {
+                    HostKind::App => session.call(&call),
+                    _ => Err(format!("No skill named {}.", call.name)),
+                };
+                let skill = match game {
+                    Ok(skill) => skill,
+                    // Studio's own skills come after the game's.
+                    Err(error) => {
+                        let found = studio_skills().into_iter().find(|s| s.name.eq_ignore_ascii_case(&call.name));
+                        return found.map(|skill| skill.body).ok_or(error);
+                    }
+                };
                 // A skill from GitHub says so first; updating it is the user's call, in Hangar.
                 let note = match skill.update {
                     Some(true) => " (a newer version is there; the user can update it in Hangar)",
@@ -655,7 +669,18 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                     None => skill.body,
                 })
             }
-            false => reply(session, &ListSkills),
+            false => {
+                let mut listed = match host {
+                    HostKind::App => session.call(&ListSkills)?.into_iter().map(|s| json!(s)).collect(),
+                    _ => Vec::new(),
+                };
+                listed.extend(
+                    studio_skills()
+                        .into_iter()
+                        .map(|s| json!({"name": s.name, "summary": s.summary, "from": "Roblox Studio"})),
+                );
+                Ok(Value::Array(listed).to_string())
+            }
         },
         _ => Err(format!("Unknown tool {name}")),
     }
@@ -863,12 +888,6 @@ fn is_lane(target: &str) -> bool {
 
 fn parse<T: DeserializeOwned>(args: &Args) -> Result<T, String> {
     serde_json::from_value(Value::Object(args.clone())).map_err(|error| format!("Invalid arguments: {error}"))
-}
-
-/// The call's reply as compact JSON.
-fn reply<C: Call>(session: &Session, call: &C) -> Result<String, String> {
-    let reply = session.call(call)?;
-    serde_json::to_string(&reply).map_err(|error| error.to_string())
 }
 
 /// A gated action's result; a refusal is a tool error, and still waiting says to call wait.

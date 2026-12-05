@@ -37,6 +37,8 @@ Agents may name their work with the `task` tool; nothing requires it. **End sess
 
 **Guidance.** Agents start knowing the game's places, experiences, keys and rules. Settings > Advanced holds the instructions they get on connect; edit any block, or Reset it. An agent outside every game's folder learns only that, and how to fix it, never your other games.
 
+**Beyond Studio.** Agents can also open any published place, or a saved version of one, in a Studio you see (`places open`, synced by nothing), read a sync's whole log, Rojo's or Argon's output included (`sync log`), look up Roblox's engine reference (`docs`, fetched from Roblox's docs and kept a week in the data folder), and read the skills built into your Studio's Assistant beside the game's (`skill`).
+
 ## Places and sync
 
 A place is a Rojo project folder, used as it is. Each place picks a sync tool:

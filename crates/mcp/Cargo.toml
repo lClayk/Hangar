@@ -16,6 +16,8 @@ hangar-control.workspace = true
 hangar-core.workspace = true
 hangar-server.workspace = true
 hangar-sync.workspace = true
+# Studio's Assistant plugin, read for its built-in skills.
+rbx_dom_weak = "4.2"
 serde.workspace = true
 serde_json.workspace = true
 

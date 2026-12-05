@@ -13,6 +13,7 @@ mod docs;
 mod rpc;
 mod session;
 mod studio;
+mod studio_skills;
 mod tools;
 
 use std::process::ExitCode;

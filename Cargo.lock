@@ -3116,6 +3116,7 @@ dependencies = [
  "hangar-core",
  "hangar-server",
  "hangar-sync",
+ "rbx_dom_weak",
  "serde",
  "serde_json",
  "tempfile",
