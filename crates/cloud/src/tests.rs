@@ -168,3 +168,34 @@ fn upload_asset_sends_a_multipart_form_and_polls_the_operation() {
     );
     assert_eq!(seen.recv().unwrap().url, "/assets/v1/operations/op1");
 }
+
+#[test]
+fn experiences_and_names_come_from_the_public_apis_without_a_key() {
+    let games = json!({ "data": [
+        { "id": 123456, "name": "MyGame", "creator": { "id": 7, "name": "Studio Group", "type": "Group" } },
+        { "id": 654321, "name": " \n" },
+        { "id": 999, "name": "Not asked for" },
+        { "name": "No id" }
+    ]});
+    let (client, seen) = serve(vec![
+        (200, vec![], games.to_string()),
+        (200, vec![], json!({ "id": 234, "name": "Builder", "displayName": "B" }).to_string()),
+        (404, vec![], String::new()),
+    ]);
+
+    let found = client.experiences(&[123456, 654321]).unwrap();
+    assert_eq!(found.keys().copied().collect::<Vec<_>>(), [123456], "nameless and unasked entries are skipped");
+    assert_eq!(found[&123456].creator, Some((crate::Owner::Group(7), Some("Studio Group".into()))));
+    assert_eq!(client.user_name(234).unwrap(), "Builder");
+    assert_eq!(client.group_name(7), Err(Error::NotFound));
+
+    let urls: Vec<_> = seen.try_iter().map(|s| (s.url.clone(), s.header("x-api-key").map(String::from))).collect();
+    assert_eq!(
+        urls,
+        [
+            ("/games/v1/games?universeIds=123456,654321".to_string(), None),
+            ("/users/v1/users/234".into(), None),
+            ("/groups/v1/groups/7".into(), None)
+        ]
+    );
+}

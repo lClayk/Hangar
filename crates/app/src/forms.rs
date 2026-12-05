@@ -9,7 +9,7 @@
 //! left and Cancel and the primary action on the right. The skill page's fields live here too,
 //! written to the skill's file a moment after the last edit.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -104,6 +104,8 @@ pub struct KeyForm {
     expires_at: Option<SystemTime>,
     reach: Vec<u64>,
     scopes: Vec<hangar_core::Scope>,
+    /// The names of experiences it reaches, from the last check or the saved key.
+    experience_names: BTreeMap<u64, String>,
     check: Check,
     /// Counts changes to `check`, so the secret field's status icon fades in once per change.
     check_seq: usize,
@@ -380,6 +382,7 @@ impl Hangar {
             .map_or((String::new(), "You".into(), None, Vec::new(), Vec::new(), None), |k| {
                 (k.name.clone(), k.owner.clone(), k.user, k.universes.clone(), k.scopes.clone(), k.expires)
             });
+        let experience_names = key.map(|k| k.experience_names.clone()).unwrap_or_default();
         let hint = if index.is_some() {
             "Secret set. Paste a new one to replace it"
         } else {
@@ -399,6 +402,7 @@ impl Hangar {
             expires_at,
             reach,
             scopes,
+            experience_names,
             check: Check::Idle,
             check_seq: 0,
             check_id: 0,
@@ -429,8 +433,8 @@ impl Hangar {
         cx.notify();
     }
 
-    /// Takes what Roblox now says about a stored key: its reach, scopes and expiry, keeping the
-    /// name the user gave it. A failure goes to the banner.
+    /// Takes what Roblox now says about a stored key: its reach, scopes, expiry, owner and
+    /// experience names, keeping the name the user gave it. A failure goes to the banner.
     pub fn key_rechecked(&mut self, id: String, info: Result<KeyCheck, String>, cx: &mut Context<Self>) {
         self.rechecking.remove(&id);
         let Some(key) = self.account.keys.iter().find(|k| k.id == id).cloned() else { return };
@@ -438,7 +442,15 @@ impl Hangar {
             Ok(info) => {
                 let all = self.account.workspaces.iter().flat_map(|w| w.experiences.iter().map(|e| e.universe_id));
                 let universes = info.reach.unwrap_or_else(|| all.collect());
-                let key = Key { user: info.user, universes, scopes: info.scopes, expires: info.expires, ..key };
+                let key = Key {
+                    user: info.user,
+                    owner: info.owner.unwrap_or(key.owner.clone()),
+                    universes,
+                    scopes: info.scopes,
+                    expires: info.expires,
+                    experience_names: info.experience_names,
+                    ..key
+                };
                 let name = key.name.clone();
                 self.run(Command::SaveKey { key, secret: None });
                 if info.expired {
@@ -859,10 +871,11 @@ impl Hangar {
         if text(&form.name, cx).is_empty() && !info.name.is_empty() {
             set(&form.name, info.name.clone(), window, cx);
         }
-        if let Some(user) = info.user {
-            set(&form.owner, format!("User {user}"), window, cx);
+        if let Some(owner) = info.owner {
+            set(&form.owner, owner, window, cx);
         }
         form.user = info.user;
+        form.experience_names = info.experience_names;
         form.expires_was = info.expires.map(|at| days_until(at, SystemTime::now())).unwrap_or_default();
         form.expires_at = info.expires;
         set(&form.expires, form.expires_was.clone(), window, cx);
@@ -905,6 +918,7 @@ impl Hangar {
             scopes: form.scopes.clone(),
             expires,
             last_used: None,
+            experience_names: form.experience_names.clone(),
         };
         // The host stores the secret in Credential Manager before it lists the key.
         self.run(Command::SaveKey { key, secret: (!secret.is_empty()).then_some(Secret(secret)) });

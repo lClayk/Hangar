@@ -17,6 +17,10 @@
 //! redacted Debug and no Display or Serialize, and no [`Error`] carries the key, so neither can end up
 //! in a log by accident.
 //!
+//! When a key is added or re-checked, the host also names what it reaches from Roblox's public web
+//! APIs, which take no key: [`Client::experiences`], [`Client::user_name`], [`Client::group_name`],
+//! and [`key_owner`] to say whose key it is.
+//!
 //! [`Github`] reads skill files from GitHub for skill imports and update checks, with an optional
 //! token the app gets from the GitHub CLI, held in an [`ApiKey`] like a key.
 
@@ -26,6 +30,7 @@ mod datastores;
 mod github;
 mod keys;
 mod luau;
+mod names;
 mod places;
 mod products;
 pub mod secrets;
@@ -36,6 +41,7 @@ pub use datastores::{Entry, Store};
 pub use github::{Fetched, Github, GithubError};
 pub use keys::{KeyInfo, KeyScope, Reach, UniverseDatastore};
 pub use luau::{LuauFailure, LuauRun};
+pub use names::{Experience, Owner, clean, key_owner};
 pub use places::{PlaceFormat, VersionType};
 pub use products::{Product, ProductUpdate};
 pub use secrets::ApiKey;

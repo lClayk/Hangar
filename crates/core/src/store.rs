@@ -278,7 +278,8 @@ mod tests {
         store.save(&account).unwrap();
 
         let loaded = store.load().unwrap().unwrap();
-        assert_eq!(loaded.keys.len(), 2);
+        assert_eq!(loaded.keys.len(), account.keys.len());
+        assert_eq!(loaded.keys[0].experience_names, account.keys[0].experience_names);
         assert_eq!(loaded.keys[0].universes, account.keys[0].universes);
         assert_eq!(loaded.keys[0].expires, account.keys[0].expires);
         let game = &loaded.workspaces[1];

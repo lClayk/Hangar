@@ -63,8 +63,8 @@ impl Handler for Fake {
         self.record("register", None, &call);
         let rules = |rule| Action::ALL.iter().map(|&action| (action, rule)).collect();
         let sides = vec![
-            Side { env: Env::Test, rules: rules(Rule::Allow), key: true },
-            Side { env: Env::Live, rules: rules(Rule::Ask), key: false },
+            Side { env: Env::Test, rules: rules(Rule::Allow), key: true, missing: vec![Action::Assets] },
+            Side { env: Env::Live, rules: rules(Rule::Ask), key: false, missing: Action::ALL.to_vec() },
         ];
         Ok(Registered {
             session: SessionId(1),

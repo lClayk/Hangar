@@ -73,6 +73,9 @@ pub struct Client {
     pub(crate) retry_delay: Duration,
     /// How often `poll` asks whether a task or operation is done.
     pub(crate) poll_interval: Duration,
+    /// Where the public web APIs (`users`, `groups`, `games`) live: None for `<host>.roblox.com`,
+    /// else `<base>/<host>`, for a local test server.
+    web_base: Option<String>,
 }
 
 impl Default for Client {
@@ -81,16 +84,18 @@ impl Default for Client {
     }
 }
 
-/// How the key travels: in the `x-api-key` header, or (introspection only) inside the body.
+/// How the key travels: in the `x-api-key` header, (introspection only) inside the body, or not at
+/// all, for Roblox's public web APIs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Auth {
     Header,
     InBody,
+    Public,
 }
 
 impl Client {
     pub fn new() -> Self {
-        Self::with_base_url(ROBLOX_API)
+        Client { web_base: None, ..Self::with_base_url(ROBLOX_API) }
     }
 
     /// A client for another base URL, such as a local test server.
@@ -106,12 +111,24 @@ impl Client {
             )
             .build()
             .into();
+        let base_url = base_url.into().trim_end_matches('/').to_owned();
         Client {
             agent,
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            web_base: Some(base_url.clone()),
+            base_url,
             retry_delay: Duration::from_millis(500),
             poll_interval: Duration::from_secs(2),
         }
+    }
+
+    /// GET a public web API that needs no key, such as `("users", "/v1/users/1")`, and parse the
+    /// JSON answer.
+    pub(crate) fn get_public<T: DeserializeOwned>(&self, host: &str, path: &str) -> Result<T, Error> {
+        let url = match &self.web_base {
+            None => format!("https://{host}.roblox.com{path}"),
+            Some(base) => format!("{base}/{host}{path}"),
+        };
+        parse(&self.send_to(&ApiKey::new(String::new()), Auth::Public, Method::GET, &url, None)?)
     }
 
     /// GET `path` (already encoded, with any query) and parse the JSON answer.
@@ -140,10 +157,21 @@ impl Client {
         path: &str,
         body: Option<(&str, &[u8])>,
     ) -> Result<Vec<u8>, Error> {
-        let url = format!("{}{path}", self.base_url);
+        self.send_to(key, auth, method, &format!("{}{path}", self.base_url), body)
+    }
+
+    /// `send` to a whole URL.
+    fn send_to(
+        &self,
+        key: &ApiKey,
+        auth: Auth,
+        method: Method,
+        url: &str,
+        body: Option<(&str, &[u8])>,
+    ) -> Result<Vec<u8>, Error> {
         let mut attempt = 0;
         loop {
-            let mut request = Request::builder().method(method.clone()).uri(&url);
+            let mut request = Request::builder().method(method.clone()).uri(url);
             if auth == Auth::Header {
                 // A key that can't be a header value can't be valid either.
                 let mut value = HeaderValue::from_str(key.expose()).map_err(|_| Error::Unauthorized)?;

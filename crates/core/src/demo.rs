@@ -55,38 +55,68 @@ const OBBY_LIVE: u64 = 3_333_333;
 const OBBY_TEST: u64 = 4_444_444;
 const TYCOON_LIVE: u64 = 5_555_555;
 const TYCOON_TEST: u64 = 6_666_666;
+/// An experience the main key reaches that is none of the demo's games.
+const TOWER_LIVE: u64 = 7_777_777;
 
 fn scope(name: &str, operations: &[&str]) -> Scope {
-    Scope { name: name.into(), operations: operations.iter().map(|op| op.to_string()).collect() }
+    Scope { name: name.into(), operations: operations.iter().map(|op| op.to_string()).collect(), universes: None }
+}
+
+fn names(names: &[(u64, &str)]) -> BTreeMap<u64, String> {
+    names.iter().map(|(id, name)| (*id, name.to_string())).collect()
 }
 
 /// The demo account, its games' folders under `folders`. The demo keys have no secrets.
 pub fn account(now: SystemTime, folders: &Path) -> Account {
-    // One key reaches every game's live experience and MyGame's test one; Obby Rush's and Tycoon
-    // Tower's test experiences have no key yet.
+    // One key reaches every game's live experience, MyGame's test one and an experience that is
+    // no game yet. A group's key overlaps it on Obby Rush live with other scopes. Obby Rush's and
+    // Tycoon Tower's test experiences have no key yet.
     let keys = vec![
         Key {
             id: random_id(),
             name: "Main key".into(),
-            owner: "You".into(),
+            owner: "@DemoBuilder".into(),
             user: None,
-            universes: vec![MY_GAME_LIVE, MY_GAME_TEST, OBBY_LIVE, TYCOON_LIVE],
+            universes: vec![MY_GAME_LIVE, MY_GAME_TEST, OBBY_LIVE, TYCOON_LIVE, TOWER_LIVE],
             scopes: vec![
                 scope("universe-datastores.objects", &["read", "update"]),
                 scope("universe-places", &["write"]),
             ],
             expires: Some(days(now, 120)),
             last_used: Some(mins(now, 11)),
+            experience_names: names(&[
+                (MY_GAME_LIVE, "MyGame"),
+                (MY_GAME_TEST, "MyGame Testing"),
+                (OBBY_LIVE, "Obby Rush"),
+                (TYCOON_LIVE, "Tycoon Tower"),
+                (TOWER_LIVE, "Tower Siege"),
+            ]),
         },
         Key {
             id: random_id(),
             name: "Test automation".into(),
-            owner: "You".into(),
+            owner: "@DemoBuilder".into(),
             user: None,
             universes: vec![MY_GAME_TEST],
             scopes: vec![scope("universe.place.luau-execution-session", &["write"])],
             expires: Some(days(now, 74)),
             last_used: Some(mins(now, 60 * 26)),
+            experience_names: names(&[(MY_GAME_TEST, "MyGame Testing")]),
+        },
+        Key {
+            id: random_id(),
+            name: "Studio ops".into(),
+            owner: "Demo Studios".into(),
+            user: None,
+            universes: vec![OBBY_LIVE],
+            scopes: vec![
+                scope("universe-datastores.objects", &["read"]),
+                scope("universe.place.luau-execution-session", &["write"]),
+                scope("developer-product", &["write"]),
+            ],
+            expires: Some(days(now, 30)),
+            last_used: None,
+            experience_names: names(&[(OBBY_LIVE, "Obby Rush")]),
         },
     ];
     let mut my_game = my_game(now, &folders.join("MyGame"));
