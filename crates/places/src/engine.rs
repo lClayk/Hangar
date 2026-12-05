@@ -41,6 +41,8 @@ pub const MAX_IDLE_CLOSE: u32 = 7 * 24 * 60;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a new Studio has to load and its bridge to report.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long a pull waits for Rojo to connect again once its server is back.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
 // Opening a Studio (starting its tool server, the bridge reporting) ends before the agent's call
 // gives up, so a bridge that never reports reaches the agent as open_studio's error.
 const _: () = assert!(

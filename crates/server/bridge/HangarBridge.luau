@@ -221,8 +221,8 @@ end
 -- away and leave a playtest's server without Hangar. So ServerStorage's markers go through
 -- setMarker, which holds what the bridge last wrote to each, and holdMarkers writes them again
 -- after every undo and redo (an unrecorded write there keeps the redo), as Sync.unstamp does for
--- the HangarIds Sync.collect removed. Only what the bridge wrote is held, so a place nobody
--- connected is never touched.
+-- the HangarIds Sync.collect removed. Only what the bridge wrote is held, so a Studio that never
+-- connected (Hangar was not running) is never touched.
 local REMOVED = {}
 local held: { [string]: any } = {}
 
