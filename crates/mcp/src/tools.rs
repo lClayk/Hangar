@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use hangar_control::{
     Action, ActionReply, ActionRequest, DivergenceKind, GetSkill, HostKind, LaneCall, ListPlaces, ListSkills,
-    LuauContext, OpenPlace, OpenStudio, PlaceInfo, Render, RunLuau, SetTask, Studio, StudioTool, SyncCall, SyncLog,
-    SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
+    LuauContext, OpenPlace, OpenStudio, PlaceInfo, PlaceSync, Render, RojoPluginState, RunLuau, SetTask, Setup,
+    SetupInfo, Studio, StudioTool, SyncCall, SyncLog, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -76,13 +76,17 @@ fn all() -> Vec<(Offered, Value)> {
                 "description": "The game's places: live and test place IDs, project folder, sync mode and state, \
                     lanes in use. open opens a place in a Studio the user sees: one of the game's by name, as Open \
                     in Studio in Hangar does, or any published place by place_id, and with version a saved version \
-                    of either, which nothing syncs. For your own work, use lane open.",
+                    of either; or a new temporary baseplate, or a place file in your working directory. Nothing \
+                    syncs the last four. For your own work, use lane open.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["list", "open"], "description": "Omit to list"},
                     "place": {"type": "string", "description": "For open: one of the game's places"},
                     "place_id": {"type": "integer", "minimum": 1, "description": "For open: any published place"},
                     "version": {"type": "integer", "minimum": 1,
-                        "description": "For open: a saved version, as numbered in the place's version history"}}},
+                        "description": "For open: a saved version, as numbered in the place's version history"},
+                    "baseplate": {"type": "boolean", "description": "For open: a new baseplate"},
+                    "file": {"type": "string", "description": "For open: an .rbxl or .rbxlx, relative to your \
+                        working directory"}}},
             }),
         ),
         (
@@ -428,9 +432,12 @@ fn all() -> Vec<(Offered, Value)> {
                     (none for all), keep files or studio. build: a .rbxl of the project at path. import: a project in \
                     path (an empty folder) from a Studio listed by status. rojo: for a lane that syncs with Rojo, \
                     where Studio edits reach files only with a pull. log: the whole log of your lane's sync, or a \
-                    place's, with a Rojo, Argon or custom server's own output, to see why it failed.",
+                    place's, with a Rojo, Argon or custom server's own output, to see why it failed. start and \
+                    stop: a place's own sync, as the user's tray does, never a protected place's; lane open in the \
+                    game folder then gives you its Studio.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["status", "resolve", "build", "import", "rojo", "log"]},
+                    "action": {"type": "string", "enum":
+                        ["status", "resolve", "build", "import", "rojo", "log", "start", "stop"]},
                     "rojo": {"type": "string", "enum":
                         ["connect", "disconnect", "accept", "abort", "pull", "restore"],
                         "description": "For rojo. accept or abort answers Rojo's first sync. pull writes what Studio \
@@ -440,7 +447,8 @@ fn all() -> Vec<(Offered, Value)> {
                     "backup": {"type": "string", "description": "For restore: an id from status; the newest if \
                         omitted"},
                     "path": {"type": "string", "description": "Relative to your working directory"},
-                    "place": {"type": "string", "description": "For build and log in Hangar; omit for your lane's"},
+                    "place": {"type": "string", "description": "For build, log, start and stop in Hangar; omit for \
+                        your lane's"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 2000,
                         "description": "For log: the newest lines; default 200"},
                     "keys": {"type": "array", "items": {"type": "string"}},
@@ -473,6 +481,18 @@ fn all() -> Vec<(Offered, Value)> {
                     "name": {"type": "string"},
                     "section": {"type": "string", "description": "A page's section: Description, Properties, \
                         Methods, Events, Code Samples, Items..."}}},
+            }),
+        ),
+        (
+            Offered::App,
+            json!({
+                "name": "setup",
+                "description": "What Hangar needs on this computer: the Studio plugin (bridge) installed and its \
+                    version, Hangar's Rojo plugin, and whether Roblox Studio is installed. install installs or \
+                    updates the bridge, as Update bridge in Hangar does; Studio loads it on its next start. Use it \
+                    when Studio cannot reach Hangar.",
+                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                    "install": {"type": "boolean", "description": "Install or update the bridge first"}}},
             }),
         ),
         (
@@ -583,7 +603,7 @@ fn cloud_params() -> Value {
 fn sync_actions(host: HostKind) -> &'static [&'static str] {
     match host {
         HostKind::Studio => &["status", "import"],
-        HostKind::App => &["status", "resolve", "build", "import", "rojo", "log"],
+        HostKind::App => &["status", "resolve", "build", "import", "rojo", "log", "start", "stop"],
         _ => &["status", "resolve", "build", "import"],
     }
 }
@@ -711,11 +731,17 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
     match name {
         "task" => session.call(&parse::<SetTask>(args)?),
         "places" => match parse::<PlacesArgs>(args)? {
-            PlacesArgs { action: Some(PlacesAction::Open), open } => match (&open.place, open.place_id) {
-                (Some(_), Some(_)) => Err("open takes place or place_id, not both".into()),
-                (None, None) => Err("open needs place or place_id".into()),
-                _ => session.call(&open),
-            },
+            PlacesArgs { action: Some(PlacesAction::Open), open } => {
+                let picked = [open.place.is_some(), open.place_id.is_some(), open.baseplate, open.file.is_some()];
+                match picked.into_iter().filter(|picked| *picked).count() {
+                    0 => Err("open needs place, place_id, baseplate or file".into()),
+                    1 if open.version.is_some() && (open.baseplate || open.file.is_some()) => {
+                        Err("version goes with place or place_id".into())
+                    }
+                    1 => session.call(&open),
+                    _ => Err("open takes one of place, place_id, baseplate and file".into()),
+                }
+            }
             _ => Ok(places(cwd, &session.call(&ListPlaces)?, true)),
         },
         "lane" => Ok(match session.call(&parse::<LaneCall>(args)?)? {
@@ -781,6 +807,10 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                 let lines = session.call(&parse::<SyncLog>(args)?)?;
                 return Ok(if lines.is_empty() { "The log is empty.".into() } else { lines.join("\n") });
             }
+            if action == "start" || action == "stop" {
+                let place = parse::<SyncLog>(args)?.place;
+                return session.call(&PlaceSync { place, on: action == "start" });
+            }
             match session.call(&parse::<SyncCall>(args)?)? {
                 SyncReply::Status { targets, studios } => Ok(sync_status(session.cwd(), &targets, &studios)),
                 reply => serde_json::to_string(&reply).map_err(|error| error.to_string()),
@@ -798,6 +828,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             reply => settled(reply),
         },
         "wait" => settled(session.call(&parse::<WaitApproval>(args)?)?),
+        "setup" => Ok(setup(&session.call(&parse::<Setup>(args)?)?)),
         "skill" => match args.contains_key("name") {
             true => {
                 let call = parse::<GetSkill>(args)?;
@@ -838,6 +869,30 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         },
         _ => Err(format!("Unknown tool {name}")),
     }
+}
+
+/// What setup found, a line each, with what the user or the agent can do about it.
+fn setup(info: &SetupInfo) -> String {
+    let bundled = info.bridge_bundled;
+    let bridge = match (info.bridge_installed, info.bridge_version) {
+        (false, _) => "not installed; setup install installs it".to_string(),
+        (true, Some(version)) if version == bundled => format!("{version}, current"),
+        (true, Some(version)) => format!("{version}; Hangar carries {bundled}, and setup install updates it"),
+        (true, None) => format!("version unknown; Hangar carries {bundled}, and setup install updates it"),
+    };
+    let rojo = match &info.rojo {
+        RojoPluginState::Missing => "not installed; only places that sync with Rojo need it".to_string(),
+        RojoPluginState::Installed { rojo, current: true } => format!("Rojo {rojo}, current"),
+        RojoPluginState::Installed { rojo, current: false } => format!("Rojo {rojo}, outdated"),
+        RojoPluginState::RojoManager => "Rojo Manager's, which Hangar leaves alone".to_string(),
+    };
+    let studio = if info.studio { "installed" } else { "not found; the user installs it from create.roblox.com" };
+    let mut text = info.installed.as_ref().map(|done| format!("{done}
+")).unwrap_or_default();
+    let _ = writeln!(text, "Studio plugin (bridge): {bridge}.");
+    let _ = writeln!(text, "Rojo plugin: {rojo}. The user installs and updates it in Settings > Agents.");
+    let _ = write!(text, "Roblox Studio: {studio}.");
+    text
 }
 
 /// The game's places as an agent reads them, a line each: folder (from `cwd` where it can be), how

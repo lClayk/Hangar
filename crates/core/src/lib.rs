@@ -362,8 +362,9 @@ pub fn coverage(keys: &[Key], universe_id: u64, action: Action, now: SystemTime)
     }
 }
 
-/// A game's rule for every action, in each environment. New games ask before touching live and
-/// allow everything on test. Saved by action name, so reordering actions keeps the rules.
+/// A game's rule for every action, in each environment. New games allow reads on live, ask before
+/// the rest there (Luau on Roblox's servers can write), and allow everything on test. Saved by
+/// action name, so reordering actions keeps the rules.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(from = "SavedRules", into = "SavedRules")]
 pub struct Rules {
@@ -375,7 +376,6 @@ impl Default for Rules {
     fn default() -> Self {
         let mut live = [Rule::Ask; Action::ALL.len()];
         live[Action::ReadData as usize] = Rule::Allow;
-        live[Action::ExecuteLuau as usize] = Rule::Allow;
         live[Action::ReadConfig as usize] = Rule::Allow;
         Rules { live, test: [Rule::Allow; Action::ALL.len()] }
     }
@@ -826,6 +826,11 @@ impl Action {
             Action::Settings => &[("universe", "write"), ("universe.place", "write")],
             Action::Message => &[("universe-messaging-service", "publish")],
         }
+    }
+
+    /// Whether it can change the experience: everything but reads.
+    pub fn writes(self) -> bool {
+        !matches!(self, Action::ReadData | Action::ReadConfig)
     }
 
     pub fn label(self) -> &'static str {
@@ -1400,6 +1405,7 @@ mod tests {
     #[test]
     fn live_presets_leave_test_rules_alone() {
         let mut rules = Rules::default();
+        assert_eq!(rules.get(Env::Live, Action::ExecuteLuau), Rule::Ask, "Luau on live can write");
         rules.set(Env::Test, Action::Publish, Rule::Deny);
         rules.apply(RulePreset::ReadOnlyLive);
         assert_eq!(rules.get(Env::Live, Action::ReadData), Rule::Allow);

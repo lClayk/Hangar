@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use hangar_core::guidance::Block;
 pub use hangar_core::{
-    Action, Divergence, DivergenceKind, Env, Keep, Level, OpenStudio, PlaceIds, RojoAction, RojoDone, RojoSync, Rule,
-    Studio, StudioWrite, SyncMode, SyncState,
+    Action, Divergence, DivergenceKind, Env, Keep, Level, OpenStudio, PlaceIds, RojoAction, RojoDone, RojoPluginState,
+    RojoSync, Rule, Studio, StudioWrite, SyncMode, SyncState,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -687,7 +687,7 @@ pub struct PlaceInfo {
 /// game's places by name opens as the window's Open in Studio does: while it syncs, Studio syncs as
 /// usual (a published place's from its Hangar button); otherwise Studio opens it as it is. Any
 /// published place by `place_id`, or a saved `version` of either, opens as it is on Roblox, synced
-/// by nothing.
+/// by nothing; so do a new temporary `baseplate` and a place `file` in the agent's working directory.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct OpenPlace {
     #[serde(default)]
@@ -697,6 +697,35 @@ pub struct OpenPlace {
     /// A saved version, as numbered in the place's version history.
     #[serde(default)]
     pub version: Option<u64>,
+    #[serde(default)]
+    pub baseplate: bool,
+    /// An .rbxl or .rbxlx, relative to the agent's working directory.
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+}
+
+/// What Hangar needs on this computer, for the setup tool. With `install`, the bridge plugin is
+/// installed or updated first, as the window's Update bridge does.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct Setup {
+    #[serde(default)]
+    pub install: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SetupInfo {
+    /// HangarBridge.rbxm is in Studio's Plugins folder.
+    pub bridge_installed: bool,
+    /// The installed bridge's version, when Hangar recorded it.
+    pub bridge_version: Option<u32>,
+    /// The bridge version this Hangar carries.
+    pub bridge_bundled: u32,
+    /// Hangar's Rojo plugin, which places that sync with Rojo connect with.
+    pub rojo: RojoPluginState,
+    /// Roblox Studio is installed.
+    pub studio: bool,
+    /// What the install did, when asked for one; an install that failed is the call's error.
+    pub installed: Option<String>,
 }
 
 /// Opens the session's lane on a place (the place's folder in the session's working copy, synced
@@ -843,6 +872,16 @@ pub struct TargetSync {
     /// A lane or place that syncs with Rojo: where Rojo stands, and its backups.
     #[serde(default)]
     pub rojo: Option<RojoSync>,
+}
+
+/// Starts (`on`) or stops one of the game's places' own sync, as the tray's Sync menu does: `place`,
+/// else the session's lane's place, else the game's only place. Replies with what happened, in a
+/// sentence. A protected place's sync is the user's alone.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct PlaceSync {
+    #[serde(default)]
+    pub place: Option<String>,
+    pub on: bool,
 }
 
 /// A sync's whole log, oldest first, as far as Hangar keeps it (2000 lines): a tool server's own
@@ -1049,9 +1088,12 @@ calls! {
     /// Import and resolve may wait on Studio for a minute.
     SyncCall => sync -> SyncReply, 120;
     SyncLog => log -> Vec<String>, 15;
+    /// Starting waits for a Rojo, Argon or custom server to listen.
+    PlaceSync => place_sync -> String, 120;
     Render => render -> Rendered, 90;
     ListSkills => skills -> Vec<SkillSummary>, 15;
     GetSkill => skill -> Skill, 15;
+    Setup => setup -> SetupInfo, 30;
     /// Anything still waiting is denied. Ending an ended session is fine.
     EndSession => end -> (), 15;
 }

@@ -17,9 +17,10 @@ use hangar_cloud::{ApiKey, ItemKind, Owner, Reach, key_owner, secrets};
 use hangar_control::{
     Action, ActionReply, ActionRequest, ApprovalId, AssetType, ClientInfo, CloudCall, ControlError, EndSession,
     GetSkill, Handler, HostKind, ImportFolder, ItemFields, Lane, LaneCall, ListPlaces, ListSkills, LuauContext,
-    LuauResult, Notifier, OpenPlace, Output, PlaceInfo, Playtest, PlaytestStatus, ReadOutput, Register, Registered,
-    Render, Rendered, RunLuau, SessionId, SetTask, SettingsChange, Side, Skill as SkillReply, SkillSummary, StudioCall,
-    StudioReply, SyncCall, SyncLog, SyncReply, TargetSync, TaskOutcome, VersionType,
+    LuauResult, Notifier, OpenPlace, Output, PlaceInfo, PlaceSync, Playtest, PlaytestStatus, ReadOutput, Register,
+    Registered, Render, Rendered, RunLuau, SessionId, SetTask, SettingsChange, Setup, SetupInfo, Side,
+    Skill as SkillReply, SkillSummary, StudioCall, StudioReply, SyncCall, SyncLog, SyncReply, TargetSync, TaskOutcome,
+    VersionType,
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
@@ -42,6 +43,8 @@ const MULTIPLAYER_BRIDGE: u32 = 3;
 /// What an agent or the window hears when a Studio cannot reach Hangar for want of the bridge.
 const NO_BRIDGE: &str =
     "Hangar's Studio bridge is not installed, so Studio cannot reach Hangar. Install it in Settings > Agents.";
+/// The place `places open` opens for a baseplate: a baseplate and a spawn, as an XML place file.
+const BASEPLATE: &str = include_str!("baseplate.rbxlx");
 
 pub struct Hub {
     state: Mutex<State>,
@@ -474,21 +477,29 @@ impl Hub {
         (self.changed)();
         let hub = self.me.upgrade();
         std::thread::spawn(move || {
-            let Some(hub) = hub else { return };
-            let result = match install::plugins_dir() {
-                Some(plugins) => install::install_bridge(&plugins, &hub.data),
-                None => Err("Studio has no plugins folder here".into()),
-            };
-            let fresh = bridge_status(&hub.data);
-            let mut state = hub.lock();
-            if result.is_ok() {
-                track(Usage::BridgeInstalled { update: state.bridge.installed });
+            if let Some(hub) = hub {
+                let _ = hub.install_bridge_now();
             }
-            let rojo = std::mem::take(&mut state.bridge.rojo);
-            state.bridge = BridgeStatus { last: Some(result), rojo, ..fresh };
-            drop(state);
-            (hub.changed)();
         });
+    }
+
+    /// Builds and installs the bridge plugin on this thread, then Settings shows how it went. The
+    /// window's Update bridge and the setup tool both end here.
+    fn install_bridge_now(&self) -> Result<String, String> {
+        let result = match install::plugins_dir() {
+            Some(plugins) => install::install_bridge(&plugins, &self.data),
+            None => Err("Studio has no plugins folder here".into()),
+        };
+        let fresh = bridge_status(&self.data);
+        let mut state = self.lock();
+        if result.is_ok() {
+            track(Usage::BridgeInstalled { update: state.bridge.installed });
+        }
+        let rojo = std::mem::take(&mut state.bridge.rojo);
+        state.bridge = BridgeStatus { last: Some(result.clone()), rojo, ..fresh };
+        drop(state);
+        (self.changed)();
+        result
     }
 
     /// Downloads Rojo's plugin for the installed Rojo and installs it with HangarRojo, off this
@@ -742,14 +753,19 @@ impl Hub {
             _ => {}
         }
         let mut close: Vec<TargetId> = Vec::new();
-        let mut forget: Option<String> = None;
+        // Places whose syncs, servers and Studios end: a removed place, or every place of a removed game.
+        let mut forget: Vec<String> = Vec::new();
         let mut edited: Option<(WorkspaceId, String, (PlaceIds, PathBuf))> = None;
         let mut flagged: Option<(WorkspaceId, String)> = None;
         {
             let mut state = self.lock();
             if let Command::RemovePlace { workspace, place } = &command {
                 let w = state.account.workspaces.iter().find(|w| w.id == *workspace);
-                forget = w.and_then(|w| w.places.get(*place)).map(|p| place_key(*workspace, &p.name));
+                forget.extend(w.and_then(|w| w.places.get(*place)).map(|p| place_key(*workspace, &p.name)));
+            }
+            if let Command::RemoveWorkspace { workspace } = &command {
+                let w = state.account.workspaces.iter().find(|w| w.id == *workspace);
+                forget.extend(w.into_iter().flat_map(|w| &w.places).map(|p| place_key(*workspace, &p.name)));
             }
             if let Command::SetPlaceFlag { workspace, place, .. } = &command {
                 let w = state.account.workspaces.iter().find(|w| w.id == *workspace);
@@ -792,7 +808,7 @@ impl Hub {
             }
         }
         self.close_lanes(close);
-        if let Some(key) = forget {
+        for key in forget {
             self.in_order(key.clone(), move |hub| {
                 if let Err(error) = hub.engine.remove_place(&key) {
                     hub.notice(error);
@@ -995,6 +1011,13 @@ impl Hub {
     /// Starts or stops a place's sync from its own folder, in its mode.
     fn sync(&self, workspace: WorkspaceId, name: &str, on: bool) {
         self.set_notice(None);
+        if let Err(error) = self.set_sync(workspace, name, on) {
+            self.notice(error);
+        }
+    }
+
+    /// Starts or stops the place's own sync; the window and agents (`place_sync`) both end here.
+    fn set_sync(&self, workspace: WorkspaceId, name: &str, on: bool) -> Result<(), String> {
         let result = match on {
             false => {
                 self.engine.stop(&TargetId::place(&place_key(workspace, name)));
@@ -1009,10 +1032,10 @@ impl Hub {
                 track(Usage::SyncStarted { sync: (&place.mode).into() });
             }
         }
-        match result {
-            Ok(()) => (self.changed)(),
-            Err(error) => self.notice(error),
+        if result.is_ok() {
+            (self.changed)();
         }
+        result
     }
 
     fn place_name(&self, workspace: WorkspaceId, place: usize) -> Option<String> {
@@ -1860,6 +1883,13 @@ impl Handler for Hub {
                     env.label().to_lowercase()
                 )));
             }
+            // Leaving env out never changes live: a game with only live names it for anything but reads.
+            (None, Some(Env::Live)) if linked(Env::Live) && call.call.action().writes() => {
+                return Err(ControlError::bad(format!(
+                    "{} changes the live experience, this game's only one, so pass env live to do it there.",
+                    call.call.action().label()
+                )));
+            }
             (None, Some(env)) if linked(env) => env,
             (None, Some(env)) => {
                 return Err(ControlError::bad(format!(
@@ -1875,7 +1905,7 @@ impl Handler for Hub {
         };
         let action = call.call.action();
         let copy = state.sessions[&session].copy.clone();
-        // A file is the agent's, relative to its working directory, never Hangar's.
+        // A file is the agent's, inside its working directory, never Hangar's or another folder's.
         let cwd = state.sessions[&session].cwd.clone();
         let file = match &mut call.call {
             CloudCall::UploadAsset { file, .. } => Some(file),
@@ -1885,8 +1915,9 @@ impl Handler for Hub {
             | CloudCall::EditPass { fields, .. } => fields.icon.as_mut(),
             _ => None,
         };
-        if let Some(file) = file.filter(|file| file.is_relative()) {
-            *file = normalize(&cwd.join(&*file));
+        if let Some(file) = file {
+            let outside = || ControlError::bad("The file must be inside your working directory.");
+            *file = inside(&cwd, file).ok_or_else(outside)?;
         }
         // A call that cannot work, or a place it cannot reach, is refused before the user is asked.
         unfit(&call.call).map_or(Ok(()), |problem| Err(ControlError::bad(problem)))?;
@@ -2021,6 +2052,9 @@ impl Handler for Hub {
     }
 
     fn open_place(&self, session: SessionId, call: OpenPlace) -> Result<String, ControlError> {
+        if call.baseplate || call.file.is_some() {
+            return self.open_file(session, call.file.as_deref());
+        }
         let (workspace, found) = {
             let state = self.lock();
             let s = Self::session(&state, session)?;
@@ -2333,9 +2367,89 @@ impl Handler for Hub {
         self.end_session(session);
         Ok(())
     }
+
+    fn place_sync(&self, session: SessionId, call: PlaceSync) -> Result<String, ControlError> {
+        let (workspace, name) = {
+            let state = self.lock();
+            let s = Self::session(&state, session)?;
+            let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
+            let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
+            let only = || match w.places.as_slice() {
+                [only] => Some(only.name.clone()),
+                _ => None,
+            };
+            let name = call.place.or_else(|| s.lane.as_ref().map(|l| l.place.clone())).or_else(only);
+            let name = name.ok_or_else(|| ControlError::bad("Pass place: the game has several. See places."))?;
+            let found = w.places.iter().find(|p| p.name == name);
+            let found = found.ok_or_else(|| ControlError::bad(format!("No place named {name}. See places.")))?;
+            if w.protects(found) {
+                return Err(ControlError::bad(format!(
+                    "{name} is protected, so its sync is the user's. lane open gives you a Studio of your own."
+                )));
+            }
+            (w.id, name)
+        };
+        // After the window's commands for the place, so the user's last click and this stay in order.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (on, key) = (call.on, place_key(workspace, &name));
+        let place = name.clone();
+        self.in_order(key, move |hub| _ = tx.send(hub.set_sync(workspace, &place, on)));
+        let done = rx.recv().map_err(|_| ControlError::new("The sync did not answer", 500))?;
+        done.map_err(ControlError::bad)?;
+        Ok(match on {
+            true => format!("{name} syncs now. Studios that open it connect as the user's do."),
+            false => format!("{name}'s sync is off."),
+        })
+    }
+
+    fn setup(&self, session: SessionId, call: Setup) -> Result<SetupInfo, ControlError> {
+        Self::session(&self.lock(), session)?;
+        let installed = match call.install {
+            true => Some(self.install_bridge_now().map_err(ControlError::bad)?),
+            false => None,
+        };
+        let bridge = bridge_status(&self.data);
+        Ok(SetupInfo {
+            bridge_installed: bridge.installed,
+            bridge_version: bridge.version,
+            bridge_bundled: bridge.bundled,
+            rojo: bridge.rojo.state,
+            studio: studio_installed(),
+            installed,
+        })
+    }
 }
 
 impl Hub {
+    /// Opens a place file in a shown Studio, synced by nothing (`places open`): `file`, inside the
+    /// session's working directory, or else a new baseplate in a folder of its own in the temp folder.
+    fn open_file(&self, session: SessionId, file: Option<&Path>) -> Result<String, ControlError> {
+        let cwd = Self::session(&self.lock(), session)?.cwd.clone();
+        let path = match file {
+            Some(file) => {
+                let place = |path: &PathBuf| {
+                    let ext = path.extension().unwrap_or_default();
+                    (ext.eq_ignore_ascii_case("rbxl") || ext.eq_ignore_ascii_case("rbxlx")) && path.is_file()
+                };
+                inside(&cwd, file).filter(place).ok_or_else(|| {
+                    ControlError::bad("file must be an .rbxl or .rbxlx file inside your working directory.")
+                })?
+            }
+            None => {
+                let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
+                let folder = std::env::temp_dir().join("Hangar").join(format!("baseplate-{stamp}"));
+                let path = folder.join("Baseplate.rbxlx");
+                std::fs::create_dir_all(&folder)
+                    .and_then(|()| std::fs::write(&path, BASEPLATE))
+                    .map_err(|e| ControlError::bad(format!("Could not write the baseplate: {e}")))?;
+                path
+            }
+        };
+        crate::platform::open_link(&path.to_string_lossy())
+            .map_err(|error| ControlError::bad(format!("Could not open Studio: {error}")))?;
+        Ok(format!("Opening {} in Studio; nothing syncs it.", path.display()))
+    }
+
     /// Adds `kind` to the session's current entry's activity, and tells the window.
     fn record(&self, session: SessionId, kind: EventKind) {
         let mut state = self.lock();
@@ -2365,6 +2479,16 @@ fn bridge_status(data: &Path) -> BridgeStatus {
         last: None,
         rojo: RojoPlugin { state: rojo_plugin(&plugins, data), ..RojoPlugin::default() },
     }
+}
+
+/// Whether Roblox Studio is installed where its installer puts it. A few folder reads.
+fn studio_installed() -> bool {
+    if cfg!(target_os = "macos") {
+        return Path::new("/Applications/RobloxStudio.app").is_dir();
+    }
+    let roots = ["LOCALAPPDATA", "ProgramFiles(x86)"].into_iter().filter_map(std::env::var_os);
+    let versions = roots.filter_map(|root| std::fs::read_dir(Path::new(&root).join("Roblox").join("Versions")).ok());
+    versions.flatten().flatten().any(|version| version.path().join("RobloxStudioBeta.exe").is_file())
 }
 
 /// Which Rojo plugin is in Studio's Plugins folder: Hangar's, Rojo Manager's, or neither.
@@ -3437,6 +3561,22 @@ mod tests {
     }
 
     #[test]
+    fn leaving_env_out_never_changes_a_live_only_game() {
+        let (_dir, hub) = hub();
+        hub.lock().account.workspaces[1].set_experience(Env::Test, None);
+        let session = register(&hub, &folder(&hub, 1)).unwrap().session;
+        let call = |action: &str, params: Value| -> ActionRequest {
+            serde_json::from_value(json!({"action": action, "params": params})).unwrap()
+        };
+        let write = call("write_datastore", json!({"datastore": "PlayerData", "entry": "1", "value": 1}));
+        let refused = hub.request(session, write).unwrap_err();
+        assert!(refused.message.contains("pass env live"), "{}", refused.message);
+        // A read still goes to live; it fails only for the demo key's missing secret.
+        let read = hub.request(session, call("read_datastore", json!({"datastore": "PlayerData", "entry": "1"})));
+        assert!(!read.is_err_and(|e| e.message.contains("pass env")));
+    }
+
+    #[test]
     fn an_ended_session_never_runs_what_the_user_allowed() {
         let (_dir, hub) = hub();
         let workspace = hub.lock().account.workspaces[0].id;
@@ -3467,6 +3607,14 @@ mod tests {
         let error = hub.request(session, request("publish", "test", json!({"place": "Lobby"}))).unwrap_err();
         assert!(error.message.contains("no test place ID"), "{}", error.message);
         assert_eq!(events(&hub), before);
+
+        // A file outside the working directory is refused, absolute or climbing out of it.
+        let elsewhere = game.parent().unwrap().join("secret.png");
+        for file in [Path::new("../secret.png"), elsewhere.as_path()] {
+            let upload = json!({"file": file, "name": "Icon", "type": "image"});
+            let error = hub.request(session, request("upload_asset", "live", upload)).unwrap_err();
+            assert!(error.message.contains("inside your working directory"), "{}", error.message);
+        }
 
         // A relative file is the agent's, and the approval shows its full path.
         let upload = json!({"file": "art/icon.png", "name": "Icon", "type": "image"});
@@ -3510,7 +3658,7 @@ mod tests {
         let lobby = game.places[0].name.clone();
         let (id, universe) = game.published(&game.places[0]).unwrap();
         let open = |place: Option<&str>, place_id: Option<u64>, version: Option<u64>| {
-            to_open(game, &OpenPlace { place: place.map(Into::into), place_id, version })
+            to_open(game, &OpenPlace { place: place.map(Into::into), place_id, version, ..OpenPlace::default() })
         };
         let own = Ok(ToOpen::Own { name: lobby.clone(), published: true });
         assert_eq!(open(Some(&lobby), None, None), own);
