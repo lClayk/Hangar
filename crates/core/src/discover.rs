@@ -56,7 +56,7 @@ pub fn project(folder: &Path, game: Option<&Path>) -> Found {
 /// unnamed default project the folder's name.
 fn project_name(folder: &Path, file: &str) -> Option<String> {
     let text = fs::read_to_string(folder.join(file)).ok()?;
-    let json = jsonc_parser::parse_to_serde_value(&text, &Default::default()).ok()??;
+    let json = jsonc_parser::parse_to_serde_value::<serde_json::Value>(&text, &Default::default()).ok()?;
     match json.get("name") {
         Some(name) => name.as_str().map(str::to_string).filter(|name| !name.trim().is_empty()),
         None if DEFAULT_PROJECTS.contains(&file) => Some(folder.file_name()?.to_string_lossy().into_owned()),
