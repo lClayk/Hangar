@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::command::Command;
-use crate::store::{SetAside, set_aside};
+use crate::store::{SetAside, set_aside, write_atomic};
 use crate::{PlaceIds, SyncMode, WorkspaceId};
 
 /// A setting with a few named options, shown as a segmented control.
@@ -242,6 +242,8 @@ pub struct Settings {
     pub new_studios: NewStudios,
     pub idle_close: IdleClose,
     pub keep_cursor: KeepCursor,
+    /// Hidden Studios make sound. Off by default: Hangar mutes them (Windows only).
+    pub hidden_sound: bool,
     pub editor: Editor,
     pub unanswered: Unanswered,
     pub expiry_warning: ExpiryWarning,
@@ -315,12 +317,7 @@ impl Settings {
     /// Writes the settings, replacing the file whole so a crash never leaves half of it.
     pub fn save(&self) -> io::Result<()> {
         let path = file().ok_or_else(|| io::Error::other("no data folder"))?;
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let temp = path.with_extension("json.tmp");
-        fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(temp, path)
+        write_atomic(&path, &serde_json::to_vec_pretty(self)?)
     }
 }
 

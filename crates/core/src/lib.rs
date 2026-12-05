@@ -28,7 +28,7 @@ pub use settings::{
     SyncTool, Theme, Unanswered, custom_background, data_dir,
 };
 pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, PlaceStudio, RojoPlugin, RojoPluginState, Snapshot};
-pub use store::{SetAside, Store};
+pub use store::{SetAside, Store, write_atomic};
 
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};

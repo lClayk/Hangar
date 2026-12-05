@@ -60,6 +60,8 @@ A place is a Rojo project folder, used as it is. Each place picks a sync tool:
 - **Protected**: keeps files out of the live place's Studio. Off by default.
 - **Playtest sync**: sends file edits into a running playtest. Running scripts keep their old code until restart. Turn it on first in Settings > Places > Advanced.
 
+A place that syncs when Hangar quits or updates syncs again when it next starts; one you stopped stays off. Its journal and Rojo's Backups stay in its menu while it does not sync.
+
 **Tools.** Settings > Tools lists the tools in Rokit's global manifest with the version it pinned, and Rojo, Lune, Wally, Selene and StyLua while it lacks them. Install and Update run Rokit in a console, installing Rokit first when it is missing. A project's own `rokit.toml` pins stay as they are.
 
 Defaults for new places are in Settings > Places. Click a place's sync status for diagnostics: each Studio's revision, file errors and the sync log. In Team Create, one Studio syncs and the others show who.
@@ -71,7 +73,7 @@ Defaults for new places are in Settings > Places. Click a place's sync status fo
 
 Lanes show under their place on the Places page, with their changed files. While any Studio is open, the Studios button in the title bar counts them and how many are hidden. It lists every lane Studio to show, hide or close, then your own Studios with the place each syncs, which it shows, hides or closes only when Hangar opened them. The tray lists the hidden lanes too. An agent that comes back after Hangar restarts gets its lane back while that lane's Studio is still open.
 
-Playtests in a hidden Studio never grab your cursor. Keep your cursor in Settings > Agents sets whether agents may ask for the same in a shown Studio.
+Playtests in a hidden Studio never grab your cursor. Keep your cursor in Settings > Agents sets whether agents may ask for the same in a shown Studio. On Windows, hidden Studios are muted until shown; Mute hidden Studios in Settings > Agents turns that off.
 
 ## Keys and rules
 

@@ -1530,30 +1530,42 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 .child(bridge(view, cx).mb(px(8.)))
                 .child(rojo_plugin(view, cx))
                 .child(h2("Studio"))
-                .child(card([
-                    setting(
-                        "New Studio windows",
-                        Some("Agent: shown unless the agent hides it. You can show or hide one any time."),
-                        choice(view, "new-studios", s.new_studios, |s, v| s.new_studios = v, cx),
-                    )
-                    .into_any_element(),
-                    setting(
-                        "Close an idle Studio after",
-                        Some("Once no agent has used it for this long."),
-                        choice(view, "idle-close", s.idle_close, |s, v| s.idle_close = v, cx),
-                    )
-                    .into_any_element(),
-                    setting(
-                        "Keep your cursor",
-                        Some(
-                            "Playtests in a hidden Studio leave your mouse alone. Agents can ask for it in a shown \
+                .child(card(
+                    [
+                        setting(
+                            "New Studio windows",
+                            Some("Agent: shown unless the agent hides it. You can show or hide one any time."),
+                            choice(view, "new-studios", s.new_studios, |s, v| s.new_studios = v, cx),
+                        )
+                        .into_any_element(),
+                        setting(
+                            "Close an idle Studio after",
+                            Some("Once no agent has used it for this long."),
+                            choice(view, "idle-close", s.idle_close, |s, v| s.idle_close = v, cx),
+                        )
+                        .into_any_element(),
+                        setting(
+                            "Keep your cursor",
+                            Some(
+                                "Playtests in a hidden Studio leave your mouse alone. Agents can ask for it in a shown \
                              one too, and with Agent turn it off.",
-                        ),
-                        choice(view, "keep-cursor", s.keep_cursor, |s, v| s.keep_cursor = v, cx),
-                    )
-                    .into_any_element(),
-                    editor_row(view, cx).into_any_element(),
-                ]))
+                            ),
+                            choice(view, "keep-cursor", s.keep_cursor, |s, v| s.keep_cursor = v, cx),
+                        )
+                        .into_any_element(),
+                        editor_row(view, cx).into_any_element(),
+                    ]
+                    .into_iter()
+                    // Muting is Windows only.
+                    .chain(cfg!(windows).then(|| {
+                        setting(
+                            "Mute hidden Studios",
+                            Some("A hidden Studio makes no sound until you show it."),
+                            toggle(view, "mute-hidden", !s.hidden_sound, |s, on| s.hidden_sound = !on, cx),
+                        )
+                        .into_any_element()
+                    })),
+                ))
                 .child(h2("Approvals"))
                 .child(card([setting(
                     "When nobody answers",

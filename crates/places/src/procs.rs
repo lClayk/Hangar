@@ -18,13 +18,19 @@ pub fn no_window(command: &mut Command) {
 }
 
 #[cfg(windows)]
-pub use platform::{Job, connection_owner, kill_process, listeners, parent_process, process_name, wait_exit};
+pub use platform::{Job, children, connection_owner, kill_process, listeners, parent_process, process_name, wait_exit};
 
 #[cfg(target_os = "macos")]
 #[path = "procs_macos.rs"]
 mod platform;
 #[cfg(target_os = "macos")]
 pub use platform::{Job, connection_owner, kill_process, listeners, parent_process, pids, process_name, wait_exit};
+
+/// The running processes `pid` started, even after it exited.
+#[cfg(target_os = "macos")]
+pub fn children(pid: u32) -> Vec<u32> {
+    pids().unwrap_or_default().into_iter().filter(|child| parent_process(*child) == Some(pid)).collect()
+}
 
 /// Whether `pid` is a running Roblox Studio.
 pub fn is_studio(pid: u32) -> bool {
@@ -158,6 +164,26 @@ mod platform {
             close(snapshot);
             parent
         }
+    }
+
+    /// The running processes `pid` started. Windows keeps a process's parent ID after the parent
+    /// exits, so this finds them even then.
+    pub fn children(pid: u32) -> Vec<u32> {
+        let mut children = Vec::new();
+        // SAFETY: a snapshot read with a correctly sized entry, closed below.
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return children };
+            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+            while more {
+                if entry.th32ParentProcessID == pid && entry.th32ProcessID != pid {
+                    children.push(entry.th32ProcessID);
+                }
+                more = Process32NextW(snapshot, &mut entry).is_ok();
+            }
+            close(snapshot);
+        }
+        children
     }
 
     /// Force-end one process. Callers check first that it is a process Hangar started.

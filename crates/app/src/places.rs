@@ -601,7 +601,11 @@ fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &m
         .collect();
     let studio = lane.studio;
     let (place, number, folder) = (lane.place.clone(), lane.lane, lane.folder.clone());
-    let close = place.clone();
+    let close = workspace.places.iter().position(|p| p.name == lane.place).map(|place| crate::hidden::LaneRef {
+        workspace: workspace.id,
+        place,
+        lane: number,
+    });
     let playtest = lane.playtest.map(|players| match players {
         0 => "Playtest · server".to_string(),
         1 => "Playtest · 1 player".to_string(),
@@ -649,9 +653,14 @@ fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &m
                 ),
         )
         .child(
-            button_sm(eid("lane-close", key), "Close", Tone::Secondary).on_click(
-                cx.listener(move |this, _, _, cx| this.set_studio(close.clone(), number, Studio::Closed, cx)),
-            ),
+            // Closing asks first, as in the Studios sheet: unsaved work in that Studio is lost.
+            button_sm(eid("lane-close", key), "Close", Tone::Secondary).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    if let Some(lane) = close {
+                        this.confirm(Confirm::CloseStudio(Some(lane)), window, cx);
+                    }
+                },
+            )),
         );
     let mut rows = vec![row.into_any_element()];
     let old = old_bridge(view, &lane.sync, eid("lane-bridge", key), cx);

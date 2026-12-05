@@ -254,7 +254,7 @@ impl Host {
         let expiring: HashSet<String> = alerts.expiring.into_iter().map(|(warning, _)| warning).collect();
         if expiring != self.expiring {
             if let (Some(file), Ok(json)) = (warned_file(), serde_json::to_vec(&expiring)) {
-                let _ = std::fs::write(file, json);
+                let _ = hangar_core::write_atomic(&file, &json);
             }
             self.expiring = expiring;
         }
@@ -455,6 +455,7 @@ pub fn run() {
     });
     let bridge =
         hub.engine().listen().inspect_err(|error| hub.notice(format!("Studio's bridge cannot reach Hangar: {error}")));
+    hub.start_places();
     let parent = platform::parent().map_or("unknown".into(), |(pid, name)| format!("{name} {pid}"));
     let port = bridge.as_ref().map_or_else(|error| format!("unavailable, {error}"), u16::to_string);
     let build = if cfg!(debug_assertions) { "debug" } else { "release" };

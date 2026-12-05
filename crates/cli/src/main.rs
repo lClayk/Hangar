@@ -381,9 +381,12 @@ fn import_through(client: &Client, folder: &Path, name: &str) -> Result<String, 
     }
 }
 
+/// Imports through a session of a host without `ImportFolder` (`hangar-sync serve`). The session
+/// works in the folder's parent, since an import must land strictly inside its working directory.
 fn import_in_session(client: &Client, folder: &Path, name: &str) -> Result<SyncReply, ClientError> {
     let client_info = ClientInfo { name: "hangar-sync".into(), version: VERSION.into() };
-    let register = Register { client: client_info, cwd: folder.to_path_buf(), pid: std::process::id(), resume: None };
+    let cwd = folder.parent().unwrap_or(folder).to_path_buf();
+    let register = Register { client: client_info, cwd, pid: std::process::id(), resume: None };
     let session = client.call(None, &register)?.session;
     let SyncReply::Status { studios, .. } = client.call(Some(session), &SyncCall::Status)? else {
         return Err(ClientError::Unreachable("an unexpected reply".into()));
