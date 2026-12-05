@@ -503,7 +503,10 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
                     this.open_menu(MenuKind::RulePresets, at, Anchor::TopRight, cx)
                 })),
         );
-    page(top, body("rules").child(column().child(card(rows))))
+    // Rules gate Open Cloud only; say so where users set them.
+    let reach = "Rules cover Open Cloud. In the place's own Studio, agents run Luau and playtests without them, with \
+                 whatever access Studio has. Protected moves agents to a lane of their own.";
+    page(top, body("rules").child(column().child(card(rows)).child(meta(reach).pt(px(10.)).px(px(4.)))))
 }
 
 /// The key Hangar uses for `action` in the universe, under its rule: its name, "+N" when other

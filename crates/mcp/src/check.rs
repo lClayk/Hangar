@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use hangar_core::Diagnostic;
@@ -133,7 +134,11 @@ fn definitions(data: &Path) -> Result<PathBuf, String> {
         return Ok(path);
     }
     std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| e.to_string())?;
-    let partial = path.with_extension("partial");
+    // Checks run side by side, and other sessions share the folder: each fetch writes its own partial
+    // file, as docs does, and the last rename wins.
+    static FETCHES: AtomicU64 = AtomicU64::new(0);
+    let fetch = FETCHES.fetch_add(1, Ordering::Relaxed);
+    let partial = path.with_extension(format!("{}-{fetch}.partial", std::process::id()));
     let fetched = Command::new("curl")
         .args(["--fail", "--silent", "--show-error", "--location", "--max-time", "60", "--output"])
         .arg(&partial)
@@ -145,6 +150,7 @@ fn definitions(data: &Path) -> Result<PathBuf, String> {
         Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_string()),
         Err(error) => Err(error.to_string()),
     };
+    let _ = std::fs::remove_file(&partial);
     match fetched {
         Ok(()) => Ok(path),
         Err(_) if age.is_some() => Ok(path),

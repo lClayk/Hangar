@@ -204,6 +204,12 @@ impl NewPlaces {
         let mode = mode.unwrap_or_else(|| self.mode());
         Command::AddPlace { workspace, name, ids, folder, mode, two_way: self.two_way, protected: self.protected }
     }
+
+    /// The command adding game `name` for the live experience `live`, with `places` (name, live place
+    /// ID, folder) synced by the default tool with these switches.
+    pub fn add_game(self, name: String, live: u64, places: Vec<(String, u64, PathBuf)>) -> Command {
+        Command::AddGame { name, live, places, mode: self.mode(), two_way: self.two_way, protected: self.protected }
+    }
 }
 
 /// Windows notifications, shown while Hangar is not in front.

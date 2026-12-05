@@ -34,6 +34,17 @@ pub enum Command {
         test: Option<u64>,
         folder: Option<PathBuf>,
     },
+    /// Adds a game for the live experience `live`, named `name`, with places as `AddPlace` adds them,
+    /// each (name, live place ID, folder): a Rojo Manager import's projects of an experience no game
+    /// has. One command, so the places reach the game the command made.
+    AddGame {
+        name: String,
+        live: u64,
+        places: Vec<(String, u64, PathBuf)>,
+        mode: SyncMode,
+        two_way: bool,
+        protected: bool,
+    },
     /// The last workspace stays.
     RemoveWorkspace {
         workspace: WorkspaceId,
@@ -234,6 +245,18 @@ impl Command {
                 new.folder = folder.clone();
                 new.reload_skills();
                 account.workspaces.push(new);
+                Applied::Account
+            }
+            Command::AddGame { name, live, places, mode, two_way, protected } => {
+                let mut game = Workspace::new(WorkspaceId(account.next_id()), name.clone(), Some(*live), None);
+                for (place, id, folder) in places {
+                    let taken: Vec<String> = game.places.iter().map(|p| p.name.clone()).collect();
+                    let ids = PlaceIds { live: Some(*id), test: None };
+                    let new = Place::new(crate::unique_name(place, &taken), ids, folder.clone(), mode.clone());
+                    game.places.push(Place { two_way: *two_way, protected: *protected, ..new });
+                }
+                game.reload_skills();
+                account.workspaces.push(game);
                 Applied::Account
             }
             Command::RemoveWorkspace { workspace: id } => {

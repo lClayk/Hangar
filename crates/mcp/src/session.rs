@@ -3,19 +3,22 @@
 //!
 //! - The Hangar app, or `hangar-sync serve`: the control file naming the port
 //!   (`Client::for_bridge`). Registering says which kind of host it is (`HostKind`).
-//! - Nothing, on a machine that uses the Hangar app (its account.json exists): the app's control
-//!   file, so its sessions say "Hangar is not running" instead of taking the app's port.
+//! - Nothing, on a machine that uses the Hangar app (its account.json exists): the app, started
+//!   in the background from beside this exe (`launch_app`). When that fails, sessions say "Hangar
+//!   is not running" instead of taking the app's port.
 //! - Nothing else: this process hosts the bridge itself, with a Studio-only target in the working
 //!   directory and the control API on the port (`Hosted`), and registers with it like any agent
 //!   tool. Other sessions then attach to it.
 //!
-//! A host that goes away is looked for again on the next call (unless it was the app, which the
-//! user restarts), and a host that no longer knows the session (it restarted) gets a new
-//! registration. The session ends when stdin closes.
+//! A host that goes away is looked for again on the next call (the app is started again), and a
+//! host that no longer knows the session (it restarted) gets a new registration. The session ends
+//! when stdin closes.
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use hangar_control::{
     Call, Client, ClientError, ClientInfo, ControlError, ControlServer, EndSession, HostKind, Register, Registered,
@@ -149,12 +152,12 @@ impl Session {
 
     /// Calls the host for this session. A host that restarted no longer knows it: register again
     /// and call once more, which is safe since the host ran nothing for the unknown session. A
-    /// host other than the app that went away is looked for again the same way.
+    /// host that went away is looked for (or the app started) again the same way.
     pub fn call<C: Call>(&self, call: &C) -> Result<C::Reply, String> {
-        let (client, id, host) = self.live()?;
+        let (client, id, _) = self.live()?;
         match client.call(Some(id), call) {
             Err(ClientError::Refused(error)) if error.status == ControlError::UNKNOWN_SESSION => {}
-            Err(ClientError::NotRunning) if host != HostKind::App => {}
+            Err(ClientError::NotRunning) => {}
             reply => return reply.map_err(|error| error.to_string()),
         }
         let (client, id, _) = self.reconnect(id)?;
@@ -234,13 +237,52 @@ fn connect(port: u16, cwd: &Path, info: &ClientInfo, resume: Option<SessionId>) 
     let data = hangar_core::data_dir().ok_or("No data folder found; set HANGAR_DATA_DIR")?;
     if data.join("account.json").is_file() {
         let client = Client::locate();
-        let registered = client.call(None, &register).map_err(|error| error.to_string())?;
+        let registered = match client.call(None, &register) {
+            Err(ClientError::NotRunning) => launch_app(&client, &register),
+            reply => reply,
+        };
+        let registered = registered.map_err(|error| error.to_string())?;
         return Ok(Live { client, registered, hosted: None, output_seen: 0 });
     }
     let hosted = Hosted::start(port, cwd, data)?;
     let client = Client::for_bridge(port).ok_or("The bridge this process hosts has no control file")?;
     let registered = client.call(None, &register).map_err(|error| error.to_string())?;
     Ok(Live { client, registered, hosted: Some(hosted), output_seen: 0 })
+}
+
+/// How long a Hangar started by `launch_app` may take to answer: it loads the account and starts
+/// the places' syncs first.
+const LAUNCH_WAIT: Duration = Duration::from_secs(30);
+
+/// Starts the Hangar beside this exe in the background (no window, as at sign-in) and registers
+/// with it once its control API answers. `NotRunning` when there is no Hangar here to start, or it
+/// did not answer in time.
+fn launch_app(client: &Client, register: &Register) -> Result<Registered, ClientError> {
+    let app = std::env::current_exe()
+        .map_err(|_| ClientError::NotRunning)?
+        .with_file_name(format!("Hangar{}", std::env::consts::EXE_SUFFIX));
+    let mut command = Command::new(app);
+    // Detached, so it outlives this session, and off stdio, which is the MCP channel.
+    command.arg("--background").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    command.spawn().map_err(|_| ClientError::NotRunning)?;
+    let deadline = Instant::now() + LAUNCH_WAIT;
+    loop {
+        match client.call(None, register) {
+            Err(ClientError::NotRunning) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            reply => return reply,
+        }
+    }
 }
 
 /// The bridge port served by this process: a Hangar Sync server whose one target is the working

@@ -98,14 +98,17 @@ them what you do here.
 - Hangar lists you once you name a task: when you start work on the game, task title; at the end, task outcome \
 with a summary. Work that never touches the game needs none.
 - lane open gives you a Studio for a place, where the Studio tools work: in the game folder itself, the place's own \
-Studio while the user has it open; otherwise your lane, the place's folder in your working copy synced into a Studio \
-of its own. sync status shows what synced and which files failed to load; check, listed when luau-lsp is installed, \
-type checks them. \
-A lane's Studio opens a local copy of the place, so DataStores and other services that need a published place fail \
-in its playtests.
-- places open opens a place in a Studio the user sees, when they ask to see it.
-- cloud runs Open Cloud actions on the game's experiences, listed below with their rules. While it says waiting, \
-call wait with its approval. Hangar holds the keys; never ask for one.
+Studio while the user has it open and syncing (sync start starts that sync); otherwise your lane, the place's folder \
+in your working copy synced into a Studio of its own. sync status shows what synced and which files failed to load; \
+check, listed when luau-lsp is installed, type checks them. \
+A lane's Studio opens a place built from the files alone: it holds only what the files hold, so a map, UI or assets \
+kept only in the published place are missing, and DataStores and other services that need a published place fail in \
+its playtests.
+- places open opens a place in a Studio the user sees, when they ask to see it, or a temporary baseplate or a place \
+file to try something in. setup says what is installed when Studio cannot reach Hangar, and installs its plugin.
+- cloud runs Open Cloud actions on the game's experiences, listed below with their rules. Without env it uses test, \
+or the game's only experience; changing a live-only game needs env live. While it says waiting, call wait with its \
+approval. Hangar holds the keys; never ask for one.
 - skill reads a skill by name; read the ones that fit your work. Only the user updates skills, in Hangar.";
 
 const STUDIO: &str = "Studio tools work on the connected Studio's place. Instances are named by their path from the \

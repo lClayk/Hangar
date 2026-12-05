@@ -22,7 +22,7 @@ Start with Windows (Open at login on macOS) is only on if you leave it on in set
 
 ## Agents
 
-**Connect.** Settings > Agents adds Hangar to Claude Code or Codex, or copies the command for any other MCP client. Claude Code gets it at user scope, so every Claude Code session, in any folder, carries Hangar's tools. Codex servers are always global. An agent belongs to the game whose folder it works in, or whose repo it is a worktree of, so set each game's folder on its Game page. An agent that starts in a Rojo project no game has yet adds it as a new game (its git repo, or else the folder), with the place folders New game would offer.
+**Connect.** Settings > Agents adds Hangar to Claude Code or Codex, or copies the command for any other MCP client. Claude Code gets it at user scope, so every Claude Code session, in any folder, carries Hangar's tools. Codex servers are always global. An agent belongs to the game whose folder it works in, or whose repo it is a worktree of, so set each game's folder on its Game page. An agent that starts in a Rojo project no game has yet adds it as a new game (its git repo, or else the folder), with the place folders New game would offer. When Hangar isn't running, an agent's Hangar MCP starts it in the tray.
 
 **Watch.** Each session appears when it connects, named after its tool and folder ("Claude Code in MyGame"). Its page shows:
 
@@ -37,7 +37,13 @@ An agent shows up once it names its work with the `task` tool, or asks you to ap
 
 **Guidance.** Agents start knowing the game's places, experiences, keys and rules. Settings > Advanced holds the instructions they get on connect; edit any block, or Reset it. An agent outside every game's folder learns only that, and how to fix it, never your other games.
 
-**Beyond Studio.** Agents can also open any published place, or a saved version of one, in a Studio you see (`places open`, synced by nothing), read a sync's whole log, Rojo's or Argon's output included (`sync log`), and read the skills built into your Studio's Assistant beside the game's (`skill`).
+**Beyond Studio.** Agents can also:
+
+- open any published place, a saved version of one, a temporary baseplate or a place file in their folder, in a Studio you see (`places open`, synced by nothing)
+- start and stop a place's sync, as the tray does, except a Protected place's (`sync start`, `sync stop`)
+- read a sync's whole log, Rojo's or Argon's output included (`sync log`)
+- check whether the Studio plugin and Studio are installed, and install or update the plugin (`setup`)
+- read the skills built into your Studio's Assistant beside the game's (`skill`)
 
 ## Places and sync
 
@@ -57,7 +63,7 @@ A place is a Rojo project folder, used as it is. Each place picks a sync tool:
 **A place's menu** has Open in Studio, Install tools (`rokit install` and `wally install`), Import place (turns the open place into a new project) and these switches:
 
 - **Two-way sync**: Studio edits come back as files. On by default.
-- **Protected**: keeps files out of the live place's Studio. Off by default.
+- **Protected**: keeps files and agents out of the live place's Studio; agents get a lane. Off by default.
 - **Playtest sync**: sends file edits into a running playtest. Running scripts keep their old code until restart. Turn it on first in Settings > Places > Advanced.
 
 A place that syncs when Hangar quits or updates syncs again when it next starts; one you stopped stays off. Its journal and Rojo's Backups stay in its menu while it does not sync.
@@ -71,7 +77,9 @@ Defaults for new places are in Settings > Places. Click a place's sync status fo
 - **One agent:** an agent in the game folder uses your open Studio, like you would. Agents there share it, and it stays open when they leave.
 - **Several agents:** an agent in its own working copy, like a git worktree, gets a **lane**: its own Studio, synced from its copy. It opens shown unless the agent hides it; Settings > Agents > New Studio windows can force shown or hidden. Agents in the same folder share a lane.
 
-Lanes show under their place on the Places page, with their changed files. While any Studio is open, the Studios button in the title bar counts them and how many are hidden. It lists every lane Studio to show, hide or close, then your own Studios with the place each syncs, which it shows, hides or closes only when Hangar opened them. The tray lists the hidden lanes too. An agent that comes back after Hangar restarts gets its lane back while that lane's Studio is still open.
+Lanes show under their place on the Places page, with their changed files. While any Studio is open, the Studios button in the title bar counts them and how many are hidden. It lists every lane Studio to show, hide or close, then your own Studios with the place each syncs, which it shows, hides or closes only when Hangar opened them. The tray lists the hidden lanes too. An agent that comes back after Hangar restarts gets its lane back while that lane's Studio is still open, and your Studio back once its place syncs again.
+
+A lane's Studio is built from the files alone, so anything kept only in the published place, such as a map, is missing there.
 
 Playtests in a hidden Studio never grab your cursor. Keep your cursor in Settings > Agents sets whether agents may ask for the same in a shown Studio. On Windows, hidden Studios are muted until shown; Mute hidden Studios in Settings > Agents turns that off.
 
@@ -99,7 +107,9 @@ Each rule is one of:
 - **Ask**: an approval waits in your Inbox. Allow once or for the session.
 - **Deny**: refused.
 
-A new game allows everything on test. On live it allows reading DataStores, products and settings and running Luau, and asks for the rest. Rules saved before an action existed start it at these defaults. Agents act on the test experience unless they name live.
+A new game allows everything on test. On live it allows reading DataStores, products and settings, and asks for the rest, running Luau included. Rules saved before an action existed start it at these defaults. Agents act on the test experience unless they name live. On a game with only a live experience, they must name it for anything but reads.
+
+Rules cover Open Cloud only. In the place's own Studio, an agent's Luau and playtests run without them, with whatever access Studio has, DataStores included when Studio's API access is on. Protected keeps agents out of that Studio: they get a lane instead.
 
 When several keys reach an experience, Hangar picks, per action, a key with that action's scope there, preferring the one that expires last. Rules shows that key under each rule, "+N" for other keys (hover to compare them), and "No key" in orange when nothing can do an action you allow. Agents are told the same gaps.
 

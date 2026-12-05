@@ -165,6 +165,9 @@ fn sides(sides: &[Side], test_first: &str) -> String {
     };
     let mut text = match sides {
         [] => return "No experience is linked yet, so cloud has nothing to reach.".into(),
+        [only] if only.env == Env::Live => {
+            format!("Experience: {}, the only one. cloud reads it without env; changes need env live.", what(only.env))
+        }
         [only] => format!("Experience: {}, the only one, so cloud uses it.", what(only.env)),
         [first, rest @ ..] => {
             let rest: Vec<_> = rest.iter().map(|side| what(side.env)).collect();
