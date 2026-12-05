@@ -32,6 +32,11 @@ struct Inner {
     results: HashMap<u64, (u64, Option<Result<Value, String>>)>,
     /// Bridges whose held poll should end now without a command: something else waits for them.
     nudged: HashSet<u64>,
+    /// The command each bridge was last handed, until it answers. A bridge runs one command at a
+    /// time and posts its large result before answering, so what it posts belongs to this one.
+    handed: HashMap<u64, u64>,
+    /// Large results posted for commands someone waits on (see `upload`), until taken.
+    uploads: HashMap<u64, Value>,
 }
 
 impl Link {
@@ -41,6 +46,17 @@ impl Link {
 
     /// Hand a command to `bridge` on its next poll and wait for the result it reports.
     pub fn run(&self, bridge: u64, action: &str, args: Value, timeout: Duration) -> Result<Value, String> {
+        self.run_uploading(bridge, action, args, timeout).map(|(result, _)| result)
+    }
+
+    /// `run`, with what the bridge posted to /upload while it ran the command, if anything.
+    pub fn run_uploading(
+        &self,
+        bridge: u64,
+        action: &str,
+        args: Value,
+        timeout: Duration,
+    ) -> Result<(Value, Option<Value>), String> {
         let deadline = Instant::now() + timeout;
         let mut inner = self.lock();
         inner.last_id += 1;
@@ -51,11 +67,13 @@ impl Link {
         loop {
             if let Some(result) = inner.results.get_mut(&id).and_then(|(_, result)| result.take()) {
                 inner.results.remove(&id);
-                return result;
+                let upload = inner.uploads.remove(&id);
+                return result.map(|result| (result, upload));
             }
             let now = Instant::now();
             if now >= deadline {
                 inner.results.remove(&id);
+                inner.uploads.remove(&id);
                 if let Some(queue) = inner.queued.get_mut(&bridge) {
                     queue.retain(|command| command.id != id);
                 }
@@ -70,14 +88,18 @@ impl Link {
     pub fn poll(&self, bridge: u64, result: Option<(u64, Result<Value, String>)>, hold: Duration) -> Option<Command> {
         let deadline = Instant::now() + hold;
         let mut inner = self.lock();
-        if let Some((id, result)) = result
-            && let Some((_, slot)) = inner.results.get_mut(&id)
-        {
-            *slot = Some(result);
-            self.wake.notify_all();
+        if let Some((id, result)) = result {
+            if inner.handed.get(&bridge) == Some(&id) {
+                inner.handed.remove(&bridge);
+            }
+            if let Some((_, slot)) = inner.results.get_mut(&id) {
+                *slot = Some(result);
+                self.wake.notify_all();
+            }
         }
         loop {
             if let Some(command) = inner.queued.get_mut(&bridge).and_then(VecDeque::pop_front) {
+                inner.handed.insert(bridge, command.id);
                 return Some(command);
             }
             if inner.nudged.remove(&bridge) {
@@ -102,12 +124,26 @@ impl Link {
     pub fn abandon(&self, bridge: u64) {
         let mut inner = self.lock();
         inner.queued.remove(&bridge);
+        inner.handed.remove(&bridge);
         for (waiting, result) in inner.results.values_mut() {
             if *waiting == bridge && result.is_none() {
                 *result = Some(Err("Studio disconnected before it answered.".into()));
             }
         }
         self.wake.notify_all();
+    }
+
+    /// Keep what `bridge` posted to /upload for the command it is running, while someone waits on
+    /// that command. Answers whether it was kept: a late one (its command timed out), or anything
+    /// else posted there, would stay for good.
+    pub fn upload(&self, bridge: u64, upload: Value) -> bool {
+        let mut inner = self.lock();
+        let Some(&id) = inner.handed.get(&bridge) else { return false };
+        if !inner.results.get(&id).is_some_and(|(_, result)| result.is_none()) {
+            return false;
+        }
+        inner.uploads.insert(id, upload);
+        true
     }
 
     /// Whether someone still waits on a command for `bridge`. A bridge runs a command before it polls

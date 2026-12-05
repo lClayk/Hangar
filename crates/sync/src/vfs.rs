@@ -55,6 +55,19 @@ pub(crate) fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// `path` (relative to `base`, or absolute) when it names something inside `base`, never `base`
+/// itself: what an agent or Studio names must not reach outside the folder it works in. Names
+/// compare in any ASCII case, as on Windows.
+pub fn inside(base: &Path, path: &Path) -> Option<PathBuf> {
+    let base = normalize(base);
+    let out = normalize(&base.join(path));
+    let mut rest = out.components();
+    for part in base.components() {
+        rest.next().filter(|next| next.as_os_str().eq_ignore_ascii_case(part.as_os_str()))?;
+    }
+    rest.next().is_some().then_some(out)
+}
+
 impl Vfs {
     /// Whether `path` is a file or a directory, or `None` when it does not exist.
     pub fn kind(&mut self, path: &Path) -> Option<Kind> {
@@ -199,5 +212,17 @@ mod tests {
         assert!(!vfs.files[&a.join("x.luau")].fresh);
         assert!(vfs.files[&ab.join("y.luau")].fresh);
         assert!(!vfs.invalidate(&[dir.join("elsewhere")]));
+    }
+
+    #[test]
+    fn inside_keeps_paths_within_their_folder() {
+        let base = normalize(Path::new("project"));
+        assert_eq!(inside(&base, Path::new("out/Game.rbxl")), Some(base.join("out").join("Game.rbxl")));
+        let upper = PathBuf::from(base.to_string_lossy().to_uppercase()).join("x");
+        assert!(inside(&base, &upper).is_some(), "any case");
+        for outside in ["", ".", "../x", "out/../../x", "../project2/x"] {
+            assert_eq!(inside(&base, Path::new(outside)), None, "{outside}");
+        }
+        assert_eq!(inside(&base, &normalize(Path::new("elsewhere/x"))), None);
     }
 }

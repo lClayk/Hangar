@@ -88,7 +88,7 @@ local Sync = require(script.Sync)
 local Tools = require(script.Tools)
 local Widget = require(script.Widget)
 
-local VERSION = 18
+local VERSION = 19
 -- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
@@ -880,6 +880,7 @@ end
 -- can read one (see snapshot), but any DataModel in the same Studio can take one: a solo
 -- playtest's client captures and its Edit mode reads.
 local function capture(): string
+	local captured: string? = nil
 	CaptureService:CaptureScreenshot(function(contentId: string)
 		captured = contentId
 	end)

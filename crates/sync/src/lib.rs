@@ -50,6 +50,7 @@ use vfs::{Vfs, normalize};
 pub use dom::{ID_ATTRIBUTE, read_binary, source_hash};
 pub use import::{ImportRoot, Imported, import};
 pub use journal::JOURNAL_ENTRIES;
+pub use vfs::inside;
 pub use watch::Watcher;
 pub use writeback::{Change, FileAction, FileChange, Skipped, WriteBack};
 

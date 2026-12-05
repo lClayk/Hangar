@@ -283,15 +283,8 @@ impl Hosted {
         let attach = Arc::new(Attach::new(Arc::clone(&server), target));
         let control = ControlServer::start_for_bridge(attach, port)
             .map_err(|error| format!("Could not start the control API: {error}"))?;
-        // Forgets Studios that went quiet, as hangar-sync serve does; sleeps until one is due or
-        // something changes. A Hosted lives as long as the process.
-        let pruning = Arc::clone(&server);
-        std::thread::spawn(move || {
-            loop {
-                let next = pruning.prune();
-                pruning.wait_change(next);
-            }
-        });
+        // Forgets Studios that went quiet, as hangar-sync serve does, until the server shuts down.
+        server.keep_pruning();
         Ok(Hosted { server, control: Some(control) })
     }
 }

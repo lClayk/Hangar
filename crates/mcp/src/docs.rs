@@ -194,7 +194,8 @@ fn whole(text: &str) -> String {
     if text.len() <= MAX_CHARS {
         return text.to_string();
     }
-    let cut = text[..MAX_CHARS].rfind('\n').unwrap_or(MAX_CHARS);
+    let end = (0..=MAX_CHARS).rev().find(|at| text.is_char_boundary(*at)).unwrap_or(0);
+    let cut = text[..end].rfind('\n').unwrap_or(end);
     format!(
         "{}\n\n[Cut at {MAX_CHARS} characters. Pass section ({}), or name a member (Class.Member).]",
         &text[..cut],
@@ -283,6 +284,10 @@ mod tests {
             | `Plastic` | 256 | Parts. |\n| `Neon` | 288 | Glows. |\n";
         let enums = Page { kind: "enums".into(), name: "Material".into() };
         assert!(member(material, &enums, "neon").unwrap().ends_with("| `Neon` | 288 | Glows. |"));
+
+        // A long page is cut between characters, never inside one.
+        let long = format!("x{}", "\u{2014}".repeat(MAX_CHARS));
+        assert!(whole(&long).starts_with("x\u{2014}"));
     }
 
     #[test]

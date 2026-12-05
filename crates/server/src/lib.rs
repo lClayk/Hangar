@@ -28,6 +28,7 @@
 //! server.import(bridge, folder, "MyGame")?;  server.select(&id, file)?;  server.render(&id, &Render::default())?;
 //! server.set_writeback(&id, false)?;  server.set_protected(&id, true)?;  server.set_playtest_sync(&id, true)?;
 //! server.prune();                                      // drop Studios that went quiet; Event::Studio
+//! server.keep_pruning();                               // or prune on a thread until shutdown
 //! server.shutdown();
 //!
 //! // Agents attach through the control API (crates/control), answered for one target by Attach.

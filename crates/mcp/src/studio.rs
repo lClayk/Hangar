@@ -526,7 +526,8 @@ pub fn profile(session: &Session, args: ProfileArgs, mut raw: Value) -> Result<S
                 let _ = write!(out, "\n{:>9} us  {}{at}", f["us"].as_f64().unwrap_or(0.0).round(), text(&f["name"]));
             }
             if let Some(file) = &args.file {
-                let path = session.cwd().join(file);
+                let path = hangar_sync::inside(session.cwd(), Path::new(file))
+                    .ok_or("file must be inside your working directory")?;
                 std::fs::write(&path, text(&result["raw"]))
                     .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
                 let _ = write!(out, "\nRaw profile: {}", shown(session.cwd(), &path.to_string_lossy()));
@@ -966,7 +967,8 @@ fn change(cwd: &Path, action: InstanceAction, result: &Value) -> String {
 /// The model file an agent names, in its working directory, and whether it is XML (.rbxmx).
 fn model_file(session: &Session, args: &Value) -> Result<(std::path::PathBuf, bool), String> {
     let file = args["file"].as_str().ok_or("Give file, a .rbxm or .rbxmx")?;
-    let path = session.cwd().join(file);
+    let path =
+        hangar_sync::inside(session.cwd(), Path::new(file)).ok_or("file must be inside your working directory")?;
     match path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase).as_deref() {
         Some("rbxm") => Ok((path, false)),
         Some("rbxmx") => Ok((path, true)),

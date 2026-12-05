@@ -5,8 +5,7 @@
 //! skills are the Hangar app's.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use hangar_control::{
     ControlError, Handler, HostKind, LuauContext, LuauResult, Output, Playtest as PlaytestCall, PlaytestStatus,
@@ -22,21 +21,29 @@ use crate::{Context, Playtest, SYNC_TIMEOUT, Server, Status, TargetId};
 pub struct Attach {
     server: Arc<Server>,
     target: TargetId,
-    sessions: AtomicU64,
+    /// Each session's working directory, by its id (numbered from 1).
+    sessions: Mutex<Vec<PathBuf>>,
 }
 
 impl Attach {
     pub fn new(server: Arc<Server>, target: TargetId) -> Attach {
-        Attach { server, target, sessions: AtomicU64::new(0) }
+        Attach { server, target, sessions: Mutex::default() }
     }
 
     fn status(&self) -> Result<Status, ControlError> {
         self.server.status(&self.target).ok_or_else(|| ControlError::bad("The project is gone"))
     }
 
-    /// `path`, relative to the target's folder or absolute.
-    fn path(&self, path: &Path) -> Result<PathBuf, ControlError> {
-        Ok(self.status()?.folder.join(path))
+    /// `path`, relative to the session's working directory or absolute, when it is inside that
+    /// directory; else the error, which says what `what` must be.
+    fn path(&self, session: SessionId, path: &Path, what: &str) -> Result<PathBuf, ControlError> {
+        let cwd = {
+            let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            let index = usize::try_from(session.0).ok().and_then(|id| id.checked_sub(1));
+            index.and_then(|index| sessions.get(index).cloned())
+        };
+        let cwd = cwd.ok_or_else(|| ControlError::new("This session is gone.", ControlError::UNKNOWN_SESSION))?;
+        hangar_sync::inside(&cwd, path).ok_or_else(|| ControlError::bad(format!("path must be {what}.")))
     }
 }
 
@@ -64,8 +71,12 @@ pub fn luau_result(result: Result<Value, String>) -> LuauResult {
 }
 
 impl Handler for Attach {
-    fn register(&self, _: Register) -> Result<Registered, ControlError> {
-        let session = SessionId(self.sessions.fetch_add(1, Ordering::Relaxed) + 1);
+    fn register(&self, register: Register) -> Result<Registered, ControlError> {
+        let session = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            sessions.push(register.cwd);
+            SessionId(sessions.len() as u64)
+        };
         let workspace = self.server.host().label(&self.target);
         let host = match self.status()?.sync.state {
             SyncState::Off => HostKind::Studio,
@@ -133,7 +144,7 @@ impl Handler for Attach {
         self.server.render(&self.target, &call).map_err(ControlError::bad)
     }
 
-    fn sync(&self, _: SessionId, call: SyncCall) -> Result<SyncReply, ControlError> {
+    fn sync(&self, session: SessionId, call: SyncCall) -> Result<SyncReply, ControlError> {
         let server = &self.server;
         let target = &self.target;
         match call {
@@ -150,11 +161,12 @@ impl Handler for Attach {
                 Ok(SyncReply::Resolved { resolved: server.resolve(target, &keys, keep).map_err(ControlError::bad)? })
             }
             SyncCall::Select { path } => {
-                let selected = server.select(target, &self.path(&path)?).map_err(ControlError::bad)?;
+                let file = self.path(session, &path, "a file or folder inside your working directory")?;
+                let selected = server.select(target, &file).map_err(ControlError::bad)?;
                 Ok(SyncReply::Selected { selected })
             }
             SyncCall::Import { studio, path, name } => {
-                let folder = self.path(&path)?;
+                let folder = self.path(session, &path, "a folder inside your working directory")?;
                 let name = name
                     .or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned()))
                     .unwrap_or_else(|| "Imported".into());
@@ -166,7 +178,11 @@ impl Handler for Attach {
                 })
             }
             SyncCall::Build { path, .. } => {
-                let out = self.path(&path)?;
+                let rbxl = "an .rbxl file inside your working directory";
+                let out = self.path(session, &path, rbxl)?;
+                if !out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rbxl")) {
+                    return Err(ControlError::bad(format!("path must be {rbxl}.")));
+                }
                 let place = crate::place_file(&self.status()?.folder).map_err(ControlError::bad)?;
                 std::fs::write(&out, place)
                     .map_err(|e| ControlError::bad(format!("Could not write {}: {e}", out.display())))?;

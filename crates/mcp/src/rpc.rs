@@ -17,11 +17,12 @@ use crate::tools;
 /// Supported MCP versions, newest first; the newest is offered when a client asks for another.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// Reads requests until `input` closes, then ends the session. Tool calls run on their own threads
-/// so pings and quick calls stay responsive while one waits on the user or Studio; those still
-/// running at the end are waited for. When a call finds a different kind of host than before, the
-/// client hears `tools/list_changed`.
-pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session) {
+/// Reads requests until `input` closes, then calls `closed` and ends the session. Tool calls run on
+/// their own threads so pings and quick calls stay responsive while one waits on the user or
+/// Studio; those still running when `closed` returns are waited for. HangarMCP ends its session and
+/// exits in `closed`, as no one is left to answer: a call can wait on Studio for minutes. When a
+/// call finds a different kind of host than before, the client hears `tools/list_changed`.
+pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, closed: impl FnOnce()) {
     let output = Mutex::new(output);
     let write = |response: &Value| {
         let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);
@@ -58,6 +59,7 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session) 
                 Err(_) => write(&error(Value::Null, -32700, "Parse error")),
             }
         }
+        closed();
     });
     let _ = session.end();
 }
@@ -280,7 +282,7 @@ mod tests {
         let mut input: String = messages.iter().map(|message| format!("{message}\n")).collect();
         input.push_str("\nnot json\n");
         let mut output = Vec::new();
-        serve(input.as_bytes(), &mut output, &session);
+        serve(input.as_bytes(), &mut output, &session, || {});
         server.close();
         // Replies by id, notifications by method.
         output

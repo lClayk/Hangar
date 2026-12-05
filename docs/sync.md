@@ -106,8 +106,10 @@ Bridge 5 adds:
 - `"owned": ["id"]` in an answer, once per Studio Hangar opened (others get `hydrate` instead): the
   ids whose Studio-only children Studio owns (`$ignoreUnknownInstances`). The bridge never watches
   inside them.
-- `"writeback": true | false` in every answer while the target syncs with Hangar: whether to watch
-  and send edits. Off, the bridge disconnects its watchers.
+- `"writeback": true | false` in every Edit-mode answer: whether to watch and send edits. It is
+  false while the target does not sync, two-way sync is off, the Studio chooses a side, or Hangar
+  has no target for the Studio (a removed place, a restarted Hangar). Off, the bridge disconnects
+  its watchers.
 - `"diverged": { "differs": ["id"], "missing": ["id"], "extra": [{ "key": "x1", "parent": "id",
   "name": "Spare", "className": "Script" }] }` in the poll after a hydrate. `key` names a
   Studio-only instance until the next hydrate.
@@ -133,8 +135,10 @@ Bridge 5 adds:
 
 `run_luau` (Edit mode) and starting a playtest first flush the watcher, then wait (10 s at most)
 until every Studio of the target reports `synced >= revision`. An agent that edits a file and then
-runs Luau always runs against its edit. A Studio with an old bridge or a failed patch fails the
-barrier at once with that reason; a timeout names the revision the Studio is at.
+runs Luau always runs against its edit. A Studio handed a hydrate counts once its next poll says how
+the hydrate went, so nothing runs before it matched or before it has to choose a side (Bridge 7). A
+Studio with an old bridge or a failed patch fails the barrier at once with that reason; a timeout
+names the revision the Studio is at.
 
 ## Studio to files (writeback)
 
@@ -187,8 +191,9 @@ them in `Status::diverged` (`Divergence { key, kind, instance, file }`, kind `Di
 or `StudioOnly`, key `<bridge>:<id or extra key>`), and holds back Studio's edits to those
 instances until they are resolved. `Server::resolve(target, keys, Keep::Files | Keep::Studio)`
 sends Studio the files' version (Source, missing instances, removing Studio-only ones), or sends
-Studio's version as edits (and deletes files-only instances' files). The list clears on the
-bridge's next hydrate or when it goes away.
+Studio's version as edits and then deletes files-only instances' files. Keeping Studio is refused
+while two-way sync is off. A Studio that fails keeps its divergences and its choice, and no file
+changes. The list clears on the bridge's next hydrate or when it goes away.
 
 ### Two-way switch
 
@@ -210,7 +215,9 @@ Polls also report `gameId` (the universe, for Import place) and `lockedBy` (see 
   synced instances; `Server::select(target, file)` picks the outermost instances the file or folder
   makes (`Tree::made_from`).
 - `POST /upload/<bridgeId>` (32 MB at most) carries a command's large result before the command
-  answers: the `export` action posts `{ "roots": [{ "path": ["Workspace"], "className", "children":
+  answers. A bridge runs one command at a time, so Hangar keeps the result for the command it
+  handed that bridge last, while someone waits on it; two agents rendering in one Studio never
+  swap results: the `export` action posts `{ "roots": [{ "path": ["Workspace"], "className", "children":
   "<base64 rbxm>" }] }` (each exported service's children, serialized one child at a time when the
   whole fails; Terrain, Camera and StarterPlayer's script folders apart), and `render` posts `{
   "width", "height", "rgba": "<base64>" }` (bridge 18: `{ "images": [{ "width", "height", "rgba",
@@ -370,8 +377,8 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
 - A service's properties travel as `properties` on its `updated` entry (`{"ShowDevelopmentGui":
   false}`, values as a project file writes them, a removed key as the class default) instead of a
   `model`, since Studio cannot load a service from a model. The bridge reads each value against
-  the type the property has now. An older bridge skips the key and applies the rest; its Studio
-  is shown with "Update the Hangar plugin" (`PROPERTIES_BRIDGE`). Attributes and tags travel apart
+  the type the property has now. An older bridge skips the key and applies the rest; the target
+  warns "Update the Hangar plugin" (`PROPERTIES_BRIDGE`), and the barrier still passes. Attributes and tags travel apart
   (bridge 12).
 - A synced instance moved into a new one in the same flush (a batch that creates `Gear` and moves
   `IronSword` into it) is held until the new instance has its id, then sent as a move, so its file
@@ -388,7 +395,7 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   Folder holding the whole set, whose attributes and tags the bridge gives the service, replacing
   the set as Rojo does. Markers stay: the bridge's own (`HangarId`, `HangarToken`, `HangarActive`,
   `HangarPort`, `HangarPlace`) and other tools' `__` names, which are never sent as edits either. An
-  older bridge ignores the field; its Studio is shown with "Update the Hangar plugin"
+  older bridge ignores the field; the target warns "Update the Hangar plugin"
   (`SERVICE_ATTRIBUTES_BRIDGE`).
 - Studio puts a plugin's writes made outside a recording into the user's next undo step, so an undo
   took `HangarActive`, `HangarPort` or `HangarPlace` off ServerStorage (a playtest's server then
@@ -462,6 +469,12 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
 - **Gates.** `insert` (alone or in a batch) and a `search` with `match` need bridge 18, since an
   older bridge would keep an asset's scripts or ignore `match`; tools it added answer an older
   bridge's "Unknown Studio tool" as "update the bridge".
+
+## Bridge 19
+
+- Each viewport capture waits for its own screenshot. Before, every render after a Studio's first
+  (and every device of a `devices` render after the first) handed back the first capture, so
+  render needs bridge 19 (`RENDER_BRIDGE`).
 
 ## Attach
 
