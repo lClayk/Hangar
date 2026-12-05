@@ -33,6 +33,8 @@ pub enum Page {
     Activity,
     /// The game's places, with the lanes (Studios) agents work in.
     Places,
+    /// Every place of the switcher's games, by game (Workspaces mode).
+    AllPlaces,
     Rules,
     /// The game's own skills.
     Skills,
@@ -703,7 +705,7 @@ impl Hangar {
 
     /// Makes game `index` the current one, which its pages and agent pages show, without leaving
     /// the page.
-    fn select_game(&mut self, index: usize) {
+    pub fn select_game(&mut self, index: usize) {
         self.drop_blank_skill();
         self.flush_skill();
         self.current = index;
@@ -724,7 +726,10 @@ impl Hangar {
     /// no page of the current game shows, since its rows act on the current game.
     pub fn menu_in(&mut self, w: usize, kind: MenuKind, at: Point<Pixels>, cx: &mut Context<Self>) {
         if w != self.current {
-            if !matches!(self.page, Page::Overview | Page::Inbox | Page::Activity | Page::Keys | Page::GlobalSkills) {
+            if !matches!(
+                self.page,
+                Page::Overview | Page::Inbox | Page::Activity | Page::AllPlaces | Page::Keys | Page::GlobalSkills
+            ) {
                 return;
             }
             self.select_game(w);
@@ -945,10 +950,16 @@ impl Hangar {
         }
     }
 
-    /// The sync dot of lane `lane` (0 for the place's own) of `place` in this game, fading in
-    /// when its state just changed.
+    /// The sync dot of lane `lane` (0 for the place's own) of `place` in this game (see
+    /// `sync_dot_in`).
     pub fn sync_dot(&self, place: &str, lane: u8, state: SyncState) -> AnyElement {
-        let key: SyncKey = (self.workspace_id(), place.to_string(), lane);
+        self.sync_dot_in(self.workspace_id(), place, lane, state)
+    }
+
+    /// The sync dot of lane `lane` (0 for the place's own) of `place` in game `game`, fading in
+    /// when its state just changed.
+    pub fn sync_dot_in(&self, game: WorkspaceId, place: &str, lane: u8, state: SyncState) -> AnyElement {
+        let key: SyncKey = (game, place.to_string(), lane);
         let dot = sync_dot(state);
         match self.motion.sync(&key) {
             Some(seq) => {
@@ -1286,7 +1297,10 @@ impl Hangar {
                 (waiting > 0).then_some(waiting),
                 cx,
             ))
-            .child(self.nav("nav-activity", NavLead::Icon("pulse"), "Activity", Page::Activity, None, cx));
+            .child(self.nav("nav-activity", NavLead::Icon("pulse"), "Activity", Page::Activity, None, cx))
+            .when(self.grouped(), |d| {
+                d.child(self.nav("nav-all-places", NavLead::Icon("cube"), "Places", Page::AllPlaces, None, cx))
+            });
         // Games mode: the game's pages, then its agents. Workspaces mode: the workspace's agents,
         // then its games, each opening onto its own pages.
         let scroll = if self.grouped() {
@@ -1350,12 +1364,12 @@ impl Hangar {
         .collect()
     }
 
-    /// Workspaces mode's Games: the picked workspace's games, most recently active first, each
-    /// row opening its Game page, with a dot while one of its agents waits (orange) or runs. The
-    /// open game's other pages sit indented under it.
+    /// Workspaces mode's Games: the picked workspace's games in the account's order, which a drag
+    /// changes, each row opening its Game page, with a dot while one of its agents waits (orange)
+    /// or runs. The open game's other pages sit indented under it.
     fn games_nav(&self, scope: &[usize], cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = Vec::new();
-        for w in self.by_recent(scope) {
+        for &w in scope {
             let game = &self.account.workspaces[w];
             let statuses: Vec<Status> = game.agents.iter().map(|a| a.status()).collect();
             let dot = [(Status::Waiting, c().orange), (Status::Running, c().yellow)]
@@ -1365,7 +1379,7 @@ impl Hangar {
                     let dot = div().size(px(7.)).rounded_full().bg(rgb(color));
                     div().size(px(16.)).flex().items_center().justify_center().child(dot).into_any_element()
                 });
-            rows.push(self.nav_row(
+            let row = self.nav_row(
                 format!("nav-game-{w}"),
                 NavLead::Glyph(game_mark(&game.name, game.icon.as_deref(), 16.)),
                 game.name.clone(),
@@ -1374,7 +1388,8 @@ impl Hangar {
                 dot,
                 None,
                 cx,
-            ));
+            );
+            rows.push(self.draggable_game(w, row, cx));
             let open =
                 w == self.current && matches!(self.nav_page(), Page::Game | Page::Places | Page::Rules | Page::Skills);
             if open {
@@ -1399,6 +1414,35 @@ impl Hangar {
             }
         }
         rows
+    }
+
+    /// Game `w`'s sidebar row, made draggable: dropped on another game's row, it takes that row's
+    /// place (`Command::MoveWorkspace`). The row it would land on shows a line on the side it
+    /// lands.
+    fn draggable_game(&self, w: usize, row: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let game = &self.account.workspaces[w];
+        let dragged = DraggedGame { id: game.id, index: w, name: game.name.clone().into(), icon: game.icon.clone() };
+        let target = game.id;
+        div()
+            .id(eid("drag-game", w))
+            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+            // The border takes the margin's room, so nothing moves while it shows.
+            .drag_over::<DraggedGame>(move |style, dragged, _, _| match dragged.index.cmp(&w) {
+                std::cmp::Ordering::Greater => style.border_t_2().mt(px(-2.)).border_color(rgb(c().focus)),
+                std::cmp::Ordering::Less => style.border_b_2().mb(px(-2.)).border_color(rgb(c().focus)),
+                std::cmp::Ordering::Equal => style,
+            })
+            .on_drop(cx.listener(move |this, dragged: &DraggedGame, _, cx| this.move_game(dragged.id, target, cx)))
+            .child(row)
+            .into_any_element()
+    }
+
+    /// Moves game `id` to where game `to` is, keeping the current game current.
+    fn move_game(&mut self, id: WorkspaceId, to: WorkspaceId, cx: &mut Context<Self>) {
+        let current = self.workspace_id();
+        self.run(Command::MoveWorkspace { workspace: id, to });
+        self.current = self.account.workspaces.iter().position(|w| w.id == current).unwrap_or(self.current);
+        cx.notify();
     }
 
     /// A sidebar row. Its label is `nav` and its icon muted, both `title` while its page is open;
@@ -1574,6 +1618,38 @@ pub fn game_mark(name: &str, icon: Option<&str>, size: f32) -> AnyElement {
             .object_fit(ObjectFit::Cover)
             .into_any_element(),
         None => avatar(name, size).rounded(px(size / 4.)).into_any_element(),
+    }
+}
+
+/// A game dragged in the sidebar's Games, drawn under the pointer as its row.
+#[derive(Clone)]
+struct DraggedGame {
+    id: WorkspaceId,
+    /// Its index in the account when the drag began, to tell up from down.
+    index: usize,
+    name: SharedString,
+    icon: Option<String>,
+}
+
+impl Render for DraggedGame {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // Drawn outside the window's root, so it sets its own text; the row's -8 margin is left out.
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .w(px(SIDEBAR - 16.))
+            .h(px(28.))
+            .px(px(8.))
+            .ml(px(-8.))
+            .rounded(px(6.))
+            .bg(rgb(c().nav_on))
+            .font_family(FONT)
+            .text_size(TEXT_BASE)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(c().title))
+            .child(game_mark(&self.name, self.icon.as_deref(), 16.))
+            .child(div().flex_1().min_w_0().truncate().child(self.name.clone()))
     }
 }
 

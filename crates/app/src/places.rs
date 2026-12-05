@@ -1,7 +1,7 @@
 //! The Places page: each place's sync, tags for what its switches change, and its
 //! disagreements, with the lanes agents work in (their Studios) as sub-rows. The switches
-//! themselves are in the place's menu (`menu.rs`). Also the sync diagnostics sheet a sync status
-//! opens.
+//! themselves are in the place's menu (`menu.rs`). Also the places of many games on one page
+//! (Workspaces mode), and the sync diagnostics sheet a sync status opens.
 
 use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -21,7 +21,7 @@ use crate::theme::rgb;
 use crate::theme::*;
 use crate::tips::{TipView, Tipped};
 use crate::ui::*;
-use crate::view::{Hangar, Page, eid};
+use crate::view::{Hangar, Page, eid, game_mark};
 
 /// The width of table pages.
 pub const TABLE: f32 = 960.;
@@ -96,26 +96,23 @@ pub fn render(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     if !view.bridge.installed {
         list = list.child(div().mb(px(20.)).child(crate::pages::bridge(view, cx)));
     }
-    list =
-        if workspace.places.is_empty() {
-            let add = button("empty-add-place", "Add place", Tone::Primary, Some("plus"))
-                .on_click(cx.listener(|this, _, window, cx| this.open_place(None, window, cx)));
-            // Someone coming from Rojo Manager brings every project at once.
-            let rojo_manager = crate::imports::rojo_manager_config().map(|_| {
-                button("empty-rojo-manager", "Import from Rojo Manager", Tone::Secondary, Some("arrow-down"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_rojo_manager(window, cx)))
-            });
-            list.child(empty(
-                "No places yet. A place syncs a Roblox place from its project folder.",
-                Some(div().id("empty-actions").flex().gap(px(8.)).child(add).children(rojo_manager)),
-            ))
-        } else {
-            list.child(
-                div().flex().flex_col().gap(px(16.)).children(
-                    workspace.places.iter().enumerate().map(|(index, place)| place_card(view, index, place, cx)),
-                ),
-            )
-        };
+    list = if workspace.places.is_empty() {
+        let add = button("empty-add-place", "Add place", Tone::Primary, Some("plus"))
+            .on_click(cx.listener(|this, _, window, cx| this.open_place(None, window, cx)));
+        // Someone coming from Rojo Manager brings every project at once.
+        let rojo_manager = crate::imports::rojo_manager_config().map(|_| {
+            button("empty-rojo-manager", "Import from Rojo Manager", Tone::Secondary, Some("arrow-down"))
+                .on_click(cx.listener(|this, _, window, cx| this.open_rojo_manager(window, cx)))
+        });
+        list.child(empty(
+            "No places yet. A place syncs a Roblox place from its project folder.",
+            Some(div().id("empty-actions").flex().gap(px(8.)).child(add).children(rojo_manager)),
+        ))
+    } else {
+        list.child(div().flex().flex_col().gap(px(16.)).children(
+            workspace.places.iter().enumerate().map(|(index, place)| place_card(view, view.current, index, place, cx)),
+        ))
+    };
     page(top, body("places").child(list))
 }
 
@@ -145,31 +142,86 @@ impl Hangar {
         cx.notify();
     }
 
-    /// Whether place `name` of the current game is starting (true) or stopping (false) after a click.
-    pub fn pending_sync(&self, name: &str) -> Option<bool> {
-        self.sync_pending.get(&(self.workspace_id(), name.to_string())).copied()
+    /// Whether place `name` of game `game` is starting (true) or stopping (false) after a click.
+    pub fn pending_sync(&self, game: hangar_core::WorkspaceId, name: &str) -> Option<bool> {
+        self.sync_pending.get(&(game, name.to_string())).copied()
     }
 }
 
-/// A place as one card: its row, what needs the user, then its lanes. Its switches (two-way,
-/// protected, playtest sync) live in its menu; the row tags what they change:
-/// Protected, One-way, Playtest sync.
-fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElement {
-    let workspace = view.workspace();
+/// Places across games (Workspaces mode): every place of the switcher's games, by game in the
+/// sidebar's order, each card as the game's own Places page draws it, so syncs start and stop
+/// from one page. A game without places is left out.
+pub fn render_all(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
+    let games = &view.account.workspaces;
+    let top = top_bar(icon("cube", 16., c().muted), "Places", None);
+    let mut list = column().max_w(px(TABLE));
+    if !view.bridge.installed {
+        list = list.child(div().mb(px(20.)).child(crate::pages::bridge(view, cx)));
+    }
+    let scope: Vec<usize> = view.scope().into_iter().filter(|&w| !games[w].places.is_empty()).collect();
+    if scope.is_empty() {
+        list = list.child(empty("No places yet. A game's Places page adds them.", None));
+    }
+    for (i, w) in scope.into_iter().enumerate() {
+        let game = &games[w];
+        let syncing = game.places.iter().filter(|p| p.sync.state != SyncState::Off).count();
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(game_mark(&game.name, game.icon.as_deref(), 16.))
+            .child(
+                link(eid("all-places-game", w), game.name.clone())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(c().title))
+                    .tip(tip("Open its Places page"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Places, cx))),
+            )
+            .child(meta(format!("{syncing} of {} syncing", game.places.len())));
+        let cards: Vec<AnyElement> =
+            game.places.iter().enumerate().map(|(index, place)| place_card(view, w, index, place, cx)).collect();
+        // The cards' buttons and menus act on the current game, so a press in them makes it this one.
+        let section = div()
+            .id(eid("all-places", w))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .when(i > 0, |d| d.mt(px(28.)))
+            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                if this.current != w {
+                    this.select_game(w);
+                    cx.notify();
+                }
+            }))
+            .child(head)
+            .children(cards);
+        list = list.child(section);
+    }
+    page(top, body("all-places").child(list))
+}
+
+/// Place `index` of game `w` as one card: its row, what needs the user, then its lanes. Its
+/// switches (two-way, protected, playtest sync) live in its menu; the row tags what they change:
+/// Protected, One-way, Playtest sync. Its buttons act on the current game, which `w` must be by
+/// the time they are pressed.
+fn place_card(view: &Hangar, w: usize, index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElement {
+    let key = place_key(w, index);
+    let workspace = &view.account.workspaces[w];
     let sync = &place.sync;
     let hangar = place.mode == SyncMode::Hangar;
     let serving = sync.state != SyncState::Off;
-    let pending = view.pending_sync(&place.name);
+    let pending = view.pending_sync(workspace.id, &place.name);
     let protects = hangar && workspace.protects(place);
     let only_files = hangar && !place.flag(PlaceFlag::TwoWay);
     let playtest = hangar && view.settings.playtest_sync && place.flag(PlaceFlag::PlaytestSync);
-    let menu_open = view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Place(index));
-    let old = old_bridge(view, sync, eid("place-bridge", index), cx);
+    let menu_open = w == view.current && view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Place(index));
+    let more = format!("place-more-{w}-{index}");
+    let old = old_bridge(view, sync, eid("place-bridge", key), cx);
 
     let switch_button = (place.mode != SyncMode::None).then(|| match pending {
-        Some(starting) => button(eid("sync", index), if starting { "Starting" } else { "Stopping" }, Tone::Off, None),
+        Some(starting) => button(eid("sync", key), if starting { "Starting" } else { "Stopping" }, Tone::Off, None),
         None => button(
-            eid("sync", index),
+            eid("sync", key),
             if serving { "Stop sync" } else { "Start sync" },
             Tone::Secondary,
             Some(if serving { "stop" } else { "play" }),
@@ -182,14 +234,14 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
     };
     let head =
         card_row()
-            .id(eid("place", index))
+            .id(eid("place", key))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                     this.open_menu(MenuKind::Place(index), e.position, Anchor::TopLeft, cx)
                 }),
             )
-            .child(view.sync_dot(&place.name, 0, dot))
+            .child(view.sync_dot_in(workspace.id, &place.name, 0, dot))
             .child(
                 div()
                     .flex()
@@ -205,21 +257,21 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
                             .child(row_title(place.name.clone()).text_color(rgb(c().title)))
                             .child(tag(place.mode.label()))
                             .when(protects, |d| {
-                                d.child(badge("lock", "Protected").id(eid("place-protected", index)).tip(tip(
+                                d.child(badge("lock", "Protected").id(eid("place-protected", key)).tip(tip(
                                     "Files never reach the Studio of the live place; its edits still come back",
                                 )))
                             })
                             .when(only_files, |d| {
                                 d.child(
                                     tag("One-way")
-                                        .id(eid("place-one-way", index))
+                                        .id(eid("place-one-way", key))
                                         .tip(tip("Edits made in Studio are not written to the files")),
                                 )
                             })
                             .when(playtest, |d| {
                                 d.child(
                                     tag("Playtest sync")
-                                        .id(eid("place-playtest", index))
+                                        .id(eid("place-playtest", key))
                                         .tip(tip("File edits also reach a running playtest's server")),
                                 )
                             })
@@ -227,21 +279,18 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
                                 d.child(badge("user", format!("Synced by {user}")))
                             }),
                     )
-                    .child(health(view, index, place, old.is_some(), cx)),
+                    .child(health(view, w, index, place, old.is_some(), cx)),
             )
             .children(switch_button)
             .child(
-                menu_button(
-                    ghost_icon(eid("place-more", index), "dots", 26., 14., c().title),
-                    format!("place-more-{index}"),
-                )
-                // While its menu is open, the tooltip would sit on top of it.
-                .when(menu_open, |d| d.bg(rgba(c().lift_hover)))
-                .when(!menu_open, |d| d.tip(tip("More")))
-                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                    let at = under(&format!("place-more-{index}"), Anchor::TopRight, e.position());
-                    this.open_menu(MenuKind::Place(index), at, Anchor::TopRight, cx)
-                })),
+                menu_button(ghost_icon(eid("place-more", key), "dots", 26., 14., c().title), more.clone())
+                    // While its menu is open, the tooltip would sit on top of it.
+                    .when(menu_open, |d| d.bg(rgba(c().lift_hover)))
+                    .when(!menu_open, |d| d.tip(tip("More")))
+                    .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                        let at = under(&more, Anchor::TopRight, e.position());
+                        this.open_menu(MenuKind::Place(index), at, Anchor::TopRight, cx)
+                    })),
             );
     let mut rows = vec![head.into_any_element()];
     rows.extend(old.map(IntoElement::into_any_element));
@@ -249,13 +298,13 @@ fn place_card(view: &Hangar, index: usize, place: &Place, cx: &mut Context<Hanga
         let buttons = crate::rojo_view::buttons(index * 1000, &place.name, 0, sync, cx);
         note("status-alert", c().orange, text).children(buttons).into_any_element()
     }));
-    rows.extend(divergences(&place.name, None, &sync.diverged, protects, cx));
-    rows.extend(selection(eid("place-selection", index), &place.folder, &sync.selection));
+    rows.extend(divergences(w, &place.name, None, &sync.diverged, protects, cx));
+    rows.extend(selection(eid("place-selection", key), &place.folder, &sync.selection));
 
     let lanes: Vec<&LaneStudio> =
         view.studios.iter().filter(|s| s.workspace == workspace.id && s.place == place.name).collect();
     for lane in lanes {
-        rows.extend(lane_rows(view, lane, &place.mode, cx));
+        rows.extend(lane_rows(view, w, lane, &place.mode, cx));
     }
     card(rows).into_any_element()
 }
@@ -320,19 +369,20 @@ fn note(glyph: &'static str, color: u32, text: impl Into<SharedString>) -> Div {
 /// A place's status line: its sync in a word (a link to its diagnostics), what went wrong when
 /// something did, when an agent last worked on it, then its IDs and folder. A healthy place reads
 /// calm: "Synced · agent 4 min ago". `old_bridge` says the note under the row covers the problem.
-fn health(view: &Hangar, index: usize, place: &Place, old_bridge: bool, cx: &mut Context<Hangar>) -> Div {
-    let workspace = view.workspace();
+fn health(view: &Hangar, w: usize, index: usize, place: &Place, old_bridge: bool, cx: &mut Context<Hangar>) -> Div {
+    let key = place_key(w, index);
+    let workspace = &view.account.workspaces[w];
     let sync = &place.sync;
     let name = place.name.clone();
     let open = move |this: &mut Hangar, window: &mut Window, cx: &mut Context<Hangar>| {
         this.open_sync(name.clone(), 0, window, cx)
     };
-    let word = match view.pending_sync(&place.name) {
+    let word = match view.pending_sync(workspace.id, &place.name) {
         Some(true) if sync.state == SyncState::Off => "Starting".to_string(),
         Some(false) if sync.state != SyncState::Off => "Stopping".to_string(),
         _ => state_word(sync, &place.mode),
     };
-    let word = link(eid("place-sync", index), word)
+    let word = link(eid("place-sync", key), word)
         .when(sync.state == SyncState::Error, |l| l.text_color(rgb(c().red)))
         .tip(tip("Sync diagnostics"))
         .on_click(cx.listener({
@@ -341,7 +391,7 @@ fn health(view: &Hangar, index: usize, place: &Place, old_bridge: bool, cx: &mut
         }));
     let problem = shown_problem(sync, old_bridge).map(|problem| {
         div()
-            .id(eid("place-problem", index))
+            .id(eid("place-problem", key))
             .min_w_0()
             .flex_shrink(1.)
             .truncate()
@@ -356,7 +406,7 @@ fn health(view: &Hangar, index: usize, place: &Place, old_bridge: bool, cx: &mut
             now if now == "now" => "agent active now".to_string(),
             ago => format!("agent {ago}"),
         };
-        link(eid("place-agent", index), when)
+        link(eid("place-agent", key), when)
             .tip(tip(workspace.agents[agent].title.clone()))
             .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(agent), cx)))
     });
@@ -374,7 +424,7 @@ fn health(view: &Hangar, index: usize, place: &Place, old_bridge: bool, cx: &mut
                 .filter(|ids| !ids.is_empty())
                 .map(|ids| mono(ids).flex_shrink_0().text_color(rgb(c().muted))),
         )
-        .child(path_text(eid("place-path", index), workspace.folder.as_deref(), &place.folder))
+        .child(path_text(eid("place-path", key), workspace.folder.as_deref(), &place.folder))
 }
 
 /// A sync's state in a word or two, for the status line; the diagnostics sheet says more.
@@ -439,6 +489,7 @@ fn old_bridge(view: &Hangar, sync: &SyncStatus, id: ElementId, cx: &mut Context<
 /// Where a place's or lane's Studio and files disagree: one line on what waits, Keep files and
 /// Keep Studio for all, then each disagreement with its own. A protected place only keeps Studio.
 fn divergences(
+    w: usize,
     place: &str,
     lane: Option<u8>,
     diverged: &[Divergence],
@@ -448,7 +499,7 @@ fn divergences(
     if diverged.is_empty() {
         return Vec::new();
     }
-    let scope = lane.unwrap_or(0) as usize * 10_000;
+    let scope = (place_key(w, 0) * 100 + lane.unwrap_or(0) as usize) * 10_000;
     let resolve = |id: ElementId, label: &'static str, keys: Vec<String>, keep: Keep, cx: &mut Context<Hangar>| {
         let place = place.to_string();
         button_sm(id, label, Tone::Secondary).on_click(cx.listener(move |this, _, _, cx| {
@@ -535,12 +586,12 @@ fn selection(id: ElementId, folder: &Path, selected: &[hangar_core::Selected]) -
     )
 }
 
-/// A lane as an indented sub-row: its number and agent, its Studio and sync, then what needs the
-/// user in it.
-fn lane_rows(view: &Hangar, lane: &LaneStudio, mode: &SyncMode, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
-    let workspace = view.workspace();
+/// A lane of game `w` as an indented sub-row: its number and agent, its Studio and sync, then what
+/// needs the user in it.
+fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
+    let workspace = &view.account.workspaces[w];
     let n = lane.lane as usize;
-    let key = (workspace.places.iter().position(|p| p.name == lane.place).unwrap_or(0) * 100 + n) * 10;
+    let key = (place_key(w, workspace.places.iter().position(|p| p.name == lane.place).unwrap_or(0)) * 100 + n) * 10;
     let agents: Vec<(usize, String)> = workspace
         .agents
         .iter()
@@ -570,7 +621,7 @@ fn lane_rows(view: &Hangar, lane: &LaneStudio, mode: &SyncMode, cx: &mut Context
                 .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(index), cx)))
         }))
         .child(tag(if studio == Studio::Hidden { "Hidden" } else { "Shown" }))
-        .child(view.sync_dot(&lane.place, lane.lane, lane.sync.state))
+        .child(view.sync_dot_in(workspace.id, &lane.place, lane.lane, lane.sync.state))
         .child(
             sync_link(eid("lane-sync", key), &lane.sync, mode, place.clone(), number, cx)
                 .text_size(TEXT_SM)
@@ -612,12 +663,18 @@ fn lane_rows(view: &Hangar, lane: &LaneStudio, mode: &SyncMode, cx: &mut Context
         let buttons = crate::rojo_view::buttons(key, &lane.place, lane.lane, &lane.sync, cx);
         note("status-alert", c().orange, text).pl(px(42.)).children(buttons).into_any_element()
     }));
-    rows.extend(divergences(&lane.place, Some(lane.lane), &lane.sync.diverged, false, cx));
+    rows.extend(divergences(w, &lane.place, Some(lane.lane), &lane.sync.diverged, false, cx));
     rows.extend(selection(eid("lane-selection", key), &lane.folder, &lane.sync.selection));
     rows
 }
 
 /// "live 123456 · test 654321", leaving out an environment without one.
+/// The number a place's element ids end in, unique across games: hover glows are keyed by id, so
+/// two games' first places must not share one (Places with every game shown).
+fn place_key(w: usize, index: usize) -> usize {
+    w * 1_000 + index
+}
+
 fn place_ids(place: &Place) -> String {
     let ids = hangar_core::Env::ALL
         .into_iter()

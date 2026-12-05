@@ -54,6 +54,12 @@ pub enum Command {
         workspace: WorkspaceId,
         group: Option<String>,
     },
+    /// Moves the game to where game `to` is: just before it when coming from below, just after it
+    /// when from above. A drag in the sidebar; games are listed in this order.
+    MoveWorkspace {
+        workspace: WorkspaceId,
+        to: WorkspaceId,
+    },
     SetRule {
         workspace: WorkspaceId,
         env: Env,
@@ -259,6 +265,17 @@ impl Command {
                 account.workspaces[index].group = group;
                 Applied::Account
             }
+            Command::MoveWorkspace { workspace: id, to } => {
+                let (Some(from), Some(to)) = (workspace(account, *id), workspace(account, *to)) else {
+                    return Applied::Nothing;
+                };
+                if from == to {
+                    return Applied::Nothing;
+                }
+                let game = account.workspaces.remove(from);
+                account.workspaces.insert(to, game);
+                Applied::Account
+            }
             Command::SetRule { workspace: id, env, action, rule } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 account.workspaces[index].rules.set(*env, *action, *rule);
@@ -412,6 +429,21 @@ mod tests {
         assert_eq!(account.workspaces[1].group, None);
         Command::SetGroup { workspace: my_game, group: None }.apply(&mut account, now);
         assert_eq!(account.groups(), ["Main"], "Tycoon Tower is still in it");
+    }
+
+    #[test]
+    fn a_dragged_game_takes_the_place_of_the_one_it_lands_on() {
+        let (mut account, now) = account();
+        let ids = |account: &Account| account.workspaces.iter().map(|w| w.id).collect::<Vec<_>>();
+        let [a, b, c] = ids(&account)[..] else { panic!("the demo has three games") };
+        let to = |workspace, to| Command::MoveWorkspace { workspace, to };
+        // Down lands after the target, up before it.
+        assert_eq!(to(a, b).apply(&mut account, now), Applied::Account);
+        assert_eq!(ids(&account), [b, a, c]);
+        assert_eq!(to(c, b).apply(&mut account, now), Applied::Account);
+        assert_eq!(ids(&account), [c, b, a]);
+        assert_eq!(to(c, c).apply(&mut account, now), Applied::Nothing, "onto itself");
+        assert_eq!(to(c, WorkspaceId(999)).apply(&mut account, now), Applied::Nothing, "a game that is gone");
     }
 
     #[test]
