@@ -82,10 +82,16 @@ enum Exit {
 fn on_wake() {
     let Some(exit) = HOST.with(|host| host.borrow_mut().as_mut().and_then(Host::drain)) else { return };
     if let Some(host) = HOST.with(|host| host.borrow_mut().take()) {
-        host.shutdown();
+        host.shutdown(matches!(exit, Exit::Quit(_)));
     }
     match exit {
-        Exit::Quit(reason) => log::exit(reason),
+        Exit::Quit(reason) => {
+            log::exit(reason);
+            // Agents ask the user to open Hangar again rather than start it themselves.
+            if let Some(quit) = hangar_control::quit_path() {
+                let _ = hangar_core::write_atomic(&quit, b"");
+            }
+        }
         Exit::Restart(reason) => {
             log::exit(reason);
             // The new host waits for this one to exit, so it can take the single-instance lock.
@@ -115,6 +121,9 @@ struct Host {
     opened: u64,
     sink: Sink,
     control: Option<ControlServer>,
+    /// Studio's bridge port could not be served at start (another program held it): opening the
+    /// window tries again.
+    bridge_down: bool,
     updater: Arc<Updater>,
     /// How the last run, or the last window, ended badly; the next window opened says so once.
     unclean: Option<Unclean>,
@@ -260,9 +269,20 @@ impl Host {
         }
     }
 
-    /// Focus the window, starting its process when it is not open.
+    /// Focus the window, starting its process when it is not open. While the bridge port is down,
+    /// serving it is tried again first, so the user only has to free it and open the window.
     fn show(&mut self, inbox: Option<WorkspaceId>) {
         platform::allow_foreground();
+        if self.bridge_down {
+            match self.hub.engine().listen() {
+                Ok(port) => {
+                    self.bridge_down = false;
+                    self.hub.clear_notice(BRIDGE_DOWN);
+                    log::line(&format!("bridge port {port} served after all"));
+                }
+                Err(error) => self.hub.notice(bridge_down(&error)),
+            }
+        }
         if self.window.is_none() {
             match self.open_window() {
                 Ok(window) => self.window = Some(window),
@@ -395,8 +415,9 @@ impl Host {
         Ok((window, child))
     }
 
-    /// Quit: the window process, the control server and every sync stop.
-    fn shutdown(mut self) {
+    /// Quit (`quit`) or restart: the window process, the control server and every sync stop, and on
+    /// quit the Studios Hangar opened are closed or shown (see `Hub::shutdown`).
+    fn shutdown(mut self, quit: bool) {
         self.tray = None;
         *self.sink.lock().unwrap_or_else(PoisonError::into_inner) = None;
         if let Some((_, mut child)) = self.window.take() {
@@ -406,9 +427,17 @@ impl Host {
         if let Some(server) = self.control.take() {
             server.close();
         }
-        self.hub.shutdown();
+        self.hub.shutdown(quit);
         telemetry::flush();
     }
+}
+
+/// How the notice about the bridge port starts, so it can be cleared once the port is served.
+const BRIDGE_DOWN: &str = "Studio's bridge cannot reach Hangar";
+
+/// The notice for a bridge port Hangar could not serve: who holds it, and what to do.
+fn bridge_down(error: &std::io::Error) -> String {
+    format!("{BRIDGE_DOWN}: {error}. Close that program, then open this window again to retry.")
 }
 
 pub fn run() {
@@ -432,7 +461,13 @@ pub fn run() {
     log::init("host");
     let app_dir =
         std::env::current_exe().ok().and_then(|exe| exe.parent().map(std::path::Path::to_path_buf)).unwrap_or_default();
+    // Started by an agent, Hangar would run in its folder (often a worktree), and so would every
+    // Studio it opens, which keeps Windows from deleting or renaming that folder.
+    let _ = std::env::set_current_dir(&app_dir);
     updates::remove_replaced(&app_dir);
+    if let Some(quit) = hangar_control::quit_path() {
+        let _ = std::fs::remove_file(quit);
+    }
     let Some(data) = hangar_core::data_dir() else { return platform::show_error("Hangar has no data folder.") };
     let store = Store::new(data.clone());
     let (account, account_aside) = match Hub::load(&store) {
@@ -453,8 +488,7 @@ pub fn run() {
             post(Msg::Changed);
         }
     });
-    let bridge =
-        hub.engine().listen().inspect_err(|error| hub.notice(format!("Studio's bridge cannot reach Hangar: {error}")));
+    let bridge = hub.engine().listen().inspect_err(|error| hub.notice(bridge_down(error)));
     hub.start_places();
     let parent = platform::parent().map_or("unknown".into(), |(pid, name)| format!("{name} {pid}"));
     let port = bridge.as_ref().map_or_else(|error| format!("unavailable, {error}"), u16::to_string);
@@ -480,6 +514,7 @@ pub fn run() {
         log::line(what);
     }
     let handler: Arc<dyn Handler> = hub.clone();
+    let down = bridge.is_err();
     let control = ControlServer::start(handler, hub.notifier(), bridge.ok())
         .inspect_err(|error| hub.notice(format!("Agents cannot reach Hangar: {error}")))
         .ok();
@@ -498,6 +533,7 @@ pub fn run() {
         opened: 0,
         sink: Arc::default(),
         control,
+        bridge_down: down,
         updater: Updater::start(app_dir, || post(Msg::Updates), || post(Msg::Restart("restarting into the update"))),
         unclean,
         seen: alerts.waiting.iter().map(|w| (w.agent, w.event)).collect(),

@@ -37,6 +37,12 @@ pub fn bridge_control_path(port: u16) -> Option<PathBuf> {
     data_dir().map(|dir| dir.join(format!("control-{port}.json")))
 }
 
+/// There from when the user quits the Hangar app (the tray's Quit, or `--quit`) until it starts
+/// again, so HangarMCP asks for the app instead of starting it behind the user's back.
+pub fn quit_path() -> Option<PathBuf> {
+    data_dir().map(|dir| dir.join("quit"))
+}
+
 /// A call the host understood but refused; `status` is the HTTP status it is sent with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlError {

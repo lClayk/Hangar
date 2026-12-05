@@ -1,7 +1,8 @@
 //! Connect an agent (Settings > Agents): adds Hangar MCP to Claude Code and Codex by running their
-//! own CLIs, and tells from their config files, read only, whether it is there and points at this
-//! Hangar's HangarMCP.exe. Claude Code gets it in user scope, so it works in every folder; Codex's
-//! servers are always global. Nothing here polls: the window reads the state when the page opens.
+//! own CLIs, and tells from their config files whether it is there and points at this Hangar's
+//! HangarMCP.exe. Claude Code gets it in user scope, so it works in every folder; Codex's servers
+//! are always global, and Hangar's entry gets longer timeouts written in. Nothing here polls: the
+//! window reads the state when the page opens.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -12,6 +13,9 @@ use crate::cli;
 const NAME: &str = "hangar";
 /// Node-based CLIs can take a while to start the first time.
 const LIMIT: Duration = Duration::from_secs(60);
+/// Codex gives a server 10 s to start and a tool call 60 s, less than starting Hangar or opening a
+/// Studio can take, so Hangar's entry gets these (seconds) unless it sets its own.
+const CODEX_TIMEOUTS: [(&str, u32); 2] = [("startup_timeout_sec", 60), ("tool_timeout_sec", 900)];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Client {
@@ -212,7 +216,34 @@ fn add(client: Client, server: &Path) -> Result<(), String> {
         return Err(EXTRACT.into());
     }
     let args = client.add_args(server);
-    run(client, &args.iter().map(String::as_str).collect::<Vec<_>>())
+    run(client, &args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    match client {
+        Client::Codex => give_codex_time(),
+        Client::ClaudeCode => Ok(()),
+    }
+}
+
+/// Writes the `CODEX_TIMEOUTS` Codex's entry for Hangar lacks into its config (see `codex_timeouts`).
+fn give_codex_time() -> Result<(), String> {
+    let Some(config) = Client::Codex.config() else { return Ok(()) };
+    let text = std::fs::read(&config).ok().and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_default();
+    match codex_timeouts(&text) {
+        Some(text) => std::fs::write(&config, text).map_err(|e| format!("Could not write {}: {e}", config.display())),
+        None => Ok(()),
+    }
+}
+
+/// Codex's `config.toml` with `CODEX_TIMEOUTS` the Hangar entry lacks written under its table's
+/// header, as `codex mcp add` writes it; None when it has them all or no such table.
+fn codex_timeouts(text: &str) -> Option<String> {
+    let config: toml::Table = text.parse().ok()?;
+    let server = config.get("mcp_servers")?.get(NAME)?;
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let missing = CODEX_TIMEOUTS.iter().filter(|(key, _)| server.get(*key).is_none());
+    let lines: String = missing.map(|(key, seconds)| format!("{key} = {seconds}{newline}")).collect();
+    let header = format!("[mcp_servers.{NAME}]{newline}");
+    let at = text.find(header.as_str())? + header.len();
+    (!lines.is_empty()).then(|| format!("{}{lines}{}", &text[..at], &text[at..]))
 }
 
 fn remove(client: Client) -> Result<(), String> {
@@ -245,6 +276,16 @@ mod tests {
         let basic = "[mcp_servers.hangar]\ncommand = \"C:\\\\Apps\\\\HangarMCP.exe\"\n";
         assert_eq!(codex_command(basic).unwrap().as_deref(), Some(r"C:\Apps\HangarMCP.exe"));
         assert_eq!(codex_command("[mcp_servers.other]\ncommand = 'x'\n"), Ok(None));
+    }
+
+    #[test]
+    fn codex_gets_time_to_start_hangar_and_open_studio() {
+        let added = "model = \"o3\"\r\n\r\n[mcp_servers.hangar]\r\ncommand = 'x'\r\ntool_timeout_sec = 30\r\n";
+        let timed = codex_timeouts(added).unwrap();
+        let header = "[mcp_servers.hangar]\r\nstartup_timeout_sec = 60\r\ncommand = 'x'\r\ntool_timeout_sec = 30\r\n";
+        assert_eq!(timed, format!("model = \"o3\"\r\n\r\n{header}"), "a timeout the user set stays");
+        assert_eq!(codex_timeouts(&timed), None);
+        assert_eq!(codex_timeouts("[mcp_servers.other]\ncommand = 'x'\n"), None);
     }
 
     #[test]

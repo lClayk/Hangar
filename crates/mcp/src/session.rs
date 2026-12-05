@@ -1,11 +1,15 @@
 //! This process's session with whoever owns Studio's bridge port, found when the client
 //! initializes (or on the first tool call, if that failed):
 //!
-//! - The Hangar app, or `hangar-sync serve`: the control file naming the port
-//!   (`Client::for_bridge`). Registering says which kind of host it is (`HostKind`).
-//! - Nothing, on a machine that uses the Hangar app (its account.json exists): the app, started
-//!   in the background from beside this exe (`launch_app`). When that fails, sessions say "Hangar
-//!   is not running" instead of taking the app's port.
+//! - The Hangar app while it runs, on a machine that uses it (its account.json exists), even when
+//!   another host holds the bridge port: it has every tool.
+//! - Else `hangar-sync serve`, or the app: the control file naming the port (`Client::for_bridge`).
+//!   Registering says which kind of host it is (`HostKind`).
+//! - Nothing, on a machine that uses the Hangar app: the app, started in the background from beside
+//!   this exe (`launch_app`), unless the user quit it (`quit_path`). Initializing never waits for
+//!   it to start, so a client's startup limit never cuts the session off: the first tool call does,
+//!   and brings the guidance the instructions lacked (`take_briefing`). When starting fails,
+//!   sessions say "Hangar is not running" instead of taking the app's port.
 //! - Nothing else: this process hosts the bridge itself, with a Studio-only target in the working
 //!   directory and the control API on the port (`Hosted`), and registers with it like any agent
 //!   tool. Other sessions then attach to it.
@@ -22,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use hangar_control::{
     Call, Client, ClientError, ClientInfo, ControlError, ControlServer, EndSession, HostKind, Register, Registered,
-    SessionId,
+    SessionId, quit_path,
 };
 use hangar_server::{Attach, Connection, Event, Host, OutputBatch, Poll, Route, Server, TargetId};
 
@@ -34,6 +38,8 @@ pub struct Session {
     state: Mutex<State>,
     /// Set when the host kind changed, so the client hears that the tool list did.
     changed: AtomicBool,
+    /// Set once the client has the game's guidance (see `take_briefing`).
+    briefed: AtomicBool,
 }
 
 struct State {
@@ -71,7 +77,7 @@ impl Session {
     pub fn new(port: u16, cwd: PathBuf) -> Session {
         let info = ClientInfo { name: "unknown".into(), version: String::new() };
         let state = Mutex::new(State { info, phase: Phase::New(None) });
-        Session { port, cwd, fixed: None, state, changed: AtomicBool::new(false) }
+        Session { port, cwd, fixed: None, state, changed: AtomicBool::new(false), briefed: AtomicBool::new(false) }
     }
 
     /// A session with the host behind `client`, never hosting the bridge itself.
@@ -81,7 +87,8 @@ impl Session {
     }
 
     /// Registers with the host; `resume` names the session a restarted host should carry on.
-    fn connect(&self, info: &ClientInfo, resume: Option<SessionId>) -> Result<Live, String> {
+    /// `wait`: a Hangar app this starts is waited for; else it starts in the background.
+    fn connect(&self, info: &ClientInfo, resume: Option<SessionId>, wait: bool) -> Result<Live, String> {
         match &self.fixed {
             Some(client) => {
                 let register =
@@ -89,7 +96,7 @@ impl Session {
                 let registered = client.call(None, &register).map_err(|error| error.to_string())?;
                 Ok(Live { client: client.clone(), registered, hosted: None, output_seen: 0 })
             }
-            None => connect(self.port, &self.cwd, info, resume),
+            None => connect(self.port, &self.cwd, info, resume, wait),
         }
     }
 
@@ -105,21 +112,34 @@ impl Session {
         &self.cwd
     }
 
-    /// Records the MCP client and connects. Failure is kept for the instructions; tools retry.
+    /// Records the MCP client and connects, without waiting for a Hangar app it has to start.
+    /// Failure is kept for the instructions; tools retry.
     pub fn initialize(&self, info: ClientInfo) {
         self.state().info = info;
-        let _ = self.live();
+        let _ = self.live_with(false);
+    }
+
+    /// Whether the client should get the game's guidance now: once, as soon as the session is
+    /// registered. The instructions carry it when it registered at initialize; else the first tool
+    /// reply after it registers.
+    pub fn take_briefing(&self) -> bool {
+        self.registered().is_some() && !self.briefed.swap(true, Ordering::Relaxed)
     }
 
     /// The host to call, the session's id with it, and its kind; connecting first if needed.
     fn live(&self) -> Result<Found, String> {
+        self.live_with(true)
+    }
+
+    /// `live`; `wait` as for `connect`.
+    fn live_with(&self, wait: bool) -> Result<Found, String> {
         let mut state = self.state();
         match &state.phase {
             Phase::Live(live) => return Ok(live.found()),
             Phase::Ended => return Err("This session has ended.".into()),
             Phase::New(_) => {}
         }
-        match self.connect(&state.info, None) {
+        match self.connect(&state.info, None, wait) {
             Ok(live) => {
                 let found = live.found();
                 state.phase = Phase::Live(Box::new(live));
@@ -141,7 +161,7 @@ impl Session {
             Phase::Live(live) => live.registered.host,
             _ => return Err("This session has ended.".into()),
         };
-        let live = self.connect(&state.info, Some(stale))?;
+        let live = self.connect(&state.info, Some(stale), true)?;
         let found = live.found();
         if found.2 != before {
             self.changed.store(true, Ordering::Relaxed);
@@ -224,25 +244,40 @@ impl Session {
     }
 }
 
-/// Finds the bridge port's owner, or hosts the bridge, and registers (see the module docs).
-fn connect(port: u16, cwd: &Path, info: &ClientInfo, resume: Option<SessionId>) -> Result<Live, String> {
+/// Finds the bridge port's owner, or hosts the bridge, and registers (see the module docs). A
+/// Hangar app this has to start is waited for when `wait`; else it starts in the background.
+fn connect(port: u16, cwd: &Path, info: &ClientInfo, resume: Option<SessionId>, wait: bool) -> Result<Live, String> {
     let register = Register { client: info.clone(), cwd: cwd.to_path_buf(), pid: std::process::id(), resume };
-    if let Some(client) = Client::for_bridge(port) {
+    let data = hangar_core::data_dir().ok_or("No data folder found; set HANGAR_DATA_DIR")?;
+    let app = data.join("account.json").is_file();
+    let registered = |client: Client, reply: Result<Registered, ClientError>| -> Result<Live, String> {
+        let registered = reply.map_err(|error| error.to_string())?;
+        Ok(Live { client, registered, hosted: None, output_seen: 0 })
+    };
+    if app {
+        let client = Client::locate();
         match client.call(None, &register) {
-            Ok(registered) => return Ok(Live { client, registered, hosted: None, output_seen: 0 }),
-            Err(ClientError::NotRunning) => {} // a control file left by a host that crashed
-            Err(error) => return Err(error.to_string()),
+            Err(ClientError::NotRunning) => {}
+            reply => return registered(client, reply),
         }
     }
-    let data = hangar_core::data_dir().ok_or("No data folder found; set HANGAR_DATA_DIR")?;
-    if data.join("account.json").is_file() {
+    if let Some(client) = Client::for_bridge(port) {
+        match client.call(None, &register) {
+            Err(ClientError::NotRunning) => {} // a control file left by a host that crashed
+            reply => return registered(client, reply),
+        }
+    }
+    if app {
+        if quit_path().is_some_and(|quit| quit.is_file()) {
+            return Err("The user quit Hangar. Ask them to open it, then try again.".into());
+        }
         let client = Client::locate();
-        let registered = match client.call(None, &register) {
-            Err(ClientError::NotRunning) => launch_app(&client, &register),
-            reply => reply,
-        };
-        let registered = registered.map_err(|error| error.to_string())?;
-        return Ok(Live { client, registered, hosted: None, output_seen: 0 });
+        if !wait {
+            start_app().map_err(|error| error.to_string())?;
+            return Err("Hangar is starting in the background; its tools work once it is up.".into());
+        }
+        let reply = launch_app(&client, &register);
+        return registered(client, reply);
     }
     let hosted = Hosted::start(port, cwd, data)?;
     let client = Client::for_bridge(port).ok_or("The bridge this process hosts has no control file")?;
@@ -254,26 +289,11 @@ fn connect(port: u16, cwd: &Path, info: &ClientInfo, resume: Option<SessionId>) 
 /// the places' syncs first.
 const LAUNCH_WAIT: Duration = Duration::from_secs(30);
 
-/// Starts the Hangar beside this exe in the background (no window, as at sign-in) and registers
-/// with it once its control API answers. `NotRunning` when there is no Hangar here to start, or it
-/// did not answer in time.
+/// Starts the Hangar beside this exe in the background (as `start_app` does) and registers with it
+/// once its control API answers. `NotRunning` when there is no Hangar here to start, or it did not
+/// answer in time.
 fn launch_app(client: &Client, register: &Register) -> Result<Registered, ClientError> {
-    let app = std::env::current_exe()
-        .map_err(|_| ClientError::NotRunning)?
-        .with_file_name(format!("Hangar{}", std::env::consts::EXE_SUFFIX));
-    let mut command = Command::new(app);
-    // Detached, so it outlives this session, and off stdio, which is the MCP channel.
-    command.arg("--background").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    command.spawn().map_err(|_| ClientError::NotRunning)?;
+    start_app()?;
     let deadline = Instant::now() + LAUNCH_WAIT;
     loop {
         match client.call(None, register) {
@@ -281,6 +301,54 @@ fn launch_app(client: &Client, register: &Register) -> Result<Registered, Client
                 std::thread::sleep(Duration::from_millis(250));
             }
             reply => return reply,
+        }
+    }
+}
+
+/// Starts the Hangar beside this exe in the background, with no window, as at sign-in. `NotRunning`
+/// when there is no Hangar here to start. A second one started meanwhile leaves the first.
+fn start_app() -> Result<(), ClientError> {
+    let exe = std::env::current_exe().map_err(|_| ClientError::NotRunning)?;
+    let app = exe.with_file_name(format!("Hangar{}", std::env::consts::EXE_SUFFIX));
+    let mut command = Command::new(app);
+    // Detached, so it outlives this session, and off stdio, which is the MCP channel. It runs in
+    // its own folder, never the agent's, which Windows would then refuse to delete.
+    command.arg("--background").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Some(folder) = exe.parent() {
+        command.current_dir(folder);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        keep_stdio();
+    }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    command.spawn().map(drop).map_err(|_| ClientError::NotRunning)
+}
+
+/// Keeps this process's standard handles, the MCP client's pipes, out of the processes it starts.
+/// Windows hands every inheritable handle to a child, so the app would hold the client's pipes
+/// for its whole life, and the client would never see this process end.
+#[cfg(windows)]
+fn keep_stdio() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> isize;
+        fn SetHandleInformation(handle: isize, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE and STD_ERROR_HANDLE: -10, -11 and -12 as DWORDs.
+    for which in [-10i32, -11, -12] {
+        // SAFETY: plain Win32 calls on this process's own standard handles; a missing one is skipped.
+        unsafe {
+            let handle = GetStdHandle(which as u32);
+            if handle != 0 && handle != -1 {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
         }
     }
 }

@@ -24,6 +24,8 @@
 //! // Targets
 //! engine.add_place("Lobby", folder, None, Some((place_id, universe_id)), mode)?;  // or None: build a place file
 //! engine.add_lane("Lobby", "a1b2c3d4", lane_folder, None, mode)?;  // the place's folder in a session's working copy
+//! engine.set_also(&place, Some(test_place_id))?;      // its test place's Studios belong to it too
+//! engine.add_studio("studio:123", StudioPlace::Published { .. }, cwd)?;  // any open Studio, for its tools
 //! engine.set_mode(&id, SyncMode::Rojo)?;               // restarts its sync if it ran
 //! engine.remove_lane("Lobby", "a1b2c3d4")?;            // stops it and closes its Studio; files stay
 //! engine.remove_place("Lobby")?;
@@ -53,7 +55,7 @@
 //! // Studio (blocking)
 //! engine.open_studio(&id, hidden)?;                    // syncs first; waits for the bridge, never for sync
 //! engine.launch_studio(&id)?;                          // shown, as it is: no sync, no wait
-//! engine.wait_studio(&id)?;                            // until its bridge reports (3 min at most)
+//! engine.wait_studio(&id)?;                            // until its bridge reports (3 min at most, or it closes)
 //! engine.set_hidden(&id, hidden)?;
 //! engine.close_studio(&id)?;                           // only a Studio Hangar opened
 //! engine.set_idle_close(&id, Some(minutes))?;          // None turns it off
@@ -75,7 +77,8 @@
 //! install::install_bridge(&install::plugins_dir().unwrap(), &data_dir)?;
 //! install::installed_bridge(&plugins_dir, &data_dir);  // Some(BridgeBuild) once installed
 //!
-//! engine.shutdown();                                   // stops every sync; Studios stay open
+//! engine.close_unclaimed_lanes();                      // LANE_GRACE after start: lanes nobody came back to
+//! engine.shutdown(quit);                               // stops every sync; on quit, closes lane Studios
 //! ```
 //!
 //! Edit-mode Luau and starting a playtest first wait until every Studio of the target has applied
@@ -105,7 +108,9 @@ mod studio_process;
 #[cfg(windows)]
 mod studio_sound;
 
-pub use engine::{Barrier, Engine, FIRST_PORT, MAX_IDLE_CLOSE, Status, StudioPlace, StudioState, bridge_port};
+pub use engine::{
+    Barrier, Engine, FIRST_PORT, LANE_GRACE, MAX_IDLE_CLOSE, Status, StudioPlace, StudioState, bridge_port,
+};
 pub use hangar_core::{Level, StudioSync, data_dir};
 pub use hangar_server::{
     BRIDGE_PORT, CHOOSE_BRIDGE, Context, Divergence, DivergenceKind, Event, Keep, LogLine, OutputLine, OutputPage,

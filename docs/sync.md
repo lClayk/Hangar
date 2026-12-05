@@ -104,10 +104,21 @@ Disconnect keeps that Studio out until it closes (`HangarOff` on CoreGui). A pla
 builds still carries a one-time token (`/activate`), which also names the port of the Hangar that
 opened it.
 
+A playtest's server posts `/serves` with `"context": "server"` and starts its bridge when an Edit
+bridge of the same place ID (any unpublished one, for an unpublished place) is connected to that
+host. Nothing about it goes into the place, so a save or publish keeps no marker; older bridges
+marked ServerStorage with `HangarActive`, which the bridge removes as it loads.
+
 `places open` of one of the game's places, and `lane open`, answer once that Studio's bridge
-reports, never waiting for sync: the Studio tools pass the sync barrier themselves. In the game
-folder `lane open` gives the user's open Studio of the place (lane 0), unless the place is
-protected; a lane given while the user has the place open says why.
+reports, never waiting for sync: the Studio tools pass the sync barrier themselves (Hangar sync's;
+see Sync barrier for Rojo, Argon and custom tools). In the game
+folder `lane open` gives the place's own Studio (lane 0), opening it when the user has not,
+unless the place is protected or the agent passes `separate`; a lane given while the user has the
+place open says why. A Studio tool called before any `lane open` in the game folder goes to the
+place's own Studio the same way when the user has exactly one of the game's places open. Sessions
+in one working copy share its lane; `separate` gives a session a lane of its own, and `lane open`
+with `studio` (a number from `sync status`) puts it in any open Studio, a baseplate or place file
+included.
 
 ## Bridge messages (Hangar mode)
 

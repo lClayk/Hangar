@@ -98,10 +98,11 @@ them what you do here.
 - Hangar lists you once you name a task: when you start work on the game, task title; at the end, task outcome \
 with a summary. Work that never touches the game needs none.
 - lane open gives you a Studio for a place, where the Studio tools work: in the game folder itself, the place's own \
-Studio while the user has it open, synced or not (file edits reach it only while its sync runs: sync start starts \
-it); otherwise your lane, the place's folder \
-in your working copy synced into a Studio of its own. sync status shows what synced and which files failed to load; \
-check, listed when luau-lsp is installed, type checks them. \
+Studio, the user's, opened if they have not, synced or not (file edits reach it only while its sync runs: sync start \
+starts it); otherwise your lane, the place's folder in your working copy synced into a Studio of its own, shared with \
+sessions in the same working copy. separate true gives you a Studio of your own; studio with a number from sync \
+status puts you in another open Studio, such as a baseplate. sync status shows what synced and which files failed \
+to load; check, listed when luau-lsp is installed, type checks them. \
 A lane's Studio opens a place built from the files alone: it holds only what the files hold, so a map, UI or assets \
 kept only in the published place are missing, and DataStores and other services that need a published place fail in \
 its playtests.

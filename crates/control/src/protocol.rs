@@ -746,7 +746,17 @@ pub struct SetupInfo {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LaneCall {
     Open {
-        place: String,
+        /// One of the game's places; not needed with `studio`.
+        #[serde(default)]
+        place: Option<String>,
+        /// A lane only this session uses, a Studio of its own built from the files, even in the game
+        /// folder or beside other sessions in the same working copy.
+        #[serde(default)]
+        separate: bool,
+        /// Work in an open Studio instead, by the number sync status lists it under: a baseplate, a
+        /// place file, or a place of no game. Nothing syncs into one that syncs no place.
+        #[serde(default)]
+        studio: Option<u64>,
         /// Studio without a window; None leaves it to the user's setting.
         #[serde(default)]
         hidden: Option<bool>,
@@ -771,6 +781,15 @@ pub struct Lane {
     /// Why the session got a lane though the user has the place's own Studio open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instead: Option<String>,
+    /// An open Studio picked by number (`LaneCall::Open::studio`), not a place's own or a lane's.
+    #[serde(default)]
+    pub picked: bool,
+    /// How many other sessions work in the same Studio.
+    #[serde(default)]
+    pub shared: usize,
+    /// Files the lane's project could not load, such as a gitignored folder a fresh working copy lacks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
 }
 
 /// Hangar sync for the session. `status`: its lane and the game's syncing places, and the Studios
