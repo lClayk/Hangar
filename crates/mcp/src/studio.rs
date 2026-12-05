@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::session::Session;
+use crate::tools::Reply;
 
 /// Lines `script read` shows at most.
 const MAX_READ_LINES: usize = 400;
@@ -172,44 +173,294 @@ pub fn read_output(session: &Session, all: bool, limit: Option<u32>) -> Result<S
     Ok(output(&lines, lines.len() as u32 >= limit))
 }
 
-/// Start a playtest of `players`, let it run `seconds`, run `code` in its server, stop it whatever
-/// happened, and answer with the code's result and what the playtest printed.
-pub fn playtest_run(session: &Session, players: u8, seconds: u64, code: Option<String>) -> Result<String, String> {
-    let before = session.call(&ReadOutput { after: None, limit: Some(1) })?.lines;
-    let mark = before.last().map_or(0, |line| line.seq).max(session.output_seen());
-    session.call(&Playtest::Start { players }).map_err(|error| hint(session, error))?;
-    std::thread::sleep(Duration::from_secs(seconds));
-    let ran = code.map(|code| session.call(&RunLuau { code, context: LuauContext::Server }));
-    std::thread::sleep(OUTPUT_SETTLE);
-    let stopped = session.call(&Playtest::Stop);
-    let who = if players == 1 { "solo".to_string() } else { format!("with {players} players") };
-    let mut out = match &stopped {
-        Ok(_) => format!("Played {who} for {seconds} s, then stopped."),
-        Err(error) => format!("Played {who} for {seconds} s, but it did not stop: {error}"),
+/// The `playtest` tool's actions.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaytestAction {
+    Run,
+    Start,
+    Stop,
+    Status,
+    Add,
+    Leave,
+    Simulate,
+}
+
+#[derive(Deserialize)]
+pub struct PlaytestArgs {
+    action: PlaytestAction,
+    #[serde(default)]
+    players: Option<u8>,
+    #[serde(default)]
+    seconds: Option<u64>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    client_code: Option<String>,
+    /// Test args the playtest starts with.
+    #[serde(default)]
+    args: Option<Value>,
+    /// What the playtest returns as it stops.
+    #[serde(default)]
+    value: Option<Value>,
+    #[serde(default)]
+    player: Option<String>,
+    #[serde(default)]
+    context: Option<LuauContext>,
+    #[serde(default)]
+    device: Option<Value>,
+    #[serde(default)]
+    network: Option<Value>,
+}
+
+/// Seconds a playtest run waits for its players to load, at most (the bridge's command limit is 60).
+const PLAYER_WAIT: u64 = 45;
+/// Seconds a playtest run waits instead on a bridge too old to say when players loaded.
+const OLD_BRIDGE_WAIT: u64 = 5;
+/// The most extra seconds a playtest run waits.
+const MAX_RUN_SECONDS: u64 = 60;
+
+/// Whether `error` says the Studio's bridge is too old for what was asked.
+fn too_old(error: &str) -> bool {
+    error.contains("Update the bridge")
+}
+
+/// The `playtest` tool.
+pub fn playtest(session: &Session, args: PlaytestArgs) -> Result<String, String> {
+    match args.action {
+        PlaytestAction::Run => playtest_run(session, &args),
+        PlaytestAction::Start => {
+            if let Some(test_args) = &args.args {
+                call(session, StudioTool::Test, json!({ "args": test_args }), LuauContext::Edit)?;
+            }
+            let players = args.players.unwrap_or(1);
+            session.call(&Playtest::Start { players }).map_err(|error| hint(session, error))?;
+            Ok(match players {
+                1 => "Playtest running, solo. Its server takes context server, its client context client.".into(),
+                players => format!(
+                    "Playtest running: a server and {players} clients. Its server takes context server, a client \
+                     context client with player."
+                ),
+            })
+        }
+        PlaytestAction::Stop => {
+            if let Some(value) = &args.value {
+                call(session, StudioTool::Test, json!({ "value": value }), LuauContext::Server)?;
+            }
+            session.call(&Playtest::Stop).map_err(|error| hint(session, error))?;
+            let mut out = "Playtest stopped.".to_string();
+            returned(session, &mut out);
+            Ok(out)
+        }
+        PlaytestAction::Status => match call(session, StudioTool::Players, json!({}), LuauContext::Server) {
+            Ok(reply) => Ok(format!("Playtest running. {}", players_line(&reply.result["players"]))),
+            Err(error) if error.starts_with("No playtest is running") => Ok("No playtest is running.".into()),
+            Err(error) => Err(error),
+        },
+        PlaytestAction::Add => {
+            let count = args.players.unwrap_or(1);
+            let reply = call(session, StudioTool::AddPlayers, json!({ "count": count }), LuauContext::Server)?;
+            Ok(format!("Added {count}; {} players now.", reply.result["players"]))
+        }
+        PlaytestAction::Leave => {
+            let reply = call(session, StudioTool::Leave, json!({ "player": args.player }), LuauContext::Client)?;
+            Ok(format!("{}'s client leaves the playtest.", text(&reply.result["leaving"])))
+        }
+        PlaytestAction::Simulate => simulate(session, &args),
+    }
+}
+
+/// Note what the last playtest returned as it stopped, if anything (bridge 18).
+fn returned(session: &Session, out: &mut String) {
+    let Ok(reply) = call(session, StudioTool::Test, json!({}), LuauContext::Edit) else { return };
+    let result = &reply.result["result"];
+    if !result.is_null() && result != &json!({}) {
+        let _ = write!(out, "\nIt returned {result}");
+    }
+}
+
+/// "Players: Player1 (spawned), Player2 (joining)".
+fn players_line(players: &Value) -> String {
+    let players = players.as_array().cloned().unwrap_or_default();
+    if players.is_empty() {
+        return "No players.".into();
+    }
+    let each: Vec<String> = players
+        .iter()
+        .map(|p| {
+            let state = match (p["bridge"].as_bool() == Some(true), p["character"].as_bool() == Some(true)) {
+                (true, true) => "spawned",
+                (true, false) => "no character",
+                (false, _) => "joining",
+            };
+            format!("{} ({state})", text(&p["name"]))
+        })
+        .collect();
+    format!("Players: {}.", each.join(", "))
+}
+
+/// The names of the playtest's players, as the server lists them.
+fn player_names(session: &Session) -> Result<Vec<String>, String> {
+    let reply = call(session, StudioTool::Players, json!({}), LuauContext::Server)?;
+    let players = reply.result["players"].as_array().cloned().unwrap_or_default();
+    Ok(players.iter().filter_map(|p| p["name"].as_str().map(str::to_string)).collect())
+}
+
+/// Simulate a device or network in Edit mode or a client (`player` all: each client).
+fn simulate(session: &Session, args: &PlaytestArgs) -> Result<String, String> {
+    let context = args.context.unwrap_or(LuauContext::Client);
+    let mut body = json!({});
+    if let Some(device) = &args.device {
+        body["device"] = device.clone();
+    }
+    if let Some(network) = &args.network {
+        body["network"] = network.clone();
+    }
+    let players = match (&args.player, context) {
+        (Some(all), LuauContext::Client) if all == "all" => player_names(session)?.into_iter().map(Some).collect(),
+        _ => vec![args.player.clone()],
     };
+    let mut lines = Vec::new();
+    for player in players {
+        let mut body = body.clone();
+        if let Some(player) = &player {
+            body["player"] = json!(player);
+        }
+        let result = call(session, StudioTool::Simulate, body, context)?.result;
+        let who = match (context, &player) {
+            (LuauContext::Edit, _) => "Edit".to_string(),
+            (_, Some(player)) => player.clone(),
+            _ => "First client".to_string(),
+        };
+        lines.push(format!("{who}: {}", simulated(&result)));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// What a client simulates: "device iPhone 14 (390x844, Portrait), network 150 ms each way...".
+fn simulated(result: &Value) -> String {
+    let mut out = match text(&result["device"]) {
+        "default" | "" => "no device".to_string(),
+        device => format!("device {device}"),
+    };
+    let details: Vec<&str> =
+        [&result["resolution"], &result["orientation"]].into_iter().filter_map(Value::as_str).collect();
+    if !details.is_empty() {
+        let _ = write!(out, " ({})", details.join(", "));
+    }
+    if let Some(network) = result["network"].as_object() {
+        let number = |key: &str| network.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+        let _ = write!(
+            out,
+            ", network delay {}/{} ms, jitter {}/{} ms, loss {}/{}% (in/out)",
+            number("InboundNetworkMinDelayMs"),
+            number("OutboundNetworkMinDelayMs"),
+            number("InboundNetworkJitterMs"),
+            number("OutboundNetworkJitterMs"),
+            number("InboundNetworkLossPercent"),
+            number("OutboundNetworkLossPercent")
+        );
+    }
+    if let Some(devices) = result["devices"].as_array() {
+        let ids: Vec<&str> = devices.iter().filter_map(Value::as_str).collect();
+        let _ = write!(out, "\nDevice ids: {}", ids.join(", "));
+    }
+    out
+}
+
+/// A code result in a playtest run's answer: "<who> returned 3", what it printed, or why it failed.
+fn ran(out: &mut String, who: &str, ran: Result<LuauResult, String>) {
     match ran {
-        Some(Ok(result)) => {
+        Ok(result) => {
             match (result.ok, &result.value) {
-                (true, Value::Null) => out.push_str("\nCode returned nothing."),
-                (true, value) => {
-                    let _ = write!(out, "\nCode returned {value}");
-                }
+                (true, Value::Null) => _ = write!(out, "\n{who} returned nothing."),
+                (true, value) => _ = write!(out, "\n{who} returned {value}"),
                 (false, value) => {
-                    let _ = write!(out, "\nCode failed: {}", value.as_str().map_or(value.to_string(), str::to_string));
+                    let _ = write!(out, "\n{who} failed: {}", value.as_str().map_or(value.to_string(), str::to_string));
                 }
             }
             // What the code printed comes back with its result, not in the playtest's Output.
             if !result.output.is_empty() {
-                out.push_str("\nCode printed:");
+                let _ = write!(out, "\n{who} printed:");
                 for line in &result.output {
                     let _ = write!(out, "\n{}", line.text);
                 }
             }
         }
-        Some(Err(error)) => {
-            let _ = write!(out, "\nCode did not run: {error}");
+        Err(error) => _ = write!(out, "\n{who} did not run: {error}"),
+    }
+}
+
+/// Start a playtest, wait until its players have joined and spawned, then `seconds` more, run
+/// `code` in its server and `client_code` in each client, stop it whatever happened, and answer
+/// with each result and what the playtest printed.
+fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String> {
+    let players = args.players.unwrap_or(1);
+    let seconds = args.seconds.unwrap_or(0).min(MAX_RUN_SECONDS);
+    if let Some(test_args) = &args.args {
+        call(session, StudioTool::Test, json!({ "args": test_args }), LuauContext::Edit)?;
+    }
+    let before = session.call(&ReadOutput { after: None, limit: Some(1) })?.lines;
+    let mark = before.last().map_or(0, |line| line.seq).max(session.output_seen());
+    session.call(&Playtest::Start { players }).map_err(|error| hint(session, error))?;
+    let wait = json!({ "count": players, "timeout": PLAYER_WAIT });
+    let (names, loaded) = match call(session, StudioTool::Players, wait, LuauContext::Server) {
+        Ok(reply) => {
+            let list = &reply.result["players"];
+            let names: Vec<String> =
+                list.as_array().into_iter().flatten().filter_map(|p| p["name"].as_str().map(str::to_string)).collect();
+            let note = match reply.result["ready"].as_bool() {
+                Some(true) => players_line(list),
+                _ => format!("Not every player loaded within {PLAYER_WAIT} s. {}", players_line(list)),
+            };
+            (names, note)
         }
-        None => {}
+        Err(error) if too_old(&error) => {
+            std::thread::sleep(Duration::from_secs(OLD_BRIDGE_WAIT));
+            (Vec::new(), format!("Waited {OLD_BRIDGE_WAIT} s; this Studio's bridge cannot say when players load."))
+        }
+        Err(error) => (Vec::new(), format!("Could not tell whether players loaded: {error}")),
+    };
+    std::thread::sleep(Duration::from_secs(seconds));
+    let server = args
+        .code
+        .clone()
+        .map(|code| session.call(&RunLuau { code, context: LuauContext::Server, player: None, game: false }));
+    let mut clients = Vec::new();
+    if let Some(code) = &args.client_code {
+        let targets: Vec<Option<String>> =
+            if names.is_empty() { vec![None] } else { names.iter().cloned().map(Some).collect() };
+        for player in targets {
+            let call =
+                RunLuau { code: code.clone(), context: LuauContext::Client, player: player.clone(), game: false };
+            let who = player.map_or("The client".to_string(), |name| format!("{name}'s client"));
+            clients.push((who, session.call(&call)));
+        }
+    }
+    let ended = args
+        .value
+        .as_ref()
+        .map(|value| call(session, StudioTool::Test, json!({ "value": value }), LuauContext::Server));
+    std::thread::sleep(OUTPUT_SETTLE);
+    let stopped = session.call(&Playtest::Stop);
+    let who = if players == 1 { "solo".to_string() } else { format!("with {players} players") };
+    let mut out = match &stopped {
+        Ok(_) => format!("Played {who}, then stopped. {loaded}"),
+        Err(error) => format!("Played {who}, but it did not stop: {error}. {loaded}"),
+    };
+    if seconds > 0 {
+        let _ = write!(out, " Ran {seconds} s more before the code.");
+    }
+    if let Some(server) = server {
+        ran(&mut out, "Server code", server);
+    }
+    for (who, result) in clients {
+        ran(&mut out, &who, result);
+    }
+    match ended {
+        Some(Err(error)) => _ = write!(out, "\nThe end value was not set: {error}"),
+        Some(Ok(_)) if stopped.is_ok() => returned(session, &mut out),
+        _ => {}
     }
     let lines = session.call(&ReadOutput { after: Some(mark), limit: Some(OUTPUT_LINES) })?.lines;
     if let Some(last) = lines.last() {
@@ -222,6 +473,205 @@ pub fn playtest_run(session: &Session, players: u8, seconds: u64, code: Option<S
         }
     }
     Ok(out)
+}
+
+/// The `input` tool: always in a client.
+pub fn input(session: &Session, args: Value) -> Result<String, String> {
+    let result = call(session, StudioTool::Input, args, LuauContext::Client)?.result;
+    Ok(match (result["position"].as_str(), result["reached"].as_bool()) {
+        (Some(at), Some(false)) => format!("Walked, but did not get there in time; now at {at}."),
+        (Some(at), _) => format!("Walked; now at {at}."),
+        _ => "Done.".into(),
+    })
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileAction {
+    Script,
+    Memory,
+    Scene,
+}
+
+#[derive(Deserialize)]
+pub struct ProfileArgs {
+    action: ProfileAction,
+    #[serde(default)]
+    context: LuauContext,
+    #[serde(default)]
+    file: Option<String>,
+}
+
+/// The `profile` tool: the script profiler, memory by tag, or the scene's cost.
+pub fn profile(session: &Session, args: ProfileArgs, mut raw: Value) -> Result<String, String> {
+    match args.action {
+        ProfileAction::Script => {
+            if args.file.is_some() {
+                raw["raw"] = json!(true);
+            }
+            let result = call(session, StudioTool::Profile, raw, args.context)?.result;
+            let mut out = format!(
+                "Sampled {} s: {} functions ({} left out: native, plugin or filtered). Most time first:",
+                result["seconds"], result["total"], result["skipped"]
+            );
+            for f in result["functions"].as_array().into_iter().flatten() {
+                let at = match (text(&f["source"]), f["line"].as_u64()) {
+                    ("", _) => String::new(),
+                    (source, Some(line)) if line > 0 => format!(" {source}:{line}"),
+                    (source, _) => format!(" {source}"),
+                };
+                let _ = write!(out, "\n{:>9} us  {}{at}", f["us"].as_f64().unwrap_or(0.0).round(), text(&f["name"]));
+            }
+            if let Some(file) = &args.file {
+                let path = session.cwd().join(file);
+                std::fs::write(&path, text(&result["raw"]))
+                    .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+                let _ = write!(out, "\nRaw profile: {}", shown(session.cwd(), &path.to_string_lossy()));
+            }
+            Ok(out)
+        }
+        ProfileAction::Memory => {
+            let result = call(session, StudioTool::Memory, raw, args.context)?.result;
+            let mut tags: Vec<(String, f64)> = result["tags"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(tag, mb)| (tag.clone(), mb.as_f64().unwrap_or(0.0)))
+                .collect();
+            tags.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut out = format!("{} MB in all. By tag:", result["total"]);
+            for (tag, mb) in tags {
+                let _ = write!(out, "\n{mb:>8.1}  {tag}");
+            }
+            Ok(out)
+        }
+        ProfileAction::Scene => {
+            let result = call(session, StudioTool::Scene, raw, args.context)?.result;
+            serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// The `breakpoint` tool.
+pub fn breakpoint(session: &Session, args: Value) -> Result<String, String> {
+    let context: LuauContext =
+        args.get("context").cloned().map(serde_json::from_value).transpose().map_err(invalid)?.unwrap_or_default();
+    let result = call(session, StudioTool::Breakpoint, args, context)?.result;
+    let point = |b: &Value| {
+        let kind = if b["log"].is_string() { "Logpoint" } else { "Breakpoint" };
+        let mut line = format!("{kind} at {}:{}", text(&b["path"]), b["line"]);
+        if let Some(condition) = b["condition"].as_str() {
+            let _ = write!(line, " if {condition}");
+        }
+        if let Some(log) = b["log"].as_str() {
+            let _ = write!(line, ", logs {log}");
+        }
+        if b["verified"].as_bool() == Some(false) {
+            let _ = write!(line, " (not verified: {})", text(&b["message"]));
+        }
+        line
+    };
+    Ok(if let Some(list) = result["breakpoints"].as_array() {
+        match list.is_empty() {
+            true => "No breakpoints set by you.".into(),
+            false => list.iter().map(point).collect::<Vec<_>>().join("\n"),
+        }
+    } else if let Some(cleared) = result["cleared"].as_u64() {
+        format!("Cleared {cleared}.")
+    } else if let Some(removed) = result["removed"].as_bool() {
+        if removed { "Removed.".into() } else { "There was no breakpoint there.".into() }
+    } else {
+        point(&result)
+    })
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetAction {
+    Search,
+    Details,
+    Thumbnail,
+    Preview,
+    Insert,
+    Generate,
+}
+
+#[derive(Deserialize)]
+pub struct AssetArgs {
+    action: AssetAction,
+    #[serde(default)]
+    asset: Option<u64>,
+    #[serde(default)]
+    size: Option<String>,
+    #[serde(default)]
+    context: LuauContext,
+}
+
+/// The `asset` tool: the Creator Store from here (search, details, thumbnail), or in Studio.
+pub fn asset(session: &Session, args: AssetArgs, mut raw: Value) -> Result<Reply, String> {
+    let need = || args.asset.ok_or_else(|| "Give asset, an asset id".to_string());
+    let text = match args.action {
+        AssetAction::Search => crate::assets::search(serde_json::from_value(raw).map_err(invalid)?)?,
+        AssetAction::Details => crate::assets::details(need()?)?,
+        AssetAction::Thumbnail => {
+            let data = hangar_core::data_dir().ok_or("No data folder found; set HANGAR_DATA_DIR")?;
+            let path = crate::assets::thumbnail(need()?, args.size.as_deref(), &data.join("renders"))?;
+            return Ok(Reply { text: format!("Saved {}.", path.display()), images: vec![path] });
+        }
+        AssetAction::Preview => {
+            need()?;
+            let result = call(session, StudioTool::Preview, raw, LuauContext::Edit)?.result;
+            let mut out = format!("{} instances:\n{}", result["total"], tree(session.cwd(), &result));
+            let scripts = result["scripts"].as_array().cloned().unwrap_or_default();
+            match scripts.is_empty() {
+                true => out.push_str("\nNo scripts."),
+                false => {
+                    let _ = write!(out, "\n{} scripts (insert takes them out unless keep):", scripts.len());
+                    out.push_str(&script_lines(&scripts));
+                }
+            }
+            out
+        }
+        AssetAction::Insert => {
+            need()?;
+            let reply = call(session, StudioTool::Insert, raw, args.context)?;
+            let result = &reply.result;
+            let inserted = result["inserted"].as_array().cloned().unwrap_or_default();
+            let lines: Vec<String> =
+                inserted.iter().map(|item| line(session.cwd(), text(&item["path"]), item)).collect();
+            let mut out = format!("Inserted {}", lines.join(", "));
+            if let Some(stripped) = result["stripped"].as_array() {
+                let _ = write!(out, "\nTook out {} scripts (pass keep to insert them):", stripped.len());
+                out.push_str(&script_lines(stripped));
+            }
+            if let Some(kept) = result["scripts"].as_array() {
+                let _ = write!(out, "\nKept {} scripts; read them before playing:", kept.len());
+                out.push_str(&script_lines(kept));
+            }
+            wrote(&mut out, reply.wrote.as_ref(), false);
+            out
+        }
+        AssetAction::Generate => {
+            if let Some(studs) = raw.as_object_mut().and_then(|args| args.remove("studs")) {
+                raw["size"] = studs;
+            }
+            let reply = call(session, StudioTool::Generate, raw, args.context)?;
+            let mut out = format!("Generated {}", line(session.cwd(), text(&reply.result["path"]), &reply.result));
+            wrote(&mut out, reply.wrote.as_ref(), syncs(session));
+            out
+        }
+    };
+    Ok(Reply { text, images: Vec::new() })
+}
+
+/// Scripts found in an asset, a line each: "  Model/Script [Script] 12 lines".
+fn script_lines(scripts: &[Value]) -> String {
+    let mut out = String::new();
+    for s in scripts {
+        let lines = s["lines"].as_u64().map(|n| format!(" {n} lines")).unwrap_or_default();
+        let _ = write!(out, "\n  {} [{}]{lines}", text(&s["path"]), text(&s["class"]));
+    }
+    out
 }
 
 pub fn tree(cwd: &Path, result: &Value) -> String {
@@ -314,6 +764,7 @@ pub fn inspect(cwd: &Path, result: &Value) -> String {
         }
     }
     section(&mut out, "Attributes", &result["attributes"]);
+    section(&mut out, "Place", &result["place"]);
     if let Some(tags) = result["tags"].as_array() {
         let tags: Vec<&str> = tags.iter().map(text).collect();
         let _ = write!(out, "\nTags: {}", tags.join(", "));
@@ -348,7 +799,10 @@ pub enum InstanceAction {
     Delete,
     Clone,
     Move,
-    Insert,
+    /// To a model file, through the host (bridge 18).
+    Save,
+    /// From a model file (bridge 18).
+    Load,
 }
 
 impl InstanceAction {
@@ -359,7 +813,8 @@ impl InstanceAction {
             InstanceAction::Delete => StudioTool::Delete,
             InstanceAction::Clone => StudioTool::Clone,
             InstanceAction::Move => StudioTool::Move,
-            InstanceAction::Insert => StudioTool::Insert,
+            InstanceAction::Save => StudioTool::Save,
+            InstanceAction::Load => StudioTool::Load,
         }
     }
 }
@@ -387,6 +842,17 @@ pub fn instance(session: &Session, mut args: Value) -> Result<String, String> {
         args.remove("action");
     }
     let InstanceArgs { action, ops, context } = serde_json::from_value(args.clone()).map_err(invalid)?;
+    match action {
+        Some(InstanceAction::Save) if ops.is_none() => return save_model(session, args, context),
+        Some(InstanceAction::Load) if ops.is_none() => return load_model(session, args, context),
+        _ => {}
+    }
+    if ops
+        .as_ref()
+        .is_some_and(|ops| ops.iter().any(|op| matches!(op.action, InstanceAction::Save | InstanceAction::Load)))
+    {
+        return Err("save and load run on their own, not in ops".into());
+    }
     let (tool, actions) = match (action, ops) {
         (_, Some(ops)) if ops.is_empty() => return Err("ops is empty".into()),
         (_, Some(ops)) => (StudioTool::Batch, ops.iter().map(|op| op.action).collect()),
@@ -408,7 +874,7 @@ pub fn instance(session: &Session, mut args: Value) -> Result<String, String> {
     } else {
         // A change to one instance that has no file lives only in Studio.
         let unfiled = results.iter().any(|result| result["path"].is_string() && result["file"].is_null());
-        let single = actions.iter().any(|action| !matches!(action, InstanceAction::Delete | InstanceAction::Insert));
+        let single = actions.iter().any(|action| !matches!(action, InstanceAction::Delete));
         wrote(&mut out, reply.wrote.as_ref(), syncs(session) && single && unfiled);
     }
     Ok(out)
@@ -455,12 +921,76 @@ fn change(cwd: &Path, action: InstanceAction, result: &Value) -> String {
             let them = if removed.len() == 1 { "it" } else { "them" };
             format!("Removed {}. Undo in Studio brings {them} back.", removed.join(", "))
         }
-        InstanceAction::Insert => {
-            let inserted = result["inserted"].as_array().cloned().unwrap_or_default();
-            let lines: Vec<String> = inserted.iter().map(|item| line(cwd, text(&item["path"]), item)).collect();
-            format!("Inserted {}", lines.join(", "))
-        }
+        InstanceAction::Save | InstanceAction::Load => String::new(),
     }
+}
+
+/// The model file an agent names, in its working directory, and whether it is XML (.rbxmx).
+fn model_file(session: &Session, args: &Value) -> Result<(std::path::PathBuf, bool), String> {
+    let file = args["file"].as_str().ok_or("Give file, a .rbxm or .rbxmx")?;
+    let path = session.cwd().join(file);
+    match path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("rbxm") => Ok((path, false)),
+        Some("rbxmx") => Ok((path, true)),
+        _ => Err("file ends in .rbxm or .rbxmx".into()),
+    }
+}
+
+/// Save instances (path or paths) to a model file: Studio serializes them, the host hands them over.
+fn save_model(session: &Session, args: Value, context: LuauContext) -> Result<String, String> {
+    use base64::Engine as _;
+    let (path, xml) = model_file(session, &args)?;
+    let paths = match (&args["paths"], &args["path"]) {
+        (Value::Array(paths), _) => json!(paths),
+        (_, Value::String(path)) => json!([path]),
+        _ => return Err("save needs path or paths".into()),
+    };
+    let saved = call(session, StudioTool::Save, json!({ "paths": paths }), context)?.result;
+    let model = base64::engine::general_purpose::STANDARD
+        .decode(text(&saved["data"]))
+        .map_err(|e| format!("Studio sent a damaged model: {e}"))?;
+    let bytes = if xml { to_xml(&model)? } else { model };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not make {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&path, &bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    let count = saved["count"].as_u64().unwrap_or(0);
+    Ok(format!("Saved {count} instances (with all they hold) to {}.", shown(session.cwd(), &path.to_string_lossy())))
+}
+
+/// Put a model file's instances under `parent`, one undo step; synced ones are written to files.
+fn load_model(session: &Session, args: Value, context: LuauContext) -> Result<String, String> {
+    use base64::Engine as _;
+    let (path, xml) = model_file(session, &args)?;
+    let parent = args["parent"].as_str().ok_or("load needs parent")?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let model = if xml { to_binary(&bytes)? } else { bytes };
+    let data = base64::engine::general_purpose::STANDARD.encode(model);
+    let reply = call(session, StudioTool::Load, json!({ "parent": parent, "data": data }), context)?;
+    let loaded = reply.result["loaded"].as_array().cloned().unwrap_or_default();
+    let lines: Vec<String> = loaded.iter().map(|item| line(session.cwd(), text(&item["path"]), item)).collect();
+    let mut out = format!("Loaded {}", lines.join(", "));
+    if context == LuauContext::Edit {
+        wrote(&mut out, reply.wrote.as_ref(), syncs(session));
+    }
+    Ok(out)
+}
+
+/// A binary model as XML, for a .rbxmx.
+fn to_xml(binary: &[u8]) -> Result<Vec<u8>, String> {
+    let dom = hangar_sync::read_binary(binary).map_err(|e| format!("Studio sent a model that {e}"))?;
+    let mut out = Vec::new();
+    rbx_xml::to_writer_default(&mut out, &dom, dom.root().children())
+        .map_err(|e| format!("Could not write XML: {e}"))?;
+    Ok(out)
+}
+
+/// An XML model as the binary one Studio reads.
+fn to_binary(xml: &[u8]) -> Result<Vec<u8>, String> {
+    let dom = rbx_xml::from_reader_default(xml).map_err(|e| format!("Not a model file: {e}"))?;
+    let mut out = Vec::new();
+    rbx_binary::to_writer(&mut out, &dom, dom.root().children()).map_err(|e| format!("Could not convert it: {e}"))?;
+    Ok(out)
 }
 
 /// The `script` tool: read a script, or change it in its file when it has one, else in Studio.
@@ -493,6 +1023,35 @@ pub enum ScriptCall {
         end: Option<usize>,
         text: String,
     },
+    /// `text` before `line`; one past the last appends.
+    Insert {
+        path: String,
+        line: usize,
+        text: String,
+    },
+    /// Lines `start` to `end` (just `start` when absent).
+    Delete {
+        path: String,
+        start: usize,
+        #[serde(default)]
+        end: Option<usize>,
+    },
+    /// Find and replace in every script (see `find_replace`).
+    FindReplace(FindReplace),
+}
+
+#[derive(Deserialize)]
+pub struct FindReplace {
+    find: String,
+    replace: String,
+    #[serde(default, rename = "match")]
+    mode: Option<String>,
+    #[serde(default)]
+    under: Option<String>,
+    #[serde(default)]
+    class: Option<String>,
+    #[serde(default)]
+    preview: bool,
 }
 
 impl ScriptCall {
@@ -501,36 +1060,69 @@ impl ScriptCall {
             ScriptCall::Read { path, .. }
             | ScriptCall::Write { path, .. }
             | ScriptCall::Replace { path, .. }
-            | ScriptCall::Lines { path, .. } => path,
+            | ScriptCall::Lines { path, .. }
+            | ScriptCall::Insert { path, .. }
+            | ScriptCall::Delete { path, .. } => path,
+            ScriptCall::FindReplace(_) => "",
+        }
+    }
+}
+
+/// A script as `script` edits it: its line for replies, its source in Studio, and the Luau file it
+/// syncs from, the truth to edit when there is one.
+struct Script {
+    head: String,
+    source: String,
+    file: Option<std::path::PathBuf>,
+    /// Whether it comes from some file, a Luau one or not.
+    synced: bool,
+}
+
+impl Script {
+    fn read(session: &Session, path: &str) -> Result<Script, String> {
+        let reply = call(session, StudioTool::Source, json!({ "path": path }), LuauContext::Edit)?;
+        Ok(Script::from(session.cwd(), &reply.result))
+    }
+
+    fn from(cwd: &Path, result: &Value) -> Script {
+        let file = result["file"].as_str().map(Path::new).filter(|file| {
+            file.is_file() && file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("luau") || ext == "lua")
+        });
+        Script {
+            head: line(cwd, text(&result["path"]), result),
+            source: text(&result["source"]).to_string(),
+            file: file.map(Path::to_path_buf),
+            synced: result["file"].is_string(),
+        }
+    }
+
+    /// What the edit starts from: the file's text, or Studio's source.
+    fn before(&self) -> Result<String, String> {
+        match &self.file {
+            Some(file) => std::fs::read_to_string(file).map_err(|e| format!("Could not read {}: {e}", file.display())),
+            None => Ok(self.source.clone()),
         }
     }
 }
 
 pub fn script(session: &Session, call: ScriptCall) -> Result<String, String> {
-    let cwd = session.cwd();
-    let reply = self::call(session, StudioTool::Source, json!({ "path": call.path() }), LuauContext::Edit)?;
-    let result = &reply.result;
-    let head = line(cwd, text(&result["path"]), result);
-    let source = text(&result["source"]);
-    if let ScriptCall::Read { from, to, .. } = &call {
-        return Ok(format!("{head}\n{}", numbered(source, *from, *to)));
+    if let ScriptCall::FindReplace(find) = call {
+        return find_replace(session, find);
     }
-    // A script file is the truth: edit it there, and Hangar Sync brings Studio up to date.
-    let file = result["file"].as_str().map(Path::new).filter(|file| {
-        file.is_file() && file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("luau") || ext == "lua")
-    });
-    let before = match file {
-        Some(file) => std::fs::read_to_string(file).map_err(|e| format!("Could not read {}: {e}", file.display()))?,
-        None => source.to_string(),
-    };
-    let after = edited(&before, &call)?;
-    let Some(file) = file else {
+    let cwd = session.cwd();
+    let script = Script::read(session, call.path())?;
+    if let ScriptCall::Read { from, to, .. } = &call {
+        return Ok(format!("{}\n{}", script.head, numbered(&script.source, *from, *to)));
+    }
+    let after = edited(&script.before()?, &call)?;
+    let Some(file) = &script.file else {
         let reply =
             self::call(session, StudioTool::Write, json!({ "path": call.path(), "source": after }), LuauContext::Edit)?;
-        let mut out = format!("Edited {head} in Studio.");
-        wrote(&mut out, reply.wrote.as_ref(), syncs(session) && !result["file"].is_string());
+        let mut out = format!("Edited {} in Studio.", script.head);
+        wrote(&mut out, reply.wrote.as_ref(), syncs(session) && !script.synced);
         return Ok(out);
     };
+    // A script file is the truth: edit it there, and Hangar Sync brings Studio up to date.
     std::fs::write(file, &after).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
     let name = shown(cwd, &file.to_string_lossy());
     Ok(match session.call(&SyncCall::Barrier) {
@@ -538,6 +1130,77 @@ pub fn script(session: &Session, call: ScriptCall) -> Result<String, String> {
         Ok(_) => format!("Edited {name}."),
         Err(error) => format!("Edited {name}, but Studio has not applied it yet: {error}"),
     })
+}
+
+/// The most scripts one find_replace changes.
+const MAX_REPLACED_SCRIPTS: u64 = 200;
+
+/// Find and replace across scripts: the bridge finds those with a matching line (as search does)
+/// and does the replacing (Lua's gsub, so patterns mean what they mean in Luau); each script is then
+/// changed where it lives, as `script` changes one: its Luau file, or Studio.
+fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> {
+    let cwd = session.cwd();
+    let mut search = json!({ "source": args.find, "match": args.mode, "limit": MAX_REPLACED_SCRIPTS });
+    if let Some(under) = &args.under {
+        search["under"] = json!(under);
+    }
+    search["class"] = json!(args.class.as_deref().unwrap_or("LuaSourceContainer"));
+    let found = call(session, StudioTool::Search, search, LuauContext::Edit)?.result;
+    let total = found["total"].as_u64().unwrap_or(0);
+    if total == 0 {
+        return Ok("No script matches.".into());
+    }
+    if total > MAX_REPLACED_SCRIPTS {
+        return Err(format!("{total} scripts match; narrow it with under or class (at most {MAX_REPLACED_SCRIPTS})"));
+    }
+    let mut scripts = Vec::new();
+    let mut paths = Vec::new();
+    for hit in found["results"].as_array().into_iter().flatten() {
+        scripts.push(Script::read(session, text(&hit["path"]))?);
+        paths.push(text(&hit["path"]).to_string());
+    }
+    let befores = scripts.iter().map(Script::before).collect::<Result<Vec<_>, _>>()?;
+    // Line endings as the files have them; the bridge works on \n.
+    let texts: Vec<String> = befores.iter().map(|before| before.replace("\r\n", "\n")).collect();
+    let gsub = json!({ "texts": texts, "find": args.find, "replace": args.replace, "match": args.mode });
+    let replaced = call(session, StudioTool::Gsub, gsub, LuauContext::Edit)?.result;
+    let results = replaced["results"].as_array().cloned().unwrap_or_default();
+    let mut lines = Vec::new();
+    let (mut files, mut count) = (0, 0);
+    for (((script, path), before), result) in scripts.iter().zip(&paths).zip(&befores).zip(&results) {
+        let hits = result["count"].as_u64().unwrap_or(0);
+        if hits == 0 {
+            continue;
+        }
+        count += hits;
+        let crlf = before.contains("\r\n");
+        let after = text(&result["text"]);
+        let after = if crlf { after.replace('\n', "\r\n") } else { after.to_string() };
+        let name = script.file.as_ref().map_or_else(|| script.head.clone(), |f| shown(cwd, &f.to_string_lossy()));
+        lines.push(format!("{name}: {hits}"));
+        if args.preview {
+            continue;
+        }
+        match &script.file {
+            Some(file) => {
+                std::fs::write(file, &after).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
+                files += 1;
+            }
+            None => {
+                call(session, StudioTool::Write, json!({ "path": path, "source": after }), LuauContext::Edit)?;
+            }
+        }
+    }
+    let verb = if args.preview { "Would replace" } else { "Replaced" };
+    let mut out = format!("{verb} {count} in {} scripts:\n{}", lines.len(), lines.join("\n"));
+    if files > 0 {
+        match session.call(&SyncCall::Barrier) {
+            Ok(SyncReply::Synced { synced }) => _ = write!(out, "\nStudio has the file edits (revision {synced})."),
+            Ok(_) => {}
+            Err(error) => _ = write!(out, "\nStudio has not applied the file edits yet: {error}"),
+        }
+    }
+    Ok(out)
 }
 
 /// `source` with lines numbered, `from` to `to` (1-based, inclusive), at most MAX_READ_LINES.
@@ -564,7 +1227,25 @@ fn edited(before: &str, call: &ScriptCall) -> Result<String, String> {
     let text = before.replace("\r\n", "\n");
     let lf = |s: &str| s.replace("\r\n", "\n");
     let after = match call {
-        ScriptCall::Read { .. } => text.clone(),
+        ScriptCall::Read { .. } | ScriptCall::FindReplace(_) => text.clone(),
+        ScriptCall::Insert { path, line, text: new } => {
+            let lines = ScriptCall::Lines {
+                path: path.clone(),
+                start: *line,
+                end: Some(line.saturating_sub(1)),
+                text: new.clone(),
+            };
+            return edited(before, &lines);
+        }
+        ScriptCall::Delete { path, start, end } => {
+            let lines = ScriptCall::Lines {
+                path: path.clone(),
+                start: *start,
+                end: Some(end.unwrap_or(*start)),
+                text: String::new(),
+            };
+            return edited(before, &lines);
+        }
         ScriptCall::Write { source, .. } => lf(source),
         ScriptCall::Replace { old, new, all, .. } => {
             let (old, new) = (lf(old), lf(new));
@@ -641,6 +1322,28 @@ mod tests {
         assert_eq!(edited(source, &lines(4, Some(3), "print(a)")).unwrap(), format!("{source}print(a)\n"));
         assert_eq!(edited(source, &lines(1, Some(2), "")).unwrap(), "return a\n");
         assert!(edited(source, &lines(5, None, "x")).unwrap_err().starts_with("The script has 3 lines"));
+        let insert = |line: usize, text: &str| ScriptCall::Insert { path: "x".into(), line, text: text.into() };
+        assert_eq!(
+            edited(source, &insert(1, "--!strict")).unwrap(),
+            format!(
+                "--!strict
+{source}"
+            )
+        );
+        assert_eq!(
+            edited(source, &insert(4, "print(a)")).unwrap(),
+            format!(
+                "{source}print(a)
+"
+            )
+        );
+        assert!(edited(source, &insert(0, "x")).is_err(), "lines start at 1");
+        let delete = ScriptCall::Delete { path: "x".into(), start: 2, end: Some(3) };
+        assert_eq!(
+            edited(source, &delete).unwrap(),
+            "local a = 1
+"
+        );
 
         let windows = source.replace('\n', "\r\n");
         let after = edited(&windows, &replace("local b = 2\nreturn a", "return 2", false)).unwrap();

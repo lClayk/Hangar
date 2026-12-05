@@ -1702,8 +1702,7 @@ impl Handler for Hub {
     fn run_luau(&self, session: SessionId, call: RunLuau) -> Result<LuauResult, ControlError> {
         self.refresh_diff_soon(session);
         let target = self.playing_target(session, call.context)?;
-        let context = hangar_server::context(call.context);
-        let result = hangar_server::luau_result(self.engine.run_luau(&target, &call.code, context));
+        let result = hangar_server::luau_result(self.engine.run_luau(&target, &call));
         let error = (!result.ok).then(|| match &result.value {
             Value::String(text) => text.clone(),
             other => other.to_string(),
@@ -2044,8 +2043,7 @@ impl Handler for Hub {
 
     fn render(&self, session: SessionId, call: Render) -> Result<Rendered, ControlError> {
         let target = self.lane_target(session)?;
-        let rendered = self.engine.render(&target, call.instance.as_deref(), call.width).map_err(ControlError::bad)?;
-        Ok(Rendered { path: rendered.path, width: rendered.width, height: rendered.height })
+        self.engine.render(&target, &call).map_err(ControlError::bad)
     }
 
     fn skills(&self, session: SessionId, _: ListSkills) -> Result<Vec<SkillSummary>, ControlError> {

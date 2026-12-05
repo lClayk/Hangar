@@ -19,12 +19,13 @@
 //! server.start(&id)?;                                  // load, watch, write sourcemap.json
 //! server.status(&id);  server.logs(&id);  server.studios();
 //! server.sync_barrier(&id, SYNC_TIMEOUT)?;             // every Studio applied the latest change
-//! server.run_luau(&id, code, Context::Edit)?;          // after the barrier
+//! server.run_luau(&id, &RunLuau { code, context: LuauContext::Edit, .. })?;  // after the barrier
 //! server.start_playtest(&id, Playtest::Play)?;  server.stop_playtest(&id)?;
 //! server.output(&id, since, Level::Warning, 100)?;
 //! server.studio(&id, "tree", json!({ "path": "Workspace" }), Context::Edit)?;  // Tools.luau, bridge 8
+//! // Context::Client (bridge 18): a playtest's client, args.player naming whose.
 //! server.resolve(&id, &keys, Keep::Files)?;            // divergences, see Status::sync
-//! server.import(bridge, folder, "MyGame")?;  server.select(&id, file)?;  server.render(&id, None, None)?;
+//! server.import(bridge, folder, "MyGame")?;  server.select(&id, file)?;  server.render(&id, &Render::default())?;
 //! server.set_writeback(&id, false)?;  server.set_protected(&id, true)?;  server.set_playtest_sync(&id, true)?;
 //! server.prune();                                      // drop Studios that went quiet; Event::Studio
 //! server.shutdown();
@@ -50,10 +51,10 @@ mod sourcemap;
 pub use attach::{Attach, context, luau_result};
 pub use bridge::{BRIDGE_PORT, Context, OutputBatch, Poll, Removed, RojoLink, RojoState, SyncTool};
 pub use engine::{
-    BATCH_BRIDGE, BRIDGE_TTL, CHOOSE_BRIDGE, Capture, CaptureEntry, Connection, Divergence, DivergenceKind, Event,
-    Host, Keep, LogLine, MAX_PLACE_NAME, OutputLine, OutputPage, PLAYTEST_BRIDGE, Playtest, RojoOffer, Route,
-    SYNC_BRIDGE, SYNC_TIMEOUT, Server, Status, StudioWrite, TOOLS_BRIDGE, TargetId, WRITEBACK_BRIDGE, file_stem,
-    place_file, project_file, short_hash, two_syncs,
+    BATCH_BRIDGE, BRIDGE_TTL, CHOOSE_BRIDGE, CLIENT_BRIDGE, Capture, CaptureEntry, Connection, Divergence,
+    DivergenceKind, Event, Host, Keep, LogLine, MAX_PLACE_NAME, OutputLine, OutputPage, PLAYTEST_BRIDGE, Playtest,
+    RojoOffer, Route, SYNC_BRIDGE, SYNC_TIMEOUT, Server, Status, StudioWrite, TOOLS_BRIDGE, TargetId, WRITEBACK_BRIDGE,
+    file_stem, place_file, project_file, short_hash, two_syncs,
 };
 pub use hangar_core::{Level, StudioSync, data_dir};
 pub use sourcemap::Sourcemap;

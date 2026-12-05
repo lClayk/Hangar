@@ -213,7 +213,8 @@ Polls also report `gameId` (the universe, for Import place) and `lockedBy` (see 
   answers: the `export` action posts `{ "roots": [{ "path": ["Workspace"], "className", "children":
   "<base64 rbxm>" }] }` (each exported service's children, serialized one child at a time when the
   whole fails; Terrain, Camera and StarterPlayer's script folders apart), and `render` posts `{
-  "width", "height", "rgba": "<base64>" }`.
+  "width", "height", "rgba": "<base64>" }` (bridge 18: `{ "images": [{ "width", "height", "rgba",
+  "label" }] }`, one per device).
 
 ### Playtest sync
 
@@ -258,11 +259,12 @@ Hangar never bundles luau-lsp, and the tool is only listed when one runs in the 
 
 ### Render
 
-`Server::render(target, instance, width)` asks the Edit Studio to `render`: it frames the camera
+`Server::render(target, &Render)` asks the Edit Studio to `render`: it frames the camera
 on the part or model at `instance` (from the front and above, selection cleared), captures the
 viewport with `CaptureService:CaptureScreenshot`, reads it with an `EditableImage`, scales it to
-`width` (768 by default), and puts the camera and selection back. Hangar saves a PNG in
-`<data>/renders/` and keeps the newest 20. It works in hidden Studios too.
+`width` (768 by default), and puts the camera and selection back. Hangar saves a PNG (or a JPEG) in
+`<data>/renders/` and keeps the newest 20. It works in hidden Studios too. Bridge 18 also renders a
+playtest client's screen (`Context::Client`) and one image per simulated device (`devices`).
 
 ## Bridge 7: the widget
 
@@ -426,6 +428,36 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   minutes, from the names of its undo steps: Rojo's recordings ("Rojo: Patch ...") and Argon's
   waypoints ("Argon: ...", which fire no event, so each poll reads the newest step's name). A hydrate
   clears it. Hangar warns when that tool is not the place's own; None warns about nothing.
+
+## Bridge 18: clients, models and the rest of Studio
+
+- **Clients.** A playtest's server makes a RemoteFunction, `HangarClient`, in ReplicatedStorage. Each
+  client's bridge sets its `OnClientInvoke` and invokes it once with `"ready"`; the server marks that
+  Player with the `HangarBridge` attribute. A `luau` or `tool` command with `client` (a player's name,
+  or `true` for the first ready client) and the server-only `render` go through it: the server
+  invokes the client (50 s at most) and answers with what it returned. A client's render holds its
+  images and hands their pixels over 512 KB at a time (`chunk`), then the server posts them to
+  `/upload`. `Server::studio` and `run_luau` with `Context::Client` go to the server's bridge and
+  need bridge 18; `args.player` becomes `client`. As the playtest stops, the server asks each client
+  to `reset` what it simulated. Only the server can invoke a client, but in a local playtest the
+  game's server scripts could too.
+- **Game Luau.** `luau` with `game` (server or client) adds a Script to ServerScriptService, or a
+  LocalScript to the client's PlayerScripts, that answers through a BindableFunction by requiring
+  each run's ModuleScript, so `require` shares the game's modules.
+- **Tools.** `preview` (an asset's tree and scripts, never parented), `insert` (scripts taken out
+  unless `keep`, `stripped` or `scripts` naming them, `position` to pivot), `save` (posts `{ "data":
+  "<base64 rbxm>", "count" }` to `/upload`; the host hands it to the agent), `load`, `gsub` (Lua's
+  gsub over texts, for find and replace across scripts), `players` (waits for `count` ready players),
+  `add_players`, `leave`, `test` (test args for the next playtest, which `playtest` passes to
+  StudioTestService, its end value, and what the last one returned), `input` (`CreateVirtualInput`,
+  positions scaled from the client's last render), `simulate` (StudioDeviceSimulatorService, and
+  NetworkSettings in a client, both put back by `reset` and on unload), `profile`
+  (ScriptProfilerService), `memory` (Stats by DeveloperMemoryTag), `scene` (SceneAnalysisService),
+  `breakpoint` (ScriptDebuggerService) and `generate` (GenerationService). `search` takes `match`
+  (`exact`, `any_case`, `pattern`) for source; `inspect` of the DataModel adds `place`.
+- **Gates.** `insert` (alone or in a batch) and a `search` with `match` need bridge 18, since an
+  older bridge would keep an asset's scripts or ignore `match`; tools it added answer an older
+  bridge's "Unknown Studio tool" as "update the bridge".
 
 ## Attach
 

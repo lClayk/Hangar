@@ -45,17 +45,19 @@
 -- Studio, so Hangar can warn when two sync one place.
 --
 -- Hangar MCP's Studio tools (bridge 8) run in the child ModuleScript Tools: the `tool` action, in
--- Edit mode or in a playtest's server.
+-- Edit mode or in a playtest's server, and since bridge 18 in its clients.
 --
 -- In Edit mode it posts what is selected (synced instances by id) whenever the selection changes,
--- and large results (an export for Import place, a render of the viewport) to /upload before
--- answering their command.
+-- and large results (an export for Import place, a render of the viewport, a saved model) to
+-- /upload before answering their command.
 --
 -- In Edit mode and in a playtest's server it also sends Studio's Output to Hangar in small batches
 -- as lines appear. A playtest's server polls too, so Hangar can end the playtest and run Luau there.
 -- A playtest's client cannot make HTTP requests, so it sends its Output through a RemoteEvent the
--- server makes, and the server passes it on. Playtests are solo (Play, Run) or multiplayer (a local
--- server and N clients, each a Studio process of its own), all through StudioTestService.
+-- server makes, and the server passes it on; since bridge 18 the server also passes Luau, Studio
+-- tools and renders on to a client through a RemoteFunction and returns its answer (see
+-- CLIENT_REMOTE). Playtests are solo (Play, Run) or multiplayer (a local server and N clients, each
+-- a Studio process of its own), all through StudioTestService.
 --
 -- In a Studio Hangar hides, Studio moves the user's cursor to the hidden game view when a
 -- playtest's client starts with mouse lock on (first person, shift lock). So the playtest's server
@@ -86,7 +88,7 @@ local Sync = require(script.Sync)
 local Tools = require(script.Tools)
 local Widget = require(script.Widget)
 
-local VERSION = 17
+local VERSION = 18
 -- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
@@ -158,6 +160,8 @@ local STOP_DELAY = 0.5
 local MAX_UPLOAD_BYTES = 30 * 1024 * 1024
 -- A render's width in pixels: the default, and the most it may be.
 local RENDER_WIDTH, MAX_RENDER_WIDTH = 768, 1600
+-- A render of several devices: the most devices, and the widest each image may be.
+local MAX_DEVICES, MATRIX_WIDTH = 6, 768
 -- How long a viewport capture may take.
 local CAPTURE_TIMEOUT = 10
 -- How long selection changes wait to be reported together, and how many instances are reported.
@@ -393,6 +397,25 @@ local function codeLines(message: string): string
 	)
 end
 
+-- Fail with the compile error the Output shows for a HangarLuau module that would not load, or
+-- with `problem` when none shows within a few frames.
+local function compileFailed(problem: any): never
+	for _ = 1, 10 do
+		local history = LogService:GetLogHistory()
+		for index = #history, math.max(1, #history - 20), -1 do
+			local entry = history[index]
+			if
+				entry.messageType == Enum.MessageType.MessageError
+				and string.find(entry.message, "HangarLuau:", 1, true)
+			then
+				error(codeLines(entry.message), 0)
+			end
+		end
+		task.wait()
+	end
+	error(tostring(problem), 0)
+end
+
 -- Compile agent code. Edit mode has loadstring; a playtest's server does not, so there the code
 -- becomes a ModuleScript the plugin writes and requires. A compile error there reaches only the
 -- Output, a moment later, so it is looked for there for a few frames.
@@ -412,20 +435,114 @@ local function compile(code: string): (...any) -> ...any
 	if loaded and type(result) == "function" then
 		return result
 	end
-	for _ = 1, 10 do
-		local history = LogService:GetLogHistory()
-		for index = #history, math.max(1, #history - 20), -1 do
-			local entry = history[index]
-			if
-				entry.messageType == Enum.MessageType.MessageError
-				and string.find(entry.message, "HangarLuau:", 1, true)
-			then
-				error(codeLines(entry.message), 0)
-			end
-		end
-		task.wait()
+	compileFailed(result)
+end
+
+-- In a playtest (bridge 18), agent code can run among the game's own scripts instead of the
+-- plugin's (run_luau game): `require` then hands back the modules those scripts hold, with the state
+-- they have now, but without plugin permissions. A Script (server) or LocalScript (client) the
+-- bridge adds while the playtest runs requires each run's ModuleScript and answers through its
+-- BindableFunction, values made plain for JSON there. It ends with the playtest.
+local GAME_RUNNER = "HangarGameLuau"
+local GAME_RUNNER_SOURCE = [[
+local HttpService = game:GetService("HttpService")
+local function plain(value)
+	local kind = type(value)
+	if kind == "nil" or kind == "boolean" or kind == "number" or kind == "string" then
+		return value
+	elseif kind == "table" and pcall(HttpService.JSONEncode, HttpService, value) then
+		return value
 	end
-	error(tostring(result), 0)
+	return if typeof(value) == "Instance" then value:GetFullName() else tostring(value)
+end
+local run = Instance.new("BindableFunction")
+run.Name = "Run"
+run.OnInvoke = function(module)
+	if typeof(module) ~= "Instance" or not module:IsA("ModuleScript") then
+		return { ok = false, error = "Hangar's runner takes a ModuleScript" }
+	end
+	local loaded, chunk = pcall(require, module)
+	if not loaded or type(chunk) ~= "function" then
+		return { ok = false, error = tostring(chunk), compile = true }
+	end
+	local output = {}
+	local function capture(prefix)
+		return function(...)
+			local parts = {}
+			for index = 1, select("#", ...) do
+				parts[index] = tostring((select(index, ...)))
+			end
+			table.insert(output, prefix .. table.concat(parts, " "))
+		end
+	end
+	local results = table.pack(pcall(chunk, capture(""), capture("warning: ")))
+	if not results[1] then
+		return { ok = false, error = tostring(results[2]), output = output }
+	end
+	local values = {}
+	for index = 2, results.n do
+		local value = results[index]
+		values[index - 1] = if value == nil and results.n > 2 then "nil" else plain(value)
+	end
+	return { ok = true, values = values, count = results.n - 1, output = output }
+end
+run.Parent = script
+]]
+
+-- The game-side runner's BindableFunction, added on first use.
+local function gameRunner(): BindableFunction
+	local server = RunService:IsServer()
+	local container: Instance? = if server
+		then game:GetService("ServerScriptService")
+		else (Players.LocalPlayer :: Player):WaitForChild("PlayerScripts", 5)
+	if not container then
+		error("This client has no PlayerScripts to run code in", 0)
+	end
+	local runner = container:FindFirstChild(GAME_RUNNER)
+	local run = runner and runner:FindFirstChild("Run")
+	if run and run:IsA("BindableFunction") then
+		return run
+	end
+	if runner then
+		runner:Destroy()
+	end
+	local made = Instance.new(if server then "Script" else "LocalScript") :: any
+	made.Name = GAME_RUNNER
+	made.Archivable = false
+	made.Source = GAME_RUNNER_SOURCE
+	made.Parent = container
+	local found = made:WaitForChild("Run", 5)
+	if not found then
+		error("The game did not start Hangar's runner script", 0)
+	end
+	return found
+end
+
+-- Run args.code among the game's scripts (see GAME_RUNNER), as `luau` answers.
+local function gameLuau(args)
+	if RunService:IsEdit() then
+		error("game runs in a playtest's server or client; Edit mode has no running game", 0)
+	end
+	local run = gameRunner()
+	local module = Instance.new("ModuleScript")
+	module.Name = "HangarLuau"
+	module.Source = `return function(print, warn)\n{args.code}\nend`
+	module.Parent = run.Parent
+	local ok, reply = pcall(run.Invoke, run, module)
+	module:Destroy()
+	if not ok or type(reply) ~= "table" then
+		error(`Hangar's runner did not answer: {reply}`, 0)
+	end
+	local output = if type(reply.output) == "table" then reply.output else {}
+	if reply.compile then
+		compileFailed(reply.error)
+	elseif not reply.ok then
+		local printed = if #output > 0 then "\nOutput:\n" .. table.concat(output, "\n") else ""
+		error(codeLines(tostring(reply.error)) .. printed, 0)
+	end
+	local values = if type(reply.values) == "table" then reply.values else {}
+	local count = tonumber(reply.count) or 0
+	return { success = true, returnValue = if count <= 1 then values[1] else values, output = output }
 end
 
 -- A `require` for agent code in Edit mode that runs ModuleScripts from their Source, each once per
@@ -460,8 +577,12 @@ local function freshRequire(): (any) -> any
 	return load
 end
 
--- Run args.code with plugin permissions. Returns what it printed and returned.
+-- Run args.code with plugin permissions (or with args.game among the game's scripts). Returns what
+-- it printed and returned.
 local function luau(args)
+	if args.game then
+		return gameLuau(args)
+	end
 	local chunk = compile(args.code)
 	local output = {}
 	local function capture(prefix: string)
@@ -516,6 +637,13 @@ local function post(path: string, body: any): (boolean, string?)
 		return false, tostring(response)
 	end
 	return response.Success, if response.Success then nil else response.StatusMessage
+end
+
+-- Tools post large results (a saved model) through it; a client cannot.
+if RunService:IsEdit() or RunService:IsServer() then
+	Tools.state.upload = function(body: any): (boolean, string?)
+		return post(`upload/{bridgeId}`, body)
+	end
 end
 
 -- A container's archivable children (but `skip`) as a base64 binary model; "" for none. Children
@@ -759,15 +887,79 @@ local function capture(): EditableImage
 		task.wait(0.05)
 	end
 	if not captured then
-		error("Studio did not capture its viewport", 0)
+		error("Studio did not capture its viewport (a minimized Studio draws nothing)", 0)
 	end
 	return AssetService:CreateEditableImageAsync(Content.fromUri(captured))
 end
 
+-- The viewport now, `wanted` pixels wide at most (RENDER_WIDTH by default), as RGBA pixels with
+-- its size and `scale`, the viewport pixels per pixel of it.
+type Snapshot = { width: number, height: number, pixels: buffer, scale: number, label: string? }
+local function snapshot(wanted: any): Snapshot
+	local image = capture()
+	local width = if type(wanted) == "number" then wanted else RENDER_WIDTH
+	local scale = math.min(1, math.clamp(math.floor(width), 16, MAX_RENDER_WIDTH) / image.Size.X)
+	local size = Vector2.new(math.max(1, math.floor(image.Size.X * scale)), math.max(1, math.floor(image.Size.Y * scale)))
+	local scaled = AssetService:CreateEditableImage({ Size = size })
+	scaled:DrawImageTransformed(Vector2.zero, Vector2.new(scale, scale), 0, image, {
+		CombineType = Enum.ImageCombineType.Overwrite,
+		PivotPoint = Vector2.zero,
+	})
+	local viewport = image.Size.X
+	image:Destroy()
+	local pixels = scaled:ReadPixelsBuffer(Vector2.zero, size)
+	scaled:Destroy()
+	return { width = size.X, height = size.Y, pixels = pixels, scale = viewport / size.X }
+end
+
+-- One snapshot, or with `devices` (at most MAX_DEVICES, each as Tools.setDevice takes it, with an
+-- optional `label`) one per device, `settle` seconds after setting it (0.3 by default), at most
+-- MATRIX_WIDTH wide; the device simulated before comes back after.
+local function snapshots(args): { Snapshot }
+	if type(args.devices) ~= "table" or #args.devices == 0 then
+		return { snapshot(args.width) }
+	end
+	if #args.devices > MAX_DEVICES then
+		error(`devices takes at most {MAX_DEVICES}`, 0)
+	end
+	local width = math.min(if type(args.width) == "number" then args.width else MATRIX_WIDTH, MATRIX_WIDTH)
+	local settle = if type(args.settle) == "number" then math.clamp(args.settle, 0, 5) else 0.3
+	local before = Tools.device()
+	local taken = {}
+	local ok, problem = pcall(function()
+		for index, device in args.devices do
+			Tools.setDevice(device)
+			task.wait(settle)
+			local shot = snapshot(width)
+			local label = if type(device) == "table" then device.label or device.id else device
+			shot.label = if label ~= nil then tostring(label) else `device {index}`
+			table.insert(taken, shot)
+		end
+	end)
+	pcall(Tools.setDevice, if before == "default" then "off" else before)
+	if not ok then
+		error(problem, 0)
+	end
+	return taken
+end
+
+-- Post snapshots to /upload as base64 RGBA, the form the host saves.
+local function postSnapshots(shots: { any })
+	local images = {}
+	for _, shot in shots do
+		local rgba = buffer.tostring(EncodingService:Base64Encode(shot.pixels))
+		table.insert(images, { width = shot.width, height = shot.height, rgba = rgba, label = shot.label })
+	end
+	local posted, problem = post(`upload/{bridgeId}`, { images = images })
+	if not posted then
+		error(`Hangar did not take the render: {problem}`, 0)
+	end
+end
+
 -- Render what Studio's camera sees: with args.path, framed on that part or model from the front and
 -- above, without the selection outline; the camera and selection come back after. A GUI in
--- StarterGui shows as it is, since Edit mode draws those over the camera's view. Posts the image,
--- args.width wide, to /upload as base64 RGBA.
+-- StarterGui shows as it is, since Edit mode draws those over the camera's view. Posts the images
+-- (see snapshots) to /upload.
 local function render(args)
 	local target = if type(args.path) == "table" then instanceAt(args.path) else nil
 	if target and target:IsA("GuiBase2d") and target:IsDescendantOf(game:GetService("StarterGui")) then
@@ -795,31 +987,16 @@ local function render(args)
 		Selection:Set({})
 		task.wait(0.2)
 	end
-	local ok, image = pcall(capture)
+	local ok, shots = pcall(snapshots, args)
 	if target then
 		camera.CFrame, camera.Focus = saved, savedFocus
 		Selection:Set(selected)
 	end
 	if not ok then
-		error(image, 0)
+		error(shots, 0)
 	end
-	local wanted = if type(args.width) == "number" then args.width else RENDER_WIDTH
-	local scale = math.min(1, math.clamp(math.floor(wanted), 16, MAX_RENDER_WIDTH) / image.Size.X)
-	local size = Vector2.new(math.max(1, math.floor(image.Size.X * scale)), math.max(1, math.floor(image.Size.Y * scale)))
-	local scaled = AssetService:CreateEditableImage({ Size = size })
-	scaled:DrawImageTransformed(Vector2.zero, Vector2.new(scale, scale), 0, image, {
-		CombineType = Enum.ImageCombineType.Overwrite,
-		PivotPoint = Vector2.zero,
-	})
-	image:Destroy()
-	local pixels = scaled:ReadPixelsBuffer(Vector2.zero, size)
-	scaled:Destroy()
-	local rgba = buffer.tostring(EncodingService:Base64Encode(pixels))
-	local posted, problem = post(`upload/{bridgeId}`, { width = size.X, height = size.Y, rgba = rgba })
-	if not posted then
-		error(`Hangar did not take the render: {problem}`, 0)
-	end
-	return { width = size.X, height = size.Y }
+	postSnapshots(shots)
+	return { images = #shots }
 end
 
 -- Report what is selected to Hangar: synced instances by id, others by their path.
@@ -881,6 +1058,214 @@ local function releaseLock()
 	end
 end
 
+-- Bridge 18: a playtest's clients run Luau, Studio tools, renders and input for Hangar too. A client
+-- cannot make HTTP requests, so the server's bridge passes commands on through a RemoteFunction
+-- (CLIENT_REMOTE) and returns what the client answers. Each client's bridge invokes it once with
+-- "ready", and the server marks that Player with CLIENT_ATTRIBUTE, so commands go only to clients
+-- that can answer. Only the server can invoke a client, but in a playtest the game's own server
+-- scripts could too, as they could the Output remote: the client runs what it is sent.
+local CLIENT_REMOTE = "HangarClient"
+local CLIENT_ATTRIBUTE = "HangarBridge"
+-- How long a command waits for a client to be ready, and for its answer.
+local CLIENT_WAIT = 10
+local CLIENT_TIMEOUT = 50
+-- The most bytes of a render one answer carries; larger ones come in pieces.
+local CHUNK_BYTES = 512 * 1024
+
+local clientRemote: RemoteFunction? = nil
+
+-- In a playtest's server: make the remote and note each client that says it is ready.
+local function relayClients()
+	local remote = Instance.new("RemoteFunction")
+	remote.Name = CLIENT_REMOTE
+	remote.Archivable = false
+	remote.OnServerInvoke = function(player: Player, what: any)
+		if what == "ready" then
+			player:SetAttribute(CLIENT_ATTRIBUTE, true)
+		end
+		return true
+	end
+	remote.Parent = game:GetService("ReplicatedStorage")
+	clientRemote = remote
+end
+
+-- The player `who` names (any case), or for any other value the first whose client is ready.
+-- Waits CLIENT_WAIT seconds for it to be ready, since a client's plugin loads after it joins.
+local function clientOf(who: any): Player
+	local named = if type(who) == "string" then string.lower(who) else nil
+	local deadline = os.clock() + CLIENT_WAIT
+	while true do
+		local names = {}
+		for _, player in Players:GetPlayers() do
+			table.insert(names, player.Name)
+			if (not named or string.lower(player.Name) == named) and player:GetAttribute(CLIENT_ATTRIBUTE) == true then
+				return player
+			end
+		end
+		if os.clock() >= deadline then
+			local present = if #names > 0 then table.concat(names, ", ") else "none yet"
+			error(
+				if named
+					then `No ready client is named {who}. Players: {present}`
+					else `No client's Hangar bridge answers yet. Players: {present}`,
+				0
+			)
+		end
+		task.wait(0.1)
+	end
+end
+
+-- Run `action` with `args` in `player`'s client and answer its value; errors with the client's.
+local function invokeClient(player: Player, action: string, args: any, timeout: number?): any
+	local remote = clientRemote
+	if not remote then
+		error("This bridge does not pass commands to clients", 0)
+	end
+	local done, ok, value = false, false, nil :: any
+	task.spawn(function()
+		local called, reply = pcall(remote.InvokeClient, remote, player, action, args)
+		if not called then
+			ok, value = false, `{player.Name}'s client did not answer: {reply}`
+		elseif type(reply) ~= "table" then
+			ok, value = false, `{player.Name}'s client sent no answer`
+		else
+			ok, value = reply.ok == true, reply.value
+		end
+		done = true
+	end)
+	local deadline = os.clock() + (timeout or CLIENT_TIMEOUT)
+	while not done and os.clock() < deadline do
+		task.wait(0.05)
+	end
+	if not done then
+		error(`{player.Name}'s client did not answer within {timeout or CLIENT_TIMEOUT} seconds`, 0)
+	elseif not ok then
+		error(tostring(value), 0)
+	end
+	return value
+end
+
+-- Render in a client and post the images to /upload: the client keeps its snapshots and hands
+-- over their pixels CHUNK_BYTES at a time.
+local function clientRender(player: Player, args: any)
+	local made = invokeClient(player, "render", args)
+	if type(made) ~= "table" or type(made.images) ~= "table" then
+		error("The client sent no render", 0)
+	end
+	local shots = {}
+	for index, image in made.images do
+		local width, height = tonumber(image.width), tonumber(image.height)
+		if not width or not height or width < 1 or height < 1 or width > 4096 or height > 4096 then
+			error("The client sent a render without a valid size", 0)
+		end
+		local size = width * height * 4
+		local pixels = buffer.create(size)
+		local offset = 0
+		while offset < size do
+			local part = invokeClient(player, "chunk", { image = index, offset = offset })
+			if typeof(part) ~= "buffer" or buffer.len(part) == 0 or offset + buffer.len(part) > size then
+				error("The client sent damaged pixels", 0)
+			end
+			buffer.copy(pixels, offset, part)
+			offset += buffer.len(part)
+		end
+		table.insert(shots, { width = width, height = height, pixels = pixels, label = image.label })
+	end
+	postSnapshots(shots)
+	return { images = #shots }
+end
+
+-- In a playtest's server: run a command in the client `args.client` names (a player's name, or
+-- true for the first ready one).
+local function toClient(action: string, args: any): any
+	local player = clientOf(args.client)
+	args.client = nil
+	if action == "render" then
+		return clientRender(player, args)
+	end
+	return invokeClient(player, action, args)
+end
+
+-- In a playtest's server: put back each client's simulated device and network before it ends.
+local function resetClients()
+	for _, player in Players:GetPlayers() do
+		if player:GetAttribute(CLIENT_ATTRIBUTE) == true then
+			pcall(invokeClient, player, "reset", {}, 3)
+		end
+	end
+end
+
+-- In a playtest's client: what the server may pass on.
+local held: { Snapshot } = {}
+local clientActions = {
+	luau = function(args)
+		return luau(args)
+	end,
+	tool = Tools.run,
+	-- Snapshots (see snapshots), kept for chunk; answers their sizes. Input then takes positions in
+	-- the last one.
+	render = function(args)
+		held = snapshots(args)
+		Tools.state.viewScale = held[#held].scale
+		local images = {}
+		for _, shot in held do
+			table.insert(images, { width = shot.width, height = shot.height, label = shot.label })
+		end
+		return { images = images }
+	end,
+	chunk = function(args)
+		local shot = held[tonumber(args.image) or 0]
+		local offset = tonumber(args.offset) or 0
+		if not shot or offset < 0 or offset >= buffer.len(shot.pixels) then
+			error("No such render piece", 0)
+		end
+		local size = math.min(CHUNK_BYTES, buffer.len(shot.pixels) - offset)
+		local part = buffer.create(size)
+		buffer.copy(part, 0, shot.pixels, offset, size)
+		return part
+	end,
+	reset = function()
+		Tools.resetSimulation()
+		return {}
+	end,
+}
+
+-- `found` with the child of ReplicatedStorage named `name` of class `class` once there, without
+-- polling.
+local function whenReplicated(name: string, class: string, found: (Instance) -> ())
+	local storage = game:GetService("ReplicatedStorage")
+	local added: RBXScriptConnection? = nil
+	local function check(child: Instance)
+		if added == nil or child.Name ~= name or not child:IsA(class) then
+			return
+		end
+		added:Disconnect()
+		added = nil
+		found(child)
+	end
+	added = storage.ChildAdded:Connect(check)
+	local existing = storage:FindFirstChild(name)
+	if existing then
+		check(existing)
+	end
+end
+
+-- In a playtest's client: answer the server's commands once an active server offers its remote.
+local function serveServer()
+	whenReplicated(CLIENT_REMOTE, "RemoteFunction", function(child)
+		local remote = child :: RemoteFunction
+		remote.OnClientInvoke = function(action: any, args: any)
+			local handler = if type(action) == "string" then (clientActions :: any)[action] else nil
+			if not handler then
+				return { ok = false, value = `Unknown Hangar client action: {tostring(action)}` }
+			end
+			local ok, value = pcall(handler, if type(args) == "table" then args else {})
+			return { ok = ok, value = if ok then value else tostring(value) }
+		end
+		pcall(remote.InvokeServer, remote, "ready")
+	end)
+end
+
 -- What Hangar can ask of the Edit-mode bridge.
 local actions = {
 	status = status,
@@ -919,17 +1304,22 @@ local actions = {
 		end
 		playing, players = args.mode, count
 		markActive()
+		-- Test args the agent set for this playtest (Tools' test), which game scripts read with
+		-- GetTestArgs; what the playtest ends with is kept for the agent to read after.
+		local testArgs = if Tools.state.testArgs ~= nil then Tools.state.testArgs else {}
+		Tools.state.testArgs = nil
 		task.spawn(function()
 			local ok, problem = pcall(function()
 				if args.mode == "play" then
-					StudioTestService:ExecutePlayModeAsync({})
+					return StudioTestService:ExecutePlayModeAsync(testArgs)
 				elseif args.mode == "run" then
-					StudioTestService:ExecuteRunModeAsync({})
+					return StudioTestService:ExecuteRunModeAsync(testArgs)
 				else
-					StudioTestService:ExecuteMultiplayerTestAsync(count, {})
+					return StudioTestService:ExecuteMultiplayerTestAsync(count, testArgs)
 				end
 			end)
 			playing, players = nil, 0
+			Tools.state.lastResult = if ok then encodable(problem) else nil
 			markActive()
 			if not ok then
 				warn(`Hangar could not run the playtest: {problem}`)
@@ -941,12 +1331,23 @@ local actions = {
 
 -- What Hangar can ask of a playtest server's bridge.
 local serverActions = {
-	luau = luau,
-	tool = Tools.run,
-	-- End this playtest, after the answer is on its way.
+	-- With args.client, in that client (bridge 18).
+	luau = function(args)
+		return if args.client ~= nil then toClient("luau", args) else luau(args)
+	end,
+	tool = function(args)
+		return if args.client ~= nil then toClient("tool", args) else Tools.run(args)
+	end,
+	render = function(args)
+		return toClient("render", args)
+	end,
+	-- End this playtest, after the answer is on its way, with the value Tools' test set. Clients
+	-- put back what they simulated first.
 	stop = function()
+		resetClients()
+		local value = Tools.state.endValue
 		task.delay(STOP_DELAY, function()
-			StudioTestService:EndTest({})
+			StudioTestService:EndTest(value)
 		end)
 		return { stopping = true }
 	end,
@@ -1461,10 +1862,11 @@ local function startEdit()
 	task.spawn(poll, "edit", session)
 end
 
--- Start an active playtest's server: relay its clients' Output, poll, and keep the user's cursor
--- where it is while Hangar says so.
+-- Start an active playtest's server: relay its clients' Output and commands, poll, and keep the
+-- user's cursor where it is while Hangar says so.
 local function startServer()
 	relayClientOutput()
+	relayClients()
 	table.insert(connections, forwardOutput("server"))
 	task.spawn(keepCursorWhileHidden)
 	task.spawn(poll, "server", session)
@@ -1473,6 +1875,7 @@ end
 plugin.Unloading:Connect(function()
 	loaded = false
 	Sync.unwatch()
+	pcall(Tools.resetSimulation)
 	if RunService:IsEdit() then
 		pcall(offerRojo, nil)
 		pcall(releaseLock)
@@ -1493,6 +1896,7 @@ if not RunService:IsEdit() then
 		-- Only listens for what an active playtest's server offers; no requests.
 		task.spawn(freeMouseWhileFlagged)
 		task.spawn(forwardClientOutput)
+		task.spawn(serveServer)
 	end
 	return
 end

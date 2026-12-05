@@ -83,7 +83,7 @@ impl Handler for Attach {
     }
 
     fn run_luau(&self, _: SessionId, call: RunLuau) -> Result<LuauResult, ControlError> {
-        Ok(luau_result(self.server.run_luau(&self.target, &call.code, context(call.context))))
+        Ok(luau_result(self.server.run_luau(&self.target, &call)))
     }
 
     fn studio(&self, _: SessionId, call: StudioCall) -> Result<StudioReply, ControlError> {
@@ -130,9 +130,7 @@ impl Handler for Attach {
     }
 
     fn render(&self, _: SessionId, call: Render) -> Result<Rendered, ControlError> {
-        let rendered =
-            self.server.render(&self.target, call.instance.as_deref(), call.width).map_err(ControlError::bad)?;
-        Ok(Rendered { path: rendered.path, width: rendered.width, height: rendered.height })
+        self.server.render(&self.target, &call).map_err(ControlError::bad)
     }
 
     fn sync(&self, _: SessionId, call: SyncCall) -> Result<SyncReply, ControlError> {
@@ -183,6 +181,7 @@ pub fn context(context: LuauContext) -> Context {
     match context {
         LuauContext::Edit => Context::Edit,
         LuauContext::Server => Context::Server,
+        LuauContext::Client => Context::Client,
     }
 }
 

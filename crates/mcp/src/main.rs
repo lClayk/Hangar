@@ -8,6 +8,7 @@
 // The cloud tool's params schema is one large json! literal.
 #![recursion_limit = "256"]
 
+mod assets;
 mod check;
 mod docs;
 mod rpc;

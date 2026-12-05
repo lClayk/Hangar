@@ -15,6 +15,7 @@ serde_json.workspace = true
 base64 = "0.22"
 # Saves renders of Studio's viewport.
 png = "0.18"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 # Adds HangarRojo to Rojo's plugin.
 rbx_binary = "3"
 rbx_dom_weak = "4.2"

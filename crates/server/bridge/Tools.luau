@@ -1,9 +1,12 @@
 --!strict
 -- SPDX-License-Identifier: MPL-2.0
--- Hangar MCP's Studio tools, run by the bridge's `tool` action (bridge 8) in Edit mode or in a
--- playtest's server: look at the place (tree, search, inspect, source, selection) and change it
--- (set, create, delete, clone, move, insert, write, and since bridge 9 batch: several of those
--- in one undo step). Args come from Hangar's port and are validated here.
+-- Hangar MCP's Studio tools, run by the bridge's `tool` action (bridge 8) in Edit mode, in a
+-- playtest's server, or since bridge 18 in a playtest's client (the server passes it on): look at
+-- the place (tree, search, inspect, source, selection) and change it (set, create, delete, clone,
+-- move, insert, write, and since bridge 9 batch: several of those in one undo step). Bridge 18
+-- adds models (save, load, preview), script find and replace (gsub), playtests (players,
+-- add_players, leave, test), input, device and network simulation, profiling (profile, memory,
+-- scene), breakpoints and generate. Args come from Hangar's port and are validated here.
 --
 -- Since bridge 12 each change in Edit mode is recorded: its result carries `change` (see
 -- hangar_core::changes), what it did with values before and after, and the bridge keeps live
@@ -25,6 +28,8 @@ local ReflectionService = game:GetService("ReflectionService")
 local RunService = game:GetService("RunService")
 local ScriptEditorService = game:GetService("ScriptEditorService")
 local Selection = game:GetService("Selection")
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
 
 local Sync = require(script.Parent.Sync)
 
@@ -51,6 +56,17 @@ local MAX_NODES, MAX_RESULTS, MAX_LINES = 1000, 200, 5
 local NAMED_CHILDREN = 12
 
 local Tools = {}
+-- What the bridge shares with the tools: how many viewport pixels one pixel of this client's last
+-- render is (input takes positions in that render), the test args the next playtest starts with,
+-- the value the running one ends with, what the last one returned in Edit mode, and how to post a
+-- large result to Hangar's /upload (nil where the bridge cannot).
+Tools.state = {
+	viewScale = 1,
+	testArgs = nil :: any,
+	endValue = nil :: any,
+	lastResult = nil :: any,
+	upload = nil :: ((any) -> (boolean, string?))?,
+}
 -- The tools by name; `Tools.run` picks one.
 local handlers = {}
 -- The tools that change the place.
@@ -63,6 +79,8 @@ local CHANGES = {
 	insert = true,
 	write = true,
 	batch = true,
+	load = true,
+	generate = true,
 	revert = true,
 }
 -- The changes a batch can hold.
@@ -443,13 +461,45 @@ function handlers.tree(args)
 	return { roots = found }
 end
 
+-- `text` as a Lua pattern that matches it literally, letters in any case with `anyCase`.
+local function literal(text: string, anyCase: boolean?): string
+	local escaped = string.gsub(text, "[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0")
+	if not anyCase then
+		return escaped
+	end
+	return (string.gsub(escaped, "%a", function(letter)
+		return `[{string.lower(letter)}{string.upper(letter)}]`
+	end))
+end
+
+-- The Lua pattern a search or replace looks for: `find` as plain text (match "exact"), in any case
+-- ("any_case"), or as a Lua pattern ("pattern", checked here so a bad one fails clearly).
+local function patternOf(find: any, match: any): string
+	if type(find) ~= "string" or find == "" then
+		error("Give the text to find", 0)
+	end
+	if match == nil or match == "exact" then
+		return literal(find)
+	elseif match == "any_case" then
+		return literal(find, true)
+	elseif match == "pattern" then
+		local ok, problem = pcall(string.find, "", find)
+		if not ok then
+			error(`Not a valid Lua pattern: {problem}`, 0)
+		end
+		return find
+	end
+	error("match is exact, any_case or pattern", 0)
+end
+
 -- Instances under `under` (the main services without it) whose name contains `name` (any case),
--- that are a `class` (IsA), and, for scripts, whose Source contains `source` (plain text); with
--- `source`, the matching lines. At most `limit`; `total` counts them all.
+-- that are a `class` (IsA), and, for scripts, whose Source has a line matching `source` (see
+-- patternOf: plain text unless `match` says otherwise); with `source`, the matching lines. At most
+-- `limit`; `total` counts them all.
 function handlers.search(args)
 	local name = if type(args.name) == "string" then string.lower(args.name) else nil
 	local class = if type(args.class) == "string" then args.class else nil
-	local source = if type(args.source) == "string" and args.source ~= "" then args.source else nil
+	local source = if type(args.source) == "string" and args.source ~= "" then patternOf(args.source, args.match) else nil
 	if not name and not class and not source then
 		error("search needs name, class or source", 0)
 	end
@@ -468,19 +518,23 @@ function handlers.search(args)
 				return
 			end
 			local ok, text = read(instance, "Source")
-			if not ok or type(text) ~= "string" or not string.find(text, source, 1, true) then
+			-- A quick look at the whole text first; a pattern's anchors only mean something per line.
+			if not ok or type(text) ~= "string" or (args.match ~= "pattern" and not string.find(text, source)) then
 				return
 			end
 			lines = {}
 			local number, hits = 0, 0
 			for line in string.gmatch(text .. "\n", "([^\n]*)\n") do
 				number += 1
-				if string.find(line, source, 1, true) then
+				if string.find(line, source) then
 					hits += 1
 					if #lines < MAX_LINES then
 						table.insert(lines, { line = number, text = string.sub(line, 1, 200) })
 					end
 				end
+			end
+			if hits == 0 then
+				return
 			end
 			lines = { shown = lines, hits = hits }
 		end
@@ -556,6 +610,34 @@ local function mirrored(instance: Instance, name: string): boolean
 	return ok and value ~= Enum.Font.Unknown
 end
 
+-- The place's identity and the settings agents ask about most, for inspect of the DataModel.
+local function placeInfo(): { [string]: any }
+	local info: { [string]: any } = {
+		PlaceId = game.PlaceId,
+		GameId = game.GameId,
+		PlaceVersion = game.PlaceVersion,
+		CreatorId = game.CreatorId,
+		CreatorType = game.CreatorType.Name,
+		Mode = if RunService:IsEdit() then "Edit" elseif RunService:IsServer() then "Server" else "Client",
+	}
+	local settings = {
+		Workspace = { "StreamingEnabled", "Gravity", "FallenPartsDestroyHeight", "SignalBehavior" },
+		Players = { "MaxPlayers", "CharacterAutoLoads", "RespawnTime" },
+		Lighting = { "Technology", "ClockTime" },
+		StarterPlayer = { "CharacterWalkSpeed", "CharacterJumpPower", "CameraMaxZoomDistance" },
+	}
+	for service, names in settings do
+		local found = game:FindService(service)
+		for _, name in names do
+			local ok, value = if found then read(found, name) else false, nil
+			if ok then
+				info[`{service}.{name}`] = encode(value)
+			end
+		end
+	end
+	return info
+end
+
 -- One instance: its class, properties, attributes, tags and how many children it has; for a
 -- script, its line count. Properties are those named, else those the Properties window shows that
 -- differ from a new instance's (`defaults` counts the rest), or all of them for a class Studio
@@ -605,6 +687,9 @@ function handlers.inspect(args)
 	if instance:IsA("LuaSourceContainer") then
 		local ok, text = read(instance, "Source")
 		result.lines = if ok and type(text) == "string" then select(2, string.gsub(text, "\n", "")) + 1 else nil
+	end
+	if instance == game then
+		result.place = placeInfo()
 	end
 	return result
 end
@@ -963,21 +1048,124 @@ function handlers.move(args)
 	end
 end
 
--- Insert a Creator Store asset (one Studio may load: free, or the user's own) under `parent`.
+-- A Creator Store asset's instances (one Studio may load: free, or the user's own), loaded but in
+-- no place, so nothing in it runs or syncs yet.
+local function loadAsset(asset: any): { Instance }
+	local id = tonumber(asset)
+	if not id or id <= 0 or id % 1 ~= 0 then
+		error("Give asset, a Creator Store asset id", 0)
+	end
+	local ok, objects = pcall(function()
+		return game:GetObjects(`rbxassetid://{id}`)
+	end)
+	if not ok then
+		error(`Could not load asset {id}: {objects}`, 0)
+	end
+	return objects
+end
+
+-- `instance`'s path inside a loaded asset, from its top instance.
+local function pathInAsset(instance: Instance): string
+	local names = {}
+	local at: Instance? = instance
+	while at do
+		table.insert(names, 1, at.Name)
+		at = at.Parent
+	end
+	return table.concat(names, "/")
+end
+
+-- Every script in `objects` (the objects themselves too), with its path in the asset and lines.
+local function scriptsIn(objects: { Instance }): { any }
+	local found = {}
+	for _, object in objects do
+		local all = object:GetDescendants()
+		table.insert(all, 1, object)
+		for _, each in all do
+			if each:IsA("LuaSourceContainer") then
+				local ok, text = read(each, "Source")
+				local lines = if ok and type(text) == "string" then select(2, string.gsub(text, "\n", "")) + 1 else nil
+				table.insert(found, { instance = each, path = pathInAsset(each), class = each.ClassName, lines = lines })
+			end
+		end
+	end
+	return found
+end
+
+local function scriptList(scripts: { any }): { any }
+	local out = {}
+	for _, each in scripts do
+		table.insert(out, { path = each.path, class = each.class, lines = each.lines })
+	end
+	return out
+end
+
+-- Look inside a Creator Store asset without inserting it: its tree `depth` levels down (default 4)
+-- at most MAX_PREVIEW nodes, how many instances it holds, and every script in it. Then it is gone.
+local MAX_PREVIEW = 100
+function handlers.preview(args)
+	local objects = loadAsset(args.asset)
+	local depth = bounded(args.depth, 4, 10)
+	local budget, total = MAX_PREVIEW, 0
+	local function node(instance: Instance, level: number): { [string]: any }
+		budget -= 1
+		local entry: { [string]: any } = { name = instance.Name, class = instance.ClassName }
+		local children = instance:GetChildren()
+		if level >= depth or budget <= 0 then
+			entry.more = if #children > 0 then #children else nil
+			return entry
+		end
+		local shownChildren = {}
+		for index, child in children do
+			if budget <= 0 then
+				entry.more = #children - index + 1
+				break
+			end
+			table.insert(shownChildren, node(child, level + 1))
+		end
+		entry.children = if #shownChildren > 0 then shownChildren else nil
+		return entry
+	end
+	local roots = {}
+	for _, object in objects do
+		total += #object:GetDescendants() + 1
+		table.insert(roots, node(object, 0))
+	end
+	local scripts = scriptList(scriptsIn(objects))
+	for _, object in objects do
+		object:Destroy()
+	end
+	return { roots = roots, total = total, scripts = scripts }
+end
+
+-- Insert a Creator Store asset under `parent` (Workspace by default). Its scripts are taken out
+-- before it reaches the place, unless `keep`, and named in the result either way, so a model's
+-- hidden scripts never run or sync into the files unseen. `position` ([x, y, z]) pivots it there.
 function handlers.insert(args)
 	local parent = resolve(args.parent or "Workspace")
 	changeable(parent, true)
-	local asset = tonumber(args.asset)
-	if not asset or asset <= 0 or asset % 1 ~= 0 then
-		error("insert needs asset, a Creator Store asset id", 0)
+	local position = if args.position ~= nil then decode(args.position, Vector3.zero) else nil
+	local objects = loadAsset(args.asset)
+	local scripts = scriptsIn(objects)
+	if not args.keep then
+		local kept = {}
+		for _, each in scripts do
+			each.instance:Destroy()
+		end
+		for _, object in objects do
+			if not object:IsA("LuaSourceContainer") then
+				table.insert(kept, object)
+			end
+		end
+		objects = kept
 	end
-	local ok, objects = pcall(function()
-		return game:GetObjects(`rbxassetid://{asset}`)
-	end)
-	if not ok then
-		error(`Could not load asset {asset}: {objects}`, 0)
+	if #objects == 0 then
+		error(`Asset {args.asset} holds only scripts; pass keep to insert them`, 0)
 	end
 	for _, object in objects do
+		if position and object:IsA("PVInstance") then
+			(object :: PVInstance):PivotTo(CFrame.new(position))
+		end
 		object.Parent = parent
 		note({ kind = "created", instance = object, count = #object:GetDescendants() + 1 })
 	end
@@ -986,7 +1174,12 @@ function handlers.insert(args)
 		for _, object in objects do
 			table.insert(inserted, brief(object))
 		end
-		return { inserted = inserted }
+		local listed = scriptList(scripts)
+		return {
+			inserted = inserted,
+			stripped = if args.keep or #listed == 0 then nil else listed,
+			scripts = if args.keep and #listed > 0 then listed else nil,
+		}
 	end
 end
 
@@ -1040,6 +1233,710 @@ function handlers.batch(args)
 			table.insert(results, finish())
 		end
 		return { results = results }
+	end
+end
+
+-- ------------------------------------------------------------- models and scripts (bridge 18)
+
+local EncodingService = game:GetService("EncodingService")
+local SerializationService = game:GetService("SerializationService")
+
+-- Save the instances at `paths` (each with all it holds) as one binary model, posted to /upload as
+-- base64 for the host to write to a file. Edit mode or a playtest's server, where the bridge posts.
+function handlers.save(args)
+	local upload = Tools.state.upload
+	if not upload then
+		error("save runs in Edit mode or in a playtest's server", 0)
+	end
+	local instances = {}
+	for _, path in pathsOf(args) do
+		local instance = resolve(path)
+		if instance == game or instance.Parent == game then
+			error(`{pathOf(instance)} is a service; save what is inside it`, 0)
+		end
+		table.insert(instances, instance)
+	end
+	local data = SerializationService:SerializeInstancesAsync(instances)
+	local ok, problem = upload({ data = buffer.tostring(EncodingService:Base64Encode(data)), count = #instances })
+	if not ok then
+		error(`Hangar did not take the model: {problem}`, 0)
+	end
+	return { count = #instances }
+end
+
+-- Put the instances of a binary model (`data`, base64) under `parent`, as they are.
+function handlers.load(args)
+	local parent = resolve(args.parent)
+	changeable(parent, true)
+	if type(args.data) ~= "string" then
+		error("load needs data", 0)
+	end
+	local instances = SerializationService:DeserializeInstancesAsync(EncodingService:Base64Decode(buffer.fromstring(args.data)))
+	for _, instance in instances do
+		instance.Parent = parent
+		note({ kind = "created", instance = instance, count = #instance:GetDescendants() + 1 })
+	end
+	return function()
+		local loaded = {}
+		for _, instance in instances do
+			table.insert(loaded, brief(instance))
+		end
+		return { loaded = loaded }
+	end
+end
+
+-- Find and replace in each of `texts`: `find` as search's `source` and `match` read it, `replace`
+-- as string.gsub reads it (%1 is a pattern's first capture; plain in the other modes). Changes
+-- nothing in Studio: the host edits each script where it lives.
+function handlers.gsub(args)
+	local pattern = patternOf(args.find, args.match)
+	if type(args.replace) ~= "string" or type(args.texts) ~= "table" then
+		error("gsub needs replace and texts", 0)
+	end
+	local replace = if args.match == "pattern" then args.replace else string.gsub(args.replace, "%%", "%%%%")
+	local out = {}
+	for _, text in args.texts do
+		local ok, changed, count = pcall(string.gsub, if type(text) == "string" then text else "", pattern, replace)
+		if not ok then
+			error(`Could not replace: {changed}`, 0)
+		end
+		table.insert(out, { text = changed, count = count })
+	end
+	return { results = out }
+end
+
+-- ------------------------------------------------------------- playtests (bridge 18)
+
+-- Set on a Player while its client's bridge answers the server (HangarBridge.luau).
+local CLIENT_ATTRIBUTE = "HangarBridge"
+
+local function inPlaytest(where: "server" | "client"): ()
+	local here = if edit then nil elseif RunService:IsServer() then "server" else "client"
+	if here ~= where then
+		error(`This runs in a playtest's {where} (context {where})`, 0)
+	end
+end
+
+-- The playtest's players: name, whether their character is in the world, whether their client's
+-- bridge answers. With `count`, waits (`timeout` seconds, 30 by default) until that many are
+-- ready: joined, their bridge answering, and their character spawned unless characters do not
+-- load by themselves.
+function handlers.players(args)
+	inPlaytest("server")
+	local want = if type(args.count) == "number" then math.clamp(math.floor(args.count), 0, 8) else 0
+	local deadline = os.clock() + (if type(args.timeout) == "number" then math.clamp(args.timeout, 0, 50) else 30)
+	local characters = Players.CharacterAutoLoads
+	while true do
+		local list, ready = {}, 0
+		for _, player in Players:GetPlayers() do
+			local character = player.Character ~= nil and player.Character.Parent ~= nil
+			local bridge = player:GetAttribute(CLIENT_ATTRIBUTE) == true
+			table.insert(list, { name = player.Name, character = character, bridge = bridge })
+			if bridge and (character or not characters) then
+				ready += 1
+			end
+		end
+		if ready >= want or os.clock() >= deadline then
+			return { players = list, ready = ready >= want }
+		end
+		task.wait(0.1)
+	end
+end
+
+-- Add `count` players to the running multiplayer playtest; answers once they joined (10 s at most).
+handlers.add_players = function(args)
+	inPlaytest("server")
+	local count = if type(args.count) == "number" then math.floor(args.count) else 1
+	if count < 1 or count > 8 then
+		error("count takes 1 to 8", 0)
+	end
+	local before = #Players:GetPlayers()
+	game:GetService("StudioTestService"):AddPlayers(count)
+	local deadline = os.clock() + 10
+	while #Players:GetPlayers() < before + count and os.clock() < deadline do
+		task.wait(0.1)
+	end
+	return { players = #Players:GetPlayers() }
+end
+
+-- This client leaves the multiplayer playtest; the others play on.
+function handlers.leave(_args)
+	inPlaytest("client")
+	local service = game:GetService("StudioTestService")
+	if not service:CanLeaveTest() then
+		error("This client cannot leave the playtest (a solo playtest ends with stop)", 0)
+	end
+	task.defer(function()
+		service:LeaveTest()
+	end)
+	return { leaving = (Players.LocalPlayer :: Player).Name }
+end
+
+-- Test args and the end value: in Edit mode, `args` is what the next playtest starts with (game
+-- scripts read it with StudioTestService:GetTestArgs()), and `result` answers what the last one
+-- returned; in a playtest's server, `value` is what this one ends with.
+function handlers.test(args)
+	if edit then
+		if args.args ~= nil then
+			Tools.state.testArgs = args.args
+		end
+		return { result = Tools.state.lastResult }
+	end
+	inPlaytest("server")
+	Tools.state.endValue = args.value
+	return {}
+end
+
+-- ------------------------------------------------------------- input (bridge 18)
+
+local virtualInput: any = nil
+local function virtual(): any
+	if not virtualInput then
+		local ok, made = pcall(function()
+			return (UserInputService :: any):CreateVirtualInput()
+		end)
+		if not ok then
+			error(`This Studio cannot simulate input: {made}`, 0)
+		end
+		virtualInput = made
+	end
+	return virtualInput
+end
+
+local BUTTONS = {
+	left = Enum.UserInputType.MouseButton1,
+	right = Enum.UserInputType.MouseButton2,
+	middle = Enum.UserInputType.MouseButton3,
+}
+
+local function keyCode(name: any): Enum.KeyCode
+	local ok, key = pcall(function()
+		return (Enum.KeyCode :: any)[name]
+	end)
+	if type(name) ~= "string" or not ok or key == nil then
+		error(`{tostring(name)} is not a KeyCode name (W, Space, E, LeftShift, One, Return...)`, 0)
+	end
+	return key
+end
+
+-- A position in the client's last render, as viewport pixels.
+local function at(args): Vector2
+	if type(args.x) ~= "number" or type(args.y) ~= "number" then
+		error("Give x and y, pixels in this client's last render", 0)
+	end
+	local scale = Tools.state.viewScale
+	return Vector2.new(args.x * scale, args.y * scale)
+end
+
+local function character(): (Humanoid, BasePart)
+	local player = Players.LocalPlayer
+	local model = player and player.Character
+	local humanoid = model and model:FindFirstChildOfClass("Humanoid")
+	local root = humanoid and humanoid.RootPart
+	if not humanoid or not root then
+		error("This player has no character to move", 0)
+	end
+	return humanoid, root
+end
+
+-- Input in a playtest's client, as if from its keyboard and mouse, through Roblox's virtual input:
+-- the user's own cursor never moves. `action`: key (tap `key`, held `hold` seconds, 0.1 by
+-- default), key_down, key_up, text (typed into the focused TextBox), click, mouse_down, mouse_up
+-- (`button` left, right or middle at x, y), move (the mouse to x, y), scroll (`wheel` notches at x,
+-- y), walk (the character to `to` [x, y, z], or along `direction` [x, z] for `seconds`).
+function handlers.input(args)
+	inPlaytest("client")
+	local action = args.action
+	if action == "walk" then
+		local humanoid, root = character()
+		local seconds = if type(args.seconds) == "number" then math.clamp(args.seconds, 0, 30) else nil
+		if args.to ~= nil then
+			local target = decode(args.to, Vector3.zero)
+			local reached = false
+			local done = humanoid.MoveToFinished:Once(function(arrived)
+				reached = arrived
+			end)
+			humanoid:MoveTo(target)
+			local deadline = os.clock() + (seconds or 10)
+			while not reached and os.clock() < deadline and done.Connected do
+				task.wait(0.05)
+			end
+			done:Disconnect()
+			return { reached = reached, position = encode(root.Position) }
+		end
+		local direction = decode(args.direction, Vector2.zero)
+		humanoid:Move(Vector3.new(direction.X, 0, direction.Y), false)
+		task.wait(seconds or 1)
+		humanoid:Move(Vector3.zero, false)
+		return { position = encode(root.Position) }
+	end
+	local input = virtual()
+	if action == "key" or action == "key_down" or action == "key_up" then
+		local key = keyCode(args.key)
+		if action ~= "key_up" then
+			input:SendKey(true, key)
+		end
+		if action == "key" then
+			task.wait(if type(args.hold) == "number" then math.clamp(args.hold, 0, 10) else 0.1)
+		end
+		if action ~= "key_down" then
+			input:SendKey(false, key)
+		end
+	elseif action == "text" then
+		if type(args.text) ~= "string" then
+			error("text needs text", 0)
+		end
+		input:SendTextInput(args.text)
+	elseif action == "click" or action == "mouse_down" or action == "mouse_up" then
+		local button = BUTTONS[if type(args.button) == "string" then string.lower(args.button) else "left"]
+		if not button then
+			error("button is left, right or middle", 0)
+		end
+		local position = at(args)
+		if action ~= "mouse_up" then
+			input:SendMouseButton(position, button, true)
+		end
+		if action == "click" then
+			task.wait(0.05)
+		end
+		if action ~= "mouse_down" then
+			input:SendMouseButton(position, button, false)
+		end
+	elseif action == "move" then
+		input:SendMousePosition(at(args))
+	elseif action == "scroll" then
+		local wheel = if type(args.wheel) == "number" then args.wheel else 0
+		if wheel == 0 then
+			error("scroll needs wheel, notches (negative scrolls down)", 0)
+		end
+		input:SendPointerAction(at(args), { Wheel = wheel })
+	else
+		error("action is key, key_down, key_up, text, click, mouse_down, mouse_up, move, scroll or walk", 0)
+	end
+	return { done = action }
+end
+
+-- ------------------------------------------------------------- device and network simulation
+
+local NETWORK_KEYS = {
+	"InboundNetworkMinDelayMs",
+	"OutboundNetworkMinDelayMs",
+	"InboundNetworkJitterMs",
+	"OutboundNetworkJitterMs",
+	"InboundNetworkLossPercent",
+	"OutboundNetworkLossPercent",
+}
+-- Round-trip delay, jitter and loss each way; Roblox caps simulated loss at 0.5 percent.
+local NETWORK_PROFILES = {
+	great = { 15, 15, 0, 0, 0, 0 },
+	good = { 50, 50, 10, 10, 0, 0 },
+	poor = { 150, 150, 100, 100, 0.5, 0.5 },
+	off = { 0, 0, 0, 0, 0, 0 },
+}
+-- What this DataModel had before the first simulate, so resetSimulation can put it back: network
+-- settings are Studio's own and outlive the playtest otherwise.
+local savedNetwork: { [string]: number }? = nil
+local savedDevice: string? = nil
+
+local function simulator(): any
+	return game:GetService("StudioDeviceSimulatorService" :: any)
+end
+
+local function networkState(): { [string]: any }
+	local network = settings():GetService("NetworkSettings") :: any
+	local state = {}
+	for _, key in NETWORK_KEYS do
+		state[key] = network[key]
+	end
+	return state
+end
+
+local function setNetwork(wanted: any)
+	local network = settings():GetService("NetworkSettings") :: any
+	savedNetwork = savedNetwork or networkState()
+	local values: { [string]: number } = {}
+	local profile = if type(wanted) == "string" then NETWORK_PROFILES[wanted] else nil
+	if profile then
+		for index, key in NETWORK_KEYS do
+			values[key] = profile[index]
+		end
+	elseif type(wanted) == "table" then
+		for key, value in wanted do
+			if not table.find(NETWORK_KEYS, key) or type(value) ~= "number" or value < 0 then
+				error(`network takes {table.concat(NETWORK_KEYS, ", ")}, each a number from 0`, 0)
+			end
+			values[key] = if string.find(key, "Loss") then math.min(value, 0.5) else value
+		end
+	else
+		error("network is great, good, poor, off, or an object of NetworkSettings values", 0)
+	end
+	for key, value in values do
+		network[key] = value
+	end
+end
+
+-- Apply a device: a built-in device id, "off", or {id, orientation, resolution = [w, h],
+-- density, scaling} (enum names for orientation and scaling).
+function Tools.setDevice(device: any)
+	local service = simulator()
+	savedDevice = savedDevice or tostring(service:GetDeviceAsync())
+	if device == "off" then
+		service:StopSimulationAsync()
+		return
+	end
+	local spec = if type(device) == "string" then { id = device } else device
+	if type(spec) ~= "table" then
+		error("device is a device id, off, or {id, orientation, resolution, density, scaling}", 0)
+	end
+	if spec.id ~= nil then
+		service:SetDeviceAsync(tostring(spec.id))
+	end
+	if spec.orientation ~= nil then
+		service:SetOrientationAsync(decode(spec.orientation, Enum.ScreenOrientation.LandscapeLeft))
+	end
+	if spec.resolution ~= nil then
+		local size = decode(spec.resolution, Vector2.zero)
+		service:SetResolutionAsync(size.X, size.Y)
+	end
+	if type(spec.density) == "number" then
+		service:SetPixelDensityAsync(spec.density)
+	end
+	if spec.scaling ~= nil then
+		service:SetScalingModeAsync(decode(spec.scaling, Enum.DeviceSimulatorScalingMode.FitToWindow))
+	end
+end
+
+-- The device being simulated ("default" for none), as Tools.setDevice takes it back.
+function Tools.device(): string
+	return tostring(simulator():GetDeviceAsync())
+end
+
+local function deviceState(list: boolean?): { [string]: any }
+	local service = simulator()
+	local id = tostring(service:GetDeviceAsync())
+	local state: { [string]: any } = { device = id }
+	if id ~= "default" then
+		for key, read in { resolution = "GetResolutionAsync", orientation = "GetOrientationAsync" } do
+			local ok, value = pcall(function()
+				return service[read](service)
+			end)
+			state[key] = if ok then encode(value) else nil
+		end
+	end
+	if list then
+		local ids = {}
+		for _, entry in service:GetDeviceListAsync() do
+			local each = if type(entry) == "table" then (entry.DeviceId or entry.Id or entry[1]) else entry
+			table.insert(ids, tostring(each))
+		end
+		state.devices = ids
+	end
+	return state
+end
+
+-- Put back the network settings and device this DataModel had before simulate. The bridge calls it
+-- as the playtest stops, and when it unloads.
+function Tools.resetSimulation()
+	if savedNetwork then
+		local network = settings():GetService("NetworkSettings") :: any
+		for key, value in savedNetwork do
+			pcall(function()
+				network[key] = value
+			end)
+		end
+		savedNetwork = nil
+	end
+	if savedDevice then
+		local device = savedDevice
+		savedDevice = nil
+		pcall(Tools.setDevice, if device == "default" then "off" else device)
+		savedDevice = nil
+	end
+end
+
+-- Simulate a device (Edit mode or a playtest's client) or a network (a client), or with neither,
+-- answer what is simulated and the device ids. Stopping the playtest puts both back.
+function handlers.simulate(args)
+	if not edit and RunService:IsServer() then
+		error("simulate runs in Edit mode or in a playtest's client", 0)
+	end
+	if args.network ~= nil then
+		if edit then
+			error("Network simulation runs in a playtest's client; Edit mode has no network", 0)
+		end
+		setNetwork(args.network)
+	end
+	if args.device ~= nil then
+		Tools.setDevice(args.device)
+	end
+	local state = deviceState(args.network == nil and args.device == nil)
+	if not edit then
+		state.network = networkState()
+	end
+	return state
+end
+
+-- ------------------------------------------------------------- profiling and debugging
+
+-- Where in a playtest this runs, for tools that need one.
+local function peer(): string
+	if edit then
+		error("This runs in a playtest's server or client", 0)
+	end
+	return if RunService:IsServer() then "server" else "client"
+end
+
+-- Sample Luau for `seconds` (1 by default, 15 at most) at `frequency` per second (1000) with
+-- ScriptProfilerService, and answer the `top` functions (20) by time, leaving out native and
+-- plugin frames unless asked, only those whose name or source holds `filter` (any case) when
+-- given. `raw` also answers the profile's JSON.
+function handlers.profile(args)
+	local where = peer()
+	local service = game:GetService("ScriptProfilerService" :: any) :: any
+	local seconds = if type(args.seconds) == "number" then math.clamp(args.seconds, 0.1, 15) else 1
+	local frequency = if type(args.frequency) == "number" then math.clamp(math.floor(args.frequency), 1, 10000) else 1000
+	local me = Players.LocalPlayer
+	local json: string? = nil
+	local connection = service.OnNewData:Connect(function(_, data)
+		json = json or data
+	end)
+	local ok, problem = pcall(function()
+		if where == "server" then
+			service:ServerStart(frequency)
+			task.wait(seconds)
+			service:ServerStop()
+			service:ServerRequestData()
+		else
+			service:ClientStart(me, frequency)
+			task.wait(seconds)
+			service:ClientStop(me)
+			service:ClientRequestData(me)
+		end
+	end)
+	local deadline = os.clock() + 5
+	while ok and not json and os.clock() < deadline do
+		task.wait(0.05)
+	end
+	connection:Disconnect()
+	if not ok then
+		error(`The script profiler did not run: {problem}`, 0)
+	elseif not json then
+		error("The script profiler sent no data", 0)
+	end
+	local profile = HttpService:JSONDecode(json)
+	local filter = if type(args.filter) == "string" and args.filter ~= "" then string.lower(args.filter) else nil
+	local rows, skipped = {}, 0
+	for _, each in profile.Functions or {} do
+		local flags = if type(each.Flags) == "number" then each.Flags else 0
+		local native, fromPlugin = bit32.band(flags, 1) ~= 0, bit32.band(flags, 2) ~= 0
+		local name = if type(each.Name) == "string" and each.Name ~= "" then each.Name else "(anonymous)"
+		local source = if type(each.Source) == "string" then each.Source else ""
+		local keep = (args.native or not native)
+			and (args.plugin or not fromPlugin)
+			and (not filter or string.find(string.lower(`{name} {source}`), filter, 1, true) ~= nil)
+		if keep then
+			table.insert(rows, { name = name, source = source, line = each.Line, us = each.TotalDuration or 0 })
+		else
+			skipped += 1
+		end
+	end
+	table.sort(rows, function(a, b)
+		return a.us > b.us
+	end)
+	local top = {}
+	for index = 1, math.min(#rows, if type(args.top) == "number" then math.clamp(args.top, 1, 100) else 20) do
+		table.insert(top, rows[index])
+	end
+	return { seconds = seconds, functions = top, total = #rows, skipped = skipped, raw = if args.raw then json else nil }
+end
+
+-- Memory by DeveloperMemoryTag in MB, as the Developer Console shows it, `tags` only when given.
+function handlers.memory(args)
+	local Stats = game:GetService("Stats")
+	local wanted = if type(args.tags) == "table" and #args.tags > 0 then args.tags else nil
+	local tags = {}
+	for _, tag in Enum.DeveloperMemoryTag:GetEnumItems() do
+		if not wanted or table.find(wanted, tag.Name) then
+			local ok, mb = pcall(Stats.GetMemoryUsageMbForTag, Stats, tag)
+			if ok and mb > 0 then
+				tags[tag.Name] = math.floor(mb * 10 + 0.5) / 10
+			end
+		end
+	end
+	return { total = math.floor(Stats:GetTotalMemoryUsageMb() + 0.5), tags = tags }
+end
+
+local SCENES = {
+	instances = "GetInstanceCompositionAsync",
+	scripts = "GetScriptMemoryAsync",
+	unparented = "GetUnparentedInstancesAsync",
+	triangles = "GetTriangleCompositionAsync",
+	animations = "GetAnimationMemoryAsync",
+	audio = "GetAudioMemoryAsync",
+}
+
+-- At most `top` entries of each list in `value`, to `depth` levels, so a report stays readable.
+local function trimmed(value: any, top: number, depth: number): any
+	if type(value) ~= "table" then
+		return encode(value)
+	elseif depth <= 0 then
+		return "..."
+	end
+	local out = {}
+	for key, item in value do
+		if type(key) == "number" and key > top then
+			continue
+		end
+		out[key] = trimmed(item, top, depth - 1)
+	end
+	if #value > top then
+		out[top + 1] = `... {#value - top} more`
+	end
+	return out
+end
+
+-- What the scene costs, from SceneAnalysisService (a Studio beta): `mode` one of SCENES, or all.
+function handlers.scene(args)
+	local ok, service = pcall(game.GetService, game, "SceneAnalysisService")
+	if not ok or not service then
+		error("SceneAnalysisService is not in this Studio; turn on Scene Analysis in Beta Features", 0)
+	end
+	local top = if type(args.top) == "number" then math.clamp(math.floor(args.top), 1, 100) else 10
+	local out = {}
+	for mode, method in SCENES do
+		if args.mode == nil or args.mode == "all" or args.mode == mode then
+			local got, value = pcall(function()
+				return (service :: any)[method](service)
+			end)
+			out[mode] = if got then trimmed(value, top, 6) else `(failed: {value})`
+		end
+	end
+	if next(out) == nil then
+		error("mode is all, instances, scripts, unparented, triangles, animations or audio", 0)
+	end
+	return out
+end
+
+-- Breakpoints this DataModel's tools set, by "path:line", for list and clear.
+local breakpoints: { [string]: { [string]: any } } = {}
+
+local function debugger(): any
+	local ok, service = pcall(game.GetService, game, "ScriptDebuggerService")
+	if not ok or not service then
+		error("ScriptDebuggerService is not in this Studio; turn on the Debugger Luau API in Beta Features", 0)
+	end
+	return service
+end
+
+-- Breakpoints and logpoints through ScriptDebuggerService: `action` set (script `path`, `line`,
+-- optional `condition`; `log` makes it a logpoint that prints and goes on, and `pause` false goes
+-- on without one), remove (path, line), clear (the ones set here; `all` also the user's) or list.
+function handlers.breakpoint(args)
+	local action = args.action
+	if action == "list" then
+		local out = {}
+		for _, entry in breakpoints do
+			table.insert(out, entry)
+		end
+		return { breakpoints = out }
+	end
+	local service = debugger()
+	if action == "clear" then
+		if args.all then
+			service:ClearBreakpoints()
+		else
+			for _, entry in breakpoints do
+				pcall(function()
+					service:RemoveBreakpoint(resolve(entry.path), entry.line)
+				end)
+			end
+		end
+		local count = 0
+		for _ in breakpoints do
+			count += 1
+		end
+		table.clear(breakpoints)
+		return { cleared = count }
+	end
+	local script = resolve(args.path)
+	if not script:IsA("LuaSourceContainer") then
+		error(`{pathOf(script)} is a {script.ClassName}, not a script`, 0)
+	end
+	if type(args.line) ~= "number" or args.line < 1 then
+		error("Give line, from 1", 0)
+	end
+	local line = math.floor(args.line)
+	local key = `{pathOf(script)}:{line}`
+	if action == "remove" then
+		local removed = service:RemoveBreakpoint(script, line)
+		breakpoints[key] = nil
+		return { removed = removed == true }
+	elseif action ~= "set" then
+		error("action is set, remove, clear or list", 0)
+	end
+	local log = if type(args.log) == "string" and args.log ~= "" then args.log else nil
+	local spec: { [string]: any } = { Line = line, Enabled = true, ContinueExecution = log ~= nil or args.pause == false }
+	if type(args.condition) == "string" and args.condition ~= "" then
+		spec.Condition = args.condition
+	end
+	spec.LogMessage = log
+	local made = service:AddBreakpoint(script, spec)
+	local at = if type(made) == "table" and type(made.Line) == "number" then made.Line else line
+	local entry = {
+		path = pathOf(script),
+		line = at,
+		condition = spec.Condition,
+		log = log,
+		pause = not spec.ContinueExecution,
+		verified = if type(made) == "table" then made.Verified else nil,
+		message = if type(made) == "table" then made.Message else nil,
+	}
+	breakpoints[`{entry.path}:{at}`] = entry
+	return entry
+end
+
+-- ------------------------------------------------------------- generating
+
+-- A model from `prompt` (or the image asset `image`) through GenerationService, put under
+-- `parent` (Workspace by default) as `name`. `schema` Body1 (one mesh, default) or Car5, `size`
+-- [x, y, z] studs, `triangles` the most it may have, `textures` false for none.
+function handlers.generate(args)
+	local parent = resolve(args.parent or "Workspace")
+	changeable(parent, true)
+	local inputs: { [string]: any } = {}
+	if type(args.prompt) == "string" and args.prompt ~= "" then
+		inputs.TextPrompt = args.prompt
+	end
+	if tonumber(args.image) then
+		inputs.Image = Content.fromUri(`rbxassetid://{math.floor(tonumber(args.image) :: number)}`)
+	end
+	if next(inputs) == nil then
+		error("generate needs prompt or image", 0)
+	end
+	if args.size ~= nil then
+		inputs.Size = decode(args.size, Vector3.zero)
+	end
+	if type(args.triangles) == "number" then
+		inputs.MaxTriangles = math.floor(args.triangles)
+	end
+	if type(args.textures) == "boolean" then
+		inputs.GenerateTextures = args.textures
+	end
+	local schema = { PredefinedSchema = if args.schema == "Car5" then "Car5" else "Body1" }
+	local service = game:GetService("GenerationService" :: any) :: any
+	local ok, model = pcall(service.GenerateModelAsync, service, inputs, schema, {})
+	if not ok then
+		error(`Roblox did not generate it: {model}`, 0)
+	elseif typeof(model) ~= "Instance" then
+		error("Roblox answered without a model", 0)
+	end
+	if type(args.name) == "string" and args.name ~= "" then
+		model.Name = args.name
+	end
+	model.Parent = parent
+	note({ kind = "created", instance = model, count = #model:GetDescendants() + 1 })
+	return function()
+		return brief(model)
 	end
 end
 

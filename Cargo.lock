@@ -3116,10 +3116,13 @@ dependencies = [
  "hangar-core",
  "hangar-server",
  "hangar-sync",
+ "rbx_binary",
  "rbx_dom_weak",
+ "rbx_xml",
  "serde",
  "serde_json",
  "tempfile",
+ "ureq",
 ]
 
 [[package]]
@@ -3127,6 +3130,7 @@ name = "hangar-places"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "hangar-control",
  "hangar-core",
  "hangar-server",
  "hangar-sync",
@@ -3151,6 +3155,7 @@ dependencies = [
  "hangar-control",
  "hangar-core",
  "hangar-sync",
+ "image",
  "png 0.18.1",
  "rbx_binary",
  "rbx_dom_weak",

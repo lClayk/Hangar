@@ -48,7 +48,7 @@
 //! engine.import(bridge, folder, "MyGame")?;            // a project from that Studio's place
 //! engine.select(&id, file)?;                           // select what a file makes in Studio
 //! engine.status(&id).unwrap().sync.selection;          // what is selected there, with its files
-//! engine.render(&id, Some("Workspace/Map/Door"), None)?; // a PNG of it, framed in Studio's viewport
+//! engine.render(&id, &Render { instance: Some(path), ..Default::default() })?; // framed in Studio's viewport
 //!
 //! // Studio (blocking)
 //! engine.open_studio(&id, hidden)?;                    // syncs first; waits for the bridge and its first sync
@@ -58,14 +58,15 @@
 //! engine.set_idle_close(&id, Some(minutes))?;          // None turns it off
 //!
 //! // Studio tools, through the bridge (blocking)
-//! engine.run_luau(&id, code, Context::Edit)?;          // or Context::Server: a playtest's server
+//! engine.run_luau(&id, &RunLuau { .. })?;             // Edit, or a playtest's server or client
 //!                                                      // -> {"success", "returnValue", "output"}
 //! engine.start_playtest(&id, Playtest::Play)?;         // Run, or Multiplayer(players): a local
 //!                                                      // server and clients, Studios of their own
 //! engine.stop_playtest(&id)?;
 //! engine.output(&id, since, Level::Warning, 100)?;     // OutputPage { lines, next }; also Event::Output
 //! engine.script_refs(&id, &line.text);                 // Vec<ScriptRef>: the synced files a line names
-//! engine.studio_tool(&id, "tree", args, Context::Edit)?;  // Hangar MCP's Studio tools (bridge 8)
+//! engine.studio_tool(&id, "tree", args, Context::Edit)?;  // Hangar MCP's Studio tools (bridge 8);
+//!                                                      // Context::Client runs them in a client
 //!
 //! // The bridge plugin, built in process: dormant until its Hangar button is clicked, or until Hangar
 //! // confirms the one-time token open_studio writes into a place file it built (POST /activate).
