@@ -3619,10 +3619,13 @@ mod tests {
     fn a_lane_that_fails_to_open_leaves_nothing_behind() {
         let (_dir, hub) = hub();
         let session = register(&hub, &folder(&hub, 0)).unwrap().session;
-        let place = hub.lock().account.workspaces[0].places[0].clone();
+        let (name, project) = {
+            let place = &hub.lock().account.workspaces[0].places[0];
+            (place.name.clone(), place.folder.join("default.project.json"))
+        };
         // Without its project the lane is never added, before any Studio could open.
-        std::fs::remove_file(place.folder.join("default.project.json")).unwrap();
-        let open = LaneCall::Open { place: place.name.clone(), hidden: Some(true), keep_cursor: None };
+        std::fs::remove_file(project).unwrap();
+        let open = LaneCall::Open { place: name, hidden: Some(true), keep_cursor: None };
         assert!(hub.lane(session, open).is_err());
         let state = hub.lock();
         let s = &state.sessions[&session];
@@ -3636,10 +3639,10 @@ mod tests {
     fn a_places_window_commands_run_in_the_order_given() {
         let (_dir, hub) = hub();
         let (ran, done) = (Arc::new(Mutex::new(Vec::new())), std::sync::mpsc::channel());
-        for n in 0..20 {
+        for n in 0..20u64 {
             let (ran, done) = (Arc::clone(&ran), done.0.clone());
             hub.in_order("1:Lobby".into(), move |_| {
-                std::thread::sleep(Duration::from_millis(u64::from(n % 3)));
+                std::thread::sleep(Duration::from_millis(n % 3));
                 ran.lock().unwrap().push(n);
                 let _ = done.send(());
             });
