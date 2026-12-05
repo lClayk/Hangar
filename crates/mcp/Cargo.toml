@@ -16,10 +16,15 @@ hangar-control.workspace = true
 hangar-core.workspace = true
 hangar-server.workspace = true
 hangar-sync.workspace = true
-# Studio's Assistant plugin, read for its built-in skills.
-rbx_dom_weak = "4.2"
 serde.workspace = true
 serde_json.workspace = true
+# Creator Store search, details and thumbnails.
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+# Saves and loads .rbxmx models as the binary ones Studio serializes, and reads Studio's Assistant
+# plugin for its built-in skills.
+rbx_binary = "3"
+rbx_dom_weak = "4.2"
+rbx_xml = "3"
 
 [dev-dependencies]
 hangar-control = { workspace = true, features = ["fake"] }

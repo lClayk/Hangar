@@ -37,7 +37,7 @@ Agents may name their work with the `task` tool; nothing requires it. **End sess
 
 **Guidance.** Agents start knowing the game's places, experiences, keys and rules. Settings > Advanced holds the instructions they get on connect; edit any block, or Reset it. An agent outside every game's folder learns only that, and how to fix it, never your other games.
 
-**Beyond Studio.** Agents can also open any published place, or a saved version of one, in a Studio you see (`places open`, synced by nothing), read a sync's whole log, Rojo's or Argon's output included (`sync log`), look up Roblox's engine reference (`docs`, fetched from Roblox's docs and kept a week in the data folder), and read the skills built into your Studio's Assistant beside the game's (`skill`).
+**Beyond Studio.** Agents can also open any published place, or a saved version of one, in a Studio you see (`places open`, synced by nothing), read a sync's whole log, Rojo's or Argon's output included (`sync log`), and read the skills built into your Studio's Assistant beside the game's (`skill`).
 
 ## Places and sync
 
@@ -116,20 +116,31 @@ Hangar MCP gives agents Studio itself:
 
 | Tool | Does |
 | --- | --- |
-| `tree`, `search`, `inspect` | Look around. Synced instances name their file. |
-| `instance` | Create, change, move and delete, in one undo step. |
-| `script` | Read and edit scripts. |
-| `run_luau` | Run Luau in Edit mode or a playtest's server. |
-| `playtest` | Solo or 2 to 8 clients; run code and get its result and Output. |
+| `tree`, `search`, `inspect` | Look around. Synced instances name their file. Search matches source as exact text, any case, or a Lua pattern. `inspect game` shows the place's IDs and main settings. |
+| `instance` | Create, change, move and delete, in one undo step. Save instances to an .rbxm or .rbxmx file, or load one. |
+| `script` | Read and edit scripts: whole, by text, by lines (replace, insert, delete), or find and replace across every script. |
+| `run_luau` | Run Luau in Edit mode, a playtest's server or one of its clients, with plugin permissions or among the game's own scripts (their required modules, as they are now). |
+| `playtest` | Solo or 2 to 8 clients. `run` waits for the players to load, runs code in the server and each client, and returns the results and Output. Also start, stop, status, add players, make a client leave, test args and an end value, and device and network simulation. |
+| `input` | Keys, typing, mouse clicks, moves and scrolls at positions in a client's render, and walking its character, all through Roblox's virtual input. |
+| `render` | An image of the viewport: in Edit mode a part, a model, a GUI or the camera; in a solo playtest, what its player sees. PNG or JPEG, and one image per simulated device. |
+| `profile` | The script profiler in a playtest's server or client, memory by tag, and Scene Analysis. |
+| `breakpoint` | Breakpoints and logpoints through Studio's debugger. |
+| `asset` | Search the Creator Store, read an asset's details, see its thumbnail, look inside it, insert it, or generate a model from a prompt. |
 | `studio_output` | New Output lines since the last read. |
-| `render` | An image of a part, model, GUI or the camera. |
+| `docs` | Roblox's engine reference for a class, datatype, enum, library, global or one member, fetched from Roblox's docs and kept a week in the data folder. |
 | `check` | Type check with luau-lsp. Listed only when luau-lsp runs in the agent's folder: installed on PATH, or named in the project's `rokit.toml`. |
 
 A change to a synced instance is written to its file. Every tool waits until Studio has the agent's latest edits.
 
+`render` shows the Studio the agent works in: its lane's Studio, or in the game folder the place's own Studio, yours. In Edit mode it captures that Studio's viewport; with `context client` it captures a solo playtest's screen, and that client's input then takes positions in the image (a multiplayer test's clients run in Studios of their own, which Studio does not let Hangar read). Input never moves your cursor.
+
+An inserted asset arrives without its scripts unless the agent asks to keep them, and the reply names every script either way, so a model's hidden scripts never run or reach your files unseen. Device and network simulation end with the playtest, and Studio's own network settings are put back.
+
+Profiling with `profile scene` and breakpoints need Studio beta features (Scene Analysis, and the Debugger Luau API); without them the tools say which to turn on. A playtest client runs what its server sends it, so in a playtest the game's own server scripts could do the same; this only happens inside Studio's local playtests.
+
 ## Studio plugin
 
-Install or update it in Settings > Agents. It does nothing in a Studio Hangar didn't open, apart from a Hangar button in the Plugins tab: click it, then Connect. Lane Studios connect on their own. Hangar carries plugin version 17; when a feature needs a newer plugin than yours, Hangar says so.
+Install or update it in Settings > Agents. It does nothing in a Studio Hangar didn't open, apart from a Hangar button in the Plugins tab: click it, then Connect. Lane Studios connect on their own. Hangar carries plugin version 18; when a feature needs a newer plugin than yours, Hangar says so.
 
 ## Skills
 

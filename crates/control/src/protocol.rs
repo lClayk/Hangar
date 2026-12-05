@@ -473,6 +473,7 @@ pub struct WaitApproval {
     pub approval: ApprovalId,
 }
 
+/// Where Luau and Studio tools run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LuauContext {
@@ -480,6 +481,9 @@ pub enum LuauContext {
     Edit,
     /// A running playtest's server.
     Server,
+    /// A running playtest's client (bridge 18): a player's by name, else the first whose bridge
+    /// answers. Its server passes the call on.
+    Client,
 }
 
 /// Runs Luau in the session's Studio.
@@ -488,6 +492,13 @@ pub struct RunLuau {
     pub code: String,
     #[serde(default)]
     pub context: LuauContext,
+    /// For `Client`: the player whose client runs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player: Option<String>,
+    /// In a playtest: run among the game's own scripts, so `require` answers the modules they hold,
+    /// without plugin permissions (bridge 18).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub game: bool,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -503,8 +514,9 @@ pub struct LuauResult {
 }
 
 /// Runs one of the bridge's Studio tools (bridge 8, batch from 9, `Tools.luau`) in the session's Studio, in Edit
-/// mode after the sync barrier as Luau runs, or in a playtest's server. `args` are the tool's own,
-/// as `Tools.luau` reads them; instances are named by their path ("Workspace/Map/Door").
+/// mode after the sync barrier as Luau runs, or in a playtest's server or client. `args` are the
+/// tool's own, as `Tools.luau` reads them; instances are named by their path ("Workspace/Map/Door").
+/// In a client, `args.player` names the player whose client runs it.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct StudioCall {
     pub tool: StudioTool,
@@ -532,6 +544,34 @@ pub enum StudioTool {
     Write,
     /// Several changes in one undo step: `{ "ops": [{ "action": "set", ... }] }`.
     Batch,
+    // Bridge 18:
+    /// Look inside a Creator Store asset without inserting it.
+    Preview,
+    /// Save instances as a binary model, posted to /upload: `{ "paths" }`.
+    Save,
+    /// Put a binary model's instances under a parent: `{ "parent", "data" }` (base64).
+    Load,
+    /// Find and replace in texts with Lua's gsub; changes nothing in Studio.
+    Gsub,
+    /// A playtest's players; with `count`, waits until that many are ready.
+    Players,
+    AddPlayers,
+    /// A client leaves the playtest.
+    Leave,
+    /// Test args for the next playtest, its end value, or the last one's result.
+    Test,
+    /// Keyboard, mouse and character input in a client.
+    Input,
+    /// Device and network simulation.
+    Simulate,
+    /// The script profiler.
+    Profile,
+    Memory,
+    /// SceneAnalysisService.
+    Scene,
+    Breakpoint,
+    /// A model from a prompt, through GenerationService.
+    Generate,
 }
 
 impl StudioTool {
@@ -551,6 +591,21 @@ impl StudioTool {
             StudioTool::Insert => "insert",
             StudioTool::Write => "write",
             StudioTool::Batch => "batch",
+            StudioTool::Preview => "preview",
+            StudioTool::Save => "save",
+            StudioTool::Load => "load",
+            StudioTool::Gsub => "gsub",
+            StudioTool::Players => "players",
+            StudioTool::AddPlayers => "add_players",
+            StudioTool::Leave => "leave",
+            StudioTool::Test => "test",
+            StudioTool::Input => "input",
+            StudioTool::Simulate => "simulate",
+            StudioTool::Profile => "profile",
+            StudioTool::Memory => "memory",
+            StudioTool::Scene => "scene",
+            StudioTool::Breakpoint => "breakpoint",
+            StudioTool::Generate => "generate",
         }
     }
 }
@@ -798,22 +853,54 @@ pub struct SyncLog {
     pub limit: Option<u32>,
 }
 
-/// A PNG of the session's lane's Studio viewport: framed on the part or model at `instance` (its
-/// path in the place, "Workspace/Map/Door"), or what the camera sees. `width` in pixels.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+/// An image of the viewport of the Studio the session works in (its lane's, or in the game folder
+/// the place's own, the user's): in Edit mode, framed on the part or model at `instance` (its path
+/// in the place, "Workspace/Map/Door") or what the camera sees; with context `Client`, what a
+/// solo playtest's player sees (bridge 18; Edit mode reads the client's capture, which a
+/// multiplayer client's separate Studio cannot hand over). `width` in pixels. `devices` (bridge 18, at most 6,
+/// each a device id or `{id, orientation, resolution, density, scaling, label}`) takes one image
+/// per simulated device and puts the device back after.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Render {
     #[serde(default)]
     pub instance: Option<String>,
     #[serde(default)]
     pub width: Option<u32>,
+    #[serde(default)]
+    pub context: LuauContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player: Option<String>,
+    #[serde(default)]
+    pub format: ImageFormat,
+    /// JPEG quality, 1 to 100; 90 when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<Vec<Value>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFormat {
+    #[default]
+    Png,
+    Jpeg,
+}
+
+/// The images a render saved, in Hangar's data folder: one, or one per device.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Rendered {
+    pub images: Vec<RenderedImage>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct Rendered {
-    /// The PNG, in Hangar's data folder.
+pub struct RenderedImage {
     pub path: PathBuf,
     pub width: u32,
     pub height: u32,
+    /// The device it shows, in a device render.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -868,6 +955,10 @@ impl Call for Register {
 /// (Luau: a 5 min script plus 2 min queued; uploads: 5 min processing) plus a held wait, so a
 /// retry never runs it twice.
 const CLOUD_TIMEOUT: u64 = 600;
+/// How long a call that opens a Studio waits: longer than the host waits for the Studio and its
+/// bridge (hangar-places checks it), so a bridge that never reports reaches the agent as the host's
+/// own error rather than a timeout.
+pub const STUDIO_OPEN_SECS: u64 = 300;
 
 impl Call for WaitApproval {
     const OP: &'static str = "wait";
@@ -923,15 +1014,16 @@ calls! {
     /// Applies the game's rule: runs an allowed action and answers `Done`, or `Denied`, or `Pending`.
     ActionRequest => request -> ActionReply, CLOUD_TIMEOUT;
     RunLuau => run_luau -> LuauResult, 90;
-    StudioCall => studio -> StudioReply, 90;
+    /// Generating a model can take Roblox two minutes.
+    StudioCall => studio -> StudioReply, 180;
     /// Starting one can take the host 100 s: its barrier, the command and the server reporting.
     Playtest => playtest -> PlaytestStatus, 120;
     ReadOutput => output -> Output, 15;
     ListPlaces => places -> Vec<PlaceInfo>, 15;
-    /// A local place that syncs waits for its Studio to connect.
-    OpenPlace => open_place -> String, 180;
-    /// Opening may create the lane and open its Studio.
-    LaneCall => lane -> Option<Lane>, 180;
+    /// A local place that syncs waits for its Studio to connect (`STUDIO_OPEN_SECS`).
+    OpenPlace => open_place -> String, STUDIO_OPEN_SECS;
+    /// Opening may create the lane and open its Studio (`STUDIO_OPEN_SECS`).
+    LaneCall => lane -> Option<Lane>, STUDIO_OPEN_SECS;
     /// Import and resolve may wait on Studio for a minute.
     SyncCall => sync -> SyncReply, 120;
     SyncLog => log -> Vec<String>, 15;

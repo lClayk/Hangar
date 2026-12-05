@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use hangar_control::{Render, Rendered, RunLuau};
 pub use hangar_core::{Divergence, DivergenceKind, Keep, StudioWrite};
 use hangar_core::{OpenStudio, Selected, StudioSync, SyncState, SyncStatus};
 use hangar_sync::{Change, FileAction, FileError, ImportRoot, Patch, Tree, Watcher, WriteBack};
@@ -82,6 +83,11 @@ pub const PROPERTIES_BRIDGE: u32 = 11;
 pub const SERVICE_ATTRIBUTES_BRIDGE: u32 = 12;
 /// How long an export or a render may take in Studio.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
+/// The first bridge that runs Luau, Studio tools and renders in a playtest's client, Luau among the
+/// game's scripts, and the tools added with it (see `tool_bridge`); its insert strips scripts.
+pub const CLIENT_BRIDGE: u32 = 18;
+/// How long generating a model may take; Roblox takes up to two minutes.
+const GENERATE_TIMEOUT: Duration = Duration::from_secs(170);
 
 /// A place, or one of its lanes. Place names must be unique across workspaces.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1575,12 +1581,21 @@ impl Server {
     }
 
     /// Run Luau in the target's Studio with plugin permissions: in Edit mode, once every file change
-    /// has synced (see `sync_barrier`), or in a running playtest's server. Answers {"success",
-    /// "returnValue", "output"}: what it returned and printed, and `wrote` (a `StudioWrite`) when
-    /// two-way sync wrote files for its edits.
-    pub fn run_luau(&self, id: &TargetId, code: &str, context: Context) -> Result<Value, String> {
-        let bridge = self.bridge_for(id, context, 0, "Luau")?;
-        let (reply, wrote) = self.run_writing(bridge, "luau", json!({ "code": code }), LUAU_TIMEOUT);
+    /// has synced (see `sync_barrier`), or in a running playtest's server or client, there among the
+    /// game's scripts with `game`. Answers {"success", "returnValue", "output"}: what it returned and
+    /// printed, and `wrote` (a `StudioWrite`) when two-way sync wrote files for its edits.
+    pub fn run_luau(&self, id: &TargetId, call: &RunLuau) -> Result<Value, String> {
+        let context = crate::context(call.context);
+        let mut args = json!({ "code": call.code });
+        if call.game {
+            args["game"] = json!(true);
+        }
+        if context == Context::Client {
+            args["client"] = client(call.player.as_deref());
+        }
+        let version = if call.game { CLIENT_BRIDGE } else { 0 };
+        let bridge = self.bridge_for(id, context, version, "Luau")?;
+        let (reply, wrote) = self.run_writing(bridge, "luau", args, LUAU_TIMEOUT);
         let mut reply = reply?;
         if let (Some(wrote), Some(object)) = (wrote, reply.as_object_mut()) {
             object.insert("wrote".into(), json!(wrote));
@@ -1605,8 +1620,19 @@ impl Server {
             _ => return Err("A Studio tool's arguments are an object".into()),
         };
         let bridge = self.bridge_for(id, context, tool_bridge(tool, &args), "This Studio tool")?;
+        // A client is named as the server's bridge passes the tool on to it.
+        let player = args.remove("player");
+        if context == Context::Client {
+            args.insert("client".into(), client(player.as_ref().and_then(Value::as_str)));
+        }
         args.insert("tool".into(), Value::String(tool.into()));
-        let (reply, wrote) = self.run_writing(bridge, "tool", Value::Object(args), LUAU_TIMEOUT);
+        // A saved model is too large for a poll, so the bridge posts it.
+        if tool == "save" {
+            let upload = self.run_for_upload(bridge, "tool", Value::Object(args));
+            return Ok((upload.map_err(|error| self.unknown_to_old(bridge, error))?, None));
+        }
+        let timeout = if tool == "generate" { GENERATE_TIMEOUT } else { LUAU_TIMEOUT };
+        let (reply, wrote) = self.run_writing(bridge, "tool", Value::Object(args), timeout);
         let mut reply = reply.map_err(|error| self.unknown_to_old(bridge, error))?;
         let sync = self.lock().targets.get(id).and_then(|t| t.hangar.clone());
         files_for_ids(&mut reply, sync.as_ref().map(|sync| sync.tree()).as_deref());
@@ -1614,15 +1640,16 @@ impl Server {
     }
 
     /// The bridge Luau and Studio tools run on: the target's Edit Studio, once every file change has
-    /// synced, or the server of the playtest running in it. Fails at once when that bridge is older
-    /// than `version`, which `what` needs.
+    /// synced, or the server of the playtest running in it, which passes a client's on. Fails at
+    /// once when that bridge is older than `version`, which `what` needs.
     fn bridge_for(&self, id: &TargetId, context: Context, version: u32, what: &str) -> Result<u64, String> {
-        let bridge = match context {
-            Context::Edit => self.edit_bridge(id)?,
-            Context::Server => self.server_bridge(id)?,
-            Context::Client => return Err("This runs in Edit mode or in a playtest's server, not in a client".into()),
+        let (bridge, version) = match context {
+            Context::Edit => (self.edit_bridge(id)?, version),
+            Context::Server => (self.server_bridge(id)?, version),
+            Context::Client => (self.server_bridge(id)?, version.max(CLIENT_BRIDGE)),
         };
-        self.require(bridge, version, what)?;
+        let what = if context == Context::Client { format!("{what} in a client") } else { what.to_string() };
+        self.require(bridge, version, &what)?;
         if context == Context::Edit {
             self.sync_barrier(id, SYNC_TIMEOUT)?;
         }
@@ -1831,24 +1858,46 @@ impl Server {
         Ok(paths)
     }
 
-    /// Render the target's Studio viewport to a PNG in the data folder's renders (see `render`):
-    /// framed on the part or model at `instance` (its path in the place, "Workspace/Map/Door"), or
-    /// what the camera sees. `width` in pixels, the bridge's default when None.
-    pub fn render(
-        &self,
-        id: &TargetId,
-        instance: Option<&str>,
-        width: Option<u32>,
-    ) -> Result<crate::render::Rendered, String> {
-        let bridge = self.edit_bridge(id)?;
-        self.require(bridge, PLAYTEST_BRIDGE, "Render")?;
+    /// Render the target's Studio viewport to images in the data folder's renders (see `Render`):
+    /// in Edit mode framed on the part or model at `instance` (its path in the place,
+    /// "Workspace/Map/Door") or what the camera sees, or what a playtest client's player sees.
+    pub fn render(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
+        let context = crate::context(call.context);
+        match context {
+            Context::Server => {
+                return Err("A playtest's server has no viewport; render its client (context client)".into());
+            }
+            Context::Client if call.instance.is_some() => {
+                return Err("instance frames a render in Edit mode; a client shows what its player sees".into());
+            }
+            _ => {}
+        }
+        let edit = self.edit_bridge(id)?;
+        let new = context == Context::Client || call.devices.is_some();
+        self.require(edit, if new { CLIENT_BRIDGE } else { PLAYTEST_BRIDGE }, "Render")?;
+        let instance = call.instance.as_deref();
         let path: Option<Vec<&str>> = instance.map(|i| i.split('/').filter(|n| !n.is_empty()).collect());
-        let upload = self.run_for_upload(bridge, "render", json!({ "path": path, "width": width }))?;
-        let last = instance.and_then(|i| i.rsplit('/').find(|n| !n.is_empty())).unwrap_or("view");
+        let mut args = json!({ "path": path, "width": call.width });
+        if let Some(devices) = &call.devices {
+            args["devices"] = json!(devices);
+        }
+        // A client captures but cannot read its captures; Edit mode in the same Studio reads them.
+        if context == Context::Client {
+            let server = self.server_bridge(id)?;
+            self.require(server, CLIENT_BRIDGE, "Render")?;
+            args["client"] = client(call.player.as_deref());
+            let taken = self.link.run(server, "render", args, EXPORT_TIMEOUT)?;
+            args = json!({ "captures": taken["captures"], "width": call.width });
+        }
+        let upload = self.run_for_upload(edit, "render", args)?;
+        let last = instance.and_then(|i| i.rsplit('/').find(|n| !n.is_empty()));
+        let last = last.or(call.player.as_deref()).unwrap_or("view");
         let name: String =
             last.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(40).collect();
         let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
-        crate::render::save(&self.data_dir.join("renders"), &format!("{name}-{at}"), &upload)
+        let folder = self.data_dir.join("renders");
+        let images = crate::render::save(&folder, &format!("{name}-{at}"), &upload, call.format, call.quality)?;
+        Ok(Rendered { images })
     }
 
     /// What a bridge says is selected in its Studio, kept with the file each instance comes from.
@@ -2201,13 +2250,26 @@ fn divergences(tree: &Tree, folder: &Path, bridge: u64, diverged: &Diverged) -> 
 }
 
 /// The bridge a Studio tool call needs. A bridge 8 would ignore `children`, `paths` and `unset` and
-/// answer as if it had made the whole change, so those calls need bridge 9.
+/// answer as if it had made the whole change, so those calls need bridge 9. An insert before bridge
+/// 18 keeps the asset's scripts, and a search ignores `match`, so they need it too; tools it added
+/// an older bridge would only call unknown.
 fn tool_bridge(tool: &str, args: &Map<String, Value>) -> u32 {
     let several = matches!(tool, "set" | "move") && args.contains_key("paths");
+    let matching = tool == "search" && args.get("match").is_some_and(|m| m != "exact");
+    let ops = args.get("ops").and_then(Value::as_array);
+    let inserts = tool == "insert" || ops.is_some_and(|ops| ops.iter().any(|op| op["action"] == "insert"));
+    if inserts || matching {
+        return CLIENT_BRIDGE;
+    }
     match tool == "batch" || args.contains_key("children") || args.contains_key("unset") || several {
         true => BATCH_BRIDGE,
         false => TOOLS_BRIDGE,
     }
+}
+
+/// How a command names the client to pass it on to: a player's name, or true for the first ready.
+fn client(player: Option<&str>) -> Value {
+    player.map_or(Value::Bool(true), |player| Value::String(player.into()))
 }
 
 /// Swap each `hangarId` in a Studio tool's result for `file`, the file that synced instance comes

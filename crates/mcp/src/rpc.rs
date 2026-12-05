@@ -233,13 +233,15 @@ fn and_list(items: &[String]) -> String {
     }
 }
 
-/// A tool's reply as MCP content: its text, then its image when the file can be read.
+/// A tool's reply as MCP content: its text, then each of its images whose file can be read.
 fn content(reply: tools::Reply) -> Vec<Value> {
     use base64::Engine as _;
     let mut content = vec![json!({"type": "text", "text": reply.text})];
-    if let Some(data) = reply.image.and_then(|path| std::fs::read(path).ok()) {
+    for path in reply.images {
+        let Ok(data) = std::fs::read(&path) else { continue };
+        let jpeg = path.extension().is_some_and(|ext| ext == "jpg");
         let data = base64::engine::general_purpose::STANDARD.encode(data);
-        content.push(json!({"type": "image", "data": data, "mimeType": "image/png"}));
+        content.push(json!({"type": "image", "data": data, "mimeType": if jpeg { "image/jpeg" } else { "image/png" }}));
     }
     content
 }

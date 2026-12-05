@@ -1,3 +1,5 @@
+use hangar_control::LuauContext;
+
 use super::*;
 use crate::bridge::{Extra, Hydrated, ReportedLine};
 
@@ -434,6 +436,43 @@ fn a_playtest_server_takes_file_changes_only_with_playtest_sync_on() {
 }
 
 #[test]
+fn a_client_call_goes_to_the_playtest_server_naming_the_player() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    server.report_bridge(1, writer(None, CLIENT_BRIDGE), None);
+    let playtest = |bridge| Poll {
+        status: Reported { bridge: Some(bridge), ..Reported::default() },
+        ..poll(0, Some(FILE), Context::Server)
+    };
+    server.report_bridge(2, playtest(CLIENT_BRIDGE - 1), None);
+    let refused = server.studio(&lane, "tree", json!({ "player": "Player2" }), Context::Client).unwrap_err();
+    assert!(refused.starts_with("This Studio tool in a client needs Hangar bridge 18"), "{refused}");
+
+    server.report_bridge(2, playtest(CLIENT_BRIDGE), None);
+    let calling = Arc::clone(&server);
+    let target = lane.clone();
+    let call =
+        std::thread::spawn(move || calling.studio(&target, "tree", json!({ "player": "Player2" }), Context::Client));
+    let command = server.link.poll(2, None, Duration::from_secs(5)).unwrap();
+    assert_eq!(command.action, "tool");
+    assert_eq!((&command.args["client"], command.args.get("player")), (&json!("Player2"), None));
+    server.link.poll(2, Some((command.id, Ok(json!({ "roots": [] })))), Duration::ZERO);
+    assert_eq!(call.join().unwrap().unwrap().0, json!({ "roots": [] }));
+
+    // Without a player, the first ready client.
+    let calling = Arc::clone(&server);
+    let call = std::thread::spawn(move || {
+        calling.run_luau(
+            &lane,
+            &RunLuau { code: "return 1".into(), context: LuauContext::Client, player: None, game: false },
+        )
+    });
+    let command = server.link.poll(2, None, Duration::from_secs(5)).unwrap();
+    assert_eq!((command.action.as_str(), &command.args["client"]), ("luau", &json!(true)));
+    server.link.poll(2, Some((command.id, Ok(json!({ "returnValue": 1 })))), Duration::ZERO);
+    call.join().unwrap().unwrap();
+}
+
+#[test]
 fn in_team_create_a_studio_locked_out_does_not_sync() {
     let (_dir, server, _host, lane) = hangar_lane();
     let locked = Poll { locked_by: Some("Alex Rivera".into()), ..bridge6(0, Some(FILE), Context::Edit) };
@@ -569,6 +608,11 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
     {
         let refused = server.studio(&lane, tool, args, Context::Edit).unwrap_err();
         assert!(refused.starts_with("This Studio tool needs Hangar bridge 9; this Studio runs 8."), "{refused}");
+    }
+    // An older bridge would insert an asset with its scripts, in a batch too.
+    for (tool, args) in [("insert", json!({ "asset": 1 })), ("batch", json!({ "ops": [{ "action": "insert" }] }))] {
+        let refused = server.studio(&lane, tool, args, Context::Edit).unwrap_err();
+        assert!(refused.starts_with("This Studio tool needs Hangar bridge 18; this Studio runs 8."), "{refused}");
     }
     server.sync_answer(1); // owned
     let write = |path: &'static str| {

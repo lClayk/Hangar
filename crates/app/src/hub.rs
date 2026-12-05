@@ -1702,8 +1702,7 @@ impl Handler for Hub {
     fn run_luau(&self, session: SessionId, call: RunLuau) -> Result<LuauResult, ControlError> {
         self.refresh_diff_soon(session);
         let target = self.playing_target(session, call.context)?;
-        let context = hangar_server::context(call.context);
-        let result = hangar_server::luau_result(self.engine.run_luau(&target, &call.code, context));
+        let result = hangar_server::luau_result(self.engine.run_luau(&target, &call));
         let error = (!result.ok).then(|| match &result.value {
             Value::String(text) => text.clone(),
             other => other.to_string(),
@@ -2044,8 +2043,7 @@ impl Handler for Hub {
 
     fn render(&self, session: SessionId, call: Render) -> Result<Rendered, ControlError> {
         let target = self.lane_target(session)?;
-        let rendered = self.engine.render(&target, call.instance.as_deref(), call.width).map_err(ControlError::bad)?;
-        Ok(Rendered { path: rendered.path, width: rendered.width, height: rendered.height })
+        self.engine.render(&target, &call).map_err(ControlError::bad)
     }
 
     fn skills(&self, session: SessionId, _: ListSkills) -> Result<Vec<SkillSummary>, ControlError> {
@@ -3208,6 +3206,29 @@ mod tests {
         let agent = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == session.0).unwrap();
         let EventKind::Approval(approval) = &agent.events.last().unwrap().kind else { panic!() };
         assert_eq!(approval.detail.as_deref(), Some(game.join("art").join("icon.png").to_str().unwrap()));
+    }
+
+    #[test]
+    fn sync_log_reads_a_place_that_synced_or_the_lane_newest_last() {
+        let (_dir, hub) = hub();
+        let session = register(&hub, &folder(&hub, 0)).unwrap().session;
+        let (workspace, place) = {
+            let state = hub.lock();
+            let game = &state.account.workspaces[0];
+            let place = game.places.iter().find(|p| p.mode == SyncMode::Hangar).unwrap();
+            (game.id, place.name.clone())
+        };
+        let log = |limit| hub.log(session, SyncLog { place: Some(place.clone()), limit });
+        assert!(log(None).unwrap_err().message.contains("has not synced since Hangar started"));
+        let lane = hub.log(session, SyncLog::default()).unwrap_err();
+        assert!(lane.message.starts_with("Open a lane first"), "{}", lane.message);
+
+        let id = hub.place_target(workspace, &place).unwrap();
+        hub.engine.serve(&id).unwrap();
+        hub.engine.stop(&id);
+        let all = log(None).unwrap();
+        assert!(all.len() >= 2, "{all:?}");
+        assert_eq!(log(Some(1)).unwrap(), all[all.len() - 1..], "the newest lines");
     }
 
     #[test]

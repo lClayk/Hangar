@@ -160,7 +160,14 @@ impl Handler for Fake {
 
     fn render(&self, session: SessionId, call: Render) -> Result<Rendered, ControlError> {
         self.record("render", Some(session), &call);
-        Ok(Rendered { path: "C:/Hangar/renders/Door.png".into(), width: 768, height: 432 })
+        Ok(Rendered {
+            images: vec![RenderedImage {
+                path: "C:/Hangar/renders/Door.png".into(),
+                width: 768,
+                height: 432,
+                label: None,
+            }],
+        })
     }
 
     fn skills(&self, session: SessionId, call: ListSkills) -> Result<Vec<SkillSummary>, ControlError> {

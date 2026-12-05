@@ -17,6 +17,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
+use hangar_control::{Render, Rendered, RunLuau};
 use hangar_core::{
     KeepCursor, OpenStudio, Pulled, RojoAction, RojoBackup, RojoDone, RojoSync, ScriptRef, StudioWrite, SyncMode,
     SyncState, SyncStatus,
@@ -43,6 +44,12 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 const REPORT_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long open_studio then waits for a Hangar-synced Studio to catch up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
+// Opening a Studio (starting its tool server, the bridge reporting, catching up) ends before the
+// agent's call gives up, so a bridge that never reports reaches the agent as open_studio's error.
+const _: () = assert!(
+    START_TIMEOUT.as_secs() + REPORT_TIMEOUT.as_secs() + BRIDGE_TTL.as_secs() + CONNECT_TIMEOUT.as_secs()
+        < hangar_control::STUDIO_OPEN_SECS
+);
 /// A Rojo or Argon server that stops by itself is started again, at most this often in the window.
 const CRASH_RESTARTS: usize = 3;
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
@@ -1352,11 +1359,12 @@ impl Engine {
 
     // ------------------------------------------------------------- Studio tools
 
-    /// Run Luau in the target's Studio with plugin permissions: in Edit mode, once every file change
-    /// has synced, or in a running playtest's server. Answers {"success", "returnValue", "output"}.
-    pub fn run_luau(&self, id: &TargetId, code: &str, context: Context) -> Result<Value, String> {
+    /// Run Luau in the target's Studio (see `Server::run_luau`): in Edit mode once every file change
+    /// has synced, or in a running playtest's server or client. Answers {"success", "returnValue",
+    /// "output"}.
+    pub fn run_luau(&self, id: &TargetId, call: &RunLuau) -> Result<Value, String> {
         self.touch(id);
-        self.server.run_luau(id, code, context)
+        self.server.run_luau(id, call)
     }
 
     /// Run one of Hangar MCP's Studio tools in the target's Studio (see `Server::studio`).
@@ -1413,15 +1421,11 @@ impl Engine {
         self.server.select(id, file)
     }
 
-    /// Render the target's Studio viewport to a PNG in the data folder's renders.
-    pub fn render(
-        &self,
-        id: &TargetId,
-        instance: Option<&str>,
-        width: Option<u32>,
-    ) -> Result<hangar_server::render::Rendered, String> {
+    /// Render the target's Studio viewport, or a playtest client's, to images in the data folder's
+    /// renders (see `Server::render`).
+    pub fn render(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
         self.touch(id);
-        self.server.render(id, instance, width)
+        self.server.render(id, call)
     }
 
     // ------------------------------------------------------------- the bridges, for the server

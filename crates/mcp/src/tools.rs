@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use hangar_control::{
     Action, ActionReply, ActionRequest, DivergenceKind, GetSkill, HostKind, LaneCall, ListPlaces, ListSkills,
-    LuauContext, OpenPlace, OpenStudio, PlaceInfo, Playtest, PlaytestStatus, Render, RunLuau, SetTask, Studio,
-    StudioTool, SyncCall, SyncLog, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
+    LuauContext, OpenPlace, OpenStudio, PlaceInfo, Render, RunLuau, SetTask, Studio, StudioTool, SyncCall, SyncLog,
+    SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -24,15 +24,11 @@ use crate::studio_skills::studio_skills;
 /// A tool's arguments, as the agent sent them.
 pub type Args = Map<String, Value>;
 
-/// A tool's result: text, and an image file to show with it.
+/// A tool's result: text, and image files to show with it.
 pub struct Reply {
     pub text: String,
-    pub image: Option<PathBuf>,
+    pub images: Vec<PathBuf>,
 }
-
-/// Seconds a playtest run waits by default, and at most.
-const RUN_SECONDS: u64 = 5;
-const MAX_RUN_SECONDS: u64 = 60;
 
 /// Which hosts list a tool.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,11 +48,12 @@ impl Offered {
     }
 }
 
-const CONTEXT: &str = "server: in a playtest you started";
+const CONTEXT: &str = "server: a playtest's server; client: one of its clients";
 
 /// Every tool with who offers it, in the order agents see them.
 fn all() -> Vec<(Offered, Value)> {
-    let context = json!({"type": "string", "enum": ["edit", "server"], "description": CONTEXT});
+    let context = json!({"type": "string", "enum": ["edit", "server", "client"], "description": CONTEXT});
+    let player = json!({"type": "string", "description": "For client: whose; default the first"});
     vec![
         (
             Offered::App,
@@ -113,10 +110,14 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "run_luau",
                 "description": "Run Luau in Studio with plugin permissions; returns what it returns and prints. Edits \
-                    to synced instances are written to their files.",
+                    to synced instances are written to their files. In a playtest, game true runs it among the game's \
+                    own scripts instead: require gives the modules they hold, with their current state, without \
+                    plugin permissions.",
                 "inputSchema": {"type": "object", "required": ["code"], "additionalProperties": false, "properties": {
                     "code": {"type": "string"},
-                    "context": context}},
+                    "context": context,
+                    "player": player,
+                    "game": {"type": "boolean", "description": "Server or client: run among the game's scripts"}}},
             }),
         ),
         (
@@ -129,22 +130,27 @@ fn all() -> Vec<(Offered, Value)> {
                     "path": {"type": "string", "description": "Workspace/Map"},
                     "depth": {"type": "integer", "minimum": 1, "maximum": 10, "description": "Default 2"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Default 200"},
-                    "context": context}},
+                    "context": context,
+                    "player": player}},
             }),
         ),
         (
             Offered::All,
             json!({
                 "name": "search",
-                "description": "Find instances by name (part, any case), class (IsA) or script source (exact text; \
-                    shows matching lines), in the main services or under a path.",
+                "description": "Find instances by name (part, any case), class (IsA) or script source (shows \
+                    matching lines), in the main services or under a path. source matches a line as exact text, \
+                    any_case, or a Lua pattern (match).",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "name": {"type": "string"},
                     "class": {"type": "string", "description": "BasePart finds every part"},
                     "source": {"type": "string"},
+                    "match": {"type": "string", "enum": ["exact", "any_case", "pattern"], "description": "For \
+                        source; default exact"},
                     "under": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 50"},
-                    "context": context}},
+                    "context": context,
+                    "player": player}},
             }),
         ),
         (
@@ -152,11 +158,13 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "inspect",
                 "description": "One instance: properties that differ from a new one's (or those named), attributes, \
-                    tags, children, file. Values come in the form instance set takes.",
+                    tags, children, file. Values come in the form instance set takes. path game: the place's \
+                    identity (place, game and creator IDs, version) and main settings.",
                 "inputSchema": {"type": "object", "required": ["path"], "additionalProperties": false, "properties": {
                     "path": {"type": "string"},
                     "properties": {"type": "array", "items": {"type": "string"}},
-                    "context": context}},
+                    "context": context,
+                    "player": player}},
             }),
         ),
         (
@@ -166,11 +174,12 @@ fn all() -> Vec<(Offered, Value)> {
                 "description": "Change instances in Studio, one undo step per call. set: properties, attributes \
                     (null removes) and tags (the whole list) on path or paths. create: class under parent, with \
                     name, properties, attributes, tags, source and children (each the same shape). delete: path or \
-                    paths. clone: path into parent (its own when omitted). move: path or paths into parent. insert: \
-                    a Creator Store asset under parent. ops: several of these, each {action, ...}, in order, all or \
-                    nothing. Changes to synced instances are written to their files.",
+                    paths. clone: path into parent (its own when omitted). move: path or paths into parent. ops: \
+                    several of these, each {action, ...}, in order, all or nothing. save: path or paths to file, a \
+                    .rbxm or .rbxmx in your working directory. load: file's instances under parent. Changes to \
+                    synced instances are written to their files.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["set", "create", "delete", "clone", "move", "insert"]},
+                    "action": {"type": "string", "enum": ["set", "create", "delete", "clone", "move", "save", "load"]},
                     "path": {"type": "string"},
                     "paths": {"type": "array", "items": {"type": "string"}},
                     "parent": {"type": "string"},
@@ -183,9 +192,11 @@ fn all() -> Vec<(Offered, Value)> {
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "source": {"type": "string"},
                     "children": {"type": "array", "items": {"type": "object"}},
-                    "asset": {"type": "integer"},
                     "ops": {"type": "array", "items": {"type": "object"}},
-                    "context": context}},
+                    "file": {"type": "string", "description": "For save and load: .rbxm or .rbxmx, relative to your \
+                        working directory"},
+                    "context": context,
+                    "player": player}},
             }),
         ),
         (
@@ -194,10 +205,13 @@ fn all() -> Vec<(Offered, Value)> {
                 "name": "script",
                 "description": "Read or change a script. read: numbered lines (from, to). write: the whole source. \
                     replace: old with new (old must match once, or pass all). lines: replace lines start to end with \
-                    text (end = start - 1 inserts, text \"\" deletes). A synced script is changed in its file.",
-                "inputSchema": {"type": "object", "required": ["action", "path"], "additionalProperties": false,
+                    text. insert: text before line (one past the last appends). delete: lines start to end. \
+                    find_replace: find in every script (under, class, match as search) and put replace there, \
+                    %1 a pattern's capture; preview lists the changes first. A synced script is changed in its file.",
+                "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false,
                     "properties": {
-                        "action": {"type": "string", "enum": ["read", "write", "replace", "lines"]},
+                        "action": {"type": "string", "enum":
+                            ["read", "write", "replace", "lines", "insert", "delete", "find_replace"]},
                         "path": {"type": "string"},
                         "from": {"type": "integer", "minimum": 1},
                         "to": {"type": "integer", "minimum": 1},
@@ -206,8 +220,16 @@ fn all() -> Vec<(Offered, Value)> {
                         "new": {"type": "string"},
                         "all": {"type": "boolean"},
                         "start": {"type": "integer", "minimum": 1},
-                        "end": {"type": "integer", "minimum": 0},
-                        "text": {"type": "string"}}},
+                        "end": {"type": "integer", "minimum": 1},
+                        "line": {"type": "integer", "minimum": 1},
+                        "text": {"type": "string"},
+                        "find": {"type": "string"},
+                        "replace": {"type": "string"},
+                        "match": {"type": "string", "enum": ["exact", "any_case", "pattern"]},
+                        "under": {"type": "string"},
+                        "class": {"type": "string", "description": "For find_replace: Script, LocalScript or \
+                            ModuleScript"},
+                        "preview": {"type": "boolean"}}},
             }),
         ),
         (
@@ -226,27 +248,163 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "render",
-                "description": "An image of Studio's viewport in Edit mode, framed on the part or model at instance, \
-                    or what the camera sees, with StarterGui's GUIs over it. Also saved as a PNG.",
+                "description": "An image of the viewport of the Studio you work in, also saved as a file. Edit mode \
+                    (default): framed on the part or model at instance, or what the camera sees, with StarterGui's \
+                    GUIs over it. context client: what a solo playtest's player sees, GUIs included (Studio reads a \
+                    client's capture only in its own window, so not in multiplayer); input then takes positions in \
+                    this image. devices: one image per simulated device (at most 6), then the device goes back; \
+                    in Edit mode each takes its device's shape, in a client the window's.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "instance": {"type": "string"},
-                    "width": {"type": "integer", "minimum": 16, "maximum": 1600, "description": "Default 768"}}},
+                    "width": {"type": "integer", "minimum": 16, "maximum": 1600, "description": "Default 768"},
+                    "context": {"type": "string", "enum": ["edit", "client"], "description": "Default edit"},
+                    "player": player,
+                    "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Default png"},
+                    "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG; default 90"},
+                    "devices": {"type": "array", "maxItems": 6, "items": {}, "description": "Each a device id \
+                        (playtest simulate lists them) or {id, orientation, resolution: [w, h], density, scaling, \
+                        label}"}}},
             }),
         ),
         (
             Offered::All,
             json!({
                 "name": "playtest",
-                "description": "run: start a playtest, wait seconds, run code in its server, stop it, and return \
-                    what the code returned and printed and the playtest's Output. start and stop leave it running \
-                    between calls; tools then take context server. players 1 is solo; 2 to 8 start a server and \
-                    that many clients.",
+                "description": "run: start a playtest, wait until its players have joined and spawned (45 s at \
+                    most), wait seconds more, run code in its server and client_code in each client, stop it, and \
+                    return what each returned and printed and the playtest's Output. start and stop leave it running \
+                    between calls; tools then take context server or client. players 1 is solo; 2 to 8 start a \
+                    server and that many clients. args: what game scripts read with StudioTestService:GetTestArgs(); \
+                    value: what the playtest returns as it stops. status: its players. add: more players. leave: \
+                    player's client leaves. simulate: a device (Edit or a client) or network (a client) until the \
+                    playtest stops; neither lists the device ids.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["run", "start", "stop"]},
-                    "players": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1},
-                    "seconds": {"type": "integer", "minimum": 0, "maximum": 60, "description": "For run; default 5"},
-                    "code": {"type": "string",
-                        "description": "For run, optional: Luau for the server, after the wait"}}},
+                    "action": {"type": "string", "enum": ["run", "start", "stop", "status", "add", "leave", "simulate"]},
+                    "players": {"type": "integer", "minimum": 1, "maximum": 8, "description": "For run, start and \
+                        add; default 1"},
+                    "seconds": {"type": "integer", "minimum": 0, "maximum": 60, "description": "For run: after the \
+                        players load; default 0"},
+                    "code": {"type": "string", "description": "For run: Luau for the server"},
+                    "client_code": {"type": "string", "description": "For run: Luau for each client"},
+                    "args": {"description": "For run and start"},
+                    "value": {"description": "For run and stop"},
+                    "player": {"type": "string", "description": "For leave and simulate: whose client; all for \
+                        every client (simulate)"},
+                    "context": {"type": "string", "enum": ["edit", "client"], "description": "For simulate; \
+                        default client"},
+                    "device": {"description": "For simulate: a device id, off (as before), or {id, orientation, \
+                        resolution: [w, h], density, scaling}"},
+                    "network": {"description": "For simulate: great, good, poor, off (as before), or \
+                        {InboundNetworkMinDelayMs, OutboundNetworkMinDelayMs, InboundNetworkJitterMs, \
+                        OutboundNetworkJitterMs, InboundNetworkLossPercent, OutboundNetworkLossPercent}"}}},
+            }),
+        ),
+        (
+            Offered::All,
+            json!({
+                "name": "input",
+                "description": "Input in a playtest's client, as from its keyboard and mouse; the user's cursor \
+                    never moves. key: tap key (held hold seconds). key_down, key_up. text: type into the focused \
+                    TextBox. click, mouse_down, mouse_up: button at x, y. move: the mouse to x, y. scroll: wheel \
+                    notches at x, y. x and y are pixels in this client's last render without devices; \
+                    viewport pixels before one. walk: the character to [x, y, z], or along direction [x, z] for \
+                    seconds.",
+                "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
+                    "action": {"type": "string", "enum":
+                        ["key", "key_down", "key_up", "text", "click", "mouse_down", "mouse_up", "move", "scroll", "walk"]},
+                    "key": {"type": "string", "description": "A KeyCode name: W, Space, E, LeftShift, Return"},
+                    "hold": {"type": "number", "minimum": 0, "maximum": 10, "description": "Default 0.1"},
+                    "text": {"type": "string"},
+                    "x": {"type": "number"},
+                    "y": {"type": "number"},
+                    "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                    "wheel": {"type": "number"},
+                    "to": {"type": "array", "items": {"type": "number"}},
+                    "direction": {"type": "array", "items": {"type": "number"}},
+                    "seconds": {"type": "number", "minimum": 0, "maximum": 30},
+                    "player": player}},
+            }),
+        ),
+        (
+            Offered::All,
+            json!({
+                "name": "profile",
+                "description": "Measure a playtest or Studio. script: sample Luau for seconds in the server or a \
+                    client and list the functions taking the most time (file also saves the raw profile JSON). \
+                    memory: MB by memory tag. scene: what the scene costs (SceneAnalysisService, a Studio beta), mode \
+                    one part or all.",
+                "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
+                    "action": {"type": "string", "enum": ["script", "memory", "scene"]},
+                    "context": context,
+                    "player": player,
+                    "seconds": {"type": "number", "minimum": 0.1, "maximum": 15, "description": "Default 1"},
+                    "frequency": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Samples per \
+                        second; default 1000"},
+                    "filter": {"type": "string", "description": "Only functions whose name or source holds it"},
+                    "top": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20 (script), 10 \
+                        (scene)"},
+                    "native": {"type": "boolean", "description": "Include native frames"},
+                    "plugin": {"type": "boolean", "description": "Include frames of plugins and Roblox's core scripts"},
+                    "file": {"type": "string", "description": "For script: save the raw profile here, in your \
+                        working directory"},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "For memory"},
+                    "mode": {"type": "string", "enum":
+                        ["all", "instances", "scripts", "unparented", "triangles", "animations", "audio"]}}},
+            }),
+        ),
+        (
+            Offered::All,
+            json!({
+                "name": "breakpoint",
+                "description": "Breakpoints and logpoints in Studio's debugger (its Luau API is a Studio beta). set: \
+                    at path's line, with condition; log makes it a logpoint that prints its Luau expressions and \
+                    goes on; pause false goes on too. remove: path, line. clear: the ones you set (all: every one). \
+                    list: the ones you set.",
+                "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
+                    "action": {"type": "string", "enum": ["set", "remove", "clear", "list"]},
+                    "path": {"type": "string"},
+                    "line": {"type": "integer", "minimum": 1},
+                    "condition": {"type": "string"},
+                    "log": {"type": "string"},
+                    "pause": {"type": "boolean"},
+                    "all": {"type": "boolean"},
+                    "context": context,
+                    "player": player}},
+            }),
+        ),
+        (
+            Offered::All,
+            json!({
+                "name": "asset",
+                "description": "The Creator Store. search: by query, type, sort; roblox only Roblox's own. details: \
+                    one asset. thumbnail: its image. preview: its tree and every script in it, without inserting. \
+                    insert: under parent (Workspace), at position; its scripts are taken out unless keep, and named \
+                    either way. generate: a model from prompt (or an image asset) with Roblox's generation.",
+                "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
+                    "action": {"type": "string", "enum": ["search", "details", "thumbnail", "preview", "insert", "generate"]},
+                    "query": {"type": "string"},
+                    "type": {"type": "string", "enum":
+                        ["model", "audio", "decal", "image", "meshpart", "video", "fontfamily", "plugin"],
+                        "description": "For search; default model"},
+                    "sort": {"type": "string", "enum":
+                        ["relevance", "trending", "top", "audio_duration", "created", "updated", "ratings"]},
+                    "roblox": {"type": "boolean"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20"},
+                    "asset": {"type": "integer"},
+                    "size": {"type": "string", "enum": ["150x150", "420x420", "768x432"], "description": "For \
+                        thumbnail; default 420x420"},
+                    "depth": {"type": "integer", "minimum": 1, "maximum": 10, "description": "For preview; default 4"},
+                    "parent": {"type": "string"},
+                    "position": {"type": "array", "items": {"type": "number"}},
+                    "keep": {"type": "boolean", "description": "For insert: keep its scripts"},
+                    "prompt": {"type": "string"},
+                    "image": {"type": "integer", "description": "For generate: an image asset id"},
+                    "name": {"type": "string"},
+                    "schema": {"type": "string", "enum": ["Body1", "Car5"]},
+                    "studs": {"type": "array", "items": {"type": "number"}, "description": "For generate: [x, y, z]"},
+                    "triangles": {"type": "integer", "minimum": 1},
+                    "textures": {"type": "boolean"},
+                    "context": context}},
             }),
         ),
         (
@@ -496,17 +654,6 @@ struct OutputArgs {
     limit: Option<u32>,
 }
 
-/// `playtest` with action run: start, wait, run code in the server, stop.
-#[derive(Deserialize)]
-struct PlaytestRun {
-    #[serde(default)]
-    players: Option<u8>,
-    #[serde(default)]
-    seconds: Option<u64>,
-    #[serde(default)]
-    code: Option<String>,
-}
-
 #[derive(Deserialize)]
 struct DocsArgs {
     name: String,
@@ -527,12 +674,29 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<Reply, String> 
     if !offered.is_some_and(|offered| offered.by(host)) {
         return Err(format!("Unknown tool {name}"));
     }
-    if name == "render" {
-        let rendered = session.call(&parse::<Render>(args)?).map_err(|error| studio::hint(session, error))?;
-        let text = format!("Saved {} ({}x{}).", rendered.path.display(), rendered.width, rendered.height);
-        return Ok(Reply { text, image: Some(rendered.path) });
+    match name {
+        "render" => {
+            let rendered = session.call(&parse::<Render>(args)?).map_err(|error| studio::hint(session, error))?;
+            let lines: Vec<String> = rendered
+                .images
+                .iter()
+                .map(|image| {
+                    let label = image.label.as_ref().map(|label| format!("{label}: ")).unwrap_or_default();
+                    format!("{label}saved {} ({}x{}).", image.path.display(), image.width, image.height)
+                })
+                .collect();
+            let images = rendered.images.into_iter().map(|image| image.path).collect();
+            Ok(Reply {
+                text: lines.join(
+                    "
+",
+                ),
+                images,
+            })
+        }
+        "asset" => studio::asset(session, parse(args)?, Value::Object(args.clone())),
+        _ => text(session, name, args).map(|text| Reply { text, images: Vec::new() }),
     }
-    text(session, name, args).map(|text| Reply { text, image: None })
 }
 
 /// Runs a tool whose result is text alone.
@@ -600,20 +764,10 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                 Ok(studio::selection(cwd, &reply.result))
             }
         },
-        "playtest" if args.get("action").and_then(Value::as_str) == Some("run") => {
-            let run = parse::<PlaytestRun>(args)?;
-            let seconds = run.seconds.unwrap_or(RUN_SECONDS).min(MAX_RUN_SECONDS);
-            studio::playtest_run(session, run.players.unwrap_or(1), seconds, run.code)
-        }
-        "playtest" => {
-            let PlaytestStatus { running, players } =
-                session.call(&parse::<Playtest>(args)?).map_err(|error| studio::hint(session, error))?;
-            Ok(match (running, players) {
-                (true, 1) => "Playtest running, solo. Its server takes context server.".into(),
-                (true, players) => format!("Playtest running: a server and {players} clients."),
-                (false, _) => "Playtest stopped.".into(),
-            })
-        }
+        "playtest" => studio::playtest(session, parse(args)?),
+        "input" => studio::input(session, value),
+        "profile" => studio::profile(session, parse(args)?, value),
+        "breakpoint" => studio::breakpoint(session, value),
         "studio_output" => {
             let OutputArgs { all, limit } = parse(args)?;
             studio::read_output(session, all, limit)
@@ -936,6 +1090,24 @@ mod tests {
             warning: None,
             rojo: None,
         }
+    }
+
+    #[test]
+    fn places_show_a_place_at_the_game_root_as_dot() {
+        let place = |name: &str, folder: &str| PlaceInfo {
+            name: name.into(),
+            ids: hangar_control::PlaceIds { live: None, test: Some(123456) },
+            folder: PathBuf::from(folder),
+            mode: SyncMode::Hangar,
+            sync: SyncState::Off,
+            lanes: 0,
+        };
+        let places = [place("Lobby", "/work"), place("Arena", "/work/places/Arena")];
+        assert_eq!(
+            super::places(Path::new("/work"), &places, false),
+            "Places (folder, sync, place IDs):\n- Lobby: ., Hangar sync, test 123456\n- Arena: places/Arena, Hangar \
+             sync, test 123456\nStart with lane open on the place you work on."
+        );
     }
 
     #[test]

@@ -111,10 +111,12 @@ const STUDIO: &str = "Studio tools work on the connected Studio's place. Instanc
 DataModel, Workspace/Map/Door, as tree and search show them (Studio's dotted Workspace.Map.Door works too); \
 inspect's values go back into instance set as they are. Every Studio tool and run_luau in Edit mode first waits until \
 Studio has your latest file edits. Use tree, search and inspect to look, instance and script to change, run_luau for \
-anything else. Batch changes: instance ops, create with children, set and move on paths. playtest run plays, runs your code in the server, stops, and returns the Output in \
-one call; studio_output returns only lines since your last read. In Output, a client's lines start with [its \
-player's name] and the rest come from the server or Edit; (x5) is one line 5 times in a row. While a playtest you \
-started runs, pass context server to work in its server.";
+anything else. Batch changes: instance ops, create with children, set and move on paths. playtest run plays, waits \
+for its players to load, runs your code in the server and clients, stops, and returns the Output in one call; \
+studio_output returns only lines since your last read. In Output, a client's lines start with [its player's name] \
+and the rest come from the server or Edit; (x5) is one line 5 times in a row. While a playtest you started runs, \
+pass context server to work in its server, or context client (player picks whose) to work in a client, where render \
+and input see and play as that player.";
 
 const SYNC: &str = "Files and Studio stay in step both ways (Hangar Sync). Edit the project's files: each save \
 reaches Studio. tree, search and inspect name the file each synced instance comes from. A change you make in Studio \
