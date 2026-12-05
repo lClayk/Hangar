@@ -49,11 +49,11 @@ use vfs::{Vfs, normalize};
 
 pub use dom::{ID_ATTRIBUTE, PIVOT_ATTRIBUTE, read_binary, source_hash};
 pub use import::{ImportRoot, Imported, import};
-pub use journal::JOURNAL_ENTRIES;
+pub use journal::{JOURNAL_BYTES, JOURNAL_ENTRIES, keep_in_journal};
 pub use project::{ProjectInfo, is_project_file, project_info};
 pub use vfs::inside;
 pub use watch::Watcher;
-pub use writeback::{Change, FileAction, FileChange, Skipped, WriteBack};
+pub use writeback::{Change, FileAction, FileChange, RefTarget, Skipped, WriteBack};
 
 /// A node's id: unique within a tree, stable while the node exists, and the same for the same
 /// project in every run. It follows from the node's parent, name and class (see `diff`).
@@ -198,6 +198,9 @@ pub struct Tree {
     legacy: bool,
     /// Each id's position (child indexes from the root) and its parent, built when first asked for.
     index: OnceLock<Index>,
+    /// Big files writeback wrote last, by a hash of what it wrote: one rewritten again is not
+    /// journaled again, so the journal keeps it as it was before writeback first wrote it.
+    rewritten: HashMap<PathBuf, u64>,
 }
 
 impl Tree {
@@ -214,6 +217,7 @@ impl Tree {
             roots: Vec::new(),
             legacy: true,
             index: OnceLock::new(),
+            rewritten: HashMap::new(),
         };
         let Some(root) = tree.snapshot() else {
             let reason = tree

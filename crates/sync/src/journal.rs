@@ -2,13 +2,16 @@
 //! the old content here, so a bad writeback can be undone by hand. One entry per batch of Studio
 //! changes, a folder named for when it was written (UTC, `20261130-142501-123`), holding the old
 //! files at their paths inside the project folder and `changes.txt`, a line per file written.
-//! The newest [`JOURNAL_ENTRIES`] entries are kept.
+//! The newest [`JOURNAL_ENTRIES`] entries are kept, up to [`JOURNAL_BYTES`] in all (the newest
+//! always). Use files keeps a copy of what it replaces in Studio here too ([`keep_in_journal`]).
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How many entries a journal keeps.
 pub const JOURNAL_ENTRIES: usize = 200;
+/// How many bytes a journal keeps, so rewrites of a big model file cannot fill the disk.
+pub const JOURNAL_BYTES: u64 = 1024 * 1024 * 1024;
 
 pub(crate) struct Journal {
     /// The journal folder for one target.
@@ -55,7 +58,7 @@ impl Journal {
         self.lines.push(line);
     }
 
-    /// Write `changes.txt` and drop the oldest entries past [`JOURNAL_ENTRIES`].
+    /// Write `changes.txt` and drop the oldest entries past [`JOURNAL_ENTRIES`] or [`JOURNAL_BYTES`].
     pub fn finish(mut self) {
         if self.lines.is_empty() && self.entry.is_none() {
             return;
@@ -77,6 +80,32 @@ impl Journal {
         for old in &entries[..extra] {
             let _ = std::fs::remove_dir_all(old);
         }
+        let mut total = 0;
+        for (newer, entry) in entries[extra..].iter().rev().enumerate() {
+            total += size(entry);
+            if newer > 0 && total > JOURNAL_BYTES {
+                let _ = std::fs::remove_dir_all(entry);
+            }
+        }
+    }
+}
+
+/// Keep `bytes` as the file `name` in a new entry of the journal at `root`, with `changes` as its
+/// `changes.txt`. Answers the file's path.
+pub fn keep_in_journal(root: &Path, name: &str, bytes: &[u8], changes: &[String]) -> std::io::Result<PathBuf> {
+    let mut journal = Journal::new(root, root);
+    let path = journal.entry()?.join(name);
+    std::fs::write(&path, bytes)?;
+    journal.lines = changes.to_vec();
+    journal.finish();
+    Ok(path)
+}
+
+/// The bytes of a file, or of a directory and everything in it.
+fn size(path: &Path) -> u64 {
+    match std::fs::read_dir(path) {
+        Ok(entries) => entries.flatten().map(|entry| size(&entry.path())).sum(),
+        Err(_) => std::fs::metadata(path).map_or(0, |m| m.len()),
     }
 }
 

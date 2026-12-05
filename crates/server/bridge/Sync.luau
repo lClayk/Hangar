@@ -18,11 +18,13 @@
 -- children the files own; subtrees Studio owns (ignoreUnknownInstances) are never watched. Each
 -- watched instance has a Changed, an AttributeChanged and (where files own its children) a
 -- ChildAdded connection, plus one pair of connections per tag; nothing runs per frame. Edits are
--- batched for BATCH seconds, then sent: Source and Name as text, properties, attributes and tags as
--- a copy of the instance alone, additions and moves as models, removals by id. Hangar answers the
--- new ids of what was renamed, moved and added. Changes Hangar makes here (patches) are never sent
--- back: see quietly. Watching changes nothing in the place, so undo works as always, and an undo is
--- an edit like any other.
+-- sent once they settle (BATCH seconds without one, MAX_WAIT at most), one batch at a time: Source
+-- and Name as text, properties, attributes and tags as a copy of the instance alone, references by
+-- the ids they point at, additions and moves as models, removals by id. Hangar answers the new ids
+-- of what was renamed, moved and added. Changes Hangar makes here (patches) are never sent back:
+-- see quietly. Watching changes nothing in the place, so undo works as always, and an undo is an
+-- edit like any other, except an undo of a Hangar sync step: that would write old file versions
+-- back, so it is not sent, and this Studio matches the files again (as when an answer is lost).
 
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local CollectionService = game:GetService("CollectionService")
@@ -45,8 +47,16 @@ local BRIDGE_MARKERS = {
 	HangarPort = true,
 	HangarPlace = true,
 }
--- How long edits wait to be sent together.
+-- How long edits wait to be sent together: a batch goes once BATCH passes without an edit, or
+-- MAX_WAIT after its first, so dragging a part in a big model file rewrites it every few seconds,
+-- not every frame.
 local BATCH = 0.3
+local MAX_WAIT = 2
+-- Instances with at most this many descendants are copied by Clone, which keeps every saved
+-- property exactly; larger ones by a new instance, so an edit never clones a whole map.
+local CLONE_LIMIT = 64
+-- The undo steps Hangar records for its own changes to the place (see `recorded`, Sync.collect).
+local SYNC_STEPS = { ["Hangar sync"] = true, ["Hangar: keep files"] = true, ["Hangar pivots"] = true }
 
 export type Counts = { matched: number, missing: number, extra: number }
 export type Diverged = { differs: { string }, missing: { string }, extra: { any } }
@@ -219,8 +229,15 @@ end
 
 -- ------------------------------------------------------------- watching
 
--- What changed of an instance; `refs` names the reference properties (bridge 20).
-type Dirty = { name: boolean?, source: boolean?, props: boolean?, refs: { [string]: boolean }? }
+-- What changed of an instance; `refs` names the reference properties (bridge 20), `service` that
+-- a service's own properties did, which Studio cannot copy.
+type Dirty = {
+	name: boolean?,
+	source: boolean?,
+	props: boolean?,
+	service: boolean?,
+	refs: { [string]: boolean }?,
+}
 
 local watching = false
 local send: ((changes: { any }) -> any?)? = nil
@@ -232,7 +249,17 @@ local dirty: { [Instance]: Dirty } = {}
 local relocated: { [Instance]: boolean } = {}
 -- New instances under synced ones, not sent yet.
 local added: { [Instance]: boolean } = {}
+-- New instances Hangar did not write (a name a sibling's file has, say): watched, so a rename or a
+-- move sends them again.
+local refused: { [Instance]: boolean } = {}
 local scheduled = false
+-- While a batch waits for Hangar's answer: the next goes after it, with the ids it gives.
+local sending = false
+-- When the batch waiting to go saw its first edit, and its last.
+local firstEdit, lastEdit = 0, 0
+local historyConnections: { RBXScriptConnection } = {}
+-- Why this Studio's map can no longer be trusted, for the bridge's next poll (Sync.takeRematch).
+local rematchWhy: string? = nil
 local flush: () -> ()
 
 local function isOwned(instance: Instance): boolean
@@ -240,12 +267,23 @@ local function isOwned(instance: Instance): boolean
 	return id ~= nil and owned ~= nil and owned[id] == true
 end
 
+-- Flush once edits settle: BATCH without one, or MAX_WAIT after the first.
+local function settle()
+	local now = os.clock()
+	local quiet, waited = now - lastEdit, now - firstEdit
+	if quiet < BATCH and waited < MAX_WAIT then
+		task.delay(math.min(BATCH - quiet, MAX_WAIT - waited), settle)
+	else
+		flush()
+	end
+end
+
 local function schedule()
+	lastEdit = os.clock()
 	if not scheduled then
 		scheduled = true
-		task.delay(BATCH, function()
-			flush()
-		end)
+		firstEdit = lastEdit
+		task.delay(BATCH, settle)
 	end
 end
 
@@ -387,7 +425,8 @@ watchOne = function(instance: Instance)
 				elseif refs[property] then
 					markRef(instance, property)
 				elseif tracked[property] then
-					mark(instance, "props")
+					-- Studio cannot copy a service: its own properties are only named as not written.
+					mark(instance, if instance.Parent == game then "service" else "props")
 				end
 			end)
 		)
@@ -418,6 +457,7 @@ local function unwatchOne(instance: Instance)
 	dirty[instance] = nil
 	relocated[instance] = nil
 	added[instance] = nil
+	refused[instance] = nil
 end
 
 -- Watch `root` and the synced instances in it.
@@ -492,13 +532,35 @@ local function copyAttributesAndTags(from: Instance, to: Instance)
 	end
 end
 
--- A model of `instance` alone, with its properties, attributes and tags: a new instance of its
--- class with them copied, or for a class with saved read-only properties (a MeshPart), a clone
--- without its children. nil when neither can be made (a service).
+-- Whether `instance` has at most `limit` descendants, counting no further than that.
+local function small(instance: Instance, limit: number): boolean
+	local count = 0
+	local function within(at: Instance): boolean
+		for _, child in at:GetChildren() do
+			count += 1
+			if count > limit or not within(child) then
+				return false
+			end
+		end
+		return true
+	end
+	return within(instance)
+end
+
+-- A model of `instance` alone, with its properties, attributes and tags. For a small subtree, or
+-- a class with saved read-only properties (a MeshPart), a clone without its children: it keeps
+-- every saved property as it is, those Luau cannot read included, and an Attachment's CFrame is
+-- never its WorldCFrame. Else a new instance of its class with the readable properties copied,
+-- since cloning a whole map for one edit costs too much. For a service, which neither can copy, a
+-- stand-in Folder with its attributes and tags. nil when nothing can be made.
 local function propertyModel(instance: Instance): string?
 	local properties = propertiesOf(instance.ClassName)
+	local service = instance.Parent == game
 	local copy: Instance? = nil
-	if #properties.fixed > 0 then
+	if service then
+		copy = Instance.new("Folder")
+		copyAttributesAndTags(instance, copy :: Instance)
+	elseif #properties.fixed > 0 or small(instance, CLONE_LIMIT) then
 		local ok, clone = pcall(instance.Clone, instance)
 		if ok and clone then
 			for _, child in clone:GetChildren() do
@@ -511,7 +573,8 @@ local function propertyModel(instance: Instance): string?
 			end
 			copy = clone
 		end
-	else
+	end
+	if not copy and not service and #properties.fixed == 0 then
 		local ok, fresh = pcall(Instance.new, instance.ClassName :: any)
 		if ok and fresh then
 			-- Twice: an alias set later (BrickColor after Color) overwrites what it aliases, and
@@ -528,6 +591,12 @@ local function propertyModel(instance: Instance): string?
 						end
 					end
 				end
+			end
+			-- A Model's scale has no property Luau can set.
+			if fresh:IsA("Model") then
+				pcall(function()
+					(fresh :: Model):ScaleTo((instance :: Model):GetScale())
+				end)
 			end
 			fresh.Name = instance.Name
 			copyAttributesAndTags(instance, fresh)
@@ -557,10 +626,10 @@ local function insideAdded(instance: Instance): boolean
 	return false
 end
 
--- A new instance as a model, and its instances in the order Hangar answers ids in, leaving out the
--- `held` ones: synced instances moved into it, which move on their own once it has an id, so their
--- files move rather than being written new. nil when it cannot be serialized.
-local function encodeAdded(root: Instance, held: { [Instance]: boolean }): (string?, { Instance })
+-- A new instance as a model, its instances in the order Hangar answers ids in, and whether it
+-- holds synced instances moved into it: those are left out, and move on their own once it has an
+-- id, so their files move rather than being written new. nil when it cannot be serialized.
+local function encodeAdded(root: Instance, held: { [Instance]: boolean }): (string?, { Instance }, boolean)
 	local list = {}
 	local holds = false
 	local function walk(instance: Instance)
@@ -577,12 +646,12 @@ local function encodeAdded(root: Instance, held: { [Instance]: boolean }): (stri
 	end
 	walk(root)
 	if not holds then
-		return encode({ root }), list
+		return encode({ root }), list, false
 	end
 	-- A copy without them: Clone keeps the archivable children in order, so both walk together.
 	local ok, copy = pcall(root.Clone, root)
 	if not ok or not copy then
-		return nil, list
+		return nil, list, true
 	end
 	local function strip(live: Instance, clone: Instance)
 		local liveChildren = {}
@@ -603,14 +672,50 @@ local function encodeAdded(root: Instance, held: { [Instance]: boolean }): (stri
 	strip(root, copy)
 	local model = encode({ copy })
 	copy:Destroy()
-	return model, list
+	return model, list, true
+end
+
+-- Stop sending edits, and drop every connection (Sync.unwatch).
+local function stopWatching()
+	watching = false
+	for instance in connections do
+		unwatchOne(instance)
+	end
+	for _, connection in tagConnections do
+		connection:Disconnect()
+	end
+	for _, connection in historyConnections do
+		connection:Disconnect()
+	end
+	tagConnections, historyConnections = {}, {}
+	dirty, relocated, added, refused = {}, {}, {}, {}
+end
+
+-- Stop sending edits until this Studio matched the files again: its map can no longer be trusted.
+-- The bridge's next poll says why (Sync.takeRematch), and Hangar hands it a hydrate, which also
+-- shows where Studio and the files disagree now.
+local function rematch(why: string)
+	rematchWhy = why
+	stopWatching()
+end
+
+-- New instances Hangar did not write: the root stays watched (see `refused`), what is in it goes
+-- again with it.
+local function refuse(list: { Instance })
+	for index, instance in list do
+		if not idOf[instance] then
+			if index == 1 then
+				refused[instance] = true
+			else
+				unwatchOne(instance)
+			end
+		end
+	end
 end
 
 -- Take in Hangar's answer: new ids for what was renamed and moved, and for what changes brought.
-local function adopt(reply: any, instancesOf: { [number]: { Instance } })
-	if type(reply) ~= "table" then
-		return
-	end
+-- An addition with no ids in the answer (`additions`, by change) was not written.
+local function adopt(reply: any, instancesOf: { [number]: { Instance } }, additions: { [number]: boolean })
 	if type(reply.remap) == "table" then
 		local moving: { [string]: Instance } = {}
 		for _, pair in reply.remap do
@@ -630,10 +735,12 @@ local function adopt(reply: any, instancesOf: { [number]: { Instance } })
 			parentAt[instance] = instance.Parent
 		end
 	end
+	local answered: { [number]: boolean } = {}
 	if type(reply.adopted) == "table" then
 		for _, entry in reply.adopted do
 			local list = if type(entry) == "table" then instancesOf[entry.change] else nil
 			if list and type(entry.ids) == "table" then
+				answered[entry.change] = true
 				for index = 1, #list do
 					local id = entry.ids[index]
 					local instance = list[index]
@@ -641,11 +748,15 @@ local function adopt(reply: any, instancesOf: { [number]: { Instance } })
 						setId(id, instance)
 						watchOne(instance)
 						parentAt[instance] = instance.Parent
-					elseif not idOf[instance] then
-						unwatchOne(instance) -- not synced: Studio keeps it
 					end
 				end
+				refuse(list)
 			end
+		end
+	end
+	for change in additions do
+		if not answered[change] then
+			refuse(instancesOf[change])
 		end
 	end
 	if type(reply.skipped) == "table" then
@@ -657,21 +768,64 @@ local function adopt(reply: any, instancesOf: { [number]: { Instance } })
 	end
 end
 
--- Send what changed since the last batch.
+-- Whether a synced instance moved into a new one not sent yet: it moves once that has an id.
+local function heldBack(instance: Instance): boolean
+	local parent = instance.Parent
+	return parent ~= nil and not idOf[parent] and (added[parent] == true or insideAdded(parent))
+end
+
+-- Whether edits wait that can go now: on instances with ids, or new ones under them.
+local function waiting(): boolean
+	for instance in relocated do
+		if (idOf[instance] and not heldBack(instance)) or refused[instance] then
+			return true
+		end
+	end
+	for instance in added do
+		if instance.Parent and idOf[instance.Parent] then
+			return true
+		end
+	end
+	for instance in dirty do
+		if idOf[instance] or refused[instance] then
+			return true
+		end
+	end
+	return false
+end
+
+-- Send what changed since the last batch, unless one is on its way: then this goes after it.
 flush = function()
 	scheduled = false
 	local sender = send
-	if not watching or not sender then
+	if not watching or not sender or sending then
 		return
 	end
 	local changes = {}
 	local instancesOf: { [number]: { Instance } } = {}
+	local additions: { [number]: boolean } = {}
+	-- Refused new instances that were renamed or moved go again.
+	for instance in refused do
+		local what = dirty[instance]
+		if relocated[instance] or (what and what.name) then
+			refused[instance] = nil
+			relocated[instance] = nil
+			dirty[instance] = nil
+			if instance.Parent then
+				added[instance] = true
+			else
+				forget(instance)
+			end
+		else
+			dirty[instance] = nil
+		end
+	end
 	-- Moved into a new instance not sent yet: kept for the batch after it has an id.
 	local held: { [Instance]: boolean } = {}
 	for instance in relocated do
 		local id = idOf[instance]
 		local parent = instance.Parent
-		if id and parent and not idOf[parent] and (added[parent] or insideAdded(parent)) then
+		if id and heldBack(instance) then
 			held[instance] = true
 			continue
 		end
@@ -687,8 +841,11 @@ flush = function()
 				table.insert(changes, { kind = "moved", id = id, parent = parentId, model = model })
 				instancesOf[#changes] = preorder(instance)
 				parentAt[instance] = parent
+			elseif parent then
+				-- Moved where the files do not own new instances: it leaves sync, its files stay.
+				table.insert(changes, { kind = "left", id = id })
+				forget(instance)
 			else
-				-- Deleted, or moved out of what the files own.
 				table.insert(changes, { kind = "removed", id = id })
 				forget(instance)
 			end
@@ -703,10 +860,11 @@ flush = function()
 		if parent == nil or (parentId and owned and owned[parentId]) then
 			forget(instance)
 		elseif parentId then
-			local model, list = encodeAdded(instance, held)
+			local model, list, holds = encodeAdded(instance, held)
 			if model then
-				table.insert(changes, { kind = "added", parent = parentId, model = model })
+				table.insert(changes, { kind = "added", parent = parentId, model = model, holds = holds or nil })
 				instancesOf[#changes] = list
+				additions[#changes] = true
 				for _, each in list do
 					added[each] = nil
 					dirty[each] = nil
@@ -728,37 +886,43 @@ flush = function()
 			if what.props then
 				table.insert(changes, { kind = "properties", id = id, model = propertyModel(instance) })
 			end
+			if what.service then
+				-- No copy: Hangar answers where the service's properties are set.
+				table.insert(changes, { kind = "properties", id = id })
+			end
 			if what.refs then
-				local names = {}
+				-- Each as the id it points at; one Luau cannot read is left out, not cleared.
+				local refs = {}
 				for name in what.refs do
-					table.insert(names, name)
+					local ok, value = read(instance, name)
+					if ok and value == nil then
+						table.insert(refs, { name = name })
+					elseif ok and typeof(value) == "Instance" then
+						local target = idOf[value]
+						table.insert(refs, { name = name, target = target, unsynced = if target then nil else true })
+					end
 				end
-				table.insert(changes, { kind = "refs", id = id, names = names })
+				if #refs > 0 then
+					table.insert(changes, { kind = "refs", id = id, refs = refs })
+				end
 			end
 		end
 	end
 	if #changes == 0 then
 		return
 	end
-	adopt(sender(changes), instancesOf)
-	-- What waited on an id it now has goes in the next batch.
-	for instance in added do
-		if instance.Parent and idOf[instance.Parent] then
-			schedule()
-			break
-		end
+	sending = true
+	local sent, reply = pcall(sender, changes)
+	sending = false
+	if not sent or type(reply) ~= "table" then
+		-- Hangar may have written them and given ids this Studio never heard.
+		rematch("Hangar did not answer this Studio's last edits")
+		return
 	end
-	for instance in dirty do
-		if idOf[instance] then
-			schedule()
-			break
-		end
-	end
-	for instance in held do
-		if instance.Parent and idOf[instance.Parent] then
-			schedule()
-			break
-		end
+	adopt(reply, instancesOf, additions)
+	-- What waited on an id it now has, or on this batch, goes in the next one.
+	if waiting() then
+		schedule()
 	end
 end
 
@@ -807,19 +971,26 @@ function Sync.watch(sender: (changes: { any }) -> any?)
 		watchTag(tag)
 	end
 	table.insert(tagConnections, CollectionService.TagAdded:Connect(watchTag))
+	-- Undoing a Hangar sync step puts back what the files had before: never sent as edits.
+	local function undone(waypoint: string)
+		if SYNC_STEPS[waypoint] then
+			rematch(`An undo or redo took back a Hangar sync step ({waypoint})`)
+		end
+	end
+	table.insert(historyConnections, ChangeHistoryService.OnUndo:Connect(undone))
+	table.insert(historyConnections, ChangeHistoryService.OnRedo:Connect(undone))
 end
 
 -- Stop sending edits, and drop every connection.
 function Sync.unwatch()
-	watching = false
-	for instance in connections do
-		unwatchOne(instance)
-	end
-	for _, connection in tagConnections do
-		connection:Disconnect()
-	end
-	tagConnections = {}
-	dirty, relocated, added = {}, {}, {}
+	stopWatching()
+end
+
+-- Why this Studio must match the files again, once: the bridge reports it with its next poll.
+function Sync.takeRematch(): string?
+	local why = rematchWhy
+	rematchWhy = nil
+	return why
 end
 
 -- ------------------------------------------------------------- hydrate
@@ -1447,8 +1618,11 @@ function Sync.resolve(args: any): any
 			local instance = if type(id) == "string" then ids[id] else nil
 			if instance then
 				local entry = dirty[instance] or {}
+				local differs = statesDiffer[id]
 				entry.source = true
-				entry.props = statesDiffer[id] or entry.props
+				entry.props = differs or entry.props
+				-- A service's own properties are named as not written, so the user hears it.
+				entry.service = (differs and instance.Parent == game) or entry.service
 				statesDiffer[id] = nil
 				dirty[instance] = entry
 			end
@@ -1462,6 +1636,9 @@ function Sync.resolve(args: any): any
 					watchOne(each)
 				end
 			end
+		end
+		while sending do
+			task.wait()
 		end
 		flush()
 		return { kept = "studio" }
@@ -1487,7 +1664,11 @@ function Sync.flushNow()
 	end
 	task.wait()
 	for _ = 1, 5 do
-		if next(dirty) == nil and next(added) == nil and next(relocated) == nil then
+		-- A batch on its way first: what waits goes after its answer.
+		while sending do
+			task.wait()
+		end
+		if not watching or (next(dirty) == nil and next(added) == nil and next(relocated) == nil) then
 			return
 		end
 		flush()

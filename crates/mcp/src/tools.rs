@@ -435,7 +435,8 @@ fn all() -> Vec<(Offered, Value)> {
                 "description": "Hangar Sync between your files and Studio. status: each target (folder, mode, \
                     revision, each Studio's applied revision, files that failed to load, last log, writeback on or \
                     off, divergences, journal) and the Studios import can read. resolve: settle divergences by key \
-                    (none for all), keep files or studio. build: a .rbxl of the project at path. import: a project in \
+                    (none for all, where studio leaves files-only ones listed), keep files or studio. build: a .rbxl \
+                    of the project at path. import: a project in \
                     path (an empty folder) from a Studio listed by status. rojo: for a lane that syncs with Rojo, \
                     where Studio edits reach files only with a pull. log: the whole log of your lane's sync, or a \
                     place's, with a Rojo, Argon or custom server's own output, to see why it failed. start and \

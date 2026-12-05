@@ -1440,8 +1440,16 @@ impl Server {
     /// Resolve divergences (by `Divergence::key`, see `Status::sync`) in favor of the files,
     /// pushed to Studio, or of Studio, written to the files. Blocks until Studio has done its part;
     /// a Studio that fails keeps its divergences and its choice. A Studio choosing a side stops
-    /// choosing: what is left stays listed, its edits held.
+    /// choosing: what is left stays listed, its edits held. No keys resolves every divergence,
+    /// except that keeping Studio then leaves the files Studio lacks: deleting those takes their
+    /// keys. Using the files first keeps the Source of each script it replaces in the journal,
+    /// which Studio's undo cannot bring back.
     pub fn resolve(&self, id: &TargetId, keys: &[String], keep: Keep) -> Result<String, String> {
+        self.resolve_keys(id, keys, keep, keys.is_empty())
+    }
+
+    /// `resolve`, with `all` when the keys stand for every divergence (see there).
+    fn resolve_keys(&self, id: &TargetId, keys: &[String], keep: Keep, all: bool) -> Result<String, String> {
         let (sync, mut by_bridge) = {
             let state = self.lock();
             let target = state.targets.get(id).ok_or_else(|| missing(id))?;
@@ -1478,11 +1486,23 @@ impl Server {
             (sync, by_bridge)
         };
         let local = |d: &Divergence| d.key.split_once(':').map_or(String::new(), |(_, local)| local.to_string());
-        let mut resolved = 0;
-        for (bridge, items) in std::mem::take(&mut by_bridge) {
+        let (mut resolved, mut left, mut kept) = (0, 0, Vec::new());
+        for (bridge, mut items) in std::mem::take(&mut by_bridge) {
+            if all && keep == Keep::Studio {
+                let before = items.len();
+                items.retain(|d| d.kind != DivergenceKind::FilesOnly);
+                left += before - items.len();
+            }
             let of = |kind: DivergenceKind| items.iter().filter(move |d| d.kind == kind).map(local);
             let done = match keep {
                 Keep::Files => {
+                    match self.keep_studio_scripts(id, bridge, &sync, &items) {
+                        Ok(copy) => kept.extend(copy),
+                        Err(error) => {
+                            self.changed(id);
+                            return Err(error);
+                        }
+                    }
                     let args = {
                         let tree = sync.tree();
                         // The files' whole version: source, properties, attributes and tags.
@@ -1532,10 +1552,55 @@ impl Server {
         }
         self.changed(id);
         let side = if keep == Keep::Files { "the files" } else { "Studio" };
-        Ok(format!("Resolved {resolved} in favor of {side}"))
+        let mut message = format!("Resolved {resolved} in favor of {side}");
+        if left > 0 {
+            message.push_str(&format!("; {left} only in files stay listed (resolve each to delete its files)"));
+        }
+        for copy in kept {
+            message.push_str(&format!("; the scripts Studio had are in {}", copy.display()));
+        }
+        Ok(message)
     }
 
-    /// Resolve every divergence of one bridge's Studio: the widget's Use files and Keep Studio.
+    /// Before Use files replaces scripts in a bridge's Studio, keep them as an rbxm in the target's
+    /// journal: Studio's undo does not bring back a script's Source. Answers where, None when no
+    /// script differs or the bridge cannot copy instances (before bridge 15). A copy that fails
+    /// stops Use files, so nothing is lost unkept.
+    fn keep_studio_scripts(
+        &self,
+        id: &TargetId,
+        bridge: u64,
+        sync: &Arc<HangarSync>,
+        items: &[Divergence],
+    ) -> Result<Option<PathBuf>, String> {
+        use base64::Engine as _;
+        let scripts: Vec<&Divergence> = {
+            let tree = sync.tree();
+            let script = |d: &&Divergence| d.key.split_once(':').is_some_and(|(_, id)| tree.source(id).is_some());
+            items.iter().filter(|d| d.kind == DivergenceKind::Differs).filter(script).collect()
+        };
+        let copies = self.lock().bridges.get(&bridge).and_then(|b| b.status.bridge).is_some_and(|v| v >= ROJO_BRIDGE);
+        if scripts.is_empty() || !copies {
+            return Ok(None);
+        }
+        let failed = |e: String| format!("Could not keep a copy of Studio's scripts first, so nothing changed: {e}");
+        let roots: Vec<Vec<&str>> = scripts.iter().map(|d| d.instance.split('/').collect()).collect();
+        let upload = self.run_for_upload(bridge, "capture", json!({ "roots": roots })).map_err(failed)?;
+        let data = upload.get("data").and_then(Value::as_str).unwrap_or_default();
+        if data.is_empty() {
+            return Ok(None);
+        }
+        let model = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| failed(e.to_string()))?;
+        let journal = self.lock().targets.get(id).map(|t| self.journal(id, t)).ok_or_else(|| missing(id))?;
+        let replaced = |d: &&Divergence| format!("Use files replaced {} in Studio", d.instance);
+        let lines: Vec<String> = scripts.iter().map(replaced).collect();
+        hangar_sync::keep_in_journal(&journal, "studio-scripts.rbxm", &model, &lines)
+            .map(Some)
+            .map_err(|e| failed(e.to_string()))
+    }
+
+    /// Resolve every divergence of one bridge's Studio: the widget's Use files and Keep Studio
+    /// (which leaves the files Studio lacks, as `resolve` with no keys does).
     pub(crate) fn resolve_bridge(&self, bridge: u64, keep: Keep) -> Result<String, String> {
         let (target, keys) = {
             let state = self.lock();
@@ -1546,7 +1611,7 @@ impl Server {
         if keys.is_empty() {
             return Ok("Nothing to resolve".into());
         }
-        self.resolve(&target, &keys, keep)
+        self.resolve_keys(&target, &keys, keep, true)
     }
 
     /// Take resolved divergences off a bridge's list and end its choosing. Answers whether it was
@@ -2271,6 +2336,10 @@ impl Applied {
     fn report(mut self, poll: &Poll, revision: u64, logs: &mut Vec<String>) -> Applied {
         // A bridge applies a hydrate before it polls again; a poll without `hydrated` lost it.
         self.hydrating = false;
+        if let Some(why) = &poll.rematch {
+            logs.push(format!("Studio matches the files again: {why}"));
+            self.at = None;
+        }
         if let (Some(at), Some(synced)) = (self.at, poll.synced.filter(|synced| *synced <= revision)) {
             self.at = Some(at.max(synced));
             if self.error.as_ref().is_some_and(|(failed, _)| *failed < synced) {

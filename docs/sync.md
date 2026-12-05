@@ -155,14 +155,20 @@ Bridge 5 adds:
   { "kind": "source", "id": "id", "source": "print(1)" }
   { "kind": "name", "id": "id", "name": "New" }
   { "kind": "properties", "id": "id", "model": "<base64 rbxm of the instance alone>" }
-  { "kind": "added", "parent": "id", "model": "<base64 rbxm of the new subtree>" }
+  { "kind": "added", "parent": "id", "model": "<base64 rbxm of the new subtree>", "holds": true }
   { "kind": "removed", "id": "id" }
   { "kind": "moved", "id": "id", "parent": "id", "model": "<base64 rbxm of the subtree>" }
-  { "kind": "refs", "id": "id", "names": ["PrimaryPart"] }
+  { "kind": "refs", "id": "id", "refs": [{ "name": "PrimaryPart", "target": "id" }, { "name": "Value", "unsynced": true }] }
+  { "kind": "left", "id": "id" }
   ```
 
-  `refs` (bridge 20) names reference properties Studio changed, which a copy of the instance alone
-  cannot carry; each comes back in `skipped`.
+  `refs` (bridge 20) gives reference properties Studio changed, which a copy of the instance alone
+  cannot carry: each target's id, none for nil, or `unsynced` for an instance outside sync. `holds`
+  on `added` says the instance was a container of other instances (a Ctrl+G Model or Folder), so
+  it may become a directory. `left` says a synced instance moved under a parent sync does not own;
+  its files stay and it comes back in `skipped`. A properties change without a model carries a
+  service's attributes and tags, on a stand-in Folder. One batch is in flight at a time; when a reply
+  is lost the next poll carries `"rematch": "why"` and Hangar hydrates that Studio again.
 
   The reply is `{ "revision": 8, "remap": [["old", "new"]], "adopted": [{ "change": 3, "ids":
   ["id", ...] }], "skipped": ["Workspace/Baseplate: it is declared in default.project.json; change
@@ -186,7 +192,9 @@ run_luau and a playtest an agent starts say so too.
 The bridge watches the synced trees in Edit mode: `Changed`, `AttributeChanged`, tag signals and
 `ChildAdded` on synced instances only, nothing per frame. Changes the bridge makes itself (a patch,
 a resolve) are not sent: a counter is raised while it applies and lowered in `task.defer`. Edits are
-batched for 0.3 s, then sent. Undo and redo in Studio are edits like any other.
+sent once Studio has been quiet for a moment (2 s at most after the first). Undo and redo in Studio
+are edits like any other, except undoing a step Hangar made (a sync, a resolve): the bridge asks to
+be hydrated again instead of sending it.
 
 Who owns what, and so where an edit goes:
 
@@ -196,20 +204,25 @@ Who owns what, and so where an edit goes:
   that is not a Folder (a service's `$path` folder) gets `"className"` in its `init.meta.json`, since
   Rojo, and Hangar with it, reads one without it as a Folder's.
 - `.model.json`, `.rbxm`, `.rbxmx`: the whole subtree inside. A `.model.json` is patched in place,
-  keeping keys Hangar does not read; a binary model is rewritten.
+  keeping keys Hangar does not read; a binary model is rewritten as it was, with only Studio's
+  edit changed (refs between its instances kept, no pivots added).
 - A new instance under a folder the files own: a new file. Scripts get `.luau` with the suffix their
-  class, `RunContext` and `emitLegacyScripts` call for; a Folder becomes a directory; anything else
-  a `.model.json`, or `.rbxm` when JSON cannot hold a value or the subtree has refs inside it. A
-  script file that gains a child becomes a directory with an init file.
+  class, `RunContext` and `emitLegacyScripts` call for; a Folder, or a container (such as a Ctrl+G
+  Model) holding scripts or other instances whose properties fit an `init.meta.json`, becomes a
+  directory with `"className"`; anything else a `.model.json`, or `.rbxm` when JSON cannot hold a
+  value, the subtree has refs inside it, or two children share a name. A script file that gains a
+  child becomes a directory with an init file. A new instance is written whole or not at all.
 - Removals delete what owned the instance; renames and moves rename or move its files (renaming
-  changes ids, given back in `remap`).
+  changes ids, given back in `remap`, with the same-named siblings that shift).
 - Not written, and listed with why: anything declared in the project file (names, and properties of
   nodes without `$path`), anything under `$ignoreUnknownInstances` (Studio owns it), instances made
   from non-script files (`.json`, `.csv`, ...) except a `.txt` StringValue's `Value`, and values JSON
   cannot hold in a `.meta.json`. A service's own properties are among them: Studio cannot copy a
-  service, so the reason names the `init.meta.json` to set them in. So are reference properties
-  (`PrimaryPart`, `ObjectValue.Value`): files hold them only as Rojo's `Rojo_Target_<Property>`
-  attributes, which writeback does not make.
+  service, so the reason names the `init.meta.json` to set them in (its attributes and tags are
+  written there). So are reference properties outside a binary model (`PrimaryPart`,
+  `ObjectValue.Value`): other files hold them only as Rojo's `Rojo_Target_<Property>` attributes,
+  which writeback does not make. Terrain voxels and a LocalizationTable's entries are not written
+  either; save them into a model file by hand.
 
 Values go in the implicit form where Rojo 7 reads one (`[1, 2, 3]` for a Vector3, none for a UDim,
 UDim2 or NumberRange), else fully qualified; each is read back with the same rules the loader uses,
@@ -224,7 +237,9 @@ than the Studio's `synced` touched is skipped.
 
 Before a file is overwritten or deleted, its old content is copied to
 `<data>/journal/<target>-<hash>/<UTC timestamp>/` at its path relative to the target's folder, with
-a `changes.txt` of what the batch did. The newest 200 entries per target are kept.
+a `changes.txt` of what the batch did. The newest 200 entries per target are kept, up to 1 GB
+(always the newest). A file over 1 MB that writeback itself wrote last is journaled once, not again
+on every rewrite.
 
 ### Divergence
 
@@ -241,7 +256,10 @@ or `StudioOnly`, key `<bridge>:<id or extra key>`), and holds back Studio's edit
 instances until they are resolved. `Server::resolve(target, keys, Keep::Files | Keep::Studio)`
 sends Studio the files' version (each differing instance whole, as a patch's update with its
 Source, properties, attributes and tags; missing instances; removing Studio-only ones), or sends
-Studio's version as edits and then deletes files-only instances' files. Keeping Studio is refused
+Studio's version as edits and then deletes files-only instances' files. Keeping Studio for every
+item leaves files-only items listed, so their files are deleted only when resolved by key. Keeping
+the files first saves Studio's differing scripts (bridge 15 or newer) as `studio-scripts.rbxm` in
+the journal, and changes nothing if it cannot. Keeping Studio is refused
 while two-way sync is off. A Studio that fails keeps its divergences and its choice, and no file
 changes. The list clears on the bridge's next hydrate or when it goes away.
 

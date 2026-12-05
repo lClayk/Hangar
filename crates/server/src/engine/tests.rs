@@ -444,9 +444,39 @@ fn keeping_studio_touches_the_files_only_once_studio_has_kept_its_side() {
     assert!(server.resolve(&lane, &[], Keep::Studio).unwrap_err().contains("Two-way sync is off"));
     server.set_writeback(&lane, true).unwrap();
 
-    assert!(keep_studio(Ok(json!({ "kept": "studio" }))).is_ok());
+    // Keeping Studio for all leaves what only the files have: deleting it takes picking it.
+    let kept = keep_studio(Ok(json!({ "kept": "studio" }))).unwrap();
+    assert!(kept.contains("1 only in files stay listed"), "{kept}");
+    assert!(!tried());
+    let left = server.status(&lane).unwrap().sync.diverged;
+    assert_eq!(left.iter().map(|d| d.kind).collect::<Vec<_>>(), [DivergenceKind::FilesOnly]);
+    assert_eq!(server.writeback_for(1), Some(true), "Studio stopped choosing");
+    assert!(server.resolve(&lane, &[left[0].key.clone()], Keep::Studio).is_ok());
     assert!(tried());
     assert!(server.status(&lane).unwrap().sync.diverged.is_empty());
+}
+
+#[test]
+fn use_files_keeps_the_scripts_it_replaces_in_the_journal() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    let main = main_id(&server, &lane);
+    server.report_bridge(1, writer(None, ROJO_BRIDGE), None);
+    server.report_bridge(1, diverged_hydrate(&server, &lane, ROJO_BRIDGE), None);
+    let resolving = {
+        let (server, lane) = (Arc::clone(&server), lane.clone());
+        std::thread::spawn(move || server.resolve(&lane, &[format!("1:{main}")], Keep::Files))
+    };
+    let capture = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a capture");
+    let roots = json!([["ServerScriptService", "Main"]]);
+    assert_eq!((capture.action.as_str(), &capture.args["roots"]), ("capture", &roots));
+    server.upload(1, json!({ "entries": [{ "path": ["ServerScriptService", "Main"], "count": 1 }], "data": "AAEC" }));
+    let done = Some((capture.id, Ok(json!({ "entries": 1 }))));
+    let command = server.link.poll(1, done, Duration::from_secs(5)).expect("a resolve");
+    assert_eq!(command.action, "resolve");
+    server.link.poll(1, Some((command.id, Ok(json!({ "kept": "files" })))), Duration::ZERO);
+    let message = resolving.join().unwrap().unwrap();
+    let copy = message.split("the scripts Studio had are in ").nth(1).expect("where the copy is");
+    assert_eq!(std::fs::read(copy).unwrap(), [0, 1, 2]);
 }
 
 /// A poll from a bridge 6 in `context`.

@@ -1370,27 +1370,28 @@ local showAnswer: (body: any?, lockedBy: string?) -> () = function() end
 local syncProblem: string? = nil
 
 -- Post a batch of this Studio's edits to Hangar and answer its reply: new ids for what was renamed,
--- moved and added, and what was not written. A batch too large to send goes edit by edit.
+-- moved and added, and what was not written. A batch too large to send goes edit by edit. nil when
+-- Hangar's answer is lost, after which Sync matches the files again.
 local function sendChanges(changes: { any }): any?
 	local encoded, json = pcall(HttpService.JSONEncode, HttpService, { synced = synced, changes = changes })
 	if not encoded or #json > MAX_CHANGES_BYTES then
 		if #changes == 1 then
-			warn("Hangar could not take an edit: it is too large to send")
-			return nil
+			return { remap = {}, adopted = {}, skipped = { "an edit: it is too large to send" } }
 		end
 		local merged = { remap = {}, adopted = {}, skipped = {} }
 		for index, change in changes do
 			local reply = sendChanges({ change })
-			if type(reply) == "table" then
-				for _, pair in reply.remap or {} do
-					table.insert(merged.remap, pair)
-				end
-				for _, entry in reply.adopted or {} do
-					table.insert(merged.adopted, { change = index, ids = entry.ids })
-				end
-				for _, line in reply.skipped or {} do
-					table.insert(merged.skipped, line)
-				end
+			if type(reply) ~= "table" then
+				return nil
+			end
+			for _, pair in reply.remap or {} do
+				table.insert(merged.remap, pair)
+			end
+			for _, entry in reply.adopted or {} do
+				table.insert(merged.adopted, { change = index, ids = entry.ids })
+			end
+			for _, line in reply.skipped or {} do
+				table.insert(merged.skipped, line)
 			end
 		end
 		return merged
@@ -1418,6 +1419,8 @@ local function poll(context: string, mine: number)
 	local syncing = edit or context == "server"
 	local result = nil
 	local syncError: string? = nil
+	-- Why this Studio must match the files again (see Sync.takeRematch), until a poll delivers it.
+	local rematch: string? = nil
 	local hydrated: Sync.Counts? = nil
 	local diverged: Sync.Diverged? = nil
 	-- Polls in a row Hangar did not answer.
@@ -1426,6 +1429,7 @@ local function poll(context: string, mine: number)
 		local started = os.clock()
 		if edit then
 			task.spawn(sendRemovals)
+			rematch = rematch or Sync.takeRematch()
 		end
 		local report = {
 			context = context,
@@ -1436,6 +1440,7 @@ local function poll(context: string, mine: number)
 			idle = math.floor(os.clock() - lastActivity),
 			synced = synced,
 			syncError = syncError,
+			rematch = rematch,
 			hydrated = hydrated,
 			diverged = diverged,
 			gameId = game.GameId,
@@ -1464,7 +1469,7 @@ local function poll(context: string, mine: number)
 			local decoded, value = pcall(HttpService.JSONDecode, HttpService, response.Body)
 			body = if decoded and type(value) == "table" then value else nil
 			-- Delivered; a failed poll sends them again.
-			result, syncError, hydrated, diverged = nil, nil, nil, nil
+			result, syncError, rematch, hydrated, diverged = nil, nil, nil, nil, nil
 		end
 		misses = if body then 0 else misses + 1
 		if syncing and body and body.hydrate ~= nil then

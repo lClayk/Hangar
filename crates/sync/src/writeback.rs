@@ -12,14 +12,15 @@
 //! files. Each overwritten or deleted file is copied to the journal first. Afterwards the tree is
 //! refreshed from what was written, which gives the patch for the target's other Studios.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine as _;
 use rbx_dom_weak::WeakDom;
 use rbx_dom_weak::types::{Attributes, Color3, Ref, Variant, VariantType};
-use rbx_reflection::{DataType, PropertyKind, PropertySerialization};
+use rbx_reflection::{DataType, PropertyKind, PropertySerialization, Scriptability};
 use serde_json::{Map, Value, json};
 
 use crate::diff::child_ids;
@@ -46,10 +47,13 @@ pub enum Change {
         id: Id,
         model: Option<Vec<u8>>,
     },
-    /// A new subtree under `parent`, as an rbxm with one root.
+    /// A new subtree under `parent`, as an rbxm with one root. `holds` when synced instances moved
+    /// into it (Ctrl+G) and move on their own once it has an id: it becomes a directory they can
+    /// move into.
     Added {
         parent: Id,
         model: Vec<u8>,
+        holds: bool,
     },
     Removed {
         id: Id,
@@ -61,13 +65,28 @@ pub enum Change {
         parent: Id,
         model: Vec<u8>,
     },
-    /// Reference properties Studio changed (PrimaryPart, ObjectValue.Value), by name. Studio's copy
-    /// of an instance alone loses its references, so they come apart (bridge 20); files do not get
-    /// them, and each is reported as skipped.
+    /// Reference properties Studio changed (PrimaryPart, WeldConstraint.Part0, ObjectValue.Value)
+    /// and what each points at now. Studio's copy of an instance alone loses its references, so they
+    /// come apart (bridge 20). A binary model file keeps those between its own instances; anything
+    /// else is reported as skipped.
     Refs {
         id: Id,
-        names: Vec<String>,
+        refs: Vec<(String, RefTarget)>,
     },
+    /// The instance moved where the files do not own new instances (under `$ignoreUnknownInstances`,
+    /// or under an instance that is not synced): it left sync, and its files stay.
+    Left {
+        id: Id,
+    },
+}
+
+/// What a reference property points at, as the bridge sends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefTarget {
+    Nil,
+    Synced(Id),
+    /// An instance the files do not hold.
+    Unsynced,
 }
 
 impl Change {
@@ -90,19 +109,30 @@ impl Change {
             }
         };
         let needed = |key: &str| model(key)?.ok_or_else(|| format!("a change needs \"{key}\""));
-        let names = || -> Result<Vec<String>, String> {
-            let names = value.get("names").and_then(Value::as_array).ok_or("a change needs \"names\"")?;
-            let name = |n: &Value| n.as_str().map(str::to_string).ok_or_else(|| "names must be strings".to_string());
-            names.iter().map(name).collect()
+        // `{ "name", "target": id }`, `{ "name", "unsynced": true }`, or `{ "name" }` for nil.
+        let refs = || -> Result<Vec<(String, RefTarget)>, String> {
+            let refs = value.get("refs").and_then(Value::as_array).ok_or("a change needs \"refs\"")?;
+            let one = |r: &Value| -> Result<(String, RefTarget), String> {
+                let name = r.get("name").and_then(Value::as_str).ok_or("each ref needs a \"name\"")?;
+                let target = match (r.get("target").and_then(Value::as_str), r.get("unsynced")) {
+                    (Some(id), _) => RefTarget::Synced(id.to_string()),
+                    (None, Some(Value::Bool(true))) => RefTarget::Unsynced,
+                    _ => RefTarget::Nil,
+                };
+                Ok((name.to_string(), target))
+            };
+            refs.iter().map(one).collect()
         };
+        let holds = value.get("holds").and_then(Value::as_bool).unwrap_or(false);
         Ok(match value.get("kind").and_then(Value::as_str) {
             Some("source") => Change::Source { id: text("id")?, source: text("source")? },
             Some("name") => Change::Name { id: text("id")?, name: text("name")? },
             Some("properties") => Change::Properties { id: text("id")?, model: model("model")? },
-            Some("added") => Change::Added { parent: text("parent")?, model: needed("model")? },
+            Some("added") => Change::Added { parent: text("parent")?, model: needed("model")?, holds },
             Some("removed") => Change::Removed { id: text("id")? },
             Some("moved") => Change::Moved { id: text("id")?, parent: text("parent")?, model: needed("model")? },
-            Some("refs") => Change::Refs { id: text("id")?, names: names()? },
+            Some("refs") => Change::Refs { id: text("id")?, refs: refs()? },
+            Some("left") => Change::Left { id: text("id")? },
             other => return Err(format!("unknown change kind {other:?}")),
         })
     }
@@ -115,7 +145,8 @@ impl Change {
             | Change::Properties { id, .. }
             | Change::Removed { id }
             | Change::Moved { id, .. }
-            | Change::Refs { id, .. } => id,
+            | Change::Refs { id, .. }
+            | Change::Left { id } => id,
             Change::Added { parent, .. } => parent,
         }
     }
@@ -189,7 +220,7 @@ impl Tree {
         for (index, change) in changes.iter().enumerate() {
             plan.change(index, change);
         }
-        let (ops, follows, mut skipped) = plan.finish();
+        let (ops, follows, siblings, mut skipped) = plan.finish();
         let base = self.project_file.parent().unwrap_or(Path::new("")).to_path_buf();
         let mut run = Run {
             journal: journal.map(|root| Journal::new(root, &base)),
@@ -198,23 +229,28 @@ impl Tree {
             moves: Vec::new(),
             files: Vec::new(),
             touched: Vec::new(),
+            rewritten: std::mem::take(&mut self.rewritten),
         };
         for op in ops {
             if let Err((path, error)) = run.run(op) {
                 skipped.push(Skipped { instance: shown(&run.base, &path), reason: error });
             }
         }
-        let Run { journal, files, touched, .. } = run;
+        let Run { journal, files, touched, rewritten, .. } = run;
+        self.rewritten = rewritten;
         if let Some(journal) = journal {
             journal.finish();
         }
         let patch = if touched.is_empty() { None } else { self.refresh(&touched) };
-        let (remap, adopted) = self.follow(follows);
+        let (remap, adopted) = self.follow(follows, siblings);
         WriteBack { patch, remap, adopted, files, skipped }
     }
 
-    /// Find where renamed, moved and added instances ended up in the refreshed tree.
-    fn follow(&self, follows: Vec<Follow>) -> (Vec<(Id, Id)>, Adopted) {
+    /// Find where renamed, moved and added instances ended up in the refreshed tree, and where the
+    /// siblings they left or joined did: an id counts same-named siblings before it, so renaming,
+    /// removing or moving one `Part` renumbers the `Part`s after it, and the Studio that made the
+    /// change gets their new ids too.
+    fn follow(&self, follows: Vec<Follow>, siblings: BTreeMap<Id, Siblings>) -> (Vec<(Id, Id)>, Adopted) {
         let (mut moved, added): (Vec<Follow>, Vec<Follow>) =
             follows.into_iter().partition(|f| matches!(f, Follow::Moved { .. }));
         moved.sort_by_key(|f| match f {
@@ -223,12 +259,15 @@ impl Tree {
         });
         let mut remap: HashMap<Id, Id> = HashMap::new();
         let mut pairs = Vec::new();
+        // New ids of what arrived under a parent, which no sibling there had before.
+        let mut arrived: HashSet<Id> = HashSet::new();
         let translate = |remap: &HashMap<Id, Id>, id: &Id| remap.get(id).cloned().unwrap_or_else(|| id.clone());
         for follow in moved {
             let Follow::Moved { old, old_id, parent, name, class, before, .. } = follow else { continue };
             let parent = translate(&remap, &parent);
             let Some(new_id) = self.new_child(&parent, &name, &class, &before) else { continue };
             let Some(new) = self.node(&new_id) else { continue };
+            arrived.insert(new_id.clone());
             let mut found = Vec::new();
             match_nodes(&old, &old_id, new, &new_id, &mut found);
             for (old, new) in found {
@@ -241,9 +280,41 @@ impl Tree {
             let Follow::Added { change, parent, shape, before } = follow else { continue };
             let parent = translate(&remap, &parent);
             let found = self.new_child(&parent, &shape.name, &shape.class, &before);
+            arrived.extend(found.clone());
             let mut ids = Vec::new();
             adopt(&shape, found.as_deref().and_then(|id| Some((self.node(id)?, id))), &mut ids);
             adopted.push((change, ids));
+        }
+        for (parent, Siblings { old, gone }) in siblings {
+            let now = translate(&remap, &parent);
+            let Some(new) = self.node(&now) else { continue };
+            let new_ids = child_ids(&now, &new.children);
+            // The children that stayed, in order by name and class on both sides.
+            let mut stayed: HashMap<(&str, &str), VecDeque<usize>> = HashMap::new();
+            for (i, (child, id)) in new.children.iter().zip(&new_ids).enumerate() {
+                if !arrived.contains(id) {
+                    stayed.entry((child.name.as_str(), child.class.as_str())).or_default().push_back(i);
+                }
+            }
+            for (child, id) in old.children.iter().zip(child_ids(&parent, &old.children)) {
+                if gone.contains(&id) || remap.contains_key(&id) {
+                    continue;
+                }
+                let kind = (child.name.as_str(), child.class.as_str());
+                let Some(i) = stayed.get_mut(&kind).and_then(VecDeque::pop_front) else { continue };
+                // The same id: its subtree's ids did not change either.
+                if id == new_ids[i] {
+                    continue;
+                }
+                let mut found = Vec::new();
+                match_nodes(child, &id, &new.children[i], &new_ids[i], &mut found);
+                for (old, new) in found {
+                    if !remap.contains_key(&old) {
+                        remap.insert(old.clone(), new.clone());
+                        pairs.push((old, new));
+                    }
+                }
+            }
         }
         (pairs, adopted)
     }
@@ -356,10 +427,21 @@ enum Op {
 struct ModelEdit {
     root: Id,
     props: HashMap<Id, Vec<(String, Option<Variant>)>>,
+    /// Reference properties set to another instance of the file (by its file index), or to nil.
+    refs: HashMap<Id, Vec<(String, Option<u32>)>>,
     sources: HashMap<Id, String>,
     names: HashMap<Id, String>,
     removed: HashSet<Id>,
     added: HashMap<Id, Vec<Node>>,
+    /// The first file index no instance of the file has, once one was handed out.
+    next: Option<u32>,
+}
+
+/// A parent a change takes children from or gives children to, as it was, and the ids of the
+/// children taken: the ids of the same-named siblings after one taken shift.
+struct Siblings {
+    old: Arc<Node>,
+    gone: HashSet<Id>,
 }
 
 /// What to look up in the refreshed tree.
@@ -369,6 +451,14 @@ enum Follow {
     /// The instances an Added (or Moved) change brought, under `parent`.
     Added { change: usize, parent: Id, shape: Shape, before: HashSet<Id> },
 }
+
+/// How files outside a binary model keep a reference, which writeback does not make.
+const ROJO_TARGET: &str = "which files outside a binary model keep only as a Rojo_Target_<Property> attribute \
+                           naming a Rojo_Id";
+
+/// Why a `Left` change is not written.
+const LEFT: &str = "it moved where the files do not own new instances (under $ignoreUnknownInstances, or under an \
+                    instance that is not synced), so it left sync and its files stay";
 
 const CONTENT: usize = 0;
 const ADD: usize = 1;
@@ -388,7 +478,18 @@ struct Plan<'a> {
     written: HashSet<PathBuf>,
     converted: HashMap<Id, PathBuf>,
     follows: Vec<Follow>,
+    siblings: BTreeMap<Id, Siblings>,
     skipped: Vec<Skipped>,
+}
+
+/// How far a [`Plan`] had got, to take back an addition that fails halfway: a change is written
+/// whole or not at all.
+struct Mark {
+    phases: [usize; 4],
+    claimed: HashSet<String>,
+    written: HashSet<PathBuf>,
+    converted: HashMap<Id, PathBuf>,
+    skipped: usize,
 }
 
 impl<'a> Plan<'a> {
@@ -404,8 +505,35 @@ impl<'a> Plan<'a> {
             written: HashSet::new(),
             converted: HashMap::new(),
             follows: Vec::new(),
+            siblings: BTreeMap::new(),
             skipped: Vec::new(),
         }
+    }
+
+    fn mark(&self) -> Mark {
+        Mark {
+            phases: std::array::from_fn(|i| self.phases[i].len()),
+            claimed: self.claimed.clone(),
+            written: self.written.clone(),
+            converted: self.converted.clone(),
+            skipped: self.skipped.len(),
+        }
+    }
+
+    fn back_to(&mut self, mark: Mark) {
+        for (phase, len) in self.phases.iter_mut().zip(mark.phases) {
+            phase.truncate(len);
+        }
+        (self.claimed, self.written, self.converted) = (mark.claimed, mark.written, mark.converted);
+        self.skipped.truncate(mark.skipped);
+    }
+
+    /// Note that a change takes `gone` from `parent`'s children, or gives it one (`gone` None).
+    fn shifts(&mut self, parent: &str, gone: Option<&str>) {
+        let Some(old) = self.tree.shared(parent) else { return };
+        let siblings =
+            self.siblings.entry(parent.to_string()).or_insert_with(|| Siblings { old, gone: HashSet::new() });
+        siblings.gone.extend(gone.map(str::to_string));
     }
 
     fn shown(&self, path: &Path) -> String {
@@ -430,20 +558,11 @@ impl<'a> Plan<'a> {
             Change::Source { id, source } => self.source(id, source),
             Change::Name { id, name } => self.name(id, name),
             Change::Properties { id, model } => self.properties(id, model.as_deref()),
-            Change::Added { parent, model } => self.added(index, parent, model),
+            Change::Added { parent, model, holds } => self.added(index, parent, model, *holds),
             Change::Removed { id } => self.removed(id),
             Change::Moved { id, parent, model } => self.moved(index, id, parent, model),
-            Change::Refs { id, names } => {
-                let at = self.tree.instance_path(id).unwrap_or_else(|| id.clone());
-                for name in names {
-                    let reason = format!(
-                        "{name} is a reference, which is not written to files (a Rojo_Target_{name} attribute \
-                         naming a Rojo_Id keeps one)"
-                    );
-                    self.skip(at.clone(), reason);
-                }
-                Ok(())
-            }
+            Change::Refs { id, refs } => self.refs(id, refs),
+            Change::Left { .. } => Err(LEFT.into()),
         };
         if let Err(reason) = result {
             let at = self.tree.instance_path(change.id()).unwrap_or_else(|| change.id().to_string());
@@ -525,7 +644,7 @@ impl<'a> Plan<'a> {
 
     fn properties(&mut self, id: &str, model: Option<&[u8]>) -> Result<(), String> {
         let (node, place) = self.locate(id)?;
-        // Studio sends no copy of a service: it cannot make one.
+        // A service's own properties come without a copy: Studio cannot make one.
         let Some(model) = model else {
             return Err(match &place {
                 Where::Project => self.declared(),
@@ -538,10 +657,13 @@ impl<'a> Plan<'a> {
         };
         let dom = read_model(model)?;
         let copy = dom.get_by_ref(dom.root().children()[0]).expect("read_model checks");
-        if copy.class != node.class.as_str() {
+        // A service's attributes and tags come on a stand-in Folder: Studio cannot copy a service.
+        let stand_in = value::is_service(&node.class) && copy.class == "Folder";
+        if copy.class != node.class.as_str() && !stand_in {
             return Err(format!("it is a {} in Studio but a {} in files", copy.class, node.class));
         }
-        let changes = changed(node, copy.properties.iter().map(|(k, v)| (k.as_str(), v)));
+        let props = copy.properties.iter().map(|(k, v)| (k.as_str(), v));
+        let changes = changed(node, props.filter(|(k, _)| !stand_in || matches!(*k, "Attributes" | "Tags")));
         if changes.is_empty() {
             return Ok(());
         }
@@ -560,10 +682,7 @@ impl<'a> Plan<'a> {
                 };
                 self.push(CONTENT, Op::Write { path, bytes: text.into_bytes() });
             }
-            Where::File(path) => {
-                let meta = path.with_file_name(format!("{}.meta.json", instance_name(&path)));
-                self.meta(id, meta, &node.class, false, changes)?;
-            }
+            Where::File(path) => self.meta(id, meta_for(node, &path), &node.class, false, changes)?,
             Where::Dir(dir) => {
                 // A directory without an init script reads its init.meta.json as a Folder's unless
                 // it names its class, as in Rojo, so a service's `$path` folder gets "className".
@@ -612,6 +731,9 @@ impl<'a> Plan<'a> {
                 *properties = json!({});
             }
             let properties = properties.as_object_mut().expect("just made an object");
+            for legacy in legacy_keys(class, &key) {
+                properties.remove(legacy);
+            }
             match value.as_ref().map(|v| (v, json_value(class, &key, v))) {
                 None => drop(properties.remove(&key)),
                 Some((_, Some(json))) => drop(properties.insert(key, json)),
@@ -664,9 +786,15 @@ impl<'a> Plan<'a> {
                 let file_name = file_name(&file);
                 let suffix =
                     file_name.strip_prefix(node.name.as_str()).ok_or("its file name does not start with its name")?;
+                // The new name must read back as this instance: a ModuleScript named "Main.server"
+                // would come back as a Script named "Main". (Files a custom sync rule names are
+                // left to that rule.)
+                if file_for(&node.name, suffix).is_ok() {
+                    file_for(new, suffix)?;
+                }
                 let renamed = format!("{new}{suffix}");
                 self.rename(id, &file, renamed)?;
-                let meta = file.with_file_name(format!("{}.meta.json", node.name));
+                let meta = meta_for(node, &file);
                 if meta.is_file() {
                     self.rename(id, &meta, format!("{new}.meta.json"))?;
                 }
@@ -674,7 +802,9 @@ impl<'a> Plan<'a> {
             Where::Dir(dir) => self.rename(id, &dir, new.to_string())?,
             Where::Project => return Err(self.declared()),
         }
-        self.follow_move(id, node, self.tree.parent_id(id).unwrap_or_default().to_string(), new);
+        let parent = self.tree.parent_id(id).unwrap_or_default().to_string();
+        self.shifts(&parent, Some(id));
+        self.follow_move(id, node, parent, new);
         Ok(())
     }
 
@@ -704,7 +834,7 @@ impl<'a> Plan<'a> {
         match place {
             Where::Model { file, root } if root != id => drop(self.model(&file, &root).removed.insert(id.into())),
             Where::Model { file, .. } | Where::File(file) => {
-                let meta = file.with_file_name(format!("{}.meta.json", node.name));
+                let meta = meta_for(node, &file);
                 self.push(REMOVE, Op::Delete { path: file });
                 if meta.is_file() {
                     self.push(REMOVE, Op::Delete { path: meta });
@@ -713,31 +843,83 @@ impl<'a> Plan<'a> {
             Where::Dir(dir) => self.push(REMOVE, Op::Delete { path: dir }),
             Where::Project => return Err(self.declared()),
         }
+        let tree = self.tree;
+        self.shifts(tree.parent_id(id).unwrap_or_default(), Some(id));
         Ok(())
     }
 
-    fn added(&mut self, index: usize, parent: &str, model: &[u8]) -> Result<(), String> {
+    fn added(&mut self, index: usize, parent: &str, model: &[u8], holds: bool) -> Result<(), String> {
         let dom = read_model(model)?;
         let root = dom.root().children()[0];
         let (parent_node, place) = self.locate(parent)?;
-        match place {
-            Where::Dir(dir) => self.create(&dir, &dom, root)?,
+        let mark = self.mark();
+        let made = match place {
+            Where::Dir(dir) => self.create(&dir, &dom, root, holds),
             Where::File(file) if is_lua(&file) && is_script(&parent_node.class) => {
-                let dir = self.convert(parent, parent_node, &file)?;
-                self.create(&dir, &dom, root)?;
+                self.convert(parent, parent_node, &file).and_then(|dir| self.create(&dir, &dom, root, holds))
             }
             Where::Model { file, root: model_root } => {
+                let binary = !file_name(&file).ends_with(".model.json");
                 let mut node = from_dom(&dom)?;
-                clean(&mut node);
+                clean(&mut node, binary);
+                // Refs between the new instances stay: they get file indexes no instance has yet.
+                if binary {
+                    let count = max_index(&node).map_or(0, |last| last + 1);
+                    let first = self.next_index(&file, &model_root, count);
+                    reindex(&mut node, &file, first);
+                }
                 self.model(&file, &model_root).added.entry(parent.into()).or_default().push(node);
+                Ok(())
             }
-            Where::Project => return Err(format!("its parent is declared in {}", self.shown(&self.tree.project_file))),
-            Where::File(file) => {
-                return Err(format!("its parent comes from {}, which cannot hold children", self.shown(&file)));
-            }
+            Where::Project => Err(format!("its parent is declared in {}", self.shown(&self.tree.project_file))),
+            Where::File(file) => Err(format!("its parent comes from {}, which holds no children", self.shown(&file))),
+        };
+        if let Err(error) = made {
+            self.back_to(mark);
+            return Err(error);
         }
+        self.shifts(parent, None);
         let before = self.tree.child_set(parent);
         self.follows.push(Follow::Added { change: index, parent: parent.into(), shape: shape(&dom, root), before });
+        Ok(())
+    }
+
+    /// `count` file indexes no instance of a model file has, for instances added to it.
+    fn next_index(&mut self, file: &Path, root: &str, count: u32) -> u32 {
+        let tree = self.tree;
+        let edit = self.model(file, root);
+        let first = *edit.next.get_or_insert_with(|| tree.node(root).and_then(max_index).map_or(0, |last| last + 1));
+        edit.next = Some(first + count);
+        first
+    }
+
+    /// Point reference properties of an instance at what Studio has them point at now. A binary
+    /// model file keeps those between its own instances; anything else is skipped with why.
+    fn refs(&mut self, id: &str, refs: &[(String, RefTarget)]) -> Result<(), String> {
+        let (_, place) = self.locate(id)?;
+        let at = self.tree.instance_path(id).unwrap_or_else(|| id.to_string());
+        let Where::Model { file, root } = place else {
+            for (name, _) in refs {
+                self.skip(at.clone(), format!("{name} is a reference, {ROJO_TARGET}"));
+            }
+            return Ok(());
+        };
+        let json = file_name(&file).ends_with(".model.json");
+        for (name, target) in refs {
+            let index = match target {
+                _ if json => Err(format!("{name} is a reference, {ROJO_TARGET}")),
+                RefTarget::Nil => Ok(None),
+                RefTarget::Synced(target) => match self.tree.node(target) {
+                    Some(t) if t.owner.as_ref() == Some(&file) && t.file_index.is_some() => Ok(t.file_index),
+                    _ => Err(format!("{name} points outside {}, which keeps only its own refs", self.shown(&file))),
+                },
+                RefTarget::Unsynced => Err(format!("{name} points at an instance that is not synced")),
+            };
+            match index {
+                Ok(index) => self.model(&file, &root).refs.entry(id.into()).or_default().push((name.clone(), index)),
+                Err(reason) => self.skip(at.clone(), reason),
+            }
+        }
         Ok(())
     }
 
@@ -754,7 +936,7 @@ impl<'a> Plan<'a> {
             return Err(format!("{} already exists", self.shown(&dir)));
         }
         self.push(ADD, Op::Move { from: file.to_path_buf(), dir: dir.clone(), name: format!("init{suffix}") });
-        let meta = file.with_file_name(format!("{}.meta.json", node.name));
+        let meta = meta_for(node, file);
         if meta.is_file() || self.written.contains(&meta) {
             self.push(ADD, Op::Move { from: meta, dir: dir.clone(), name: "init.meta.json".into() });
         }
@@ -765,22 +947,26 @@ impl<'a> Plan<'a> {
     fn claim(&mut self, path: &Path) -> Result<(), String> {
         let key = path.to_string_lossy().to_lowercase();
         if path.exists() || !self.claimed.insert(key) {
-            return Err(format!("{} already exists", self.shown(path)));
+            let shown = self.shown(path);
+            return Err(format!("{shown} already exists: two instances there would share it; rename one to write it"));
         }
         Ok(())
     }
 
     /// Plan the files for a new instance in `dir`: a script file (a directory with an init file
-    /// when it has children), a directory for a Folder, else a `.model.json`, or an `.rbxm` when
-    /// JSON cannot hold it.
-    fn create(&mut self, dir: &Path, dom: &WeakDom, r: Ref) -> Result<(), String> {
+    /// when it has children), a directory for a Folder, a directory with `className` in its
+    /// `init.meta.json` for anything else that holds scripts or `holds` synced instances moving
+    /// in, else a `.model.json`, or an `.rbxm` when JSON cannot hold it. Children whose names
+    /// would share a file keep their parent in one model file, as Rojo's syncback does.
+    fn create(&mut self, dir: &Path, dom: &WeakDom, r: Ref, holds: bool) -> Result<(), String> {
         let instance = dom.get_by_ref(r).expect("children exist");
         let name = instance.name.as_str();
         check_name(name)?;
         let class = instance.class.as_str();
-        let mut props = kept(class, instance.properties.iter().map(|(k, v)| (k.as_str(), v)));
+        let mut props = kept(class, instance.properties.iter().map(|(k, v)| (k.as_str(), v)), false);
         let children = instance.children().to_vec();
-        if is_script(class) {
+        let apart = !shared_names(dom, &children);
+        if is_script(class) && (children.is_empty() || apart) {
             let source = match props.remove("Source") {
                 Some(Variant::String(source)) => source,
                 Some(Variant::BinaryString(bytes)) => String::from_utf8_lossy(bytes.as_ref()).into_owned(),
@@ -800,17 +986,18 @@ impl<'a> Plan<'a> {
             };
             self.claim(folder.as_deref().unwrap_or(&file))?;
             self.push(ADD, Op::Write { path: file, bytes: source.into_bytes() });
-            self.new_meta(dom, r, meta, class, props)?;
+            self.new_meta(dom, r, meta, class, props, false)?;
             for child in children {
-                self.create(folder.as_deref().expect("children make a folder"), dom, child)?;
+                self.create(folder.as_deref().expect("children make a folder"), dom, child, false)?;
             }
-        } else if class == "Folder" {
+        } else if apart && (class == "Folder" || ((holds || holds_script(dom, r)) && fits_json(class, &props))) {
+            // A directory without an init script is a Folder unless its init.meta.json names a class.
             let folder = dir.join(name);
             self.claim(&folder)?;
             self.push(ADD, Op::MakeDir { path: folder.clone() });
-            self.new_meta(dom, r, folder.join("init.meta.json"), class, props)?;
+            self.new_meta(dom, r, folder.join("init.meta.json"), class, props, class != "Folder")?;
             for child in children {
-                self.create(&folder, dom, child)?;
+                self.create(&folder, dom, child, false)?;
             }
         } else {
             let mut inside = HashSet::new();
@@ -831,7 +1018,8 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    /// A meta file for a new script or folder, when it has properties or attributes to hold.
+    /// A meta file for a new script or directory, when it has properties or attributes to hold, or
+    /// `names_class` (a directory of another class than Folder).
     fn new_meta(
         &mut self,
         dom: &WeakDom,
@@ -839,9 +1027,13 @@ impl<'a> Plan<'a> {
         path: PathBuf,
         class: &str,
         mut props: BTreeMap<String, Variant>,
+        names_class: bool,
     ) -> Result<(), String> {
         let at = dom.get_by_ref(r).map_or_else(String::new, |i| i.name.clone());
         let mut map = Map::new();
+        if names_class {
+            map.insert("className".into(), json!(class));
+        }
         if let Some(Variant::Attributes(attributes)) = props.remove("Attributes") {
             let attributes = self.attributes_json(&at, &attributes);
             if !attributes.is_empty() {
@@ -877,34 +1069,60 @@ impl<'a> Plan<'a> {
             Where::Model { file, root } if root == id => Some(file.clone()),
             _ => None,
         };
+        let tree = self.tree;
+        let old_parent = tree.parent_id(id).unwrap_or_default();
         if let (Some(path), Where::Dir(dir)) = (whole, &to) {
             let name = file_name(&path);
             if dir.join(&name).exists() {
                 return Err(format!("{} already exists", self.shown(&dir.join(&name))));
             }
-            let meta = path.with_file_name(format!("{}.meta.json", node.name));
+            let meta = meta_for(node, &path);
             let has_meta = matches!(from, Where::File(_)) && meta.is_file();
             self.push(MOVE, Op::Move { from: path, dir: dir.clone(), name });
             if has_meta {
                 self.push(MOVE, Op::Move { from: meta, dir: dir.clone(), name: format!("{}.meta.json", node.name) });
             }
+            self.shifts(old_parent, Some(id));
+            self.shifts(parent, None);
             self.follow_move(id, node, parent.into(), &node.name.clone());
             return Ok(());
         }
-        // Its files cannot simply move: write it new where it went.
-        self.removed(id)?;
-        self.added(index, parent, model)
+        // Within one model file it moves as it is, so it keeps its refs, and refs to it stay.
+        if let (Where::Model { file, root }, Where::Model { file: into, .. }) = (&from, &to)
+            && file == into
+            && root != id
+            && let Some(shared) = self.tree.shared(id)
+        {
+            let edit = self.model(file, root);
+            edit.removed.insert(id.into());
+            edit.added.entry(parent.into()).or_default().push(Node::clone(&shared));
+            self.shifts(old_parent, Some(id));
+            self.shifts(parent, None);
+            self.follow_move(id, node, parent.into(), &node.name.clone());
+            return Ok(());
+        }
+        if matches!(from, Where::Project) {
+            return Err(self.declared());
+        }
+        // Its files cannot simply move: write it new where it went, then remove it where it was,
+        // so it is not removed when it cannot be written.
+        self.added(index, parent, model, false)?;
+        self.removed(id)
     }
 
     /// Every operation in order, with model files rewritten last.
-    fn finish(mut self) -> (Vec<Op>, Vec<Follow>, Vec<Skipped>) {
+    fn finish(mut self) -> (Vec<Op>, Vec<Follow>, BTreeMap<Id, Siblings>, Vec<Skipped>) {
         let mut models = Vec::new();
         for (file, edit) in std::mem::take(&mut self.models) {
             if self.deleted.contains(&file) {
                 continue;
             }
             let Some(original) = self.tree.node(&edit.root) else { continue };
-            let mut root = original.clone();
+            let mut own = original.clone();
+            if original.declared {
+                own_content(&mut own, &file);
+            }
+            let mut root = own.clone();
             apply(&mut root, &edit.root, &edit);
             let name = file_name(&file);
             let bytes = if name.ends_with(".model.json") {
@@ -912,8 +1130,8 @@ impl<'a> Plan<'a> {
                 let mut lost = Vec::new();
                 let read = std::fs::read(&file).ok().and_then(|b| String::from_utf8(b).ok());
                 let json = match read.and_then(|text| parse_json(&text).ok()) {
-                    Some(mut json) if same_shape(&json, original) => {
-                        patch_json(&mut json, original, &edit.root, &edit, &mut lost);
+                    Some(mut json) if same_shape(&json, &own) => {
+                        patch_json(&mut json, &own, &edit.root, &edit, &mut lost);
                         json
                     }
                     _ => node_json(&root, true, &mut lost),
@@ -922,10 +1140,9 @@ impl<'a> Plan<'a> {
                     self.skip(instance, format!("{key} cannot be written to {name}"));
                 }
                 Ok(pretty(&json))
-            } else if name.ends_with(".rbxmx") {
-                dom::model_xml(&root)
             } else {
-                dom::model(&root, None, true)
+                // Written as the file holds it, with nothing Hangar adds for Studio (ids, pivots).
+                dom::model_file(&root, name.ends_with(".rbxmx"))
             };
             match bytes {
                 Ok(bytes) => models.push(Op::Write { path: file, bytes }),
@@ -939,7 +1156,25 @@ impl<'a> Plan<'a> {
             .chain(self.renames.drain(..).map(|(_, op)| op))
             .chain(models)
             .collect();
-        (ops, self.follows, self.skipped)
+        (ops, self.follows, self.siblings, self.skipped)
+    }
+}
+
+/// A model file's own content for a root a project declares (`"Map": { "$path": "map.rbxm", ... }`):
+/// without the children the project adds, and with the file's own values for the keys its
+/// `$properties` and `$attributes` set, so a rewrite never bakes the project's in.
+fn own_content(root: &mut Node, file: &Path) {
+    root.children.retain(|child| !child.declared);
+    let read = |bytes: Vec<u8>| match file_name(file).ends_with(".rbxmx") {
+        true => rbx_xml::from_reader_default(bytes.as_slice()).map_err(|e| e.to_string()),
+        false => dom::read_binary(&bytes),
+    };
+    let own = std::fs::read(file).ok().and_then(|bytes| read(bytes).ok()).and_then(|dom| from_dom(&dom).ok());
+    for key in std::mem::take(&mut root.project_props) {
+        match own.as_ref().and_then(|own| own.props.get(&key)) {
+            Some(value) => drop(root.props.insert(key, value.clone())),
+            None => drop(root.props.remove(&key)),
+        }
     }
 }
 
@@ -949,6 +1184,14 @@ fn apply(node: &mut Node, id: &str, edit: &ModelEdit) {
         match value {
             Some(value) => drop(node.props.insert(key.clone(), value.clone())),
             None => drop(node.props.remove(key)),
+        }
+    }
+    for (key, index) in edit.refs.get(id).into_iter().flatten() {
+        // A nil ref read from the file is kept as a property.
+        node.props.remove(key);
+        match index {
+            Some(index) => drop(node.refs.insert(key.clone(), *index)),
+            None => drop(node.refs.remove(key)),
         }
     }
     if let Some(source) = edit.sources.get(id) {
@@ -1011,6 +1254,9 @@ fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &
         let properties_key = key(map, "properties", "Properties");
         let properties = map.entry(properties_key).or_insert_with(|| json!({}));
         let Some(properties) = properties.as_object_mut() else { continue };
+        for legacy in legacy_keys(&node.class, &property) {
+            properties.remove(legacy);
+        }
         match value.map(|v| json_value(&node.class, &property, &v)) {
             None => drop(properties.remove(&property)),
             Some(Some(json)) => drop(properties.insert(property, json)),
@@ -1049,6 +1295,18 @@ struct Run<'a> {
     moves: Vec<(PathBuf, PathBuf)>,
     files: Vec<FileChange>,
     touched: Vec<PathBuf>,
+    /// See `Tree::rewritten`.
+    rewritten: HashMap<PathBuf, u64>,
+}
+
+/// Files this size or larger that writeback itself wrote last are not journaled again when it
+/// rewrites them (see `Tree::rewritten`).
+const BIG: usize = 1024 * 1024;
+
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// `bytes` for the text file at `path`, with the line endings its `old` content had: Studio and
@@ -1110,8 +1368,13 @@ impl Run<'_> {
                 };
                 let action = match old {
                     Ok(old) if old == bytes => return Ok(()),
-                    Ok(_) => {
-                        self.save(&path)?;
+                    Ok(old) => {
+                        // A big model file Studio edits rewrite again and again is journaled as
+                        // it was before writeback first wrote it, not once per rewrite.
+                        let own = old.len() >= BIG && self.rewritten.get(&path) == Some(&content_hash(&old));
+                        if !own {
+                            self.save(&path)?;
+                        }
                         FileAction::Wrote
                     }
                     Err(_) => FileAction::Created,
@@ -1120,7 +1383,12 @@ impl Run<'_> {
                     std::fs::create_dir_all(parent).map_err(failed(&path))?;
                 }
                 (self.before)(&path);
+                let hash = (bytes.len() >= BIG).then(|| content_hash(&bytes));
                 std::fs::write(&path, bytes).map_err(failed(&path))?;
+                match hash {
+                    Some(hash) => drop(self.rewritten.insert(path.clone(), hash)),
+                    None => drop(self.rewritten.remove(&path)),
+                }
                 let verb = if action == FileAction::Wrote { "wrote" } else { "created" };
                 self.note(format!("{verb} {}", shown(&self.base, &path)));
                 self.done(path, action);
@@ -1195,16 +1463,49 @@ fn descriptor(class: &str, property: &str) -> Option<&'static rbx_reflection::Pr
     None
 }
 
-/// Whether files hold the property: known to the reflection database, saved, and not unique to the
-/// instance.
-fn written(class: &str, property: &str) -> bool {
+/// Whether files hold the property: saved, and not unique to the instance. One the reflection
+/// database does not know (newer than Hangar's) counts only with `unknown`: a binary model writes
+/// it as it is.
+fn written(class: &str, property: &str, unknown: bool) -> bool {
     if IGNORED.contains(&property) || property == "Name" {
         return false;
     }
-    matches!(
-        descriptor(class, property).map(|d| &d.kind),
-        Some(PropertyKind::Canonical { serialization }) if !matches!(serialization, PropertySerialization::DoesNotSerialize)
-    )
+    match descriptor(class, property).map(|d| &d.kind) {
+        Some(PropertyKind::Canonical { serialization }) => {
+            !matches!(serialization, PropertySerialization::DoesNotSerialize)
+        }
+        Some(_) => false,
+        None => unknown,
+    }
+}
+
+/// Whether Studio's copy of an instance carries the property as the instance has it. One Luau can
+/// neither read nor write may be at its default in the copy only because the bridge made a new
+/// instance to copy onto (see Sync.luau's `propertyModel`), so that copy never says it went back
+/// to its default.
+fn carried(class: &str, property: &str) -> bool {
+    matches!(property, "Attributes" | "Tags" | "WorldPivotData" | "Scale")
+        || descriptor(class, property)
+            .is_some_and(|d| matches!(d.scriptability, Scriptability::ReadWrite | Scriptability::Read))
+}
+
+/// The keys a property had before the reflection database migrated it (`BrickColor` for `Color`),
+/// which a file must not keep beside it.
+fn legacy_keys(class: &str, property: &str) -> Vec<&'static str> {
+    let db = value::database();
+    let mut out = Vec::new();
+    let mut current = db.classes.get(class);
+    while let Some(descriptor) = current {
+        for (name, found) in &descriptor.properties {
+            if let PropertyKind::Canonical { serialization: PropertySerialization::Migrate(migration) } = &found.kind
+                && migration.new_property_names().contains(&property)
+            {
+                out.push(*name);
+            }
+        }
+        current = descriptor.superclass.and_then(|s| db.classes.get(s));
+    }
+    out
 }
 
 pub(crate) fn default(class: &str, property: &str) -> Option<&'static Variant> {
@@ -1274,12 +1575,12 @@ fn same(a: &Variant, b: &Variant) -> bool {
 
 /// The properties Studio's copy of an instance changed against its files: (name, value), None
 /// when it went back to the class default. Source, refs and properties files do not hold are left
-/// out.
+/// out. One newer than the reflection database counts where the files hold it.
 fn changed<'v>(node: &Node, copy: impl Iterator<Item = (&'v str, &'v Variant)>) -> Vec<(String, Option<Variant>)> {
     let class = node.class.as_str();
     let mut out = Vec::new();
     for (key, studio) in copy {
-        if key == "Source" || matches!(studio, Variant::Ref(_)) || !written(class, key) {
+        if key == "Source" || matches!(studio, Variant::Ref(_)) || !written(class, key, true) {
             continue;
         }
         let studio = match studio {
@@ -1299,6 +1600,9 @@ fn changed<'v>(node: &Node, copy: impl Iterator<Item = (&'v str, &'v Variant)>) 
         }
         // RunContext may come from a script's file name, so it is written even when default.
         let back = fallback.is_some_and(|d| same(&studio, d)) && key != "RunContext";
+        if back && !carried(class, key) {
+            continue;
+        }
         out.push((key.to_string(), (!back).then_some(studio)));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1306,11 +1610,16 @@ fn changed<'v>(node: &Node, copy: impl Iterator<Item = (&'v str, &'v Variant)>) 
 }
 
 /// The properties files hold for a Studio instance: those written that differ from the class
-/// default, attributes without markers. Refs are left out.
-fn kept<'v>(class: &str, props: impl Iterator<Item = (&'v str, &'v Variant)>) -> BTreeMap<String, Variant> {
+/// default, attributes without markers. Refs are left out. `binary` keeps the ones newer than the
+/// reflection database too.
+fn kept<'v>(
+    class: &str,
+    props: impl Iterator<Item = (&'v str, &'v Variant)>,
+    binary: bool,
+) -> BTreeMap<String, Variant> {
     let mut out = BTreeMap::new();
     for (key, value) in props {
-        if matches!(value, Variant::Ref(_)) || !written(class, key) {
+        if matches!(value, Variant::Ref(_)) || !written(class, key, binary) {
             continue;
         }
         let value = match value {
@@ -1338,15 +1647,31 @@ fn kept<'v>(class: &str, props: impl Iterator<Item = (&'v str, &'v Variant)>) ->
     out
 }
 
-/// A node from a Studio model, its properties trimmed to what files hold. Its refs pointed into
-/// Studio's model and are dropped.
-fn clean(node: &mut Node) {
+/// A node from a Studio model, its properties trimmed to what a model file holds (`binary`, see
+/// [`kept`]). Its refs, between its own instances, stay for [`reindex`].
+fn clean(node: &mut Node, binary: bool) {
     let props = std::mem::take(&mut node.props);
-    node.props = kept(&node.class, props.iter().map(|(k, v)| (k.as_str(), v)));
-    node.refs.clear();
-    node.file_index = None;
+    node.props = kept(&node.class, props.iter().map(|(k, v)| (k.as_str(), v)), binary);
     for child in &mut node.children {
-        clean(Arc::make_mut(child));
+        clean(Arc::make_mut(child), binary);
+    }
+}
+
+/// The highest file index in a model file's subtree.
+fn max_index(node: &Node) -> Option<u32> {
+    node.children.iter().map(|child| max_index(child)).fold(node.file_index, Option::max)
+}
+
+/// Give instances from a Studio model the file indexes of a model file, from `first` on, so the
+/// refs between them hold there.
+fn reindex(node: &mut Node, file: &Path, first: u32) {
+    node.owner = Some(file.to_path_buf());
+    node.file_index = node.file_index.map(|index| index + first);
+    for index in node.refs.values_mut() {
+        *index += first;
+    }
+    for child in &mut node.children {
+        reindex(Arc::make_mut(child), file, first);
     }
 }
 
@@ -1420,7 +1745,7 @@ pub(crate) fn json_value(class: &str, property: &str, value: &Variant) -> Option
             V::Vector2(v) => numbers(&[v.x, v.y]),
             V::Vector3(v) => numbers(&[v.x, v.y, v.z]),
             V::Color3(c) => numbers(&[c.r, c.g, c.b]),
-            V::CFrame(c) => {
+            V::CFrame(c) | V::OptionalCFrame(Some(c)) => {
                 let (p, o) = (c.position, c.orientation);
                 numbers(&[p.x, p.y, p.z, o.x.x, o.x.y, o.x.z, o.y.x, o.y.y, o.y.z, o.z.x, o.z.y, o.z.z])
             }
@@ -1482,6 +1807,8 @@ fn node_json(node: &Node, root: bool, lost: &mut Vec<(String, String)>) -> Value
             None => lost.push((node.name.clone(), key.clone())),
         }
     }
+    // Refs between instances of a Studio model; JSON holds them only as Rojo_Target attributes.
+    lost.extend(node.refs.keys().map(|key| (node.name.clone(), key.clone())));
     if !properties.is_empty() {
         out.insert("properties".into(), Value::Object(properties));
     }
@@ -1511,7 +1838,7 @@ fn dom_json(dom: &WeakDom, r: Ref, root: bool, inside: &HashSet<Ref>) -> Option<
         return None;
     }
     let class = instance.class.as_str();
-    let mut props = kept(class, instance.properties.iter().map(|(k, v)| (k.as_str(), v)));
+    let mut props = kept(class, instance.properties.iter().map(|(k, v)| (k.as_str(), v)), false);
     let mut out = Map::new();
     if !root {
         out.insert("name".into(), json!(instance.name));
@@ -1610,6 +1937,33 @@ fn is_model_file(name: &str) -> bool {
     name.ends_with(".model.json") || name.ends_with(".rbxm") || name.ends_with(".rbxmx")
 }
 
+/// The meta file beside `file` for its instance, named as the loader looks for it: after the
+/// instance (`Main.meta.json` for `Main.server.luau`, whatever sync rule named it).
+fn meta_for(node: &Node, file: &Path) -> PathBuf {
+    // A project node's name is its key in the project file, not the file's.
+    let name = if node.declared { instance_name(file) } else { node.name.clone() };
+    file.with_file_name(format!("{name}.meta.json"))
+}
+
+/// Whether two of `children` would need the same file (names alike but for case).
+fn shared_names(dom: &WeakDom, children: &[Ref]) -> bool {
+    let mut seen = HashSet::new();
+    children.iter().filter_map(|c| dom.get_by_ref(*c)).any(|child| !seen.insert(child.name.to_lowercase()))
+}
+
+/// Whether a script is among an instance's descendants.
+fn holds_script(dom: &WeakDom, r: Ref) -> bool {
+    dom.descendants_of(r).skip(1).any(|instance| is_script(instance.class.as_str()))
+}
+
+/// Whether a meta file can hold all of a new instance's properties and attributes.
+fn fits_json(class: &str, props: &BTreeMap<String, Variant>) -> bool {
+    props.iter().all(|(key, value)| match value {
+        Variant::Attributes(a) => clean_attributes(a).values().all(|v| attribute_json(v).is_some()),
+        value => json_value(class, key, value).is_some(),
+    })
+}
+
 /// A Studio model with exactly one top-level instance.
 fn read_model(bytes: &[u8]) -> Result<WeakDom, String> {
     let dom = crate::dom::read_binary(bytes).map_err(|e| format!("Studio's model could not be read: {e}"))?;
@@ -1639,10 +1993,7 @@ fn check_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// `name` + `suffix` as a file name, if Rojo's rules read it back as `name` with that suffix
-/// (a ModuleScript named "Door.server" would come back as a Script named "Door").
-/// The name Rojo gives the instance a file makes, which names its meta file: `Main` for
-/// `Main.server.luau`.
+/// The name Rojo's built-in rules give the instance a file makes: `Main` for `Main.server.luau`.
 fn instance_name(file: &Path) -> String {
     let name = file_name(file);
     DEFAULT_RULES
@@ -1652,6 +2003,8 @@ fn instance_name(file: &Path) -> String {
         .map_or_else(|| file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), str::to_string)
 }
 
+/// `name` + `suffix` as a file name, if Rojo's rules read it back as `name` with that suffix
+/// (a ModuleScript named "Door.server" would come back as a Script named "Door").
 fn file_for(name: &str, suffix: &str) -> Result<String, String> {
     let file = format!("{name}{suffix}");
     let rule = DEFAULT_RULES.iter().find(|(pattern, ..)| file.ends_with(&pattern[1..]));

@@ -88,7 +88,7 @@ pub fn import(folder: &Path, name: &str, roots: &[ImportRoot]) -> Result<Importe
         let children: Vec<Ref> = dom.root().children().to_vec();
         for child in children {
             match dom::write(dom, &[child]) {
-                Ok(model) => changes.push(Change::Added { parent: parent.clone(), model }),
+                Ok(model) => changes.push(Change::Added { parent: parent.clone(), model, holds: false }),
                 Err(error) => {
                     let name = dom.get_by_ref(child).map_or_else(String::new, |i| i.name.clone());
                     skipped.push(Skipped { instance: format!("{}/{name}", root.path.join("/")), reason: error });

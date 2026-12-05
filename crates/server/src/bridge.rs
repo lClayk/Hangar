@@ -76,6 +76,10 @@ pub struct Poll {
     /// Why the last sync or hydrate it was handed failed; that sync was undone.
     #[serde(default)]
     pub sync_error: Option<String>,
+    /// Why its map can no longer be trusted, so it must match the tree again: Hangar's answer to
+    /// its edits was lost, or an undo took back a Hangar sync step (bridge 20).
+    #[serde(default)]
+    pub rematch: Option<String>,
     /// How the last hydrate matched.
     #[serde(default)]
     pub hydrated: Option<Hydrated>,

@@ -158,12 +158,16 @@ pub(crate) fn model(node: &Node, id: Option<&str>, children: bool) -> Result<Vec
     write(&builder.resolve_refs(), &[referent])
 }
 
-/// An rbxmx (XML model) of `node`'s whole subtree, for rewriting an `.rbxmx` file.
-pub(crate) fn model_xml(node: &Node) -> Result<Vec<u8>, String> {
+/// A model file of `node`'s whole subtree as the file holds it, for rewriting an `.rbxm`, or an
+/// `.rbxmx` with `xml`: no ids, and no saved pivots stamped for Studio.
+pub(crate) fn model_file(node: &Node, xml: bool) -> Result<Vec<u8>, String> {
     let mut builder = DomBuilder::new(InstanceBuilder::new("DataModel"));
     let root = builder.dom.root_ref();
     let referent = builder.insert(root, node, None, true);
     let dom = builder.resolve_refs();
+    if !xml {
+        return write(&dom, &[referent]);
+    }
     let mut out = Vec::new();
     rbx_xml::to_writer_default(&mut out, &dom, &[referent]).map_err(|e| format!("could not write the model: {e}"))?;
     Ok(out)
