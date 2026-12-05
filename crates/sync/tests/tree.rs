@@ -512,6 +512,7 @@ fn model_file_references_reach_new_and_replaced_instances() {
     // The Chassis's model is sent, so what points at it is set again, in case Studio replaced it.
     std::fs::write(&model, car(true, true)).unwrap();
     let patch = tree.refresh(std::slice::from_ref(&model)).unwrap();
+    let at = |path: &str| id(&tree, path);
     let set = refs(&patch);
     for (referrer, property) in [("Workspace/Car", "PrimaryPart"), ("Workspace/Car/Chassis/Joint", "Part0")] {
         assert!(set.contains(&(at(referrer), property.into(), chassis.clone())), "{referrer}: {set:?}");
