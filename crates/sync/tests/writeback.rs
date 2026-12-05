@@ -490,11 +490,8 @@ fn a_new_instance_is_written_whole_or_not_at_all() {
         .with_child(InstanceBuilder::new("ModuleScript").with_name("Bad:Name"));
     // A copy (Ctrl+D) named as its original.
     let copy = InstanceBuilder::new("ModuleScript").with_name("Util");
-    let changes = vec![
-        added(shared.clone(), model(trees)),
-        added(shared.clone(), model(half)),
-        added(shared, model(copy)),
-    ];
+    let changes =
+        vec![added(shared.clone(), model(trees)), added(shared.clone(), model(half)), added(shared, model(copy))];
     let done = write_back(dir.path(), &mut tree, |_| changes);
     // Children that would share a file keep their folder in one model file, as Rojo's syncback does.
     let trees = json(dir.path(), "src/shared/Trees.model.json");
