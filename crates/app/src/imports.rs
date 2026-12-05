@@ -562,6 +562,16 @@ pub enum RmDest {
     New { universe: u64 },
 }
 
+impl RmDest {
+    /// The experience of the new game it goes to, if it goes to one.
+    fn new_game(self) -> Option<u64> {
+        match self {
+            RmDest::New { universe } => Some(universe),
+            RmDest::Game { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RmSkip {
     /// A place of this game already syncs this folder.
@@ -680,16 +690,15 @@ impl Hangar {
             return Err((Field::Form, "Tick a project to import."));
         }
         // A new game per experience no game has, with its places.
-        let mut new_games: Vec<(u64, Vec<(String, u64, PathBuf)>)> = Vec::new();
-        for (offer, dest) in &picked {
-            let (RmDest::New { universe }, Some((place, _))) = (dest, offer.linked) else { continue };
-            let place = (offer.name.clone(), place, offer.folder.clone());
-            match new_games.iter_mut().find(|(u, _)| u == universe) {
-                Some((_, places)) => places.push(place),
-                None => new_games.push((*universe, vec![place])),
-            }
-        }
-        for (universe, places) in new_games {
+        let mut universes: Vec<u64> = picked.iter().filter_map(|(_, dest)| dest.new_game()).collect();
+        universes.sort_unstable();
+        universes.dedup();
+        for universe in universes {
+            let places: Vec<_> = picked
+                .iter()
+                .filter(|(_, dest)| dest.new_game() == Some(universe))
+                .filter_map(|(offer, _)| Some((offer.name.clone(), offer.linked?.0, offer.folder.clone())))
+                .collect();
             let name = rm_game_name(&self.account, universe, &places[0].0);
             self.run(self.settings.new_places.add_game(name, universe, places));
         }
