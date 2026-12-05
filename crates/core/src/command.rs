@@ -505,7 +505,7 @@ mod tests {
         assert_eq!((&harbor.mode, harbor.two_way), (&SyncMode::Rojo, false));
 
         NewPlaces::default()
-            .add(workspace, "Market".into(), ids, "C:/MyGame/Market".into(), None)
+            .add(workspace, "Market".into(), ids, "C:/MyGame/Market".into(), None, None)
             .apply(&mut account, now);
         let market = account.workspaces[0].places.last().unwrap();
         assert!(market.two_way && !market.protected && market.mode == SyncMode::Hangar, "files reach a new live place");
