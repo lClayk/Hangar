@@ -1243,6 +1243,8 @@ impl Server {
             // and asks again. The barrier waits for the poll that says how it went (`hydrating`).
             (b.sync.at, b.sync.sent, b.sync.hydrating) = (Some(revision), None, true);
             answer.insert("hydrate".into(), tree.get("children").cloned().unwrap_or_else(|| json!([])));
+            // What the nodes' states cover, which bridges from 20 compare.
+            answer.insert("hydrateKeys".into(), tree.get("keySets").cloned().unwrap_or_else(|| json!([])));
         } else {
             answer.insert("owned".into(), tree);
         }
@@ -1501,9 +1503,9 @@ impl Server {
                 Keep::Files => {
                     let args = {
                         let tree = sync.tree();
-                        let updated: Vec<Value> = of(DivergenceKind::Differs)
-                            .filter_map(|id| Some(json!({ "id": id, "source": tree.source(&id)? })))
-                            .collect();
+                        // The files' whole version: source, properties, attributes and tags.
+                        let updated: Vec<Value> =
+                            of(DivergenceKind::Differs).filter_map(|id| tree.file_update(&id)).collect();
                         let added: Vec<Value> =
                             of(DivergenceKind::FilesOnly).filter_map(|id| Some(tree.subtree(&id)?.to_json())).collect();
                         let discard: Vec<String> = of(DivergenceKind::StudioOnly).collect();

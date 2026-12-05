@@ -63,10 +63,12 @@ addition. Studio maps ids to instances:
 - Instances in an `added` model carry `HangarId` the same way.
 - A Studio that did not open Hangar's build gets a `hydrate` message on its first poll: the synced
   services as `{ id, name, className, children }`, scripts with `hash` (djb2 of their Source, mod
-  2^32). That is a published place, a reloaded plugin (a new bridge id from a Studio Hangar knows),
+  2^32), and `state` with `keys` where the files set properties, attributes or tags (see Divergence;
+  `hydrateKeys` beside it lists what each `keys` covers). That is a published place, a reloaded plugin (a new bridge id from a Studio Hangar knows),
   a Studio that outlived a restart of Hangar, a Studio of a target whose sync restarted, one too
   far behind for the patches Hangar keeps (256, holding 64 MB of models and sources at most), and
-  one whose patch failed. The bridge matches children by name and class in order, reports the counts
+  one whose patch failed. The bridge matches children by name and class in order (bridge 20: siblings
+  alike by `state` first, so reordered duplicates pair right), reports the counts
   (`hydrated`), and changes nothing in the place: matched instances keep their Studio content until
   their file changes, and missing ones are not added. A hydrate resets the bridge's `synced`. Bridge 5
   also reports where they differ (`diverged`, see Divergence).
@@ -188,11 +190,17 @@ a `changes.txt` of what the batch did. The newest 200 entries per target are kep
 ### Divergence
 
 After a hydrate, a bridge 5 reports scripts whose Source hash differs from their file's, Hangar's
-instances Studio lacks, and Studio-only instances where the files own the children. The server lists
+instances Studio lacks, and Studio-only instances where the files own the children. A bridge 20 also
+reports, as `differs`, instances whose `state` differs: the sum (mod 2^32) of the djb2 of an entry
+per property the files set (`p<name>=<value>`), per attribute but markers (`a<name>=<value>`) and per
+tag (`t<tag>`), values written alike on both sides (`dom::canonical`, Sync.luau's `canonical`).
+Properties of model files (.rbxm, .rbxmx), properties Luau cannot read and types neither side writes
+are left out, and a service's attributes and tags count only where the files set them. The server lists
 them in `Status::diverged` (`Divergence { key, kind, instance, file }`, kind `Differs`, `FilesOnly`
 or `StudioOnly`, key `<bridge>:<id or extra key>`), and holds back Studio's edits to those
 instances until they are resolved. `Server::resolve(target, keys, Keep::Files | Keep::Studio)`
-sends Studio the files' version (Source, missing instances, removing Studio-only ones), or sends
+sends Studio the files' version (each differing instance whole, as a patch's update with its
+Source, properties, attributes and tags; missing instances; removing Studio-only ones), or sends
 Studio's version as edits and then deletes files-only instances' files. Keeping Studio is refused
 while two-way sync is off. A Studio that fails keeps its divergences and its choice, and no file
 changes. The list clears on the bridge's next hydrate or when it goes away.
@@ -349,6 +357,8 @@ first required them.
 - `inspect` without `properties` leaves out properties equal to a new instance's of the class
   (`defaults` counts them); a class Studio cannot create shows them all. `tree` shows siblings with
   the same name and class once with their `count`, not opened: a path names only the first anyway.
+- Bridge 20: `Door[2]` names the second child named Door, in Studio's order, and a change (or a
+  read with `strict`, as `script` edits do) refuses a name siblings share without one.
 
 `Server::studio` needs bridge 9 for `batch`, `children`, `unset`, and `paths` on set and move, since a
 bridge 8 would ignore them and answer as if it had made the whole change.

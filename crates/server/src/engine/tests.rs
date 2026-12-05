@@ -265,7 +265,7 @@ fn studio_edits_are_written_and_reach_the_other_studios_without_echoing_back() {
     assert!(first.contains_key("owned") && !first.contains_key("sync"), "{first:?}");
     assert!(server.sync_answer(1).is_empty(), "owned goes once");
     let other = server.sync_answer(2);
-    assert!(other.contains_key("hydrate") && !other.contains_key("owned"));
+    assert!(other.contains_key("hydrate") && other.contains_key("hydrateKeys") && !other.contains_key("owned"));
     assert_eq!(server.writeback_for(1), Some(true));
     assert_eq!(server.writeback_for(2), Some(false), "no edits are sent back while a Studio hydrates");
 
@@ -362,6 +362,18 @@ fn a_divergence_is_listed_and_holds_back_studio_edits_there() {
     assert!(reply["skipped"][0].as_str().unwrap().contains("resolve it first"), "{reply}");
     assert_eq!(std::fs::read_to_string(dir.path().join("game/src/main.server.luau")).unwrap(), "print(1)");
     assert!(server.resolve(&lane, &["1:nope".into()], Keep::Files).is_err());
+
+    // Use files hands Studio the files' whole version of what differs: its source and the rest
+    // (properties, attributes and tags, in a model).
+    let resolving = {
+        let (server, lane) = (Arc::clone(&server), lane.clone());
+        std::thread::spawn(move || server.resolve(&lane, &[format!("1:{main}")], Keep::Files))
+    };
+    let command = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a resolve");
+    let updated = &command.args["updated"][0];
+    assert!(updated["source"] == "print(1)" && updated["model"].is_string(), "{updated}");
+    server.link.poll(1, Some((command.id, Ok(json!({ "kept": "files" })))), Duration::ZERO);
+    assert!(resolving.join().unwrap().is_ok());
 }
 
 #[test]

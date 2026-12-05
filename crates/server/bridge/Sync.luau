@@ -8,7 +8,8 @@
 -- - Sync.collect, once on activation: a place file Hangar built stamps each synced instance with
 --   the HangarId attribute; record and remove them all, so they are never saved or published.
 -- - Sync.hydrate: a Studio that did not open Hangar's build matches Hangar's tree by name and class,
---   and finds where it and the files disagree.
+--   and finds where it and the files disagree: script sources, and the properties, attributes and
+--   tags the files set (bridge 20).
 -- - Sync.apply: a patch (removed, added, updated) in one undo step.
 -- Patches and trees come from Hangar's poll answer and are validated as untrusted input.
 --
@@ -54,6 +55,9 @@ local idOf: { [Instance]: string } = {}
 local owned: { [string]: boolean }? = nil
 -- Studio-only instances the last hydrate found where files own the children, by key, until resolved.
 local extras: { [string]: Instance } = {}
+-- Ids whose properties, attributes or tags the last hydrate found apart from the files', until
+-- resolved: Keep Studio sends them back.
+local statesDiffer: { [string]: boolean } = {}
 
 -- Above zero while Hangar changes the place, and through the deferred events that causes.
 local applying = 0
@@ -728,38 +732,200 @@ end
 
 -- ------------------------------------------------------------- hydrate
 
+-- A number as Hangar's state writes it (dom.rs `quantized`): thousandths, rounded half up; "?"
+-- when not finite.
+local function quantized(x: number): string
+	if x ~= x or x == math.huge or x == -math.huge then
+		return "?"
+	end
+	return string.format("%.0f", math.floor(x * 1000 + 0.5))
+end
+
+local function numbers(list: { number }): string
+	local out = table.create(#list)
+	for index, x in list do
+		out[index] = quantized(x)
+	end
+	return table.concat(out, ",")
+end
+
+-- A color as bytes, the way a place file keeps a part's Color (dom.rs `bytes`).
+local function bytes(color: Color3): string
+	local function byte(x: number): number
+		return if x ~= x then 0 else math.floor(math.clamp(x, 0, 1) * 255 + 0.5)
+	end
+	return string.format("c%d,%d,%d", byte(color.R), byte(color.G), byte(color.B))
+end
+
+-- A value as Hangar's state writes it (dom.rs `canonical`); "?" for a type it does not compare.
+local function canonical(value: any): string
+	local kind = typeof(value)
+	if kind == "boolean" then
+		return if value then "t" else "f"
+	elseif kind == "number" then
+		return "n" .. quantized(value)
+	elseif kind == "string" then
+		return `s{#value}:` .. value
+	elseif kind == "EnumItem" then
+		return string.format("e%d", value.Value)
+	elseif kind == "BrickColor" then
+		return string.format("b%d", value.Number)
+	elseif kind == "Vector2" or kind == "Vector2int16" then
+		return "v" .. numbers({ value.X, value.Y })
+	elseif kind == "Vector3" or kind == "Vector3int16" then
+		return "v" .. numbers({ value.X, value.Y, value.Z })
+	elseif kind == "Color3" then
+		return bytes(value)
+	elseif kind == "UDim" then
+		return "u" .. numbers({ value.Scale, value.Offset })
+	elseif kind == "UDim2" then
+		return "u" .. numbers({ value.X.Scale, value.X.Offset, value.Y.Scale, value.Y.Offset })
+	elseif kind == "Rect" then
+		return "r" .. numbers({ value.Min.X, value.Min.Y, value.Max.X, value.Max.Y })
+	elseif kind == "NumberRange" then
+		return "r" .. numbers({ value.Min, value.Max })
+	elseif kind == "CFrame" then
+		return "f" .. numbers({ value:GetComponents() })
+	elseif kind == "NumberSequence" then
+		local points = {}
+		for _, point in value.Keypoints do
+			table.insert(points, numbers({ point.Time, point.Value, point.Envelope }))
+		end
+		return "q" .. table.concat(points, "/")
+	elseif kind == "ColorSequence" then
+		local points = {}
+		for _, point in value.Keypoints do
+			table.insert(points, quantized(point.Time) .. bytes(point.Value))
+		end
+		return "k" .. table.concat(points, "/")
+	elseif kind == "Font" then
+		return `F{#value.Family}:` .. value.Family .. string.format("%d,%d", value.Weight.Value, value.Style.Value)
+	end
+	return "?"
+end
+
+-- An instance's state as Hangar computes the files' (dom.rs `state`): the sum mod 2^32 of the
+-- sourceHash of an entry per property in `keys`, and for "@" per attribute (markers aside) and per
+-- tag. A sum, so order does not matter.
+local function stateOf(instance: Instance, keys: { string }): number
+	local sum = 0
+	local function add(entry: string)
+		sum = (sum + sourceHash(entry)) % 4294967296
+	end
+	for _, key in keys do
+		if key == "@" then
+			for name, value in instance:GetAttributes() do
+				if not isMarker(name) then
+					add(`a{name}=` .. canonical(value))
+				end
+			end
+			for _, tag in CollectionService:GetTags(instance) do
+				add("t" .. tag)
+			end
+		else
+			local ok, value = read(instance, key)
+			add(`p{key}=` .. (if ok then canonical(value) else "!"))
+		end
+	end
+	return sum
+end
+
+-- Children alike (same class and name) in order, and the first that may not be claimed yet.
+type Cursor = { list: { Instance }, at: number }
+
 -- Match Hangar's tree to this Studio, children by name and class in order, and make it the map.
--- `roots` are services as { id, name, className, children, ignoreUnknownInstances?, hash? }.
+-- `roots` are services as { id, name, className, children, ignoreUnknownInstances?, hash?, state?,
+-- keys? }; `keySets` (bridge 20) lists, for each node's `keys` (from 0), the properties its `state`
+-- covers, "@" for attributes and tags (see stateOf). Siblings alike are matched by state first, so
+-- reordered duplicates pair with the instance that holds their files' state; the rest by order.
 -- Counts subtrees, not instances: missing are Hangar's nodes this Studio lacks, extra are
 -- Studio-only children of matched instances. Also lists where Studio and the files disagree:
--- scripts whose Source hash differs, missing nodes, and extra children where the files own the
--- children (each extra keyed for resolving). Changes nothing in the place.
-function Sync.hydrate(roots: any): (Counts, Diverged)
+-- scripts whose Source hash differs and instances whose state differs (`differs`), missing nodes,
+-- and extra children where the files own the children (each extra keyed for resolving). Changes
+-- nothing in the place.
+function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 	if type(roots) ~= "table" then
 		error("hydrate must be a list of services", 0)
+	end
+	local sets: { [number]: { string } } = {}
+	if type(keySets) == "table" then
+		for index, set in ipairs(keySets) do
+			local names = {}
+			for _, name in if type(set) == "table" then set else {} do
+				if type(name) == "string" then
+					table.insert(names, name)
+				end
+			end
+			sets[index - 1] = names
+		end
+	end
+	-- What a node compares of its instance; nil when it compares nothing.
+	local function keysOf(node: any): { string }?
+		return if type(node.state) == "number" and type(node.keys) == "number" then sets[node.keys] else nil
 	end
 	local found: { [string]: Instance } = {}
 	local ownedFound: { [string]: boolean } = {}
 	local counts = { matched = 0, missing = 0, extra = 0 }
 	local diverged: Diverged = { differs = {}, missing = {}, extra = {} }
 	local foundExtras: { [string]: Instance } = {}
+	local statesFound: { [string]: boolean } = {}
 	local function match(nodes: any, children: { Instance }, parent: any)
 		if type(nodes) ~= "table" then
 			error("children must be a list", 0)
 		end
 		local claimed: { [Instance]: boolean } = {}
+		local function nextFree(cursor: Cursor): Instance?
+			while cursor.list[cursor.at] and claimed[cursor.list[cursor.at]] do
+				cursor.at += 1
+			end
+			return cursor.list[cursor.at]
+		end
 		-- Children by class and name, in order: each node takes the first of its kind not taken
 		-- yet. Scanning every child per node froze Studio for minutes on a model with thousands.
-		local byKind: { [string]: { Instance } } = {}
-		local taken: { [string]: number } = {}
+		local byKind: { [string]: Cursor } = {}
 		for _, child in children do
 			local kind = child.ClassName .. "\0" .. child.Name
-			local list = byKind[kind]
-			if list then
-				table.insert(list, child)
+			local cursor = byKind[kind]
+			if cursor then
+				table.insert(cursor.list, child)
 			else
-				byKind[kind] = { child }
+				byKind[kind] = { list = { child }, at = 1 }
 			end
+		end
+		-- Among siblings alike, those holding each state, by kind; worked out once per kind, with
+		-- the keys of its first node that compares any.
+		local byState: { [string]: { [number]: Cursor } } = {}
+		local function take(kind: string, node: any): Instance?
+			local cursor = byKind[kind]
+			if not cursor then
+				return nil
+			end
+			local keys = keysOf(node)
+			if keys and #cursor.list > 1 then
+				local states = byState[kind]
+				if not states then
+					local made: { [number]: Cursor } = {}
+					for _, child in cursor.list do
+						local ok, state = pcall(stateOf, child, keys)
+						if ok then
+							local same = made[state]
+							if same then
+								table.insert(same.list, child)
+							else
+								made[state] = { list = { child }, at = 1 }
+							end
+						end
+					end
+					byState[kind] = made
+					states = made
+				end
+				local same = (states :: { [number]: Cursor })[node.state]
+				local hit = if same then nextFree(same) else nil
+				if hit then
+					return hit
+				end
+			end
+			return nextFree(cursor)
 		end
 		for _, node in ipairs(nodes) do
 			if type(node) ~= "table" or type(node.id) ~= "string" then
@@ -767,13 +933,7 @@ function Sync.hydrate(roots: any): (Counts, Diverged)
 			end
 			local hit: Instance? = nil
 			if type(node.name) == "string" and type(node.className) == "string" then
-				local kind = node.className .. "\0" .. node.name
-				local at = (taken[kind] or 0) + 1
-				local list = byKind[kind]
-				hit = list and list[at]
-				if hit then
-					taken[kind] = at
-				end
+				hit = take(node.className .. "\0" .. node.name, node)
 			end
 			if hit then
 				claimed[hit] = true
@@ -782,13 +942,23 @@ function Sync.hydrate(roots: any): (Counts, Diverged)
 				if node.ignoreUnknownInstances == true then
 					ownedFound[node.id] = true
 				end
+				local differs = false
 				if type(node.hash) == "number" and hit:IsA("LuaSourceContainer") then
 					local ok, source = pcall(function()
 						return (hit :: any).Source
 					end)
-					if ok and type(source) == "string" and sourceHash(source) ~= node.hash then
-						table.insert(diverged.differs, node.id)
+					differs = ok and type(source) == "string" and sourceHash(source) ~= node.hash
+				end
+				local keys = keysOf(node)
+				if keys then
+					local ok, state = pcall(stateOf, hit, keys)
+					if ok and state ~= node.state then
+						differs = true
+						statesFound[node.id] = true
 					end
+				end
+				if differs then
+					table.insert(diverged.differs, node.id)
 				end
 				local ok, inside = pcall(hit.GetChildren, hit)
 				match(node.children or {}, if ok then inside else {}, node)
@@ -817,7 +987,7 @@ function Sync.hydrate(roots: any): (Counts, Diverged)
 	match(roots, game:GetChildren(), nil)
 	local wasWatching, sender = watching, send
 	Sync.unwatch()
-	ids, idOf, owned, extras = {}, {}, ownedFound, foundExtras
+	ids, idOf, owned, extras, statesDiffer = {}, {}, ownedFound, foundExtras, statesFound
 	for id, instance in found do
 		setId(id, instance)
 	end
@@ -1107,9 +1277,10 @@ function Sync.apply(patch: any): number
 	return revision
 end
 
--- Resolve divergences in favor of the files (`args.keep` "files"): set scripts' Source
--- (`updated`), add what Studio lacks (`added`), and remove Studio-only instances by key
--- (`discard`), as one undo step. Or of Studio ("studio"): send scripts (`send`, ids) and
+-- Resolve divergences in favor of the files (`args.keep` "files"): give instances the files'
+-- version (`updated`, as a patch's), add what Studio lacks (`added`), and remove Studio-only
+-- instances by key (`discard`), as one undo step. Or of Studio ("studio"): send instances that
+-- differ (`send`, ids: Source, and properties, attributes and tags where those differ) and
 -- Studio-only instances (`extra`, keys) to Hangar as edits, now.
 function Sync.resolve(args: any): any
 	if type(args) ~= "table" then
@@ -1119,6 +1290,7 @@ function Sync.resolve(args: any): any
 		recorded("Hangar: keep files", function()
 			for _, change in ipairs(if type(args.updated) == "table" then args.updated else {}) do
 				update(change)
+				statesDiffer[change.id] = nil
 			end
 			for _, addition in ipairs(if type(args.added) == "table" then args.added else {}) do
 				add(addition)
@@ -1141,6 +1313,8 @@ function Sync.resolve(args: any): any
 			if instance then
 				local entry = dirty[instance] or {}
 				entry.source = true
+				entry.props = statesDiffer[id] or entry.props
+				statesDiffer[id] = nil
 				dirty[instance] = entry
 			end
 		end

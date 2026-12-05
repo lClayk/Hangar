@@ -28,7 +28,8 @@
 -- Studio gives game.Name when it opens the file (see placeName). Hangar holds the poll until it has
 -- something for this Studio, or a few seconds.
 --
--- In Edit mode the answer can carry `hydrate` (Hangar's synced tree, to match), `owned` (the subtrees
+-- In Edit mode the answer can carry `hydrate` (Hangar's synced tree, to match, with `hydrateKeys`,
+-- what its nodes' states cover; see Sync.hydrate), `owned` (the subtrees
 -- Studio owns, for a Studio that opened Hangar's place file) and `sync` (a patch), applied in that
 -- order before any command; their outcome goes back with the next poll. With playtest sync on, a
 -- playtest's server gets `hydrate` and `sync` too, so file edits reach the running game. In Team
@@ -1460,7 +1461,7 @@ local function poll(context: string, mine: number)
 			result, syncError, hydrated, diverged = nil, nil, nil, nil
 		end
 		if syncing and body and body.hydrate ~= nil then
-			local matched, counts, found = pcall(Sync.hydrate, body.hydrate)
+			local matched, counts, found = pcall(Sync.hydrate, body.hydrate, body.hydrateKeys)
 			if matched then
 				-- A new map: revisions applied before it belong to an earlier tree.
 				hydrated, synced, diverged, syncProblem = counts, nil, found, nil

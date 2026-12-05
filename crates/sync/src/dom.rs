@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::types::{Color3uint8, FontStyle, Ref, Variant};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
+use rbx_reflection::Scriptability;
 use serde_json::{Value, json};
 
 use crate::diff::child_ids;
@@ -182,9 +183,24 @@ pub fn source_hash(source: &str) -> u32 {
     source.bytes().fold(5381u32, |hash, byte| hash.wrapping_mul(33).wrapping_add(u32::from(byte)))
 }
 
-/// `{ id, name, className, children }`, with `ignoreUnknownInstances` where it is set and `hash`
-/// (see [`source_hash`]) on scripts.
+/// `{ id, name, className, children }`, with `ignoreUnknownInstances` where it is set, `hash` (see
+/// [`source_hash`]) on scripts, and `state` with `keys` where the node has file-owned properties,
+/// attributes or tags to compare (see [`state`]). `keys` indexes `keySets` on the root: each set
+/// lists the properties compared, "@" for attributes and tags, so nodes alike share one.
 pub(crate) fn hydrate(node: &Node, id: &str) -> Value {
+    let mut sets = KeySets::default();
+    let mut tree = hydrate_node(node, id, &mut sets);
+    tree["keySets"] = json!(sets.list);
+    tree
+}
+
+#[derive(Default)]
+struct KeySets {
+    list: Vec<Vec<String>>,
+    index: HashMap<Vec<String>, usize>,
+}
+
+fn hydrate_node(node: &Node, id: &str, sets: &mut KeySets) -> Value {
     let mut map = serde_json::Map::new();
     map.insert("id".into(), json!(id));
     map.insert("name".into(), json!(node.name));
@@ -195,8 +211,248 @@ pub(crate) fn hydrate(node: &Node, id: &str) -> Value {
     if let Some(Variant::String(source)) = node.props.get("Source") {
         map.insert("hash".into(), json!(source_hash(source)));
     }
+    let keys = compared(node);
+    if !keys.is_empty() {
+        map.insert("state".into(), json!(state(node, &keys)));
+        let next = sets.list.len();
+        let index = *sets.index.entry(keys.clone()).or_insert(next);
+        if index == next {
+            sets.list.push(keys);
+        }
+        map.insert("keys".into(), json!(index));
+    }
     let ids = child_ids(id, &node.children);
-    let children = node.children.iter().zip(&ids).map(|(c, id)| hydrate(c, id)).collect();
+    let children = node.children.iter().zip(&ids).map(|(c, id)| hydrate_node(c, id, sets)).collect();
     map.insert("children".into(), Value::Array(children));
     Value::Object(map)
+}
+
+/// Properties the state never holds: the name, and what travels or is compared apart.
+const UNCOMPARED: [&str; 4] = ["Source", "Attributes", "Tags", "MaterialColors"];
+
+/// Attributes that are markers, never the files' (the bridge's `isMarker`).
+fn is_marker(name: &str) -> bool {
+    name.starts_with("__") || ["HangarId", "HangarToken", "HangarActive", "HangarPort", "HangarPlace"].contains(&name)
+}
+
+/// What a hydrate compares of a node, sorted, as `hydrate`'s key sets list it: the properties its
+/// files set that Luau can read and [`canonical`] writes, then "@" for its attributes and tags. A
+/// model file's (.rbxm, .rbxmx) properties are left out: it holds every property, some of which
+/// Studio loads differently. A service's attributes and tags count only where the files set them.
+fn compared(node: &Node) -> Vec<String> {
+    let extension = node.owner.as_deref().and_then(Path::extension).and_then(|ext| ext.to_str());
+    let model = extension.is_some_and(|ext| ext.eq_ignore_ascii_case("rbxm") || ext.eq_ignore_ascii_case("rbxmx"));
+    let mut keys: Vec<String> = match model {
+        true => Vec::new(),
+        false => node
+            .props
+            .iter()
+            .filter(|(key, value)| {
+                !UNCOMPARED.contains(&key.as_str()) && readable(&node.class, key) && canonical(value).is_some()
+            })
+            .map(|(key, _)| key.clone())
+            .collect(),
+    };
+    let files_set = node.props.contains_key("Attributes") || node.props.contains_key("Tags");
+    if files_set || !crate::value::is_service(&node.class) {
+        keys.push("@".into());
+    }
+    keys
+}
+
+/// Whether Luau can read `class.property`, looked up through its superclasses.
+fn readable(class: &str, property: &str) -> bool {
+    let db = crate::value::database();
+    let mut current = db.classes.get(class);
+    while let Some(descriptor) = current {
+        if let Some(prop) = descriptor.properties.get(property) {
+            return matches!(prop.scriptability, Scriptability::ReadWrite | Scriptability::Read);
+        }
+        current = descriptor.superclass.and_then(|s| db.classes.get(s));
+    }
+    false
+}
+
+/// A node's file-owned state for the hydrate to compare: the sum (mod 2^32) of the
+/// [`source_hash`] of an entry for each of `keys`: "p<name>=<value>" per property, and for "@"
+/// "a<name>=<value>" per attribute but markers ("?" for a type [`canonical`] skips) and "t<tag>"
+/// per tag. A sum, so order does not matter. The bridge (20) computes it the same way from the
+/// instance in Studio.
+fn state(node: &Node, keys: &[String]) -> u32 {
+    let mut entries: Vec<String> = Vec::new();
+    for key in keys {
+        if key != "@" {
+            let value = node.props.get(key).and_then(canonical).unwrap_or_else(|| "!".into());
+            entries.push(format!("p{key}={value}"));
+            continue;
+        }
+        if let Some(Variant::Attributes(attributes)) = node.props.get("Attributes") {
+            for (name, value) in attributes.iter().filter(|(name, _)| !is_marker(name)) {
+                entries.push(format!("a{name}={}", canonical(value).unwrap_or_else(|| "?".into())));
+            }
+        }
+        if let Some(Variant::Tags(tags)) = node.props.get("Tags") {
+            let unique: std::collections::BTreeSet<&str> = tags.iter().collect();
+            entries.extend(unique.into_iter().map(|tag| format!("t{tag}")));
+        }
+    }
+    entries.iter().fold(0u32, |sum, entry| sum.wrapping_add(source_hash(entry)))
+}
+
+/// A number as the state writes it: thousandths, rounded half up; "?" when not finite. Both sides
+/// compute it in doubles from the same stored value, so they agree.
+fn quantized(x: f64) -> String {
+    match x.is_finite() {
+        true => format!("{:.0}", (x * 1000.0 + 0.5).floor()),
+        false => "?".into(),
+    }
+}
+
+/// A color as the state writes it: "c<r>,<g>,<b>" in bytes, as a place file stores a part's Color
+/// (a float color becomes bytes the way the build turns it into one), so a float color in the files
+/// and the bytes Studio keeps of it agree.
+fn bytes(color: Color3uint8) -> String {
+    format!("c{},{},{}", color.r, color.g, color.b)
+}
+
+/// A value as the state writes it, the way the bridge writes the same value read in Studio
+/// (Sync.luau's `canonical`). None for a type it does not compare.
+fn canonical(value: &Variant) -> Option<String> {
+    let n = |xs: &[f64]| xs.iter().map(|x| quantized(*x)).collect::<Vec<_>>().join(",");
+    Some(match value {
+        Variant::Bool(b) => String::from(if *b { "t" } else { "f" }),
+        Variant::Int32(x) => format!("n{}", quantized(f64::from(*x))),
+        Variant::Int64(x) => format!("n{}", quantized(*x as f64)),
+        Variant::Float32(x) => format!("n{}", quantized(f64::from(*x))),
+        Variant::Float64(x) => format!("n{}", quantized(*x)),
+        Variant::String(s) => format!("s{}:{s}", s.len()),
+        Variant::ContentId(c) => format!("s{}:{}", c.as_str().len(), c.as_str()),
+        Variant::Enum(e) => format!("e{}", e.to_u32()),
+        Variant::EnumItem(e) => format!("e{}", e.value),
+        Variant::BrickColor(b) => format!("b{}", *b as u16),
+        Variant::Vector2(v) => format!("v{}", n(&[v.x.into(), v.y.into()])),
+        Variant::Vector2int16(v) => format!("v{}", n(&[v.x.into(), v.y.into()])),
+        Variant::Vector3(v) => format!("v{}", n(&[v.x.into(), v.y.into(), v.z.into()])),
+        Variant::Vector3int16(v) => format!("v{}", n(&[v.x.into(), v.y.into(), v.z.into()])),
+        Variant::Color3(c) => bytes(Color3uint8::from(*c)),
+        Variant::Color3uint8(c) => bytes(*c),
+        Variant::UDim(u) => format!("u{}", n(&[u.scale.into(), u.offset.into()])),
+        Variant::UDim2(u) => {
+            format!("u{}", n(&[u.x.scale.into(), u.x.offset.into(), u.y.scale.into(), u.y.offset.into()]))
+        }
+        Variant::Rect(r) => format!("r{}", n(&[r.min.x.into(), r.min.y.into(), r.max.x.into(), r.max.y.into()])),
+        Variant::NumberRange(r) => format!("r{}", n(&[r.min.into(), r.max.into()])),
+        Variant::CFrame(c) => {
+            let (p, o) = (c.position, c.orientation);
+            let mut xs: Vec<f64> = vec![p.x.into(), p.y.into(), p.z.into()];
+            for row in [o.x, o.y, o.z] {
+                xs.extend([f64::from(row.x), f64::from(row.y), f64::from(row.z)]);
+            }
+            format!("f{}", n(&xs))
+        }
+        Variant::NumberSequence(s) => {
+            let points: Vec<String> =
+                s.keypoints.iter().map(|k| n(&[k.time.into(), k.value.into(), k.envelope.into()])).collect();
+            format!("q{}", points.join("/"))
+        }
+        Variant::ColorSequence(s) => {
+            let points: Vec<String> =
+                s.keypoints.iter().map(|k| format!("{}{}", quantized(k.time.into()), bytes(k.color.into()))).collect();
+            format!("k{}", points.join("/"))
+        }
+        Variant::Font(font) => {
+            let style = u8::from(font.style == FontStyle::Italic);
+            format!("F{}:{}{},{style}", font.family.len(), font.family, font.weight.as_u16())
+        }
+        _ => return None,
+    })
+}
+
+impl crate::Tree {
+    /// The update that gives a Studio instance the files' version of the node `id` whole, as a
+    /// patch's `updated` entry: its properties, attributes, tags and source. Use files sends it
+    /// where a hydrate found Studio and the files apart. None for an unknown id.
+    pub fn file_update(&self, id: &str) -> Option<Value> {
+        let node = self.node(id)?;
+        // Diffed against a bare copy with the same children, so only the node itself travels.
+        let mut bare = Node::new(&node.name, &node.class);
+        bare.children = node.children.clone();
+        let files_set = node.props.contains_key("Attributes") || node.props.contains_key("Tags");
+        if files_set || !crate::value::is_service(&node.class) {
+            // Never the files' own value, so the whole set of attributes and tags travels and
+            // Studio's others go.
+            bare.props.insert("Tags".into(), Variant::Bool(false));
+        }
+        let mut patch = crate::Patch::default();
+        crate::diff::diff(&bare, node, id, &mut patch, &mut Vec::new());
+        patch.to_json()["updated"].get(0).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rbx_dom_weak::types::{Color3, Tags, UDim, UDim2, Vector3};
+
+    use super::*;
+
+    #[test]
+    fn values_are_written_the_way_the_bridge_writes_them() {
+        // Sync.luau's `canonical` mirrors these: a change here needs the same change there.
+        let written = |value: Variant| canonical(&value);
+        assert_eq!(written(Variant::Vector3(Vector3::new(1.0, 2.5, -0.0004))).unwrap(), "v1000,2500,0");
+        // A float color as bytes, the way the build stores a part's Color.
+        assert_eq!(written(Variant::Color3(Color3::new(0.5, 0.0, 1.0))).unwrap(), "c128,0,255");
+        let size = UDim2::new(UDim::new(0.5, 10), UDim::new(0.0, -4));
+        assert_eq!(written(Variant::UDim2(size)).unwrap(), "u500,10000,0,-4000");
+        assert_eq!(written(Variant::String("hé".into())).unwrap(), "s3:hé");
+        assert_eq!(written(Variant::Float64(f64::NAN)).unwrap(), "n?");
+        assert_eq!(written(Variant::Ref(Ref::none())), None);
+    }
+
+    #[test]
+    fn a_state_covers_the_files_properties_attributes_and_tags_but_markers() {
+        let mut part = Node::new("Door", "Part");
+        part.props.insert("Anchored".into(), Variant::Bool(true));
+        part.props.insert("Size".into(), Variant::Vector3(Vector3::new(4.0, 1.0, 2.0)));
+        part.props.insert("Tags".into(), Variant::Tags(Tags::from(vec!["Door".to_string()])));
+        part.attributes_mut().insert("Locked".into(), Variant::Bool(true));
+        let keys = compared(&part);
+        assert_eq!(keys, ["Anchored", "Size", "@"]);
+        let before = state(&part, &keys);
+        let entries = ["tDoor", "aLocked=t", "pSize=v4000,1000,2000", "pAnchored=t"];
+        assert_eq!(before, entries.iter().fold(0u32, |sum, entry| sum.wrapping_add(source_hash(entry))));
+        // Markers are never the files'; anything else changes the state.
+        part.attributes_mut().insert("__MCPTopologyMode".into(), Variant::Bool(true));
+        assert_eq!(state(&part, &keys), before);
+        part.attributes_mut().insert("Locked".into(), Variant::Bool(false));
+        assert_ne!(state(&part, &keys), before);
+
+        // A model file's properties are left out; a service's attributes count where the files set them.
+        part.owner = Some(PathBuf::from("src/Door.rbxm"));
+        assert_eq!(compared(&part), ["@"]);
+        let mut lighting = Node::new("Lighting", "Lighting");
+        lighting.props.insert("ClockTime".into(), Variant::Float32(14.0));
+        assert_eq!(compared(&lighting), ["ClockTime"]);
+    }
+
+    #[test]
+    fn nodes_alike_share_a_key_set() {
+        let mut storage = Node::new("ReplicatedStorage", "ReplicatedStorage");
+        for name in ["A", "B"] {
+            let mut part = Node::new(name, "Part");
+            part.props.insert("Anchored".into(), Variant::Bool(true));
+            storage.children.push(Arc::new(part));
+        }
+        let mut root = Node::new("Game", "DataModel");
+        root.children.push(Arc::new(storage));
+        let tree = hydrate(&root, "0");
+        let service = &tree["children"][0];
+        assert!(service.get("state").is_none(), "a service whose files set no attributes compares nothing");
+        let parts = service["children"].as_array().unwrap();
+        assert_eq!(parts[0]["keys"], parts[1]["keys"]);
+        let set = parts[0]["keys"].as_u64().unwrap() as usize;
+        assert_eq!(tree["keySets"][set], json!(["Anchored", "@"]));
+    }
 }
