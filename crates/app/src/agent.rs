@@ -294,8 +294,12 @@ impl Hangar {
     }
 }
 
+/// How many of the timeline's newest entries show at first, and how many more each "Show earlier"
+/// adds.
+pub const TIMELINE_PAGE: usize = 200;
+
 /// The agent's timeline: each entry on one rail, cards indented to the text, runs of repetitive
-/// events folded until clicked open.
+/// events folded until clicked open. Only the newest `timeline_shown` entries are laid out.
 fn timeline(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>) -> Div {
     let agent = &view.workspace().agents[index];
     let top = view.top_approval();
@@ -304,7 +308,21 @@ fn timeline(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hanga
         .flex()
         .flex_col()
         .child(div().absolute().left(px(6.5)).top(px(15.)).bottom(px(15.)).w(px(1.)).bg(rgb(c().border_2)));
-    for range in entries(&agent.events) {
+    let all = entries(&agent.events);
+    let earlier = all.len().saturating_sub(view.timeline_shown);
+    if earlier > 0 {
+        let more = div()
+            .id("timeline-earlier")
+            .cursor_pointer()
+            .hover(|s| s.text_color(rgb(c().text)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.timeline_shown += TIMELINE_PAGE;
+                cx.notify();
+            }))
+            .child(format!("Show {} earlier of {earlier}", earlier.min(TIMELINE_PAGE)));
+        rows = rows.child(event_row("chevron-up", c().faint, more, None));
+    }
+    for range in all.into_iter().skip(earlier) {
         let first = range.start;
         if range.len() > 1 {
             let open = view.unfolded.contains(&(agent.id, first));

@@ -22,7 +22,7 @@ Start with Windows (Open at login on macOS) is only on if you leave it on in set
 
 ## Agents
 
-**Connect.** Settings > Agents adds Hangar to Claude Code or Codex, or copies the server as JSON for any other MCP client. Sessions already open load it once restarted. Claude Code gets it at user scope, so every Claude Code session, in any folder, carries Hangar's tools. Codex servers are always global. An agent belongs to the game whose folder it works in, or whose repo it is a worktree of, so set each game's folder on its Game page. An agent that starts in a Rojo project no game has yet adds it as a new game (its git repo, or else the folder), with the place folders New game would offer. When Hangar isn't running, an agent's Hangar MCP starts it in the tray, unless you quit it from the tray: then agents ask you to open it.
+**Connect.** Settings > Agents adds Hangar to Claude Code or Codex, or copies the server as JSON for any other MCP client. With only their VS Code extension installed, it edits their config file (`~/.claude.json` or `~/.codex/config.toml`) the way their CLI would. Sessions already open load it once restarted. Claude Code gets it at user scope, so every Claude Code session, in any folder, carries Hangar's tools. Codex servers are always global. An agent belongs to the game whose folder it works in, or whose repo it is a worktree of, so set each game's folder on its Game page. An agent that starts in a Rojo project no game has yet adds it as a new game (its git repo, or else the folder), with the place folders New game would offer. When Hangar isn't running, an agent's Hangar MCP starts it in the tray, unless you quit it from the tray: then agents ask you to open it.
 
 **Watch.** Each session appears when it connects, named after its tool and folder ("Claude Code in MyGame"). Its page shows:
 
@@ -112,7 +112,9 @@ A new game allows everything on test. On live it allows reading DataStores, prod
 
 Rules cover Open Cloud only. In the place's own Studio, an agent's Luau and playtests run without them, with whatever access Studio has, DataStores included when Studio's API access is on. Protected keeps agents out of that Studio: they get a lane instead.
 
-A publish replaces the whole place with what its files hold, so anything kept only in the published place (a map, terrain, lighting) is removed. Agents must say the files hold everything (`replace`), the approval says what gets replaced, and a protected place's live version is never published. Roblox also skips unions, SurfaceAppearance and Editable instances in such a publish; publish those from Studio.
+A publish replaces the whole place with what its files hold, so anything kept only in the published place (a map, terrain, lighting) is removed. Agents must say the files hold everything (`replace`), the approval says what gets replaced, and a protected place's live version is never published. Roblox also skips unions, SurfaceAppearance and Editable instances in such a publish; publish those from Studio. Publishing takes a key with the `universe-places:write` scope.
+
+A DataStore write's approval shows the entry's current value beside the new one, read when the agent asks if the key Hangar uses can read entries. A delete goes through even if the entry changed since the agent read it, since Roblox's delete takes no etag, and its approval says so.
 
 Allowed actions run in Hangar's background, so a long Luau script or upload never outlasts an agent's tool call: the agent waits for the result instead of asking again.
 

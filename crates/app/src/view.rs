@@ -17,7 +17,7 @@ use hangar_core::{
 use crate::forms::{Field, GameFields, Overlay, SkillEditor};
 use crate::ipc::{Link, Open, ToHost, ToWindow};
 use crate::menu::{MenuKind, OpenMenu};
-use crate::motion::{Motion, SyncKey, diff};
+use crate::motion::{Before, Motion, SyncKey, diff};
 use crate::overview::{self, Filter, by_attention_in, finished};
 use crate::sources::SourceCheck;
 use crate::theme;
@@ -168,6 +168,8 @@ pub struct Hangar {
     pub activity: Filter,
     /// How many of Activity's newest events show (see `overview::ACTIVITY_PAGE`).
     pub activity_shown: usize,
+    /// How many of the open agent's newest timeline entries show (see `agent::TIMELINE_PAGE`).
+    pub timeline_shown: usize,
     /// Folded timeline runs the user opened, by (agent, first event).
     pub unfolded: HashSet<(AgentId, usize)>,
     /// The agent page's Output drawer is open, showing only `output_filter`'s level when set, with
@@ -194,6 +196,8 @@ pub struct Hangar {
     pub form_error: Option<(Field, SharedString)>,
     /// Counts failed submits, so each one's problem fades in.
     pub form_error_seq: usize,
+    /// What Roblox said about the open form's IDs (`forms::IdCheck`).
+    pub id_lookup: crate::forms::IdLookup,
     pub skill_editor: Option<SkillEditor>,
     pub game_fields: Option<GameFields>,
     /// What Settings shows from disk and PATH, read when it opens (`read_disk`).
@@ -217,6 +221,9 @@ pub struct Hangar {
     /// Rojo's Accept, Abort or Connect on their way, by request id, as (game, place, lane), until
     /// the host answers (see `rojo_view::buttons`).
     pub rojo_busy: HashMap<u64, (WorkspaceId, String, u8)>,
+    /// Keep files or Keep Studio on its way, by request id, as (game, place, lane), until the host
+    /// answers (see `places::divergences`).
+    pub resolving: HashMap<u64, (WorkspaceId, String, Option<u8>)>,
     /// Skills Claude Code and Codex keep that the current game's list lacks (`skills::find`).
     pub found: Vec<hangar_core::skills::Found>,
     /// A Check for updates is on its way.
@@ -404,6 +411,7 @@ impl Hangar {
             decided_open: false,
             activity: Filter::default(),
             activity_shown: overview::ACTIVITY_PAGE,
+            timeline_shown: crate::agent::TIMELINE_PAGE,
             unfolded: HashSet::new(),
             output_open: true,
             output_filter: None,
@@ -417,6 +425,7 @@ impl Hangar {
             overlay_seq: 0,
             form_error: None,
             form_error_seq: 0,
+            id_lookup: Default::default(),
             skill_editor: None,
             game_fields: None,
             disk: Default::default(),
@@ -429,6 +438,7 @@ impl Hangar {
             studio_pending: HashMap::new(),
             reverting: HashSet::new(),
             rojo_busy: HashMap::new(),
+            resolving: HashMap::new(),
             found: Vec::new(),
             checking: false,
             gh: None,
@@ -558,6 +568,7 @@ impl Hangar {
         }
         self.page = page;
         self.motion.clear();
+        self.timeline_shown = crate::agent::TIMELINE_PAGE;
         self.output_lines.clear();
         self.output_selection.clear();
         self.output_scroll.scroll_to_bottom();
@@ -820,11 +831,15 @@ impl Hangar {
         match message {
             ToWindow::State { snapshot } => match Snapshot::decode(snapshot) {
                 Ok(snapshot) => self.apply_snapshot(snapshot, cx),
-                Err(error) => eprintln!("Unreadable state from Hangar: {error}"),
+                Err(error) => {
+                    eprintln!("Unreadable state from Hangar: {error}");
+                    self.link.send(&ToHost::Resync);
+                }
             },
             ToWindow::KeyChecked { id, result } => self.key_checked(id, result, window, cx),
             ToWindow::Diff { id, result, path } => self.diff_answer(id, result, path, cx),
             ToWindow::Rojo { id, result } => self.rojo_answer(id, result, cx),
+            ToWindow::Resolved { id, result } => self.resolve_answer(id, result, cx),
             ToWindow::SyncLog { id, lines } => self.sync_log_answer(id, lines, cx),
             ToWindow::LaneMemory { id, memory } => self.lane_memory_answer(id, memory, cx),
             ToWindow::Reverted { result } => {
@@ -880,9 +895,16 @@ impl Hangar {
     }
 
     /// Takes the host's state. The current workspace stays the same one; skills, which the host
-    /// leaves out, are kept, or read for a workspace that is new or has a new folder.
-    fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+    /// leaves out, are kept, or read for a workspace that is new or has a new folder. The events
+    /// this copy already has move over from it (`Snapshot::merge`); when some are missing, the host
+    /// sends them all again.
+    fn apply_snapshot(&mut self, mut snapshot: Snapshot, cx: &mut Context<Self>) {
         let current: Option<WorkspaceId> = self.account.workspaces.get(self.current).map(|w| w.id);
+        let before = Before::of(&self.account, &self.studios);
+        if !snapshot.merge(&mut self.account) {
+            self.link.send(&ToHost::Resync);
+            return;
+        }
         let mut account = snapshot.account;
         // The last game left: `no_game` stands in again, with the global skills as they are now.
         if account.workspaces.is_empty() && !self.account.workspaces.is_empty() {
@@ -894,7 +916,7 @@ impl Hangar {
                 None => workspace.reload_skills(),
             }
         }
-        self.motion.add(diff(&self.account, &self.studios, &account, &snapshot.studios));
+        self.motion.add(diff(&before, &account, &snapshot.studios));
         // The agent page's Output length and newest line, to tell new lines from old.
         let (len, last) = match self.page {
             Page::Agent(id) => {

@@ -14,6 +14,7 @@ use hangar_core::{
 };
 
 use crate::forms::Confirm;
+use crate::ipc::ToHost;
 use crate::menu::{MenuKind, menu_button, under};
 use crate::overview::link;
 use crate::pages::{body, column, page, top_bar};
@@ -145,6 +146,27 @@ impl Hangar {
     /// Whether place `name` of game `game` is starting (true) or stopping (false) after a click.
     pub fn pending_sync(&self, game: hangar_core::WorkspaceId, name: &str) -> Option<bool> {
         self.sync_pending.get(&(game, name.to_string())).copied()
+    }
+
+    /// Keeps `keep`'s side where place `place`'s Studio (`lane` None) or its lane's and the files
+    /// disagree, by key (none: all). The place's Keep buttons wait until the host answers.
+    pub fn resolve(&mut self, place: String, lane: Option<u8>, keys: Vec<String>, keep: Keep) {
+        self.diff_seq += 1;
+        let (id, workspace) = (self.diff_seq, self.workspace_id());
+        self.resolving.insert(id, (workspace, place.clone(), lane));
+        self.link.send(&ToHost::Resolve { id, workspace, place, lane, keys, keep });
+    }
+
+    /// The host's answer to resolve request `id`: a toast, or a notice when it failed.
+    pub fn resolve_answer(&mut self, id: u64, result: Result<String, String>, cx: &mut Context<Self>) {
+        if self.resolving.remove(&id).is_none() {
+            return;
+        }
+        match result {
+            Ok(done) => self.toast(done, cx),
+            Err(why) => self.show_notice(why),
+        }
+        cx.notify();
     }
 }
 
@@ -298,7 +320,7 @@ fn place_card(view: &Hangar, w: usize, index: usize, place: &Place, cx: &mut Con
         let buttons = crate::rojo_view::buttons(view, index * 1000, &place.name, 0, sync, cx);
         note("status-alert", c().orange, text).children(buttons).into_any_element()
     }));
-    rows.extend(divergences(w, &place.name, None, &sync.diverged, protects, cx));
+    rows.extend(divergences(view, w, &place.name, None, &sync.diverged, protects, cx));
     rows.extend(selection(eid("place-selection", key), &place.folder, &sync.selection));
 
     let lanes: Vec<&LaneStudio> =
@@ -511,7 +533,9 @@ fn old_bridge(view: &Hangar, sync: &SyncStatus, id: ElementId, cx: &mut Context<
 
 /// Where a place's or lane's Studio and files disagree: one line on what waits, Keep files and
 /// Keep Studio for all, then each disagreement with its own. A protected place only keeps Studio.
+/// The buttons wait while a choice for the place or lane is on its way.
 fn divergences(
+    view: &Hangar,
     w: usize,
     place: &str,
     lane: Option<u8>,
@@ -523,11 +547,15 @@ fn divergences(
         return Vec::new();
     }
     let scope = (place_key(w, 0) * 100 + lane.unwrap_or(0) as usize) * 10_000;
+    let workspace = view.workspace_id();
+    let busy = view.resolving.values().any(|(w, p, l)| *w == workspace && p == place && *l == lane);
     let resolve = |id: ElementId, label: &'static str, keys: Vec<String>, keep: Keep, cx: &mut Context<Hangar>| {
+        if busy {
+            return button_sm(id, label, Tone::Off);
+        }
         let place = place.to_string();
         button_sm(id, label, Tone::Secondary).on_click(cx.listener(move |this, _, _, cx| {
-            let workspace = this.workspace_id();
-            this.run(Command::Resolve { workspace, place: place.clone(), lane, keys: keys.clone(), keep });
+            this.resolve(place.clone(), lane, keys.clone(), keep);
             cx.notify();
         }))
     };
@@ -697,7 +725,7 @@ fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &m
         let buttons = crate::rojo_view::buttons(view, key, &lane.place, lane.lane, &lane.sync, cx);
         note("status-alert", c().orange, text).pl(px(42.)).children(buttons).into_any_element()
     }));
-    rows.extend(divergences(w, &lane.place, Some(lane.lane), &lane.sync.diverged, false, cx));
+    rows.extend(divergences(view, w, &lane.place, Some(lane.lane), &lane.sync.diverged, false, cx));
     rows.extend(selection(eid("lane-selection", key), &lane.folder, &lane.sync.selection));
     rows
 }

@@ -1000,6 +1000,10 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                 None => div().text_color(rgb(c().red)).child("No key reaches it").into_any_element(),
             }
         });
+        // What is wrong with the ID just typed takes the key's place until the next save.
+        let problem = fields.and_then(|f| f.problem.clone()).filter(|(at, _)| *at == env);
+        let problem = problem.map(|(_, text)| div().text_size(TEXT_SM).text_color(rgb(c().red)).child(text));
+        let key = problem.map(IntoElement::into_any_element).or(key);
         let control = div().flex().items_center().gap(px(14.)).children(key).children(id);
         setting(format!("{} universe", env.label()), Some(hint), control).into_any_element()
     };
@@ -1161,7 +1165,8 @@ fn status_line(glyph: Option<(&'static str, u32)>, text: impl Into<SharedString>
 }
 
 /// Connect an agent: per client, whether Hangar MCP is in its config and pointing at this Hangar,
-/// with Add, Update or Remove, which run the client's own CLI, and a copy of the add line.
+/// with Add, Update or Remove, which run the client's own CLI (or edit its config when only its
+/// editor extension is installed), and a copy of the add line.
 pub fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let server = crate::connect::server();
     // Any other MCP client (Cursor, Claude Desktop, VS Code) takes the server as JSON.
@@ -1280,7 +1285,7 @@ impl Hangar {
         .detach();
     }
 
-    /// Runs `hook` for client `index` with its CLI, then reads its entry again.
+    /// Runs `hook` for client `index` (`Hook::run`), then reads its entry again.
     fn hook(&mut self, index: usize, hook: Hook, cx: &mut Context<Self>) {
         let client = Client::ALL[index];
         let row = &mut self.hookups[index];
@@ -1356,8 +1361,8 @@ fn install_note(last: &Option<Result<String, String>>) -> Option<AnyElement> {
 }
 
 /// The Rojo plugin card: Rojo's own plugin with Hangar's module, which connects Rojo in places whose
-/// sync mode is Rojo.
-fn rojo_plugin(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
+/// sync mode is Rojo. Settings > Agents shows it, and Setup's Connect step when Rojo is in use.
+pub fn rojo_plugin(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let rojo = &view.bridge.rojo;
     let (state, label) = match &rojo.state {
         RojoPluginState::Missing => {

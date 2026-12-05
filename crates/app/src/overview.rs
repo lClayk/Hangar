@@ -1064,10 +1064,10 @@ fn activity_row(
         .child(event_row(line.icon, line.color, text, Some(ago(e.at, now))).flex_1().min_w_0())
 }
 
-/// What agents did in the games in scope, newest first, filtered by kind, agent and errors.
 /// How many Activity events show at first, and how many more each "Show older" adds.
 pub const ACTIVITY_PAGE: usize = 200;
 
+/// What agents did in the games in scope, newest first, filtered by kind, agent and errors.
 pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
     let games = &view.account.workspaces;
     let scope = view.scope();
@@ -1085,7 +1085,15 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
             })
         })
         .collect();
-    all.sort_by_key(|&(w, agent, event)| std::cmp::Reverse(games[w].agents[agent].events[event].at));
+    // Only the newest are sorted and laid out, a page at a time: weeks of agents add up to thousands.
+    let count = all.len();
+    let newest =
+        |&(w, agent, event): &(usize, usize, usize)| std::cmp::Reverse(games[w].agents[agent].events[event].at);
+    if view.activity_shown < count {
+        all.select_nth_unstable_by_key(view.activity_shown, newest);
+        all.truncate(view.activity_shown);
+    }
+    all.sort_by_key(newest);
 
     let on = Some(filter.kind.map_or(0, |kind| Kind::ALL.iter().position(|k| *k == kind).unwrap_or(0) + 1));
     let kinds = segmented(
@@ -1160,9 +1168,7 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
             None,
         ));
     }
-    let count = all.len();
-    // Only the newest events are laid out, a page at a time: weeks of agents add up to thousands.
-    for &(w, agent, event) in all.iter().take(view.activity_shown) {
+    for &(w, agent, event) in &all {
         let id = games[w].agents[agent].id;
         list = list.child(view.settle(id, event, activity_row(view, (w, agent, event), now, cx).into_any_element()));
     }

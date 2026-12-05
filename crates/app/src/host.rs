@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, SystemTime};
 
 use hangar_control::{ControlServer, Handler};
-use hangar_core::{AgentId, Settings, Store, WorkspaceId};
+use hangar_core::{AgentId, Sent, Settings, Store, WorkspaceId};
 
 use crate::hub::Hub;
 use crate::ipc::{self, Open, ToHost, ToWindow, Unclean};
@@ -51,6 +51,8 @@ pub enum Msg {
     Restart(&'static str),
     /// The hub's state changed: send the window a snapshot, update the tray, maybe notify.
     Changed,
+    /// The window lost track of the events it has: send them all again.
+    Resync,
 }
 
 /// Messages queue here; `platform::wake` then has the main thread handle them.
@@ -120,6 +122,8 @@ struct Host {
     window: Option<(u64, Child)>,
     opened: u64,
     sink: Sink,
+    /// What the open window has of each agent's events, so a snapshot sends only the rest.
+    sent: Sent,
     control: Option<ControlServer>,
     /// Studio's bridge port could not be served at start (another program held it): opening the
     /// window tries again.
@@ -186,11 +190,12 @@ impl Host {
                 Msg::WindowClosed(id) => self.window_closed(id),
                 Msg::Changed => {
                     CHANGED.store(false, Ordering::SeqCst);
-                    // Only an open window reads it, and a window that opens gets a fresh one.
-                    if self.sink.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
-                        self.send(&ToWindow::State { snapshot: self.hub.snapshot() });
-                    }
+                    self.send_state();
                     self.alerts();
+                }
+                Msg::Resync => {
+                    self.sent = Sent::default();
+                    self.send_state();
                 }
             }
         }
@@ -212,6 +217,15 @@ impl Host {
                 });
             }
             *self.sink.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+
+    /// Sends the open window a snapshot. Only an open window reads it, and a window that opens
+    /// gets a whole one.
+    fn send_state(&mut self) {
+        if self.sink.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+            let snapshot = self.hub.snapshot(&mut self.sent);
+            self.send(&ToWindow::State { snapshot });
         }
     }
 
@@ -326,7 +340,8 @@ impl Host {
         });
         // The plugin may have changed since the last window.
         self.hub.refresh_bridge();
-        let _ = tx.send(ipc::line(&ToWindow::State { snapshot: self.hub.snapshot() }));
+        self.sent = Sent::default();
+        let _ = tx.send(ipc::line(&ToWindow::State { snapshot: self.hub.snapshot(&mut self.sent) }));
         let _ = tx.send(ipc::line(&ToWindow::Updates { state: self.updater.state() }));
         if let Some(what) = self.unclean.take() {
             let _ = tx.send(ipc::line(&ToWindow::Unclean { what }));
@@ -373,6 +388,13 @@ impl Host {
                             let _ = replies.send(ipc::line(&ToWindow::SyncLog { id, lines }));
                         });
                     }
+                    Ok(ToHost::Resolve { id, workspace, place, lane, keys, keep }) => {
+                        let replies = replies.clone();
+                        hub.resolve(workspace, place, lane, keys, keep, move |result| {
+                            let _ = replies.send(ipc::line(&ToWindow::Resolved { id, result }));
+                        });
+                    }
+                    Ok(ToHost::Resync) => post(Msg::Resync),
                     Ok(ToHost::Rojo { id, workspace, place, lane, action }) => {
                         let (hub, replies) = (Arc::clone(&hub), replies.clone());
                         std::thread::spawn(move || {
@@ -559,6 +581,7 @@ pub fn run() {
         window: None,
         opened: 0,
         sink: Arc::default(),
+        sent: Sent::default(),
         control,
         bridge_down: down,
         updater: Updater::start(app_dir, || post(Msg::Updates), || post(Msg::Restart("restarting into the update"))),

@@ -526,9 +526,10 @@ fn all() -> Vec<(Offered, Value)> {
                     deny, or ask the user, so this may wait. Each param says which actions take it. \
                     read_datastore: no datastore lists the stores, no entry lists a store's entries, else one entry \
                     (at revision, or its revisions). write_datastore keeps an entry's users and attributes unless \
-                    given; delete_entry deletes one. publish replaces the whole place with a build of your \
-                    working copy's files alone: anything kept only in the published place (map, terrain, \
-                    lighting, UI made in Studio) is lost, so it needs replace true. restart_servers moves \
+                    given; delete_entry deletes one, even if it changed since you read it. publish replaces the \
+                    whole place with a build of your working copy's files alone: anything kept only in the \
+                    published place (map, terrain, lighting, UI made in Studio) is lost, so it needs replace \
+                    true. restart_servers moves \
                     players on servers of older versions to the latest. \
                     list_, get_, create_ and edit_ product or pass manage developer products and game passes. \
                     read_settings and edit_settings: the experience's settings, and a place's (name, description, \

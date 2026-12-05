@@ -302,6 +302,10 @@ pub struct GameFields {
     pub live: Entity<InputState>,
     pub test: Entity<InputState>,
     pub group: Entity<InputState>,
+    /// What is wrong with a universe ID the user typed, beside its field until the next save.
+    pub problem: Option<(Env, SharedString)>,
+    /// Roblox's answers on the typed universe IDs (`IdCheck`).
+    ids: IdLookup,
     _events: Vec<Subscription>,
 }
 
@@ -337,11 +341,108 @@ fn text(state: &Entity<InputState>, cx: &App) -> String {
 }
 
 /// An optional number field: empty is None, anything but a whole number is `problem`.
+/// The ID a field holds: None when it is empty, `problem` unless it is a whole number from 1.
 fn number(state: &Entity<InputState>, problem: Problem, cx: &App) -> Result<Option<u64>, Problem> {
     match text(state, cx) {
         value if value.is_empty() => Ok(None),
-        value => value.parse().map(Some).map_err(|_| problem),
+        value => value.parse().ok().filter(|id| *id > 0).map(Some).ok_or(problem),
     }
+}
+
+/// An ID a form holds that Roblox's public lookups check without a key: a universe ID must be an
+/// experience's, not a place's, and a place ID a place of the experience its env names. The form
+/// saves once Roblox has answered (`IdLookup`); a lookup that fails says nothing, so being offline
+/// never stops a save.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum IdCheck {
+    Universe {
+        field: Field,
+        id: u64,
+    },
+    /// Place `id` must be in `universe`, the game's `env` experience; `other` is the game's other
+    /// experience. `place` names it when it is a place of the game checked from a universe field.
+    Place {
+        field: Field,
+        place: Option<String>,
+        id: u64,
+        env: Env,
+        universe: u64,
+        other: Option<u64>,
+    },
+}
+
+/// The experience an ID is a place of, as Roblox's lookup said.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PlaceOf {
+    Universe(u64),
+    /// Roblox knows no place by the ID.
+    Nothing,
+    /// The lookup failed.
+    Unknown,
+}
+
+impl IdCheck {
+    fn field(&self) -> Field {
+        match self {
+            IdCheck::Universe { field, .. } | IdCheck::Place { field, .. } => *field,
+        }
+    }
+
+    /// What is wrong with the ID, from what Roblox said: `experience`, whether games.roblox.com
+    /// knows it as an experience (None: not asked, or it failed), and `place_of`.
+    fn problem(&self, experience: Option<bool>, place_of: PlaceOf) -> Option<String> {
+        match (self, place_of) {
+            (IdCheck::Universe { id, .. }, PlaceOf::Universe(universe)) => {
+                let place = experience != Some(true) && universe != *id;
+                place.then(|| format!("{id} is a place ID. Its universe ID is {universe}."))
+            }
+            (IdCheck::Place { id, place: None, .. }, PlaceOf::Nothing) => Some(format!("Roblox has no place {id}.")),
+            (IdCheck::Place { id, place, env, universe, other, .. }, PlaceOf::Universe(found)) => {
+                if found == *universe {
+                    return None;
+                }
+                let whose = match place {
+                    Some(place) => format!("{place}'s {} place {id}", env.label().to_lowercase()),
+                    None => format!("Place {id}"),
+                };
+                let other_env = if *env == Env::Live { Env::Test } else { Env::Live };
+                Some(match other {
+                    Some(other) if *other == found => {
+                        format!("{whose} is in this game's {} experience.", other_env.label().to_lowercase())
+                    }
+                    _ => format!("{whose} is in universe {found}, not {universe}."),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Asks Roblox's public APIs about `checks`, in order, blocking: the first problem, by field.
+fn look_up(checks: &[IdCheck]) -> Option<(Field, String)> {
+    let cloud = hangar_cloud::Client::new();
+    checks.iter().find_map(|check| {
+        let (id, experience) = match check {
+            IdCheck::Universe { id, .. } => (*id, cloud.experiences(&[*id]).ok().map(|found| found.contains_key(id))),
+            IdCheck::Place { id, .. } => (*id, None),
+        };
+        if experience == Some(true) {
+            return None;
+        }
+        let place_of = match cloud.place_universe(id) {
+            Ok(universe) => PlaceOf::Universe(universe),
+            Err(hangar_cloud::Error::NotFound(_)) => PlaceOf::Nothing,
+            Err(_) => PlaceOf::Unknown,
+        };
+        check.problem(experience, place_of).map(|problem| (check.field(), problem))
+    })
+}
+
+/// Roblox's answers on a form's IDs (`IdCheck`): the checks that passed, and the lookup on its way.
+#[derive(Default)]
+pub struct IdLookup {
+    passed: Vec<IdCheck>,
+    running: Option<(Vec<IdCheck>, Task<()>)>,
 }
 
 /// A Game page field saves on Enter, which hands focus back to the window, or when it loses focus.
@@ -413,6 +514,7 @@ impl Hangar {
         self.overlay = Some(overlay);
         self.overlay_seq += 1;
         self.form_error = None;
+        self.id_lookup = IdLookup::default();
         self.menu = None;
         window.focus(&focus.unwrap_or_else(|| self.focus.clone()), cx);
         cx.notify();
@@ -421,6 +523,7 @@ impl Hangar {
     pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = None;
         self.form_error = None;
+        self.id_lookup = IdLookup::default();
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -526,7 +629,7 @@ impl Hangar {
     }
 
     /// Makes the Game page's fields for the current game while its page shows, and drops them
-    /// otherwise. Universe IDs take digits only, so there is nothing to reject on save.
+    /// otherwise. Universe IDs take digits only; Roblox checks them before they save.
     pub fn sync_game_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != Page::Game {
             self.game_fields = None;
@@ -546,7 +649,8 @@ impl Hangar {
         let (live, test) = (universe(live), universe(test));
         let group = input("None", workspace.group.clone().unwrap_or_default(), window, cx);
         let events = [&name, &live, &test, &group].map(|state| cx.subscribe_in(state, window, on_game_field)).into();
-        self.game_fields = Some(GameFields { workspace: id, name, live, test, group, _events: events });
+        let (problem, ids) = (None, IdLookup::default());
+        self.game_fields = Some(GameFields { workspace: id, name, live, test, group, problem, ids, _events: events });
     }
 
     /// Shows the current game's workspace, as saved, in the Game page's Workspace field.
@@ -559,7 +663,8 @@ impl Hangar {
 
     /// Saves the Game page's fields when they differ from the game. An emptied name goes back to
     /// the saved one; an emptied universe ID unlinks that experience; an emptied workspace leaves
-    /// it.
+    /// it. A new universe ID saves once Roblox has checked it, and one of the game's places with an
+    /// ID in that experience (`IdCheck`).
     fn save_game_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(fields) = &self.game_fields else { return };
         let group = Some(text(&fields.group, cx)).filter(|g| !g.is_empty());
@@ -579,12 +684,68 @@ impl Hangar {
         let id = |state: &Entity<InputState>| text(state, cx).parse::<u64>().ok();
         let (live, test) = (id(&fields.live), id(&fields.test));
         let saved = |env| workspace.experience(env).map(|e| e.universe_id);
-        if name == workspace.name && live == saved(Env::Live) && test == saved(Env::Test) {
-            return;
+        let mut problem: Option<(Env, SharedString)> = None;
+        let mut checks = Vec::new();
+        for (field, env, typed) in [(Field::Live, Env::Live, live), (Field::Test, Env::Test, test)] {
+            let Some(id) = typed else { continue };
+            if typed == saved(env) || problem.is_some() {
+                continue;
+            }
+            if id == 0 {
+                problem = Some((env, "Universe IDs are numbers from 1.".into()));
+                continue;
+            }
+            checks.push(IdCheck::Universe { field, id });
+            let other = if env == Env::Live { test } else { live };
+            let place = workspace.places.iter().find_map(|p| Some((p.name.clone(), p.ids.get(env)?)));
+            if let Some((place, place_id)) = place {
+                checks.push(IdCheck::Place { field, place: Some(place), id: place_id, env, universe: id, other });
+            }
         }
+        let unchanged = name == workspace.name && live == saved(Env::Live) && test == saved(Env::Test);
+        let looked_up = checks.is_empty() || checks == fields.ids.passed;
         let (workspace, folder) = (Some(workspace.id), workspace.folder.clone());
+        if !looked_up && problem.is_none() {
+            return self.look_up_game_ids(checks, window, cx);
+        }
+        if let Some(fields) = &mut self.game_fields {
+            fields.problem = problem.clone();
+        }
+        if unchanged || problem.is_some() {
+            return cx.notify();
+        }
         self.run(Command::SaveWorkspace { workspace, name, live, test, folder });
         cx.notify();
+    }
+
+    /// Asks Roblox about universe IDs typed on the Game page, off the window's thread: they save
+    /// once they pass, or their field says what is wrong.
+    fn look_up_game_ids(&mut self, checks: Vec<IdCheck>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fields) = &mut self.game_fields else { return };
+        if fields.ids.running.as_ref().is_some_and(|(running, _)| *running == checks) {
+            return;
+        }
+        let asked = checks.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let problem = cx.background_spawn(async move { look_up(&asked) }).await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(fields) = &mut this.game_fields else { return };
+                let Some((checks, _)) = fields.ids.running.take() else { return };
+                match problem {
+                    Some((field, problem)) => {
+                        let env = if field == Field::Test { Env::Test } else { Env::Live };
+                        fields.problem = Some((env, problem.into()));
+                        cx.notify();
+                    }
+                    None => {
+                        fields.ids.passed = checks;
+                        this.save_game_fields(window, cx);
+                    }
+                }
+            })
+            .ok();
+        });
+        fields.ids.running = Some((checks, task));
     }
 
     /// Opens Import place, with the Studio picked when only one is open.
@@ -776,6 +937,12 @@ impl Hangar {
             self.form_error_seq += 1;
             return cx.notify();
         }
+        // IDs Roblox can check without a key save once it has answered.
+        if let Some(checks) = self.id_checks(cx)
+            && checks != self.id_lookup.passed
+        {
+            return self.look_up_ids(checks, window, cx);
+        }
         if let Some(Overlay::Palette(palette)) = &self.overlay {
             let target = self.hits(&text(&palette.query, cx)).get(palette.selected).map(|hit| hit.target);
             self.close_overlay(window, cx);
@@ -796,6 +963,69 @@ impl Hangar {
         }
     }
 
+    /// What Roblox should check in the open New game or place form before it saves: universe IDs,
+    /// and place IDs where the game has that env's experience. None when there is nothing.
+    fn id_checks(&self, cx: &App) -> Option<Vec<IdCheck>> {
+        let id = |state: &Entity<InputState>| text(state, cx).parse::<u64>().ok().filter(|id| *id > 0);
+        let fields = [(Field::Live, Env::Live), (Field::Test, Env::Test)];
+        let checks: Vec<IdCheck> = match &self.overlay {
+            Some(Overlay::Workspace(form)) => {
+                let ids = [id(&form.live), id(&form.test)];
+                fields
+                    .iter()
+                    .zip(ids)
+                    .filter_map(|(&(field, _), id)| Some(IdCheck::Universe { field, id: id? }))
+                    .collect()
+            }
+            Some(Overlay::Place(form)) => {
+                let game = self.workspace();
+                let universe = |env| game.experience(env).map(|e| e.universe_id);
+                let ids = [id(&form.live), id(&form.test)];
+                fields
+                    .iter()
+                    .zip(ids)
+                    .filter_map(|(&(field, env), id)| {
+                        let other = universe(if env == Env::Live { Env::Test } else { Env::Live });
+                        Some(IdCheck::Place { field, place: None, id: id?, env, universe: universe(env)?, other })
+                    })
+                    .collect()
+            }
+            _ => return None,
+        };
+        (!checks.is_empty()).then_some(checks)
+    }
+
+    /// Asks Roblox about the open form's IDs, off the window's thread; the form submits again once
+    /// they pass, or shows what is wrong under the field.
+    fn look_up_ids(&mut self, checks: Vec<IdCheck>, window: &mut Window, cx: &mut Context<Self>) {
+        self.form_error = Some((checks[0].field(), "Checking with Roblox. It saves once that is done.".into()));
+        self.form_error_seq += 1;
+        cx.notify();
+        if self.id_lookup.running.as_ref().is_some_and(|(running, _)| *running == checks) {
+            return;
+        }
+        let asked = checks.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let problem = cx.background_spawn(async move { look_up(&asked) }).await;
+            this.update_in(cx, |this, window, cx| {
+                let Some((checks, _)) = this.id_lookup.running.take() else { return };
+                match problem {
+                    Some((field, problem)) => {
+                        this.form_error = Some((field, problem.into()));
+                        this.form_error_seq += 1;
+                        cx.notify();
+                    }
+                    None => {
+                        this.id_lookup.passed = checks;
+                        this.submit(window, cx);
+                    }
+                }
+            })
+            .ok();
+        });
+        self.id_lookup.running = Some((checks, task));
+    }
+
     fn apply(&mut self, overlay: &Overlay, cx: &mut Context<Self>) -> Result<(), Problem> {
         match overlay {
             Overlay::Key(form) => self.apply_key(form, cx),
@@ -804,8 +1034,8 @@ impl Hangar {
                 if name.is_empty() {
                     return Err((Field::Name, "Give the game a name."));
                 }
-                let live = number(&form.live, (Field::Live, "Universe IDs are numbers."), cx)?;
-                let test = number(&form.test, (Field::Test, "Universe IDs are numbers."), cx)?;
+                let live = number(&form.live, (Field::Live, "Universe IDs are numbers from 1."), cx)?;
+                let test = number(&form.test, (Field::Test, "Universe IDs are numbers from 1."), cx)?;
                 let folder = form.folder.clone();
                 self.run(Command::SaveWorkspace { workspace: None, name, live, test, folder });
                 let new = self.account.workspaces.len() - 1;
@@ -829,8 +1059,8 @@ impl Hangar {
                 if name.is_empty() {
                     return Err((Field::Name, "Give the place a name."));
                 }
-                let live = number(&form.live, (Field::Live, "Place IDs are numbers."), cx)?;
-                let test = number(&form.test, (Field::Test, "Place IDs are numbers."), cx)?;
+                let live = number(&form.live, (Field::Live, "Place IDs are numbers from 1."), cx)?;
+                let test = number(&form.test, (Field::Test, "Place IDs are numbers from 1."), cx)?;
                 let ids = PlaceIds { live, test };
                 let Some(folder) = form.folder.clone() else { return Err((Field::Folder, "Pick the project folder.")) };
                 let mode = match &form.mode {
@@ -2164,4 +2394,37 @@ pub fn sheet_header(title: &'static str, close: &'static str, cx: &mut Context<H
                 .child(title),
         )
         .child(close_button(close).on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))))
+}
+
+#[cfg(test)]
+mod tests {
+    use hangar_core::Env;
+
+    // Not `super::*`: GPUI's own `test` attribute would come with it.
+    use super::{Field, IdCheck, PlaceOf};
+
+    #[test]
+    fn ids_roblox_places_elsewhere_are_refused() {
+        let universe = IdCheck::Universe { field: Field::Live, id: 654321 };
+        assert_eq!(universe.problem(Some(true), PlaceOf::Unknown), None);
+        let typo = "654321 is a place ID. Its universe ID is 123456.";
+        assert_eq!(universe.problem(Some(false), PlaceOf::Universe(123456)).as_deref(), Some(typo));
+        assert_eq!(universe.problem(None, PlaceOf::Nothing), None, "a lookup that tells nothing passes");
+
+        let place = |place: Option<&str>| IdCheck::Place {
+            field: Field::Test,
+            place: place.map(String::from),
+            id: 777,
+            env: Env::Test,
+            universe: 2,
+            other: Some(1),
+        };
+        assert_eq!(place(None).problem(None, PlaceOf::Universe(2)), None);
+        let swapped = place(None).problem(None, PlaceOf::Universe(1));
+        assert_eq!(swapped.as_deref(), Some("Place 777 is in this game's live experience."));
+        let elsewhere = place(Some("Lobby")).problem(None, PlaceOf::Universe(9));
+        assert_eq!(elsewhere.as_deref(), Some("Lobby's test place 777 is in universe 9, not 2."));
+        assert_eq!(place(None).problem(None, PlaceOf::Nothing).as_deref(), Some("Roblox has no place 777."));
+        assert_eq!(place(None).problem(None, PlaceOf::Unknown), None);
+    }
 }

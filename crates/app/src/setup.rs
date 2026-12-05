@@ -11,7 +11,7 @@ use std::time::Duration;
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hangar_core::Theme;
+use hangar_core::{RojoPluginState, SyncMode, Theme};
 
 use crate::connect::{Hookup, Row};
 use crate::theme::rgb;
@@ -64,11 +64,14 @@ pub struct Setup {
     pub leaving: bool,
     /// Start with Windows, as the first setup's last step shows it: applied only when it finishes.
     start: bool,
+    /// Rojo is on this computer, a place syncs with Rojo or its plugin is there: the Connect step
+    /// shows the Rojo plugin card. Read when the step opens.
+    rojo: bool,
 }
 
 impl Default for Setup {
     fn default() -> Setup {
-        Setup { step: Step::Welcome, seq: 0, back: false, leaving: false, start: true }
+        Setup { step: Step::Welcome, seq: 0, back: false, leaving: false, start: true, rojo: false }
     }
 }
 
@@ -90,6 +93,10 @@ impl Hangar {
         setup.step = step;
         setup.seq += 1;
         if step == Step::Connect {
+            let mut places = self.account.workspaces.iter().flat_map(|w| &w.places);
+            setup.rojo = self.bridge.rojo.state != RojoPluginState::Missing
+                || places.any(|p| p.mode == SyncMode::Rojo)
+                || hangar_core::find_tool("rojo").is_some();
             self.read_agent_setup(cx);
         }
         cx.notify();
@@ -243,7 +250,11 @@ fn step(view: &Hangar, setup: &Setup, cx: &mut Context<Hangar>) -> AnyElement {
         Step::Connect => (
             "Connect your tools",
             "Agents reach Hangar over MCP, and Hangar reaches Studio through its plugin.",
-            vec![pages::connect(view, cx).into_any_element(), pages::bridge(view, cx).into_any_element()],
+            [pages::connect(view, cx), pages::bridge(view, cx)]
+                .into_iter()
+                .chain(setup.rojo.then(|| pages::rojo_plugin(view, cx)))
+                .map(IntoElement::into_any_element)
+                .collect(),
         ),
         Step::Game => ("Add your game", "An agent's work lands in the game whose folder it runs in.", games(view, cx)),
         Step::Privacy => (
