@@ -56,7 +56,7 @@ A place is a Rojo project folder, used as it is. Each place picks a sync tool:
 | **Custom** | Any command; `{project}` and `{port}` are filled in. |
 | **None** | Nothing. |
 
-**Hangar sync.** File edits reach Studio, and Studio edits come back as files. Files it overwrites are copied to the journal first. If Studio and the files disagree when a Studio connects, you pick which side wins. `sourcemap.json` stays current for luau-lsp.
+**Hangar sync.** File edits reach Studio, and Studio edits come back as files. Files it overwrites are copied to the journal first. If Studio and the files disagree when a Studio connects, you pick which side wins. `sourcemap.json` stays current for luau-lsp, with every instance as `rojo sourcemap --include-non-scripts` writes it; turn off luau-lsp's `sourcemap.autogenerate` setting so the two do not overwrite each other.
 
 **Rojo.** With the Rojo plugin from Settings > Agents, Rojo connects by itself and you approve its first sync in Hangar. Hangar restarts a crashed server, keeps the last 20 things Rojo removed that only existed in Studio (Backups), and Pull from Studio writes Studio back to files with `rojo syncback` (Rojo 7.7+).
 

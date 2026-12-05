@@ -70,7 +70,7 @@ pub fn check(folder: &Path, syncing: bool, data: &Path, files: &[PathBuf]) -> Re
         true => folder.join("sourcemap.json"),
         false => {
             let project = folder.join(hangar_server::project_file(folder)?);
-            let map = hangar_sync::Tree::open(&project)?.sourcemap(false);
+            let map = hangar_sync::Tree::open(&project)?.sourcemap(true);
             let key = folder.to_string_lossy().to_lowercase();
             let name = format!("{}-sourcemap.json", hangar_server::short_hash(&key));
             let path = data.join("luau-lsp").join(name);
