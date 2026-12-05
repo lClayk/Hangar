@@ -22,8 +22,8 @@
 //! engine.set_mute_hidden(true);                         // on by default
 //!
 //! // Targets
-//! engine.add_place("Lobby", folder, Some((place_id, universe_id)), mode)?;  // or None: build a place file
-//! engine.add_lane("Lobby", "a1b2c3d4", lane_folder, mode)?;  // the place's folder in a session's working copy
+//! engine.add_place("Lobby", folder, None, Some((place_id, universe_id)), mode)?;  // or None: build a place file
+//! engine.add_lane("Lobby", "a1b2c3d4", lane_folder, None, mode)?;  // the place's folder in a session's working copy
 //! engine.set_mode(&id, SyncMode::Rojo)?;               // restarts its sync if it ran
 //! engine.remove_lane("Lobby", "a1b2c3d4")?;            // stops it and closes its Studio; files stay
 //! engine.remove_place("Lobby")?;

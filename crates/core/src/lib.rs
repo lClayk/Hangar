@@ -477,6 +477,10 @@ pub struct Place {
     legacy_id: Option<u64>,
     /// The project folder the place syncs from.
     pub folder: PathBuf,
+    /// The project file in `folder` to sync from, when one was chosen (an import from Rojo Manager
+    /// keeps its project's); else, or when the folder lacks it, Hangar finds the project file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// How its files reach Studio; its lanes sync the same way.
     #[serde(default)]
     pub mode: SyncMode,
@@ -503,6 +507,7 @@ impl Place {
             ids,
             legacy_id: None,
             folder,
+            project: None,
             mode,
             two_way: true,
             protected: false,

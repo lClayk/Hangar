@@ -769,7 +769,7 @@ impl Hangar {
                     let Some(name) = name.filter(|_| *on) else { continue };
                     let mode = found.mode.clone().map(|(mode, _)| mode);
                     let (ids, folder) = (PlaceIds::default(), folder.clone());
-                    self.run(self.settings.new_places.add(workspace, name, ids, folder, mode));
+                    self.run(self.settings.new_places.add(workspace, name, ids, folder, None, mode));
                 }
                 self.toast("Game created", cx);
                 Ok(())
@@ -798,7 +798,7 @@ impl Hangar {
                 let workspace = self.workspace_id();
                 match form.index {
                     Some(place) => self.run(Command::EditPlace { workspace, place, ids, folder, mode }),
-                    None => self.run(self.settings.new_places.add(workspace, name, ids, folder, Some(mode))),
+                    None => self.run(self.settings.new_places.add(workspace, name, ids, folder, None, Some(mode))),
                 }
                 Ok(())
             }

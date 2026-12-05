@@ -199,15 +199,17 @@ impl NewPlaces {
         name: String,
         ids: PlaceIds,
         folder: PathBuf,
+        project: Option<String>,
         mode: Option<SyncMode>,
     ) -> Command {
         let mode = mode.unwrap_or_else(|| self.mode());
-        Command::AddPlace { workspace, name, ids, folder, mode, two_way: self.two_way, protected: self.protected }
+        let (two_way, protected) = (self.two_way, self.protected);
+        Command::AddPlace { workspace, name, ids, folder, project, mode, two_way, protected }
     }
 
     /// The command adding game `name` for the live experience `live`, with `places` (name, live place
-    /// ID, folder) synced by the default tool with these switches.
-    pub fn add_game(self, name: String, live: u64, places: Vec<(String, u64, PathBuf)>) -> Command {
+    /// ID, folder, chosen project file) synced by the default tool with these switches.
+    pub fn add_game(self, name: String, live: u64, places: Vec<(String, u64, PathBuf, Option<String>)>) -> Command {
         Command::AddGame { name, live, places, mode: self.mode(), two_way: self.two_way, protected: self.protected }
     }
 }

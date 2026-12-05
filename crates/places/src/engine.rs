@@ -293,6 +293,15 @@ fn local_file(name: &str, folder: &Path) -> String {
     format!("{}-{}.rbxl", file_stem(name), short_hash(key.trim_end_matches('\\')))
 }
 
+/// The project file a target syncs from: `saved` (a place's chosen one) when `folder` has it, else
+/// the one discovery finds.
+fn chosen_project(folder: &Path, saved: Option<&str>) -> Result<String, String> {
+    match saved.filter(|file| folder.join(file).is_file()) {
+        Some(file) => Ok(file.to_string()),
+        None => project_file(folder),
+    }
+}
+
 /// 128 random bits as hex, from the OS-seeded keys std's hash maps use.
 fn new_token() -> String {
     use std::hash::{BuildHasher, Hasher, RandomState};
@@ -553,12 +562,14 @@ impl Engine {
 
     // ------------------------------------------------------------- targets
 
-    /// Add a place syncing from the Rojo project in `folder` in `mode`. `published` is its (place ID,
-    /// universe ID) to open in Studio; without it Studio opens a place file built from `folder`.
+    /// Add a place syncing from the Rojo project in `folder` in `mode`: the file `project` names when
+    /// the folder has it, else the one discovery finds. `published` is its (place ID, universe ID) to
+    /// open in Studio; without it Studio opens a place file built from `folder`.
     pub fn add_place(
         &self,
         place: &str,
         folder: &Path,
+        project: Option<&str>,
         published: Option<(u64, u64)>,
         mode: SyncMode,
     ) -> Result<TargetId, String> {
@@ -566,7 +577,7 @@ impl Engine {
             return Err("Name the place".into());
         }
         // A folder without a project still adds, so starting its sync can say why in its log.
-        let project_file = project_file(folder).unwrap_or_else(|_| "default.project.json".into());
+        let project_file = chosen_project(folder, project).unwrap_or_else(|_| "default.project.json".into());
         let id = TargetId::place(place);
         let studio_place = match published {
             Some((place_id, universe_id)) => StudioPlace::Published { place_id, universe_id },
@@ -593,13 +604,21 @@ impl Engine {
 
     /// Add a lane of `place`: a target syncing from `folder`, the place's project folder inside an
     /// agent session's working copy, in its place's `mode`, with a place file of its own so it gets
-    /// a Studio of its own. A lane already added is kept. `serve` or `open_studio` start it.
-    pub fn add_lane(&self, place: &str, lane: &str, folder: &Path, mode: SyncMode) -> Result<TargetId, String> {
+    /// a Studio of its own, from its place's `project` file as `add_place` picks it. A lane already
+    /// added is kept. `serve` or `open_studio` start it.
+    pub fn add_lane(
+        &self,
+        place: &str,
+        lane: &str,
+        folder: &Path,
+        project: Option<&str>,
+        mode: SyncMode,
+    ) -> Result<TargetId, String> {
         let id = TargetId::lane(place, lane);
         if self.lock().targets.contains_key(&id) {
             return Ok(id);
         }
-        let project_file = project_file(folder)?;
+        let project_file = chosen_project(folder, project)?;
         let studio_place = StudioPlace::Local { file: local_file(&format!("{place}-{lane}"), folder) };
         {
             let mut state = self.lock();
@@ -1774,9 +1793,14 @@ mod tests {
             std::fs::create_dir_all(folder).unwrap();
             std::fs::write(folder.join("default.project.json"), "{}").unwrap();
         }
+        // The place keeps its chosen project file; a lane whose folder lacks it finds its own.
+        std::fs::write(place.join("arena.project.json"), "{}").unwrap();
         let engine = Engine::new(dir.path().join("data"), |_| {});
-        let lobby = engine.add_place("Lobby", &place, Some((123456, 654321)), SyncMode::Rojo).unwrap();
-        let lane = engine.add_lane("Lobby", "fix-door", &lane_folder, SyncMode::Rojo).unwrap();
+        let arena = Some("arena.project.json");
+        let lobby = engine.add_place("Lobby", &place, arena, Some((123456, 654321)), SyncMode::Rojo).unwrap();
+        let lane = engine.add_lane("Lobby", "fix-door", &lane_folder, arena, SyncMode::Rojo).unwrap();
+        assert_eq!(engine.lock().targets[&lobby].project_file, "arena.project.json");
+        assert_eq!(engine.lock().targets[&lane].project_file, "default.project.json");
         let file = local_file("Lobby-fix-door", &lane_folder);
 
         assert_eq!(engine.route(1, &poll(0, Some(&file)), None).target, Some(lane.clone()));
@@ -1802,7 +1826,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("game.project.json"), "{}").unwrap();
         let engine = Engine::new(dir.path().join("data"), |_| {});
-        let id = engine.add_place("Lobby", dir.path(), None, SyncMode::None).unwrap();
+        let id = engine.add_place("Lobby", dir.path(), None, None, SyncMode::None).unwrap();
         assert!(engine.set_idle_close(&id, Some(0)).is_err());
         assert!(engine.set_idle_close(&id, Some(MAX_IDLE_CLOSE + 1)).is_err());
         engine.set_idle_close(&id, Some(30)).unwrap();
@@ -1816,7 +1840,7 @@ mod tests {
         let engine = Engine::new(dir.path().join("data"), |_| {});
         for mode in [SyncMode::Rojo, SyncMode::Argon, SyncMode::Hangar] {
             let tool = mode != SyncMode::Hangar;
-            let id = engine.add_place(&format!("Lobby {mode:?}"), &dir.path().join("gone"), None, mode).unwrap();
+            let id = engine.add_place(&format!("Lobby {mode:?}"), &dir.path().join("gone"), None, None, mode).unwrap();
             let error = engine.serve(&id).unwrap_err();
             let plain = "the folder gone does not exist in";
             assert!(error.contains(plain) && error.contains("Create it or point the place"), "{error}");
@@ -1831,14 +1855,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("default.project.json"), "{}").unwrap();
         let engine = Engine::new(dir.path().join("data"), |_| {});
-        let id = engine.add_place("Lobby", dir.path(), Some((123456, 654321)), SyncMode::None).unwrap();
+        let id = engine.add_place("Lobby", dir.path(), None, Some((123456, 654321)), SyncMode::None).unwrap();
         // A process that is no Studio of Hangar's: closing it is refused.
         let opened = Opened { pid: Some(std::process::id()), hidden: false };
         engine.lock().targets.get_mut(&id).unwrap().opened = Some(opened);
         assert!(engine.remove_place("Lobby").is_err());
         assert!(engine.targets().is_empty());
         assert_eq!(engine.lock().restored.get(&id), Some(&opened), "kept, so a later start can close it");
-        engine.add_place("Lobby", dir.path(), Some((123456, 654321)), SyncMode::None).unwrap();
+        engine.add_place("Lobby", dir.path(), None, Some((123456, 654321)), SyncMode::None).unwrap();
         assert!(engine.remove_place("Lobby").is_err(), "added again, it finds that Studio");
         assert!(engine.remove_place("Lobby").is_ok(), "one the engine does not have is already gone");
     }
@@ -1850,7 +1874,7 @@ mod tests {
         std::fs::write(dir.path().join("default.project.json"), project).unwrap();
         let data = dir.path().join("data");
         let engine = Engine::new(data.clone(), |_| {});
-        let id = engine.add_place("Lobby", dir.path(), None, SyncMode::Hangar).unwrap();
+        let id = engine.add_place("Lobby", dir.path(), None, None, SyncMode::Hangar).unwrap();
         engine.serve(&id).unwrap();
         // The journal the server names while syncing stays reachable once it stops.
         let journal = engine.status(&id).unwrap().sync.journal.unwrap();
@@ -1860,7 +1884,7 @@ mod tests {
         assert_eq!(Engine::new(data.clone(), |_| {}).syncing(), std::slice::from_ref(&id));
 
         let engine = Engine::new(data.clone(), |_| {});
-        engine.add_place("Lobby", dir.path(), None, SyncMode::Hangar).unwrap();
+        engine.add_place("Lobby", dir.path(), None, None, SyncMode::Hangar).unwrap();
         engine.stop(&id);
         assert_eq!(engine.status(&id).unwrap().sync.journal, Some(journal));
         assert!(Engine::new(data, |_| {}).syncing().is_empty());

@@ -552,6 +552,16 @@ pub struct RmOffer {
     pub on: bool,
 }
 
+impl RmOffer {
+    /// The project file Rojo Manager serves the project from, for the place to keep (see
+    /// `Place::project`): a project file's name, never a path.
+    fn chosen_project(&self) -> Option<String> {
+        let file = &self.project_file;
+        let named = file.ends_with(".project.json") || file.ends_with(".project.jsonc");
+        (named && !file.contains(['/', '\\'])).then(|| file.clone())
+    }
+}
+
 /// Where a ticked project goes (see `rm_route`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RmDest {
@@ -697,7 +707,9 @@ impl Hangar {
             let places: Vec<_> = picked
                 .iter()
                 .filter(|(_, dest)| dest.new_game() == Some(universe))
-                .filter_map(|(offer, _)| Some((offer.name.clone(), offer.linked?.0, offer.folder.clone())))
+                .filter_map(|(offer, _)| {
+                    Some((offer.name.clone(), offer.linked?.0, offer.folder.clone(), offer.chosen_project()))
+                })
                 .collect();
             let name = rm_game_name(&self.account, universe, &places[0].0);
             self.run(self.settings.new_places.add_game(name, universe, places));
@@ -711,7 +723,7 @@ impl Hangar {
         for (offer, dest) in &picked {
             let RmDest::Game { workspace, ids } = *dest else { continue };
             let (name, folder) = (offer.name.clone(), offer.folder.clone());
-            self.run(self.settings.new_places.add(workspace, name, ids, folder, None));
+            self.run(self.settings.new_places.add(workspace, name, ids, folder, offer.chosen_project(), None));
         }
         let count = picked.len();
         self.link

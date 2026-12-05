@@ -139,6 +139,8 @@ struct SessionLane {
 struct Relane {
     lane: SessionLane,
     mode: SyncMode,
+    /// Its place's chosen project file (see `Place::project`).
+    project: Option<String>,
     /// Two-way sync, and playtest sync with the setting applied.
     flags: (bool, bool),
     minutes: Option<u32>,
@@ -949,7 +951,7 @@ impl Hub {
             };
             (ids, state.settings.new_places)
         };
-        self.command(new_places.add(workspace, name.into(), ids, folder.into(), None));
+        self.command(new_places.add(workspace, name.into(), ids, folder.into(), None, None));
         if !imported.skipped.is_empty() {
             let lines: Vec<String> =
                 imported.skipped.iter().take(5).map(|s| format!("{}: {}", s.instance, s.reason)).collect();
@@ -1056,11 +1058,12 @@ impl Hub {
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);
             w.and_then(|w| {
                 let place = w.places.iter().find(|p| p.name == name)?;
-                Some((place.folder.clone(), w.published(place), place.mode.clone()))
+                Some((place.folder.clone(), place.project.clone(), w.published(place), place.mode.clone()))
             })
         };
-        let (folder, published, mode) = found.ok_or_else(|| format!("{name} is not one of this game's places"))?;
-        self.engine.add_place(&key, &folder, published, mode)?;
+        let found = found.ok_or_else(|| format!("{name} is not one of this game's places"))?;
+        let (folder, project, published, mode) = found;
+        self.engine.add_place(&key, &folder, project.as_deref(), published, mode)?;
         self.apply_flags(workspace, name);
         Ok(id)
     }
@@ -1109,10 +1112,11 @@ impl Hub {
                     .filter(|s| s.workspace == workspace)
                     .filter_map(|s| s.lane.as_ref().filter(|l| l.place == name).map(|l| l.target.clone()))
                     .collect();
-                Some((place.ids, place.folder.clone(), place.mode.clone(), w.published(place), lanes))
+                let project = place.project.clone();
+                Some((place.ids, place.folder.clone(), project, place.mode.clone(), w.published(place), lanes))
             })
         };
-        let Some((new_ids, new_folder, mode, published, lanes)) = found else { return };
+        let Some((new_ids, new_folder, project, mode, published, lanes)) = found else { return };
         let (key, mut errors) = (place_key(workspace, name), Vec::new());
         let id = TargetId::place(&key);
         if let Some(status) = self.engine.status(&id) {
@@ -1121,7 +1125,8 @@ impl Hub {
                 // Removing it forgets it even when its Studio could not be closed, so it is added
                 // again either way, and that error still shows.
                 let removed = self.engine.remove_place(&key);
-                let added = self.engine.add_place(&key, &new_folder, published, mode.clone()).and_then(|_| {
+                let added = self.engine.add_place(&key, &new_folder, project.as_deref(), published, mode.clone());
+                let added = added.and_then(|_| {
                     self.apply_flags(workspace, name);
                     match running {
                         true => self.engine.serve(&id).map(drop),
@@ -1201,10 +1206,10 @@ impl Hub {
     /// which the engine tracks across restarts, is still open, and starts the lane's sync again.
     /// Without that Studio the lane stays closed: the agent opens one as usual.
     fn resume_lane(&self, session: SessionId, relane: Relane) {
-        let Relane { lane, mode, flags: (two_way, playtest_sync), minutes } = relane;
+        let Relane { lane, mode, project, flags: (two_way, playtest_sync), minutes } = relane;
         let target = lane.target.clone();
         let name = target.lane.clone().unwrap_or_default();
-        if self.engine.add_lane(&target.place, &name, &lane.folder, mode).is_err() {
+        if self.engine.add_lane(&target.place, &name, &lane.folder, project.as_deref(), mode).is_err() {
             return;
         }
         if !self.engine.status(&target).is_some_and(|s| s.studio != StudioState::Closed) {
@@ -1401,7 +1406,7 @@ impl Hub {
             let found = discover::project(&folder, Some(&root));
             let name = named(&folder, found.name);
             let mode = found.mode.map(|(mode, _)| mode);
-            self.command(new_places.add(workspace, name, PlaceIds::default(), folder, mode));
+            self.command(new_places.add(workspace, name, PlaceIds::default(), folder, None, mode));
         }
     }
 
@@ -1724,7 +1729,7 @@ impl Handler for Hub {
                 let target = TargetId::lane(&place_key(w.id, &place.name), &lane_key(&copy));
                 let lane = SessionLane { place: place.name.clone(), number: entry.lane, folder, target };
                 let flags = (place.two_way, place.playtest_sync && playtest_sync);
-                Some(Relane { lane, mode: place.mode.clone(), flags, minutes })
+                Some(Relane { lane, mode: place.mode.clone(), project: place.project.clone(), flags, minutes })
             });
             let own = w.agents.iter().find(|a| a.id == agent).and_then(|entry| self.resumed_own(&*w, entry, &copy));
             let (workspace, default_env) = (w.id, w.default_env());
@@ -2131,7 +2136,7 @@ impl Handler for Hub {
             }
             return Ok(None);
         };
-        let (lane, previous, hidden, minutes, mode, (two_way, playtest_sync)) = {
+        let (lane, previous, hidden, minutes, (mode, project), (two_way, playtest_sync)) = {
             let mut state = self.lock();
             let s = Self::session(&state, session)?;
             let (workspace, copy, agent) = (s.workspace, s.copy.clone(), s.agent());
@@ -2165,7 +2170,7 @@ impl Handler for Hub {
                     (1..=u8::MAX).find(|n| !lanes.iter().any(|l| l.number == *n)).unwrap_or(u8::MAX)
                 }),
             };
-            let mode = found.mode.clone();
+            let mode = (found.mode.clone(), found.project.clone());
             let flags = (found.two_way, found.playtest_sync && state.settings.playtest_sync);
             let lane = SessionLane { place: place.clone(), number, folder, target };
             let hidden = state.settings.new_studios.hidden(hidden);
@@ -2191,7 +2196,7 @@ impl Handler for Hub {
                 return Ok(status.studio);
             }
             let (place_name, lane_name) = (lane.target.place.clone(), lane.target.lane.clone().unwrap_or_default());
-            self.engine.add_lane(&place_name, &lane_name, &lane.folder, mode)?;
+            self.engine.add_lane(&place_name, &lane_name, &lane.folder, project.as_deref(), mode)?;
             // A lane follows its place's switches, even while the place itself does not sync.
             if !two_way {
                 self.engine.set_writeback(&lane.target, false)?;

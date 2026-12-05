@@ -40,7 +40,8 @@ pub enum Command {
     AddGame {
         name: String,
         live: u64,
-        places: Vec<(String, u64, PathBuf)>,
+        /// Name, live place ID, folder and chosen project file (see `Place::project`).
+        places: Vec<(String, u64, PathBuf, Option<String>)>,
         mode: SyncMode,
         two_way: bool,
         protected: bool,
@@ -89,6 +90,8 @@ pub enum Command {
         name: String,
         ids: PlaceIds,
         folder: PathBuf,
+        #[serde(default)]
+        project: Option<String>,
         mode: SyncMode,
         two_way: bool,
         protected: bool,
@@ -249,11 +252,16 @@ impl Command {
             }
             Command::AddGame { name, live, places, mode, two_way, protected } => {
                 let mut game = Workspace::new(WorkspaceId(account.next_id()), name.clone(), Some(*live), None);
-                for (place, id, folder) in places {
+                for (place, id, folder, project) in places {
                     let taken: Vec<String> = game.places.iter().map(|p| p.name.clone()).collect();
                     let ids = PlaceIds { live: Some(*id), test: None };
                     let new = Place::new(crate::unique_name(place, &taken), ids, folder.clone(), mode.clone());
-                    game.places.push(Place { two_way: *two_way, protected: *protected, ..new });
+                    game.places.push(Place {
+                        two_way: *two_way,
+                        protected: *protected,
+                        project: project.clone(),
+                        ..new
+                    });
                 }
                 game.reload_skills();
                 account.workspaces.push(game);
@@ -313,12 +321,12 @@ impl Command {
                 account.workspaces[index].rules.apply(*preset);
                 Applied::Account
             }
-            Command::AddPlace { workspace: id, name, ids, folder, mode, two_way, protected } => {
+            Command::AddPlace { workspace: id, name, ids, folder, project, mode, two_way, protected } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 let places = &mut account.workspaces[index].places;
                 let taken: Vec<String> = places.iter().map(|p| p.name.clone()).collect();
                 let place = Place::new(crate::unique_name(name, &taken), *ids, folder.clone(), mode.clone());
-                places.push(Place { two_way: *two_way, protected: *protected, ..place });
+                places.push(Place { two_way: *two_way, protected: *protected, project: project.clone(), ..place });
                 Applied::Account
             }
             Command::EditPlace { workspace: id, place, ids, folder, mode } => {
