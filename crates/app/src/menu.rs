@@ -390,8 +390,11 @@ impl Hangar {
                 .map(|&editor| Row::Item {
                     lead: Lead::Icon(match editor {
                         Editor::Detect => "search",
+                        Editor::VsCode => "vscode",
+                        Editor::Cursor => "cursor",
+                        Editor::Zed => "zed",
+                        Editor::Windsurf => "windsurf",
                         Editor::System => "window",
-                        _ => "file",
                     }),
                     label: editor.label().into(),
                     keys: None,
