@@ -35,7 +35,7 @@ mod vfs;
 mod watch;
 mod writeback;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
