@@ -823,7 +823,7 @@ impl Hangar {
                     self.switch_workspace(new, cx);
                 }
                 // The places the user kept ticked, named by their project files.
-                self.add_found(form.found.iter().filter(|place| place.on));
+                self.add_found_places(form.found.iter().filter(|place| place.on));
                 self.toast("Game created", cx);
                 Ok(())
             }
@@ -1260,7 +1260,7 @@ impl Hangar {
         };
         self.run(Command::SetFolder { workspace: self.workspace_id(), folder });
         if !found.is_empty() {
-            self.add_found(found.iter());
+            self.add_found_places(found.iter());
             let added = match found.len() {
                 1 => "Added the place found there".to_string(),
                 count => format!("Added {count} places found there"),
@@ -1285,7 +1285,7 @@ impl Hangar {
     }
 
     /// Adds found places to the current game, with the user's default switches and sync tool.
-    fn add_found<'a>(&mut self, places: impl Iterator<Item = &'a FoundPlace>) {
+    fn add_found_places<'a>(&mut self, places: impl Iterator<Item = &'a FoundPlace>) {
         let workspace = self.workspace_id();
         for place in places {
             let (folder, project) = (place.folder.clone(), place.project.clone());

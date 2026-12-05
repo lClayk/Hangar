@@ -472,7 +472,7 @@ fn shown_problem(sync: &SyncStatus, old_bridge: bool) -> Option<String> {
 }
 
 /// The agent that last did something on `place`, and when.
-fn last_agent(workspace: &hangar_core::Workspace, place: &str) -> Option<(&hangar_core::Agent, SystemTime)> {
+fn last_agent<'a>(workspace: &'a hangar_core::Workspace, place: &str) -> Option<(&'a hangar_core::Agent, SystemTime)> {
     let worked = workspace.agents.iter().filter(|a| a.place == place);
     worked.filter_map(|a| Some((a, a.events.last()?.at))).max_by_key(|(_, at)| *at)
 }
