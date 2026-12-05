@@ -1999,7 +1999,8 @@ impl Handler for Hub {
     fn run_luau(&self, session: SessionId, call: RunLuau) -> Result<LuauResult, ControlError> {
         self.refresh_diff_soon(session);
         let target = self.playing_target(session, call.context)?;
-        let result = hangar_server::luau_result(self.engine.run_luau(&target, &call));
+        let mut result = hangar_server::luau_result(self.engine.run_luau(&target, &call));
+        result.unverified = self.unverified(&target, call.context);
         let error = (!result.ok).then(|| match &result.value {
             Value::String(text) => text.clone(),
             other => other.to_string(),
@@ -2018,7 +2019,7 @@ impl Handler for Hub {
         let change = change.and_then(|change| serde_json::from_value(change).ok());
         self.record(session, EventKind::StudioTool { tool: tool.into(), change });
         let (result, wrote) = ran.map_err(ControlError::bad)?;
-        Ok(StudioReply { result, wrote })
+        Ok(StudioReply { result, wrote, unverified: self.unverified(&target, call.context) })
     }
 
     fn playtest(&self, session: SessionId, call: Playtest) -> Result<PlaytestStatus, ControlError> {
@@ -2448,6 +2449,15 @@ impl Handler for Hub {
 }
 
 impl Hub {
+    /// Why an Edit-mode call, which waits on the sync barrier, cannot tell whether Studio had the
+    /// latest file edits (see `Engine::unverified`). None in a playtest, which does not wait.
+    fn unverified(&self, target: &TargetId, context: LuauContext) -> Option<String> {
+        if context != LuauContext::Edit {
+            return None;
+        }
+        self.engine.unverified(target).ok().flatten()
+    }
+
     /// Opens a place file in a shown Studio, synced by nothing (`places open`): `file`, inside the
     /// session's working directory, or else a new baseplate in a folder of its own in the temp folder.
     fn open_file(&self, session: SessionId, file: Option<&Path>) -> Result<String, ControlError> {

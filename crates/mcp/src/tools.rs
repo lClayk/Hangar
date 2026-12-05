@@ -699,7 +699,7 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<Reply, String> 
     if !offered.is_some_and(|offered| offered.by(host)) {
         return Err(format!("Unknown tool {name}"));
     }
-    match name {
+    let reply = match name {
         "render" => {
             let rendered = session.call(&parse::<Render>(args)?).map_err(|error| studio::hint(session, error))?;
             let lines: Vec<String> = rendered
@@ -721,7 +721,16 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<Reply, String> 
         }
         "asset" => studio::asset(session, parse(args)?, Value::Object(args.clone())),
         _ => text(session, name, args).map(|text| Reply { text, images: Vec::new() }),
-    }
+    };
+    // Whether Studio had the latest files when Hangar cannot tell; script and playtest say it themselves.
+    let unverified = studio::take_unverified().filter(|_| !matches!(name, "script" | "playtest"));
+    reply.map(|mut reply| {
+        if let Some(unverified) = unverified {
+            reply.text.push('\n');
+            reply.text.push_str(&unverified);
+        }
+        reply
+    })
 }
 
 /// Runs a tool whose result is text alone.

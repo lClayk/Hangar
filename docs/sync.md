@@ -152,8 +152,8 @@ runs Luau always runs against its edit. A Studio handed a hydrate counts once it
 the hydrate went, so nothing runs before it matched or before it has to choose a side (Bridge 7). A
 Studio with an old bridge or a failed patch fails the barrier at once with that reason; a timeout
 names the revision the Studio is at. With Rojo, Argon or a custom command syncing the place, Hangar
-hears nothing back, so `sync barrier` answers `{ unverified }` with why, and a playtest an agent
-starts says so too.
+hears nothing back, so `sync barrier` answers `{ unverified }` with why, and Edit-mode Studio tools,
+run_luau and a playtest an agent starts say so too.
 
 ## Studio to files (writeback)
 

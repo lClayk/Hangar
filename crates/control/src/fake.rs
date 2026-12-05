@@ -98,7 +98,7 @@ impl Handler for Fake {
 
     fn run_luau(&self, session: SessionId, call: RunLuau) -> Result<LuauResult, ControlError> {
         self.record("run_luau", Some(session), &call);
-        Ok(LuauResult { ok: true, value: json!(2), output: Vec::new(), wrote: None })
+        Ok(LuauResult { ok: true, value: json!(2), output: Vec::new(), wrote: None, unverified: None })
     }
 
     fn studio(&self, session: SessionId, call: StudioCall) -> Result<StudioReply, ControlError> {
@@ -112,7 +112,7 @@ impl Handler for Fake {
         };
         let wrote = (call.tool == StudioTool::Set)
             .then(|| StudioWrite { files: vec!["wrote src/Door.model.json".into()], skipped: Vec::new() });
-        Ok(StudioReply { result, wrote })
+        Ok(StudioReply { result, wrote, unverified: None })
     }
 
     fn playtest(&self, session: SessionId, call: Playtest) -> Result<PlaytestStatus, ControlError> {

@@ -6,6 +6,7 @@
 //! Hangar Sync then brings Studio up to date. Everything else changes in Studio, and the host
 //! writes edits to synced instances back to their files (two-way sync).
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
@@ -28,9 +29,25 @@ pub const OUTPUT_LINES: u32 = 200;
 /// every half second).
 const OUTPUT_SETTLE: Duration = Duration::from_millis(700);
 
+thread_local! {
+    /// Why a Studio call on this thread could not confirm Studio had the latest file edits (Rojo or
+    /// Argon syncs the place). Each tool call runs on a thread of its own; `tools::run` adds the note
+    /// to that tool's reply once.
+    static UNVERIFIED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Takes the note this thread's Studio calls left (see `UNVERIFIED`).
+pub fn take_unverified() -> Option<String> {
+    UNVERIFIED.take()
+}
+
 /// Runs a Studio tool. A missing Studio, outside the app, gets how to connect one.
 pub fn call(session: &Session, tool: StudioTool, args: Value, context: LuauContext) -> Result<StudioReply, String> {
-    session.call(&StudioCall { tool, args, context }).map_err(|error| hint(session, error))
+    let reply = session.call(&StudioCall { tool, args, context }).map_err(|error| hint(session, error))?;
+    if reply.unverified.is_some() {
+        UNVERIFIED.set(reply.unverified.clone());
+    }
+    Ok(reply)
 }
 
 /// `error`, saying what to do when no Studio is connected: in the app, open the lane again (its
@@ -108,6 +125,9 @@ pub fn luau(session: &Session, result: LuauResult) -> Result<String, String> {
     };
     output_lines(&mut out, &result.output);
     wrote(&mut out, result.wrote.as_ref(), false);
+    if let Some(unverified) = &result.unverified {
+        let _ = write!(out, "\n{unverified}");
+    }
     match result.ok {
         true => Ok(out),
         false => Err(hint(session, out)),

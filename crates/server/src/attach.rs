@@ -64,9 +64,12 @@ pub fn luau_result(result: Result<Value, String>) -> LuauResult {
                 .collect();
             let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(true);
             let wrote = reply.get("wrote").and_then(|wrote| serde_json::from_value::<StudioWrite>(wrote.clone()).ok());
-            LuauResult { ok, value: reply.get("returnValue").cloned().unwrap_or(Value::Null), output, wrote }
+            let value = reply.get("returnValue").cloned().unwrap_or(Value::Null);
+            LuauResult { ok, value, output, wrote, unverified: None }
         }
-        Err(error) => LuauResult { ok: false, value: Value::String(error), output: Vec::new(), wrote: None },
+        Err(error) => {
+            LuauResult { ok: false, value: Value::String(error), output: Vec::new(), wrote: None, unverified: None }
+        }
     }
 }
 
@@ -102,7 +105,7 @@ impl Handler for Attach {
             .server
             .studio(&self.target, call.tool.name(), call.args, context(call.context))
             .map_err(ControlError::bad)?;
-        Ok(StudioReply { result, wrote })
+        Ok(StudioReply { result, wrote, unverified: None })
     }
 
     fn playtest(&self, _: SessionId, call: PlaytestCall) -> Result<PlaytestStatus, ControlError> {

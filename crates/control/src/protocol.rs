@@ -514,6 +514,10 @@ pub struct LuauResult {
     /// What two-way sync wrote to files for the edits it made in Studio.
     #[serde(default)]
     pub wrote: Option<StudioWrite>,
+    /// A tool Hangar hears nothing from (Rojo, Argon) syncs the place: why it cannot tell whether
+    /// this Edit-mode call saw the latest file edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified: Option<String>,
 }
 
 /// Runs one of the bridge's Studio tools (bridge 8, batch from 9, `Tools.luau`) in the session's Studio, in Edit
@@ -620,6 +624,10 @@ pub struct StudioReply {
     /// What two-way sync wrote to files for the edits it made.
     #[serde(default)]
     pub wrote: Option<StudioWrite>,
+    /// A tool Hangar hears nothing from (Rojo, Argon) syncs the place: why it cannot tell whether
+    /// this Edit-mode call saw the latest file edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified: Option<String>,
 }
 
 /// Starts or stops a playtest in the session's Studio.
