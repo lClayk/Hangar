@@ -3740,21 +3740,13 @@ fn detail(call: &CloudCall, current: &Current) -> Option<String> {
     let pretty = |value: &Value| serde_json::to_string_pretty(value).unwrap_or_default();
     let current = match current {
         Current::NotRead => String::new(),
-        Current::Value(value) => format!("
-
-Current value:
-{}", pretty(value)),
-        Current::Missing => "
-
-Current value: none, no such entry yet".into(),
-        Current::Unavailable => "
-
-Current value unavailable".into(),
+        Current::Value(value) => format!("\n\nCurrent value:\n{}", pretty(value)),
+        Current::Missing => "\n\nCurrent value: none, no such entry yet".into(),
+        Current::Unavailable => "\n\nCurrent value unavailable".into(),
     };
     match call {
         CloudCall::WriteDatastore { value, users, attributes, etag, .. } => {
-            let mut text = format!("New value:
-{}{current}", pretty(value));
+            let mut text = format!("New value:\n{}{current}", pretty(value));
             match users {
                 Some(users) => {
                     let users: Vec<String> = users.iter().map(u64::to_string).collect();
