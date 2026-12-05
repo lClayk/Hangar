@@ -1,11 +1,12 @@
-//! Hidden Studios: the lane Studios no one sees, across every game, behind the eye in the title
-//! bar (shown only while one is hidden). Each row shows the memory its Studio uses, read once when
-//! the list opens, never polled. Closing always asks first: unsaved work in that Studio is lost.
+//! Studios: every open Studio, across every game, behind the Studios button in the title bar
+//! (shown while one is open). Lane Studios come first, shown or hidden, with the memory each uses,
+//! read once when the list opens, never polled; then the user's own Studios. Closing always asks
+//! first: unsaved work in that Studio is lost.
 
 use std::collections::HashMap;
 
 use gpui_kit::*;
-use hangar_core::{Command, LaneStudio, Studio, WorkspaceId};
+use hangar_core::{Command, LaneStudio, OpenStudio, Studio, WorkspaceId};
 
 use crate::forms::{Confirm, Overlay, sheet_header};
 use crate::ipc::ToHost;
@@ -36,16 +37,27 @@ pub fn memory_text(bytes: u64) -> String {
 }
 
 impl Hangar {
-    /// The hidden lane Studios, in the order of their games.
-    pub fn hidden_studios(&self) -> Vec<&LaneStudio> {
+    /// The open lane Studios, shown or hidden, in the order of their games.
+    pub fn lane_studios(&self) -> Vec<&LaneStudio> {
         let order = |s: &&LaneStudio| self.account.workspaces.iter().position(|w| w.id == s.workspace);
-        let hidden = self.studios.iter().filter(|s| s.studio == Studio::Hidden && self.lane_ref(s).is_some());
-        let mut hidden: Vec<&LaneStudio> = hidden.collect();
-        hidden.sort_by_key(|s| (order(s), s.place.clone(), s.lane));
-        hidden
+        let mut lanes: Vec<&LaneStudio> = self.studios.iter().filter(|s| self.lane_ref(s).is_some()).collect();
+        lanes.sort_by_key(|s| (order(s), s.place.clone(), s.lane));
+        lanes
     }
 
-    /// Opens the hidden Studio list and asks the host what each Studio uses now.
+    /// The hidden lane Studios, in the order of their games.
+    pub fn hidden_studios(&self) -> Vec<&LaneStudio> {
+        self.lane_studios().into_iter().filter(|s| s.studio == Studio::Hidden).collect()
+    }
+
+    /// The open Studios that are no lane's: the user's own, as "Lobby" syncs or none does. A lane
+    /// Studio syncs "Lobby lane 2".
+    pub fn own_studios(&self) -> Vec<&OpenStudio> {
+        let lanes: Vec<String> = self.studios.iter().map(|s| format!("{} lane {}", s.place, s.lane)).collect();
+        self.open.iter().filter(|s| !s.syncs.as_ref().is_some_and(|syncs| lanes.contains(syncs))).collect()
+    }
+
+    /// Opens the Studio list and asks the host what each lane Studio uses now.
     pub fn open_hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.memory_seq += 1;
         self.link.send(&ToHost::LaneMemory { id: self.memory_seq });
@@ -83,11 +95,16 @@ impl Hangar {
     }
 }
 
-/// The title bar's eye: how many Studios are hidden, opening their list. None while none is.
+/// The title bar's Studios button: how many Studios are open, and how many of them are hidden,
+/// opening their list. None while none is open.
 pub fn eye(view: &Hangar, cx: &mut Context<Hangar>) -> Option<Stateful<Div>> {
-    let count = view.hidden_studios().len();
+    let count = view.lane_studios().len() + view.own_studios().len();
+    let hidden = view.hidden_studios().len();
     (count > 0).then(|| {
-        let label = if count == 1 { "1 hidden Studio".to_string() } else { format!("{count} hidden Studios") };
+        let mut label = if count == 1 { "1 Studio open".to_string() } else { format!("{count} Studios open") };
+        if hidden > 0 {
+            label.push_str(&format!(", {hidden} hidden"));
+        }
         div()
             .id("hidden-studios")
             .flex()
@@ -102,17 +119,23 @@ pub fn eye(view: &Hangar, cx: &mut Context<Hangar>) -> Option<Stateful<Div>> {
             .hover(|s| s.bg(rgb(c().nav_on)).text_color(rgb(c().title)))
             .tip(tip(label))
             .on_click(cx.listener(|this, _, window, cx| this.open_hidden(window, cx)))
-            .child(icon("eye-off", 16., c().muted))
+            .child(icon("window", 16., c().muted))
             .child(count.to_string())
+            .children((hidden > 0).then(|| {
+                let eye = icon("eye-off", 14., c().muted);
+                div().flex().items_center().gap(px(4.)).pl(px(2.)).child(eye).child(hidden.to_string())
+            }))
     })
 }
 
-/// The hidden Studio list: per Studio its game, place and lane, the agents in it and its memory,
-/// with Show and Close; Show all and Close all under them.
+/// The Studio list: per lane Studio its game, place and lane, the agents in it and its memory, with
+/// Show or Hide and Close; then the user's own Studios with what each syncs; Show all and Close all
+/// for the hidden ones at the end.
 pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
-    let hidden = view.hidden_studios();
-    let several_games = hidden.iter().any(|s| s.workspace != hidden[0].workspace);
-    let rows = hidden.iter().enumerate().filter_map(|(index, studio)| {
+    let lanes = view.lane_studios();
+    let hidden = view.hidden_studios().len();
+    let several_games = lanes.iter().any(|s| s.workspace != lanes[0].workspace);
+    let rows = lanes.iter().enumerate().filter_map(|(index, studio)| {
         let lane = view.lane_ref(studio)?;
         let game = view.account.workspaces.iter().find(|w| w.id == studio.workspace)?;
         let agents: Vec<String> = game
@@ -126,6 +149,8 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
             true => format!("{} · {} lane {}", game.name, studio.place, studio.lane),
             false => format!("{} lane {}", studio.place, studio.lane),
         };
+        let shown = studio.studio == Studio::Shown;
+        let (toggle, to) = if shown { ("Hide", Studio::Hidden) } else { ("Show", Studio::Shown) };
         Some(
             div()
                 .flex()
@@ -133,25 +158,37 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
                 .gap(px(10.))
                 .h(px(40.))
                 .px(px(20.))
-                .child(icon("window", 14., c().muted))
+                .child(icon(if shown { "window" } else { "eye-off" }, 14., c().muted))
                 .child(div().flex_shrink_0().text_color(rgb(c().text)).child(name))
                 .child(meta(agents.join(", ")).flex_1().min_w_0().truncate())
                 .children(memory.map(|bytes| mono(memory_text(bytes)).text_color(rgb(c().muted))))
                 .child(
-                    button_sm(eid("hidden-show", index), "Show", Tone::Secondary)
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_lane_studio(lane, Studio::Shown, cx))),
+                    button_sm(eid("hidden-show", index), toggle, Tone::Secondary)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_lane_studio(lane, to, cx))),
                 )
                 .child(button_sm(eid("hidden-close", index), "Close", Tone::Secondary).on_click(
                     cx.listener(move |this, _, window, cx| this.confirm(Confirm::CloseStudio(Some(lane)), window, cx)),
                 )),
         )
     });
-    let rows: Vec<Div> = rows.collect();
+    let mut rows: Vec<Div> = rows.collect();
+    rows.extend(view.own_studios().into_iter().map(|studio| {
+        let syncs = studio.syncs.as_ref().map_or("Not synced".to_string(), |syncs| format!("Syncs {syncs}"));
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(40.))
+            .px(px(20.))
+            .child(icon("monitor", 14., c().muted))
+            .child(div().flex_shrink_0().text_color(rgb(c().text)).child(studio.name.clone()))
+            .child(meta(syncs).flex_1().min_w_0().truncate())
+    }));
     let body = match rows.is_empty() {
-        true => div().px(px(20.)).py(px(16.)).child(meta("Nothing is hidden.")),
+        true => div().px(px(20.)).py(px(16.)).child(meta("No Studio is open.")),
         false => div().py(px(6.)).children(rows),
     };
-    let footer = (hidden.len() > 1).then(|| {
+    let footer = (hidden > 1).then(|| {
         div()
             .flex()
             .justify_end()
@@ -161,15 +198,15 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
             .border_t_1()
             .border_color(rgb(c().divider))
             .child(
-                button_sm("hidden-show-all", "Show all", Tone::Secondary)
+                button_sm("hidden-show-all", "Show hidden", Tone::Secondary)
                     .on_click(cx.listener(|this, _, _, cx| this.set_all_hidden(Studio::Shown, cx))),
             )
             .child(
-                button_sm("hidden-close-all", "Close all", Tone::Secondary)
+                button_sm("hidden-close-all", "Close hidden", Tone::Secondary)
                     .on_click(cx.listener(|this, _, window, cx| this.confirm(Confirm::CloseStudio(None), window, cx))),
             )
     });
-    div().child(sheet_header("Hidden Studios", "hidden-close-sheet", cx)).child(body).children(footer)
+    div().child(sheet_header("Studios", "hidden-close-sheet", cx)).child(body).children(footer)
 }
 
 #[cfg(test)]

@@ -186,7 +186,7 @@ pub struct Hangar {
     pub form_error_seq: usize,
     pub skill_editor: Option<SkillEditor>,
     pub game_fields: Option<GameFields>,
-    /// What each lane Studio used when the hidden Studio list last opened, and that request's number.
+    /// What each lane Studio used when the Studio list last opened, and that request's number.
     pub lane_memory: crate::hidden::LaneMemory,
     pub memory_seq: u64,
     pub guidance_editor: Option<crate::guidance_view::GuidanceEditor>,
