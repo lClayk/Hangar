@@ -57,6 +57,9 @@ local MAX_WAIT = 2
 local CLONE_LIMIT = 64
 -- The undo steps Hangar records for its own changes to the place (see `recorded`, Sync.collect).
 local SYNC_STEPS = { ["Hangar sync"] = true, ["Hangar: keep files"] = true, ["Hangar pivots"] = true }
+-- The most divergences of each kind a hydrate lists (a map of 15,000 loose parts would make a poll
+-- too big to send); the rest are only counted.
+local MAX_LISTED = 1000
 
 export type Counts = { matched: number, missing: number, extra: number }
 export type Diverged = { differs: { string }, missing: { string }, extra: { any } }
@@ -317,22 +320,25 @@ end
 -- A class's properties: see propertiesOf. `refs` are the readable ones that hold an Instance.
 type Properties = {
 	writable: { string },
+	copied: { string },
 	fixed: { string },
 	tracked: { [string]: boolean },
 	refs: { [string]: boolean },
 }
 local classes: { [string]: Properties } = {}
 
--- A class's properties: writable ones to copy (not Parent), and saved read-only ones (MeshContent,
+-- A class's properties: writable ones (not Parent), and saved read-only ones (MeshContent,
 -- Script.RunContext) that only a new instance can change. Computed read-only properties
 -- (AssemblyMass, AbsoluteSize) are left out: they differ on an unparented copy, and their changes
--- are not edits.
+-- are not edits. `copied` are the writable ones an update copies from its unparented copy: not the
+-- unsaved world-space ones (an Attachment's WorldCFrame, a Model's WorldPivot), which the copy
+-- works out without its parent part or children, and which would move the live instance.
 local function propertiesOf(className: string): Properties
 	local cached = classes[className]
 	if cached then
 		return cached
 	end
-	local properties: Properties = { writable = {}, fixed = {}, tracked = {}, refs = {} }
+	local properties: Properties = { writable = {}, copied = {}, fixed = {}, tracked = {}, refs = {} }
 	for _, property in ReflectionService:GetPropertiesOfClass(className) do
 		local permits = property.Permits
 		if permits and permits.Read ~= nil and property.Name ~= "Parent" then
@@ -341,6 +347,9 @@ local function propertiesOf(className: string): Properties
 			end
 			if permits.Write ~= nil then
 				table.insert(properties.writable, property.Name)
+				if string.sub(property.Name, 1, 5) ~= "World" or property.Serialized == true then
+					table.insert(properties.copied, property.Name)
+				end
 				properties.tracked[property.Name] = true
 			elseif property.Serialized then
 				table.insert(properties.fixed, property.Name)
@@ -1134,8 +1143,8 @@ type States = { mask: { [number]: number }, states: { [number]: Cursor } }
 -- Counts subtrees, not instances: missing are Hangar's nodes this Studio lacks, extra are
 -- Studio-only children of matched instances. Also lists where Studio and the files disagree:
 -- scripts whose Source hash differs and instances whose state differs (`differs`), missing nodes,
--- and extra children where the files own the children (each extra keyed for resolving). Changes
--- nothing in the place.
+-- and extra children where the files own the children (each extra keyed for resolving), each list
+-- at most MAX_LISTED long so the poll carrying them stays small. Changes nothing in the place.
 function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 	if type(roots) ~= "table" then
 		error("hydrate must be a list of services", 0)
@@ -1254,14 +1263,16 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 						statesFound[node.id] = true
 					end
 				end
-				if differs then
+				if differs and #diverged.differs < MAX_LISTED then
 					table.insert(diverged.differs, node.id)
 				end
 				local ok, inside = pcall(hit.GetChildren, hit)
 				match(node.children or {}, if ok then inside else {}, node)
 			else
 				counts.missing += 1
-				table.insert(diverged.missing, node.id)
+				if #diverged.missing < MAX_LISTED then
+					table.insert(diverged.missing, node.id)
+				end
 			end
 		end
 		-- Services Hangar does not sync are not Studio-only instances.
@@ -1269,7 +1280,7 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 			for _, child in children do
 				if not claimed[child] then
 					counts.extra += 1
-					if parent.ignoreUnknownInstances ~= true and child.Archivable then
+					if parent.ignoreUnknownInstances ~= true and child.Archivable and #diverged.extra < MAX_LISTED then
 						local key = `x{#diverged.extra + 1}`
 						foundExtras[key] = child
 						table.insert(
@@ -1328,17 +1339,23 @@ local function needsReplace(live: Instance, copy: Instance): boolean
 end
 
 -- Give `live` exactly the attributes and tags of `copy`, setting only what differs. Markers stay.
+-- An attribute Studio refuses is a warning, never a failed patch.
 local function matchAttributesAndTags(live: Instance, copy: Instance)
 	local attributes = copy:GetAttributes()
 	attributes[ID_ATTRIBUTE] = nil
+	local function set(name: string, value: any)
+		if not pcall(live.SetAttribute, live, name, value) then
+			warn(`[Hangar] Could not set attribute {name} on {live:GetFullName()} from files`)
+		end
+	end
 	for name in live:GetAttributes() do
 		if attributes[name] == nil and not isMarker(name) then
-			live:SetAttribute(name, nil)
+			set(name, nil)
 		end
 	end
 	for name, value in attributes do
 		if live:GetAttribute(name) ~= value then
-			live:SetAttribute(name, value)
+			set(name, value)
 		end
 	end
 	local tags = {}
@@ -1357,9 +1374,10 @@ local function matchAttributesAndTags(live: Instance, copy: Instance)
 end
 
 -- Copy writable properties, attributes and tags from `copy` onto `live`, setting only what
--- differs. References to other instances are kept: the copy has none of them.
+-- differs. References to other instances are kept: the copy has none of them (a patch's `refs` set
+-- them).
 local function copyOnto(live: Instance, copy: Instance)
-	for _, name in propertiesOf(live.ClassName).writable do
+	for _, name in propertiesOf(live.ClassName).copied do
 		local okCopy, wanted = read(copy, name)
 		local okLive, current = read(live, name)
 		if
@@ -1451,7 +1469,8 @@ local function update(change: any)
 			error(`The model for {change.id} is empty`, 0)
 		end
 		local pivot = takePivot(copy)
-		if needsReplace(live, copy) then
+		-- `replace`: Hangar saw a saved property Luau cannot read differ (bridge 20).
+		if change.replace == true or needsReplace(live, copy) then
 			replace(change.id, live, copy)
 			live = copy
 		else
@@ -1529,6 +1548,31 @@ local function add(addition: any)
 	end
 end
 
+-- Point references where the files say, once the rest of a patch is in place (bridge 20). Each of
+-- `refs` is { id, property, target }, no target for none. One that cannot be set is a warning.
+local function setRefs(refs: any)
+	if type(refs) ~= "table" then
+		return
+	end
+	for _, entry in ipairs(refs) do
+		local instance = if type(entry) == "table" and type(entry.id) == "string" then ids[entry.id] else nil
+		local property = if instance then entry.property else nil
+		if instance and type(property) == "string" then
+			local target = if type(entry.target) == "string" then ids[entry.target] else nil
+			local ok, current = read(instance, property)
+			if type(entry.target) == "string" and not target then
+				warn(`[Hangar] {instance:GetFullName()}.{property} points at an instance this Studio lacks`)
+			elseif not ok or current ~= target then
+				if not pcall(function()
+					(instance :: any)[property] = target
+				end) then
+					warn(`[Hangar] Could not set {instance:GetFullName()}.{property} from files`)
+				end
+			end
+		end
+	end
+end
+
 local function applyPatch(patch: any): number
 	for _, id in ipairs(patch.removed or {}) do
 		local instance = if type(id) == "string" then ids[id] else nil
@@ -1543,6 +1587,7 @@ local function applyPatch(patch: any): number
 	for _, change in ipairs(patch.updated or {}) do
 		update(change)
 	end
+	setRefs(patch.refs)
 	return patch.revision
 end
 
@@ -1573,7 +1618,8 @@ function Sync.apply(patch: any): number
 	if type(patch) ~= "table" or type(patch.revision) ~= "number" then
 		error("sync needs a revision", 0)
 	end
-	if next(patch.removed or {}) == nil and next(patch.added or {}) == nil and next(patch.updated or {}) == nil then
+	local empty = next(patch.removed or {}) == nil and next(patch.added or {}) == nil
+	if empty and next(patch.updated or {}) == nil and next(patch.refs or {}) == nil then
 		return patch.revision
 	end
 	local revision = 0

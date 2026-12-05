@@ -2,13 +2,15 @@
 //! values, the way Rojo reads them: either fully qualified (`{"Vector3": [1, 2, 3]}`) or implicit
 //! (`[1, 2, 3]`), where the property's type comes from the reflection database.
 
+use std::collections::BTreeMap;
+
 use rbx_dom_weak::types::{
     Attributes, BinaryString, CFrame, Color3, Color3uint8, Content, ContentId, Enum, Font, FontStyle, FontWeight,
     MaterialColors, Matrix3, NumberRange, Rect, Tags, UDim, UDim2, Variant, VariantType, Vector2, Vector2int16,
     Vector3, Vector3int16,
 };
-use rbx_reflection::DataType;
-use serde_json::Value;
+use rbx_reflection::{DataType, PropertyDescriptor, PropertyKind, PropertySerialization, Scriptability};
+use serde_json::{Map, Value};
 
 pub(crate) fn database() -> &'static rbx_reflection::ReflectionDatabase<'static> {
     rbx_reflection_database::get().unwrap_or_else(|_| rbx_reflection_database::get_bundled())
@@ -19,17 +21,175 @@ pub(crate) fn is_service(class: &str) -> bool {
     database().classes.get(class).is_some_and(|c| c.tags.contains(&rbx_reflection::ClassTag::Service))
 }
 
-/// The type of `class.property`, looked up through its superclasses.
-pub(crate) fn property_type(class: &str, property: &str) -> Option<DataType<'static>> {
+/// `class.property` and the class that declares it, looked up through its superclasses.
+fn descriptor(class: &str, property: &str) -> Option<(&'static str, &'static PropertyDescriptor<'static>)> {
     let db = database();
     let mut current = db.classes.get(class);
     while let Some(descriptor) = current {
         if let Some(prop) = descriptor.properties.get(property) {
-            return Some(prop.data_type.clone());
+            return Some((descriptor.name, prop));
         }
         current = descriptor.superclass.and_then(|s| db.classes.get(s));
     }
     None
+}
+
+/// The type of `class.property`, looked up through its superclasses.
+pub(crate) fn property_type(class: &str, property: &str) -> Option<DataType<'static>> {
+    descriptor(class, property).map(|(_, prop)| prop.data_type.clone())
+}
+
+/// How place files save `prop`; None for an alias of another property.
+fn serialization<'a>(prop: &'a PropertyDescriptor<'static>) -> Option<&'a PropertySerialization<'static>> {
+    match &prop.kind {
+        PropertyKind::Canonical { serialization } => Some(serialization),
+        _ => None,
+    }
+}
+
+/// Whether place files save `class.property` but Luau cannot write it (a union's geometry,
+/// `Model.Scale`), so only a new instance takes a new value.
+pub(crate) fn saved_unwritable(class: &str, property: &str) -> bool {
+    use PropertySerialization::{Serializes, SerializesAs};
+    descriptor(class, property).is_some_and(|(_, prop)| {
+        let saved = matches!(serialization(prop), Some(Serializes | SerializesAs(_)));
+        saved && matches!(prop.scriptability, Scriptability::None | Scriptability::Custom)
+    })
+}
+
+/// A property place files never save, which builds and patches would drop without a word, and
+/// how a file's value of it is kept instead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unsaved {
+    /// In the part's or attachment's `CFrame`: its position.
+    Position,
+    /// In the `CFrame`'s rotation, from degrees turned in Y, X, Z order (`Orientation`) or in X,
+    /// Y, Z order (`Rotation`), as Roblox reads them.
+    Orientation,
+    Rotation,
+    /// The same value under the name it saves as.
+    Renamed(&'static str),
+    /// `BaseScript.Enabled`, saved as `Disabled`.
+    Negated(&'static str),
+    /// `TextColor`, a BrickColor saved as the `TextColor3` color.
+    Color(&'static str),
+    /// `Model.WorldPivot`, saved as `WorldPivotData`.
+    Pivot,
+    /// Saved nowhere: an error naming it.
+    Dropped,
+}
+
+/// How a file's `class.property` is kept when place files never save it; None when they do, or
+/// for a service, whose properties the bridge sets one by one as they are.
+fn unsaved(class: &str, property: &str) -> Option<Unsaved> {
+    let (owner, prop) = descriptor(class, property)?;
+    let saved = !matches!(serialization(prop), Some(PropertySerialization::DoesNotSerialize));
+    if saved || is_service(class) {
+        return None;
+    }
+    Some(match (owner, property) {
+        ("BasePart" | "Attachment", "Position") => Unsaved::Position,
+        ("BasePart" | "Attachment", "Orientation") => Unsaved::Orientation,
+        ("BasePart" | "Attachment", "Rotation") => Unsaved::Rotation,
+        ("Model", "WorldPivot") => Unsaved::Pivot,
+        ("GuiObject", "Transparency") => Unsaved::Renamed("BackgroundTransparency"),
+        ("Sound", "Pitch") => Unsaved::Renamed("PlaybackSpeed"),
+        ("Humanoid", "Health") => Unsaved::Renamed("Health_XML"),
+        ("BaseScript", "Enabled") => Unsaved::Negated("Disabled"),
+        ("TextLabel" | "TextButton" | "TextBox", "TextColor") => Unsaved::Color("TextColor3"),
+        _ => Unsaved::Dropped,
+    })
+}
+
+/// A rotation from degrees about X, Y and Z, turned in Y, X, Z order (`yxz`) or X, Y, Z order.
+fn rotation(degrees: Vector3, yxz: bool) -> Matrix3 {
+    let [x, y, z] = [degrees.x, degrees.y, degrees.z].map(|d| f64::from(d).to_radians());
+    let rx = [[1.0, 0.0, 0.0], [0.0, x.cos(), -x.sin()], [0.0, x.sin(), x.cos()]];
+    let ry = [[y.cos(), 0.0, y.sin()], [0.0, 1.0, 0.0], [-y.sin(), 0.0, y.cos()]];
+    let rz = [[z.cos(), -z.sin(), 0.0], [z.sin(), z.cos(), 0.0], [0.0, 0.0, 1.0]];
+    let times = |a: [[f64; 3]; 3], b: [[f64; 3]; 3]| {
+        let mut out = [[0.0; 3]; 3];
+        for (i, row) in out.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                *cell = (0..3).map(|k| a[i][k] * b[k][j]).sum();
+            }
+        }
+        out
+    };
+    let m = if yxz { times(times(ry, rx), rz) } else { times(times(rx, ry), rz) };
+    let row = |r: [f64; 3]| Vector3::new(r[0] as f32, r[1] as f32, r[2] as f32);
+    Matrix3::new(row(m[0]), row(m[1]), row(m[2]))
+}
+
+/// Keeps `value` of an unsaved `class.key` as the property that saves it, answering that one.
+fn keep(
+    class: &str,
+    key: &str,
+    how: Unsaved,
+    value: Variant,
+    props: &mut BTreeMap<String, Variant>,
+) -> Result<String, String> {
+    let cframe = || match props.get("CFrame") {
+        Some(Variant::CFrame(cframe)) => *cframe,
+        _ => CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity()),
+    };
+    let (saved, kept) = match (how, value) {
+        (Unsaved::Position, Variant::Vector3(position)) => ("CFrame", CFrame { position, ..cframe() }.into()),
+        (Unsaved::Orientation, Variant::Vector3(degrees)) => {
+            ("CFrame", CFrame { orientation: rotation(degrees, true), ..cframe() }.into())
+        }
+        (Unsaved::Rotation, Variant::Vector3(degrees)) => {
+            ("CFrame", CFrame { orientation: rotation(degrees, false), ..cframe() }.into())
+        }
+        (Unsaved::Pivot, Variant::CFrame(pivot)) => ("WorldPivotData", Variant::OptionalCFrame(Some(pivot))),
+        (Unsaved::Renamed(saved), value) => (saved, value),
+        (Unsaved::Negated(saved), Variant::Bool(on)) => (saved, Variant::Bool(!on)),
+        (Unsaved::Color(saved), Variant::BrickColor(color)) => (saved, Color3::from(color.to_color3uint8()).into()),
+        (Unsaved::Dropped, _) => {
+            return Err(format!("{class}.{key} is not saved in place files, so files cannot set it"));
+        }
+        (_, value) => return Err(format!("{class}.{key} cannot take a {:?}", value.ty())),
+    };
+    props.insert(saved.to_string(), kept);
+    Ok(saved.to_string())
+}
+
+/// Reads a file's properties for an instance of `class` into `props`, the way Rojo reads them.
+/// Answers the keys set, and an error per property that fails, with its key. Builds and patches
+/// carry only properties place files save, so one they never save is kept as the one that holds
+/// it (`Position` and `Orientation` in `CFrame`, `Enabled` as `Disabled`), and one with no such
+/// property is an error. A `CFrame` the file sets itself wins over `Position`, `Orientation` and
+/// `Rotation`.
+pub(crate) fn properties(
+    class: &str,
+    values: &Map<String, Value>,
+    props: &mut BTreeMap<String, Variant>,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let (mut keys, mut errors) = (Vec::new(), Vec::new());
+    let in_cframe =
+        |key: &str| matches!(unsaved(class, key), Some(Unsaved::Position | Unsaved::Orientation | Unsaved::Rotation));
+    // Into the CFrame last, rotation before position, so neither undoes the other.
+    let mut order: Vec<&String> = values.keys().filter(|key| !in_cframe(key)).collect();
+    if !values.contains_key("CFrame") {
+        for wanted in [Unsaved::Rotation, Unsaved::Orientation, Unsaved::Position] {
+            order.extend(values.keys().filter(|key| unsaved(class, key) == Some(wanted)));
+        }
+    }
+    for key in order {
+        let read = property(class, key, &values[key.as_str()]).and_then(|value| match unsaved(class, key) {
+            Some(how) => keep(class, key, how, value, props),
+            None => {
+                props.insert(key.clone(), value);
+                Ok(key.clone())
+            }
+        });
+        match read {
+            Ok(saved) => keys.push(saved),
+            Err(e) => errors.push((key.clone(), e)),
+        }
+    }
+    keys.dedup();
+    (keys, errors)
 }
 
 /// A value written as `{"Type": value}`.
@@ -59,14 +219,55 @@ pub(crate) fn property(class: &str, property: &str, value: &Value) -> Result<Var
 
 /// Resolves an attribute value: bools, numbers and strings implicitly, anything else fully qualified.
 pub(crate) fn attribute(value: &Value) -> Result<Variant, String> {
-    if let Some(variant) = qualified(value) {
-        return Ok(variant);
+    let variant = match qualified(value) {
+        Some(variant) => variant,
+        None => match value {
+            Value::Bool(b) => Variant::Bool(*b),
+            Value::Number(n) => Variant::Float64(n.as_f64().unwrap_or_default()),
+            Value::String(s) => Variant::String(s.clone()),
+            _ => {
+                return Err(format!("attribute value {value} needs an explicit type, like {{\"Vector3\": [1, 2, 3]}}"));
+            }
+        },
+    };
+    let fits = matches!(
+        variant,
+        Variant::Bool(_)
+            | Variant::Float64(_)
+            | Variant::Float32(_)
+            | Variant::Int32(_)
+            | Variant::String(_)
+            | Variant::UDim(_)
+            | Variant::UDim2(_)
+            | Variant::BrickColor(_)
+            | Variant::Color3(_)
+            | Variant::Vector2(_)
+            | Variant::Vector3(_)
+            | Variant::CFrame(_)
+            | Variant::NumberSequence(_)
+            | Variant::ColorSequence(_)
+            | Variant::NumberRange(_)
+            | Variant::Rect(_)
+            | Variant::Font(_)
+            | Variant::EnumItem(_)
+    );
+    match fits {
+        true => Ok(variant),
+        false => Err(format!("an attribute cannot hold a {:?}", variant.ty())),
     }
-    match value {
-        Value::Bool(b) => Ok(Variant::Bool(*b)),
-        Value::Number(n) => Ok(Variant::Float64(n.as_f64().unwrap_or_default())),
-        Value::String(s) => Ok(Variant::String(s.clone())),
-        _ => Err(format!("attribute value {value} needs an explicit type, like {{\"Vector3\": [1, 2, 3]}}")),
+}
+
+/// Why Roblox refuses `name` as an attribute name, if it does: at most 100 letters, digits and
+/// underscores, not starting with "RBX".
+fn bad_attribute_name(name: &str) -> Option<&'static str> {
+    if name.is_empty() || name.len() > 100 {
+        Some("an attribute name has 1 to 100 characters")
+    } else if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        Some("an attribute name has only letters, digits and underscores")
+    } else if name.starts_with("RBX") {
+        Some("an attribute name cannot start with RBX")
+    } else {
+        None
     }
 }
 
@@ -77,7 +278,7 @@ pub(crate) fn attributes<'a>(
     errors: &mut Vec<String>,
 ) {
     for (key, value) in values {
-        match attribute(value) {
+        match bad_attribute_name(key).map(str::to_string).map_or_else(|| attribute(value), Err) {
             Ok(variant) => {
                 into.insert(key.clone(), variant);
             }
@@ -170,6 +371,9 @@ fn implicit(ty: &DataType, value: &Value) -> Option<Variant> {
         VariantType::Attributes => {
             let mut attrs = Attributes::new();
             for (key, v) in value.as_object()? {
+                if bad_attribute_name(key).is_some() {
+                    return None;
+                }
                 attrs.insert(key.clone(), attribute(v).ok()?);
             }
             attrs.into()
@@ -218,5 +422,40 @@ mod tests {
         assert_eq!(attribute(&json!(16)), Ok(Variant::Float64(16.0)));
         assert_eq!(attribute(&json!({ "Vector2": [1, 2] })), Ok(Vector2::new(1.0, 2.0).into()));
         assert!(attribute(&json!([1, 2])).is_err());
+    }
+
+    #[test]
+    fn attributes_roblox_refuses_are_errors() {
+        let values = json!({ "Max Health": 1, "RBXSpeed": 1, "Small": { "Vector3int16": [1, 2, 3] }, "Max_Health": 1 });
+        let (mut into, mut errors) = (Attributes::new(), Vec::new());
+        attributes(&mut into, values.as_object().unwrap(), &mut errors);
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert_eq!(into.len(), 1);
+    }
+
+    #[test]
+    fn properties_place_files_never_save_are_kept_as_the_ones_they_do() {
+        let read = |class: &str, values: Value| {
+            let mut props = BTreeMap::new();
+            let (keys, errors) = properties(class, values.as_object().unwrap(), &mut props);
+            (keys, errors, props)
+        };
+        let part = json!({ "Position": [1, 2, 3], "Orientation": [0, 90, 0], "Anchored": true });
+        let (keys, errors, props) = read("Part", part);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(keys, ["Anchored", "CFrame"]);
+        let Some(Variant::CFrame(cframe)) = props.get("CFrame") else { panic!("a CFrame: {props:?}") };
+        assert_eq!(cframe.position, Vector3::new(1.0, 2.0, 3.0));
+        // Turned 90 degrees about Y, its X axis points along Z.
+        let o = cframe.orientation;
+        assert!((o.x.z - 1.0).abs() < 1e-6 && (o.z.x + 1.0).abs() < 1e-6 && (o.y.y - 1.0).abs() < 1e-6, "{o:?}");
+
+        let (_, _, props) = read("Script", json!({ "Enabled": false }));
+        assert_eq!(props.get("Disabled"), Some(&Variant::Bool(true)));
+        let (_, errors, props) = read("WeldConstraint", json!({ "Enabled": false }));
+        assert!(errors[0].1.contains("not saved") && props.is_empty(), "{errors:?}");
+        // A service's go to the bridge, which sets them one by one.
+        let (keys, _, _) = read("Workspace", json!({ "FilteringEnabled": true }));
+        assert_eq!(keys, ["FilteringEnabled"]);
     }
 }

@@ -49,7 +49,7 @@ impl Sourcemap {
 
 impl Kept {
     fn write(&self, tree: &Tree) -> Result<(), String> {
-        let text = tree.sourcemap(false).to_string();
+        let text = tree.sourcemap(true).to_string();
         // Unchanged, it is left alone: luau-lsp reads it again on every write.
         if std::fs::read_to_string(&self.file).is_ok_and(|current| current == text) {
             return Ok(());

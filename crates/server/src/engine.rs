@@ -989,7 +989,7 @@ impl Server {
         let tree = Tree::open(&folder.join(&project))
             .map_err(|error| format!("Sync could not start: {error}"))
             .inspect_err(|error| self.log(id, error))?;
-        let (roots, errors, map) = (tree.watched_roots(), tree.errors(), tree.sourcemap(false));
+        let (roots, errors, map) = (tree.watched_roots(), tree.errors(), tree.sourcemap(true));
         let sourcemap = folder.join("sourcemap.json");
         let written = std::fs::read_to_string(&sourcemap).unwrap_or_default();
         let sync = Arc::new(HangarSync {
@@ -1095,7 +1095,7 @@ impl Server {
         let (patch, errors, rebuilt) = {
             let mut tree = sync.tree();
             let patch = tree.refresh(&paths);
-            let map = patch.is_some().then(|| tree.sourcemap(false));
+            let map = patch.is_some().then(|| tree.sourcemap(true));
             (patch, tree.errors(), (tree.watched_roots(), map))
         };
         self.after_refresh(id, sync, patch, errors, rebuilt, None);
@@ -1391,7 +1391,7 @@ impl Server {
                     watcher.ignore_next_write(path);
                 }
             });
-            let map = done.patch.is_some().then(|| tree.sourcemap(false));
+            let map = done.patch.is_some().then(|| tree.sourcemap(true));
             (done, tree.errors(), (tree.watched_roots(), map))
         };
         self.after_refresh(id, sync, done.patch.clone(), errors, rebuilt, origin);

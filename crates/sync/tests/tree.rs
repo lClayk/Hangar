@@ -4,7 +4,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use hangar_sync::{Format, ID_ATTRIBUTE, Patch, Tree};
+use hangar_sync::{Format, ID_ATTRIBUTE, Patch, SetRef, Tree};
 use rbx_dom_weak::WeakDom;
 use rbx_dom_weak::types::Variant;
 use serde_json::Value;
@@ -259,7 +259,9 @@ fn patches_serialize_to_the_bridge_shape() {
             properties: None,
             attributes: None,
             material_colors: None,
+            replace: true,
         }],
+        refs: vec![SetRef { id: "5".into(), property: "Part0".into(), target: None }],
     };
     assert_eq!(
         patch.to_json(),
@@ -267,7 +269,8 @@ fn patches_serialize_to_the_bridge_shape() {
             "revision": 7,
             "removed": ["3"],
             "added": [{ "parent": "1", "model": "AQID", "owned": ["2"] }],
-            "updated": [{ "id": "4", "source": "print(1)" }],
+            "updated": [{ "id": "4", "source": "print(1)", "replace": true }],
+            "refs": [{ "id": "5", "property": "Part0", "target": null }],
         })
     );
 }
@@ -430,8 +433,13 @@ fn a_service_folder_meta_file_without_its_class_says_what_to_add() {
     assert!(error.message.contains(r#"add "className": "ServerScriptService""#), "{}", error.message);
 }
 
+/// The references a patch sets, as (id, property, target).
+fn refs(patch: &Patch) -> Vec<(String, String, Option<String>)> {
+    patch.refs.iter().map(|r| (r.id.clone(), r.property.clone(), r.target.clone())).collect()
+}
+
 #[test]
-fn references_live_sync_cannot_set_are_errors() {
+fn rojo_references_travel_beside_the_models() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("default.project.json");
     let with = |target: &str, extra: &str| {
@@ -443,14 +451,94 @@ fn references_live_sync_cannot_set_are_errors() {
     };
     write(&project, &with("a", ""));
     let mut tree = Tree::open(&project).unwrap();
-    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
-    // Value retargeted, and a new C pointing outside itself: Studio gets neither live.
+    // Value retargeted, and a new C pointing outside itself.
     let added = r#""C": {"$className": "ObjectValue", "$attributes": {"Rojo_Target_Value": "a"}},"#;
     write(&project, &with("b", added));
-    assert!(tree.refresh(std::slice::from_ref(&project)).is_some());
-    let errors: Vec<String> = tree.errors().into_iter().map(|e| e.message).collect();
-    assert_eq!(errors.len(), 2, "{errors:?}");
-    assert!(errors[0].starts_with("C.Value is a reference") && errors[1].starts_with("Value.Value"), "{errors:?}");
+    let patch = tree.refresh(std::slice::from_ref(&project)).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let at = |path: &str| id(&tree, path);
+    let set = refs(&patch);
+    assert!(set.contains(&(at("Workspace/Value"), "Value".into(), Some(at("Workspace/B")))), "{set:?}");
+    assert!(set.contains(&(at("Workspace/C"), "Value".into(), Some(at("Workspace/A")))), "{set:?}");
+    assert_eq!(set.len(), 2, "{set:?}");
+}
+
+/// A Car model file: a Chassis (red with `red`) holding a Joint welded to it, the Car's
+/// PrimaryPart; with `wheel`, a Wheel with its own Weld to the Chassis, and the Joint's Part1.
+fn car(wheel: bool, red: bool) -> Vec<u8> {
+    use rbx_dom_weak::InstanceBuilder;
+    use rbx_dom_weak::types::Color3;
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let car = dom.insert(root, InstanceBuilder::new("Model").with_name("Car"));
+    let mut chassis = InstanceBuilder::new("Part").with_name("Chassis");
+    if red {
+        chassis = chassis.with_property("Color", Color3::new(1.0, 0.0, 0.0));
+    }
+    let chassis = dom.insert(car, chassis);
+    let joint =
+        dom.insert(chassis, InstanceBuilder::new("WeldConstraint").with_name("Joint").with_property("Part0", chassis));
+    dom.get_by_ref_mut(car).unwrap().properties.insert("PrimaryPart".into(), Variant::Ref(chassis));
+    if wheel {
+        let wheel = dom.insert(car, InstanceBuilder::new("Part").with_name("Wheel"));
+        dom.insert(wheel, InstanceBuilder::new("WeldConstraint").with_name("Weld").with_property("Part0", chassis));
+        dom.get_by_ref_mut(joint).unwrap().properties.insert("Part1".into(), Variant::Ref(wheel));
+    }
+    let mut out = Vec::new();
+    rbx_binary::to_writer(&mut out, &dom, &[car]).unwrap();
+    out
+}
+
+#[test]
+fn model_file_references_reach_new_and_replaced_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(
+        &project,
+        r#"{"name": "Game", "tree": {"$className": "DataModel", "Workspace": {"Car": {"$path": "Car.rbxm"}}}}"#,
+    );
+    let model = dir.path().join("Car.rbxm");
+    std::fs::write(&model, car(false, false)).unwrap();
+    let mut tree = Tree::open(&project).unwrap();
+    // A new Wheel welded to the Chassis, and the Joint pointed at it: neither travels in a model.
+    std::fs::write(&model, car(true, false)).unwrap();
+    let patch = tree.refresh(std::slice::from_ref(&model)).unwrap();
+    let at = |path: &str| id(&tree, path);
+    let chassis = Some(at("Workspace/Car/Chassis"));
+    let set = refs(&patch);
+    assert!(set.contains(&(at("Workspace/Car/Wheel/Weld"), "Part0".into(), chassis.clone())), "{set:?}");
+    assert!(set.contains(&(at("Workspace/Car/Chassis/Joint"), "Part1".into(), Some(at("Workspace/Car/Wheel")))));
+    assert_eq!(set.len(), 2, "{set:?}");
+    // The Chassis's model is sent, so what points at it is set again, in case Studio replaced it.
+    std::fs::write(&model, car(true, true)).unwrap();
+    let patch = tree.refresh(std::slice::from_ref(&model)).unwrap();
+    let at = |path: &str| id(&tree, path);
+    let set = refs(&patch);
+    for (referrer, property) in [("Workspace/Car", "PrimaryPart"), ("Workspace/Car/Chassis/Joint", "Part0")] {
+        assert!(set.contains(&(at(referrer), property.into(), chassis.clone())), "{referrer}: {set:?}");
+    }
+    assert!(set.contains(&(at("Workspace/Car/Wheel/Weld"), "Part0".into(), chassis.clone())), "{set:?}");
+}
+
+#[test]
+fn rojo_jsonc_files_load_like_their_json_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(&project, r#"{"name": "Game", "tree": {"$className": "Folder", "Src": {"$path": "src"}}}"#);
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    write(&dir.path().join("src/Door.model.jsonc"), "// a door\n{\"className\": \"Part\"}");
+    write(&dir.path().join("src/Config.jsonc"), "{ \"speed\": 2, /* fast */ }");
+    write(&dir.path().join("src/Config.meta.jsonc"), "{ \"attributes\": { \"Tuned\": true } }");
+    let tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let hydrated = tree.hydrate();
+    let children = hydrated["children"][0]["children"].as_array().unwrap();
+    let class = |name: &str| children.iter().find(|c| c["name"] == name).map(|c| c["className"].clone());
+    assert_eq!(class("Door"), Some(Value::from("Part")));
+    assert_eq!(class("Config"), Some(Value::from("ModuleScript")));
+    let dom = common::read(&tree.build(Format::Rbxm).unwrap());
+    let config = dom.descendants().find(|i| i.name == "Config").unwrap().referent();
+    assert_eq!(attribute(&dom, config, "Tuned"), Some(Variant::Bool(true)));
 }
 
 #[test]

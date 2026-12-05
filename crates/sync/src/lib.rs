@@ -9,7 +9,7 @@
 //! if let Some(patch) = tree.refresh(&changed) {         // None when nothing changed
 //!     send(patch.to_json());                            // the bridge's `sync` message
 //! }
-//! tree.sourcemap(false);  tree.hydrate();  tree.errors();  tree.owner(&id);
+//! tree.sourcemap(true);  tree.hydrate();  tree.errors();  tree.owner(&id);
 //! tree.build(Format::Rbxl)?;                            // what `rojo build` writes, without ids
 //!
 //! // Studio to files: write a Studio's changes where each instance's content lives.
@@ -67,6 +67,18 @@ pub struct Patch {
     /// Whole new subtrees, parents before children.
     pub added: Vec<Added>,
     pub updated: Vec<Updated>,
+    /// Reference properties to set once the rest is applied (bridge 20): those that changed, those
+    /// an added subtree points at outside itself, and those of and into an instance whose model was
+    /// sent, which Studio may have replaced. A model carries no references out of itself.
+    pub refs: Vec<SetRef>,
+}
+
+/// One reference to set in Studio: `id`'s `property` to the instance `target`, or to nil.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SetRef {
+    pub id: Id,
+    pub property: String,
+    pub target: Option<Id>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,6 +110,9 @@ pub struct Updated {
     /// changed. Studio has no property for them (only `Terrain:SetMaterialColor`), so they travel
     /// apart from `model`.
     pub material_colors: Option<Value>,
+    /// The model must replace the instance rather than be copied onto it: a saved property Luau
+    /// cannot write differs, such as a union's geometry (bridge 20).
+    pub replace: bool,
 }
 
 impl Added {
@@ -110,7 +125,7 @@ impl Added {
 
 impl Patch {
     fn is_empty(&self) -> bool {
-        self.removed.is_empty() && self.added.is_empty() && self.updated.is_empty()
+        self.removed.is_empty() && self.added.is_empty() && self.updated.is_empty() && self.refs.is_empty()
     }
 
     /// The bridge's `sync` message (see docs/sync.md); models are base64.
@@ -140,15 +155,23 @@ impl Patch {
                 if let Some(colors) = &u.material_colors {
                     map.insert("materialColors".into(), colors.clone());
                 }
+                if u.replace {
+                    map.insert("replace".into(), json!(true));
+                }
                 Value::Object(map)
             })
             .collect();
-        json!({
+        let mut message = json!({
             "revision": self.revision,
             "removed": self.removed,
             "added": self.added.iter().map(Added::to_json).collect::<Vec<_>>(),
             "updated": updated,
-        })
+        });
+        if !self.refs.is_empty() {
+            let refs = self.refs.iter().map(|r| json!({ "id": r.id, "property": r.property, "target": r.target }));
+            message["refs"] = Value::Array(refs.collect());
+        }
+        message
     }
 }
 
