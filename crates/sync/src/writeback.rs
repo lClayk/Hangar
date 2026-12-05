@@ -919,7 +919,8 @@ impl<'a> Plan<'a> {
     }
 
     fn added(&mut self, index: usize, parent: &str, model: &[u8], holds: bool) -> Result<(), String> {
-        let dom = read_model(model)?;
+        let mut dom = read_model(model)?;
+        strip_markers(&mut dom);
         let root = dom.root().children()[0];
         let (parent_node, place) = self.locate(parent)?;
         let mark = self.mark();
@@ -1612,6 +1613,26 @@ const BRIDGE_MARKERS: [&str; 5] = [ID_ATTRIBUTE, "HangarToken", "HangarActive", 
 /// the bridge's own, and `__` names other tools set (robloxstudio-mcp's `__MCPTopologyMode`).
 fn is_marker(name: &str) -> bool {
     BRIDGE_MARKERS.contains(&name) || name.starts_with("__")
+}
+
+/// Drops marker attributes from every instance of a model Studio sent, so no file writeback writes
+/// from it (a binary or XML model file included) holds them.
+fn strip_markers(dom: &mut WeakDom) {
+    let mut stack = vec![dom.root_ref()];
+    while let Some(r) = stack.pop() {
+        let Some(instance) = dom.get_by_ref_mut(r) else { continue };
+        stack.extend(instance.children().iter().copied());
+        let Some(Variant::Attributes(attributes)) = instance.properties.get_mut(&"Attributes".into()) else {
+            continue;
+        };
+        if attributes.iter().any(|(key, _)| is_marker(key)) {
+            let mut kept = Attributes::new();
+            for (key, value) in attributes.iter().filter(|(key, _)| !is_marker(key)) {
+                kept.insert(key.clone(), value.clone());
+            }
+            *attributes = kept;
+        }
+    }
 }
 
 /// Attributes without markers, strings as text.
