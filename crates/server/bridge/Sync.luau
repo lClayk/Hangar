@@ -166,7 +166,8 @@ end
 
 -- ------------------------------------------------------------- watching
 
-type Dirty = { name: boolean?, source: boolean?, props: boolean? }
+-- What changed of an instance; `refs` names the reference properties (bridge 20).
+type Dirty = { name: boolean?, source: boolean?, props: boolean?, refs: { [string]: boolean }? }
 
 local watching = false
 local send: ((changes: { any }) -> any?)? = nil
@@ -208,7 +209,27 @@ local function mark(instance: Instance, what: string)
 	schedule()
 end
 
-type Properties = { writable: { string }, fixed: { string }, tracked: { [string]: boolean } }
+-- A reference property changed, which a copy of the instance alone cannot carry: Hangar is told
+-- its name, so the user hears it was not written.
+local function markRef(instance: Instance, name: string)
+	if applying > 0 or not watching then
+		return
+	end
+	local entry: Dirty = dirty[instance] or {}
+	local refs: { [string]: boolean } = entry.refs or {}
+	refs[name] = true
+	entry.refs = refs
+	dirty[instance] = entry
+	schedule()
+end
+
+-- A class's properties: see propertiesOf. `refs` are the readable ones that hold an Instance.
+type Properties = {
+	writable: { string },
+	fixed: { string },
+	tracked: { [string]: boolean },
+	refs: { [string]: boolean },
+}
 local classes: { [string]: Properties } = {}
 
 -- A class's properties: writable ones to copy (not Parent), and saved read-only ones (MeshContent,
@@ -220,10 +241,13 @@ local function propertiesOf(className: string): Properties
 	if cached then
 		return cached
 	end
-	local properties: Properties = { writable = {}, fixed = {}, tracked = {} }
+	local properties: Properties = { writable = {}, fixed = {}, tracked = {}, refs = {} }
 	for _, property in ReflectionService:GetPropertiesOfClass(className) do
 		local permits = property.Permits
 		if permits and permits.Read ~= nil and property.Name ~= "Parent" then
+			if property.Type and property.Type.InstanceType ~= nil then
+				properties.refs[property.Name] = true
+			end
 			if permits.Write ~= nil then
 				table.insert(properties.writable, property.Name)
 				properties.tracked[property.Name] = true
@@ -269,11 +293,16 @@ watchOne = function(instance: Instance)
 	local list = {}
 	parentAt[instance] = instance.Parent
 	if instance:IsA("ValueBase") then
-		-- A ValueBase's Changed fires only for Value.
+		-- A ValueBase's Changed fires only for Value, a reference on an ObjectValue.
+		local ref = propertiesOf(instance.ClassName).refs.Value == true
 		table.insert(
 			list,
 			instance.Changed:Connect(function()
-				mark(instance, "props")
+				if ref then
+					markRef(instance, "Value")
+				else
+					mark(instance, "props")
+				end
 			end)
 		)
 		table.insert(
@@ -291,7 +320,8 @@ watchOne = function(instance: Instance)
 			end)
 		)
 	else
-		local tracked = propertiesOf(instance.ClassName).tracked
+		local properties = propertiesOf(instance.ClassName)
+		local tracked, refs = properties.tracked, properties.refs
 		table.insert(
 			list,
 			instance.Changed:Connect(function(property: string)
@@ -301,6 +331,8 @@ watchOne = function(instance: Instance)
 					moved(instance)
 				elseif property == "Source" then
 					mark(instance, "source")
+				elseif refs[property] then
+					markRef(instance, property)
 				elseif tracked[property] then
 					mark(instance, "props")
 				end
@@ -642,6 +674,13 @@ flush = function()
 			end
 			if what.props then
 				table.insert(changes, { kind = "properties", id = id, model = propertyModel(instance) })
+			end
+			if what.refs then
+				local names = {}
+				for name in what.refs do
+					table.insert(names, name)
+				end
+				table.insert(changes, { kind = "refs", id = id, names = names })
 			end
 		end
 	end
@@ -1137,6 +1176,10 @@ end
 -- A project file's JSON value as the type `current` has, or nil when it does not fit.
 local function fromJson(current: any, json: any): any
 	local kind = typeof(current)
+	-- A fully qualified value ({ "UDim2": [[0.5, 10], [0, -4]] }) reads as its inner form.
+	if type(json) == "table" and json[kind] ~= nil then
+		json = json[kind]
+	end
 	if kind == typeof(json) and (kind == "boolean" or kind == "number" or kind == "string") then
 		return json
 	elseif kind == "EnumItem" then
