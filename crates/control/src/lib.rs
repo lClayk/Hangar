@@ -22,7 +22,7 @@ mod server;
 pub use client::{Client, ClientError};
 pub use hangar_core::data_dir;
 pub use protocol::*;
-pub use server::{ControlServer, MAX_BODY, Notifier, WAIT};
+pub use server::{ControlServer, MAX_BODY, MAX_MODEL, Notifier, WAIT};
 
 use std::path::PathBuf;
 

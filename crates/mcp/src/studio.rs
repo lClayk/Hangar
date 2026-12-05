@@ -1056,6 +1056,14 @@ fn load_model(session: &Session, args: Value, context: LuauContext) -> Result<St
     let parent = args["parent"].as_str().ok_or("load needs parent")?;
     let bytes = std::fs::read(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     let model = if xml { to_binary(&bytes)? } else { bytes };
+    if model.len() > hangar_control::MAX_MODEL {
+        return Err(format!(
+            "{} is {} MB; instance load takes models up to {} MB. Split it into smaller model files.",
+            shown(session.cwd(), &path.to_string_lossy()),
+            model.len().div_ceil(1024 * 1024),
+            hangar_control::MAX_MODEL / (1024 * 1024)
+        ));
+    }
     let data = base64::engine::general_purpose::STANDARD.encode(model);
     let reply = call(session, StudioTool::Load, json!({ "parent": parent, "data": data }), context)?;
     let loaded = reply.result["loaded"].as_array().cloned().unwrap_or_default();

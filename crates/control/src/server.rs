@@ -14,8 +14,10 @@ use serde_json::{Value, json};
 use crate::protocol::{self, ActionReply, ApprovalId, Call, Handler, ImportFolder, Register, SessionId, WaitApproval};
 use crate::{ControlError, bridge_control_path, control_path};
 
-/// The largest call body, enough for long Luau.
-pub const MAX_BODY: usize = 1024 * 1024;
+/// The largest model file a call carries (instance load sends it base64). Asset kits pass 1 MB.
+pub const MAX_MODEL: usize = 32 * 1024 * 1024;
+/// The largest call body: long Luau, or a model file at its largest, base64, with room to spare.
+pub const MAX_BODY: usize = MAX_MODEL.div_ceil(3) * 4 + 1024 * 1024;
 /// How long the server holds an approval wait before answering "still waiting". Under the 60 s
 /// tool timeout some MCP clients use, with room for the call around it.
 pub const WAIT: Duration = Duration::from_secs(45);
