@@ -186,6 +186,7 @@ struct Asked {
 }
 
 /// What an approval runs once allowed.
+#[derive(Clone)]
 enum Job {
     Cloud(CloudCall),
     /// A change to the game's places, already resolved (see `Hub::place_change`).
