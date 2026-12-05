@@ -29,7 +29,7 @@ use crate::rojo_view::PullSheet;
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::ui::*;
-use crate::view::{Hangar, Page, Picked, Section, SkillSave, eid};
+use crate::view::{Hangar, Page, Picked, Section, SkillSave, eid, skills_page};
 
 pub enum Overlay {
     Key(KeyForm),
@@ -960,7 +960,7 @@ impl Hangar {
                 if let Err(error) = skills::delete(self.workspace().folder.as_deref(), &skill) {
                     self.show_notice(format!("Could not delete {}'s folder: {error}", skill.name));
                 }
-                self.go(Page::Skills, cx);
+                self.go(skills_page(skill.scope), cx);
             }
             Confirm::ReplaceRojoManager => self.install_rojo_plugin(true, cx),
             Confirm::RemovePicture(index) => self.remove_picture(index, cx),
@@ -1002,6 +1002,7 @@ impl Hangar {
             ("Places", "cube", Page::Places),
             ("Rules", "shield", Page::Rules),
             ("Skills", "book", Page::Skills),
+            ("Global skills", "book", Page::GlobalSkills),
         ];
         let mut actions = vec![("Add key", "key", Target::AddKey), ("New game", "plus", Target::NewGame)];
         if !self.account.workspaces.is_empty() {
@@ -1018,13 +1019,10 @@ impl Hangar {
                 .enumerate()
                 .map(move |(i, a)| hit(a.title.clone(), "Agent", "bot", Target::Agent(w, i)))
         }));
-        all.extend(
-            workspace
-                .skills
-                .iter()
-                .enumerate()
-                .map(|(i, s)| hit(skill_name(s), "Skill", "book", Target::Page(Page::Skill(i)))),
-        );
+        all.extend(workspace.skills.iter().enumerate().map(|(i, s)| {
+            let kind = if s.scope == SkillScope::Global { "Global skill" } else { "Skill" };
+            hit(skill_name(s), kind, "book", Target::Page(Page::Skill(i)))
+        }));
         all.extend(workspace.places.iter().map(|p| hit(p.name.clone(), "Place", "cube", Target::Page(Page::Places))));
         all.extend(self.account.keys.iter().map(|k| hit(k.name.clone(), "Key", "key", Target::Page(Page::Keys))));
         all.extend(
@@ -1102,7 +1100,7 @@ impl Hangar {
         if let Err(error) = skills::delete(self.workspace().folder.as_deref(), &skill) {
             eprintln!("Could not delete the skill's folder: {error}");
         }
-        self.page = Page::Skills;
+        self.page = skills_page(skill.scope);
         Some(index)
     }
 
@@ -1183,7 +1181,7 @@ impl Hangar {
                         _ => self.skill_editor = None,
                     }
                 }
-                None => self.go(Page::Skills, cx),
+                None => self.go(skills_page(open.scope), cx),
             }
         }
         cx.notify();
