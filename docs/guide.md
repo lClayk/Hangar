@@ -65,7 +65,7 @@ Defaults for new places are in Settings > Places. Click a place's sync status fo
 - **One agent:** an agent in the game folder uses your open Studio, like you would. Agents there share it, and it stays open when they leave.
 - **Several agents:** an agent in its own working copy, like a git worktree, gets a **lane**: its own Studio, synced from its copy. It opens shown unless the agent hides it; Settings > Agents > New Studio windows can force shown or hidden. Agents in the same folder share a lane.
 
-Lanes show under their place on the Places page, with their changed files. The eye in the title bar counts hidden Studios and lets you show or close them; the tray lists them too.
+Lanes show under their place on the Places page, with their changed files. While any Studio is open, the Studios button in the title bar counts them and how many are hidden. It lists every lane Studio to show, hide or close, then your own Studios with the place each syncs. The tray lists the hidden ones too.
 
 Playtests in a hidden Studio never grab your cursor. Keep your cursor in Settings > Agents sets whether agents may ask for the same in a shown Studio.
 

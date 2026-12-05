@@ -162,7 +162,7 @@ pub enum ToWindow {
     },
 }
 
-/// The memory one lane Studio uses, with its playtest Studios, for the hidden Studio list.
+/// The memory one lane Studio uses, with its playtest Studios, for the Studio list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneMemory {
     pub workspace: WorkspaceId,
