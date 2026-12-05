@@ -3,7 +3,7 @@
 //! [`Patch`] for the bridge, and builds place files, model files and sourcemaps. No networking.
 //!
 //! ```text
-//! let mut tree = Tree::open(&project_file)?;           // *.project.json (jsonc allowed)
+//! let mut tree = Tree::open(&project_file)?;           // *.project.json(c), comments allowed
 //! let place = tree.place_file(&[("HangarToken", token)])?;  // rbxl, HangarId on every instance
 //! let watcher = Watcher::new(tree.watched_roots(), move |paths| { /* tree.refresh(&paths) */ })?;
 //! if let Some(patch) = tree.refresh(&changed) {         // None when nothing changed
@@ -50,6 +50,7 @@ use vfs::{Vfs, normalize};
 pub use dom::{ID_ATTRIBUTE, read_binary, source_hash};
 pub use import::{ImportRoot, Imported, import};
 pub use journal::JOURNAL_ENTRIES;
+pub use project::{ProjectInfo, is_project_file, project_info};
 pub use vfs::inside;
 pub use watch::Watcher;
 pub use writeback::{Change, FileAction, FileChange, Skipped, WriteBack};

@@ -1,6 +1,45 @@
 //! Rojo's file formats that describe instances: project files, `.meta.json` and `.model.json`.
 
+use std::path::Path;
+
 use serde_json::{Map, Value};
+
+/// The files that make their folder a project, in Rojo's order of preference.
+pub(crate) const DEFAULT_PROJECTS: [&str; 2] = ["default.project.json", "default.project.jsonc"];
+
+/// Whether a file name is a Rojo project file's: `*.project.json` or `*.project.jsonc`.
+pub fn is_project_file(name: &str) -> bool {
+    name.ends_with(".project.json") || name.ends_with(".project.jsonc")
+}
+
+/// A project's name when its file gives none, as Rojo makes one up: a default project takes its
+/// folder's name, any other its file's name without the extension.
+fn fallback_name(file: &Path) -> Option<String> {
+    let name = file.file_name()?.to_str()?;
+    if DEFAULT_PROJECTS.contains(&name) {
+        return Some(file.parent()?.file_name()?.to_str()?.to_string());
+    }
+    let stem = name.strip_suffix(".project.json").or_else(|| name.strip_suffix(".project.jsonc"))?;
+    Some(stem.to_string())
+}
+
+/// What a host reads from a project file before serving it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectInfo {
+    pub name: String,
+    /// `servePlaceIds`: when set, only Studios open on these places may sync the project.
+    pub serve_place_ids: Option<Vec<u64>>,
+}
+
+/// Reads a project file's name (made up as Rojo does when it has none) and `servePlaceIds`.
+pub fn project_info(file: &Path) -> Result<ProjectInfo, String> {
+    let shown = file.display();
+    let bytes = std::fs::read(file).map_err(|e| format!("Could not read {shown}: {e}"))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| format!("{shown} is not valid UTF-8"))?;
+    let absolute = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    let project = Project::parse(text, &absolute).map_err(|e| format!("{shown}: {e}"))?;
+    Ok(ProjectInfo { name: project.name, serve_place_ids: project.serve_place_ids })
+}
 
 /// Parses JSON the way Rojo does: comments and trailing commas allowed.
 pub(crate) fn parse_json(text: &str) -> Result<Value, String> {
@@ -9,10 +48,11 @@ pub(crate) fn parse_json(text: &str) -> Result<Value, String> {
     value.ok_or_else(|| "file contains no JSON value".to_string())
 }
 
-/// A `*.project.json` file.
+/// A `*.project.json` (or `.jsonc`) file.
 #[derive(Debug)]
 pub(crate) struct Project {
     pub name: String,
+    pub serve_place_ids: Option<Vec<u64>>,
     pub tree: ProjectNode,
     pub glob_ignore_paths: Vec<String>,
     pub sync_rules: Vec<SyncRule>,
@@ -49,10 +89,20 @@ fn object(value: &Value, what: &str) -> Result<Map<String, Value>, String> {
 }
 
 impl Project {
-    pub fn parse(text: &str) -> Result<Project, String> {
+    /// Parses the project file `file` holding `text`.
+    pub fn parse(text: &str, file: &Path) -> Result<Project, String> {
         let value = parse_json(text)?;
         let map = value.as_object().ok_or("a project must be a JSON object")?;
-        let name = string(map.get("name").ok_or("the project has no \"name\"")?, "name")?;
+        let name = match map.get("name") {
+            Some(name) => string(name, "name")?,
+            None => fallback_name(file).ok_or("the project has no \"name\"")?,
+        };
+        let place_id = |id: &Value| id.as_u64().ok_or("servePlaceIds entries must be place IDs");
+        let serve_place_ids = match map.get("servePlaceIds") {
+            Some(Value::Array(ids)) => Some(ids.iter().map(place_id).collect::<Result<Vec<u64>, _>>()?),
+            Some(Value::Null) | None => None,
+            Some(_) => return Err("servePlaceIds must be an array".into()),
+        };
         let tree = ProjectNode::parse(map.get("tree").ok_or("the project has no \"tree\"")?, "tree")?;
         let glob_ignore_paths = match map.get("globIgnorePaths") {
             Some(Value::Array(items)) => {
@@ -78,7 +128,7 @@ impl Project {
             None => Vec::new(),
         };
         let emit_legacy_scripts = map.get("emitLegacyScripts").and_then(Value::as_bool);
-        Ok(Project { name, tree, glob_ignore_paths, sync_rules, emit_legacy_scripts })
+        Ok(Project { name, serve_place_ids, tree, glob_ignore_paths, sync_rules, emit_legacy_scripts })
     }
 }
 

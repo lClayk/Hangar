@@ -61,6 +61,13 @@ pub enum Change {
         parent: Id,
         model: Vec<u8>,
     },
+    /// Reference properties Studio changed (PrimaryPart, ObjectValue.Value), by name. Studio's copy
+    /// of an instance alone loses its references, so they come apart (bridge 20); files do not get
+    /// them, and each is reported as skipped.
+    Refs {
+        id: Id,
+        names: Vec<String>,
+    },
 }
 
 impl Change {
@@ -83,6 +90,11 @@ impl Change {
             }
         };
         let needed = |key: &str| model(key)?.ok_or_else(|| format!("a change needs \"{key}\""));
+        let names = || -> Result<Vec<String>, String> {
+            let names = value.get("names").and_then(Value::as_array).ok_or("a change needs \"names\"")?;
+            let name = |n: &Value| n.as_str().map(str::to_string).ok_or_else(|| "names must be strings".to_string());
+            names.iter().map(name).collect()
+        };
         Ok(match value.get("kind").and_then(Value::as_str) {
             Some("source") => Change::Source { id: text("id")?, source: text("source")? },
             Some("name") => Change::Name { id: text("id")?, name: text("name")? },
@@ -90,6 +102,7 @@ impl Change {
             Some("added") => Change::Added { parent: text("parent")?, model: needed("model")? },
             Some("removed") => Change::Removed { id: text("id")? },
             Some("moved") => Change::Moved { id: text("id")?, parent: text("parent")?, model: needed("model")? },
+            Some("refs") => Change::Refs { id: text("id")?, names: names()? },
             other => return Err(format!("unknown change kind {other:?}")),
         })
     }
@@ -101,7 +114,8 @@ impl Change {
             | Change::Name { id, .. }
             | Change::Properties { id, .. }
             | Change::Removed { id }
-            | Change::Moved { id, .. } => id,
+            | Change::Moved { id, .. }
+            | Change::Refs { id, .. } => id,
             Change::Added { parent, .. } => parent,
         }
     }
@@ -419,6 +433,17 @@ impl<'a> Plan<'a> {
             Change::Added { parent, model } => self.added(index, parent, model),
             Change::Removed { id } => self.removed(id),
             Change::Moved { id, parent, model } => self.moved(index, id, parent, model),
+            Change::Refs { id, names } => {
+                let at = self.tree.instance_path(id).unwrap_or_else(|| id.clone());
+                for name in names {
+                    let reason = format!(
+                        "{name} is a reference, which is not written to files (a Rojo_Target_{name} attribute \
+                         naming a Rojo_Id keeps one)"
+                    );
+                    self.skip(at.clone(), reason);
+                }
+                Ok(())
+            }
         };
         if let Err(reason) = result {
             let at = self.tree.instance_path(change.id()).unwrap_or_else(|| change.id().to_string());
@@ -439,7 +464,7 @@ impl<'a> Plan<'a> {
         let node = tree.node(id).ok_or("Hangar no longer has this instance")?;
         let owner = node.owner.clone().ok_or("it comes from no file")?;
         let name = file_name(&owner);
-        let place = if name.ends_with(".project.json") {
+        let place = if crate::is_project_file(&name) {
             Where::Project
         } else if !owner.exists() {
             let shown = self.shown(&owner);
@@ -1194,13 +1219,18 @@ pub(crate) fn default(class: &str, property: &str) -> Option<&'static Variant> {
     None
 }
 
-/// Attributes without the id Hangar stamps, strings as text.
+/// Attributes the bridge keeps on ServerStorage, which files never hold.
+const BRIDGE_MARKERS: [&str; 5] = [ID_ATTRIBUTE, "HangarToken", "HangarActive", "HangarPort", "HangarPlace"];
+
+/// Whether an attribute is a marker, not part of what files hold, as the bridge's `isMarker` has it:
+/// the bridge's own, and `__` names other tools set (robloxstudio-mcp's `__MCPTopologyMode`).
+fn is_marker(name: &str) -> bool {
+    BRIDGE_MARKERS.contains(&name) || name.starts_with("__")
+}
+
+/// Attributes without markers, strings as text.
 fn clean_attributes(attributes: &Attributes) -> BTreeMap<String, Variant> {
-    attributes
-        .iter()
-        .filter(|(key, _)| key.as_str() != ID_ATTRIBUTE)
-        .map(|(key, value)| (key.clone(), text(value)))
-        .collect()
+    attributes.iter().filter(|(key, _)| !is_marker(key)).map(|(key, value)| (key.clone(), text(value))).collect()
 }
 
 /// A string read back from a binary file as a BinaryString, as text.
@@ -1276,7 +1306,7 @@ fn changed<'v>(node: &Node, copy: impl Iterator<Item = (&'v str, &'v Variant)>) 
 }
 
 /// The properties files hold for a Studio instance: those written that differ from the class
-/// default, attributes without Hangar's id. Refs are left out.
+/// default, attributes without markers. Refs are left out.
 fn kept<'v>(class: &str, props: impl Iterator<Item = (&'v str, &'v Variant)>) -> BTreeMap<String, Variant> {
     let mut out = BTreeMap::new();
     for (key, value) in props {
@@ -1366,7 +1396,8 @@ fn enum_name(enum_name: &str, value: &Variant) -> Option<&'static str> {
 }
 
 /// A property value as a project file holds it, the way Rojo reads it back as the same value:
-/// implicit where it has the property's type (`[1, 2, 3]` for a Vector3), else fully qualified.
+/// implicit where Rojo 7 reads that form (`[1, 2, 3]` for a Vector3, not a UDim2), else fully
+/// qualified.
 /// None when JSON cannot hold it.
 pub(crate) fn json_value(class: &str, property: &str, value: &Variant) -> Option<Value> {
     use Variant as V;
@@ -1389,9 +1420,6 @@ pub(crate) fn json_value(class: &str, property: &str, value: &Variant) -> Option
             V::Vector2(v) => numbers(&[v.x, v.y]),
             V::Vector3(v) => numbers(&[v.x, v.y, v.z]),
             V::Color3(c) => numbers(&[c.r, c.g, c.b]),
-            V::UDim(u) => Some(json!([number(u.scale)?, u.offset])),
-            V::UDim2(u) => Some(json!([[number(u.x.scale)?, u.x.offset], [number(u.y.scale)?, u.y.offset]])),
-            V::NumberRange(r) => numbers(&[r.min, r.max]),
             V::CFrame(c) => {
                 let (p, o) = (c.position, c.orientation);
                 numbers(&[p.x, p.y, p.z, o.x.x, o.x.y, o.x.z, o.y.x, o.y.y, o.y.z, o.z.x, o.z.y, o.z.z])
