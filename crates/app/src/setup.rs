@@ -336,6 +336,12 @@ fn games(view: &Hangar, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
         .into_any_element(),
         false => setting("Another game", None, create("Create game", Tone::Secondary)).into_any_element(),
     });
+    // Rojo Manager's projects come with their places and games.
+    if crate::imports::rojo_manager_config().is_some() {
+        let import = button("setup-rojo-manager", "Import", Tone::Secondary, Some("arrow-down"))
+            .on_click(cx.listener(|this, _, window, cx| this.open_rojo_manager(window, cx)));
+        rows.push(setting("From Rojo Manager", Some("Its projects become places."), import).into_any_element());
+    }
     vec![card(rows).into_any_element()]
 }
 

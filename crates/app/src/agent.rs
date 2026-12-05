@@ -143,7 +143,9 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
     }
     let id = agent.id;
     let standing: Vec<String> = changes.iter().filter(|(.., c)| !c.reverted).map(|(.., c)| c.id.clone()).collect();
-    let live = agent.live();
+    // Its session's Studio reverts them, after the task finished too; one revert at a time.
+    let live = agent.connected;
+    let reverting = view.reverting.contains(&id);
     let luau = agent.events.iter().filter(|e| matches!(e.kind, EventKind::RanLuau { error: None, .. })).count();
 
     let head = div()
@@ -155,11 +157,12 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
         .child(div().flex_1())
         .when(live && standing.len() > 1, |d| {
             let ids = standing.clone();
-            d.child(
-                button_sm("revert-all", "Revert all", Tone::Secondary)
+            d.child(match reverting {
+                true => button_sm("revert-all", "Reverting", Tone::Off),
+                false => button_sm("revert-all", "Revert all", Tone::Secondary)
                     .tip(tip("Take back every change below in one undo step in Studio"))
-                    .on_click(cx.listener(move |this, _, _, _| this.revert_studio(id, ids.clone()))),
-            )
+                    .on_click(cx.listener(move |this, _, _, cx| this.revert_studio(id, ids.clone(), cx))),
+            })
         });
     let line = match standing.len() {
         0 => "All reverted".to_string(),
@@ -173,12 +176,14 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
         let open = view.unfolded.contains(&(id, event));
         let action = if change.reverted {
             tag("Reverted").into_any_element()
+        } else if live && reverting {
+            button_sm(eid("revert", event), "Revert", Tone::Off).into_any_element()
         } else if live {
             let ids = vec![change.id.clone()];
             button_sm(eid("revert", event), "Revert", Tone::Ghost)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.revert_studio(id, ids.clone());
+                    this.revert_studio(id, ids.clone(), cx);
                 }))
                 .into_any_element()
         } else {
@@ -236,7 +241,7 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
     }
     let mut notes = Vec::new();
     if !live && !standing.is_empty() {
-        notes.push("Its Studio closed, so these can no longer be reverted from Hangar.".to_string());
+        notes.push("Its session ended, so these can no longer be reverted from Hangar.".to_string());
     }
     if luau > 0 {
         let times = if luau == 1 { "once".to_string() } else { format!("{luau} times") };
@@ -280,10 +285,12 @@ fn op_line(op: &ChangeOp) -> Div {
 
 impl Hangar {
     /// Asks the host to revert the agent's Studio changes `ids`; its answer is a toast, or the
-    /// notice banner saying why nothing was reverted.
-    pub fn revert_studio(&mut self, agent: AgentId, ids: Vec<String>) {
+    /// notice banner saying why nothing was reverted. Its buttons wait for that answer.
+    pub fn revert_studio(&mut self, agent: AgentId, ids: Vec<String>, cx: &mut Context<Hangar>) {
         let workspace = self.workspace_id();
+        self.reverting.insert(agent);
         self.link.send(&ToHost::Revert { workspace, agent, changes: ids });
+        cx.notify();
     }
 }
 
@@ -443,6 +450,8 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     let agent = &workspace.agents[index];
     let status = agent.status();
     let live = agent.live();
+    // Its session goes on after a finished task, with its lane's Studio and allowances.
+    let connected = agent.connected;
     // A lane syncs on its own, in its place's mode.
     let place = workspace.places.iter().find(|p| p.name == agent.place);
     let sync = match agent.lane {
@@ -490,7 +499,17 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                 .child(div().min_w_0().truncate().child(label)),
         ));
     }
-    let (studio, lane, place_name) = (agent.studio, agent.lane, agent.place.clone());
+    // Lane 0 is the place's own Studio, the user's, which Hangar knows by the place it syncs.
+    let studio = match agent.lane {
+        0 => view
+            .place_studios
+            .iter()
+            .find(|s| s.workspace == workspace.id && s.place == agent.place)
+            .map_or(Studio::Closed, |s| s.studio),
+        _ => agent.studio,
+    };
+    let (lane, place_name) = (agent.lane, agent.place.clone());
+    let pending = view.studio_pending(workspace.id, &agent.place, lane);
     props = props.child(prop_row(
         "Studio",
         div()
@@ -502,14 +521,15 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                 Studio::Hidden => "Hidden",
                 Studio::Shown => "Shown",
             }))
-            // Only a working lane has a Studio of its own to show.
-            .when(live && lane > 0, |d| {
-                d.child(
-                    button_sm("toggle-studio", if studio == Studio::Shown { "Hide" } else { "Show" }, Tone::Secondary)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_studio(place_name.clone(), lane, studio.toggled(), cx)
-                        })),
-                )
+            // Only an open session's lane has a Studio of its own to show.
+            .when(connected && lane > 0, |d| {
+                let label = if studio == Studio::Shown { "Hide" } else { "Show" };
+                d.child(match pending {
+                    true => button_sm("toggle-studio", label, Tone::Off),
+                    false => button_sm("toggle-studio", label, Tone::Secondary).on_click(cx.listener(
+                        move |this, _, _, cx| this.set_studio(place_name.clone(), lane, studio.toggled(), cx),
+                    )),
+                })
             }),
     ));
     let skills = agent.skills.iter().enumerate().map(|(i, name)| {
@@ -544,7 +564,7 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
 
     // What the user allowed for the rest of the session, each pair revocable.
     let id = agent.id;
-    let allows = (live && !agent.session_allows.is_empty()).then(|| {
+    let allows = ((live || connected) && !agent.session_allows.is_empty()).then(|| {
         div()
             .flex()
             .flex_col()
@@ -569,13 +589,14 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
 
     let output = (!agent.output.is_empty()).then(|| output(view, index, cx));
     let open = output.is_some() && view.output_open;
-    let end = if live {
+    let end = if live || connected {
+        let closes = if lane > 0 { "Revoke its tools and close its lane's Studio" } else { "Revoke its tools" };
         button("end-session", "End session", Tone::Danger, Some("stop"))
-            .tip(tip("Revoke its tools and close its Studio"))
-            .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::EndSession(index), window, cx)))
+            .tip(tip(closes))
+            .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::EndSession(id), window, cx)))
     } else {
         button("remove-agent", "Remove", Tone::Danger, Some("trash"))
-            .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemoveAgent(index), window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemoveAgent(id), window, cx)))
     };
     // Settle sits beside End session or Remove: the way to clear an agent off the sidebar.
     let (id, settled) = (agent.id, agent.settled);
@@ -903,11 +924,15 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
 
     let nav =
         |id: &'static str, name: &'static str, (w, to): (usize, usize), hint: &'static str, keys: &'static str| {
-            tool_button(id, name)
-                .tip(tip_keys(hint, keys))
-                .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(to), cx)))
+            tool_button(id, name).tip(tip_keys(hint, keys)).on_click(cx.listener(move |this, _, _, cx| {
+                let id = this.account.workspaces.get(w).and_then(|g| g.agents.get(to)).map(|a| a.id);
+                if let Some(id) = id {
+                    this.open_in(w, Page::Agent(id), cx);
+                }
+            }))
         };
-    let open = view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Agent(index));
+    let id = agent.id;
+    let open = view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Agent(id));
     // In Workspaces mode agents of several games sit side by side, so the bar names the game.
     let game = view.grouped().then(|| view.workspace().name.clone());
     let top = top_bar(view.glyph(index, status, 16.), agent.title.clone(), game)
@@ -919,7 +944,7 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
                 .when(!open, |d| d.tip(tip("More")))
                 .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                     let at = under("agent-more", Anchor::TopRight, e.position());
-                    this.open_menu(MenuKind::Agent(index), at, Anchor::TopRight, cx);
+                    this.open_menu(MenuKind::Agent(id), at, Anchor::TopRight, cx);
                 })),
         )
         .child(div().mx(px(8.)).child(time(format!("{} / {}", position + 1, order.len()))))

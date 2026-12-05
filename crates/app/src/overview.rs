@@ -194,7 +194,12 @@ pub fn line_of(agent: &Agent, event: &Event) -> Line {
             line("cube", p.muted, &[(if *open { "Opened " } else { "Closed " }, false), (&lane, true)])
         }
         EventKind::Ended => {
-            line("stop", p.muted, &[("You ended the session. Its tools are revoked and its Studio closed", false)])
+            // Lane 0 is the user's own Studio, which stays open.
+            let text = match agent.lane {
+                0 => "You ended the session. Its tools are revoked",
+                _ => "You ended the session. Its tools are revoked and its lane's Studio closed",
+            };
+            line("stop", p.muted, &[(text, false)])
         }
         EventKind::Finished { finish, summary } => {
             let summary = summary.as_deref().map(|s| format!(": {s}")).unwrap_or_default();
@@ -385,6 +390,7 @@ pub fn approval_card(
 ) -> Div {
     let workspace = &view.account.workspaces[w];
     let agent = &workspace.agents[agent_index];
+    let agent_id = agent.id;
     let Event { at, kind: EventKind::Approval(approval) } = &agent.events[event] else { return div() };
     let (at, id, shown) = (*at, agent.id, view.details.contains(&(agent.id, event)));
     let key = (w * 1000 + agent_index) * 1000 + event;
@@ -423,7 +429,7 @@ pub fn approval_card(
                     .gap(px(6.))
                     .children(context.map(|context| {
                         link(eid("approval-agent", key), context)
-                            .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(agent_index), cx)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(agent_id), cx)))
                     }))
                     .child(div().min_w_0().child(rich(&wants.parts))),
             )
@@ -710,11 +716,12 @@ fn agent_row(view: &Hangar, (w, index): (usize, usize), now: SystemTime, cx: &mu
     let agent = &view.account.workspaces[w].agents[index];
     let last = agent.events.last();
     let summary = last.map(|e| plain(&line_of(agent, e).parts)).unwrap_or_default();
+    let id = agent.id;
     link_row(eid("overview-agent", w * 1000 + index))
-        .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(index), cx)))
+        .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(id), cx)))
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |this, e: &MouseDownEvent, _, cx| this.menu_in(w, MenuKind::Agent(index), e.position, cx)),
+            cx.listener(move |this, e: &MouseDownEvent, _, cx| this.menu_in(w, MenuKind::Agent(id), e.position, cx)),
         )
         .child(view.glyph_in(w, index, agent.status(), 16.))
         .child(row_title(context(view, w, agent)).max_w(px(240.)).truncate())
@@ -1012,6 +1019,7 @@ fn activity_row(
     cx: &mut Context<Hangar>,
 ) -> Div {
     let agent = &view.account.workspaces[w].agents[agent_index];
+    let agent_id = agent.id;
     let e = &agent.events[event];
     let key = (w * 1000 + agent_index) * 10_000 + event;
     let line = line_of(agent, e);
@@ -1046,7 +1054,7 @@ fn activity_row(
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(c().muted))
         .hover(|s| s.text_color(rgb(c().title)))
-        .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(agent_index), cx)))
+        .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(agent_id), cx)))
         .child(crate::orb::orb(agent.status(), 14.))
         .child(div().min_w_0().truncate().child(context(view, w, agent)));
     div()
@@ -1057,11 +1065,16 @@ fn activity_row(
 }
 
 /// What agents did in the games in scope, newest first, filtered by kind, agent and errors.
+/// How many Activity events show at first, and how many more each "Show older" adds.
+pub const ACTIVITY_PAGE: usize = 200;
+
 pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
     let games = &view.account.workspaces;
-    let filter = view.activity;
-    let mut all: Vec<(usize, usize, usize)> = view
-        .scope()
+    let scope = view.scope();
+    // An agent filter whose agent left the games in view (removed, or another game picked) lapses.
+    let agent = view.activity.agent.filter(|id| scope.iter().any(|&w| games[w].agents.iter().any(|a| a.id == *id)));
+    let filter = Filter { agent, ..view.activity };
+    let mut all: Vec<(usize, usize, usize)> = scope
         .into_iter()
         .flat_map(|w| games[w].agents.iter().enumerate().map(move |(agent, a)| (w, agent, a)))
         .filter(|(.., a)| filter.agent.is_none_or(|id| a.id == id))
@@ -1148,9 +1161,21 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
         ));
     }
     let count = all.len();
-    for (w, agent, event) in all {
+    // Only the newest events are laid out, a page at a time: weeks of agents add up to thousands.
+    for &(w, agent, event) in all.iter().take(view.activity_shown) {
         let id = games[w].agents[agent].id;
         list = list.child(view.settle(id, event, activity_row(view, (w, agent, event), now, cx).into_any_element()));
+    }
+    if count > view.activity_shown {
+        let older = count - view.activity_shown;
+        list = list.child(
+            link_row("activity-older")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.activity_shown += ACTIVITY_PAGE;
+                    cx.notify();
+                }))
+                .child(meta(format!("Show {} older of {older}", older.min(ACTIVITY_PAGE)))),
+        );
     }
     div()
         .flex()

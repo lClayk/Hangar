@@ -721,6 +721,21 @@ impl Engine {
         self.forget(&TargetId::place(place))
     }
 
+    /// Forget the place as `remove_place` does, but leave a Studio Hangar opened for it open: the
+    /// place takes it back when it is added again, as after a restart. An edit of a place's folder
+    /// or IDs makes its target again this way, so it never closes Studio on unsaved work.
+    pub fn release_place(&self, place: &str) {
+        let id = TargetId::place(place);
+        {
+            let mut state = self.lock();
+            if let Some(opened) = state.targets.get_mut(&id).and_then(|t| t.opened.take()) {
+                state.restored.insert(id.clone(), opened);
+            }
+        }
+        // Nothing to close, so forgetting cannot fail.
+        let _ = self.forget(&id);
+    }
+
     /// Add a lane of `place`: a target syncing from `folder`, the place's project folder inside an
     /// agent session's working copy, in its place's `mode`, with a place file of its own so it gets
     /// a Studio of its own, from its place's `project` file as `add_place` picks it. A lane already
@@ -2009,6 +2024,21 @@ mod tests {
         engine.add_place("Lobby", dir.path(), None, Some((123456, 654321)), SyncMode::None).unwrap();
         assert!(engine.remove_place("Lobby").is_err(), "added again, it finds that Studio");
         assert!(engine.remove_place("Lobby").is_ok(), "one the engine does not have is already gone");
+    }
+
+    #[test]
+    fn a_released_place_keeps_its_studio_for_when_it_is_added_again() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("default.project.json"), "{}").unwrap();
+        let engine = Engine::new(dir.path().join("data"), |_| {});
+        let id = engine.add_place("Lobby", dir.path(), None, None, SyncMode::None).unwrap();
+        // This process stands in for its Studio: closing it would fail, so a close shows.
+        let opened = Opened { pid: Some(std::process::id()), hidden: false };
+        engine.lock().targets.get_mut(&id).unwrap().opened = Some(opened);
+        engine.release_place("Lobby");
+        assert!(engine.targets().is_empty());
+        engine.add_place("Lobby", dir.path(), None, Some((123456, 654321)), SyncMode::None).unwrap();
+        assert_eq!(engine.lock().targets[&id].opened, Some(opened));
     }
 
     #[test]

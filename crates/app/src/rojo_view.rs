@@ -29,8 +29,17 @@ impl PullSheet {
 }
 
 /// What can be done about Rojo's state in a Studio, on the warning that names it: answer its first
-/// sync, or connect it.
-pub fn buttons(key: usize, place: &str, lane: u8, sync: &SyncStatus, cx: &mut Context<Hangar>) -> Vec<Stateful<Div>> {
+/// sync, or connect it. They wait while one of them is on its way.
+pub fn buttons(
+    view: &Hangar,
+    key: usize,
+    place: &str,
+    lane: u8,
+    sync: &SyncStatus,
+    cx: &mut Context<Hangar>,
+) -> Vec<Stateful<Div>> {
+    let workspace = view.workspace_id();
+    let busy = view.rojo_busy.values().any(|(w, p, l)| *w == workspace && p == place && *l == lane);
     let state = sync.rojo.as_ref().and_then(|rojo| rojo.state).filter(|_| sync.state != SyncState::Off);
     let actions = match state {
         Some(RojoState::Confirming) => {
@@ -40,9 +49,14 @@ pub fn buttons(key: usize, place: &str, lane: u8, sync: &SyncStatus, cx: &mut Co
         _ => Vec::new(),
     };
     let button = |(id, label, action): (&'static str, &'static str, RojoAction)| {
+        if busy {
+            return button_sm(eid(id, key), label, Tone::Off);
+        }
         let place = place.to_string();
-        button_sm(eid(id, key), label, Tone::Secondary).on_click(cx.listener(move |this, _, _, _| {
-            this.rojo(place.clone(), lane, action.clone());
+        button_sm(eid(id, key), label, Tone::Secondary).on_click(cx.listener(move |this, _, _, cx| {
+            let request = this.rojo(place.clone(), lane, action.clone());
+            this.rojo_busy.insert(request, (this.workspace_id(), place.clone(), lane));
+            cx.notify();
         }))
     };
     actions.into_iter().map(button).collect()
@@ -60,6 +74,7 @@ impl Hangar {
 
     /// The host's answer to Rojo request `id`.
     pub fn rojo_answer(&mut self, id: u64, result: Result<RojoDone, String>, cx: &mut Context<Self>) {
+        self.rojo_busy.remove(&id);
         match (&mut self.overlay, result) {
             (Some(Overlay::Pull(sheet)), result) if sheet.request == id => {
                 sheet.found = Some(result.map(|done| done.pulled.unwrap_or_default()));

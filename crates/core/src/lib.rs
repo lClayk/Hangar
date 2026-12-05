@@ -1037,6 +1037,10 @@ pub struct Agent {
     /// after Hangar restarted finds its entries again. None in files from before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<AgentId>,
+    /// Its session is still open, so its Studio changes can be reverted and the session ended even
+    /// after the task finished. Runtime only: the host sets it for each snapshot.
+    #[serde(skip)]
+    pub connected: bool,
 }
 
 /// Entries saved before `Agent::started` existed were all listed.
@@ -1270,6 +1274,7 @@ impl Agent {
             session: Some(id),
             cwd: Some(cwd),
             output: Vec::new(),
+            connected: false,
         }
     }
 
@@ -1500,6 +1505,7 @@ mod tests {
                 session: None,
                 cwd: None,
                 output: vec![],
+                connected: false,
             }],
         }
     }

@@ -15,14 +15,14 @@ Hangar is new and unsigned, so Windows may show "Windows protected your PC". Cli
 ## Setup
 
 1. Launch Hangar.
-2. Setup walks you through a theme, Claude Code and Codex, the Studio plugin, your first game, what Hangar may send and whether it starts with Windows. Settings > About > Setup runs it again.
+2. Setup walks you through a theme, Claude Code and Codex, the Studio plugin, your first game (or importing Rojo Manager's projects), what Hangar may send and whether it starts with Windows. Settings > About > Setup runs it again.
 3. Hangar then lives in the tray (the menu bar on macOS). Closing the window frees its memory; agents keep working. The tray's Sync menu starts and stops each place's sync, and a dot on its icon says a place's sync needs you (red) or an agent waits for approval (orange).
 
 Start with Windows (Open at login on macOS) is only on if you leave it on in setup's last step. Settings > About changes it later.
 
 ## Agents
 
-**Connect.** Settings > Agents adds Hangar to Claude Code or Codex, or copies the command for any other MCP client. Claude Code gets it at user scope, so every Claude Code session, in any folder, carries Hangar's tools. Codex servers are always global. An agent belongs to the game whose folder it works in, or whose repo it is a worktree of, so set each game's folder on its Game page. An agent that starts in a Rojo project no game has yet adds it as a new game (its git repo, or else the folder), with the place folders New game would offer. When Hangar isn't running, an agent's Hangar MCP starts it in the tray, unless you quit it from the tray: then agents ask you to open it.
+**Connect.** Settings > Agents adds Hangar to Claude Code or Codex, or copies the server as JSON for any other MCP client. Sessions already open load it once restarted. Claude Code gets it at user scope, so every Claude Code session, in any folder, carries Hangar's tools. Codex servers are always global. An agent belongs to the game whose folder it works in, or whose repo it is a worktree of, so set each game's folder on its Game page. An agent that starts in a Rojo project no game has yet adds it as a new game (its git repo, or else the folder), with the place folders New game would offer. When Hangar isn't running, an agent's Hangar MCP starts it in the tray, unless you quit it from the tray: then agents ask you to open it.
 
 **Watch.** Each session appears when it connects, named after its tool and folder ("Claude Code in MyGame"). Its page shows:
 
@@ -33,7 +33,7 @@ Start with Windows (Open at login on macOS) is only on if you leave it on in set
 
 To copy Output, select lines: drag or Shift+click for a range, Ctrl+click to add or remove one. The copy button and Ctrl+C copy the selected lines the Warn or Err filter shows, or every shown line when none is selected.
 
-An agent shows up once it names its work with the `task` tool, or asks you to approve something; a session that only connects never lists. **End session** revokes its tools, closes its Studio and tells the agent you ended it. **Settle**, beside End session or Remove on an agent's page or in its menu, takes any agent out of the sidebar and Overview. An agent that disconnects settles by itself. Settled agents sit folded under **Settled N** at the end of the sidebar's agents, unfolded while one of them is open. One comes back when you unsettle it, when it asks for an approval or names a new task, or when it reconnects after Hangar restarts. Their events stay in Activity.
+An agent shows up once it names its work with the `task` tool, or asks you to approve something; a session that only connects never lists. **End session** revokes its tools, closes its lane's Studio (your own Studio stays open) and tells the agent you ended it. A session goes on after its task finishes, so its Studio changes can still be reverted and the session ended from that task's page. **Settle**, beside End session or Remove on an agent's page or in its menu, takes any agent out of the sidebar and Overview. An agent that disconnects settles by itself. Settled agents sit folded under **Settled N** at the end of the sidebar's agents, unfolded while one of them is open. One comes back when you unsettle it, when it asks for an approval or names a new task, or when it reconnects after Hangar restarts. Their events stay in Activity.
 
 **Guidance.** Agents start knowing the game's places, experiences, keys and rules. Settings > Advanced holds the instructions they get on connect; edit any block, or Reset it. An agent outside every game's folder learns only that, and how to fix it, never your other games.
 
@@ -47,7 +47,7 @@ An agent shows up once it names its work with the `task` tool, or asks you to ap
 
 ## Places and sync
 
-A place is a Rojo project folder, used as it is. Each place picks a sync tool:
+A place is a Rojo project folder, used as it is. A folder with several project files holds a place for each: New game offers them all, and Add place and Edit place pick the file. Place IDs are optional. Without one, or while the game has no universe for it, Studio opens a place built from the folder, which the place's card marks as Local build. A place ID saved for a game without that universe fills the universe in from Roblox. Editing a place never closes its Studio. Each place picks a sync tool, the default from Settings > Places (New game notes what a `rokit.toml` lists):
 
 | Tool | What runs |
 | --- | --- |
@@ -86,7 +86,7 @@ Playtests in a hidden Studio never grab your cursor. Keep your cursor in Setting
 
 ## Keys and rules
 
-Paste an Open Cloud key and Hangar reads its expiry, scopes and the experiences it reaches, and names its owner (@user or group) and those experiences. Secrets are stored in Windows Credential Manager or the macOS Keychain. Agents never see them. When a key reaches experiences that aren't a game yet, Keys offers to add them.
+Paste an Open Cloud key and Hangar reads its expiry, scopes and the experiences it reaches, and names its owner (@user or group) and those experiences. Secrets are stored in Windows Credential Manager or the macOS Keychain. Agents never see them. When a key reaches experiences that aren't a game yet, Keys offers to link them to the current game while it lacks a live or test experience, or else to add them as games.
 
 Each game sets a rule per action, separately for live and test:
 
@@ -199,7 +199,7 @@ In Studio, click Hangar in the Plugins tab, then Connect. Also `build` (place or
 
 1. In Settings > Agents, Remove Hangar from Claude Code and Codex. Later, `claude mcp remove --scope user hangar` and `codex mcp remove hangar` do the same.
 2. Turn off Start with Windows (Open at login on macOS) in Settings > About.
-3. End your agent sessions, whose Hangar MCP runs from the app folder, then quit Hangar from the tray (the menu bar on macOS).
+3. End your agent sessions, whose Hangar MCP runs from the app folder, then quit Hangar from the tray (the menu bar on macOS). Its lane Studios close, and hidden Studios of your own are shown.
 4. Delete the app folder (Hangar.app on macOS).
 5. Delete the data folder, `%LOCALAPPDATA%\Hangar` (`~/Library/Application Support/Hangar` on macOS). It holds your games, settings and logs.
 6. Delete your keys' secrets: in Credential Manager > Windows Credentials, the entries named `Hangar/key/...`. On macOS, the Keychain items with the service `Hangar`.

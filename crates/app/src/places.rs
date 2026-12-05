@@ -78,7 +78,7 @@ pub fn render(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
             d.child(
                 button("close-hidden", "Close hidden", Tone::Secondary, None)
                     .tip(tip("Close every hidden lane Studio"))
-                    .on_click(cx.listener(|this, _, _, cx| this.close_hidden(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.confirm(Confirm::CloseStudio(None), window, cx))),
             )
         })
         .child(
@@ -295,7 +295,7 @@ fn place_card(view: &Hangar, w: usize, index: usize, place: &Place, cx: &mut Con
     let mut rows = vec![head.into_any_element()];
     rows.extend(old.map(IntoElement::into_any_element));
     rows.extend(sync.warning.clone().map(|text| {
-        let buttons = crate::rojo_view::buttons(index * 1000, &place.name, 0, sync, cx);
+        let buttons = crate::rojo_view::buttons(view, index * 1000, &place.name, 0, sync, cx);
         note("status-alert", c().orange, text).children(buttons).into_any_element()
     }));
     rows.extend(divergences(w, &place.name, None, &sync.diverged, protects, cx));
@@ -406,9 +406,10 @@ fn health(view: &Hangar, w: usize, index: usize, place: &Place, old_bridge: bool
             now if now == "now" => "agent active now".to_string(),
             ago => format!("agent {ago}"),
         };
+        let id = agent.id;
         link(eid("place-agent", key), when)
-            .tip(tip(workspace.agents[agent].title.clone()))
-            .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(agent), cx)))
+            .tip(tip(agent.title.clone()))
+            .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(id), cx)))
     });
     div()
         .flex()
@@ -424,7 +425,29 @@ fn health(view: &Hangar, w: usize, index: usize, place: &Place, old_bridge: bool
                 .filter(|ids| !ids.is_empty())
                 .map(|ids| mono(ids).flex_shrink_0().text_color(rgb(c().muted))),
         )
+        .children(local_build(workspace, place).map(|why| {
+            let local = div().id(eid("place-local", key)).flex_shrink_0().text_color(rgb(c().faint));
+            local.tip(tip(why)).child("Local build")
+        }))
         .child(path_text(eid("place-path", key), workspace.folder.as_deref(), &place.folder))
+}
+
+/// Why Studio opens a place file built from the place's folder rather than its published place:
+/// it has no place ID, or its game has no universe for the one it has. None when it opens published.
+fn local_build(workspace: &hangar_core::Workspace, place: &Place) -> Option<String> {
+    if workspace.published(place).is_some() {
+        return None;
+    }
+    let why = match place.ids.live.or(place.ids.test) {
+        None => "No place ID, so Studio opens a place built from its files".to_string(),
+        Some(_) => "Its game has no universe for its place ID, so Studio opens a place built from its files. \
+            Set the universe on the Game page"
+            .to_string(),
+    };
+    Some(match place.protected {
+        true => format!("{why}. Protected works once it opens the live place."),
+        false => format!("{why}."),
+    })
 }
 
 /// A sync's state in a word or two, for the status line; the diagnostics sheet says more.
@@ -448,10 +471,10 @@ fn shown_problem(sync: &SyncStatus, old_bridge: bool) -> Option<String> {
     }
 }
 
-/// The agent that last did something on `place` (by its index) and when.
-fn last_agent(workspace: &hangar_core::Workspace, place: &str) -> Option<(usize, SystemTime)> {
-    let worked = workspace.agents.iter().enumerate().filter(|(_, a)| a.place == place);
-    worked.filter_map(|(i, a)| Some((i, a.events.last()?.at))).max_by_key(|(_, at)| *at)
+/// The agent that last did something on `place`, and when.
+fn last_agent<'a>(workspace: &'a hangar_core::Workspace, place: &str) -> Option<(&'a hangar_core::Agent, SystemTime)> {
+    let worked = workspace.agents.iter().filter(|a| a.place == place);
+    worked.filter_map(|a| Some((a, a.events.last()?.at))).max_by_key(|(_, at)| *at)
 }
 
 /// A note when the place's or lane's Studio runs an older bridge than this Hangar ships, with
@@ -592,12 +615,11 @@ fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &m
     let workspace = &view.account.workspaces[w];
     let n = lane.lane as usize;
     let key = (place_key(w, workspace.places.iter().position(|p| p.name == lane.place).unwrap_or(0)) * 100 + n) * 10;
-    let agents: Vec<(usize, String)> = workspace
+    let agents: Vec<(hangar_core::AgentId, String)> = workspace
         .agents
         .iter()
-        .enumerate()
-        .filter(|(_, a)| a.live() && a.place == lane.place && a.lane == lane.lane)
-        .map(|(i, a)| (i, a.title.clone()))
+        .filter(|a| (a.live() || a.connected) && a.place == lane.place && a.lane == lane.lane)
+        .map(|a| (a.id, a.title.clone()))
         .collect();
     let studio = lane.studio;
     let (place, number, folder) = (lane.place.clone(), lane.lane, lane.folder.clone());
@@ -617,12 +639,12 @@ fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &m
         .pl(px(42.))
         .child(icon("window", 14., c().muted))
         .child(row_title(format!("Lane {}", lane.lane)).flex_shrink_0())
-        .children(agents.into_iter().map(|(index, title)| {
-            link(eid("lane-agent", key + index), title)
+        .children(agents.into_iter().map(|(id, title)| {
+            link(eid("lane-agent", key + id.0 as usize), title)
                 .min_w_0()
                 .truncate()
                 .flex_shrink(1.)
-                .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(index), cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(id), cx)))
         }))
         .child(tag(if studio == Studio::Hidden { "Hidden" } else { "Shown" }))
         .child(view.sync_dot_in(workspace.id, &lane.place, lane.lane, lane.sync.state))
@@ -646,12 +668,15 @@ fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &m
             icon_button(eid("lane-folder", key), "folder", "Open folder")
                 .on_click(move |_, _, cx| cx.open_with_system(&folder)),
         )
-        .child(
-            button_sm(eid("lane-toggle", key), if studio == Studio::Hidden { "Show" } else { "Hide" }, Tone::Secondary)
-                .on_click(
+        .child({
+            let label = if studio == Studio::Hidden { "Show" } else { "Hide" };
+            match view.studio_pending(workspace.id, &place, number) {
+                true => button_sm(eid("lane-toggle", key), label, Tone::Off),
+                false => button_sm(eid("lane-toggle", key), label, Tone::Secondary).on_click(
                     cx.listener(move |this, _, _, cx| this.set_studio(place.clone(), number, studio.toggled(), cx)),
                 ),
-        )
+            }
+        })
         .child(
             // Closing asks first, as in the Studios sheet: unsaved work in that Studio is lost.
             button_sm(eid("lane-close", key), "Close", Tone::Secondary).on_click(cx.listener(
@@ -669,7 +694,7 @@ fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &m
     }
     rows.extend(old.map(|old| old.pl(px(42.)).into_any_element()));
     rows.extend(lane.sync.warning.clone().map(|text| {
-        let buttons = crate::rojo_view::buttons(key, &lane.place, lane.lane, &lane.sync, cx);
+        let buttons = crate::rojo_view::buttons(view, key, &lane.place, lane.lane, &lane.sync, cx);
         note("status-alert", c().orange, text).pl(px(42.)).children(buttons).into_any_element()
     }));
     rows.extend(divergences(w, &lane.place, Some(lane.lane), &lane.sync.diverged, false, cx));
@@ -906,20 +931,6 @@ fn excerpt(source: &str, line: u32, around: u32) -> String {
 }
 
 impl Hangar {
-    /// Closes every hidden lane Studio of this game.
-    pub fn close_hidden(&mut self, cx: &mut Context<Self>) {
-        let id = self.workspace_id();
-        let hidden: Vec<(String, u8)> = self
-            .studios
-            .iter()
-            .filter(|s| s.workspace == id && s.studio == Studio::Hidden)
-            .map(|s| (s.place.clone(), s.lane))
-            .collect();
-        for (place, lane) in hidden {
-            self.set_studio(place, lane, Studio::Closed, cx);
-        }
-    }
-
     /// Asks the host for the whole log of the sync diagnostics sheet's target.
     pub fn request_sync_log(&mut self) {
         let workspace = self.workspace_id();

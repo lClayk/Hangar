@@ -59,8 +59,8 @@ pub enum MenuKind {
     Games,
     /// The Game page's Workspace picker (Workspaces mode).
     GameGroup,
-    /// What can be done with agent `index`: the agent page's More, or right-click on an agent row.
-    Agent(usize),
+    /// What can be done with an agent, by id: the agent page's More, or right-click on an agent row.
+    Agent(AgentId),
     /// Activity's agent filter.
     ActivityAgent,
     /// Right-click on key `index` on the Keys page.
@@ -259,11 +259,12 @@ impl Hangar {
                 ]);
                 rows
             }
-            MenuKind::Agent(agent) => {
-                let Some(found) = self.workspace().agents.get(agent) else { return Vec::new() };
+            MenuKind::Agent(id) => {
+                let Some(agent) = self.agent_index(id) else { return Vec::new() };
+                let found = &self.workspace().agents[agent];
                 let mut rows = Vec::new();
-                // Only a working lane has a Studio of its own to show.
-                if found.live() && found.lane > 0 {
+                // Only an open session's lane has a Studio of its own to show.
+                if found.connected && found.lane > 0 {
                     let label = if found.studio == Studio::Shown { "Hide Studio" } else { "Show Studio" };
                     rows.push(item(Lead::Icon("window"), label, MenuAction::ToggleStudio(agent)));
                 }
@@ -277,7 +278,7 @@ impl Hangar {
                 rows.extend([item(Lead::Icon("pencil"), "Rename", MenuAction::Rename(agent)), Row::Rule]);
                 let label = if found.settled { "Unsettle" } else { "Settle" };
                 rows.push(item(Lead::Icon("check"), label, MenuAction::SettleAgent(agent, !found.settled)));
-                rows.push(match found.live() {
+                rows.push(match found.live() || found.connected {
                     true => danger("stop", "End session", MenuAction::EndSession(agent)),
                     false => danger("trash", "Remove", MenuAction::RemoveAgent(agent)),
                 });
@@ -468,7 +469,11 @@ impl Hangar {
             MenuAction::NewGame => self.open_workspace(window, cx),
             MenuAction::Settings => self.go(Page::Settings(Section::Appearance), cx),
             MenuAction::Help => cx.open_url("https://github.com/lClayk/Hangar/issues"),
-            MenuAction::Rename(agent) => self.open_rename(agent, window, cx),
+            MenuAction::Rename(agent) => {
+                if let Some(id) = self.workspace().agents.get(agent).map(|a| a.id) {
+                    self.open_rename(id, window, cx);
+                }
+            }
             MenuAction::CopyGoal(agent) => {
                 if let Some(a) = self.workspace().agents.get(agent) {
                     cx.write_to_clipboard(ClipboardItem::new_string(a.goal.clone()));
@@ -486,8 +491,14 @@ impl Hangar {
                     cx.open_with_system(&folder);
                 }
             }
-            MenuAction::EndSession(agent) => self.confirm(crate::forms::Confirm::EndSession(agent), window, cx),
-            MenuAction::RemoveAgent(agent) => self.confirm(crate::forms::Confirm::RemoveAgent(agent), window, cx),
+            MenuAction::EndSession(agent) | MenuAction::RemoveAgent(agent) => {
+                let Some(id) = self.workspace().agents.get(agent).map(|a| a.id) else { return };
+                let confirm = match action {
+                    MenuAction::EndSession(_) => crate::forms::Confirm::EndSession(id),
+                    _ => crate::forms::Confirm::RemoveAgent(id),
+                };
+                self.confirm(confirm, window, cx);
+            }
             MenuAction::SettleAgent(agent, settled) => {
                 if let Some(found) = self.workspace().agents.get(agent) {
                     self.run(Command::SettleAgent { workspace: self.workspace_id(), agent: found.id, settled });

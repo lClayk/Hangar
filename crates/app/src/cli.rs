@@ -7,14 +7,19 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// `name` on PATH as the system runs it: name.exe, name.cmd or name.bat on Windows, name itself on
-/// macOS.
+/// macOS. Also looks where CLI installers put their commands (`~/.local/bin`, npm's global folder),
+/// since Hangar's PATH was inherited before a CLI installed since put them on the user's.
 pub fn on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+    let npm = std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("npm"));
+    let installers = [home.map(|home| home.join(".local").join("bin")), npm].into_iter().flatten();
     let files: Vec<String> = match cfg!(windows) {
         true => ["exe", "cmd", "bat"].iter().map(|ext| format!("{name}.{ext}")).collect(),
         false => vec![name.to_string()],
     };
-    std::env::split_paths(&path).find_map(|dir| files.iter().map(|file| dir.join(file)).find(|file| file.is_file()))
+    let mut dirs = std::env::split_paths(&path).chain(installers);
+    dirs.find_map(|dir| files.iter().map(|file| dir.join(file)).find(|file| file.is_file()))
 }
 
 /// Opens Terminal running `body` as the shell script `script`, for the user to follow and finish
@@ -71,8 +76,17 @@ pub fn hidden(command: &mut Command) -> &mut Command {
 /// Runs `program` with `args` without a console window and waits up to `limit`; a command still
 /// running then is stopped and counts as failed. Blocks, so callers run it off the UI thread.
 pub fn run(program: &Path, args: &[&str], limit: Duration) -> Result<Output, String> {
+    run_in(program, args, limit, None)
+}
+
+/// `run`, in folder `dir` when given: a tool Rokit pins per project answers for that project there.
+pub fn run_in(program: &Path, args: &[&str], limit: Duration, dir: Option<&Path>) -> Result<Output, String> {
     let name = program.file_stem().and_then(|s| s.to_str()).unwrap_or("The command").to_string();
-    let mut child = hidden(Command::new(program).args(args))
+    let mut command = Command::new(program);
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    let mut child = hidden(command.args(args))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
