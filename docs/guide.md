@@ -122,7 +122,7 @@ Hangar MCP gives agents Studio itself:
 | `run_luau` | Run Luau in Edit mode, a playtest's server or one of its clients, with plugin permissions or among the game's own scripts (their required modules, as they are now). |
 | `playtest` | Solo or 2 to 8 clients. `run` waits for the players to load, runs code in the server and each client, and returns the results and Output. Also start, stop, status, add players, make a client leave, test args and an end value, and device and network simulation. |
 | `input` | Keys, typing, mouse clicks, moves and scrolls at positions in a client's render, and walking its character, all through Roblox's virtual input. |
-| `render` | An image of the viewport: in Edit mode a part, a model, a GUI or the camera; in a playtest, what a client's player sees. PNG or JPEG, and one image per simulated device. |
+| `render` | An image of the viewport: in Edit mode a part, a model, a GUI or the camera; in a solo playtest, what its player sees. PNG or JPEG, and one image per simulated device. |
 | `profile` | The script profiler in a playtest's server or client, memory by tag, and Scene Analysis. |
 | `breakpoint` | Breakpoints and logpoints through Studio's debugger. |
 | `asset` | Search the Creator Store, read an asset's details, see its thumbnail, look inside it, insert it, or generate a model from a prompt. |
@@ -132,7 +132,7 @@ Hangar MCP gives agents Studio itself:
 
 A change to a synced instance is written to its file. Every tool waits until Studio has the agent's latest edits.
 
-`render` shows the Studio the agent works in: its lane's Studio, or in the game folder the place's own Studio, yours. In Edit mode it captures that Studio's viewport; with `context client` it captures a playtest client's screen, and that client's input then takes positions in the image. Input never moves your cursor.
+`render` shows the Studio the agent works in: its lane's Studio, or in the game folder the place's own Studio, yours. In Edit mode it captures that Studio's viewport; with `context client` it captures a solo playtest's screen, and that client's input then takes positions in the image (a multiplayer test's clients run in Studios of their own, which Studio does not let Hangar read). Input never moves your cursor.
 
 An inserted asset arrives without its scripts unless the agent asks to keep them, and the reply names every script either way, so a model's hidden scripts never run or reach your files unseen. Device and network simulation end with the playtest, and Studio's own network settings are put back.
 

@@ -1863,28 +1863,33 @@ impl Server {
     /// "Workspace/Map/Door") or what the camera sees, or what a playtest client's player sees.
     pub fn render(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
         let context = crate::context(call.context);
-        let bridge = match context {
-            Context::Edit => self.edit_bridge(id)?,
+        match context {
             Context::Server => {
                 return Err("A playtest's server has no viewport; render its client (context client)".into());
             }
             Context::Client if call.instance.is_some() => {
                 return Err("instance frames a render in Edit mode; a client shows what its player sees".into());
             }
-            Context::Client => self.server_bridge(id)?,
-        };
+            _ => {}
+        }
+        let edit = self.edit_bridge(id)?;
         let new = context == Context::Client || call.devices.is_some();
-        self.require(bridge, if new { CLIENT_BRIDGE } else { PLAYTEST_BRIDGE }, "Render")?;
+        self.require(edit, if new { CLIENT_BRIDGE } else { PLAYTEST_BRIDGE }, "Render")?;
         let instance = call.instance.as_deref();
         let path: Option<Vec<&str>> = instance.map(|i| i.split('/').filter(|n| !n.is_empty()).collect());
         let mut args = json!({ "path": path, "width": call.width });
         if let Some(devices) = &call.devices {
             args["devices"] = json!(devices);
         }
+        // A client captures but cannot read its captures; Edit mode in the same Studio reads them.
         if context == Context::Client {
+            let server = self.server_bridge(id)?;
+            self.require(server, CLIENT_BRIDGE, "Render")?;
             args["client"] = client(call.player.as_deref());
+            let taken = self.link.run(server, "render", args, EXPORT_TIMEOUT)?;
+            args = json!({ "captures": taken["captures"], "width": call.width });
         }
-        let upload = self.run_for_upload(bridge, "render", args)?;
+        let upload = self.run_for_upload(edit, "render", args)?;
         let last = instance.and_then(|i| i.rsplit('/').find(|n| !n.is_empty()));
         let last = last.or(call.player.as_deref()).unwrap_or("view");
         let name: String =

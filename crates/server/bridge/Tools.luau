@@ -1439,6 +1439,12 @@ local function character(): (Humanoid, BasePart)
 	return humanoid, root
 end
 
+-- Where `root` is, to a tenth of a stud.
+local function placeOf(root: BasePart): string
+	local at = root.Position
+	return string.format("%.1f, %.1f, %.1f", at.X, at.Y, at.Z)
+end
+
 -- Input in a playtest's client, as if from its keyboard and mouse, through Roblox's virtual input:
 -- the user's own cursor never moves. `action`: key (tap `key`, held `hold` seconds, 0.1 by
 -- default), key_down, key_up, text (typed into the focused TextBox), click, mouse_down, mouse_up
@@ -1462,13 +1468,24 @@ function handlers.input(args)
 				task.wait(0.05)
 			end
 			done:Disconnect()
-			return { reached = reached, position = encode(root.Position) }
+			return { reached = reached, position = placeOf(root) }
 		end
-		local direction = decode(args.direction, Vector2.zero)
-		humanoid:Move(Vector3.new(direction.X, 0, direction.Y), false)
-		task.wait(seconds or 1)
-		humanoid:Move(Vector3.zero, false)
-		return { position = encode(root.Position) }
+		-- The player's controls reset Humanoid:Move every frame, so it walks to points along the way
+		-- instead, again before MoveTo gives up after 8 seconds.
+		local flat = decode(args.direction, Vector2.zero)
+		local direction = Vector3.new(flat.X, 0, flat.Y)
+		if direction.Magnitude == 0 then
+			error("direction is [x, z], not zero", 0)
+		end
+		local left = seconds or 1
+		while left > 0 do
+			humanoid:MoveTo(root.Position + direction.Unit * humanoid.WalkSpeed * left)
+			local step = math.min(left, 7)
+			task.wait(step)
+			left -= step
+		end
+		humanoid:MoveTo(root.Position)
+		return { position = placeOf(root) }
 	end
 	local input = virtual()
 	if action == "key" or action == "key_down" or action == "key_up" then
@@ -1531,11 +1548,22 @@ local NETWORK_PROFILES = {
 	great = { 15, 15, 0, 0, 0, 0 },
 	good = { 50, 50, 10, 10, 0, 0 },
 	poor = { 150, 150, 100, 100, 0.5, 0.5 },
-	off = { 0, 0, 0, 0, 0, 0 },
 }
--- What this DataModel had before the first simulate, so resetSimulation can put it back: network
--- settings are Studio's own and outlive the playtest otherwise.
+-- What this DataModel had before the first simulate, so off and resetSimulation can put it back:
+-- network settings are Studio's own, saved with its settings, and outlive the playtest otherwise.
 local savedNetwork: { [string]: number }? = nil
+
+local function restoreNetwork()
+	if savedNetwork then
+		local network = settings():GetService("NetworkSettings") :: any
+		for key, value in savedNetwork do
+			pcall(function()
+				network[key] = value
+			end)
+		end
+		savedNetwork = nil
+	end
+end
 local savedDevice: string? = nil
 
 local function simulator(): any
@@ -1552,6 +1580,9 @@ local function networkState(): { [string]: any }
 end
 
 local function setNetwork(wanted: any)
+	if wanted == "off" then
+		return restoreNetwork()
+	end
 	local network = settings():GetService("NetworkSettings") :: any
 	savedNetwork = savedNetwork or networkState()
 	local values: { [string]: number } = {}
@@ -1580,7 +1611,7 @@ end
 function Tools.setDevice(device: any)
 	local service = simulator()
 	savedDevice = savedDevice or tostring(service:GetDeviceAsync())
-	if device == "off" then
+	if device == "off" or device == "default" then
 		service:StopSimulationAsync()
 		return
 	end
@@ -1620,7 +1651,11 @@ local function deviceState(list: boolean?): { [string]: any }
 			local ok, value = pcall(function()
 				return service[read](service)
 			end)
-			state[key] = if ok then encode(value) else nil
+			if ok and typeof(value) == "Vector2" then
+				state[key] = `{value.X}x{value.Y}`
+			elseif ok then
+				state[key] = encode(value)
+			end
 		end
 	end
 	if list then
@@ -1636,22 +1671,18 @@ end
 
 -- Put back the network settings and device this DataModel had before simulate. The bridge calls it
 -- as the playtest stops, and when it unloads.
-function Tools.resetSimulation()
-	if savedNetwork then
-		local network = settings():GetService("NetworkSettings") :: any
-		for key, value in savedNetwork do
-			pcall(function()
-				network[key] = value
-			end)
-		end
-		savedNetwork = nil
-	end
+-- The device before the first simulate, back.
+local function restoreDevice()
 	if savedDevice then
 		local device = savedDevice
-		savedDevice = nil
-		pcall(Tools.setDevice, if device == "default" then "off" else device)
+		pcall(Tools.setDevice, device)
 		savedDevice = nil
 	end
+end
+
+function Tools.resetSimulation()
+	restoreNetwork()
+	restoreDevice()
 end
 
 -- Simulate a device (Edit mode or a playtest's client) or a network (a client), or with neither,
@@ -1666,7 +1697,9 @@ function handlers.simulate(args)
 		end
 		setNetwork(args.network)
 	end
-	if args.device ~= nil then
+	if args.device == "off" then
+		restoreDevice()
+	elseif args.device ~= nil then
 		Tools.setDevice(args.device)
 	end
 	local state = deviceState(args.network == nil and args.device == nil)
@@ -1684,6 +1717,18 @@ local function peer(): string
 		error("This runs in a playtest's server or client", 0)
 	end
 	return if RunService:IsServer() then "server" else "client"
+end
+
+-- Script sources that are not the game's own: plugins (Studio names them by their file) and
+-- Roblox's core scripts. The profiler flags only some plugin frames.
+local NOT_THE_GAME = { "^user_", "^sabuiltin_", "^builtin_", "^cloud_", "^CorePackages%.", "^CoreGui%." }
+local function notTheGame(source: string): boolean
+	for _, prefix in NOT_THE_GAME do
+		if string.find(source, prefix) then
+			return true
+		end
+	end
+	return false
 end
 
 -- Sample Luau for `seconds` (1 by default, 15 at most) at `frequency` per second (1000) with
@@ -1728,9 +1773,10 @@ function handlers.profile(args)
 	local rows, skipped = {}, 0
 	for _, each in profile.Functions or {} do
 		local flags = if type(each.Flags) == "number" then each.Flags else 0
-		local native, fromPlugin = bit32.band(flags, 1) ~= 0, bit32.band(flags, 2) ~= 0
 		local name = if type(each.Name) == "string" and each.Name ~= "" then each.Name else "(anonymous)"
 		local source = if type(each.Source) == "string" then each.Source else ""
+		local native = bit32.band(flags, 1) ~= 0
+		local fromPlugin = bit32.band(flags, 2) ~= 0 or notTheGame(source)
 		local keep = (args.native or not native)
 			and (args.plugin or not fromPlugin)
 			and (not filter or string.find(string.lower(`{name} {source}`), filter, 1, true) ~= nil)
@@ -1754,13 +1800,20 @@ end
 function handlers.memory(args)
 	local Stats = game:GetService("Stats")
 	local wanted = if type(args.tags) == "table" and #args.tags > 0 then args.tags else nil
-	local tags = {}
+	local tags, names = {}, {}
 	for _, tag in Enum.DeveloperMemoryTag:GetEnumItems() do
+		table.insert(names, tag.Name)
 		if not wanted or table.find(wanted, tag.Name) then
 			local ok, mb = pcall(Stats.GetMemoryUsageMbForTag, Stats, tag)
-			if ok and mb > 0 then
+			-- Tags asked for show even at 0; the full list only those in use.
+			if ok and (mb > 0 or wanted) then
 				tags[tag.Name] = math.floor(mb * 10 + 0.5) / 10
 			end
+		end
+	end
+	for _, name in wanted or {} do
+		if not table.find(names, name) then
+			error(`No memory tag {name}; tags are {table.concat(names, ", ")}`, 0)
 		end
 	end
 	return { total = math.floor(Stats:GetTotalMemoryUsageMb() + 0.5), tags = tags }
@@ -1930,9 +1983,8 @@ function handlers.generate(args)
 	elseif typeof(model) ~= "Instance" then
 		error("Roblox answered without a model", 0)
 	end
-	if type(args.name) == "string" and args.name ~= "" then
-		model.Name = args.name
-	end
+	-- Roblox names it by a GUID.
+	model.Name = if type(args.name) == "string" and args.name ~= "" then args.name else "Generated"
 	model.Parent = parent
 	note({ kind = "created", instance = model, count = #model:GetDescendants() + 1 })
 	return function()

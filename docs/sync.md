@@ -264,7 +264,11 @@ on the part or model at `instance` (from the front and above, selection cleared)
 viewport with `CaptureService:CaptureScreenshot`, reads it with an `EditableImage`, scales it to
 `width` (768 by default), and puts the camera and selection back. Hangar saves a PNG (or a JPEG) in
 `<data>/renders/` and keeps the newest 20. It works in hidden Studios too. Bridge 18 also renders a
-playtest client's screen (`Context::Client`) and one image per simulated device (`devices`).
+playtest client's screen (`Context::Client`) and one image per simulated device (`devices`). A
+client captures but cannot read its capture (a running game may not make an `EditableImage` from a
+temporary texture), so the server's bridge returns the client's content ids and Hangar has the Edit
+Studio read them. Only the window that captured can read, so this works in solo playtests, not for
+a multiplayer test's clients, which run in Studios of their own.
 
 ## Bridge 7: the widget
 
@@ -435,9 +439,8 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   client's bridge sets its `OnClientInvoke` and invokes it once with `"ready"`; the server marks that
   Player with the `HangarBridge` attribute. A `luau` or `tool` command with `client` (a player's name,
   or `true` for the first ready client) and the server-only `render` go through it: the server
-  invokes the client (50 s at most) and answers with what it returned. A client's render holds its
-  images and hands their pixels over 512 KB at a time (`chunk`), then the server posts them to
-  `/upload`. `Server::studio` and `run_luau` with `Context::Client` go to the server's bridge and
+  invokes the client (50 s at most) and answers with what it returned; for `render` that is the
+  client's captures, which Edit mode then reads (see Render). `Server::studio` and `run_luau` with `Context::Client` go to the server's bridge and
   need bridge 18; `args.player` becomes `client`. As the playtest stops, the server asks each client
   to `reset` what it simulated. Only the server can invoke a client, but in a local playtest the
   game's server scripts could too.
@@ -451,7 +454,8 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   `add_players`, `leave`, `test` (test args for the next playtest, which `playtest` passes to
   StudioTestService, its end value, and what the last one returned), `input` (`CreateVirtualInput`,
   positions scaled from the client's last render), `simulate` (StudioDeviceSimulatorService, and
-  NetworkSettings in a client, both put back by `reset` and on unload), `profile`
+  NetworkSettings in a client, both put back by `off`, `reset` and on unload; Studio saves its
+  NetworkSettings with its own settings, so they must go back), `profile`
   (ScriptProfilerService), `memory` (Stats by DeveloperMemoryTag), `scene` (SceneAnalysisService),
   `breakpoint` (ScriptDebuggerService) and `generate` (GenerationService). `search` takes `match`
   (`exact`, `any_case`, `pattern`) for source; `inspect` of the DataModel adds `place`.
@@ -486,7 +490,7 @@ Calls: `POST http://127.0.0.1:<port>/call` with `Authorization: Bearer <token>` 
 | `studio` | `{ "tool": "tree" \| "set" \| ..., "args", "context" }` | `{ result, wrote }`, see Bridge 8 |
 | `playtest` | `{ "action": "start", "players": 1 }` or `{ "action": "stop" }` | `{ running, players }` |
 | `output` | `{ "after", "limit" }` | `{ lines: [{ seq, level, text }] }`; Hangar MCP's `studio_output` keeps `after` per session |
-| `render` | `{ "instance", "width" }` | `{ path, width, height }` |
+| `render` | `{ "instance", "width", "context", "player", "format", "quality", "devices" }` | `{ images: [{ path, width, height, label }] }` |
 
 The app answers these for the session's lane and everything else it offers; `hangar-sync serve`
 answers them for its one project (`Attach`) and refuses the app's other calls (the task, Open Cloud,

@@ -122,8 +122,8 @@ fn search_text(found: &Value) -> String {
         if let Some(votes) = votes(&entry["voting"]) {
             let _ = write!(out, ", {votes}");
         }
-        if let Some(seconds) = asset["durationSeconds"].as_f64() {
-            let _ = write!(out, ", {seconds:.0} s");
+        if let Some(seconds) = asset["durationSeconds"].as_f64().filter(|s| *s > 0.0) {
+            let _ = write!(out, ", {seconds:.1} s");
         }
         let description = text(&asset["description"]).split_whitespace().collect::<Vec<_>>().join(" ");
         if !description.is_empty() {

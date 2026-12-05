@@ -876,9 +876,10 @@ local function instanceAt(path: { any }): Instance
 	return at
 end
 
--- The viewport as an EditableImage, captured by CaptureService.
-local function capture(): EditableImage
-	local captured: string? = nil
+-- The viewport captured by CaptureService, as its temporary content id. Only a plugin in Edit mode
+-- can read one (see snapshot), but any DataModel in the same Studio can take one: a solo
+-- playtest's client captures and its Edit mode reads.
+local function capture(): string
 	CaptureService:CaptureScreenshot(function(contentId: string)
 		captured = contentId
 	end)
@@ -889,16 +890,32 @@ local function capture(): EditableImage
 	if not captured then
 		error("Studio did not capture its viewport (a minimized Studio draws nothing)", 0)
 	end
-	return AssetService:CreateEditableImageAsync(Content.fromUri(captured))
+	return captured
 end
 
--- The viewport now, `wanted` pixels wide at most (RENDER_WIDTH by default), as RGBA pixels with
--- its size and `scale`, the viewport pixels per pixel of it.
+-- How much a render `wanted` pixels wide (RENDER_WIDTH by default) shrinks a viewport `width` wide.
+local function shrink(wanted: any, width: number): number
+	local most = if type(wanted) == "number" then wanted else RENDER_WIDTH
+	return math.min(1, math.clamp(math.floor(most), 16, MAX_RENDER_WIDTH) / width)
+end
+
+-- A capture (the viewport now by default), `wanted` pixels wide at most, as RGBA pixels with its
+-- size and `scale`, the viewport pixels per pixel of it.
 type Snapshot = { width: number, height: number, pixels: buffer, scale: number, label: string? }
-local function snapshot(wanted: any): Snapshot
-	local image = capture()
-	local width = if type(wanted) == "number" then wanted else RENDER_WIDTH
-	local scale = math.min(1, math.clamp(math.floor(width), 16, MAX_RENDER_WIDTH) / image.Size.X)
+local function snapshot(wanted: any, captured: string?): Snapshot
+	local ok, image = pcall(function()
+		return AssetService:CreateEditableImageAsync(Content.fromUri(captured or capture()))
+	end)
+	-- Another Studio's capture (a multiplayer client's) reads as a 24 pixel placeholder icon.
+	if not ok or (captured and image.Size.X <= 32 and image.Size.Y <= 32) then
+		error(
+			if captured
+				then "Studio could not read the client's capture; a client renders in a solo playtest only"
+				else image,
+			0
+		)
+	end
+	local scale = shrink(wanted, image.Size.X)
 	local size = Vector2.new(math.max(1, math.floor(image.Size.X * scale)), math.max(1, math.floor(image.Size.Y * scale)))
 	local scaled = AssetService:CreateEditableImage({ Size = size })
 	scaled:DrawImageTransformed(Vector2.zero, Vector2.new(scale, scale), 0, image, {
@@ -912,12 +929,13 @@ local function snapshot(wanted: any): Snapshot
 	return { width = size.X, height = size.Y, pixels = pixels, scale = viewport / size.X }
 end
 
--- One snapshot, or with `devices` (at most MAX_DEVICES, each as Tools.setDevice takes it, with an
--- optional `label`) one per device, `settle` seconds after setting it (0.3 by default), at most
--- MATRIX_WIDTH wide; the device simulated before comes back after.
-local function snapshots(args): { Snapshot }
+-- One shot by `take` (a snapshot by default), or with `devices` (at most MAX_DEVICES, each as
+-- Tools.setDevice takes it, with an optional `label`) one per device, `settle` seconds after
+-- setting it (0.3 by default), at most MATRIX_WIDTH wide; the device simulated before comes back.
+local function snapshots(args, take: ((width: any) -> any)?): { any }
+	local shoot = take or snapshot
 	if type(args.devices) ~= "table" or #args.devices == 0 then
-		return { snapshot(args.width) }
+		return { shoot(args.width) }
 	end
 	if #args.devices > MAX_DEVICES then
 		error(`devices takes at most {MAX_DEVICES}`, 0)
@@ -930,13 +948,14 @@ local function snapshots(args): { Snapshot }
 		for index, device in args.devices do
 			Tools.setDevice(device)
 			task.wait(settle)
-			local shot = snapshot(width)
+			local shot = shoot(width)
 			local label = if type(device) == "table" then device.label or device.id else device
 			shot.label = if label ~= nil then tostring(label) else `device {index}`
 			table.insert(taken, shot)
 		end
 	end)
-	pcall(Tools.setDevice, if before == "default" then "off" else before)
+	pcall(Tools.setDevice, before)
+	task.wait(settle)
 	if not ok then
 		error(problem, 0)
 	end
@@ -958,9 +977,23 @@ end
 
 -- Render what Studio's camera sees: with args.path, framed on that part or model from the front and
 -- above, without the selection outline; the camera and selection come back after. A GUI in
--- StarterGui shows as it is, since Edit mode draws those over the camera's view. Posts the images
--- (see snapshots) to /upload.
+-- StarterGui shows as it is, since Edit mode draws those over the camera's view. With
+-- args.captures, a solo playtest client's captures instead (see clientActions.render). Posts the
+-- images (see snapshots) to /upload.
 local function render(args)
+	if type(args.captures) == "table" then
+		local shots = {}
+		for _, taken in args.captures do
+			if type(taken) ~= "table" or type(taken.content) ~= "string" then
+				error("A client capture has no content id", 0)
+			end
+			local shot = snapshot(taken.width or args.width, taken.content)
+			shot.label = if type(taken.label) == "string" then taken.label else nil
+			table.insert(shots, shot)
+		end
+		postSnapshots(shots)
+		return { images = #shots }
+	end
 	local target = if type(args.path) == "table" then instanceAt(args.path) else nil
 	if target and target:IsA("GuiBase2d") and target:IsDescendantOf(game:GetService("StarterGui")) then
 		target = nil
@@ -1069,8 +1102,6 @@ local CLIENT_ATTRIBUTE = "HangarBridge"
 -- How long a command waits for a client to be ready, and for its answer.
 local CLIENT_WAIT = 10
 local CLIENT_TIMEOUT = 50
--- The most bytes of a render one answer carries; larger ones come in pieces.
-local CHUNK_BYTES = 512 * 1024
 
 local clientRemote: RemoteFunction? = nil
 
@@ -1145,44 +1176,11 @@ local function invokeClient(player: Player, action: string, args: any, timeout: 
 	return value
 end
 
--- Render in a client and post the images to /upload: the client keeps its snapshots and hands
--- over their pixels CHUNK_BYTES at a time.
-local function clientRender(player: Player, args: any)
-	local made = invokeClient(player, "render", args)
-	if type(made) ~= "table" or type(made.images) ~= "table" then
-		error("The client sent no render", 0)
-	end
-	local shots = {}
-	for index, image in made.images do
-		local width, height = tonumber(image.width), tonumber(image.height)
-		if not width or not height or width < 1 or height < 1 or width > 4096 or height > 4096 then
-			error("The client sent a render without a valid size", 0)
-		end
-		local size = width * height * 4
-		local pixels = buffer.create(size)
-		local offset = 0
-		while offset < size do
-			local part = invokeClient(player, "chunk", { image = index, offset = offset })
-			if typeof(part) ~= "buffer" or buffer.len(part) == 0 or offset + buffer.len(part) > size then
-				error("The client sent damaged pixels", 0)
-			end
-			buffer.copy(pixels, offset, part)
-			offset += buffer.len(part)
-		end
-		table.insert(shots, { width = width, height = height, pixels = pixels, label = image.label })
-	end
-	postSnapshots(shots)
-	return { images = #shots }
-end
-
 -- In a playtest's server: run a command in the client `args.client` names (a player's name, or
 -- true for the first ready one).
 local function toClient(action: string, args: any): any
 	local player = clientOf(args.client)
 	args.client = nil
-	if action == "render" then
-		return clientRender(player, args)
-	end
 	return invokeClient(player, action, args)
 end
 
@@ -1196,33 +1194,22 @@ local function resetClients()
 end
 
 -- In a playtest's client: what the server may pass on.
-local held: { Snapshot } = {}
 local clientActions = {
 	luau = function(args)
 		return luau(args)
 	end,
 	tool = Tools.run,
-	-- Snapshots (see snapshots), kept for chunk; answers their sizes. Input then takes positions in
-	-- the last one.
+	-- Captures (see snapshots) for Edit mode to read, which a client cannot: their content ids and
+	-- the width each is read at. Input then takes positions in it, unless it shows devices.
 	render = function(args)
-		held = snapshots(args)
-		Tools.state.viewScale = held[#held].scale
-		local images = {}
-		for _, shot in held do
-			table.insert(images, { width = shot.width, height = shot.height, label = shot.label })
-		end
-		return { images = images }
-	end,
-	chunk = function(args)
-		local shot = held[tonumber(args.image) or 0]
-		local offset = tonumber(args.offset) or 0
-		if not shot or offset < 0 or offset >= buffer.len(shot.pixels) then
-			error("No such render piece", 0)
-		end
-		local size = math.min(CHUNK_BYTES, buffer.len(shot.pixels) - offset)
-		local part = buffer.create(size)
-		buffer.copy(part, 0, shot.pixels, offset, size)
-		return part
+		local devices = type(args.devices) == "table" and #args.devices > 0
+		local captures = snapshots(args, function(width)
+			if not devices then
+				Tools.state.viewScale = 1 / shrink(width, workspace.CurrentCamera.ViewportSize.X)
+			end
+			return { content = capture(), width = width }
+		end)
+		return { captures = captures }
 	end,
 	reset = function()
 		Tools.resetSimulation()
@@ -1307,7 +1294,7 @@ local actions = {
 		-- Test args the agent set for this playtest (Tools' test), which game scripts read with
 		-- GetTestArgs; what the playtest ends with is kept for the agent to read after.
 		local testArgs = if Tools.state.testArgs ~= nil then Tools.state.testArgs else {}
-		Tools.state.testArgs = nil
+		Tools.state.testArgs, Tools.state.lastResult = nil, nil
 		task.spawn(function()
 			local ok, problem = pcall(function()
 				if args.mode == "play" then
@@ -1345,9 +1332,10 @@ local serverActions = {
 	-- put back what they simulated first.
 	stop = function()
 		resetClients()
+		-- EndTest takes no nil: without a value the playtest would not end.
 		local value = Tools.state.endValue
 		task.delay(STOP_DELAY, function()
-			StudioTestService:EndTest(value)
+			StudioTestService:EndTest(if value == nil then {} else value)
 		end)
 		return { stopping = true }
 	end,

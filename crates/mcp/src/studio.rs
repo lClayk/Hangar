@@ -274,7 +274,7 @@ pub fn playtest(session: &Session, args: PlaytestArgs) -> Result<String, String>
 fn returned(session: &Session, out: &mut String) {
     let Ok(reply) = call(session, StudioTool::Test, json!({}), LuauContext::Edit) else { return };
     let result = &reply.result["result"];
-    if !result.is_null() && result != &json!({}) {
+    if !result.is_null() && result != &json!({}) && result != &json!([]) {
         let _ = write!(out, "\nIt returned {result}");
     }
 }
@@ -547,9 +547,42 @@ pub fn profile(session: &Session, args: ProfileArgs, mut raw: Value) -> Result<S
         }
         ProfileAction::Scene => {
             let result = call(session, StudioTool::Scene, raw, args.context)?.result;
-            serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+            Ok(scene_text(&result))
         }
     }
+}
+
+/// SceneAnalysisService's reports as indented lines: each node's name and size (or sizes).
+fn scene_text(result: &Value) -> String {
+    fn node(out: &mut String, value: &Value, depth: usize) {
+        let indent = "  ".repeat(depth);
+        let Some(name) = value["Name"].as_str() else {
+            let _ = write!(out, "\n{indent}{}", value.as_str().unwrap_or("?"));
+            return;
+        };
+        let size = match &value["Sizes"] {
+            Value::Object(sizes) => sizes.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "),
+            _ => value["Size"].to_string(),
+        };
+        let _ = write!(out, "\n{indent}{name}: {size}");
+        for child in value["Children"].as_array().into_iter().flatten() {
+            node(out, child, depth + 1);
+        }
+    }
+    let mut out = String::new();
+    // By name, as serde_json may keep the order Studio sent.
+    let mut modes: Vec<(&String, &Value)> = result.as_object().into_iter().flatten().collect();
+    modes.sort_by_key(|(mode, _)| *mode);
+    for (mode, report) in modes {
+        let _ = write!(out, "{}{mode}:", if out.is_empty() { "" } else { "\n" });
+        match report.as_str() {
+            Some(failed) => {
+                let _ = write!(out, " {failed}");
+            }
+            None => node(&mut out, report, 1),
+        }
+    }
+    out
 }
 
 /// The `breakpoint` tool.
@@ -621,7 +654,9 @@ pub fn asset(session: &Session, args: AssetArgs, mut raw: Value) -> Result<Reply
         AssetAction::Preview => {
             need()?;
             let result = call(session, StudioTool::Preview, raw, LuauContext::Edit)?.result;
-            let mut out = format!("{} instances:\n{}", result["total"], tree(session.cwd(), &result));
+            let shown = tree(session.cwd(), &result)
+                .replace("Pass a deeper path, or a larger depth or limit,", "Pass a larger depth (at most 10)");
+            let mut out = format!("{} instances:\n{shown}", result["total"]);
             let scripts = result["scripts"].as_array().cloned().unwrap_or_default();
             match scripts.is_empty() {
                 true => out.push_str("\nNo scripts."),
@@ -1303,6 +1338,16 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_scene_report_reads_as_indented_sizes() {
+        let result = json!({"triangles": {"Name": "TriangleComposition", "Sizes": {"Drawcalls": 8},
+            "Children": [{"Name": "Sky", "Sizes": {"Drawcalls": 4}}, "... 2 more"]}, "audio": "(failed: beta off)"});
+        assert_eq!(
+            scene_text(&result),
+            "audio: (failed: beta off)\ntriangles:\n  TriangleComposition: Drawcalls 8\n    Sky: Drawcalls 4\n    ... 2 more"
+        );
+    }
+
     fn lines(start: usize, end: Option<usize>, text: &str) -> ScriptCall {
         ScriptCall::Lines { path: "x".into(), start, end, text: text.into() }
     }
@@ -1323,27 +1368,11 @@ mod tests {
         assert_eq!(edited(source, &lines(1, Some(2), "")).unwrap(), "return a\n");
         assert!(edited(source, &lines(5, None, "x")).unwrap_err().starts_with("The script has 3 lines"));
         let insert = |line: usize, text: &str| ScriptCall::Insert { path: "x".into(), line, text: text.into() };
-        assert_eq!(
-            edited(source, &insert(1, "--!strict")).unwrap(),
-            format!(
-                "--!strict
-{source}"
-            )
-        );
-        assert_eq!(
-            edited(source, &insert(4, "print(a)")).unwrap(),
-            format!(
-                "{source}print(a)
-"
-            )
-        );
+        assert_eq!(edited(source, &insert(1, "--!strict")).unwrap(), format!("--!strict\n{source}"));
+        assert_eq!(edited(source, &insert(4, "print(a)")).unwrap(), format!("{source}print(a)\n"));
         assert!(edited(source, &insert(0, "x")).is_err(), "lines start at 1");
         let delete = ScriptCall::Delete { path: "x".into(), start: 2, end: Some(3) };
-        assert_eq!(
-            edited(source, &delete).unwrap(),
-            "local a = 1
-"
-        );
+        assert_eq!(edited(source, &delete).unwrap(), "local a = 1\n");
 
         let windows = source.replace('\n', "\r\n");
         let after = edited(&windows, &replace("local b = 2\nreturn a", "return 2", false)).unwrap();

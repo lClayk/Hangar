@@ -250,9 +250,10 @@ fn all() -> Vec<(Offered, Value)> {
                 "name": "render",
                 "description": "An image of the viewport of the Studio you work in, also saved as a file. Edit mode \
                     (default): framed on the part or model at instance, or what the camera sees, with StarterGui's \
-                    GUIs over it. context client: what a playtest client's player sees, GUIs included; input then \
-                    takes positions in this image. devices: one image per simulated device (at most 6), then the \
-                    device goes back.",
+                    GUIs over it. context client: what a solo playtest's player sees, GUIs included (Studio reads a \
+                    client's capture only in its own window, so not in multiplayer); input then takes positions in \
+                    this image. devices: one image per simulated device (at most 6), then the device goes back; \
+                    in Edit mode each takes its device's shape, in a client the window's.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "instance": {"type": "string"},
                     "width": {"type": "integer", "minimum": 16, "maximum": 1600, "description": "Default 768"},
@@ -291,11 +292,11 @@ fn all() -> Vec<(Offered, Value)> {
                         every client (simulate)"},
                     "context": {"type": "string", "enum": ["edit", "client"], "description": "For simulate; \
                         default client"},
-                    "device": {"description": "For simulate: a device id, off, or {id, orientation, resolution: \
-                        [w, h], density, scaling}"},
-                    "network": {"description": "For simulate: great, good, poor, off, or {InboundNetworkMinDelayMs, \
-                        OutboundNetworkMinDelayMs, InboundNetworkJitterMs, OutboundNetworkJitterMs, \
-                        InboundNetworkLossPercent, OutboundNetworkLossPercent}"}}},
+                    "device": {"description": "For simulate: a device id, off (as before), or {id, orientation, \
+                        resolution: [w, h], density, scaling}"},
+                    "network": {"description": "For simulate: great, good, poor, off (as before), or \
+                        {InboundNetworkMinDelayMs, OutboundNetworkMinDelayMs, InboundNetworkJitterMs, \
+                        OutboundNetworkJitterMs, InboundNetworkLossPercent, OutboundNetworkLossPercent}"}}},
             }),
         ),
         (
@@ -305,7 +306,7 @@ fn all() -> Vec<(Offered, Value)> {
                 "description": "Input in a playtest's client, as from its keyboard and mouse; the user's cursor \
                     never moves. key: tap key (held hold seconds). key_down, key_up. text: type into the focused \
                     TextBox. click, mouse_down, mouse_up: button at x, y. move: the mouse to x, y. scroll: wheel \
-                    notches at x, y. x and y are pixels in this client's last render (render context client); \
+                    notches at x, y. x and y are pixels in this client's last render without devices; \
                     viewport pixels before one. walk: the character to [x, y, z], or along direction [x, z] for \
                     seconds.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
@@ -343,7 +344,7 @@ fn all() -> Vec<(Offered, Value)> {
                     "top": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20 (script), 10 \
                         (scene)"},
                     "native": {"type": "boolean", "description": "Include native frames"},
-                    "plugin": {"type": "boolean", "description": "Include plugin frames"},
+                    "plugin": {"type": "boolean", "description": "Include frames of plugins and Roblox's core scripts"},
                     "file": {"type": "string", "description": "For script: save the raw profile here, in your \
                         working directory"},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "For memory"},

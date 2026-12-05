@@ -856,7 +856,8 @@ pub struct SyncLog {
 /// An image of the viewport of the Studio the session works in (its lane's, or in the game folder
 /// the place's own, the user's): in Edit mode, framed on the part or model at `instance` (its path
 /// in the place, "Workspace/Map/Door") or what the camera sees; with context `Client`, what a
-/// playtest client's player sees (bridge 18). `width` in pixels. `devices` (bridge 18, at most 6,
+/// solo playtest's player sees (bridge 18; Edit mode reads the client's capture, which a
+/// multiplayer client's separate Studio cannot hand over). `width` in pixels. `devices` (bridge 18, at most 6,
 /// each a device id or `{id, orientation, resolution, density, scaling, label}`) takes one image
 /// per simulated device and puts the device back after.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
