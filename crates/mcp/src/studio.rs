@@ -51,10 +51,13 @@ pub fn hint(session: &Session, error: String) -> String {
 }
 
 /// `path` as an agent reads it: relative to the working directory when inside it, with forward
-/// slashes.
+/// slashes, and "." for the working directory itself.
 pub fn shown(cwd: &Path, path: &str) -> String {
-    let relative = Path::new(path).strip_prefix(cwd).map(|p| p.to_string_lossy().into_owned());
-    relative.unwrap_or_else(|_| path.to_string()).replace('\\', "/")
+    match Path::new(path).strip_prefix(cwd) {
+        Ok(relative) if relative.as_os_str().is_empty() => ".".into(),
+        Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
+        Err(_) => path.replace('\\', "/"),
+    }
 }
 
 fn text(value: &Value) -> &str {

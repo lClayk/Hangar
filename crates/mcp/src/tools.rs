@@ -1093,6 +1093,24 @@ mod tests {
     }
 
     #[test]
+    fn places_show_a_place_at_the_game_root_as_dot() {
+        let place = |name: &str, folder: &str| PlaceInfo {
+            name: name.into(),
+            ids: hangar_control::PlaceIds { live: None, test: Some(123456) },
+            folder: PathBuf::from(folder),
+            mode: SyncMode::Hangar,
+            sync: SyncState::Off,
+            lanes: 0,
+        };
+        let places = [place("Lobby", "/work"), place("Arena", "/work/places/Arena")];
+        assert_eq!(
+            super::places(Path::new("/work"), &places, false),
+            "Places (folder, sync, place IDs):\n- Lobby: ., Hangar sync, test 123456\n- Arena: places/Arena, Hangar \
+             sync, test 123456\nStart with lane open on the place you work on."
+        );
+    }
+
+    #[test]
     fn sync_status_is_short_when_every_studio_has_the_revision() {
         let cwd = Path::new("/work");
         assert_eq!(
