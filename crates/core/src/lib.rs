@@ -329,13 +329,13 @@ pub fn pick_key_for<'a>(
 }
 
 /// The key `pick_key_for` and `coverage` pick, by how `check` says it can do the call.
-fn pick<'a>(
-    keys: &'a [Key],
+fn pick(
+    keys: &[Key],
     universe_id: u64,
     anywhere: bool,
     now: SystemTime,
     check: impl Fn(&Key) -> Option<bool>,
-) -> Option<&'a Key> {
+) -> Option<&Key> {
     let usable = || keys.iter().filter(|key| !key.expired(now));
     // A key that never expires lasts longest; ties keep the first.
     let longest = |found: Option<bool>, reaching: bool| {
