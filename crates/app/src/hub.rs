@@ -3209,6 +3209,29 @@ mod tests {
     }
 
     #[test]
+    fn sync_log_reads_a_place_that_synced_or_the_lane_newest_last() {
+        let (_dir, hub) = hub();
+        let session = register(&hub, &folder(&hub, 0)).unwrap().session;
+        let (workspace, place) = {
+            let state = hub.lock();
+            let game = &state.account.workspaces[0];
+            let place = game.places.iter().find(|p| p.mode == SyncMode::Hangar).unwrap();
+            (game.id, place.name.clone())
+        };
+        let log = |limit| hub.log(session, SyncLog { place: Some(place.clone()), limit });
+        assert!(log(None).unwrap_err().message.contains("has not synced since Hangar started"));
+        let lane = hub.log(session, SyncLog::default()).unwrap_err();
+        assert!(lane.message.starts_with("Open a lane first"), "{}", lane.message);
+
+        let id = hub.place_target(workspace, &place).unwrap();
+        hub.engine.serve(&id).unwrap();
+        hub.engine.stop(&id);
+        let all = log(None).unwrap();
+        assert!(all.len() >= 2, "{all:?}");
+        assert_eq!(log(Some(1)).unwrap(), all[all.len() - 1..], "the newest lines");
+    }
+
+    #[test]
     fn places_open_takes_names_any_place_id_and_versions() {
         let (_dir, hub) = hub();
         let state = hub.lock();

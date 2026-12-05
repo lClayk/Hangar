@@ -84,3 +84,32 @@ fn find(dir: &Path, depth: u8, found: &mut Vec<PathBuf>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    use super::*;
+
+    #[test]
+    fn a_combined_skill_wins_and_every_name_starts_with_rbx() {
+        // A StringValue named `value_name` holding a SKILL.md.
+        let skill = |value_name: &str, name: &str, description: &str| {
+            let md = format!("---\nname: {name}\ndescription: {description}\n---\nBody");
+            InstanceBuilder::new("StringValue").with_name(value_name).with_property("Value", md)
+        };
+        let mut dom = WeakDom::new(InstanceBuilder::new("Folder"));
+        let root = dom.root_ref();
+        let build = dom.insert(root, InstanceBuilder::new("Folder").with_name("build"));
+        dom.insert(build, skill("SKILL", "build", "Builds"));
+        dom.insert(build, skill("SKILL-combined", "build", "Builds, with refs"));
+        let ui = dom.insert(root, InstanceBuilder::new("Folder").with_name("ui"));
+        dom.insert(ui, skill("SKILL", "rbx-ui", "UI"));
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, &[root]).unwrap();
+
+        let skills = parse(&bytes).unwrap();
+        let read: Vec<(&str, &str)> = skills.iter().map(|s| (s.name.as_str(), s.summary.as_str())).collect();
+        assert_eq!(read, [("rbx-build", "Builds, with refs"), ("rbx-ui", "UI")]);
+    }
+}
