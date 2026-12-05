@@ -391,9 +391,12 @@ local function read(instance: Instance, name: string): (boolean, any)
 	end)
 end
 
+-- Copy `from`'s attributes and tags onto `to`, leaving out markers, which files never hold.
 local function copyAttributesAndTags(from: Instance, to: Instance)
 	for name, value in from:GetAttributes() do
-		to:SetAttribute(name, value)
+		if not isMarker(name) then
+			to:SetAttribute(name, value)
+		end
 	end
 	for _, tag in CollectionService:GetTags(from) do
 		CollectionService:AddTag(to, tag)
@@ -411,6 +414,11 @@ local function propertyModel(instance: Instance): string?
 		if ok and clone then
 			for _, child in clone:GetChildren() do
 				child:Destroy()
+			end
+			for name in clone:GetAttributes() do
+				if isMarker(name) then
+					clone:SetAttribute(name, nil)
+				end
 			end
 			copy = clone
 		end

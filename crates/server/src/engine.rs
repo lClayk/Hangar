@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 use hangar_control::{Render, Rendered, RunLuau};
 pub use hangar_core::{Divergence, DivergenceKind, Keep, StudioWrite};
 use hangar_core::{OpenStudio, Selected, StudioSync, SyncState, SyncStatus};
-use hangar_sync::{Change, FileAction, FileError, ImportRoot, Patch, Tree, Watcher, WriteBack};
+use hangar_sync::{Change, FileAction, FileError, Format, ImportRoot, Patch, Tree, Watcher, WriteBack};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -127,6 +127,27 @@ pub enum Playtest {
     Run,
     /// A local server and this many clients, each a Studio process of its own (1 to 8).
     Multiplayer(u8),
+}
+
+impl Playtest {
+    /// The playtest an agent's player count asks for: 0 the server only, 1 solo, 2 to 8 multiplayer.
+    pub fn with_players(players: u8) -> Result<Playtest, String> {
+        match players {
+            0 => Ok(Playtest::Run),
+            1 => Ok(Playtest::Play),
+            2..=8 => Ok(Playtest::Multiplayer(players)),
+            _ => Err("players takes 0 (the server only) to 8.".into()),
+        }
+    }
+
+    /// Its players, as `with_players` takes them.
+    pub fn players(self) -> u8 {
+        match self {
+            Playtest::Run => 0,
+            Playtest::Play => 1,
+            Playtest::Multiplayer(players) => players,
+        }
+    }
 }
 
 /// What the server knows of one target. The app adds its sync mode, Studio window and tool server.
@@ -729,10 +750,10 @@ pub fn project_file(folder: &Path) -> Result<String, String> {
     }
 }
 
-/// The place file (rbxl) the Rojo project in `folder` builds, in process and without any token, for
-/// publishing or for an agent.
+/// The place file (rbxl) the Rojo project in `folder` builds, in process and with no token or
+/// `HangarId`s, for publishing or for an agent.
 pub fn place_file(folder: &Path) -> Result<Vec<u8>, String> {
-    Tree::open(&folder.join(project_file(folder)?))?.place_file(&[])
+    Tree::open(&folder.join(project_file(folder)?))?.build(Format::Rbxl)
 }
 
 pub struct Server {
@@ -1224,7 +1245,7 @@ impl Server {
     }
 
     /// Whether a bridge that sends its Studio's edits back should: its target syncs with two-way
-    /// sync on, and it is not choosing a side. False for a Studio without a target (a removed
+    /// sync on, and it is not hydrating or choosing a side. False for a Studio without a target (a removed
     /// place, a restarted host), so it stops watching. None for a bridge that does not send them.
     fn writeback_for(&self, bridge: u64) -> Option<bool> {
         let state = self.lock();
@@ -1233,7 +1254,8 @@ impl Server {
         let b = state.bridges.get(&bridge).filter(watches)?;
         let Some(target) = b.target.as_ref().and_then(|id| state.targets.get(id)) else { return Some(false) };
         // A Studio locked out in Team Create stops watching too.
-        Some(target.writeback && target.hangar.is_some() && b.locked_by.is_none() && !b.sync.choosing)
+        let settled = !b.sync.hydrating && !b.sync.choosing;
+        Some(target.writeback && target.hangar.is_some() && b.locked_by.is_none() && settled)
     }
 
     /// What every poll answer carries: the Rojo server to connect Rojo to, and what the widget shows
@@ -1999,12 +2021,13 @@ impl Server {
             (result.id, outcome)
         });
         // A bridge's first poll, and the one that starts it choosing a side, are answered at once,
-        // so its widget shows them.
+        // so its widget shows them; so is the poll after a hydrate, so its Studio's edits are sent
+        // back again (none are while it hydrates).
         let choosing = |server: &Self| server.lock().bridges.get(&id).map(|b| b.sync.choosing);
         let before = choosing(self);
-        let (edit, told) = (poll.context == Context::Edit, poll.keep_cursor);
+        let (edit, told, hydrated) = (poll.context == Context::Edit, poll.keep_cursor, poll.hydrated.is_some());
         self.report_bridge(id, poll, connection);
-        let tell = before.is_none() || (choosing(self) == Some(true) && before == Some(false));
+        let tell = before.is_none() || hydrated || (choosing(self) == Some(true) && before == Some(false));
         let deadline = Instant::now() + BRIDGE_HOLD;
         loop {
             let mut answer = self.sync_answer(id);

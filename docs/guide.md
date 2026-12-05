@@ -124,11 +124,11 @@ Hangar MCP gives agents Studio itself:
 | `instance` | Create, change, move and delete, in one undo step. Save instances to an .rbxm or .rbxmx file, or load one. |
 | `script` | Read and edit scripts: whole, by text, by lines (replace, insert, delete), or find and replace across every script. |
 | `run_luau` | Run Luau in Edit mode, a playtest's server or one of its clients, with plugin permissions or among the game's own scripts (their required modules, as they are now). |
-| `playtest` | Solo or 2 to 8 clients. `run` waits for the players to load, runs code in the server and each client, and returns the results and Output. Also start, stop, status, add players, make a client leave, test args and an end value, and device and network simulation. |
+| `playtest` | The server only, solo, or 2 to 8 clients. `run` and `start` wait for the players to load; `run` then runs code in the server and each client, and returns the results and Output. Also stop, status, add players, make a client leave, test args and an end value, and device and network simulation. |
 | `input` | Keys, typing, mouse clicks, moves and scrolls at positions in a client's render, and walking its character, all through Roblox's virtual input. |
 | `render` | An image of the viewport: in Edit mode a part, a model, a GUI or the camera; in a solo playtest, what its player sees. PNG or JPEG, and one image per simulated device. |
 | `profile` | The script profiler in a playtest's server or client, memory by tag, and Scene Analysis. |
-| `breakpoint` | Breakpoints and logpoints through Studio's debugger. |
+| `breakpoint` | Breakpoints and logpoints through Studio's debugger. A breakpoint pauses the playtest only when asked to. |
 | `asset` | Search the Creator Store, read an asset's details, see its thumbnail, look inside it, insert it, or generate a model from a prompt. |
 | `studio_output` | New Output lines since the last read. |
 | `docs` | Roblox's engine reference for a class, datatype, enum, library, global or one member, fetched from Roblox's docs and kept a week in the data folder. |

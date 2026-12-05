@@ -1963,14 +1963,10 @@ impl Handler for Hub {
         self.refresh_diff_soon(session);
         let target = self.lane_target(session)?;
         let (running, players, result) = match call {
-            // One player is a solo playtest in the lane's Studio; more start a local server and that
-            // many clients, each a Studio of its own.
+            // No player runs the server alone and one is a solo playtest, both in the lane's Studio;
+            // more start a local server and that many clients, each a Studio of its own.
             Playtest::Start { players } => {
-                let mode = match players {
-                    1 => hangar_places::Playtest::Play,
-                    2..=8 => hangar_places::Playtest::Multiplayer(players),
-                    _ => return Err(ControlError::bad("players takes 1 to 8.")),
-                };
+                let mode = hangar_places::Playtest::with_players(players).map_err(ControlError::bad)?;
                 // Only a connected Studio's bridge; one that never said its version predates
                 // multiplayer too.
                 let status = self.engine.status(&target);
@@ -1984,12 +1980,8 @@ impl Handler for Hub {
                 (true, players, self.engine.start_playtest(&target, mode))
             }
             Playtest::Stop => {
-                let players = match self.engine.status(&target).and_then(|s| s.playtest) {
-                    Some(hangar_places::Playtest::Multiplayer(players)) => players,
-                    Some(hangar_places::Playtest::Run) => 0,
-                    _ => 1,
-                };
-                (false, players, self.engine.stop_playtest(&target))
+                let playtest = self.engine.status(&target).and_then(|s| s.playtest);
+                (false, playtest.map_or(1, hangar_places::Playtest::players), self.engine.stop_playtest(&target))
             }
         };
         result.map_err(ControlError::bad)?;

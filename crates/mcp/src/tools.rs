@@ -272,16 +272,16 @@ fn all() -> Vec<(Offered, Value)> {
                 "name": "playtest",
                 "description": "run: start a playtest, wait until its players have joined and spawned (45 s at \
                     most), wait seconds more, run code in its server and client_code in each client, stop it, and \
-                    return what each returned and printed and the playtest's Output. start and stop leave it running \
-                    between calls; tools then take context server or client. players 1 is solo; 2 to 8 start a \
-                    server and that many clients. args: what game scripts read with StudioTestService:GetTestArgs(); \
+                    return what each returned and printed and the playtest's Output. start waits for its players \
+                    too, and leaves it running until stop; tools then take context server or client. \
+                    players 0 runs the server only; 1 is solo; 2 to 8 start a server and that many clients. args: what game scripts read with StudioTestService:GetTestArgs(); \
                     value: what the playtest returns as it stops. status: its players. add: more players. leave: \
                     player's client leaves. simulate: a device (Edit or a client) or network (a client) until the \
                     playtest stops; neither lists the device ids.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["run", "start", "stop", "status", "add", "leave", "simulate"]},
-                    "players": {"type": "integer", "minimum": 1, "maximum": 8, "description": "For run, start and \
-                        add; default 1"},
+                    "players": {"type": "integer", "minimum": 0, "maximum": 8, "description": "For run, start and \
+                        add (1 to 8); default 1"},
                     "seconds": {"type": "integer", "minimum": 0, "maximum": 60, "description": "For run: after the \
                         players load; default 0"},
                     "code": {"type": "string", "description": "For run: Luau for the server"},
@@ -357,8 +357,9 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "breakpoint",
                 "description": "Breakpoints and logpoints in Studio's debugger (its Luau API is a Studio beta). set: \
-                    at path's line, with condition; log makes it a logpoint that prints its Luau expressions and \
-                    goes on; pause false goes on too. remove: path, line. clear: the ones you set (all: every one). \
+                    at path's line, with condition. It goes on unless pause is true, which holds the playtest until \
+                    someone resumes it in Studio. log makes it a logpoint that prints its Luau expressions. remove: \
+                    path, line. clear: the ones you set (all: every one). \
                     list: the ones you set.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["set", "remove", "clear", "list"]},

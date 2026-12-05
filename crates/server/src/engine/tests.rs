@@ -267,6 +267,7 @@ fn studio_edits_are_written_and_reach_the_other_studios_without_echoing_back() {
     let other = server.sync_answer(2);
     assert!(other.contains_key("hydrate") && !other.contains_key("owned"));
     assert_eq!(server.writeback_for(1), Some(true));
+    assert_eq!(server.writeback_for(2), Some(false), "no edits are sent back while a Studio hydrates");
 
     let main = main_id(&server, &lane);
     let reply = server.studio_changes(1, source_change(&main, "print('studio')", None));

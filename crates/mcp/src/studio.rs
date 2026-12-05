@@ -237,14 +237,16 @@ pub fn playtest(session: &Session, args: PlaytestArgs) -> Result<String, String>
                 call(session, StudioTool::Test, json!({ "args": test_args }), LuauContext::Edit)?;
             }
             let players = args.players.unwrap_or(1);
-            session.call(&Playtest::Start { players }).map_err(|error| hint(session, error))?;
-            Ok(match players {
+            let (_, loaded) = start(session, players)?;
+            let running = match players {
+                0 => "Playtest running, the server only. It takes context server.".to_string(),
                 1 => "Playtest running, solo. Its server takes context server, its client context client.".into(),
                 players => format!(
                     "Playtest running: a server and {players} clients. Its server takes context server, a client \
                      context client with player."
                 ),
-            })
+            };
+            Ok(format!("{running} {loaded}").trim_end().to_string())
         }
         PlaytestAction::Stop => {
             if let Some(value) = &args.value {
@@ -394,20 +396,15 @@ fn ran(out: &mut String, who: &str, ran: Result<LuauResult, String>) {
     }
 }
 
-/// Start a playtest, wait until its players have joined and spawned, then `seconds` more, run
-/// `code` in its server and `client_code` in each client, stop it whatever happened, and answer
-/// with each result and what the playtest printed.
-fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String> {
-    let players = args.players.unwrap_or(1);
-    let seconds = args.seconds.unwrap_or(0).min(MAX_RUN_SECONDS);
-    if let Some(test_args) = &args.args {
-        call(session, StudioTool::Test, json!({ "args": test_args }), LuauContext::Edit)?;
-    }
-    let before = session.call(&ReadOutput { after: None, limit: Some(1) })?.lines;
-    let mark = before.last().map_or(0, |line| line.seq).max(session.output_seen());
+/// Start a playtest with `players` (0: the server only) and wait until they have joined and spawned,
+/// PLAYER_WAIT at most. Answers their names and a line on how loading went (empty with none).
+fn start(session: &Session, players: u8) -> Result<(Vec<String>, String), String> {
     session.call(&Playtest::Start { players }).map_err(|error| hint(session, error))?;
+    if players == 0 {
+        return Ok((Vec::new(), String::new()));
+    }
     let wait = json!({ "count": players, "timeout": PLAYER_WAIT });
-    let (names, loaded) = match call(session, StudioTool::Players, wait, LuauContext::Server) {
+    Ok(match call(session, StudioTool::Players, wait, LuauContext::Server) {
         Ok(reply) => {
             let list = &reply.result["players"];
             let names: Vec<String> =
@@ -423,7 +420,21 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
             (Vec::new(), format!("Waited {OLD_BRIDGE_WAIT} s; this Studio's bridge cannot say when players load."))
         }
         Err(error) => (Vec::new(), format!("Could not tell whether players loaded: {error}")),
-    };
+    })
+}
+
+/// Start a playtest, wait until its players have joined and spawned, then `seconds` more, run
+/// `code` in its server and `client_code` in each client, stop it whatever happened, and answer
+/// with each result and what the playtest printed.
+fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String> {
+    let players = args.players.unwrap_or(1);
+    let seconds = args.seconds.unwrap_or(0).min(MAX_RUN_SECONDS);
+    if let Some(test_args) = &args.args {
+        call(session, StudioTool::Test, json!({ "args": test_args }), LuauContext::Edit)?;
+    }
+    let before = session.call(&ReadOutput { after: None, limit: Some(1) })?.lines;
+    let mark = before.last().map_or(0, |line| line.seq).max(session.output_seen());
+    let (names, loaded) = start(session, players)?;
     std::thread::sleep(Duration::from_secs(seconds));
     let server = args
         .code
@@ -446,7 +457,11 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
         .map(|value| call(session, StudioTool::Test, json!({ "value": value }), LuauContext::Server));
     std::thread::sleep(OUTPUT_SETTLE);
     let stopped = session.call(&Playtest::Stop);
-    let who = if players == 1 { "solo".to_string() } else { format!("with {players} players") };
+    let who = match players {
+        0 => "the server only".to_string(),
+        1 => "solo".into(),
+        players => format!("with {players} players"),
+    };
     let mut out = match &stopped {
         Ok(_) => format!("Played {who}, then stopped. {loaded}"),
         Err(error) => format!("Played {who}, but it did not stop: {error}. {loaded}"),
@@ -589,10 +604,15 @@ fn scene_text(result: &Value) -> String {
     out
 }
 
-/// The `breakpoint` tool.
-pub fn breakpoint(session: &Session, args: Value) -> Result<String, String> {
+/// The `breakpoint` tool. A breakpoint goes on unless `pause` is true: one that pauses holds the
+/// playtest until someone resumes it in Studio. Sent explicitly, so older bridges agree.
+pub fn breakpoint(session: &Session, mut args: Value) -> Result<String, String> {
     let context: LuauContext =
         args.get("context").cloned().map(serde_json::from_value).transpose().map_err(invalid)?.unwrap_or_default();
+    if let Some(args) = args.as_object_mut() {
+        let pause = args.get("pause").and_then(Value::as_bool).unwrap_or(false);
+        args.insert("pause".into(), json!(pause));
+    }
     let result = call(session, StudioTool::Breakpoint, args, context)?.result;
     let point = |b: &Value| {
         let kind = if b["log"].is_string() { "Logpoint" } else { "Breakpoint" };
@@ -602,6 +622,9 @@ pub fn breakpoint(session: &Session, args: Value) -> Result<String, String> {
         }
         if let Some(log) = b["log"].as_str() {
             let _ = write!(line, ", logs {log}");
+        }
+        if b["pause"].as_bool() == Some(true) {
+            line.push_str(", pauses (resume it in Studio)");
         }
         if b["verified"].as_bool() == Some(false) {
             let _ = write!(line, " (not verified: {})", text(&b["message"]));

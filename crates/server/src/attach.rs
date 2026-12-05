@@ -108,20 +108,12 @@ impl Handler for Attach {
     fn playtest(&self, _: SessionId, call: PlaytestCall) -> Result<PlaytestStatus, ControlError> {
         match call {
             PlaytestCall::Start { players } => {
-                let mode = match players {
-                    1 => Playtest::Play,
-                    2..=8 => Playtest::Multiplayer(players),
-                    _ => return Err(ControlError::bad("players takes 1 to 8.")),
-                };
+                let mode = Playtest::with_players(players).map_err(ControlError::bad)?;
                 self.server.start_playtest(&self.target, mode).map_err(ControlError::bad)?;
                 Ok(PlaytestStatus { running: true, players })
             }
             PlaytestCall::Stop => {
-                let players = match self.status()?.playtest {
-                    Some(Playtest::Multiplayer(players)) => players,
-                    Some(Playtest::Run) => 0,
-                    _ => 1,
-                };
+                let players = self.status()?.playtest.map_or(1, Playtest::players);
                 self.server.stop_playtest(&self.target).map_err(ControlError::bad)?;
                 Ok(PlaytestStatus { running: false, players })
             }
