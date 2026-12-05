@@ -293,8 +293,10 @@ impl Workspace {
             }
             Some(_) => (ApprovalState::Pending, Outcome::Asked(agent.events.len())),
         };
-        // A settled agent that asks comes back, so its approval is seen.
-        agent.settled &= state != ApprovalState::Pending;
+        // An agent that asks lists, even settled or never started, so its approval is seen.
+        if state == ApprovalState::Pending {
+            (agent.settled, agent.started) = (false, true);
+        }
         let approval = Approval { action, env, target, detail, key: key.unwrap_or_default(), state };
         agent.events.push(Event { at: now, kind: EventKind::Approval(approval) });
         outcome
@@ -995,8 +997,9 @@ pub enum SkillScope {
 }
 
 /// One entry on the agent list: a session's task, or the session itself until it names one (see
-/// `Hub` in the app). A session starts with one entry; each task it names after finishing one is a
-/// new entry. Saved as the header line of its jsonl file; its events follow, one per line.
+/// `Hub` in the app). A session starts with one entry, listed once `started`; each task it names
+/// after finishing one is a new entry. Saved as the header line of its jsonl file; its events
+/// follow, one per line.
 #[derive(Serialize, Deserialize)]
 pub struct Agent {
     pub id: AgentId,
@@ -1025,6 +1028,20 @@ pub struct Agent {
     /// its events stay in Activity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settled: bool,
+    /// The agent started it with the task tool, or asked the user something. Until then the
+    /// window never sees it, so a client that only connects lists nowhere; its work so far shows
+    /// once it starts.
+    #[serde(default = "started")]
+    pub started: bool,
+    /// The session it belongs to, by the session's first entry, so a session that comes back
+    /// after Hangar restarted finds its entries again. None in files from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<AgentId>,
+}
+
+/// Entries saved before `Agent::started` existed were all listed.
+fn started() -> bool {
+    true
 }
 
 /// The agent's own Studio window.
@@ -1111,6 +1128,8 @@ pub struct Event {
 pub enum EventKind {
     /// The session started, or started this task after finishing another.
     Started,
+    /// The session came back after Hangar restarted, and the entry its leaving ended runs again.
+    Reconnected,
     ReadData {
         store: String,
         env: Env,
@@ -1247,6 +1266,8 @@ impl Agent {
             events: vec![Event { at: now, kind: EventKind::Started }],
             session_allows: Vec::new(),
             settled: false,
+            started: false,
+            session: Some(id),
             cwd: Some(cwd),
             output: Vec::new(),
         }
@@ -1328,6 +1349,32 @@ impl Agent {
             Finish::Disconnected => Phase::Ended,
         };
         self.close(phase, EventKind::Finished { finish, summary }, now);
+    }
+
+    /// The session went away: an unfinished task ends as disconnected, the session's Studio and
+    /// allowances end, and the entry settles until the session comes back (`resume`) or the user
+    /// brings it back. One that did something is started, so its work lists under Settled.
+    pub fn leave(&mut self, now: SystemTime) {
+        self.started |= !self.idle();
+        self.settled = true;
+        (self.studio, self.session_allows) = (Studio::Closed, Vec::new());
+        if self.live() {
+            self.finish(Finish::Disconnected, None, now);
+        }
+    }
+
+    /// The session came back after Hangar restarted (see `leave`): the entry lists again, and runs
+    /// again when its leaving ended its task.
+    pub fn resume(&mut self, now: SystemTime) {
+        self.settled = false;
+        let left = matches!(
+            self.events.last(),
+            Some(Event { kind: EventKind::Finished { finish: Finish::Disconnected, .. }, .. })
+        );
+        if left {
+            self.phase = Phase::Running;
+            self.events.push(Event { at: now, kind: EventKind::Reconnected });
+        }
     }
 
     fn close(&mut self, phase: Phase, event: EventKind, now: SystemTime) {
@@ -1448,6 +1495,8 @@ mod tests {
                 events: vec![],
                 session_allows: vec![],
                 settled: false,
+                started: true,
+                session: None,
                 cwd: None,
                 output: vec![],
             }],

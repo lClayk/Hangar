@@ -59,9 +59,9 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::App,
             json!({
                 "name": "task",
-                "description": "Optional: names your work in Hangar. title names or renames the current task, or \
-                    starts the next once one is finished; goal says what done looks like, and the user sees it \
-                    under the title. outcome finishes it.",
+                "description": "Lists your work in Hangar, which shows you once you name a task. title names or \
+                    renames the current task, or starts the next once one is finished; goal says what done looks \
+                    like, and the user sees it under the title. outcome finishes it.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "title": {"type": "string", "description": "A few words"},
                     "goal": {"type": "string", "description": "What done looks like, in a sentence"},

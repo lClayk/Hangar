@@ -248,7 +248,12 @@ mod tests {
     use crate::{Client, ClientError, ClientInfo, Env};
 
     fn register() -> Register {
-        Register { client: ClientInfo { name: "codex".into(), version: "1".into() }, cwd: "C:/MyGame".into(), pid: 1 }
+        Register {
+            client: ClientInfo { name: "codex".into(), version: "1".into() },
+            cwd: "C:/MyGame".into(),
+            pid: 1,
+            resume: None,
+        }
     }
 
     #[test]

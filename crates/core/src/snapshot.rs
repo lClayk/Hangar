@@ -154,9 +154,11 @@ impl Snapshot {
             .workspaces
             .iter()
             .map(|w| LiveOut {
+                // Entries no agent started yet stay with the host (`Agent::started`).
                 agents: w
                     .agents
                     .iter()
+                    .filter(|agent| agent.started)
                     .map(|agent| AgentOut { agent, events: &agent.events, output: &agent.output })
                     .collect(),
                 sync: w.places.iter().map(|p| &p.sync).collect(),

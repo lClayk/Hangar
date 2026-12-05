@@ -95,7 +95,8 @@ pub fn rewrite(guidance: &mut Guidance, block: Block, text: &str) {
 
 const HANGAR: &str = "Hangar runs this Roblox game for the user (places, Studio, Open Cloud, skills) and shows \
 them what you do here.
-- When you start something, you may name it with task title; at the end, task outcome with a summary.
+- Hangar lists you once you name a task: when you start work on the game, task title; at the end, task outcome \
+with a summary. Work that never touches the game needs none.
 - lane open gives you a Studio for a place, where the Studio tools work: in the game folder itself, the place's own \
 Studio while the user has it open; otherwise your lane, the place's folder in your working copy synced into a Studio \
 of its own. sync status shows what synced and which files failed to load; check, listed when luau-lsp is installed, \
