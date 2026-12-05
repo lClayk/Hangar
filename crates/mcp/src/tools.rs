@@ -529,8 +529,7 @@ fn all() -> Vec<(Offered, Value)> {
                     given; delete_entry deletes one, even if it changed since you read it. publish replaces the \
                     whole place with a build of your working copy's files alone: anything kept only in the \
                     published place (map, terrain, lighting, UI made in Studio) is lost, so it needs replace \
-                    true. restart_servers moves \
-                    players on servers of older versions to the latest. \
+                    true. restart_servers moves players on servers of older versions to the latest. \
                     list_, get_, create_ and edit_ product or pass manage developer products and game passes. \
                     read_settings and edit_settings: the experience's settings, and a place's (name, description, \
                     server_size; the root place's name and description are the experience's). publish_message \
