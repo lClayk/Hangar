@@ -584,12 +584,8 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
     // out of the newest lines, so those come first.
     if cut {
         let shown = lines.first().map_or(u64::MAX, |line| line.seq);
-        let read = ReadOutput {
-            after: Some(mark),
-            limit: Some(FIRST_PROBLEMS),
-            level: Some(Level::Warning),
-            oldest: true,
-        };
+        let read =
+            ReadOutput { after: Some(mark), limit: Some(FIRST_PROBLEMS), level: Some(Level::Warning), oldest: true };
         let first: Vec<OutputLine> = session.call(&read)?.lines.into_iter().filter(|line| line.seq < shown).collect();
         if !first.is_empty() {
             let _ = write!(out, "\nFirst warnings and errors:\n{}", output(&first, false));
