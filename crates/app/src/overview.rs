@@ -85,6 +85,7 @@ pub fn line_of(agent: &Agent, event: &Event) -> Line {
         EventKind::Changed { files, .. } => line("file", p.muted, &[(&changed_files(files.len()), true)]),
         EventKind::Playtest { players, result } => {
             let players = match players {
+                0 => "Server-only playtest, ".to_string(),
                 1 => "Playtest with 1 player, ".to_string(),
                 n => format!("Playtest with {n} players, "),
             };
