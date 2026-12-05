@@ -6,23 +6,26 @@
 -- Sync (Sync.luau), Tools, which runs Hangar MCP's Studio tools (Tools.luau), and Widget, which
 -- draws the Hangar Sync widget (Widget.luau).
 --
--- The bridge is dormant until activated, so Studios nobody connected are left alone: no requests,
--- no loops, only a Hangar toolbar button that opens the Hangar Sync widget. The widget's Connect
--- activates the bridge on the port it shows (remembered, 34881 by default) until Disconnect or the
--- Studio closes. A published place connected so is remembered (until Disconnect): a later Studio of
--- it asks Hangar once as it loads whether it serves the place (POST /serves), and activates if so.
+-- An Edit Studio asks the port once as it loads whether to connect (POST /serves). The Hangar app
+-- connects every Studio, for its Studio tools, so agents reach a Studio whether or not its place
+-- syncs: sync itself runs only for a place whose sync is on, and connecting never starts it. While
+-- nothing answers (Hangar is not running) it asks again, further apart each time (up to
+-- MAX_RETRY_SECONDS), so the Studio connects once Hangar starts. hangar-sync and Hangar MCP's own
+-- host say no: there the widget's Connect activates the bridge on the port it shows (remembered,
+-- 34881 by default). Disconnect holds until the Studio closes, a reloaded plugin included.
 -- A place file Hangar built for a Studio it opens holds a one-time token (an
 -- attribute on ServerStorage); the plugin removes it on load and activates once Hangar confirms it.
 -- An active Studio remembers so on CoreGui, which is never saved, so a reloaded plugin (an updated
 -- bridge) activates again. A playtest's server is active when its Edit Studio was: ServerStorage's
--- HangarActive attribute comes along into the playtest.
+-- HangarActive attribute comes along into the playtest. A playtest's client never makes requests.
 --
 -- Each answer names its host ("Hangar", "hangar-sync 0.1.0"), the project, its revision and the
 -- one this Studio applied while it takes file changes, and `pending` divergence counts after a first
 -- match that found Studio and the files apart. The widget shows them; while `pending` is there
 -- nothing syncs until the user picks Use files or Keep Studio (POST /resolve).
 --
--- Once active, the bridge polls Hangar on a fixed local port without pause. Each poll reports the
+-- Once active, the bridge polls Hangar on a fixed local port without pause, backing off the same
+-- way while Hangar does not answer. Each poll reports the
 -- place, the playtest it runs, the bridge version, the last sync revision applied, and how long
 -- this Studio has been idle. An unpublished place (PlaceId 0) is named by its file name, which
 -- Studio gives game.Name when it opens the file (see placeName). Hangar holds the poll until it has
@@ -151,8 +154,9 @@ local OUTPUT_KINDS = {
 	[Enum.MessageType.MessageWarning] = "warning",
 	[Enum.MessageType.MessageError] = "error",
 }
--- How long to wait before trying again when Hangar does not answer.
-local RETRY_SECONDS = 5
+-- How long to wait before trying again when Hangar does not answer, doubling while it stays away up
+-- to the most, so an open Studio connects within seconds of Hangar starting.
+local RETRY_SECONDS, MAX_RETRY_SECONDS = 5, 10
 -- The largest poll Hangar accepts, results included.
 local MAX_POLL_BYTES = 1024 * 1024
 -- The largest batch of edits sent at once; Hangar accepts 32 MB. A larger one goes edit by edit.
@@ -1416,6 +1420,8 @@ local function poll(context: string, mine: number)
 	local syncError: string? = nil
 	local hydrated: Sync.Counts? = nil
 	local diverged: Sync.Diverged? = nil
+	-- Polls in a row Hangar did not answer.
+	local misses = 0
 	while loaded and session == mine do
 		local started = os.clock()
 		if edit then
@@ -1460,6 +1466,7 @@ local function poll(context: string, mine: number)
 			-- Delivered; a failed poll sends them again.
 			result, syncError, hydrated, diverged = nil, nil, nil, nil
 		end
+		misses = if body then 0 else misses + 1
 		if syncing and body and body.hydrate ~= nil then
 			local matched, counts, found = pcall(Sync.hydrate, body.hydrate, body.hydrateKeys)
 			if matched then
@@ -1503,11 +1510,11 @@ local function poll(context: string, mine: number)
 		end
 		if body and type(body.command) == "table" then
 			result = run(if edit then actions else serverActions, body.command)
-		elseif
-			body == nil
-			or (os.clock() - started < 1 and body.sync == nil and body.hydrate == nil and not keepChanged)
-		then
-			-- Hangar is not running, or did not hold the poll. It answers at once when keepCursor changes.
+		elseif body == nil then
+			-- Hangar is not running: ask again, further apart the longer it stays away.
+			task.wait(math.min(RETRY_SECONDS * 2 ^ (misses - 1), MAX_RETRY_SECONDS))
+		elseif os.clock() - started < 1 and body.sync == nil and body.hydrate == nil and not keepChanged then
+			-- Hangar did not hold the poll. It answers at once when keepCursor changes.
 			task.wait(RETRY_SECONDS)
 		end
 	end
@@ -1934,31 +1941,9 @@ local function savedPort(): number
 	local value = plugin:GetSetting(PORT_SETTING)
 	return if validPort(value) then value else DEFAULT_PORT_HANGAR
 end
-
--- Published places the user connected, by PlaceId, with their port. A later Studio of one asks that
--- port once as it loads whether Hangar serves it, and connects on its own if so (nothing more while
--- Hangar is not running). Disconnect forgets the place.
-local PLACES_SETTING = "HangarPlaces"
-local function rememberedPlaces(): { [string]: number }
-	local value = plugin:GetSetting(PLACES_SETTING)
-	local places = {}
-	if type(value) == "table" then
-		for place, port in value do
-			if type(place) == "string" and validPort(port) then
-				places[place] = port
-			end
-		end
-	end
-	return places
-end
-local function rememberPlace(port: number?)
-	if game.PlaceId == 0 then
-		return
-	end
-	local places = rememberedPlaces()
-	places[tostring(game.PlaceId)] = port
-	plugin:SetSetting(PLACES_SETTING, places)
-end
+-- On CoreGui after Disconnect, so this Studio stays disconnected, a reloaded plugin too, until it
+-- closes or the user connects again.
+local OFF_ATTRIBUTE = "HangarOff"
 
 local active = false
 -- The last poll's answer (nil until the host answers), who holds the Team Create sync lock,
@@ -2003,7 +1988,7 @@ local function view(): Widget.View
 		return {
 			tone = if portProblem then "error" else "off",
 			title = "Not connected",
-			state = portProblem or "Open Hangar or hangar-sync serve first.",
+			state = portProblem or "Hangar connects on its own while it runs. hangar-sync serve needs Connect.",
 			controls = "connect",
 		}
 	end
@@ -2075,19 +2060,11 @@ local function view(): Widget.View
 			detail = detail,
 			controls = "stop",
 		}
-	elseif project then
-		return {
-			tone = "ok",
-			title = title,
-			state = "Connected for Studio tools. No files sync.",
-			detail = detail,
-			controls = "stop",
-		}
 	end
 	return {
-		tone = "error",
+		tone = "ok",
 		title = title,
-		state = "This host does not serve this place.",
+		state = "Connected for Studio tools. No files sync.",
 		detail = detail,
 		controls = "stop",
 	}
@@ -2109,14 +2086,12 @@ local widget = Widget.new(plugin, {
 		portProblem = nil
 		plugin:SetSetting(PORT_SETTING, port)
 		hangarPort = port
-		rememberPlace(port)
 		activate()
 	end,
 	choose = function(keep)
 		choose(keep)
 	end,
 	stop = function()
-		rememberPlace(nil)
 		disconnect()
 	end,
 })
@@ -2140,6 +2115,7 @@ activate = function()
 	end
 	active, answer, lastHost, lastProject = true, nil, nil, nil
 	session += 1
+	coreGui:SetAttribute(OFF_ATTRIBUTE, nil)
 	coreGui:SetAttribute(ACTIVE_ATTRIBUTE, true)
 	setMarker(ACTIVE_ATTRIBUTE, true)
 	-- So a reloaded plugin and a playtest's server reach the same host.
@@ -2165,6 +2141,7 @@ disconnect = function()
 	end
 	table.clear(connections)
 	synced = nil
+	coreGui:SetAttribute(OFF_ATTRIBUTE, true)
 	coreGui:SetAttribute(ACTIVE_ATTRIBUTE, nil)
 	coreGui:SetAttribute(PORT_ATTRIBUTE, nil)
 	setMarker(ACTIVE_ATTRIBUTE, nil)
@@ -2202,20 +2179,33 @@ widget.gui:GetPropertyChangedSignal("Enabled"):Connect(function()
 	toolbarButton:SetActive(widget.gui.Enabled)
 end)
 
-local placePort = if game.PlaceId ~= 0 then rememberedPlaces()[tostring(game.PlaceId)] else nil
+-- Whether to keep asking the port to connect: not once connected, disconnected or unloaded.
+local function waiting(): boolean
+	return loaded and not active and coreGui:GetAttribute(OFF_ATTRIBUTE) ~= true
+end
+
+-- Ask the port whether to connect, then again further apart while nothing answers (Hangar is not
+-- running yet). A host that answers decides: the app connects every Studio, others none.
+local function probe()
+	local pause = RETRY_SECONDS
+	while waiting() do
+		local reply = ask("serves", { placeId = game.PlaceId })
+		if reply then
+			if reply.serves == true and waiting() then
+				activate()
+			end
+			return
+		end
+		task.wait(pause)
+		pause = math.min(pause * 2, MAX_RETRY_SECONDS)
+	end
+end
+
 if remembered or (token and confirmed(token)) then
 	activate()
-elseif placePort then
-	-- A published place the user connected before: one probe, then connect if Hangar serves it.
-	hangarPort = placePort
-	task.spawn(function()
-		local reply = ask("serves", { placeId = game.PlaceId })
-		if reply and reply.serves == true and not active then
-			activate()
-		end
-	end)
 else
-	hangarPort = savedPort()
+	hangarPort = if token and stamped then stamped else savedPort()
+	task.spawn(probe)
 end
 widget.setPort(hangarPort)
 refresh()

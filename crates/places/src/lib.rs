@@ -51,8 +51,9 @@
 //! engine.render(&id, &Render { instance: Some(path), ..Default::default() })?; // framed in Studio's viewport
 //!
 //! // Studio (blocking)
-//! engine.open_studio(&id, hidden)?;                    // syncs first; waits for the bridge and its first sync
-//! engine.launch_studio(&id)?;                          // shown, as it is: no sync, the bridge dormant
+//! engine.open_studio(&id, hidden)?;                    // syncs first; waits for the bridge, never for sync
+//! engine.launch_studio(&id)?;                          // shown, as it is: no sync, no wait
+//! engine.wait_studio(&id)?;                            // until its bridge reports (3 min at most)
 //! engine.set_hidden(&id, hidden)?;
 //! engine.close_studio(&id)?;                           // only a Studio Hangar opened
 //! engine.set_idle_close(&id, Some(minutes))?;          // None turns it off
@@ -68,8 +69,9 @@
 //! engine.studio_tool(&id, "tree", args, Context::Edit)?;  // Hangar MCP's Studio tools (bridge 8);
 //!                                                      // Context::Client runs them in a client
 //!
-//! // The bridge plugin, built in process: dormant until its Hangar button is clicked, or until Hangar
-//! // confirms the one-time token open_studio writes into a place file it built (POST /activate).
+//! // The bridge plugin, built in process: connects every Edit Studio for the Studio tools while
+//! // Hangar runs (POST /serves); a place syncs only while its sync runs. open_studio writes a
+//! // one-time token into a place file it built, which Hangar confirms (POST /activate).
 //! install::install_bridge(&install::plugins_dir().unwrap(), &data_dir)?;
 //! install::installed_bridge(&plugins_dir, &data_dir);  // Some(BridgeBuild) once installed
 //!

@@ -696,8 +696,8 @@ pub struct PlaceInfo {
 }
 
 /// Opens a place in a shown Studio, replying with what happens next, in a sentence. One of the
-/// game's places by name opens as the window's Open in Studio does: while it syncs, Studio syncs as
-/// usual (a published place's from its Hangar button); otherwise Studio opens it as it is. Any
+/// game's places by name opens as the window's Open in Studio does, and replies once that Studio
+/// connects for the Studio tools; it syncs while the place's sync runs. Any
 /// published place by `place_id`, or a saved `version` of either, opens as it is on Roblox, synced
 /// by nothing; so do a new temporary `baseplate` and a place `file` in the agent's working directory.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -765,6 +765,12 @@ pub struct Lane {
     /// Where the agent edits files; they sync into the lane's Studio.
     pub folder: PathBuf,
     pub studio: Studio,
+    /// Whether file edits sync into its Studio. A place's own Studio (lane 0) may not.
+    #[serde(default)]
+    pub syncs: bool,
+    /// Why the session got a lane though the user has the place's own Studio open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead: Option<String>,
 }
 
 /// Hangar sync for the session. `status`: its lane and the game's syncing places, and the Studios

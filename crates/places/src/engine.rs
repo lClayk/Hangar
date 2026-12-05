@@ -22,7 +22,6 @@ use hangar_core::{
     KeepCursor, OpenStudio, Pulled, RojoAction, RojoBackup, RojoDone, RojoSync, ScriptRef, StudioWrite, SyncMode,
     SyncState, SyncStatus,
 };
-use hangar_server::rojo::ROJO_PLUGIN;
 use hangar_server::{
     BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Event, Host, Keep, LogLine, MAX_PLACE_NAME, OutputBatch, OutputPage,
     Playtest, Poll, Removed, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server, Sourcemap, SyncTool,
@@ -42,13 +41,10 @@ pub const MAX_IDLE_CLOSE: u32 = 7 * 24 * 60;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a new Studio has to load and its bridge to report.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(180);
-/// How long open_studio then waits for a Hangar-synced Studio to catch up.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
-// Opening a Studio (starting its tool server, the bridge reporting, catching up) ends before the
-// agent's call gives up, so a bridge that never reports reaches the agent as open_studio's error.
+// Opening a Studio (starting its tool server, the bridge reporting) ends before the agent's call
+// gives up, so a bridge that never reports reaches the agent as open_studio's error.
 const _: () = assert!(
-    START_TIMEOUT.as_secs() + REPORT_TIMEOUT.as_secs() + BRIDGE_TTL.as_secs() + CONNECT_TIMEOUT.as_secs()
-        < hangar_control::STUDIO_OPEN_SECS
+    START_TIMEOUT.as_secs() + REPORT_TIMEOUT.as_secs() + BRIDGE_TTL.as_secs() < hangar_control::STUDIO_OPEN_SECS
 );
 /// A Rojo or Argon server that stops by itself is started again, at most this often in the window.
 const CRASH_RESTARTS: usize = 3;
@@ -466,8 +462,9 @@ impl Host for AppHost {
         self.0.upgrade().is_some_and(|engine| engine.activate(token))
     }
 
-    fn serves(&self, place_id: u64) -> bool {
-        self.0.upgrade().is_some_and(|engine| engine.lock().resolve(place_id, None, None).is_some())
+    /// Every Studio connects, so agents reach the user's Studio whether or not its place syncs.
+    fn connects_studios(&self) -> bool {
+        self.0.upgrade().is_some()
     }
 
     fn keep_cursor(&self, connection: Option<Connection>) -> bool {
@@ -1185,27 +1182,12 @@ impl Engine {
     // ------------------------------------------------------------- Studio
 
     /// Open the target's place in Studio, shown or hidden, starting its sync first. A Studio already
-    /// open (such as one that outlived a restart of Hangar) is only shown or hidden. Waits for the
-    /// bridge to report (3 minutes at most for a new Studio, 15 s for one already open), then, in
-    /// Hangar mode, for the Studio to catch up.
+    /// open (such as one that outlived a restart of Hangar) is only shown or hidden. Returns once
+    /// its bridge reports, so the Studio tools reach it (3 minutes at most for a new Studio, 15 s
+    /// for one already open); never waits on sync, which the Studio tools wait for themselves.
     pub fn open_studio(self: &Arc<Self>, id: &TargetId, hidden: bool) -> Result<Status, String> {
         self.serve(id)?;
         let reported = || self.server.edit_bridge(id).is_ok();
-        // Hangar sync's revision; in Rojo's mode, Rojo connected, failed, or waiting for the user.
-        let rojo = self.lock().target(id)?.mode == SyncMode::Rojo
-            && hangar_server::plugin::plugins_dir().is_some_and(|dir| dir.join(ROJO_PLUGIN).is_file());
-        let settled = |rojo: &RojoLink| !matches!(rojo.state, RojoState::NotConnected | RojoState::Connecting);
-        let caught_up = || match rojo {
-            true => self.server.status(id).is_none_or(|s| s.protected || s.rojo.as_ref().is_some_and(settled)),
-            false => !matches!(self.server.synced(id), Ok(false)),
-        };
-        let wait_caught_up = || {
-            // A plugin turned off in Studio never says where Rojo stands.
-            let says = || self.server.status(id).is_none_or(|s| s.protected || s.rojo.is_some());
-            if !rojo || self.server.wait_until(BRIDGE_TTL, says) {
-                self.server.wait_until(CONNECT_TIMEOUT, caught_up);
-            }
-        };
         // One open at a time per target: a second waits for the first, then finds its Studio open.
         let opening = Arc::clone(&self.lock().target(id)?.opening);
         let _one = opening.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1213,53 +1195,52 @@ impl Engine {
             self.set_hidden(id, hidden)?;
             // One that outlived a restart of Hangar reconnects within a few seconds of it.
             self.server.wait_until(BRIDGE_TTL, reported);
-            wait_caught_up();
             return self.status(id).ok_or_else(|| missing(id));
         }
-        // The bridge activates only in Studios Hangar opened: it finds this token in the place file.
-        let (place, pid) = self.launch(id, Some(&self.issue_token()), hidden)?;
-        if !self.server.wait_until(REPORT_TIMEOUT, reported) {
-            // Something there, such as a dialog, may need the user.
-            if let Some(pid) = pid.filter(|pid| hidden && procs::is_studio(*pid)) {
-                studio_process::set_hidden(pid, false);
-                if let Some(opened) = self.lock().targets.get_mut(id).and_then(|t| t.opened.as_mut()) {
-                    opened.hidden = false;
-                }
-                self.changed(id);
-            }
-            let fix = match place {
-                StudioPlace::Published { .. } => "Click Hangar in its toolbar, then Connect (once)",
-                StudioPlace::Local { .. } => "Install the bridge, then try again",
-            };
-            return Err(format!(
-                "Studio opened for {id}, but Hangar's bridge did not report from it within 3 minutes. {fix}."
-            ));
-        }
-        wait_caught_up();
+        // The token tells the bridge which Hangar opened it, on which port.
+        self.launch(id, Some(&self.issue_token()), hidden)?;
+        self.wait_studio(id)?;
         self.status(id).ok_or_else(|| missing(id))
     }
 
+    /// Wait (3 minutes at most) for the bridge in the target's Studio to report, so the Studio tools
+    /// reach it. A hidden Studio Hangar opened that does not is shown: something there, such as a
+    /// dialog, may need the user.
+    pub fn wait_studio(&self, id: &TargetId) -> Result<(), String> {
+        if self.server.wait_until(REPORT_TIMEOUT, || self.server.edit_bridge(id).is_ok()) {
+            return Ok(());
+        }
+        let opened = self.lock().targets.get(id).and_then(|t| t.opened).filter(|o| o.hidden);
+        if let Some(pid) = opened.and_then(|o| o.pid).filter(|pid| procs::is_studio(*pid)) {
+            studio_process::set_hidden(pid, false);
+            if let Some(opened) = self.lock().targets.get_mut(id).and_then(|t| t.opened.as_mut()) {
+                opened.hidden = false;
+            }
+            self.changed(id);
+        }
+        Err(format!(
+            "Studio opened for {id}, but Hangar's bridge did not report from it within 3 minutes. Install or update \
+             the Studio plugin (setup), then try again."
+        ))
+    }
+
     /// Open the target's place in a shown Studio as it is, without starting its sync or waiting:
-    /// its published place, or a place file built from its folder with no token, so Hangar's bridge
-    /// stays dormant there until someone clicks Connect. A Studio already open is shown instead.
+    /// its published place, or a place file built from its folder with no token. Hangar's bridge
+    /// connects there on its own for the Studio tools (`wait_studio` waits for it). A Studio already
+    /// open is shown instead.
     pub fn launch_studio(self: &Arc<Self>, id: &TargetId) -> Result<(), String> {
         let opening = Arc::clone(&self.lock().target(id)?.opening);
         let _one = opening.lock().unwrap_or_else(PoisonError::into_inner);
         if self.studio_open(id) {
             return self.set_hidden(id, false);
         }
-        self.launch(id, None, false).map(drop)
+        self.launch(id, None, false)
     }
 
     /// Launch Studio on the target's place and record it as opened. A local place's file is built
     /// first, with `token` for its bridge to activate with when given. Callers hold the target's
     /// `opening` lock.
-    fn launch(
-        self: &Arc<Self>,
-        id: &TargetId,
-        token: Option<&str>,
-        hidden: bool,
-    ) -> Result<(StudioPlace, Option<u32>), String> {
+    fn launch(self: &Arc<Self>, id: &TargetId, token: Option<&str>, hidden: bool) -> Result<(), String> {
         let place = self.lock().target(id)?.place.clone();
         let link = match &place {
             StudioPlace::Published { place_id, universe_id } => launch_uri(*place_id, *universe_id),
@@ -1284,7 +1265,7 @@ impl Engine {
             self.watch_exit(pid);
         }
         self.changed(id);
-        Ok((place, pid))
+        Ok(())
     }
 
     /// A new one-time token for a Studio about to open, good until it has had time to load.
@@ -1807,9 +1788,6 @@ mod tests {
         // A place file of the same name under a published ID, or another file, is not the lane's.
         assert_eq!(engine.route(2, &poll(0, Some("Other-00000000.rbxl")), None).target, None);
         assert_eq!(engine.route(3, &poll(123456, Some(&file)), None).target, Some(lobby.clone()));
-        // A remembered published place's bridge asks before it connects on its own.
-        let host = AppHost(Arc::downgrade(&engine));
-        assert!(host.serves(123456) && !host.serves(1));
 
         let batch = |place_id: u64, place_name: Option<&str>| -> OutputBatch {
             serde_json::from_value(serde_json::json!({

@@ -304,9 +304,9 @@ pub trait Host: Send + Sync + 'static {
     fn activate(&self, _token: &str) -> bool {
         false
     }
-    /// Whether a Studio of the published place `place_id` would find a target here. A bridge the
-    /// user connected in that place before asks once as it loads, and connects on its own if so.
-    fn serves(&self, _place_id: u64) -> bool {
+    /// Whether every Edit Studio connects here on its own as it loads, for the Studio tools (the
+    /// app); its place syncs only when a target syncs it. No: a Studio connects from its widget.
+    fn connects_studios(&self) -> bool {
         false
     }
     /// Whether the playtest asking keeps the user's cursor, so its client keeps the mouse free (as

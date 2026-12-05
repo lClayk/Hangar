@@ -75,9 +75,10 @@ fn all() -> Vec<(Offered, Value)> {
                 "name": "places",
                 "description": "The game's places: live and test place IDs, project folder, sync mode and state, \
                     lanes in use. open opens a place in a Studio the user sees: one of the game's by name, as Open \
-                    in Studio in Hangar does, or any published place by place_id, and with version a saved version \
-                    of either; or a new temporary baseplate, or a place file in your working directory. Nothing \
-                    syncs the last four. For your own work, use lane open.",
+                    in Studio in Hangar does (it answers once that Studio is connected, synced or not), or any \
+                    published place by place_id, and with version a saved version of either; or a new temporary \
+                    baseplate, or a place file in your working directory. Nothing syncs the last four. For your own \
+                    work, use lane open.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["list", "open"], "description": "Omit to list"},
                     "place": {"type": "string", "description": "For open: one of the game's places"},
@@ -94,7 +95,7 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "lane",
                 "description": "Where you work on a place. In the game folder itself, open gives you the place's own \
-                    Studio while the user has it open and syncing; otherwise your lane: the place's folder in your \
+                    Studio while the user has it open, synced or not; otherwise your lane: the place's folder in your \
                     working copy, synced into a Studio of its own. open gives the folder; edit files there; open again \
                     to change hidden or keep_cursor. close closes a lane's Studio; the place's own stays open. \
                     Playtests leave the user's cursor alone while its Studio is hidden; keep_cursor true does so in a \
@@ -438,8 +439,7 @@ fn all() -> Vec<(Offered, Value)> {
                     path (an empty folder) from a Studio listed by status. rojo: for a lane that syncs with Rojo, \
                     where Studio edits reach files only with a pull. log: the whole log of your lane's sync, or a \
                     place's, with a Rojo, Argon or custom server's own output, to see why it failed. start and \
-                    stop: a place's own sync, as the user's tray does, never a protected place's; lane open in the \
-                    game folder then gives you its Studio.",
+                    stop: a place's own sync, as the user's tray does, never a protected place's.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum":
                         ["status", "resolve", "build", "import", "rojo", "log", "start", "stop"]},
@@ -761,9 +761,17 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         "lane" => Ok(match session.call(&parse::<LaneCall>(args)?)? {
             Some(lane) if lane.lane == 0 => {
                 let folder = studio::shown(cwd, &lane.folder.to_string_lossy());
+                let files = match lane.syncs {
+                    true => format!("edit files in {folder}. Each save syncs into it, where the Studio tools work"),
+                    false => format!(
+                        "the Studio tools work there. Its sync is off, so edits to files in {folder} do not reach it \
+                         until sync start {}",
+                        lane.place
+                    ),
+                };
                 format!(
-                    "You work in {}'s own Studio, the user's: edit files in {folder}. Each save syncs into it, where \
-                     the Studio tools work. The user may watch, and other agents in this folder share it.",
+                    "You work in {}'s own Studio, the user's: {files}. The user may watch, and other agents in this \
+                     folder share it.",
                     lane.place
                 )
             }
@@ -773,10 +781,14 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                     _ => "its hidden Studio",
                 };
                 let folder = studio::shown(cwd, &lane.folder.to_string_lossy());
-                format!(
+                let reply = format!(
                     "Lane {} of {}: edit files in {folder}. Each save syncs into {studio}, where the Studio tools work.",
                     lane.lane, lane.place
-                )
+                );
+                match &lane.instead {
+                    Some(instead) => format!("{instead} {reply}"),
+                    None => reply,
+                }
             }
             None => "Your lane is closed. lane open opens it again.".into(),
         }),
@@ -1032,7 +1044,13 @@ fn sync_status(cwd: &Path, targets: &[TargetSync], studios: &[OpenStudio]) -> St
     if !studios.is_empty() {
         lines.push("Open Studios (import takes the number):".into());
         for s in studios {
-            let syncs = s.syncs.as_ref().map(|t| format!(", syncs {t}")).unwrap_or_default();
+            // Hangar connects every Studio; one of a place whose sync is off belongs to it unsynced.
+            let syncing = |name: &String| targets.iter().any(|t| &t.target == name && t.state != SyncState::Off);
+            let syncs = match &s.syncs {
+                Some(name) if syncing(name) => format!(", syncs {name}"),
+                Some(name) => format!(", for {name}, sync off"),
+                None => String::new(),
+            };
             lines.push(format!("  {} {}{syncs}", s.bridge, s.name));
         }
     }
@@ -1201,8 +1219,10 @@ mod tests {
             file: None,
         }];
         let open = OpenStudio { bridge: 3, place_id: 0, universe_id: 0, name: "Lobby.rbxl".into(), syncs: None };
+        // Hangar connects every Studio, synced or not.
+        let arena = OpenStudio { bridge: 4, name: "Arena".into(), syncs: Some("Arena".into()), ..open.clone() };
         assert_eq!(
-            sync_status(Path::new("/work/places/Lobby"), &[t], &[open]),
+            sync_status(Path::new("/work/places/Lobby"), &[t], &[open, arena]),
             "Lobby lane 1: revision 8, two-way off\n  \
              Studio at revision 7\n  \
              Error: src/gui/init.meta.json: unknown property Folder.Nope\n  \
@@ -1210,7 +1230,8 @@ mod tests {
              3:x1 studioOnly ReplicatedStorage/Spare\n  \
              Last log: Revision 7: 0 removed, 1 added, 0 updated\n\
              Open Studios (import takes the number):\n  \
-             3 Lobby.rbxl"
+             3 Lobby.rbxl\n  \
+             4 Arena, for Arena, sync off"
         );
     }
 }

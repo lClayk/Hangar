@@ -370,7 +370,7 @@ mod tests {
         assert_eq!(replies["6"]["result"]["isError"], true);
         assert_eq!(text(&replies["6"]), "Unknown tool delete_everything");
         assert!(text(&replies["7"]).starts_with("Invalid arguments: missing field `code`"));
-        assert_eq!(text(&replies["8"]), "Opening Lobby in Studio. Connect from its Hangar button.");
+        assert_eq!(text(&replies["8"]), "Opened Lobby in Studio, connected to Hangar.");
         assert_eq!(
             text(&replies["9"]),
             "Lane 1 of Lobby: edit files in C:/MyGame-lane-1. Each save syncs into its hidden Studio, where the Studio \

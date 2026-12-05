@@ -132,14 +132,15 @@ impl Handler for Fake {
 
     fn open_place(&self, session: SessionId, call: OpenPlace) -> Result<String, ControlError> {
         self.record("open_place", Some(session), &call);
-        Ok(format!("Opening {} in Studio. Connect from its Hangar button.", call.place.unwrap_or_default()))
+        Ok(format!("Opened {} in Studio, connected to Hangar.", call.place.unwrap_or_default()))
     }
 
     fn lane(&self, session: SessionId, call: LaneCall) -> Result<Option<Lane>, ControlError> {
         self.record("lane", Some(session), &call);
         Ok(match call {
             LaneCall::Open { place, .. } => {
-                Some(Lane { place, lane: 1, folder: "C:/MyGame-lane-1".into(), studio: Studio::Hidden })
+                let folder = "C:/MyGame-lane-1".into();
+                Some(Lane { place, lane: 1, folder, studio: Studio::Hidden, syncs: true, instead: None })
             }
             LaneCall::Close => None,
         })

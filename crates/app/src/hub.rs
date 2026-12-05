@@ -1068,10 +1068,10 @@ impl Hub {
         Ok(id)
     }
 
-    /// Opens a place's own Studio from the window, shown. While its sync runs, Studio syncs as usual:
-    /// a local place's Studio connects on its own, a published one from its Hangar button. Otherwise
-    /// Studio opens the place as it is.
-    fn place_studio(&self, workspace: WorkspaceId, name: &str) -> Result<(), String> {
+    /// Opens a place's own Studio, shown, without waiting for it to load. Hangar's bridge connects it
+    /// on its own for the Studio tools, and it syncs while the place's sync runs (a local place then
+    /// opens the sync's place file). Fails, with Studio still opening, when the bridge is missing.
+    fn place_studio(&self, workspace: WorkspaceId, name: &str) -> Result<TargetId, String> {
         let id = self.place_target(workspace, name)?;
         let syncing = self.engine.status(&id).is_some_and(|s| s.sync.state != hangar_core::SyncState::Off);
         let local = {
@@ -1079,23 +1079,15 @@ impl Hub {
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);
             w.and_then(|w| w.places.iter().find(|p| p.name == name).map(|p| w.published(p).is_none()))
         };
-        match (syncing, Self::bridge_missing()) {
-            (true, Some(missing)) => {
+        match Self::bridge_missing() {
+            Some(missing) => {
                 self.engine.launch_studio(&id)?;
-                Err(format!("{name}: {missing}"))
+                return Err(format!("{name}: {missing}"));
             }
-            (true, None) if local == Some(true) => self.engine.open_studio(&id, false).map(drop),
-            _ => self.engine.launch_studio(&id),
+            None if syncing && local == Some(true) => self.engine.open_studio(&id, false).map(drop)?,
+            None => self.engine.launch_studio(&id)?,
         }
-    }
-
-    /// What opening a place in Studio does next, for the window's toast and agents alike. `connect`:
-    /// it syncs and is published, so Studio connects from its Hangar button.
-    pub(crate) fn opening(name: &str, connect: bool) -> String {
-        match connect {
-            true => format!("Opening {name} in Studio. Connect from its Hangar button."),
-            false => format!("Opening {name} in Studio"),
-        }
+        Ok(id)
     }
 
     /// Follows an edited place: a new folder or place IDs re-add its engine target (syncing again
@@ -1170,7 +1162,7 @@ impl Hub {
         self.set_notice(None);
         if lane == 0 {
             let result = match studio {
-                Studio::Shown => self.place_studio(workspace, place),
+                Studio::Shown => self.place_studio(workspace, place).map(drop),
                 Studio::Hidden => self.place_target(workspace, place).and_then(|id| self.engine.set_hidden(&id, true)),
                 Studio::Closed => self.place_target(workspace, place).and_then(|id| self.engine.close_studio(&id)),
             };
@@ -1238,7 +1230,7 @@ impl Hub {
 
     /// The place's own Studio (lane 0) back for a session that resumed after Hangar restarted, when its
     /// entry last worked there and still may: it never closed it, it is in the game folder, and the
-    /// place syncs again and is not protected.
+    /// place is not protected. The user's Studio reconnects on its own, synced or not.
     fn resumed_own(&self, w: &Workspace, entry: &Agent, copy: &Path) -> Option<SessionLane> {
         if entry.lane != 0 || entry.place.is_empty() {
             return None;
@@ -1250,8 +1242,7 @@ impl Hub {
         let place = w.places.iter().find(|p| p.name == entry.place)?;
         let game = w.folder.as_deref()?;
         let target = TargetId::place(&place_key(w.id, &place.name));
-        let syncing = self.engine.status(&target).is_some_and(|s| s.sync.state != hangar_core::SyncState::Off);
-        let may = closed != Some(true) && lane_key(copy) == lane_key(game) && !w.protects(place) && syncing;
+        let may = closed != Some(true) && lane_key(copy) == lane_key(game) && !w.protects(place);
         let folder = lane_folder(game, &place.folder, copy).filter(|_| may)?;
         Some(SessionLane { place: place.name.clone(), number: 0, folder, target })
     }
@@ -2082,12 +2073,12 @@ impl Handler for Hub {
             (w.id, to_open(w, &call).map_err(ControlError::bad)?)
         };
         let (place_id, universe, version) = match found {
-            ToOpen::Own { name, published } => {
-                self.place_studio(workspace, &name).map_err(ControlError::bad)?;
+            // Answers once Studio connects for the Studio tools, synced or not.
+            ToOpen::Own { name } => {
+                let id = self.place_studio(workspace, &name).map_err(ControlError::bad)?;
                 (self.changed)();
-                let id = TargetId::place(&place_key(workspace, &name));
-                let syncing = sync_status(self.engine.status(&id)).state != hangar_core::SyncState::Off;
-                return Ok(Self::opening(&name, syncing && published));
+                self.engine.wait_studio(&id).map_err(ControlError::bad)?;
+                return Ok(format!("Opened {name} in Studio, connected to Hangar. lane open {name} works in it."));
             }
             ToOpen::Published { place_id, universe, version } => (place_id, universe, version),
             // A place none of the game's experiences holds: Roblox says whose it is.
@@ -2125,7 +2116,7 @@ impl Handler for Hub {
             }
             return Ok(None);
         };
-        let (lane, previous, hidden, minutes, (mode, project), (two_way, playtest_sync)) = {
+        let (lane, previous, hidden, minutes, (mode, project), (two_way, playtest_sync), instead) = {
             let mut state = self.lock();
             let s = Self::session(&state, session)?;
             let (workspace, copy, agent) = (s.workspace, s.copy.clone(), s.agent());
@@ -2138,13 +2129,19 @@ impl Handler for Hub {
                 ControlError::bad(format!("{place}'s project folder is outside the game folder, so it has no lane."))
             })?;
             let key = place_key(workspace, &place);
-            // In the game folder itself an agent works in the place's own Studio (lane 0) while it is
-            // open and syncing, as the user does; files must reach it, so never a protected one.
-            let syncing = self.engine.status(&TargetId::place(&key)).map(|s| s.sync.state);
-            let own = lane_key(&copy) == lane_key(game)
-                && !w.protects(found)
-                && syncing.is_some_and(|state| state != hangar_core::SyncState::Off)
-                && self.engine.studios().iter().any(|s| s.syncs.as_deref() == Some(key.as_str()));
+            // In the game folder itself an agent works in the place's own Studio (lane 0) while the
+            // user has it open, synced or not, as the user does; never a protected one, which keeps
+            // agents out. Its bridge connects for the Studio tools on its own (see Host).
+            let in_game = lane_key(&copy) == lane_key(game);
+            let user_has = self.engine.studios().iter().any(|s| s.syncs.as_deref() == Some(key.as_str()));
+            let own = in_game && !w.protects(found) && user_has;
+            let instead = (user_has && !own).then(|| {
+                let why = match in_game {
+                    true => format!("{place} is protected, which keeps agents out of its Studio"),
+                    false => "you work in your own working copy".to_string(),
+                };
+                format!("The user has {place} open in Studio, but {why}, so you got a lane of your own.")
+            });
             let target = match own {
                 true => TargetId::place(&key),
                 false => TargetId::lane(&key, &lane_key(&copy)),
@@ -2174,14 +2171,14 @@ impl Handler for Hub {
                 agent_state.lane = number;
                 self.save_agent(&state, workspace, agent);
             }
-            (lane, (before, was, workspace, agent), hidden, minutes, mode, flags)
+            (lane, (before, was, workspace, agent), hidden, minutes, mode, flags, instead)
         };
         let opened = (|| -> Result<StudioState, String> {
             // The place's own Studio is the user's: it stays as they left it, shown or hidden, and open.
             if lane.target.lane.is_none() {
                 self.engine.set_agent_keep_cursor(&lane.target, keep_cursor)?;
                 (self.changed)();
-                let status = self.engine.status(&lane.target).ok_or("The place stopped syncing.")?;
+                let status = self.engine.status(&lane.target).ok_or("The place is gone from Hangar.")?;
                 return Ok(status.studio);
             }
             let (place_name, lane_name) = (lane.target.place.clone(), lane.target.lane.clone().unwrap_or_default());
@@ -2226,7 +2223,10 @@ impl Handler for Hub {
             self.close_lanes(vec![before.target]);
         }
         self.record(session, EventKind::Lane { place: lane.place.clone(), lane: lane.number, open: true });
-        Ok(Some(Lane { place: lane.place, lane: lane.number, folder: lane.folder, studio: studio(opened) }))
+        let syncs = lane.target.lane.is_some()
+            || self.engine.status(&lane.target).is_some_and(|s| s.sync.state != hangar_core::SyncState::Off);
+        let (place, number, folder, studio) = (lane.place, lane.number, lane.folder, studio(opened));
+        Ok(Some(Lane { place, lane: number, folder, studio, syncs, instead }))
     }
 
     fn log(&self, session: SessionId, call: SyncLog) -> Result<Vec<String>, ControlError> {
@@ -2811,9 +2811,8 @@ fn unlinked(cwd: &Path) -> String {
 /// What `places open` opens.
 #[derive(Debug, PartialEq)]
 enum ToOpen {
-    /// One of the game's places, as the window's Open in Studio does; `published` when its Studio
-    /// opens a published place.
-    Own { name: String, published: bool },
+    /// One of the game's places, as the window's Open in Studio does.
+    Own { name: String },
     /// A published place of a known experience, or a saved version of it.
     Published { place_id: u64, universe: u64, version: Option<u64> },
     /// A place of an experience the game does not have, so Roblox must name it.
@@ -2828,7 +2827,7 @@ fn to_open(game: &Workspace, call: &OpenPlace) -> Result<ToOpen, String> {
             let place = game.places.iter().find(|p| &p.name == name);
             let place = place.ok_or_else(|| format!("No place named {name}. See places."))?;
             match (call.version, game.published(place)) {
-                (None, published) => Ok(ToOpen::Own { name: name.clone(), published: published.is_some() }),
+                (None, _) => Ok(ToOpen::Own { name: name.clone() }),
                 (Some(version), Some((place_id, universe))) => {
                     Ok(ToOpen::Published { place_id, universe, version: Some(version) })
                 }
@@ -2838,7 +2837,7 @@ fn to_open(game: &Workspace, call: &OpenPlace) -> Result<ToOpen, String> {
         (None, Some(place_id)) => {
             let own = game.places.iter().find(|p| game.published(p).is_some_and(|(id, _)| id == place_id));
             if let (Some(own), None) = (own, call.version) {
-                return Ok(ToOpen::Own { name: own.name.clone(), published: true });
+                return Ok(ToOpen::Own { name: own.name.clone() });
             }
             // The game's experiences know their places' universes.
             let universe = Env::ALL.into_iter().find_map(|env| {
@@ -3692,7 +3691,7 @@ mod tests {
         let open = |place: Option<&str>, place_id: Option<u64>, version: Option<u64>| {
             to_open(game, &OpenPlace { place: place.map(Into::into), place_id, version, ..OpenPlace::default() })
         };
-        let own = Ok(ToOpen::Own { name: lobby.clone(), published: true });
+        let own = Ok(ToOpen::Own { name: lobby.clone() });
         assert_eq!(open(Some(&lobby), None, None), own);
         assert_eq!(open(None, Some(id), None), own, "the game's own place by ID opens as by name");
         let version = Ok(ToOpen::Published { place_id: id, universe, version: Some(3) });
@@ -3817,7 +3816,7 @@ mod tests {
         restarted.engine.serve(&own).unwrap();
         assert_eq!(restarted.register(resume).unwrap().session, old);
         let lane = restarted.lock().sessions[&old].lane.as_ref().map(|l| (l.number, l.target.clone()));
-        assert_eq!(lane, Some((0, own.clone())), "back in the place's own Studio, which syncs again");
+        assert_eq!(lane, Some((0, own.clone())), "back in the place's own Studio");
         restarted.engine.stop(&own);
         let state = restarted.lock();
         let back = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == old.0).unwrap();

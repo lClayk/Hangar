@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use gpui_kit::*;
-use hangar_core::{Command, LaneStudio, OpenStudio, PlaceStudio, Studio, WorkspaceId};
+use hangar_core::{Command, LaneStudio, OpenStudio, PlaceStudio, Studio, SyncState, WorkspaceId};
 
 use crate::forms::{Confirm, Overlay, sheet_header};
 use crate::ipc::ToHost;
@@ -185,8 +185,17 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     });
     let mut rows: Vec<Div> = rows.collect();
     rows.extend(view.own_studios().into_iter().enumerate().map(|(index, studio)| {
-        let syncs = studio.syncs.as_ref().map_or("Not synced".to_string(), |syncs| format!("Syncs {syncs}"));
         let place = view.place_studio(studio);
+        // Hangar connects every Studio; one of a place whose sync is off is that place's, unsynced.
+        let off = place.is_some_and(|p| {
+            let places = view.account.workspaces.iter().filter(|w| w.id == p.workspace).flat_map(|w| &w.places);
+            places.filter(|q| q.name == p.place).any(|q| q.sync.state == SyncState::Off)
+        });
+        let syncs = match &studio.syncs {
+            Some(syncs) if off => format!("{syncs}, not synced"),
+            Some(syncs) => format!("Syncs {syncs}"),
+            None => "Not synced".to_string(),
+        };
         let lane = place.and_then(|p| view.place_ref(p.workspace, &p.place, 0));
         let hidden = place.is_some_and(|p| p.studio == Studio::Hidden);
         let opened = place.is_some_and(|p| p.opened);

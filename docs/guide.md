@@ -74,10 +74,10 @@ Defaults for new places are in Settings > Places. Click a place's sync status fo
 
 ## Lanes
 
-- **One agent:** an agent in the game folder uses your open Studio, like you would. Agents there share it, and it stays open when they leave.
+- **One agent:** an agent in the game folder uses your open Studio of the place, like you would, whether or not its sync runs; file edits reach it only while it does. Agents there share it, and it stays open when they leave. A Protected place gives them a lane instead, and says so.
 - **Several agents:** an agent in its own working copy, like a git worktree, gets a **lane**: its own Studio, synced from its copy. It opens shown unless the agent hides it; Settings > Agents > New Studio windows can force shown or hidden. Agents in the same folder share a lane.
 
-Lanes show under their place on the Places page, with their changed files. While any Studio is open, the Studios button in the title bar counts them and how many are hidden. It lists every lane Studio to show, hide or close, then your own Studios with the place each syncs, which it shows, hides or closes only when Hangar opened them. The tray lists the hidden lanes too. An agent that comes back after Hangar restarts gets its lane back while that lane's Studio is still open, and your Studio back once its place syncs again.
+Lanes show under their place on the Places page, with their changed files. While any Studio is open, the Studios button in the title bar counts them and how many are hidden. It lists every lane Studio to show, hide or close, then your own Studios with their place and whether it syncs, which it shows, hides or closes only when Hangar opened them. The tray lists the hidden lanes too. An agent that comes back after Hangar restarts gets its lane back while that lane's Studio is still open, and your Studio back.
 
 A lane's Studio is built from the files alone, so anything kept only in the published place, such as a map, is missing there.
 
@@ -131,7 +131,7 @@ Hangar MCP gives agents Studio itself:
 | Tool | Does |
 | --- | --- |
 | `tree`, `search`, `inspect` | Look around. Synced instances name their file. Search matches source as exact text, any case, or a Lua pattern. `inspect game` shows the place's IDs and main settings. |
-| `instance` | Create, change, move and delete, in one undo step. Save instances to an .rbxm or .rbxmx file, or load one. A change refuses a name siblings share; `Door[2]` picks one. |
+| `instance` | Create, change, move and delete, in one undo step. Save instances to an .rbxm or .rbxmx file, or load one (up to 32 MB). A change refuses a name siblings share; `Door[2]` picks one. |
 | `script` | Read and edit scripts: whole, by text, by lines (replace, insert, delete), or find and replace across every script. An edit can name the version it read, and is refused if the script changed since. |
 | `run_luau` | Run Luau in Edit mode, a playtest's server or one of its clients, with plugin permissions or among the game's own scripts (their required modules, as they are now). |
 | `playtest` | The server only, solo, or 2 to 8 clients. `run` and `start` wait for the players to load; `run` then runs code in the server and each client, and returns the results and Output. Also stop, status, add players, make a client leave, test args and an end value, and device and network simulation. |
@@ -154,7 +154,7 @@ Profiling with `profile scene` and breakpoints need Studio beta features (Scene 
 
 ## Studio plugin
 
-Install or update it in Settings > Agents. It does nothing in a Studio Hangar didn't open, apart from a Hangar button in the Plugins tab: click it, then Connect. A published place connected once connects on its own in later Studios while Hangar serves it, until you Disconnect. Lane Studios connect on their own. Hangar carries plugin version 20; when a feature needs a newer plugin than yours, Hangar says so.
+Install or update it in Settings > Agents. While Hangar runs, every Studio connects to it on its own, so agents can use the Studio tools there; it syncs only a place whose sync is on, and connecting never starts a sync. Each Studio asks once as it opens, then again every few seconds while Hangar is closed. The Hangar button in the Plugins tab shows the connection; Disconnect keeps that Studio out until it closes. For `hangar-sync serve`, click it, then Connect. Hangar carries plugin version 20; when a feature needs a newer plugin than yours, Hangar says so.
 
 ## Skills
 

@@ -981,13 +981,11 @@ impl Hangar {
     }
 
     /// Opens place `index` in a shown Studio: its published place, or a place file built from its
-    /// folder. A place that syncs connects as usual; a published one from Studio's Hangar button.
+    /// folder. Hangar's bridge connects it on its own; it syncs while the place's sync runs.
     pub fn open_in_studio(&mut self, index: usize, cx: &mut Context<Self>) {
-        let workspace = self.workspace();
-        let Some(place) = workspace.places.get(index) else { return };
-        let connect = place.sync.state != SyncState::Off && workspace.published(place).is_some();
-        let toast = crate::hub::Hub::opening(&place.name, connect);
+        let Some(place) = self.workspace().places.get(index) else { return };
         let place = place.name.clone();
+        let toast = format!("Opening {place} in Studio");
         self.set_studio(place, 0, Studio::Shown, cx);
         self.toast(toast, cx);
     }

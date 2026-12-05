@@ -77,6 +77,32 @@ addition. Studio maps ids to instances:
   their file changes, and missing ones are not added. A hydrate resets the bridge's `synced`. Bridge 5
   also reports where they differ (`diverged`, see Divergence).
 
+Beside `HangarId`, a place file Hangar builds and the models of `added` and `updated` carry saved
+pivots as the CFrame attribute `__HangarPivot`: a Model's `WorldPivotData`, a part's `PivotOffset`
+when it is not the identity. Studio opening a place file built from `.rbxm` files dropped
+`WorldPivotData`, which put every Model's pivot at its bounding box center. Bridge 20 sets
+`WorldPivot` (on a Model without a PrimaryPart) or `PivotOffset` from it once the instance is in
+place, and removes it; a place file's pivots get an undo step of their own. Older bridges keep the
+attribute and, as a `__` name, never send it back. `hangar-sync build` writes no such attribute.
+
+## Connecting
+
+An Edit Studio's bridge posts `/serves` as it loads and connects when the answer is `{ "serves":
+true }` (`Host::connects_studios`). The app answers true for every Studio, so agents reach the
+user's Studio of a place whether or not it syncs: the Studio belongs to the place whose place ID it
+reports (a place file by its file name), and that place's sync decides whether it gets `hydrate`
+and patches. Connecting never starts a sync. `hangar-sync serve` and Hangar MCP's own host answer
+false; there a Studio connects from the widget. While nothing answers, the bridge asks again after
+5 s, then 10 s apart, and a connected bridge's polls back off the same way while Hangar is closed.
+Disconnect keeps that Studio out until it closes (`HangarOff` on CoreGui). A place file Hangar
+builds still carries a one-time token (`/activate`), which also names the port of the Hangar that
+opened it.
+
+`places open` of one of the game's places, and `lane open`, answer once that Studio's bridge
+reports, never waiting for sync: the Studio tools pass the sync barrier themselves. In the game
+folder `lane open` gives the user's open Studio of the place (lane 0), unless the place is
+protected; a lane given while the user has the place open says why.
+
 ## Bridge messages (Hangar mode)
 
 The poll answer can carry `sync`, applied before any command:
@@ -308,7 +334,7 @@ The Hangar button in the Plugins tab opens the Hangar Sync widget. Not connected
 the project, the host (`Hangar` or `hangar-sync 0.1.0`), the port, and the sync state (synced,
 syncing, the Team Create holder, or Studio tools only), with Disconnect (bridge 9 draws it in
 Studio's theme, see below). It changes only when what it shows changes; nothing animates. A Studio the app opened
-with a token still connects on its own; the bridge stays dormant everywhere else until Connect.
+with a token still connects on its own; for every other Studio see Connecting below.
 
 Every poll answer now carries `host`, `project` (the host's label for the target), and while the
 Studio takes file changes `revision` and `applied` (the target's revision and the one this Studio
@@ -460,7 +486,8 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   server that had come up and stops by itself starts again, at most 3 times a minute.
 - The poll's `status.rojo` (`{"state", "port", "error"}`) says where Rojo stands: the place reads
   Connected, or says what to do (accept the first sync, disconnect it from another server).
-  `open_studio` waits for Rojo to connect, ask or fail.
+  `open_studio` returns once the bridge reports and never waits for Rojo; the Studio tools say when
+  Rojo's sync is unverified.
 - The poll's `status.otherSync` (`rojo`, `argon`) names a tool that wrote to the Studio in the last 10
   minutes, from the names of its undo steps: Rojo's recordings ("Rojo: Patch ...") and Argon's
   waypoints ("Argon: ...", which fire no event, so each poll reads the newest step's name). A hydrate
@@ -515,7 +542,9 @@ answers `NotRunning`. `<data>` is `HANGAR_DATA_DIR`, else `%LOCALAPPDATA%\Hangar
 `~/Library/Application Support/Hangar` or `$XDG_DATA_HOME/Hangar` (`~/.local/share/Hangar`).
 
 Calls: `POST http://127.0.0.1:<port>/call` with `Authorization: Bearer <token>` and `{ "op",
-"session", "args" }`; the reply is the call's JSON, or `{ "error" }` with a status. Start with
+"session", "args" }`; the reply is the call's JSON, or `{ "error" }` with a status. A body holds
+about 44 MB at most (`MAX_BODY`), room for a 32 MB model (`MAX_MODEL`) that `instance load` sends
+base64; Hangar MCP refuses a larger model file before sending it. Start with
 `register` (`{ client: { name, version }, cwd, pid }`), which answers `{ session, workspace, host }`
 (`app`, `sync`, or `studio` for a host with nothing to sync), then:
 
