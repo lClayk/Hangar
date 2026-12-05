@@ -3666,6 +3666,23 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_game_removes_its_places_from_the_engine() {
+        let (_dir, hub) = hub();
+        let (workspace, place) = {
+            let state = hub.lock();
+            (state.account.workspaces[0].id, state.account.workspaces[0].places[0].name.clone())
+        };
+        let id = hub.place_target(workspace, &place).unwrap();
+        hub.command(Command::RemoveWorkspace { workspace });
+        // Removing runs off the window's thread, after the place's earlier commands.
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            hub.engine.status(&id).is_none()
+        });
+        assert!(gone, "the game's place left the engine, its sync and ports with it");
+    }
+
+    #[test]
     fn places_open_takes_names_any_place_id_and_versions() {
         let (_dir, hub) = hub();
         let state = hub.lock();

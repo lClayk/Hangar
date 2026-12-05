@@ -746,7 +746,7 @@ impl Hangar {
                         .tip(tip("A live place: files never reach its Studio until you turn Protected off in its menu"))
                         .into_any_element(),
                 ),
-                None => None,
+                _ => None,
             };
             let skipped = offer.skip.is_some();
             let file = offer.folder.join(&offer.project_file);
