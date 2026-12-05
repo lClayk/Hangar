@@ -24,9 +24,9 @@ use hangar_control::{
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
-    EventKind, Finish, IdleClose, Keep, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds,
-    PlaceStudio, RojoAction, RojoDone, RojoPlugin, RojoPluginState, Settings, SkillScope, Snapshot, Store, Studio,
-    SyncMode, SyncStatus, Unanswered, Workspace, WorkspaceId, discover, pick_key, pick_key_for, skills,
+    EventKind, Finish, IdleClose, Keep, Key, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds,
+    PlaceStudio, RojoAction, RojoDone, RojoPlugin, RojoPluginState, Rule, Settings, SkillScope, Snapshot, Store,
+    Studio, SyncMode, SyncStatus, Unanswered, Workspace, WorkspaceId, discover, pick_key, pick_key_for, skills,
 };
 use hangar_places::{Barrier, Engine, Event as EngineEvent, StudioState, TargetId, install, lanes};
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,11 @@ use crate::telemetry::{Client, Usage, track};
 const OUTPUT_KEPT: usize = 500;
 /// The most experiences a key check names, a few requests to Roblox's games API.
 const MAX_NAMED: usize = 200;
+/// Days unused after which Hangar warns that Roblox expires a key nobody uses for 60.
+const IDLE_WARNING: u64 = 50;
+/// What an agent hears when Roblox rate-limits Luau execution.
+const LUAU_LIMIT: &str =
+    "Roblox takes 5 Luau tasks a minute per key owner, and 10 unfinished per place. Wait a minute, then run it again.";
 /// The first bridge version that runs multiplayer playtests.
 const MULTIPLAYER_BRIDGE: u32 = 3;
 /// What an agent or the window hears when a Studio cannot reach Hangar for want of the bridge.
@@ -146,7 +151,8 @@ struct Relane {
     minutes: Option<u32>,
 }
 
-/// A cloud call waiting on the user.
+/// A cloud call waiting on the user, or allowed and running, until the agent's `wait` takes its
+/// result.
 struct Asked {
     session: SessionId,
     workspace: WorkspaceId,
@@ -157,6 +163,16 @@ struct Asked {
     /// The session's working copy, which a publish builds from.
     copy: PathBuf,
     at: Instant,
+    run: Run,
+}
+
+/// Where an asked call's run stands (see `Hub::start`).
+enum Run {
+    /// Not started: the user has not allowed it.
+    Waiting,
+    Running,
+    /// Finished, for the agent's next `wait`.
+    Done(Result<Value, ControlError>),
 }
 
 /// What a pasted key turned out to be, from Roblox, for the key form.
@@ -169,12 +185,35 @@ pub struct KeyCheck {
     /// The universes it reaches; None for every one the user has.
     pub reach: Option<Vec<u64>>,
     pub scopes: Vec<hangar_core::Scope>,
+    /// Expired, or turned off in Creator Hub: Roblox refuses it either way.
     pub expired: bool,
     /// Whose key it is, named: "@user" or the group's name, or the ID when Roblox would not name
     /// it. None when Roblox said neither.
     pub owner: Option<String>,
+    /// The group that owns it, for a group's key.
+    #[serde(default)]
+    pub group: Option<u64>,
     /// The names of the experiences it reaches that Roblox named.
     pub experience_names: BTreeMap<u64, String>,
+}
+
+impl KeyCheck {
+    /// `key` as Roblox now says it is, keeping the name the user gave it. A key that reaches every
+    /// experience lists `account`'s games' experiences, for showing.
+    pub fn update(self, key: Key, account: &Account) -> Key {
+        let all = account.workspaces.iter().flat_map(|w| w.experiences.iter().map(|e| e.universe_id));
+        Key {
+            user: self.user,
+            group: self.group,
+            owner: self.owner.unwrap_or_else(|| key.owner.clone()),
+            all_universes: self.reach.is_none(),
+            universes: self.reach.unwrap_or_else(|| all.collect()),
+            scopes: self.scopes,
+            expires: self.expires,
+            experience_names: self.experience_names,
+            ..key
+        }
+    }
 }
 
 /// An approval waiting on the user, for the tray and notifications.
@@ -555,7 +594,7 @@ impl Hub {
             }
         }
         let warn = state.settings.expiry_warning.days();
-        let expiring = state
+        let mut expiring = state
             .account
             .keys
             .iter()
@@ -571,7 +610,13 @@ impl Hub {
                 };
                 Some((key.id.clone(), text))
             })
-            .collect();
+            .collect::<Vec<_>>();
+        // Roblox expires a key nobody used for 60 days, whatever its expiry.
+        expiring.extend(state.account.keys.iter().filter(|key| !key.expired(now)).filter_map(|key| {
+            let days = now.duration_since(key.last_used?).ok()?.as_secs() / 86_400;
+            let text = format!("Hangar has not used key {} in {days} days; Roblox expires keys unused for 60", key.name);
+            (days >= IDLE_WARNING).then(|| (format!("{} idle", key.id), text))
+        }));
         Alerts { notify: state.settings.notify.clone(), waiting, finished, expiring }
     }
 
@@ -602,7 +647,12 @@ impl Hub {
             .filter(|ids| !ids.is_empty())
             .and_then(|ids| self.cloud.experiences(&ids[..ids.len().min(MAX_NAMED)]).ok())
             .unwrap_or_default();
-        let owner = key_owner(&info, &experiences).map(|owner| match owner {
+        let owner = key_owner(&info, &experiences);
+        let group = match owner {
+            Some(Owner::Group(id)) => Some(id),
+            _ => None,
+        };
+        let owner = owner.map(|owner| match owner {
             Owner::User(id) => {
                 self.cloud.user_name(id).map_or_else(|_| format!("User {id}"), |name| format!("@{name}"))
             }
@@ -626,8 +676,9 @@ impl Hub {
                     universes: s.universes(),
                 })
                 .collect(),
-            expired: info.expired,
+            expired: info.expired || !info.enabled,
             owner,
+            group,
             experience_names: experiences.into_iter().map(|(id, e)| (id, e.name)).collect(),
         })
     }
@@ -801,7 +852,21 @@ impl Hub {
                     close = end_sessions(&mut state, Ended::ByUser, |s| s.agent() == *agent);
                     self.notifier.notify();
                 }
-                (Command::Decide { .. }, _) => self.notifier.notify(),
+                (Command::Decide { workspace, agent, event, decision }, _) => {
+                    // An allowed call runs now, so its result is ready even if the agent stopped waiting.
+                    if *decision != Decision::Deny {
+                        let asked = state.approvals.iter_mut().find(|(_, a)| {
+                            a.workspace == *workspace
+                                && a.agent == *agent
+                                && a.event == *event
+                                && matches!(a.run, Run::Waiting)
+                        });
+                        if let Some((&id, asked)) = asked {
+                            self.start(asked, id);
+                        }
+                    }
+                    self.notifier.notify();
+                }
                 (Command::RemoveWorkspace { workspace }, _) => {
                     close = end_sessions(&mut state, Ended::GameRemoved, |s| s.workspace == *workspace);
                     self.notifier.notify();
@@ -1588,7 +1653,23 @@ impl Hub {
         });
     }
 
-    /// Runs an allowed cloud call with the key Hangar picks, and records how it went.
+    /// Runs approval `approval`'s call off this thread. Its result waits in `Asked::run` for the
+    /// agent's next `wait`, whose hold this wakes; an approval its session dropped meanwhile drops it.
+    fn start(&self, asked: &mut Asked, approval: ApprovalId) {
+        asked.run = Run::Running;
+        let Some(hub) = self.me.upgrade() else { return };
+        let (workspace, agent, env) = (asked.workspace, asked.agent, asked.env);
+        let (copy, call) = (asked.copy.clone(), asked.call.clone());
+        std::thread::spawn(move || {
+            let result = hub.run_call(workspace, agent, env, &copy, &call);
+            if let Some(asked) = hub.lock().approvals.get_mut(&approval) {
+                asked.run = Run::Done(result);
+            }
+            hub.notifier.notify();
+        });
+    }
+
+    /// Runs an allowed cloud call with the key Hangar picks, and records how it went. Blocks.
     fn run_call(
         &self,
         workspace: WorkspaceId,
@@ -1603,8 +1684,9 @@ impl Hub {
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);
             w.and_then(|w| {
                 let universe = w.experience(env)?.universe_id;
-                let key = pick_key_for(&state.account.keys, universe, call.action(), SystemTime::now())?;
-                let key = (key.id.clone(), key.user);
+                let now = SystemTime::now();
+                let key = pick_key_for(&state.account.keys, universe, call.action(), call.scopes(), now)?;
+                let key = (key.id.clone(), key.user, key.group);
                 // The place in this environment's experience, checked again: it may have changed.
                 let place =
                     named_place(call).map(|place| w.place_in(place, env).map(|(p, id)| (id, source(w, p, cwd))));
@@ -1612,18 +1694,30 @@ impl Hub {
             })
         };
         let result = match found.clone() {
-            Some((_, _, Some(Err(missing)))) => Err(missing),
-            Some(((key, user), universe, place)) => {
-                execute(&self.cloud, &key, user, universe, place.and_then(Result::ok), call)
+            Some((_, _, Some(Err(missing)))) => Err(Fail::Other(missing)),
+            Some(((key, user, group), universe, place)) => {
+                execute(&self.cloud, &key, user, group, universe, place.and_then(Result::ok), call)
             }
-            None => Err("No key reaches the experience any more.".into()),
+            None => Err(Fail::Other("No key reaches the experience any more.".into())),
         };
         if result.is_ok() {
             track(Usage::CloudAction { action: call.action(), env });
         }
+        // A key Roblox refuses may have changed there (a scope or experience added): check it again,
+        // so the next call picks by what it can do now.
+        let result = match result {
+            Err(Fail::Cloud(error @ (hangar_cloud::Error::Unauthorized(_) | hangar_cloud::Error::Forbidden(_)))) => {
+                let refreshed = found.as_ref().and_then(|((key, _, _), _, _)| self.refresh_key(key));
+                Err(match refreshed {
+                    Some(true) => format!("{error}. Hangar checked the key again and it changed on Roblox; try again."),
+                    _ => format!("{error}. Ask the user to add it to the key in Creator Hub, then try again."),
+                })
+            }
+            result => result.map_err(|fail| fail.to_string()),
+        };
         let mut state = self.lock();
         if result.is_ok()
-            && let Some(((key, _), _, _)) = &found
+            && let Some(((key, _, _), _, _)) = &found
             && let Some(key) = state.account.keys.iter_mut().find(|k| &k.id == key)
         {
             key.last_used = Some(SystemTime::now());
@@ -1634,6 +1728,23 @@ impl Hub {
         drop(state);
         (self.changed)();
         result.map_err(|error| ControlError::new(error, 502))
+    }
+
+    /// Checks key `id` with Roblox again and saves what it says. Whether its reach or scopes
+    /// changed; None when the check failed.
+    fn refresh_key(&self, id: &str) -> Option<bool> {
+        let check = self.recheck_key(id).ok()?;
+        let mut state = self.lock();
+        let index = state.account.keys.iter().position(|k| k.id == id)?;
+        let old = state.account.keys[index].clone();
+        let new = check.update(old.clone(), &state.account);
+        let changed =
+            new.scopes != old.scopes || new.universes != old.universes || new.all_universes != old.all_universes;
+        state.account.keys[index] = new;
+        self.save(&state);
+        drop(state);
+        (self.changed)();
+        Some(changed)
     }
 
     /// The game's skills, read fresh from its repo: every agent of the game gets them. Agents read
@@ -1794,11 +1905,21 @@ impl Handler for Hub {
                 (self.changed)();
                 Ok(ActionReply::Denied { reason: "Nobody answered in time.".into() })
             }
-            ApprovalState::Allowed | ApprovalState::AllowedForSession => {
-                let asked = state.approvals.remove(&approval).expect("found above");
-                drop(state);
-                self.run_call(workspace, agent, env, &asked.copy, &asked.call)
-                    .map(|result| ActionReply::Done { env, result })
+            ApprovalState::Allowed | ApprovalState::AllowedForSession | ApprovalState::ByRule(Rule::Allow) => {
+                let Some(asked) = state.approvals.get_mut(&approval) else {
+                    return Err(ControlError::bad("No such approval"));
+                };
+                match asked.run {
+                    Run::Waiting => {
+                        self.start(asked, approval);
+                        Ok(ActionReply::Running { approval })
+                    }
+                    Run::Running => Ok(ActionReply::Running { approval }),
+                    Run::Done(_) => match state.approvals.remove(&approval).map(|asked| asked.run) {
+                        Some(Run::Done(result)) => result.map(|result| ActionReply::Done { env, result }),
+                        _ => Err(ControlError::bad("No such approval")),
+                    },
+                }
             }
             _ => {
                 state.approvals.remove(&approval);
@@ -1940,40 +2061,72 @@ impl Handler for Hub {
         if let Some(place) = named_place(&call.call) {
             state.account.workspaces[w].place_in(place, env).map_err(ControlError::bad)?;
         }
+        let env_name = env.label().to_lowercase();
+        // A publish replaces the whole place with what the files hold, which most projects do not
+        // hold all of (a map kept only in the place), so the agent must say it does.
+        if let CloudCall::Publish { place, replace, .. } = &call.call {
+            if !replace {
+                return Err(ControlError::bad(format!(
+                    "publish replaces all of {place} with a build of your files alone: anything kept only in the \
+                     published place (map, terrain, lighting, UI made in Studio) is lost. If the files hold the whole \
+                     place, pass replace true; else ask the user to publish from Studio."
+                )));
+            }
+            let protected = state.account.workspaces[w].places.iter().any(|p| &p.name == place && p.protected);
+            if protected && env == Env::Live {
+                return Err(ControlError::bad(format!(
+                    "{place} is protected in Hangar: files never reach its live place. Ask the user to publish it \
+                     from Studio, or to turn off Protected for it in Settings > Places."
+                )));
+            }
+        }
         let keys = state.account.keys.clone();
         // What the approval shows comes from the call itself, never from the agent's `target`.
         let mut detail = detail(&call.call);
-        if let CloudCall::Publish { place, .. } = &call.call
+        if let CloudCall::Publish { place, version_type, .. } = &call.call
             && let Ok((p, _)) = state.account.workspaces[w].place_in(place, env)
         {
-            detail = Some(format!("Built from {}", source(&state.account.workspaces[w], p, &copy).display()));
+            let how = match version_type {
+                VersionType::Published => "Publishes",
+                VersionType::Saved => "Saves, unpublished,",
+            };
+            let folder = source(&state.account.workspaces[w], p, &copy);
+            detail = Some(format!(
+                "{how} a new version of {place} on {env_name} built only from the files in {}. It replaces the whole \
+                 place: anything kept only in the published place (map, terrain, lighting, UI made in Studio) is \
+                 removed.",
+                folder.display()
+            ));
         }
-        let ask = Ask { action, env, target: describe(&call.call), detail };
+        let ask = Ask { action, scopes: call.call.scopes(), env, target: describe(&call.call), detail };
         let outcome = state.account.workspaces[w].request(a, &keys, ask, SystemTime::now());
         self.append_last(&state, workspace, agent);
-        let env_name = env.label().to_lowercase();
         let reply = match outcome {
-            hangar_core::Outcome::Allowed => {
-                drop(state);
-                (self.changed)();
-                return self
-                    .run_call(workspace, agent, env, &copy, &call.call)
-                    .map(|result| ActionReply::Done { env, result });
-            }
             hangar_core::Outcome::Denied => {
                 ActionReply::Denied { reason: format!("This game's rule denies {} on {env_name}.", action.label()) }
             }
             hangar_core::Outcome::NoKey => ActionReply::Denied {
                 reason: format!(
-                    "No key in Hangar reaches this game's {env_name} experience. Ask the user to add one in Hangar's Keys."
+                    "No key in Hangar can do this in this game's {env_name} experience. Ask the user to add one under \
+                     Keys, or, if they changed a key on Roblox, to check it again there."
                 ),
             },
-            hangar_core::Outcome::Asked(event) => {
+            hangar_core::Outcome::Allowed | hangar_core::Outcome::Asked(_) => {
                 state.next_approval += 1;
                 let approval = ApprovalId(state.next_approval);
-                let asked = Asked { session, workspace, agent, event, env, call: call.call, copy, at: Instant::now() };
+                // The approval just recorded, the user's to answer or already allowed by the rule.
+                let event = state.account.workspaces[w].agents[a].events.len() - 1;
+                let (call, at) = (call.call, Instant::now());
+                let mut asked = Asked { session, workspace, agent, event, env, call, copy, at, run: Run::Waiting };
+                let reply = match outcome {
+                    hangar_core::Outcome::Allowed => {
+                        self.start(&mut asked, approval);
+                        ActionReply::Running { approval }
+                    }
+                    _ => ActionReply::Pending { approval },
+                };
                 state.approvals.insert(approval, asked);
-                ActionReply::Pending { approval }
+                reply
             }
         };
         drop(state);
@@ -2084,7 +2237,7 @@ impl Handler for Hub {
             // A place none of the game's experiences holds: Roblox says whose it is.
             ToOpen::Elsewhere { place_id, version } => match self.cloud.place_universe(place_id) {
                 Ok(universe) => (place_id, universe, version),
-                Err(hangar_cloud::Error::NotFound) => {
+                Err(hangar_cloud::Error::NotFound(_)) => {
                     return Err(ControlError::bad(format!("No published place has ID {place_id}.")));
                 }
                 Err(error) => {
@@ -2882,7 +3035,9 @@ fn source(game: &Workspace, place: &hangar_core::Place, cwd: &Path) -> PathBuf {
 fn named_place(call: &CloudCall) -> Option<&str> {
     match call {
         CloudCall::Publish { place, .. } | CloudCall::ExecuteLuau { place, .. } => Some(place),
-        CloudCall::ReadSettings { place } | CloudCall::EditSettings { place, .. } => place.as_deref(),
+        CloudCall::ReadSettings { place }
+        | CloudCall::EditSettings { place, .. }
+        | CloudCall::RestartServers { place, .. } => place.as_deref(),
         _ => None,
     }
 }
@@ -2893,6 +3048,16 @@ fn unfit(call: &CloudCall) -> Option<String> {
     match call {
         CloudCall::ReadDatastore { entry: None, revision, revisions, .. } if revision.is_some() || *revisions => {
             Some("revision and revisions need datastore and entry.".into())
+        }
+        CloudCall::ReadDatastore { datastore: None, entry: Some(_), .. } => Some("entry needs datastore.".into()),
+        CloudCall::UploadAsset { file, asset_type, .. }
+            if !asset_type.extensions().contains(&extension(file).as_str()) =>
+        {
+            let kind = format!("{asset_type:?}").to_lowercase();
+            Some(format!("A {kind} upload takes a .{} file.", asset_type.extensions().join(", .")))
+        }
+        CloudCall::RestartServers { bleed_off_minutes: Some(minutes), .. } if !(1..=60).contains(minutes) => {
+            Some("bleed_off_minutes takes 1 to 60.".into())
         }
         CloudCall::CreateProduct { fields } | CloudCall::CreatePass { fields } if fields.name.is_none() => {
             Some("Creating one needs name.".into())
@@ -2981,8 +3146,12 @@ fn describe(call: &CloudCall) -> String {
         CloudCall::ReadDatastore { datastore: Some(store), entry: Some(key), scope, .. } => entry(store, scope, key),
         CloudCall::WriteDatastore { datastore, entry: key, scope, .. } => entry(datastore, scope, key),
         CloudCall::DeleteEntry { datastore, entry: key, scope } => format!("{} (delete)", entry(datastore, scope, key)),
-        CloudCall::Publish { place, version_type: VersionType::Saved } => format!("{place} (saved, not published)"),
-        CloudCall::Publish { place, .. } => place.clone(),
+        CloudCall::Publish { place, version_type: VersionType::Saved, .. } => {
+            format!("{place} from its files alone (saved, not published)")
+        }
+        CloudCall::Publish { place, .. } => format!("{place} from its files alone, replacing the whole place"),
+        CloudCall::RestartServers { place: Some(place), .. } => format!("a restart of {place}'s older servers"),
+        CloudCall::RestartServers { place: None, .. } => "a restart of every place's older servers".into(),
         CloudCall::ExecuteLuau { place, code, .. } => {
             let first = code.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().trim();
             let short: String = first.chars().take(60).collect();
@@ -3010,8 +3179,10 @@ fn describe(call: &CloudCall) -> String {
             changes.extend(settings.server_size.map(|size| format!("server size {size}")));
             changes.extend(settings.voice_chat.map(|voice| format!("voice chat {}", on(voice))));
             match (settings.private_servers, settings.private_server_price) {
-                (Some(false), _) => changes.push("private servers off".into()),
-                (_, Some(price)) => changes.push(format!("private servers at {price} Robux")),
+                (Some(false), _) => changes.push("private servers off (shuts down every active one)".into()),
+                (_, Some(price)) => {
+                    changes.push(format!("private servers at {price} Robux (changing it cancels every subscription)"))
+                }
                 _ => {}
             }
             changes.extend(
@@ -3035,7 +3206,7 @@ fn describe(call: &CloudCall) -> String {
 fn detail(call: &CloudCall) -> Option<String> {
     let pretty = |value: &Value| serde_json::to_string_pretty(value).unwrap_or_default();
     match call {
-        CloudCall::WriteDatastore { value, users, attributes, .. } => {
+        CloudCall::WriteDatastore { value, users, attributes, etag, .. } => {
             let mut text = pretty(value);
             match users {
                 Some(users) => {
@@ -3047,6 +3218,10 @@ fn detail(call: &CloudCall) -> Option<String> {
             match attributes {
                 Some(attributes) => text.push_str(&format!("\n\nAttributes: {}", pretty(attributes))),
                 None => text.push_str("\n\nAttributes: kept as they are"),
+            }
+            match etag {
+                Some(_) => text.push_str("\n\nOnly if the entry has not changed since the agent read it"),
+                None => text.push_str("\n\nReplaces the entry even if it changed since the agent read it"),
             }
             Some(text)
         }
@@ -3086,7 +3261,11 @@ fn detail(call: &CloudCall) -> Option<String> {
             (!text.is_empty()).then(|| text.join("\n\n"))
         }
         CloudCall::PublishMessage { message, .. } => Some(message.clone()),
-        CloudCall::ReadDatastore { .. }
+        CloudCall::RestartServers { bleed_off_minutes: Some(minutes), .. } => {
+            Some(format!("Matchmaking stops at once; servers on older versions stay up {minutes} minutes."))
+        }
+        CloudCall::RestartServers { bleed_off_minutes: None, .. }
+        | CloudCall::ReadDatastore { .. }
         | CloudCall::DeleteEntry { .. }
         | CloudCall::Publish { .. }
         | CloudCall::ListProducts { .. }
@@ -3112,21 +3291,50 @@ pub fn verb(action: hangar_core::Action) -> &'static str {
     }
 }
 
-/// Makes the Open Cloud call with the key stored under `key`, whose Roblox user is `user`. `place`
-/// is the place a publish or Luau call names, as (place id, project folder). Blocks.
+/// Why `execute` failed: Roblox's own error, kept so a refused key is checked again, or anything else.
+enum Fail {
+    Cloud(hangar_cloud::Error),
+    Other(String),
+}
+
+impl From<String> for Fail {
+    fn from(message: String) -> Fail {
+        Fail::Other(message)
+    }
+}
+
+impl From<hangar_cloud::Error> for Fail {
+    fn from(error: hangar_cloud::Error) -> Fail {
+        Fail::Cloud(error)
+    }
+}
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fail::Cloud(error) => error.fmt(f),
+            Fail::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Makes the Open Cloud call with the key stored under `key`, whose Roblox user is `user` and,
+/// for a group's key, whose group is `group`. `place` is the place the call names, as (place id,
+/// project folder). Blocks.
 fn execute(
     cloud: &hangar_cloud::Client,
     key: &str,
     user: Option<u64>,
+    group: Option<u64>,
     universe: u64,
     place: Option<(u64, PathBuf)>,
     call: &CloudCall,
-) -> Result<Value, String> {
+) -> Result<Value, Fail> {
     let secret =
         secrets::load(key).map_err(|error| format!("Could not read the key from {}: {error}", secrets::STORE))?;
     let missing = || format!("No key: its secret is missing from {}. Paste it again under Keys.", secrets::STORE);
     let secret = secret.ok_or_else(missing)?;
-    let fail = |error: hangar_cloud::Error| error.to_string();
+    let fail = Fail::Cloud;
     fn data_store<'a>(universe: u64, name: &'a str, scope: &'a Option<String>) -> hangar_cloud::Store<'a> {
         let store = hangar_cloud::Store::new(universe, name);
         match scope {
@@ -3137,7 +3345,7 @@ fn execute(
     let store = |name, scope| data_store(universe, name, scope);
     let entry = |entry: hangar_cloud::Entry| {
         json!({"id": entry.id, "value": entry.value, "users": entry.users, "attributes": entry.attributes,
-            "revision": entry.revision_id})
+            "revision": entry.revision_id, "etag": entry.etag})
     };
     let place_named = |name: &str| place.clone().ok_or_else(|| format!("No place named {name}. See places."));
     match call {
@@ -3173,29 +3381,37 @@ fn execute(
             cloud.delete_entry(&secret, &store(datastore, scope), id).map_err(fail)?;
             Ok(json!({"deleted": id}))
         }
-        CloudCall::WriteDatastore { datastore, entry: id, value, scope, users, attributes } => {
+        CloudCall::WriteDatastore { datastore, entry: id, value, scope, users, attributes, etag } => {
             let store = store(datastore, scope);
             // Roblox replaces users and attributes on every write; the ones left out keep their values.
             let kept = match (users, attributes) {
                 (Some(_), Some(_)) => None,
                 _ => match cloud.get_entry(&secret, &store, id) {
                     Ok(current) => Some(current),
-                    Err(hangar_cloud::Error::NotFound) => None,
+                    Err(hangar_cloud::Error::NotFound(_)) => None,
                     Err(error) => {
-                        return Err(format!(
-                            "Could not read {id} to keep its users and attributes: {error}. Pass both to write it anyway."
-                        ));
+                        let why = format!("Could not read {id} to keep its users and attributes: {error}");
+                        return Err(Fail::Other(format!("{why}. Pass both to write it anyway.")));
                     }
                 },
             };
+            // The agent's etag, else the one just read: a change made in between fails the write
+            // instead of being lost.
+            let etag = etag.clone().or_else(|| kept.as_ref().and_then(|entry| entry.etag.clone()));
             let kept_users = |entry: &hangar_cloud::Entry| -> Vec<u64> {
                 entry.users.iter().filter_map(|user| user.strip_prefix("users/")?.parse().ok()).collect()
             };
             let users = users.clone().unwrap_or_else(|| kept.as_ref().map(kept_users).unwrap_or_default());
             let attributes = attributes.clone().or_else(|| kept.and_then(|entry| entry.attributes));
-            cloud.set_entry(&secret, &store, id, value, &users, attributes.as_ref()).map(entry).map_err(fail)
+            let written = cloud.set_entry(&secret, &store, id, value, &users, attributes.as_ref(), etag.as_deref())?;
+            Ok(entry(written))
         }
-        CloudCall::Publish { place: name, version_type } => {
+        CloudCall::RestartServers { bleed_off_minutes, .. } => {
+            let places: Vec<u64> = place.iter().map(|(id, _)| *id).collect();
+            cloud.restart_servers(&secret, universe, &places, *bleed_off_minutes)?;
+            Ok(json!({"restarted": "servers running an older version", "places": places}))
+        }
+        CloudCall::Publish { place: name, version_type, .. } => {
             let (place_id, folder) = place_named(name)?;
             let file = hangar_places::place_file(&folder)?;
             let version = match version_type {
@@ -3210,32 +3426,38 @@ fn execute(
         CloudCall::ExecuteLuau { place: name, code, version, timeout_secs } => {
             let (place_id, _) = place_named(name)?;
             let timeout = timeout_secs.map(Duration::from_secs);
-            let run = cloud.run_luau(&secret, universe, place_id, *version, code, timeout).map_err(fail)?;
+            let run = match cloud.run_luau(&secret, universe, place_id, *version, code, timeout) {
+                Err(hangar_cloud::Error::RateLimited) => return Err(Fail::Other(LUAU_LIMIT.into())),
+                run => run?,
+            };
+            let logs = run.logs.map_or_else(|| json!("Roblox's logs could not be read"), |logs| json!(logs));
             Ok(match run.result {
-                Ok(results) => json!({"ok": true, "results": results, "logs": run.logs}),
-                Err(failure) => {
-                    json!({"ok": false, "error": failure.code, "message": failure.message, "logs": run.logs})
-                }
+                Ok(results) => json!({"ok": true, "results": results, "logs": logs}),
+                Err(failure) => json!({"ok": false, "error": failure.code, "message": failure.message, "logs": logs}),
             })
         }
-        CloudCall::UploadAsset { file, name, description, asset_type, group } => {
+        CloudCall::UploadAsset { file, name, description, asset_type, group: group_asked } => {
             let data = std::fs::read(file).map_err(|error| format!("Could not read {}: {error}", file.display()))?;
-            let extension = file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let extension = extension(file);
             let content_type = content_type(&extension).ok_or_else(|| format!("Roblox takes no .{extension} files"))?;
-            let creator = asset_creator(*group, user)?;
+            let creator = asset_creator(*group_asked, group, user)?;
             let asset_type = match asset_type {
                 AssetType::Animation => hangar_cloud::AssetType::Animation,
                 AssetType::Audio => hangar_cloud::AssetType::Audio,
                 AssetType::Decal => hangar_cloud::AssetType::Decal,
                 AssetType::Image => hangar_cloud::AssetType::Image,
-                AssetType::Mesh => hangar_cloud::AssetType::Mesh,
                 AssetType::Model => hangar_cloud::AssetType::Model,
                 AssetType::Video => hangar_cloud::AssetType::Video,
             };
             let asset = hangar_cloud::NewAsset { asset_type, display_name: name, description, creator };
             let file_name = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-            let id = cloud.upload_asset(&secret, &asset, &file_name, content_type, &data).map_err(fail)?;
-            Ok(json!({"asset_id": id}))
+            let uploaded = cloud.upload_asset(&secret, &asset, &file_name, content_type, &data)?;
+            let owner = match creator {
+                hangar_cloud::Creator::User(id) => format!("user {id}"),
+                hangar_cloud::Creator::Group(id) => format!("group {id}"),
+            };
+            // An asset Roblox still reviews shows blank in game until it passes.
+            Ok(json!({"asset_id": uploaded.id, "owner": owner, "moderation": uploaded.moderation}))
         }
         CloudCall::ListProducts { page_token } | CloudCall::ListPasses { page_token } => {
             let (kind, name) = match call {
@@ -3285,7 +3507,15 @@ fn execute(
                     Some((id, _)) => *id,
                     None => root_place(&cloud.get_universe(&secret, universe).map_err(fail)?)?,
                 };
-                let updated = cloud.update_place(&secret, universe, place_id, &place_changes).map_err(fail)?;
+                let updated = match cloud.update_place(&secret, universe, place_id, &place_changes) {
+                    Err(hangar_cloud::Error::Http { status: 409, message }) => {
+                        return Err(Fail::Other(format!(
+                            "Roblox refused while the place is open in Team Create ({message}). Ask the user to close \
+                             it there, then try again."
+                        )));
+                    }
+                    updated => updated?,
+                };
                 result.insert("place".into(), updated);
             }
             Ok(Value::Object(result))
@@ -3337,13 +3567,23 @@ fn root_place(experience: &Value) -> Result<u64, String> {
     path.rsplit('/').next().and_then(|id| id.parse().ok()).ok_or_else(|| "Roblox named no root place".into())
 }
 
-/// Who owns an uploaded asset: the group asked for, else the key's own user.
-fn asset_creator(group: Option<u64>, user: Option<u64>) -> Result<hangar_cloud::Creator, String> {
-    match (group, user) {
+/// Who owns an uploaded asset: the group asked for, else the key's owner (`key_group` for a
+/// group's key, else its user).
+fn asset_creator(
+    group: Option<u64>,
+    key_group: Option<u64>,
+    user: Option<u64>,
+) -> Result<hangar_cloud::Creator, String> {
+    match (group.or(key_group), user) {
         (Some(group), _) => Ok(hangar_cloud::Creator::Group(group)),
         (None, Some(user)) => Ok(hangar_cloud::Creator::User(user)),
-        (None, None) => Err("Pass group, or paste this key again under Keys so Hangar learns its user.".into()),
+        (None, None) => Err("Pass group, or ask the user to check this key again under Keys.".into()),
     }
+}
+
+/// A file's extension, lowercase; empty when it has none.
+fn extension(file: &Path) -> String {
+    file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
 /// The content type Open Cloud wants for a file extension.
@@ -3360,7 +3600,7 @@ fn content_type(extension: &str) -> Option<&'static str> {
         "fbx" => "model/fbx",
         "gltf" => "model/gltf+json",
         "glb" => "model/gltf-binary",
-        "rbxm" => "model/x-rbxm",
+        "rbxm" | "rbxmx" => "model/x-rbxm",
         "mp4" => "video/mp4",
         "mov" => "video/mov",
         _ => return None,
@@ -3566,10 +3806,11 @@ mod tests {
         let asked = waiting.iter().find(|w| w.agent.0 == session.0).unwrap();
         assert!(asked.text.contains("PlayerData/1"), "the approval shows the call, not the agent's target");
 
-        // Allowed, it runs; the demo key has no secret, so it fails, and that is recorded.
+        // Allowed, it runs in the background at once; the demo key has no secret, so it fails, and
+        // that is recorded.
         let decide = Command::Decide { workspace, agent: asked.agent, event: asked.event, decision: Decision::Allow };
         hub.command(decide);
-        let error = hub.approval(session, approval).unwrap_err();
+        let error = finished(&hub, session, approval).unwrap_err();
         assert!(error.message.starts_with("No key"), "{}", error.message);
         {
             let state = hub.lock();
@@ -3590,16 +3831,26 @@ mod tests {
         serde_json::from_value(json!({"action": action, "env": env, "params": params})).unwrap()
     }
 
+    /// The approval's reply once its call stopped running.
+    fn finished(hub: &Hub, session: SessionId, approval: ApprovalId) -> Result<ActionReply, ControlError> {
+        loop {
+            match hub.approval(session, approval) {
+                Ok(ActionReply::Running { .. }) => std::thread::sleep(Duration::from_millis(10)),
+                reply => return reply,
+            }
+        }
+    }
+
     #[test]
     fn an_ended_session_never_runs_what_the_user_allowed() {
         let (_dir, hub) = hub();
         let workspace = hub.lock().account.workspaces[0].id;
         let session = register(&hub, &folder(&hub, 0)).unwrap().session;
-        let publish = request("publish", "live", json!({"place": "Lobby"}));
+        let publish = request("publish", "live", json!({"place": "Lobby", "replace": true}));
         let ActionReply::Pending { approval } = hub.request(session, publish).unwrap() else { panic!() };
         let asked = hub.alerts(SystemTime::now()).waiting.into_iter().find(|w| w.agent.0 == session.0).unwrap();
-        hub.command(Command::Decide { workspace, agent: asked.agent, event: asked.event, decision: Decision::Allow });
         hub.command(Command::EndSession { workspace, agent: asked.agent });
+        hub.command(Command::Decide { workspace, agent: asked.agent, event: asked.event, decision: Decision::Allow });
         assert_eq!(hub.approval(session, approval).unwrap_err().status, 410);
         let state = hub.lock();
         let (w, a) = find(&state.account, workspace, asked.agent).unwrap();
@@ -3620,6 +3871,18 @@ mod tests {
         // The demo's Lobby has only a live place ID: publishing to test is refused before asking.
         let error = hub.request(session, request("publish", "test", json!({"place": "Lobby"}))).unwrap_err();
         assert!(error.message.contains("no test place ID"), "{}", error.message);
+        // A publish replaces the whole place, so it needs replace, and never reaches a protected live place.
+        let error = hub.request(session, request("publish", "live", json!({"place": "Lobby"}))).unwrap_err();
+        assert!(error.message.contains("pass replace true"), "{}", error.message);
+        hub.lock().account.workspaces[0].places[0].protected = true;
+        let replace = json!({"place": "Lobby", "replace": true});
+        let error = hub.request(session, request("publish", "live", replace)).unwrap_err();
+        assert!(error.message.contains("protected"), "{}", error.message);
+        hub.lock().account.workspaces[0].places[0].protected = false;
+        // A file of the wrong kind for the asset type is refused before the user is asked.
+        let upload = json!({"file": "art/song.mp3", "name": "Icon", "type": "image"});
+        let error = hub.request(session, request("upload_asset", "live", upload)).unwrap_err();
+        assert!(error.message.contains("takes a .png"), "{}", error.message);
         assert_eq!(events(&hub), before);
 
         // A file outside the working directory is refused, absolute or climbing out of it.
@@ -3736,7 +3999,8 @@ mod tests {
         let game = folder(&hub, 0);
         let session = register(&hub, &game).unwrap().session;
         let publish = |env: Option<&str>| -> ActionRequest {
-            serde_json::from_value(json!({"action": "publish", "env": env, "params": {"place": "Lobby"}})).unwrap()
+            let params = json!({"place": "Lobby", "replace": true});
+            serde_json::from_value(json!({"action": "publish", "env": env, "params": params})).unwrap()
         };
         // MyGame has both experiences, so no env means test, where the demo's Lobby has no place ID.
         let error = hub.request(session, publish(None)).unwrap_err();
@@ -3759,7 +4023,7 @@ mod tests {
         let agent = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == session.0).unwrap();
         let EventKind::Approval(approval) = &agent.events.last().unwrap().kind else { panic!() };
         assert_eq!(approval.env, Env::Live);
-        assert!(approval.detail.as_deref().unwrap().starts_with("Built from "), "{:?}", approval.detail);
+        assert!(approval.detail.as_deref().unwrap().contains("built only from the files in"), "{:?}", approval.detail);
     }
 
     #[test]
@@ -3831,11 +4095,12 @@ mod tests {
     }
 
     #[test]
-    fn uploads_go_to_the_group_asked_for_else_the_keys_user() {
+    fn uploads_go_to_the_group_asked_for_else_the_keys_owner() {
         use hangar_cloud::Creator;
-        assert_eq!(asset_creator(Some(7), Some(123456)), Ok(Creator::Group(7)));
-        assert_eq!(asset_creator(None, Some(123456)), Ok(Creator::User(123456)));
-        assert!(asset_creator(None, None).is_err());
+        assert_eq!(asset_creator(Some(7), Some(8), Some(123456)), Ok(Creator::Group(7)));
+        assert_eq!(asset_creator(None, Some(8), Some(123456)), Ok(Creator::Group(8)), "a group's key uploads for it");
+        assert_eq!(asset_creator(None, None, Some(123456)), Ok(Creator::User(123456)));
+        assert!(asset_creator(None, None, None).is_err());
         // Keys saved before the user was kept load without one.
         let old = json!({"id": "a", "name": "Main", "owner": "User 123456", "universes": [1], "expires": null,
             "last_used": null});

@@ -23,6 +23,8 @@ pub struct KeyInfo {
     /// The user who last generated the key's secret.
     #[serde(alias = "authorized_user_id", deserialize_with = "optional_id")]
     pub authorized_user_id: Option<u64>,
+    /// False when the key is turned off in Creator Hub; a missing flag counts as on.
+    #[serde(default = "on")]
     pub enabled: bool,
     pub expired: bool,
     /// RFC 3339, e.g. `2026-01-01T12:00:00.000Z`. `None` when the key never expires.
@@ -86,6 +88,10 @@ fn ids<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
 
 fn optional_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     Ok(Option::<Id>::deserialize(d)?.and_then(|id| id.text().parse().ok()))
+}
+
+fn on() -> bool {
+    true
 }
 
 /// A null list is an empty one.
@@ -210,7 +216,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(info.authorized_user_id, Some(234));
-        assert!(!info.enabled, "a missing flag defaults instead of failing");
+        assert!(info.enabled, "a missing flag defaults to on instead of failing");
         assert_eq!(info.reach(), Reach::Universes(BTreeSet::from([123456, 654321])));
         assert_eq!(info.expires_at(), Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_268_800)));
         assert_eq!(rfc3339("2026-01-01T12:00:00Z"), info.expires_at());

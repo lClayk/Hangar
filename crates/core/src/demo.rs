@@ -77,6 +77,8 @@ pub fn account(now: SystemTime, folders: &Path) -> Account {
             name: "Main key".into(),
             owner: "@DemoBuilder".into(),
             user: None,
+            group: None,
+            all_universes: false,
             universes: vec![MY_GAME_LIVE, MY_GAME_TEST, OBBY_LIVE, TYCOON_LIVE, TOWER_LIVE],
             scopes: vec![
                 scope("universe-datastores.objects", &["read", "update"]),
@@ -99,6 +101,8 @@ pub fn account(now: SystemTime, folders: &Path) -> Account {
             name: "Test automation".into(),
             owner: "@DemoBuilder".into(),
             user: None,
+            group: None,
+            all_universes: false,
             universes: vec![MY_GAME_TEST],
             scopes: vec![scope("universe.place.luau-execution-session", &["write"])],
             expires: Some(days(now, 74)),
@@ -110,6 +114,8 @@ pub fn account(now: SystemTime, folders: &Path) -> Account {
             name: "Studio ops".into(),
             owner: "Demo Studios".into(),
             user: None,
+            group: None,
+            all_universes: false,
             universes: vec![OBBY_LIVE],
             scopes: vec![
                 scope("universe-datastores.objects", &["read"]),
@@ -125,14 +131,26 @@ pub fn account(now: SystemTime, folders: &Path) -> Account {
     my_game.request(
         0,
         &keys,
-        Ask { action: Action::Publish, env: Env::Live, target: "Lobby".into(), detail: None },
+        Ask {
+            action: Action::Publish,
+            scopes: &[("universe-places", "write")],
+            env: Env::Live,
+            target: "Lobby".into(),
+            detail: None,
+        },
         now,
     );
     let mut tycoon = tycoon(now, &folders.join("Tycoon Tower"));
     tycoon.request(
         0,
         &keys,
-        Ask { action: Action::WriteData, env: Env::Live, target: "PlayerData".into(), detail: None },
+        Ask {
+            action: Action::WriteData,
+            scopes: &[("universe-datastores.objects", "update")],
+            env: Env::Live,
+            target: "PlayerData".into(),
+            detail: None,
+        },
         now,
     );
     Account { workspaces: vec![my_game, obby(&folders.join("Obby Rush")), tycoon], keys, next_id: 8 }

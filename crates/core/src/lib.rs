@@ -249,7 +249,7 @@ impl Workspace {
 
     /// Whether `key` reaches any of this game's experiences.
     pub fn uses(&self, key: &Key) -> bool {
-        self.experiences.iter().any(|e| key.universes.contains(&e.universe_id))
+        self.experiences.iter().any(|e| key.reaches(e.universe_id))
     }
 
     /// The actions agents may try on the `env` experience (rule Allow or Ask) that no key can do
@@ -270,8 +270,8 @@ impl Workspace {
     /// then Deny rules refuse, session approvals and Allow rules pass, and Ask rules wait for
     /// `Agent::decide`. A Deny set after "Allow for session" still wins.
     pub fn request(&mut self, agent: usize, keys: &[Key], ask: Ask, now: SystemTime) -> Outcome {
-        let Ask { action, env, target, detail } = ask;
-        let key = self.experience(env).and_then(|e| pick_key_for(keys, e.universe_id, action, now));
+        let Ask { action, scopes, env, target, detail } = ask;
+        let key = self.experience(env).and_then(|e| pick_key_for(keys, e.universe_id, action, scopes, now));
         let key = key.map(|k| k.name.clone());
         let rule = self.rules.get(env, action);
         let agent = &mut self.agents[agent];
@@ -296,6 +296,8 @@ impl Workspace {
 /// What an agent asks to do, for `Workspace::request`.
 pub struct Ask {
     pub action: Action,
+    /// What the call needs of a key, every one (see `pick_key_for`).
+    pub scopes: Scopes,
     pub env: Env,
     /// A short line naming what it touches.
     pub target: String,
@@ -303,23 +305,48 @@ pub struct Ask {
     pub detail: Option<String>,
 }
 
+/// Open Cloud scopes as (name, operation), such as `("universe-places", "write")`.
+pub type Scopes = &'static [(&'static str, &'static str)];
+
 /// The first key that reaches the universe and has not expired.
 pub fn pick_key(keys: &[Key], universe_id: u64, now: SystemTime) -> Option<&Key> {
-    keys.iter().find(|key| key.universes.contains(&universe_id) && !key.expired(now))
+    keys.iter().find(|key| key.reaches(universe_id) && !key.expired(now))
 }
 
-/// The key for `action` in the universe: one whose scopes cover it there, else one whose scopes
-/// Hangar does not know, else any that reaches it (Roblox then says what it lacks). Among several,
-/// the one that lasts longest, so keys from different accounts mix per action by themselves.
-pub fn pick_key_for(keys: &[Key], universe_id: u64, action: Action, now: SystemTime) -> Option<&Key> {
-    let usable = || keys.iter().filter(|key| key.universes.contains(&universe_id) && !key.expired(now));
+/// The key for a call of `action` in the universe that needs `scopes`, every one: one whose scopes
+/// grant them all there, else one whose scopes Hangar does not know, else any that reaches it
+/// (Roblox then says what it lacks). Among several, the one that lasts longest, so keys from
+/// different accounts mix per call by themselves. An experience-free action (an upload) takes a
+/// key with its scopes even when it reaches no experience of the game.
+pub fn pick_key_for<'a>(
+    keys: &'a [Key],
+    universe_id: u64,
+    action: Action,
+    scopes: &[(&str, &str)],
+    now: SystemTime,
+) -> Option<&'a Key> {
+    pick(keys, universe_id, action.experience_free(), now, |key| key.has(scopes, universe_id))
+}
+
+/// The key `pick_key_for` and `coverage` pick, by how `check` says it can do the call.
+fn pick<'a>(
+    keys: &'a [Key],
+    universe_id: u64,
+    anywhere: bool,
+    now: SystemTime,
+    check: impl Fn(&Key) -> Option<bool>,
+) -> Option<&'a Key> {
+    let usable = || keys.iter().filter(|key| !key.expired(now));
     // A key that never expires lasts longest; ties keep the first.
-    let longest = |found: Option<bool>| {
+    let longest = |found: Option<bool>, reaching: bool| {
         usable()
-            .filter(|key| key.can(action, universe_id) == found)
+            .filter(|&key| check(key) == found && key.reaches(universe_id) == reaching)
             .min_by_key(|key| std::cmp::Reverse((key.expires.is_none(), key.expires)))
     };
-    longest(Some(true)).or_else(|| longest(None)).or_else(|| usable().next())
+    longest(Some(true), true)
+        .or_else(|| longest(Some(true), false).filter(|_| anywhere))
+        .or_else(|| longest(None, true))
+        .or_else(|| usable().find(|key| key.reaches(universe_id)))
 }
 
 /// Where an experience stands for one action: the key Hangar uses there, and whether it can.
@@ -350,9 +377,10 @@ impl<'a> Coverage<'a> {
     }
 }
 
-/// How `action` stands in the universe, with the key `pick_key_for` picks.
+/// How `action` stands in the universe: the key Hangar would try for it, and whether any of the
+/// action's scopes (`Action::scopes`) lets that key do it there.
 pub fn coverage(keys: &[Key], universe_id: u64, action: Action, now: SystemTime) -> Coverage<'_> {
-    match pick_key_for(keys, universe_id, action, now) {
+    match pick(keys, universe_id, action.experience_free(), now, |key| key.can(action, universe_id)) {
         None => Coverage::NoKey,
         Some(key) => match key.can(action, universe_id) {
             Some(true) => Coverage::Covered(key),
@@ -798,7 +826,7 @@ impl Action {
         match self {
             Action::ReadData => &["read_datastore"],
             Action::WriteData => &["write_datastore", "delete_entry"],
-            Action::Publish => &["publish"],
+            Action::Publish => &["publish", "restart_servers"],
             Action::ExecuteLuau => &["execute_luau"],
             Action::Assets => &["upload_asset"],
             Action::ReadConfig => &["list_products", "get_product", "list_passes", "get_pass", "read_settings"],
@@ -808,8 +836,9 @@ impl Action {
         }
     }
 
-    /// The Open Cloud scopes, as (name, operation), any one of which lets a key do the action.
-    pub fn scopes(self) -> &'static [(&'static str, &'static str)] {
+    /// The Open Cloud scopes, any one of which lets a key do some of the action's calls: what the
+    /// Rules and Keys pages show. Each call picks its key by the scopes it needs itself.
+    pub fn scopes(self) -> Scopes {
         match self {
             Action::ReadData => &[
                 ("universe-datastores.objects", "read"),
@@ -833,9 +862,15 @@ impl Action {
         }
     }
 
-    /// Whether it can change the experience: everything but reads.
+    /// Whether it can change the experience: everything but reads and uploads.
     pub fn writes(self) -> bool {
-        !matches!(self, Action::ReadData | Action::ReadConfig)
+        !matches!(self, Action::ReadData | Action::ReadConfig | Action::Assets)
+    }
+
+    /// Whether it acts on no experience: an asset belongs to a user or group, so a key whose scopes
+    /// allow uploads does, whatever experiences it reaches.
+    pub fn experience_free(self) -> bool {
+        self == Action::Assets
     }
 
     pub fn label(self) -> &'static str {
@@ -884,12 +919,19 @@ pub struct Key {
     /// Who the key belongs to on Roblox: "You", a user ("@name") or a group, as Roblox named it
     /// when the key was last checked; the user can rename it.
     pub owner: String,
-    /// The Roblox user whose key it is, from introspection. Uploads without a group go to them.
-    /// Keys saved before it was kept have none.
+    /// The Roblox user whose key it is, from introspection. Uploads without a group go to them,
+    /// unless the key is a group's. Keys saved before it was kept have none.
     #[serde(default)]
     pub user: Option<u64>,
-    /// The universes the key reaches.
+    /// The group that owns the key, from introspection: uploads without a group go to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
+    /// The universes the key reaches. For a key that reaches every experience (`all_universes`),
+    /// the games' experiences when it was last checked, for showing.
     pub universes: Vec<u64>,
+    /// Roblox says the key reaches every experience of its owner, so games added later too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_universes: bool,
     /// What Roblox lets the key do, from introspection; empty when not known.
     #[serde(default)]
     pub scopes: Vec<Scope>,
@@ -939,28 +981,40 @@ impl Key {
         self.expires.is_some_and(|at| at <= now)
     }
 
+    /// Whether the key reaches `universe`.
+    pub fn reaches(&self, universe: u64) -> bool {
+        self.all_universes || self.universes.contains(&universe)
+    }
+
     /// Whether the key's scopes on Roblox let it do `action` in some experience; None when Hangar
     /// does not know them. A scope listed without operations counts as having all of them.
     pub fn covers(&self, action: Action) -> Option<bool> {
-        self.scoped(action, |_| true)
+        self.known().then(|| action.scopes().iter().any(|&scope| self.grants(scope, None)))
     }
 
     /// Whether the key's scopes let it do `action` in `universe`, as `covers` does. Whether the
-    /// key reaches `universe` at all is `universes`.
+    /// key reaches `universe` at all is `reaches`.
     pub fn can(&self, action: Action, universe: u64) -> Option<bool> {
-        self.scoped(action, |scope| scope.universes.as_ref().is_none_or(|ids| ids.contains(&universe)))
+        self.known().then(|| action.scopes().iter().any(|&scope| self.grants(scope, Some(universe))))
     }
 
-    fn scoped(&self, action: Action, applies: impl Fn(&Scope) -> bool) -> Option<bool> {
-        if self.scopes.is_empty() {
-            return None;
-        }
-        let has = |&(name, operation): &(&str, &str)| {
-            self.scopes.iter().any(|s| {
-                s.name == name && (s.operations.is_empty() || s.operations.iter().any(|o| o == operation)) && applies(s)
-            })
-        };
-        Some(action.scopes().iter().any(has))
+    /// Whether the key's scopes grant every one of `scopes` in `universe`; None when Hangar does
+    /// not know them.
+    pub fn has(&self, scopes: &[(&str, &str)], universe: u64) -> Option<bool> {
+        self.known().then(|| scopes.iter().all(|&scope| self.grants(scope, Some(universe))))
+    }
+
+    fn known(&self) -> bool {
+        !self.scopes.is_empty()
+    }
+
+    /// Whether one of the key's scopes grants `(name, operation)`, in `universe` when given.
+    fn grants(&self, (name, operation): (&str, &str), universe: Option<u64>) -> bool {
+        self.scopes.iter().any(|s| {
+            s.name == name
+                && (s.operations.is_empty() || s.operations.iter().any(|o| o == operation))
+                && universe.is_none_or(|universe| s.universes.as_ref().is_none_or(|ids| ids.contains(&universe)))
+        })
     }
 
     /// The universes it reaches that are none of `account`'s games' experiences.
@@ -1505,7 +1559,7 @@ mod tests {
     }
 
     fn ask(action: Action, env: Env, target: &str) -> Ask {
-        Ask { action, env, target: target.into(), detail: None }
+        Ask { action, scopes: &action.scopes()[..1], env, target: target.into(), detail: None }
     }
 
     fn key(universes: &[u64]) -> Key {
@@ -1514,7 +1568,9 @@ mod tests {
             name: "Main".into(),
             owner: "You".into(),
             user: None,
+            group: None,
             universes: universes.to_vec(),
+            all_universes: false,
             scopes: vec![],
             expires: None,
             last_used: None,
@@ -1556,7 +1612,10 @@ mod tests {
     }
 
     #[test]
-    fn keys_are_picked_by_scope_and_expire_at_their_time() {
+    fn keys_are_picked_by_the_scopes_a_call_needs_and_expire_at_their_time() {
+        const PUBLISH: Scopes = &[("universe-places", "write")];
+        const UPDATE: Scopes = &[("universe-datastores.objects", "update")];
+        const UPLOAD: Scopes = &[("asset", "write")];
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let scoped = |name: &str, s: &str, operations: &[&str]| Key {
             name: name.into(),
@@ -1567,11 +1626,31 @@ mod tests {
         let places = scoped("Places", "universe-places", &["write"]);
         let unknown = Key { name: "Unknown".into(), ..key(&[1]) };
         let keys = vec![data.clone(), unknown.clone(), places.clone()];
-        let pick = |keys: &[Key], action| pick_key_for(keys, 1, action, now).map(|k| k.name.clone());
-        assert_eq!(pick(&keys, Action::Publish).as_deref(), Some("Places"), "the key whose scopes cover it");
-        assert_eq!(pick(&keys, Action::WriteData).as_deref(), Some("Data"));
-        assert_eq!(pick(&keys, Action::Assets).as_deref(), Some("Unknown"), "then one whose scopes are unknown");
-        assert_eq!(pick(&[data, places.clone()], Action::Assets).as_deref(), Some("Data"), "then any that reaches it");
+        let pick = |keys: &[Key], action, scopes: Scopes| {
+            pick_key_for(keys, 1, action, scopes, now).map(|k| k.name.clone())
+        };
+        assert_eq!(pick(&keys, Action::Publish, PUBLISH).as_deref(), Some("Places"), "the key whose scopes grant it");
+        assert_eq!(pick(&keys, Action::WriteData, UPDATE).as_deref(), Some("Data"));
+        assert_eq!(pick(&keys, Action::Assets, UPLOAD).as_deref(), Some("Unknown"), "then one whose scopes are unknown");
+        let reaching = [data.clone(), places.clone()];
+        assert_eq!(pick(&reaching, Action::Assets, UPLOAD).as_deref(), Some("Data"), "then any that reaches it");
+
+        // One rule gates products and passes, but each call takes the key for its own system.
+        let products = Key {
+            expires: Some(now + Duration::from_secs(90 * 86_400)),
+            ..scoped("Products", "developer-product", &["read", "write"])
+        };
+        let both = [products, scoped("Passes", "game-pass", &["read", "write"])];
+        assert_eq!(pick(&both, Action::Products, &[("developer-product", "write")]).as_deref(), Some("Products"));
+        assert_eq!(pick(&both, Action::Products, &[("game-pass", "write")]).as_deref(), Some("Passes"));
+
+        // An asset key reaches no experience yet uploads for every game; a key Roblox says reaches
+        // every experience also reaches games added after it was checked.
+        let assets = Key { name: "Assets".into(), scopes: vec![scope("asset", &["read", "write"], None)], ..key(&[]) };
+        assert_eq!(pick(&[data.clone(), assets.clone()], Action::Assets, UPLOAD).as_deref(), Some("Assets"));
+        assert_eq!(pick(&[assets], Action::Publish, PUBLISH), None, "it reaches no experience");
+        let everywhere = Key { all_universes: true, ..places.clone() };
+        assert!(pick_key_for(&[everywhere], 9, Action::Publish, PUBLISH, now).is_some());
 
         // A key works until its expiry, even within its last day.
         let expiring = |secs| Key { expires: Some(now + Duration::from_secs(secs)), ..unknown.clone() };
@@ -1586,8 +1665,8 @@ mod tests {
             ..places.clone()
         };
         let (soon, later) = (lasting("Soon", 86_400), lasting("Later", 90 * 86_400));
-        assert_eq!(pick(&[soon.clone(), later.clone()], Action::Publish).as_deref(), Some("Later"));
-        assert_eq!(pick(&[soon, later, places.clone()], Action::Publish).as_deref(), Some("Places"));
+        assert_eq!(pick(&[soon.clone(), later.clone()], Action::Publish, PUBLISH).as_deref(), Some("Later"));
+        assert_eq!(pick(&[soon, later, places.clone()], Action::Publish, PUBLISH).as_deref(), Some("Places"));
     }
 
     #[test]

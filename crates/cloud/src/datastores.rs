@@ -101,6 +101,8 @@ struct ListRevisions {
 
 #[derive(Serialize)]
 struct EntryWrite<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    etag: Option<&'a str>,
     value: &'a Value,
     users: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -161,7 +163,9 @@ impl Client {
     }
 
     /// Writes an entry, creating it if missing. Roblox has no partial update: `users` and
-    /// `attributes` are replaced too, so pass the ones to keep.
+    /// `attributes` are replaced too, so pass the ones to keep. With `etag` (from a read), Roblox
+    /// refuses the write if the entry changed since.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_entry(
         &self,
         key: &ApiKey,
@@ -170,9 +174,11 @@ impl Client {
         value: &Value,
         users: &[u64],
         attributes: Option<&Value>,
+        etag: Option<&str>,
     ) -> Result<Entry, Error> {
         let path = format!("{}/{}?allowMissing=true", store.entries_path(), enc(entry_id));
-        let body = EntryWrite { value, users: users.iter().map(|id| format!("users/{id}")).collect(), attributes };
+        let users = users.iter().map(|id| format!("users/{id}")).collect();
+        let body = EntryWrite { etag, value, users, attributes };
         self.send_json(key, Method::PATCH, &path, &body)
     }
 

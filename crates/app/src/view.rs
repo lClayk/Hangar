@@ -1067,7 +1067,7 @@ impl Hangar {
             .flat_map(|w| {
                 w.experiences
                     .iter()
-                    .filter(|e| key.universes.contains(&e.universe_id))
+                    .filter(|e| key.reaches(e.universe_id))
                     .map(move |e| format!("{} {}", w.name, e.env.label().to_lowercase()))
             })
             .collect();

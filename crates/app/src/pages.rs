@@ -386,7 +386,7 @@ fn reach_text(view: &Hangar, key: &Key) -> AnyElement {
     let mut parts: Vec<(String, bool)> = Vec::new();
     for index in order {
         let workspace = &view.account.workspaces[index];
-        for experience in workspace.experiences.iter().filter(|e| key.universes.contains(&e.universe_id)) {
+        for experience in workspace.experiences.iter().filter(|e| key.reaches(e.universe_id)) {
             if !parts.is_empty() {
                 parts.push((", ".into(), false));
             }
@@ -515,7 +515,7 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
 /// the rule denies the action anyway.
 fn rule_key(keys: &[Key], universe: u64, action: Action, rule: Rule, now: SystemTime, id: ElementId) -> Stateful<Div> {
     let used = coverage(keys, universe, action, now);
-    let reaching: Vec<&Key> = keys.iter().filter(|k| k.universes.contains(&universe)).collect();
+    let reaching: Vec<&Key> = keys.iter().filter(|k| k.reaches(universe)).collect();
     let others = reaching.len().saturating_sub(usize::from(used.key().is_some()));
     let label = match used {
         Coverage::Covered(key) | Coverage::Unknown(key) => match others {

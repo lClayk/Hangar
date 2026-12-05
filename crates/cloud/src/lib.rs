@@ -38,12 +38,12 @@ mod products;
 pub mod secrets;
 mod universes;
 
-pub use assets::{AssetType, Creator, NewAsset};
+pub use assets::{AssetType, Creator, NewAsset, Uploaded};
 pub use client::{Client, Error, Page, ROBLOX_API};
 pub use datastores::{Entry, Revision, Store};
 pub use github::{Fetched, Github, GithubError};
 pub use keys::{KeyInfo, KeyScope, Reach, UniverseDatastore};
-pub use luau::{LuauFailure, LuauRun};
+pub use luau::{LuauFailure, LuauRun, STILL_RUNNING};
 pub use names::{Experience, Owner, clean, key_owner};
 pub use places::{PlaceFormat, VersionType};
 pub use products::{Item, ItemKind, ItemUpdate};
