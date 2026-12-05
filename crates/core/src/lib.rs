@@ -1626,12 +1626,15 @@ mod tests {
         let places = scoped("Places", "universe-places", &["write"]);
         let unknown = Key { name: "Unknown".into(), ..key(&[1]) };
         let keys = vec![data.clone(), unknown.clone(), places.clone()];
-        let pick = |keys: &[Key], action, scopes: Scopes| {
-            pick_key_for(keys, 1, action, scopes, now).map(|k| k.name.clone())
-        };
+        let pick =
+            |keys: &[Key], action, scopes: Scopes| pick_key_for(keys, 1, action, scopes, now).map(|k| k.name.clone());
         assert_eq!(pick(&keys, Action::Publish, PUBLISH).as_deref(), Some("Places"), "the key whose scopes grant it");
         assert_eq!(pick(&keys, Action::WriteData, UPDATE).as_deref(), Some("Data"));
-        assert_eq!(pick(&keys, Action::Assets, UPLOAD).as_deref(), Some("Unknown"), "then one whose scopes are unknown");
+        assert_eq!(
+            pick(&keys, Action::Assets, UPLOAD).as_deref(),
+            Some("Unknown"),
+            "then one whose scopes are unknown"
+        );
         let reaching = [data.clone(), places.clone()];
         assert_eq!(pick(&reaching, Action::Assets, UPLOAD).as_deref(), Some("Data"), "then any that reaches it");
 

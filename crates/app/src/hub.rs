@@ -614,7 +614,8 @@ impl Hub {
         // Roblox expires a key nobody used for 60 days, whatever its expiry.
         expiring.extend(state.account.keys.iter().filter(|key| !key.expired(now)).filter_map(|key| {
             let days = now.duration_since(key.last_used?).ok()?.as_secs() / 86_400;
-            let text = format!("Hangar has not used key {} in {days} days; Roblox expires keys unused for 60", key.name);
+            let text =
+                format!("Hangar has not used key {} in {days} days; Roblox expires keys unused for 60", key.name);
             (days >= IDLE_WARNING).then(|| (format!("{} idle", key.id), text))
         }));
         Alerts { notify: state.settings.notify.clone(), waiting, finished, expiring }
