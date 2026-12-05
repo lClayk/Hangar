@@ -214,6 +214,9 @@ pub struct Hangar {
     pub studio_pending: HashMap<(WorkspaceId, String, u8), Studio>,
     /// Agents whose Studio changes are being reverted, until the host answers.
     pub reverting: HashSet<AgentId>,
+    /// Rojo's Accept, Abort or Connect on their way, by request id, as (game, place, lane), until
+    /// the host answers (see `rojo_view::buttons`).
+    pub rojo_busy: HashMap<u64, (WorkspaceId, String, u8)>,
     /// Skills Claude Code and Codex keep that the current game's list lacks (`skills::find`).
     pub found: Vec<hangar_core::skills::Found>,
     /// A Check for updates is on its way.
@@ -425,6 +428,7 @@ impl Hangar {
             sync_pending: HashMap::new(),
             studio_pending: HashMap::new(),
             reverting: HashSet::new(),
+            rojo_busy: HashMap::new(),
             found: Vec::new(),
             checking: false,
             gh: None,

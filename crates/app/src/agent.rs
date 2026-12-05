@@ -924,14 +924,12 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
 
     let nav =
         |id: &'static str, name: &'static str, (w, to): (usize, usize), hint: &'static str, keys: &'static str| {
-            tool_button(id, name)
-                .tip(tip_keys(hint, keys))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let id = this.account.workspaces.get(w).and_then(|g| g.agents.get(to)).map(|a| a.id);
-                    if let Some(id) = id {
-                        this.open_in(w, Page::Agent(id), cx);
-                    }
-                }))
+            tool_button(id, name).tip(tip_keys(hint, keys)).on_click(cx.listener(move |this, _, _, cx| {
+                let id = this.account.workspaces.get(w).and_then(|g| g.agents.get(to)).map(|a| a.id);
+                if let Some(id) = id {
+                    this.open_in(w, Page::Agent(id), cx);
+                }
+            }))
         };
     let id = agent.id;
     let open = view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Agent(id));
