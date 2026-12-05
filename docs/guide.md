@@ -35,7 +35,7 @@ To copy Output, select lines: drag or Shift+click for a range, Ctrl+click to add
 
 Agents may name their work with the `task` tool; nothing requires it. **End session** revokes its tools, closes its Studio and tells the agent you ended it. **Settle**, beside End session or Remove on an agent's page or in its menu, takes any agent out of the sidebar and Overview. Settled agents sit folded under **Settled N** at the end of the sidebar's agents, unfolded while one of them is open, and one comes back by itself when it asks for an approval. Their events stay in Activity.
 
-**Guidance.** Agents start knowing the game's places, experiences, keys and rules. Settings > Advanced holds the instructions they get on connect; edit any block, or Reset it.
+**Guidance.** Agents start knowing the game's places, experiences, keys and rules. Settings > Advanced holds the instructions they get on connect; edit any block, or Reset it. An agent outside every game's folder learns only that, and how to fix it, never your other games.
 
 ## Places and sync
 

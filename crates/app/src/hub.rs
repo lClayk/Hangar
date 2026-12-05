@@ -1439,7 +1439,7 @@ impl Handler for Hub {
         let (session, registered) = {
             let mut state = self.lock();
             let Some((index, copy)) = game_for(&state.account, &call.cwd) else {
-                return Err(ControlError::new(unlinked(&state.account, &call.cwd), 404));
+                return Err(ControlError::new(unlinked(&call.cwd), 404));
             };
             // Test first: it is the default when the game has it (`Workspace::default_env`).
             let (game, now) = (&state.account.workspaces[index], SystemTime::now());
@@ -2342,27 +2342,14 @@ fn worktree(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((tree.to_path_buf(), worktrees.parent()?.parent()?.to_path_buf()))
 }
 
-/// Why an agent in `cwd` belongs to no game, and the games it could start in instead.
-fn unlinked(account: &Account, cwd: &Path) -> String {
-    let games: Vec<String> = account
-        .workspaces
-        .iter()
-        .filter_map(|w| Some(format!("{} ({})", w.name, w.folder.as_deref()?.display())))
-        .collect();
-    let mut text = format!("No game in Hangar has its folder at {}.", cwd.display());
-    if !games.is_empty() {
-        text.push_str(&format!(
-            " Games and their folders: {}. Start in one of those folders, or ask",
-            games.join(", ")
-        ));
-    } else {
-        text.push_str(" Ask");
-    }
-    text.push_str(
-        " the user to set this game's folder on its Game page in Hangar, then try again. A folder with a Rojo \
-         project file becomes a game on its own.",
-    );
-    text
+/// Why an agent in `cwd` belongs to no game, and how that changes. It names no other game: an
+/// agent learns of a game only once it works in its folder.
+fn unlinked(cwd: &Path) -> String {
+    format!(
+        "No game in Hangar has its folder at {}. A folder with a Rojo project file becomes a game on its own. \
+         Otherwise ask the user to set the game's folder on its Game page in Hangar, then try again.",
+        cwd.display()
+    )
 }
 
 /// A lane's project folder: the place's folder at the same spot in the session's working copy
@@ -2653,7 +2640,8 @@ mod tests {
         assert_eq!(copy(&inside), normalize(&game), "a subfolder works on the game folder itself");
         assert_eq!(register(&hub, &folder(&hub, 1)).unwrap().workspace, "Obby Rush");
         let error = register(&hub, dir.path()).unwrap_err();
-        assert!(error.message.contains("Games and their folders: MyGame ("), "{}", error.message);
+        assert!(error.message.starts_with("No game in Hangar has its folder at"), "{}", error.message);
+        assert!(!error.message.contains("MyGame"), "other games stay private: {}", error.message);
 
         // A linked git worktree of the game's repo is the game wherever it lies, and works on its copy.
         let gitdir = game.join(".git").join("worktrees").join("fix");

@@ -99,14 +99,11 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
 }
 
 /// The guide for the session's host, then what it gave at registration: the game and the skills
-/// index; or why no host could be reached.
+/// index; or only why no host could be reached, since no tool works yet.
 fn instructions(session: &Session) -> String {
     let Some(registered) = session.registered() else {
         let error = session.error().unwrap_or_default();
-        let [app, studio, sync] = [Block::Hangar, Block::Studio, Block::Sync].map(Block::default_text);
-        return format!(
-            "Not connected to Hangar yet: {error} Tools connect once it is.\n\n{app}\n\n{studio}\n\n{sync}"
-        );
+        return format!("Not connected to Hangar yet: {error} Tools connect once it is.");
     };
     let say = |block: Block| registered.guidance.get(&block).map_or(block.default_text(), String::as_str);
     let mut text = match registered.host {
