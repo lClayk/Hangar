@@ -1230,11 +1230,7 @@ fn is_marker(name: &str) -> bool {
 
 /// Attributes without markers, strings as text.
 fn clean_attributes(attributes: &Attributes) -> BTreeMap<String, Variant> {
-    attributes
-        .iter()
-        .filter(|(key, _)| !is_marker(key))
-        .map(|(key, value)| (key.clone(), text(value)))
-        .collect()
+    attributes.iter().filter(|(key, _)| !is_marker(key)).map(|(key, value)| (key.clone(), text(value))).collect()
 }
 
 /// A string read back from a binary file as a BinaryString, as text.
