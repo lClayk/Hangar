@@ -13,13 +13,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use hangar_cloud::{ApiKey, Owner, Reach, key_owner, secrets};
+use hangar_cloud::{ApiKey, ItemKind, Owner, Reach, key_owner, secrets};
 use hangar_control::{
     Action, ActionReply, ActionRequest, ApprovalId, AssetType, ClientInfo, CloudCall, ControlError, EndSession,
-    GetSkill, Handler, HostKind, Lane, LaneCall, ListPlaces, ListSkills, LuauContext, LuauResult, Notifier, OpenPlace,
-    Output, PlaceInfo, Playtest, PlaytestStatus, ReadOutput, Register, Registered, Render, Rendered, RunLuau,
-    SessionId, SetTask, Side, Skill as SkillReply, SkillSummary, StudioCall, StudioReply, SyncCall, SyncReply,
-    TargetSync, TaskOutcome, VersionType,
+    GetSkill, Handler, HostKind, ItemFields, Lane, LaneCall, ListPlaces, ListSkills, LuauContext, LuauResult, Notifier,
+    OpenPlace, Output, PlaceInfo, Playtest, PlaytestStatus, ReadOutput, Register, Registered, Render, Rendered,
+    RunLuau, SessionId, SetTask, SettingsChange, Side, Skill as SkillReply, SkillSummary, StudioCall, StudioReply,
+    SyncCall, SyncLog, SyncReply, TargetSync, TaskOutcome, VersionType,
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
@@ -29,7 +29,7 @@ use hangar_core::{
 };
 use hangar_places::{Engine, Event as EngineEvent, StudioState, TargetId, install, lanes};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::telemetry::{Client, Usage, track};
 
@@ -1386,12 +1386,8 @@ impl Hub {
                 let key = pick_key_for(&state.account.keys, universe, call.action(), SystemTime::now())?;
                 let key = (key.id.clone(), key.user);
                 // The place in this environment's experience, checked again: it may have changed.
-                let place = match call {
-                    CloudCall::Publish { place, .. } | CloudCall::ExecuteLuau { place, .. } => {
-                        Some(w.place_in(place, env).map(|(p, id)| (id, source(w, p, cwd))))
-                    }
-                    _ => None,
-                };
+                let place =
+                    named_place(call).map(|place| w.place_in(place, env).map(|(p, id)| (id, source(w, p, cwd))));
                 Some((key, universe, place))
             })
         };
@@ -1439,7 +1435,7 @@ impl Handler for Hub {
         let (session, registered) = {
             let mut state = self.lock();
             let Some((index, copy)) = game_for(&state.account, &call.cwd) else {
-                return Err(ControlError::new(unlinked(&state.account, &call.cwd), 404));
+                return Err(ControlError::new(unlinked(&call.cwd), 404));
             };
             // Test first: it is the default when the game has it (`Workspace::default_env`).
             let (game, now) = (&state.account.workspaces[index], SystemTime::now());
@@ -1645,13 +1641,21 @@ impl Handler for Hub {
         let action = call.call.action();
         let copy = state.sessions[&session].copy.clone();
         // A file is the agent's, relative to its working directory, never Hangar's.
-        if let CloudCall::UploadAsset { file, .. } = &mut call.call
-            && file.is_relative()
-        {
-            *file = normalize(&state.sessions[&session].cwd.join(&*file));
+        let cwd = state.sessions[&session].cwd.clone();
+        let file = match &mut call.call {
+            CloudCall::UploadAsset { file, .. } => Some(file),
+            CloudCall::CreateProduct { fields }
+            | CloudCall::EditProduct { fields, .. }
+            | CloudCall::CreatePass { fields }
+            | CloudCall::EditPass { fields, .. } => fields.icon.as_mut(),
+            _ => None,
+        };
+        if let Some(file) = file.filter(|file| file.is_relative()) {
+            *file = normalize(&cwd.join(&*file));
         }
-        // A place the call cannot reach is refused before the user is asked.
-        if let CloudCall::Publish { place, .. } | CloudCall::ExecuteLuau { place, .. } = &call.call {
+        // A call that cannot work, or a place it cannot reach, is refused before the user is asked.
+        unfit(&call.call).map_or(Ok(()), |problem| Err(ControlError::bad(problem)))?;
+        if let Some(place) = named_place(&call.call) {
             state.account.workspaces[w].place_in(place, env).map_err(ControlError::bad)?;
         }
         let keys = state.account.keys.clone();
@@ -1780,21 +1784,42 @@ impl Handler for Hub {
     }
 
     fn open_place(&self, session: SessionId, call: OpenPlace) -> Result<String, ControlError> {
-        let (workspace, published) = {
+        let found = {
             let state = self.lock();
             let s = Self::session(&state, session)?;
             let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
             let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
-            let found = w.places.iter().find(|p| p.name == call.place);
-            let found =
-                found.ok_or_else(|| ControlError::bad(format!("No place named {}. See places.", call.place)))?;
-            (w.id, w.published(found).is_some())
+            to_open(w, &call).map_err(ControlError::bad)?
         };
-        self.place_studio(workspace, &call.place).map_err(ControlError::bad)?;
-        (self.changed)();
-        let id = TargetId::place(&place_key(workspace, &call.place));
-        let syncing = sync_status(self.engine.status(&id)).state != hangar_core::SyncState::Off;
-        Ok(Self::opening(&call.place, syncing && published))
+        let (place_id, universe, version) = match found {
+            ToOpen::Own { name, published } => {
+                let workspace = self.lock().sessions[&session].workspace;
+                self.place_studio(workspace, &name).map_err(ControlError::bad)?;
+                (self.changed)();
+                let id = TargetId::place(&place_key(workspace, &name));
+                let syncing = sync_status(self.engine.status(&id)).state != hangar_core::SyncState::Off;
+                return Ok(Self::opening(&name, syncing && published));
+            }
+            ToOpen::Published { place_id, universe, version } => (place_id, universe, version),
+            // A place none of the game's experiences holds: Roblox says whose it is.
+            ToOpen::Elsewhere { place_id, version } => match self.cloud.place_universe(place_id) {
+                Ok(universe) => (place_id, universe, version),
+                Err(hangar_cloud::Error::NotFound) => {
+                    return Err(ControlError::bad(format!("No published place has ID {place_id}.")));
+                }
+                Err(error) => {
+                    return Err(ControlError::new(format!("Roblox did not say whose place it is: {error}"), 502));
+                }
+            },
+        };
+        crate::platform::open_link(&studio_link(place_id, universe, version))
+            .map_err(|error| ControlError::bad(format!("Could not open Studio: {error}")))?;
+        Ok(match version {
+            Some(version) => {
+                format!("Opening version {version} of place {place_id} in Studio, as a copy; nothing syncs it.")
+            }
+            None => format!("Opening place {place_id} in Studio, as it is on Roblox; nothing syncs it."),
+        })
     }
 
     fn lane(&self, session: SessionId, call: LaneCall) -> Result<Option<Lane>, ControlError> {
@@ -1888,6 +1913,22 @@ impl Handler for Hub {
         let status = self.engine.open_studio(&lane.target, hidden).map_err(ControlError::bad)?;
         self.record(session, EventKind::Lane { place: lane.place.clone(), lane: lane.number, open: true });
         Ok(Some(Lane { place: lane.place, lane: lane.number, folder: lane.folder, studio: studio(status.studio) }))
+    }
+
+    fn log(&self, session: SessionId, call: SyncLog) -> Result<Vec<String>, ControlError> {
+        let target = match call.place {
+            Some(place) => {
+                let workspace = Self::session(&self.lock(), session)?.workspace;
+                let id = TargetId::place(&place_key(workspace, &place));
+                self.engine.status(&id).map(|_| id).ok_or_else(|| {
+                    ControlError::bad(format!("{place} has not synced since Hangar started, or is no place here."))
+                })?
+            }
+            None => self.lane_target(session)?,
+        };
+        let lines = self.engine.logs(&target);
+        let keep = call.limit.unwrap_or(200) as usize;
+        Ok(lines.into_iter().rev().take(keep).rev().map(|line| line.text).collect())
     }
 
     fn sync(&self, session: SessionId, call: SyncCall) -> Result<SyncReply, ControlError> {
@@ -2342,27 +2383,71 @@ fn worktree(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((tree.to_path_buf(), worktrees.parent()?.parent()?.to_path_buf()))
 }
 
-/// Why an agent in `cwd` belongs to no game, and the games it could start in instead.
-fn unlinked(account: &Account, cwd: &Path) -> String {
-    let games: Vec<String> = account
-        .workspaces
-        .iter()
-        .filter_map(|w| Some(format!("{} ({})", w.name, w.folder.as_deref()?.display())))
-        .collect();
-    let mut text = format!("No game in Hangar has its folder at {}.", cwd.display());
-    if !games.is_empty() {
-        text.push_str(&format!(
-            " Games and their folders: {}. Start in one of those folders, or ask",
-            games.join(", ")
-        ));
-    } else {
-        text.push_str(" Ask");
+/// Why an agent in `cwd` belongs to no game, and how that changes. It names no other game: an
+/// agent learns of a game only once it works in its folder.
+fn unlinked(cwd: &Path) -> String {
+    format!(
+        "No game in Hangar has its folder at {}. A folder with a Rojo project file becomes a game on its own. \
+         Otherwise ask the user to set the game's folder on its Game page in Hangar, then try again.",
+        cwd.display()
+    )
+}
+
+/// What `places open` opens.
+#[derive(Debug, PartialEq)]
+enum ToOpen {
+    /// One of the game's places, as the window's Open in Studio does; `published` when its Studio
+    /// opens a published place.
+    Own { name: String, published: bool },
+    /// A published place of a known experience, or a saved version of it.
+    Published { place_id: u64, universe: u64, version: Option<u64> },
+    /// A place of an experience the game does not have, so Roblox must name it.
+    Elsewhere { place_id: u64, version: Option<u64> },
+}
+
+/// Resolves `places open` in `game`: a place by name, or any place by ID, with or without a version.
+/// A game's own place by ID opens as by name, unless a version is asked for.
+fn to_open(game: &Workspace, call: &OpenPlace) -> Result<ToOpen, String> {
+    match (&call.place, call.place_id) {
+        (Some(name), _) => {
+            let place = game.places.iter().find(|p| &p.name == name);
+            let place = place.ok_or_else(|| format!("No place named {name}. See places."))?;
+            match (call.version, game.published(place)) {
+                (None, published) => Ok(ToOpen::Own { name: name.clone(), published: published.is_some() }),
+                (Some(version), Some((place_id, universe))) => {
+                    Ok(ToOpen::Published { place_id, universe, version: Some(version) })
+                }
+                (Some(_), None) => Err(format!("{name} has no published place, so it has no versions.")),
+            }
+        }
+        (None, Some(place_id)) => {
+            let own = game.places.iter().find(|p| game.published(p).is_some_and(|(id, _)| id == place_id));
+            if let (Some(own), None) = (own, call.version) {
+                return Ok(ToOpen::Own { name: own.name.clone(), published: true });
+            }
+            // The game's experiences know their places' universes.
+            let universe = Env::ALL.into_iter().find_map(|env| {
+                let holds = game.places.iter().any(|p| p.ids.get(env) == Some(place_id));
+                holds.then(|| game.experience(env).map(|e| e.universe_id)).flatten()
+            });
+            Ok(match universe {
+                Some(universe) => ToOpen::Published { place_id, universe, version: call.version },
+                None => ToOpen::Elsewhere { place_id, version: call.version },
+            })
+        }
+        (None, None) => Err("Pass place or place_id.".into()),
     }
-    text.push_str(
-        " the user to set this game's folder on its Game page in Hangar, then try again. A folder with a Rojo \
-         project file becomes a game on its own.",
-    );
-    text
+}
+
+/// The link that opens a published place, or a saved version of it, in Studio, as the Creator Hub's
+/// Edit in Studio does.
+fn studio_link(place_id: u64, universe: u64, version: Option<u64>) -> String {
+    match version {
+        None => format!("roblox-studio:1+launchmode:edit+task:EditPlace+placeId:{place_id}+universeId:{universe}"),
+        Some(version) => format!(
+            "roblox-studio:1+launchmode:edit+task:EditPlaceRevision+placeId:{place_id}+universeId:{universe}+placeVersion:{version}"
+        ),
+    }
 }
 
 /// A lane's project folder: the place's folder at the same spot in the session's working copy
@@ -2378,18 +2463,111 @@ fn source(game: &Workspace, place: &hangar_core::Place, cwd: &Path) -> PathBuf {
     inside.unwrap_or_else(|| place.folder.clone())
 }
 
+/// The game's place a call names: the one it publishes, runs Luau in, or reads or changes the
+/// settings of.
+fn named_place(call: &CloudCall) -> Option<&str> {
+    match call {
+        CloudCall::Publish { place, .. } | CloudCall::ExecuteLuau { place, .. } => Some(place),
+        CloudCall::ReadSettings { place } | CloudCall::EditSettings { place, .. } => place.as_deref(),
+        _ => None,
+    }
+}
+
+/// Why a call cannot work as it is, before anyone is asked about it.
+fn unfit(call: &CloudCall) -> Option<String> {
+    let empty = |fields: &ItemFields| *fields == ItemFields::default();
+    match call {
+        CloudCall::ReadDatastore { entry: None, revision, revisions, .. } if revision.is_some() || *revisions => {
+            Some("revision and revisions need datastore and entry.".into())
+        }
+        CloudCall::CreateProduct { fields } | CloudCall::CreatePass { fields } if fields.name.is_none() => {
+            Some("Creating one needs name.".into())
+        }
+        CloudCall::EditProduct { fields, .. } | CloudCall::EditPass { fields, .. } if empty(fields) => {
+            Some("Pass a field to change: name, description, price, for_sale, managed_pricing or icon.".into())
+        }
+        CloudCall::EditSettings { settings, .. } if *settings == SettingsChange::default() => {
+            Some("Pass a setting to change.".into())
+        }
+        CloudCall::EditSettings { settings, .. }
+            if settings.private_servers == Some(false) && settings.private_server_price.is_some() =>
+        {
+            Some("private_servers false turns them off; leave out private_server_price.".into())
+        }
+        CloudCall::EditSettings { settings, .. }
+            if settings.private_servers == Some(true) && settings.private_server_price.is_none() =>
+        {
+            Some("private_servers true needs private_server_price.".into())
+        }
+        CloudCall::PublishMessage { topic, message } if topic.len() > 80 || message.len() > 1024 => {
+            Some("A topic takes at most 80 characters and a message 1 kB.".into())
+        }
+        _ => None,
+    }
+}
+
+/// The settings `settings` changes, as Open Cloud names them: the experience's, then the place's.
+/// A null clears a field (a private server price, a social link).
+fn settings_patch(settings: &SettingsChange) -> (Map<String, Value>, Map<String, Value>) {
+    let mut experience = Map::new();
+    if let Some(on) = settings.voice_chat {
+        experience.insert("voiceChatEnabled".into(), json!(on));
+    }
+    match (settings.private_servers, settings.private_server_price) {
+        (Some(false), _) => _ = experience.insert("privateServerPriceRobux".into(), Value::Null),
+        (_, Some(price)) => _ = experience.insert("privateServerPriceRobux".into(), json!(price)),
+        _ => {}
+    }
+    for (device, on) in &settings.devices {
+        experience.insert(device.field().into(), json!(on));
+    }
+    for (link, value) in &settings.social_links {
+        experience.insert(link.field().into(), json!(value));
+    }
+    let mut place = Map::new();
+    let fields = [
+        ("displayName", settings.name.as_ref().map(|name| json!(name))),
+        ("description", settings.description.as_ref().map(|text| json!(text))),
+        ("serverSize", settings.server_size.map(|size| json!(size))),
+    ];
+    place.extend(fields.into_iter().filter_map(|(field, value)| Some((field.to_string(), value?))));
+    (experience, place)
+}
+
+/// A product's or pass's changes, as an approval lists them.
+fn item_changes(fields: &ItemFields) -> String {
+    let mut changes = Vec::new();
+    changes.extend(fields.name.as_ref().map(|name| format!("name {name}")));
+    changes.extend(fields.description.as_ref().map(|_| "description".to_string()));
+    changes.extend(fields.price.map(|price| format!("price {price}")));
+    changes.extend(fields.for_sale.map(|on| if on { "for sale" } else { "off sale" }.to_string()));
+    changes.extend(fields.managed_pricing.map(|on| format!("managed pricing {}", if on { "on" } else { "off" })));
+    changes.extend(fields.icon.as_ref().map(|_| "icon".to_string()));
+    changes.join(", ")
+}
+
 /// What an approval shows, from the call's own parameters.
 fn describe(call: &CloudCall) -> String {
     let entry = |store: &str, scope: &Option<String>, entry: &str| match scope.as_deref() {
         Some(scope) if scope != "global" => format!("{store}/{scope}/{entry}"),
         _ => format!("{store}/{entry}"),
     };
+    let on = |on: bool| if on { "on" } else { "off" };
     match call {
         CloudCall::ReadDatastore { datastore: None, .. } => "the list of data stores".into(),
         CloudCall::ReadDatastore { datastore: Some(store), entry: None, .. } => format!("{store} (list entries)"),
+        CloudCall::ReadDatastore { datastore: Some(store), entry: Some(key), scope, revisions: true, .. } => {
+            format!("{} (revisions)", entry(store, scope, key))
+        }
+        CloudCall::ReadDatastore {
+            datastore: Some(store), entry: Some(key), scope, revision: Some(revision), ..
+        } => {
+            format!("{} at revision {revision}", entry(store, scope, key))
+        }
         CloudCall::ReadDatastore { datastore: Some(store), entry: Some(key), scope, .. } => entry(store, scope, key),
         CloudCall::WriteDatastore { datastore, entry: key, scope, .. } => entry(datastore, scope, key),
-        CloudCall::Publish { place, version: VersionType::Saved } => format!("{place} (saved, not published)"),
+        CloudCall::DeleteEntry { datastore, entry: key, scope } => format!("{} (delete)", entry(datastore, scope, key)),
+        CloudCall::Publish { place, version_type: VersionType::Saved } => format!("{place} (saved, not published)"),
         CloudCall::Publish { place, .. } => place.clone(),
         CloudCall::ExecuteLuau { place, code, .. } => {
             let first = code.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().trim();
@@ -2401,14 +2579,41 @@ fn describe(call: &CloudCall) -> String {
             let file = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
             format!("{name} ({}, {file})", format!("{asset_type:?}").to_lowercase())
         }
-        CloudCall::EditProduct { product, name, description, price, for_sale } => {
+        CloudCall::ListProducts { .. } => "the list of products".into(),
+        CloudCall::GetProduct { product } => format!("product {product}"),
+        CloudCall::CreateProduct { fields } => format!("new product: {}", item_changes(fields)),
+        CloudCall::EditProduct { product, fields } => format!("product {product}: {}", item_changes(fields)),
+        CloudCall::ListPasses { .. } => "the list of passes".into(),
+        CloudCall::GetPass { pass } => format!("pass {pass}"),
+        CloudCall::CreatePass { fields } => format!("new pass: {}", item_changes(fields)),
+        CloudCall::EditPass { pass, fields } => format!("pass {pass}: {}", item_changes(fields)),
+        CloudCall::ReadSettings { place: None } => "the experience's settings".into(),
+        CloudCall::ReadSettings { place: Some(place) } => format!("the settings of {place}"),
+        CloudCall::EditSettings { place, settings } => {
             let mut changes = Vec::new();
-            changes.extend(name.as_ref().map(|name| format!("name {name}")));
-            changes.extend(description.as_ref().map(|_| "description".to_string()));
-            changes.extend(price.map(|price| format!("price {price}")));
-            changes.extend(for_sale.map(|on| if on { "for sale" } else { "off sale" }.to_string()));
-            format!("product {product}: {}", changes.join(", "))
+            changes.extend(settings.name.as_ref().map(|name| format!("name {name}")));
+            changes.extend(settings.description.as_ref().map(|_| "description".to_string()));
+            changes.extend(settings.server_size.map(|size| format!("server size {size}")));
+            changes.extend(settings.voice_chat.map(|voice| format!("voice chat {}", on(voice))));
+            match (settings.private_servers, settings.private_server_price) {
+                (Some(false), _) => changes.push("private servers off".into()),
+                (_, Some(price)) => changes.push(format!("private servers at {price} Robux")),
+                _ => {}
+            }
+            changes.extend(
+                settings
+                    .devices
+                    .iter()
+                    .map(|(device, enabled)| format!("{} {}", format!("{device:?}").to_lowercase(), on(*enabled))),
+            );
+            changes.extend(settings.social_links.iter().map(|(link, value)| {
+                let link = format!("{link:?}").to_lowercase();
+                if value.is_some() { format!("{link} link") } else { format!("{link} link removed") }
+            }));
+            let whose = place.as_ref().map(|place| format!(" of {place}")).unwrap_or_default();
+            format!("settings{whose}: {}", changes.join(", "))
         }
+        CloudCall::PublishMessage { topic, .. } => format!("topic {topic}"),
     }
 }
 
@@ -2445,8 +2650,36 @@ fn detail(call: &CloudCall) -> Option<String> {
             }
             Some(text)
         }
-        CloudCall::EditProduct { description: Some(description), .. } => Some(description.clone()),
-        CloudCall::ReadDatastore { .. } | CloudCall::Publish { .. } | CloudCall::EditProduct { .. } => None,
+        CloudCall::CreateProduct { fields }
+        | CloudCall::EditProduct { fields, .. }
+        | CloudCall::CreatePass { fields }
+        | CloudCall::EditPass { fields, .. } => {
+            let parts =
+                [fields.description.clone(), fields.icon.as_ref().map(|icon| format!("Icon: {}", icon.display()))];
+            let text: Vec<String> = parts.into_iter().flatten().collect();
+            (!text.is_empty()).then(|| text.join("\n\n"))
+        }
+        CloudCall::EditSettings { settings, .. } => {
+            let links = settings.social_links.iter().filter_map(|(link, value)| {
+                Some(format!(
+                    "{}: {} {}",
+                    format!("{link:?}").to_lowercase(),
+                    value.as_ref()?.title,
+                    value.as_ref()?.uri
+                ))
+            });
+            let text: Vec<String> = settings.description.clone().into_iter().chain(links).collect();
+            (!text.is_empty()).then(|| text.join("\n\n"))
+        }
+        CloudCall::PublishMessage { message, .. } => Some(message.clone()),
+        CloudCall::ReadDatastore { .. }
+        | CloudCall::DeleteEntry { .. }
+        | CloudCall::Publish { .. }
+        | CloudCall::ListProducts { .. }
+        | CloudCall::GetProduct { .. }
+        | CloudCall::ListPasses { .. }
+        | CloudCall::GetPass { .. }
+        | CloudCall::ReadSettings { .. } => None,
     }
 }
 
@@ -2458,7 +2691,10 @@ pub fn verb(action: hangar_core::Action) -> &'static str {
         hangar_core::Action::Publish => "publish",
         hangar_core::Action::ExecuteLuau => "run Luau in",
         hangar_core::Action::Assets => "upload asset",
-        hangar_core::Action::Products => "edit product",
+        hangar_core::Action::ReadConfig => "read",
+        hangar_core::Action::Products => "edit",
+        hangar_core::Action::Settings => "change",
+        hangar_core::Action::Message => "send a message on",
     }
 }
 
@@ -2496,14 +2732,32 @@ fn execute(
                 cloud.list_data_stores(&secret, universe, prefix.as_deref(), page_token.as_deref()).map_err(fail)?;
             Ok(json!({"data_stores": page.items, "next_page_token": page.next_page_token}))
         }
-        CloudCall::ReadDatastore { datastore: Some(name), entry: None, scope, prefix, page_token } => {
+        CloudCall::ReadDatastore { datastore: Some(name), entry: None, scope, prefix, page_token, .. } => {
             let page = cloud
                 .list_entries(&secret, &store(name, scope), prefix.as_deref(), page_token.as_deref())
                 .map_err(fail)?;
             Ok(json!({"entries": page.items, "next_page_token": page.next_page_token}))
         }
+        CloudCall::ReadDatastore {
+            datastore: Some(name), entry: Some(id), scope, revisions: true, page_token, ..
+        } => {
+            let page = cloud.list_revisions(&secret, &store(name, scope), id, page_token.as_deref()).map_err(fail)?;
+            let revisions: Vec<Value> = page
+                .items
+                .into_iter()
+                .map(|r| json!({"revision": r.revision_id, "created": r.revision_create_time, "state": r.state}))
+                .collect();
+            Ok(json!({"revisions": revisions, "next_page_token": page.next_page_token}))
+        }
+        CloudCall::ReadDatastore {
+            datastore: Some(name), entry: Some(id), scope, revision: Some(revision), ..
+        } => cloud.get_revision(&secret, &store(name, scope), id, revision).map(entry).map_err(fail),
         CloudCall::ReadDatastore { datastore: Some(name), entry: Some(id), scope, .. } => {
             cloud.get_entry(&secret, &store(name, scope), id).map(entry).map_err(fail)
+        }
+        CloudCall::DeleteEntry { datastore, entry: id, scope } => {
+            cloud.delete_entry(&secret, &store(datastore, scope), id).map_err(fail)?;
+            Ok(json!({"deleted": id}))
         }
         CloudCall::WriteDatastore { datastore, entry: id, value, scope, users, attributes } => {
             let store = store(datastore, scope);
@@ -2527,10 +2781,10 @@ fn execute(
             let attributes = attributes.clone().or_else(|| kept.and_then(|entry| entry.attributes));
             cloud.set_entry(&secret, &store, id, value, &users, attributes.as_ref()).map(entry).map_err(fail)
         }
-        CloudCall::Publish { place: name, version } => {
+        CloudCall::Publish { place: name, version_type } => {
             let (place_id, folder) = place_named(name)?;
             let file = hangar_places::place_file(&folder)?;
-            let version = match version {
+            let version = match version_type {
                 VersionType::Saved => hangar_cloud::VersionType::Saved,
                 VersionType::Published => hangar_cloud::VersionType::Published,
             };
@@ -2569,17 +2823,104 @@ fn execute(
             let id = cloud.upload_asset(&secret, &asset, &file_name, content_type, &data).map_err(fail)?;
             Ok(json!({"asset_id": id}))
         }
-        CloudCall::EditProduct { product, name, description, price, for_sale } => {
-            let update = hangar_cloud::ProductUpdate {
-                name: name.clone(),
-                description: description.clone(),
-                price_in_robux: *price,
-                is_for_sale: *for_sale,
+        CloudCall::ListProducts { page_token } | CloudCall::ListPasses { page_token } => {
+            let (kind, name) = match call {
+                CloudCall::ListProducts { .. } => (ItemKind::Product, "products"),
+                _ => (ItemKind::Pass, "passes"),
             };
-            cloud.update_product(&secret, universe, *product, &update).map_err(fail)?;
-            Ok(json!({"updated": product}))
+            let page = cloud.list_items(&secret, universe, kind, page_token.as_deref()).map_err(fail)?;
+            let items: Vec<Value> = page.items.iter().map(item_json).collect();
+            Ok(json!({name: items, "next_page_token": page.next_page_token}))
+        }
+        CloudCall::GetProduct { product: id } => {
+            cloud.get_item(&secret, universe, ItemKind::Product, *id).map(|item| item_json(&item)).map_err(fail)
+        }
+        CloudCall::GetPass { pass: id } => {
+            cloud.get_item(&secret, universe, ItemKind::Pass, *id).map(|item| item_json(&item)).map_err(fail)
+        }
+        CloudCall::CreateProduct { fields } | CloudCall::CreatePass { fields } => {
+            let kind = if matches!(call, CloudCall::CreateProduct { .. }) { ItemKind::Product } else { ItemKind::Pass };
+            let icon = icon(fields)?;
+            let created = cloud.create_item(&secret, universe, kind, &item_update(fields, &icon)).map_err(fail)?;
+            Ok(item_json(&created))
+        }
+        CloudCall::EditProduct { product: id, fields } | CloudCall::EditPass { pass: id, fields } => {
+            let kind = if matches!(call, CloudCall::EditProduct { .. }) { ItemKind::Product } else { ItemKind::Pass };
+            let icon = icon(fields)?;
+            cloud.update_item(&secret, universe, kind, *id, &item_update(fields, &icon)).map_err(fail)?;
+            Ok(json!({"updated": id}))
+        }
+        CloudCall::ReadSettings { .. } => {
+            let experience = cloud.get_universe(&secret, universe).map_err(fail)?;
+            let place_id = match &place {
+                Some((id, _)) => *id,
+                None => root_place(&experience)?,
+            };
+            let place = cloud.get_place(&secret, universe, place_id).map_err(fail)?;
+            Ok(json!({"experience": experience, "place": place}))
+        }
+        CloudCall::EditSettings { settings, .. } => {
+            let (experience, place_changes) = settings_patch(settings);
+            let mut result = Map::new();
+            if !experience.is_empty() {
+                let updated = cloud.update_universe(&secret, universe, &experience).map_err(fail)?;
+                result.insert("experience".into(), updated);
+            }
+            if !place_changes.is_empty() {
+                let place_id = match &place {
+                    Some((id, _)) => *id,
+                    None => root_place(&cloud.get_universe(&secret, universe).map_err(fail)?)?,
+                };
+                let updated = cloud.update_place(&secret, universe, place_id, &place_changes).map_err(fail)?;
+                result.insert("place".into(), updated);
+            }
+            Ok(Value::Object(result))
+        }
+        CloudCall::PublishMessage { topic, message } => {
+            cloud.publish_message(&secret, universe, topic, message).map_err(fail)?;
+            Ok(json!({"published": topic}))
         }
     }
+}
+
+/// A product or pass as agents read it.
+fn item_json(item: &hangar_cloud::Item) -> Value {
+    json!({"id": item.id, "name": item.name, "description": item.description, "price": item.price_in_robux,
+        "for_sale": item.is_for_sale, "managed_pricing": item.managed_pricing, "icon": item.icon_asset_id})
+}
+
+/// An icon file, read: (file name, content type, bytes).
+type Icon = (String, &'static str, Vec<u8>);
+
+/// The icon file a product or pass call names, read.
+fn icon(fields: &ItemFields) -> Result<Option<Icon>, String> {
+    let Some(file) = &fields.icon else { return Ok(None) };
+    let extension = file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let content_type = match extension.as_str() {
+        "png" | "jpg" | "jpeg" | "bmp" => content_type(&extension).unwrap_or_default(),
+        _ => return Err("An icon is a .png, .jpg or .bmp file.".into()),
+    };
+    let data = std::fs::read(file).map_err(|error| format!("Could not read {}: {error}", file.display()))?;
+    let name = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(Some((name, content_type, data)))
+}
+
+/// The cloud crate's form of a product's or pass's fields, with its icon read by `icon`.
+fn item_update<'a>(fields: &ItemFields, icon: &'a Option<Icon>) -> hangar_cloud::ItemUpdate<'a> {
+    hangar_cloud::ItemUpdate {
+        name: fields.name.clone(),
+        description: fields.description.clone(),
+        price_in_robux: fields.price,
+        is_for_sale: fields.for_sale,
+        managed_pricing: fields.managed_pricing,
+        icon: icon.as_ref().map(|(name, content_type, data)| (name.as_str(), *content_type, data.as_slice())),
+    }
+}
+
+/// The root place's ID from an experience's settings (`rootPlace`, `universes/1/places/2`).
+fn root_place(experience: &Value) -> Result<u64, String> {
+    let path = experience["rootPlace"].as_str().unwrap_or_default();
+    path.rsplit('/').next().and_then(|id| id.parse().ok()).ok_or_else(|| "Roblox named no root place".into())
 }
 
 /// Who owns an uploaded asset: the group asked for, else the key's own user.
@@ -2653,7 +2994,8 @@ mod tests {
         assert_eq!(copy(&inside), normalize(&game), "a subfolder works on the game folder itself");
         assert_eq!(register(&hub, &folder(&hub, 1)).unwrap().workspace, "Obby Rush");
         let error = register(&hub, dir.path()).unwrap_err();
-        assert!(error.message.contains("Games and their folders: MyGame ("), "{}", error.message);
+        assert!(error.message.starts_with("No game in Hangar has its folder at"), "{}", error.message);
+        assert!(!error.message.contains("MyGame"), "other games stay private: {}", error.message);
 
         // A linked git worktree of the game's repo is the game wherever it lies, and works on its copy.
         let gitdir = game.join(".git").join("worktrees").join("fix");
@@ -2866,6 +3208,55 @@ mod tests {
         let agent = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == session.0).unwrap();
         let EventKind::Approval(approval) = &agent.events.last().unwrap().kind else { panic!() };
         assert_eq!(approval.detail.as_deref(), Some(game.join("art").join("icon.png").to_str().unwrap()));
+    }
+
+    #[test]
+    fn places_open_takes_names_any_place_id_and_versions() {
+        let (_dir, hub) = hub();
+        let state = hub.lock();
+        let game = &state.account.workspaces[0];
+        let lobby = game.places[0].name.clone();
+        let (id, universe) = game.published(&game.places[0]).unwrap();
+        let open = |place: Option<&str>, place_id: Option<u64>, version: Option<u64>| {
+            to_open(game, &OpenPlace { place: place.map(Into::into), place_id, version })
+        };
+        let own = Ok(ToOpen::Own { name: lobby.clone(), published: true });
+        assert_eq!(open(Some(&lobby), None, None), own);
+        assert_eq!(open(None, Some(id), None), own, "the game's own place by ID opens as by name");
+        let version = Ok(ToOpen::Published { place_id: id, universe, version: Some(3) });
+        assert_eq!(open(Some(&lobby), None, Some(3)), version);
+        assert_eq!(open(None, Some(id), Some(3)), version);
+        assert_eq!(open(None, Some(999), None), Ok(ToOpen::Elsewhere { place_id: 999, version: None }));
+        assert!(open(Some("Nope"), None, None).unwrap_err().contains("No place named Nope"));
+        assert_eq!(
+            studio_link(id, universe, Some(3)),
+            format!(
+                "roblox-studio:1+launchmode:edit+task:EditPlaceRevision+placeId:{id}+universeId:{universe}+placeVersion:3"
+            )
+        );
+    }
+
+    #[test]
+    fn settings_become_open_cloud_fields_and_unfit_calls_are_refused() {
+        let call = |params: Value| {
+            serde_json::from_value::<ActionRequest>(json!({"action": "edit_settings", "params": params})).unwrap().call
+        };
+        let CloudCall::EditSettings { settings, .. } = call(json!({"name": "MyGame", "server_size": 20,
+            "private_servers": false, "devices": {"vr": false}, "social_links": {"discord": null}}))
+        else {
+            panic!()
+        };
+        let (experience, place) = settings_patch(&settings);
+        assert_eq!(
+            Value::Object(experience),
+            json!({"privateServerPriceRobux": null, "vrEnabled": false, "discordSocialLink": null}),
+            "null clears a field"
+        );
+        assert_eq!(Value::Object(place), json!({"displayName": "MyGame", "serverSize": 20}));
+        assert!(unfit(&call(json!({}))).is_some(), "nothing to change");
+        assert!(unfit(&call(json!({"private_servers": true}))).is_some(), "on needs a price");
+        let create = serde_json::from_value::<ActionRequest>(json!({"action": "create_pass", "params": {"price": 5}}));
+        assert_eq!(unfit(&create.unwrap().call).as_deref(), Some("Creating one needs name."));
     }
 
     #[test]

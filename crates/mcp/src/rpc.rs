@@ -99,14 +99,11 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
 }
 
 /// The guide for the session's host, then what it gave at registration: the game and the skills
-/// index; or why no host could be reached.
+/// index; or only why no host could be reached, since no tool works yet.
 fn instructions(session: &Session) -> String {
     let Some(registered) = session.registered() else {
         let error = session.error().unwrap_or_default();
-        let [app, studio, sync] = [Block::Hangar, Block::Studio, Block::Sync].map(Block::default_text);
-        return format!(
-            "Not connected to Hangar yet: {error} Tools connect once it is.\n\n{app}\n\n{studio}\n\n{sync}"
-        );
+        return format!("Not connected to Hangar yet: {error} Tools connect once it is.");
     };
     let say = |block: Block| registered.guidance.get(&block).map_or(block.default_text(), String::as_str);
     let mut text = match registered.host {
@@ -178,7 +175,7 @@ fn sides(sides: &[Side], test_first: &str) -> String {
             true => {
                 _ = write!(text, "\nOn {env}: {}.", rules(&side.rules));
                 if !side.missing.is_empty() {
-                    let names: Vec<String> = side.missing.iter().map(|action| tool_name(*action)).collect();
+                    let names = calls(side.missing.iter());
                     let fail = if names.len() == 1 { "it fails" } else { "they fail" };
                     _ = write!(
                         text,
@@ -201,8 +198,8 @@ fn sides(sides: &[Side], test_first: &str) -> String {
     text
 }
 
-/// One experience's rules, grouped: "read_datastore is allowed; publish and execute_luau ask the
-/// user", or "everything asks the user".
+/// One experience's rules, grouped by the cloud actions each gates: "read_datastore is allowed;
+/// publish and execute_luau ask the user", or "everything asks the user".
 fn rules(rules: &[(Action, Rule)]) -> String {
     let groups = [
         (Rule::Allow, "is allowed", "are allowed"),
@@ -211,11 +208,11 @@ fn rules(rules: &[(Action, Rule)]) -> String {
     ];
     let mut parts = Vec::new();
     for (rule, one, many) in groups {
-        let names: Vec<String> =
-            rules.iter().filter(|(_, r)| *r == rule).map(|(action, _)| tool_name(*action)).collect();
+        let actions: Vec<&Action> = rules.iter().filter(|(_, r)| *r == rule).map(|(action, _)| action).collect();
+        let names = calls(actions.iter().copied());
         match names.len() {
             0 => {}
-            n if n == rules.len() => return format!("everything {one}"),
+            _ if actions.len() == rules.len() => return format!("everything {one}"),
             1 => parts.push(format!("{} {one}", names[0])),
             _ => parts.push(format!("{} {many}", and_list(&names))),
         }
@@ -223,9 +220,9 @@ fn rules(rules: &[(Action, Rule)]) -> String {
     parts.join("; ")
 }
 
-/// An action as the cloud tool names it: read_datastore, publish.
-fn tool_name(action: Action) -> String {
-    serde_json::to_value(action).ok().and_then(|name| name.as_str().map(str::to_string)).unwrap_or_default()
+/// The cloud tool's actions that `actions` gate: read_datastore, publish.
+fn calls<'a>(actions: impl Iterator<Item = &'a Action>) -> Vec<String> {
+    actions.flat_map(|action| action.calls()).map(|name| name.to_string()).collect()
 }
 
 /// "a and b", "a, b and c".

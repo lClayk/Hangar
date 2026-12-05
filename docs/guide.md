@@ -35,7 +35,9 @@ To copy Output, select lines: drag or Shift+click for a range, Ctrl+click to add
 
 Agents may name their work with the `task` tool; nothing requires it. **End session** revokes its tools, closes its Studio and tells the agent you ended it. **Settle**, beside End session or Remove on an agent's page or in its menu, takes any agent out of the sidebar and Overview. Settled agents sit folded under **Settled N** at the end of the sidebar's agents, unfolded while one of them is open, and one comes back by itself when it asks for an approval. Their events stay in Activity.
 
-**Guidance.** Agents start knowing the game's places, experiences, keys and rules. Settings > Advanced holds the instructions they get on connect; edit any block, or Reset it.
+**Guidance.** Agents start knowing the game's places, experiences, keys and rules. Settings > Advanced holds the instructions they get on connect; edit any block, or Reset it. An agent outside every game's folder learns only that, and how to fix it, never your other games.
+
+**Beyond Studio.** Agents can also open any published place, or a saved version of one, in a Studio you see (`places open`, synced by nothing), read a sync's whole log, Rojo's or Argon's output included (`sync log`), look up Roblox's engine reference (`docs`, fetched from Roblox's docs and kept a week in the data folder), and read the skills built into your Studio's Assistant beside the game's (`skill`).
 
 ## Places and sync
 
@@ -73,13 +75,27 @@ Playtests in a hidden Studio never grab your cursor. Keep your cursor in Setting
 
 Paste an Open Cloud key and Hangar reads its expiry, scopes and the experiences it reaches, and names its owner (@user or group) and those experiences. Secrets are stored in Windows Credential Manager or the macOS Keychain. Agents never see them. When a key reaches experiences that aren't a game yet, Keys offers to add them.
 
-Each game sets a rule per action (read or write DataStores, publish, run Luau, upload assets, edit products), separately for live and test:
+Each game sets a rule per action, separately for live and test:
+
+| Action | Covers |
+| --- | --- |
+| Read DataStores | Stores, entries, an entry's revisions |
+| Write DataStores | Writing and deleting entries |
+| Publish places | Building a place from its folder and publishing it |
+| Execute Luau | Luau in the place on Roblox's servers |
+| Upload assets | New assets from files |
+| Read products and settings | Developer products, game passes, the experience's and its places' settings |
+| Edit products and passes | Creating and changing them, prices and icons included |
+| Edit experience settings | Name, description, devices, voice chat, private servers, social links, server size |
+| Message live servers | MessagingService messages |
+
+Each rule is one of:
 
 - **Allow**: the agent goes ahead.
 - **Ask**: an approval waits in your Inbox. Allow once or for the session.
 - **Deny**: refused.
 
-A new game allows everything on test. On live it allows reading DataStores and running Luau, and asks for the rest. Agents act on the test experience unless they name live.
+A new game allows everything on test. On live it allows reading DataStores, products and settings and running Luau, and asks for the rest. Rules saved before an action existed start it at these defaults. Agents act on the test experience unless they name live.
 
 When several keys reach an experience, Hangar picks, per action, a key with that action's scope there, preferring the one that expires last. Rules shows that key under each rule, "+N" for other keys (hover to compare them), and "No key" in orange when nothing can do an action you allow. Agents are told the same gaps.
 
@@ -107,7 +123,7 @@ Hangar MCP gives agents Studio itself:
 | `playtest` | Solo or 2 to 8 clients; run code and get its result and Output. |
 | `studio_output` | New Output lines since the last read. |
 | `render` | An image of a part, model, GUI or the camera. |
-| `check` | Type check with luau-lsp. |
+| `check` | Type check with luau-lsp. Listed only when luau-lsp runs in the agent's folder: installed on PATH, or named in the project's `rokit.toml`. |
 
 A change to a synced instance is written to its file. Every tool waits until Studio has the agent's latest edits.
 

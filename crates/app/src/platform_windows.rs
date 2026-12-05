@@ -165,6 +165,20 @@ pub fn animations() -> bool {
     })
 }
 
+/// Hands a link (`roblox-studio:...`) to the program registered for it, shown.
+pub fn open_link(link: &str) -> std::io::Result<()> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::HSTRING;
+    // SAFETY: the strings outlive the call, and no owner window is needed.
+    let result = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(link), None, None, SW_SHOWNORMAL) };
+    // Anything above 32 is success.
+    match result.0 as usize > 32 {
+        true => Ok(()),
+        false => Err(std::io::Error::other(format!("Windows could not open the link (code {})", result.0 as usize))),
+    }
+}
+
 /// An error dialog, for when the host cannot start.
 pub fn show_error(text: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};

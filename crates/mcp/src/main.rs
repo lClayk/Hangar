@@ -5,10 +5,15 @@
 //! (Studio tools). Studio connects through Hangar's bridge plugin, which `HangarMCP plugin install`
 //! puts in Studio's Plugins folder. No key ever reaches this process.
 
+// The cloud tool's params schema is one large json! literal.
+#![recursion_limit = "256"]
+
 mod check;
+mod docs;
 mod rpc;
 mod session;
 mod studio;
+mod studio_skills;
 mod tools;
 
 use std::process::ExitCode;

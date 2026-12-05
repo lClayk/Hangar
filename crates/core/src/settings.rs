@@ -172,7 +172,7 @@ choice!(
 pub struct NewPlaces {
     pub sync: SyncTool,
     pub two_way: bool,
-    /// A new live place starts Protected: files never reach its Studio until it is turned off.
+    /// A new live place starts Protected, so files never reach its Studio. Off by default.
     pub protected: bool,
 }
 

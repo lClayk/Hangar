@@ -7,17 +7,19 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use hangar_control::{
-    ActionReply, ActionRequest, Call, DivergenceKind, GetSkill, HostKind, LaneCall, ListPlaces, ListSkills,
+    Action, ActionReply, ActionRequest, DivergenceKind, GetSkill, HostKind, LaneCall, ListPlaces, ListSkills,
     LuauContext, OpenPlace, OpenStudio, PlaceInfo, Playtest, PlaytestStatus, Render, RunLuau, SetTask, Studio,
-    StudioTool, SyncCall, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
+    StudioTool, SyncCall, SyncLog, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::check;
+use crate::docs;
 use crate::session::Session;
 use crate::studio;
+use crate::studio_skills::studio_skills;
 
 /// A tool's arguments, as the agent sent them.
 pub type Args = Map<String, Value>;
@@ -61,10 +63,11 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "task",
                 "description": "Optional: names your work in Hangar. title names or renames the current task, or \
-                    starts the next once one is finished. outcome finishes it.",
+                    starts the next once one is finished; goal says what done looks like, and the user sees it \
+                    under the title. outcome finishes it.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "title": {"type": "string", "description": "A few words"},
-                    "goal": {"type": "string", "description": "What done looks like"},
+                    "goal": {"type": "string", "description": "What done looks like, in a sentence"},
                     "outcome": {"type": "string", "enum": ["done", "failed"]},
                     "summary": {"type": "string", "description": "With outcome: what you did, or why it failed"}}},
             }),
@@ -74,11 +77,15 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "places",
                 "description": "The game's places: live and test place IDs, project folder, sync mode and state, \
-                    lanes in use. open opens a place in a Studio the user sees, as Open in Studio in Hangar does; \
-                    for your own work, use lane open.",
+                    lanes in use. open opens a place in a Studio the user sees: one of the game's by name, as Open \
+                    in Studio in Hangar does, or any published place by place_id, and with version a saved version \
+                    of either, which nothing syncs. For your own work, use lane open.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["list", "open"], "description": "Omit to list"},
-                    "place": {"type": "string", "description": "For open"}}},
+                    "place": {"type": "string", "description": "For open: one of the game's places"},
+                    "place_id": {"type": "integer", "minimum": 1, "description": "For open: any published place"},
+                    "version": {"type": "integer", "minimum": 1,
+                        "description": "For open: a saved version, as numbered in the place's version history"}}},
             }),
         ),
         (
@@ -262,9 +269,10 @@ fn all() -> Vec<(Offered, Value)> {
                     off, divergences, journal) and the Studios import can read. resolve: settle divergences by key \
                     (none for all), keep files or studio. build: a .rbxl of the project at path. import: a project in \
                     path (an empty folder) from a Studio listed by status. rojo: for a lane that syncs with Rojo, \
-                    where Studio edits reach files only with a pull.",
+                    where Studio edits reach files only with a pull. log: the whole log of your lane's sync, or a \
+                    place's, with a Rojo, Argon or custom server's own output, to see why it failed.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["status", "resolve", "build", "import", "rojo"]},
+                    "action": {"type": "string", "enum": ["status", "resolve", "build", "import", "rojo", "log"]},
                     "rojo": {"type": "string", "enum":
                         ["connect", "disconnect", "accept", "abort", "pull", "restore"],
                         "description": "For rojo. accept or abort answers Rojo's first sync. pull writes what Studio \
@@ -274,7 +282,9 @@ fn all() -> Vec<(Offered, Value)> {
                     "backup": {"type": "string", "description": "For restore: an id from status; the newest if \
                         omitted"},
                     "path": {"type": "string", "description": "Relative to your working directory"},
-                    "place": {"type": "string", "description": "For build in Hangar; omit for your lane's"},
+                    "place": {"type": "string", "description": "For build and log in Hangar; omit for your lane's"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000,
+                        "description": "For log: the newest lines; default 200"},
                     "keys": {"type": "array", "items": {"type": "string"}},
                     "keep": {"type": "string", "enum": ["files", "studio"]},
                     "studio": {"type": "integer", "description": "For import: a bridge id from status"},
@@ -286,10 +296,25 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "check",
                 "description": "Type check the project with luau-lsp, its sourcemap and Roblox's API types. Returns \
-                    file:line:column kind: message.",
+                    file:line:column kind: message. Listed only while luau-lsp runs in the project folder.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "files": {"type": "array", "items": {"type": "string"},
                         "description": "Relative to the project folder; omit for all"}}},
+            }),
+        ),
+        (
+            Offered::All,
+            json!({
+                "name": "docs",
+                "description": "Roblox's engine reference, as Roblox publishes it: a class, datatype, enum, library \
+                    or global (Part, Vector3, Enum.Material, math), one member (Part.Anchored, \
+                    BasePart:ApplyImpulse, Vector3.Lerp, Enum.Material.Neon, print), or a section of a page. Names \
+                    match in any case; an inherited member is read from the class that has it. Long pages are cut, \
+                    with their sections listed.",
+                "inputSchema": {"type": "object", "required": ["name"], "additionalProperties": false, "properties": {
+                    "name": {"type": "string"},
+                    "section": {"type": "string", "description": "A page's section: Description, Properties, \
+                        Methods, Events, Code Samples, Items..."}}},
             }),
         ),
         (
@@ -297,21 +322,21 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "cloud",
                 "description": "An Open Cloud action on one of the game's experiences. The game's rules allow, \
-                    deny, or ask the user, so this may wait. params by action: \
-                    read_datastore {datastore?, entry?, scope?, prefix?, page_token?} (no datastore lists the stores, \
-                    no entry lists a store's entries); write_datastore {datastore, entry, value, scope?, users?, \
-                    attributes?} (users and attributes keep their current values unless given); publish {place, \
-                    version?: saved|published, built from your working copy}; execute_luau {place, code, version?, \
-                    timeout_secs?}; upload_asset {file, name, type: image|decal|audio|model|mesh|animation|video, \
-                    description?, group? (else the key's own user)}; edit_product {product, name?, description?, price?, for_sale?}.",
-                "inputSchema": {"type": "object", "required": ["action", "params"],
+                    deny, or ask the user, so this may wait. Each param says which actions take it. \
+                    read_datastore: no datastore lists the stores, no entry lists a store's entries, else one entry \
+                    (at revision, or its revisions). write_datastore keeps an entry's users and attributes unless \
+                    given; delete_entry deletes one. publish builds the place from your working copy. \
+                    list_, get_, create_ and edit_ product or pass manage developer products and game passes. \
+                    read_settings and edit_settings: the experience's settings, and a place's (name, description, \
+                    server_size; the root place's name and description are the experience's). publish_message \
+                    reaches the live servers' MessagingService.",
+                "inputSchema": {"type": "object", "required": ["action"],
                     "additionalProperties": false,
                     "properties": {
-                        "action": {"type": "string", "enum":
-                            ["read_datastore", "write_datastore", "publish", "execute_luau", "upload_asset", "edit_product"]},
+                        "action": {"type": "string", "enum": cloud_actions()},
                         "env": {"type": "string", "enum": ["live", "test"], "description": "Omit for the game's test \
                             experience, or its only one"},
-                        "params": {"type": "object"}}},
+                        "params": cloud_params()}},
             }),
         ),
         (
@@ -324,10 +349,11 @@ fn all() -> Vec<(Offered, Value)> {
             }),
         ),
         (
-            Offered::App,
+            Offered::All,
             json!({
                 "name": "skill",
-                "description": "Read a skill by name. Without name: the game's skills.",
+                "description": "Read a skill by name. Without name: the game's skills, then the skills built into \
+                    the user's Roblox Studio Assistant (rbx-...).",
                 "inputSchema": {"type": "object", "additionalProperties": false,
                     "properties": {"name": {"type": "string"}}},
             }),
@@ -335,11 +361,71 @@ fn all() -> Vec<(Offered, Value)> {
     ]
 }
 
+/// Every action the cloud tool takes, in the order its rules list them.
+fn cloud_actions() -> Vec<&'static str> {
+    Action::ALL.iter().flat_map(|action| action.calls().iter().copied()).collect()
+}
+
+/// The cloud tool's params: one flat object, each field naming the actions that take it, since
+/// MCP clients differ in how much JSON Schema they read.
+fn cloud_params() -> Value {
+    let string = |description: &str| json!({"type": "string", "description": description});
+    let integer = |description: &str| json!({"type": "integer", "minimum": 0, "description": description});
+    let boolean = |description: &str| json!({"type": "boolean", "description": description});
+    let link =
+        json!({"type": ["object", "null"], "properties": {"title": {"type": "string"}, "uri": {"type": "string"}}});
+    json!({"type": "object", "additionalProperties": false, "description": "The action's fields", "properties": {
+        "datastore": string("read_datastore, write_datastore, delete_entry"),
+        "entry": string("read_datastore, write_datastore, delete_entry: the entry's key"),
+        "scope": string("Datastore actions; default global, - lists every scope's entries"),
+        "prefix": string("read_datastore lists: names starting with this"),
+        "page_token": string("Lists: the next page, from the previous reply"),
+        "revision": string("read_datastore: the entry as it was then, a revision from revisions"),
+        "revisions": boolean("read_datastore: list the entry's revisions, newest first"),
+        "value": {"description": "write_datastore: the entry's new value, any JSON"},
+        "users": {"type": "array", "items": {"type": ["integer", "string"]},
+            "description": "write_datastore: user IDs, as numbers or users/123"},
+        "attributes": {"type": "object", "description": "write_datastore"},
+        "place": string("publish, execute_luau: one of the game's places. read_settings, edit_settings: the place \
+            whose name, description and server_size; default the root place"),
+        "version_type": {"type": "string", "enum": ["published", "saved"],
+            "description": "publish: saved keeps the new version unpublished; default published"},
+        "code": string("execute_luau"),
+        "version": integer("execute_luau: a place version; default the latest"),
+        "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 300, "description": "execute_luau; default 300"},
+        "file": string("upload_asset: relative to your working directory; the format comes from its extension"),
+        "type": {"type": "string", "enum": ["image", "decal", "audio", "model", "mesh", "animation", "video"],
+            "description": "upload_asset"},
+        "group": integer("upload_asset: the owning group; default the key's own user"),
+        "product": integer("get_product, edit_product: its ID"),
+        "pass": integer("get_pass, edit_pass: its ID"),
+        "name": string("upload_asset, create_ and edit_ product or pass, edit_settings (the place's name)"),
+        "description": string("upload_asset, create_ and edit_ product or pass, edit_settings (the place's)"),
+        "price": integer("create_ and edit_ product or pass: in Robux"),
+        "for_sale": boolean("create_ and edit_ product or pass"),
+        "managed_pricing": boolean("create_ and edit_ product or pass: Roblox's price optimization sets the price"),
+        "icon": string("create_ and edit_ product or pass: a .png, .jpg or .bmp, relative to your working directory"),
+        "server_size": {"type": "integer", "minimum": 1, "description": "edit_settings: the place's players per server"},
+        "voice_chat": boolean("edit_settings"),
+        "private_server_price": integer("edit_settings: private servers on, at this price in Robux"),
+        "private_servers": boolean("edit_settings: false turns private servers off"),
+        "devices": {"type": "object", "description": "edit_settings: devices players may join from, on or off",
+            "additionalProperties": false, "properties": {
+                "desktop": {"type": "boolean"}, "mobile": {"type": "boolean"}, "tablet": {"type": "boolean"},
+                "console": {"type": "boolean"}, "vr": {"type": "boolean"}}},
+        "social_links": {"type": "object", "description": "edit_settings: {title, uri} sets a link, null removes it",
+            "additionalProperties": false, "properties": {
+                "facebook": link, "twitter": link, "youtube": link, "twitch": link, "discord": link,
+                "roblox_group": link, "guilded": link}},
+        "topic": string("publish_message: at most 80 characters"),
+        "message": string("publish_message: at most 1 kB")}})
+}
+
 /// The sync actions a host serves: without a project there is nothing to resolve or build.
 fn sync_actions(host: HostKind) -> &'static [&'static str] {
     match host {
         HostKind::Studio => &["status", "import"],
-        HostKind::App => &["status", "resolve", "build", "import", "rojo"],
+        HostKind::App => &["status", "resolve", "build", "import", "rojo", "log"],
         _ => &["status", "resolve", "build", "import"],
     }
 }
@@ -356,7 +442,7 @@ pub fn specs(host: HostKind, check: bool) -> Vec<Value> {
                 if host != HostKind::App
                     && let Some(properties) = spec["inputSchema"]["properties"].as_object_mut()
                 {
-                    properties.retain(|name, _| !["rojo", "preview", "backup"].contains(&name.as_str()));
+                    properties.retain(|name, _| !["rojo", "preview", "backup", "limit"].contains(&name.as_str()));
                 }
                 if host == HostKind::Studio {
                     spec["description"] = json!(
@@ -380,7 +466,8 @@ enum PlacesAction {
 #[derive(Deserialize)]
 struct PlacesArgs {
     action: Option<PlacesAction>,
-    place: Option<String>,
+    #[serde(flatten)]
+    open: OpenPlace,
 }
 
 #[derive(Deserialize)]
@@ -421,6 +508,13 @@ struct PlaytestRun {
 }
 
 #[derive(Deserialize)]
+struct DocsArgs {
+    name: String,
+    #[serde(default)]
+    section: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct CheckArgs {
     #[serde(default)]
     files: Vec<PathBuf>,
@@ -453,8 +547,11 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
     match name {
         "task" => session.call(&parse::<SetTask>(args)?),
         "places" => match parse::<PlacesArgs>(args)? {
-            PlacesArgs { action: Some(PlacesAction::Open), place: Some(place) } => session.call(&OpenPlace { place }),
-            PlacesArgs { action: Some(PlacesAction::Open), place: None } => Err("open needs place".into()),
+            PlacesArgs { action: Some(PlacesAction::Open), open } => match (&open.place, open.place_id) {
+                (Some(_), Some(_)) => Err("open takes place or place_id, not both".into()),
+                (None, None) => Err("open needs place or place_id".into()),
+                _ => session.call(&open),
+            },
             _ => Ok(places(cwd, &session.call(&ListPlaces)?, true)),
         },
         "lane" => Ok(match session.call(&parse::<LaneCall>(args)?)? {
@@ -526,13 +623,22 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             if !sync_actions(host).contains(&action) {
                 return Err(format!("sync {action} needs a synced project; this session has none."));
             }
+            if action == "log" {
+                let lines = session.call(&parse::<SyncLog>(args)?)?;
+                return Ok(if lines.is_empty() { "The log is empty.".into() } else { lines.join("\n") });
+            }
             match session.call(&parse::<SyncCall>(args)?)? {
                 SyncReply::Status { targets, studios } => Ok(sync_status(session.cwd(), &targets, &studios)),
                 reply => serde_json::to_string(&reply).map_err(|error| error.to_string()),
             }
         }
         "check" => check(session, parse::<CheckArgs>(args)?.files),
-        "cloud" => match session.call(&parse::<ActionRequest>(args)?)? {
+        "docs" => {
+            let DocsArgs { name, section } = parse(args)?;
+            let data = hangar_core::data_dir().ok_or("No data folder found; set HANGAR_DATA_DIR")?;
+            docs::lookup(&data, &name, section.as_deref())
+        }
+        "cloud" => match session.call(&parse::<ActionRequest>(&with_params(args))?)? {
             // Wait right away, so most approvals settle within this one call.
             ActionReply::Pending { approval } => settled(session.call(&WaitApproval { approval })?),
             reply => settled(reply),
@@ -540,7 +646,19 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         "wait" => settled(session.call(&parse::<WaitApproval>(args)?)?),
         "skill" => match args.contains_key("name") {
             true => {
-                let skill = session.call(&parse::<GetSkill>(args)?)?;
+                let call = parse::<GetSkill>(args)?;
+                let game = match host {
+                    HostKind::App => session.call(&call),
+                    _ => Err(format!("No skill named {}.", call.name)),
+                };
+                let skill = match game {
+                    Ok(skill) => skill,
+                    // Studio's own skills come after the game's.
+                    Err(error) => {
+                        let found = studio_skills().into_iter().find(|s| s.name.eq_ignore_ascii_case(&call.name));
+                        return found.map(|skill| skill.body).ok_or(error);
+                    }
+                };
                 // A skill from GitHub says so first; updating it is the user's call, in Hangar.
                 let note = match skill.update {
                     Some(true) => " (a newer version is there; the user can update it in Hangar)",
@@ -551,7 +669,18 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                     None => skill.body,
                 })
             }
-            false => reply(session, &ListSkills),
+            false => {
+                let mut listed = match host {
+                    HostKind::App => session.call(&ListSkills)?.into_iter().map(|s| json!(s)).collect(),
+                    _ => Vec::new(),
+                };
+                listed.extend(
+                    studio_skills()
+                        .into_iter()
+                        .map(|s| json!({"name": s.name, "summary": s.summary, "from": "Roblox Studio"})),
+                );
+                Ok(Value::Array(listed).to_string())
+            }
         },
         _ => Err(format!("Unknown tool {name}")),
     }
@@ -668,9 +797,11 @@ fn sync_status(cwd: &Path, targets: &[TargetSync], studios: &[OpenStudio]) -> St
                 lines.push(format!("    {} {kind} {}{file}", d.key, d.instance));
             }
         }
-        // The newest log line explains a target that is not caught up.
+        // The newest log line explains a target that is not caught up; a tool server's whole output
+        // is a sync log away.
         if let Some(last) = t.log.last().filter(|_| t.state != SyncState::Connected || !t.errors.is_empty()) {
-            lines.push(format!("  Last log: {}", last.chars().take(200).collect::<String>()));
+            let more = if matches!(t.mode, SyncMode::Hangar | SyncMode::None) { "" } else { " (sync log has it all)" };
+            lines.push(format!("  Last log: {}{more}", last.chars().take(200).collect::<String>()));
         }
         if let Some(journal) = t.journal.as_ref().filter(|_| hangar && t.writeback) {
             lines.push(format!("  Journal (files two-way sync overwrote): {}", shown(journal)));
@@ -687,6 +818,13 @@ fn sync_status(cwd: &Path, targets: &[TargetSync], studios: &[OpenStudio]) -> St
         true => "Nothing syncs and no Studio is connected.".into(),
         false => lines.join("\n"),
     }
+}
+
+/// `args` with empty `params` when it has none, for the cloud actions that need none.
+fn with_params(args: &Args) -> Args {
+    let mut args = args.clone();
+    args.entry("params").or_insert_with(|| json!({}));
+    args
 }
 
 /// `args` with `action` "get" when it has none.
@@ -750,12 +888,6 @@ fn is_lane(target: &str) -> bool {
 
 fn parse<T: DeserializeOwned>(args: &Args) -> Result<T, String> {
     serde_json::from_value(Value::Object(args.clone())).map_err(|error| format!("Invalid arguments: {error}"))
-}
-
-/// The call's reply as compact JSON.
-fn reply<C: Call>(session: &Session, call: &C) -> Result<String, String> {
-    let reply = session.call(call)?;
-    serde_json::to_string(&reply).map_err(|error| error.to_string())
 }
 
 /// A gated action's result; a refusal is a tool error, and still waiting says to call wait.

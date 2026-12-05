@@ -224,9 +224,9 @@ Source changes. Writeback stays Edit-only.
 
 ### Protected places
 
-`Place::protected`, on by default, takes effect when the place opens its live place (its published
-place is the live experience's): Hangar never sends that Studio files (no `sync`, resolve keeping
-files refused), and its barrier passes at once. Studio's edits still come back as file changes,
+`Place::protected`, off by default (Settings > Places can turn it on for new places), takes effect
+when the place opens its live place (its published place is the live experience's): Hangar never
+sends that Studio files (no `sync`, resolve keeping files refused), and its barrier passes at once. Studio's edits still come back as file changes,
 since they only change files and the journal keeps what they overwrite. Lanes open local place
 files, so they are never protected. Agents cannot sync places or change place settings.
 
