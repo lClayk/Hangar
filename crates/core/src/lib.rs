@@ -1505,6 +1505,7 @@ mod tests {
                 session: None,
                 cwd: None,
                 output: vec![],
+                connected: false,
             }],
         }
     }
