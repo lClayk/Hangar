@@ -563,9 +563,10 @@ with no `windows` crate in its tree.
   stdout without `-o`; `--watch` rewrites it whenever it changes.
 - `init [folder]`: a project file with server, client and shared folders, a script in each, and a
   `.gitignore`.
-- `import [folder] [--port N] [--name NAME]`: a project from the place open in Studio, through the
-  port's owner when one runs (the app imports into any empty folder, in a game or not), else hosting
-  the bridge until a Studio connects.
+- `import [folder] [--port N] [--name NAME] [--studio PLACE]`: a project from the place open in
+  Studio, through the port's owner when one runs (the app imports into any empty folder, in a game
+  or not), else hosting the bridge until a Studio connects. With several Studios connected,
+  `--studio` names one by its place name or bridge id; without it the import is refused.
 - `plugin install`: writes `HangarBridge.rbxm` into Studio's Plugins folder (`HANGAR_PLUGINS_DIR`
   overrides it). Studio loads it on its next start.
 

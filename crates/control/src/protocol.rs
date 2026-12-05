@@ -1004,12 +1004,44 @@ pub struct Skill {
 pub struct EndSession;
 
 /// hangar-sync import: makes a Rojo project in `folder`, absolute and empty or new, from the place
-/// open in the one connected Studio (several are refused). Needs no session, like `register`, since the folder
-/// need not be in any game. Answers `SyncReply::Imported`; a host without it answers 404.
+/// open in the Studio `studio` names, else the one connected (see `pick`). Needs no session, like
+/// `register`, since the folder need not be in any game. Answers `SyncReply::Imported`; a host
+/// without it answers 404.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ImportFolder {
     pub folder: PathBuf,
     pub name: String,
+    /// A connected Studio's bridge id or place name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio: Option<String>,
+}
+
+impl ImportFolder {
+    /// The bridge of the Studio to import from: the one `studio` names, else the only one
+    /// connected. Never a guess between several, since which connected last says nothing.
+    pub fn pick(&self, studios: &[OpenStudio]) -> Result<u64, String> {
+        let Some(named) = self.studio.as_deref().map(str::trim) else {
+            return match studios {
+                [] => Err("No Studio is connected. Connect one first.".into()),
+                [only] => Ok(only.bridge),
+                several => Err(format!(
+                    "{} Studios are connected, so which place to import is unclear. Name one with --studio (its \
+                     place name or bridge id), or use Import place in Hangar, which asks.",
+                    several.len()
+                )),
+            };
+        };
+        let found: Vec<&OpenStudio> =
+            studios.iter().filter(|s| s.name == named || s.bridge.to_string() == named).collect();
+        match found.as_slice() {
+            [only] => Ok(only.bridge),
+            [] => {
+                let open: Vec<String> = studios.iter().map(|s| format!("{} (bridge {})", s.name, s.bridge)).collect();
+                Err(format!("No connected Studio has the place or bridge id {named}. Open: {}.", open.join(", ")))
+            }
+            several => Err(format!("{} Studios have the place {named}; name one by its bridge id.", several.len())),
+        }
+    }
 }
 
 impl Call for Register {
@@ -1235,5 +1267,23 @@ mod tests {
         let line = OutputLine { seq: 1, level: Level::Output, text: "hi".into() };
         assert_eq!(serde_json::to_value(line).unwrap()["level"], "output");
         assert_eq!(serde_json::to_value(Studio::Hidden).unwrap(), "hidden");
+    }
+
+    #[test]
+    fn import_takes_the_named_studio_and_never_guesses() {
+        let studio =
+            |bridge, name: &str| OpenStudio { bridge, place_id: 0, universe_id: 0, name: name.into(), syncs: None };
+        let studios = [studio(3, "Lobby"), studio(4, "Shop"), studio(5, "Shop")];
+        let import = |named: Option<&str>| ImportFolder {
+            folder: "C:/MyGame/Lobby".into(),
+            name: "Lobby".into(),
+            studio: named.map(Into::into),
+        };
+        assert_eq!(import(None).pick(&studios[..1]), Ok(3));
+        assert!(import(None).pick(&studios).unwrap_err().contains("--studio"));
+        assert_eq!(import(Some("Lobby")).pick(&studios), Ok(3));
+        assert_eq!(import(Some("5")).pick(&studios), Ok(5));
+        assert!(import(Some("Shop")).pick(&studios).unwrap_err().contains("bridge id"));
+        assert!(import(Some("Arena")).pick(&studios).unwrap_err().contains("Lobby (bridge 3)"));
     }
 }

@@ -1765,18 +1765,7 @@ impl Handler for Hub {
         if !call.folder.is_absolute() {
             return Err(ControlError::bad("folder must be an absolute path."));
         }
-        // Never a guess between Studios: with several, which one connected last says nothing.
-        let studio = match self.engine.studios().as_slice() {
-            [] => return Err(ControlError::bad("No Studio is connected. Connect one first.")),
-            [only] => only.bridge,
-            several => {
-                return Err(ControlError::bad(format!(
-                    "{} Studios are connected, so which place to import is unclear. Close the others, or use \
-                     Import place in Hangar, which asks.",
-                    several.len()
-                )));
-            }
-        };
+        let studio = call.pick(&self.engine.studios()).map_err(ControlError::bad)?;
         let imported = self.engine.import(studio, &call.folder, &call.name).map_err(ControlError::bad)?;
         Ok(SyncReply::Imported {
             imported: call.folder,

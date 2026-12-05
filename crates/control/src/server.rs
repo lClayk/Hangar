@@ -268,7 +268,8 @@ mod tests {
         let client = Client::new(path.clone());
         assert_eq!(client.call(None, &register()).unwrap().workspace, "MyGame");
         // `import` needs no session; a host without it says so, and hangar-sync falls back.
-        match client.call(None, &ImportFolder { folder: "C:/MyGame/Lobby".into(), name: "Lobby".into() }) {
+        let import = ImportFolder { folder: "C:/MyGame/Lobby".into(), name: "Lobby".into(), studio: None };
+        match client.call(None, &import) {
             Err(ClientError::Refused(error)) => assert_eq!(error.status, 404),
             other => panic!("{other:?}"),
         }
