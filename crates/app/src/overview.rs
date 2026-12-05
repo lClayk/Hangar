@@ -77,6 +77,7 @@ pub fn line_of(agent: &Agent, event: &Event) -> Line {
     let client = if agent.client.is_empty() { "An agent" } else { agent.client.as_str() };
     match &event.kind {
         EventKind::Started => line("bot", p.muted, &[(client, true), (" started", false)]),
+        EventKind::Reconnected => line("bot", p.muted, &[(client, true), (" reconnected", false)]),
         EventKind::ReadData { store, env } => {
             let env = env.label().to_lowercase();
             line("database", p.muted, &[("Read DataStore ", false), (store, true), (" on ", false), (&env, true)])
@@ -236,7 +237,7 @@ impl Kind {
             EventKind::Cloud { .. } | EventKind::ReadData { .. } => Some(Kind::Cloud),
             EventKind::Playtest { .. } => Some(Kind::Playtests),
             EventKind::StudioTool { .. } | EventKind::RanLuau { .. } | EventKind::Lane { .. } => Some(Kind::Studio),
-            EventKind::Started | EventKind::Ended | EventKind::Finished { .. } => None,
+            EventKind::Started | EventKind::Reconnected | EventKind::Ended | EventKind::Finished { .. } => None,
         }
     }
 }

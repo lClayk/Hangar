@@ -33,7 +33,7 @@ Start with Windows (Open at login on macOS) is only on if you leave it on in set
 
 To copy Output, select lines: drag or Shift+click for a range, Ctrl+click to add or remove one. The copy button and Ctrl+C copy the selected lines the Warn or Err filter shows, or every shown line when none is selected.
 
-Agents may name their work with the `task` tool; nothing requires it. **End session** revokes its tools, closes its Studio and tells the agent you ended it. **Settle**, beside End session or Remove on an agent's page or in its menu, takes any agent out of the sidebar and Overview. Settled agents sit folded under **Settled N** at the end of the sidebar's agents, unfolded while one of them is open, and one comes back by itself when it asks for an approval. Their events stay in Activity.
+An agent shows up once it names its work with the `task` tool, or asks you to approve something; a session that only connects never lists. **End session** revokes its tools, closes its Studio and tells the agent you ended it. **Settle**, beside End session or Remove on an agent's page or in its menu, takes any agent out of the sidebar and Overview. An agent that disconnects settles by itself. Settled agents sit folded under **Settled N** at the end of the sidebar's agents, unfolded while one of them is open. One comes back when you unsettle it, when it asks for an approval or names a new task, or when it reconnects after Hangar restarts. Their events stay in Activity.
 
 **Guidance.** Agents start knowing the game's places, experiences, keys and rules. Settings > Advanced holds the instructions they get on connect; edit any block, or Reset it. An agent outside every game's folder learns only that, and how to fix it, never your other games.
 

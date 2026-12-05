@@ -77,14 +77,16 @@ impl Session {
         Session { fixed: Some(client), ..Session::new(hangar_server::BRIDGE_PORT, cwd) }
     }
 
-    fn connect(&self, info: &ClientInfo) -> Result<Live, String> {
+    /// Registers with the host; `resume` names the session a restarted host should carry on.
+    fn connect(&self, info: &ClientInfo, resume: Option<SessionId>) -> Result<Live, String> {
         match &self.fixed {
             Some(client) => {
-                let register = Register { client: info.clone(), cwd: self.cwd.clone(), pid: std::process::id() };
+                let register =
+                    Register { client: info.clone(), cwd: self.cwd.clone(), pid: std::process::id(), resume };
                 let registered = client.call(None, &register).map_err(|error| error.to_string())?;
                 Ok(Live { client: client.clone(), registered, hosted: None, output_seen: 0 })
             }
-            None => connect(self.port, &self.cwd, info),
+            None => connect(self.port, &self.cwd, info, resume),
         }
     }
 
@@ -114,7 +116,7 @@ impl Session {
             Phase::Ended => return Err("This session has ended.".into()),
             Phase::New(_) => {}
         }
-        match self.connect(&state.info) {
+        match self.connect(&state.info, None) {
             Ok(live) => {
                 let found = live.found();
                 state.phase = Phase::Live(Box::new(live));
@@ -136,7 +138,7 @@ impl Session {
             Phase::Live(live) => live.registered.host,
             _ => return Err("This session has ended.".into()),
         };
-        let live = self.connect(&state.info)?;
+        let live = self.connect(&state.info, Some(stale))?;
         let found = live.found();
         if found.2 != before {
             self.changed.store(true, Ordering::Relaxed);
@@ -220,8 +222,8 @@ impl Session {
 }
 
 /// Finds the bridge port's owner, or hosts the bridge, and registers (see the module docs).
-fn connect(port: u16, cwd: &Path, info: &ClientInfo) -> Result<Live, String> {
-    let register = Register { client: info.clone(), cwd: cwd.to_path_buf(), pid: std::process::id() };
+fn connect(port: u16, cwd: &Path, info: &ClientInfo, resume: Option<SessionId>) -> Result<Live, String> {
+    let register = Register { client: info.clone(), cwd: cwd.to_path_buf(), pid: std::process::id(), resume };
     if let Some(client) = Client::for_bridge(port) {
         match client.call(None, &register) {
             Ok(registered) => return Ok(Live { client, registered, hosted: None, output_seen: 0 }),

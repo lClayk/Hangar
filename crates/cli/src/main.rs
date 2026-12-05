@@ -366,7 +366,7 @@ fn import(args: Args) -> Result<(), String> {
 /// Import from the most recent Studio of the host that owns the port.
 fn import_through(client: &Client, folder: &Path, name: &str) -> Result<String, ClientError> {
     let client_info = ClientInfo { name: "hangar-sync".into(), version: VERSION.into() };
-    let register = Register { client: client_info, cwd: folder.to_path_buf(), pid: std::process::id() };
+    let register = Register { client: client_info, cwd: folder.to_path_buf(), pid: std::process::id(), resume: None };
     let session = client.call(None, &register)?.session;
     let SyncReply::Status { studios, .. } = client.call(Some(session), &SyncCall::Status)? else {
         return Err(ClientError::Unreachable("an unexpected reply".into()));

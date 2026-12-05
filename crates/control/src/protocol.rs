@@ -72,6 +72,9 @@ pub struct Register {
     pub cwd: PathBuf,
     /// HangarMCP's process, so the host can tell when a session died without ending.
     pub pid: u32,
+    /// The session HangarMCP had before the host restarted, so it carries on with its entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<SessionId>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

@@ -78,10 +78,10 @@ struct State {
     bridge: BridgeStatus,
 }
 
-/// One HangarMCP process: an agent's MCP client working in `cwd`. From registration it shows as an
-/// entry named after its client and folder, and everything it does is recorded there. Naming a task
-/// renames that entry; a task named after the last one finished starts a new entry. Its id is its
-/// first entry's.
+/// One HangarMCP process: an agent's MCP client working in `cwd`. From registration it has an
+/// entry named after its client and folder, where everything it does is recorded; the window lists
+/// it once the agent starts a task (`Agent::started`). Naming a task renames that entry; a task
+/// named after the last one finished starts a new entry. Its id is its first entry's.
 struct Session {
     id: SessionId,
     workspace: WorkspaceId,
@@ -92,8 +92,6 @@ struct Session {
     client: ClientInfo,
     /// Its entries, oldest first; the last is the current one, where what it does is recorded.
     agents: Vec<AgentId>,
-    /// Whether the current entry was named with the task tool, or still has its client's name.
-    named: bool,
     lane: Option<SessionLane>,
     /// The experience a cloud call that names none reaches, fixed when the session registered
     /// (`Workspace::default_env`), so a game changed in Hangar never sends such a call elsewhere.
@@ -225,13 +223,27 @@ impl Hub {
 
     /// The saved account, or an empty one on the first launch (with where an unreadable
     /// account.json went, `Store::load_or_new`). Agents left working by a host that stopped have no
-    /// session any more, so they end as disconnected.
+    /// session any more, so they leave (`Agent::leave`) until their sessions come back. Entries
+    /// that recorded nothing go: working ones never started, and disconnected ones not settled
+    /// (Hangar left those before disconnected agents settled).
     pub fn load(store: &Store) -> std::io::Result<(Account, Option<hangar_core::SetAside>)> {
         let now = SystemTime::now();
         let Some(mut account) = store.load().unwrap_or(None) else { return store.load_or_new(now) };
+        let empty = |a: &Agent| {
+            let nothing = a.events.iter().all(|e| {
+                matches!(e.kind, EventKind::Started | EventKind::Finished { finish: Finish::Disconnected, .. })
+            });
+            nothing && (a.phase == Phase::Ended && !a.settled || a.live() && !a.started)
+        };
         for workspace in &mut account.workspaces {
+            let (gone, left): (Vec<Agent>, Vec<Agent>) =
+                std::mem::take(&mut workspace.agents).into_iter().partition(empty);
+            workspace.agents = left;
+            for agent in gone {
+                store.remove_agent(agent.id)?;
+            }
             for agent in workspace.agents.iter_mut().filter(|a| a.live()) {
-                agent.finish(Finish::Disconnected, None, now);
+                agent.leave(now);
                 store.save_agent(workspace.id, agent)?;
             }
         }
@@ -1209,6 +1221,7 @@ impl Hub {
         let w = state.account.workspaces.iter_mut().find(|w| w.id == workspace);
         let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
         let mut entry = Agent::start(next, client, title, cwd, w.skill_names(), SystemTime::now());
+        entry.session = Some(AgentId(session.0));
         if let Some((place, lane, status)) = lane {
             (entry.place, entry.lane) = (place, lane);
             entry.studio = status.map_or(Studio::Closed, |s| studio(s.studio));
@@ -1216,7 +1229,6 @@ impl Hub {
         w.agents.push(entry);
         let s = state.sessions.get_mut(&session).expect("checked above");
         s.agents.push(next);
-        s.named = false;
         self.save(state);
         self.save_agent(state, workspace, next);
         Ok((workspace, next))
@@ -1310,17 +1322,19 @@ impl Hub {
         });
     }
 
-    /// Ends a session once, when its HangarMCP process goes: an unfinished task ends, what it waited
-    /// on is denied, and its lane's Studio closes unless another session shares the lane. An entry
-    /// that never got a name or recorded anything goes, so clients that only connect leave no trace.
+    /// Ends a session once, when its HangarMCP process goes: its entries leave (`Agent::leave`), what
+    /// it waited on is denied, and its lane's Studio closes unless another session shares the lane.
+    /// An entry that never started or recorded anything goes, so clients that only connect leave no
+    /// trace.
     fn end_session(&self, session: SessionId) {
         // What it left in its working copy counts, unless the entry goes anyway: a working copy
         // with changes from before the session is no reason to keep it.
         let idle = {
             let state = self.lock();
-            let entry = state.sessions.get(&session).filter(|s| !s.named).and_then(|s| {
+            let entry = state.sessions.get(&session).and_then(|s| {
                 let (w, a) = find(&state.account, s.workspace, s.agent())?;
-                Some(state.account.workspaces[w].agents[a].idle())
+                let entry = &state.account.workspaces[w].agents[a];
+                Some(!entry.started && entry.idle())
             });
             entry.unwrap_or(false)
         };
@@ -1330,21 +1344,19 @@ impl Hub {
         let close = {
             let mut state = self.lock();
             let Some(s) = state.sessions.get(&session) else { return };
-            let (workspace, agent, named, lane) = (s.workspace, s.agent(), s.named, s.lane.clone());
+            let (workspace, agents, lane) = (s.workspace, s.agents.clone(), s.lane.clone());
             end_sessions(&mut state, Ended::Left, |s| s.id == session);
-            if let Some((w, a)) = find(&state.account, workspace, agent) {
+            let now = SystemTime::now();
+            for agent in agents {
+                let Some((w, a)) = find(&state.account, workspace, agent) else { continue };
                 let entry = &mut state.account.workspaces[w].agents[a];
-                if !named && entry.idle() {
+                if !entry.started && entry.idle() {
                     state.account.workspaces[w].agents.remove(a);
                     if let Err(error) = self.store.remove_agent(agent) {
                         self.set_notice(format!("Could not remove an agent's file: {error}"));
                     }
                 } else {
-                    match entry.live() {
-                        true => entry.finish(Finish::Disconnected, None, SystemTime::now()),
-                        // A finished task kept the session's Studio and allowances; they end now.
-                        false => (entry.studio, entry.session_allows) = (Studio::Closed, Vec::new()),
-                    }
+                    entry.leave(now);
                     self.save_agent(&state, workspace, agent);
                 }
             }
@@ -1451,8 +1463,18 @@ impl Handler for Hub {
             let sides = sides.collect();
             let guidance =
                 state.settings.guidance.iter().map(|(block, custom)| (*block, custom.text.clone())).collect();
+            // A session that comes back after Hangar restarted keeps its id and entries.
+            let resume = call.resume.filter(|id| !state.sessions.contains_key(id));
+            let mut resumed: Vec<AgentId> = resume.map_or_else(Vec::new, |id| {
+                game.agents.iter().filter(|a| a.session == Some(AgentId(id.0))).map(|a| a.id).collect()
+            });
+            resumed.sort();
             // Saved at once, so a host that restarts never hands the id out again: HangarMCP keeps it.
-            let session = SessionId(state.account.next_id());
+            let session = match (resume, resumed.is_empty()) {
+                (Some(id), false) => id,
+                _ => SessionId(state.account.next_id()),
+            };
+            state.ended.remove(&session);
             let w = &mut state.account.workspaces[index];
             w.reload_skills();
             let mut registered = Registered {
@@ -1465,10 +1487,22 @@ impl Handler for Hub {
                 guidance,
             };
             track(Usage::AgentConnected { client: Client::of(&call.client.name) });
-            // The session shows at once, under its client's name until it names a task.
-            let (client, title) = (client_label(&call.client), untitled(&call.client, &call.cwd));
-            let agent = AgentId(session.0);
-            w.agents.push(Agent::start(agent, client, title, call.cwd.clone(), w.skill_names(), SystemTime::now()));
+            let agents = match resumed.last() {
+                Some(&current) => {
+                    if let Some(entry) = w.agents.iter_mut().find(|a| a.id == current) {
+                        entry.resume(now);
+                    }
+                    resumed
+                }
+                // Its entry goes under its client's name until it names a task.
+                None => {
+                    let (client, title) = (client_label(&call.client), untitled(&call.client, &call.cwd));
+                    let agent = AgentId(session.0);
+                    w.agents.push(Agent::start(agent, client, title, call.cwd.clone(), w.skill_names(), now));
+                    vec![agent]
+                }
+            };
+            let agent = *agents.last().expect("a session has an entry");
             let (workspace, default_env) = (w.id, w.default_env());
             self.save(&state);
             self.save_agent(&state, workspace, agent);
@@ -1479,8 +1513,7 @@ impl Handler for Hub {
                 copy,
                 default_env,
                 client: call.client,
-                agents: vec![agent],
-                named: false,
+                agents,
                 lane: None,
                 diffing: Diffing::Idle,
                 diffed: None,
@@ -1573,6 +1606,7 @@ impl Handler for Hub {
                         now,
                     );
                     entry.goal = call.goal.unwrap_or_default();
+                    entry.session = last.session;
                     (entry.place, entry.lane, entry.studio) = (last.place.clone(), last.lane, last.studio);
                     entry.session_allows = std::mem::take(&mut w_state.agents[a].session_allows);
                     w_state.agents.push(entry);
@@ -1581,7 +1615,10 @@ impl Handler for Hub {
                     agent = next;
                     reply.push(format!("Started {title}."));
                 }
-                state.sessions.get_mut(&session).expect("checked above").named = true;
+                // Naming a task lists the entry, even one the user settled.
+                let (w, a) = find(&state.account, workspace, agent).expect("just found or added");
+                let entry = &mut state.account.workspaces[w].agents[a];
+                (entry.started, entry.settled) = (true, false);
             }
             if let Some(outcome) = call.outcome {
                 let (w, a) = find(&state.account, workspace, agent).expect("just found or added");
@@ -1594,6 +1631,7 @@ impl Handler for Hub {
                     TaskOutcome::Failed => (Finish::Failed, "failed"),
                 };
                 entry.finish(finish, call.summary.filter(|s| !s.trim().is_empty()), now);
+                entry.started = true;
                 reply.push(format!("Marked {} {word}.", entry.title));
             }
             self.save(&state);
@@ -2974,6 +3012,7 @@ mod tests {
             client: ClientInfo { name: "codex".into(), version: "1.0".into() },
             cwd: cwd.into(),
             pid: 0,
+            resume: None,
         })
     }
 
@@ -3047,14 +3086,20 @@ mod tests {
     }
 
     #[test]
-    fn a_session_shows_from_registration_and_names_its_tasks() {
+    fn a_session_lists_once_it_starts_a_task_and_settles_when_it_leaves() {
         let (_dir, hub) = hub();
         let workspace = hub.lock().account.workspaces[0].id;
         let game = folder(&hub, 0);
         let session = register(&hub, &game).unwrap().session;
         let untitled = format!("Codex in {}", game.file_name().unwrap().to_string_lossy());
         let first = AgentId(session.0);
-        assert_eq!(current(&hub, session), (first, untitled, Phase::Running), "shown at once, by client and folder");
+        assert_eq!(current(&hub, session), (first, untitled, Phase::Running), "recorded at once, by client and folder");
+        let entry = |id: AgentId| {
+            let state = hub.lock();
+            let a = state.account.workspaces[0].agents.iter().find(|a| a.id == id).unwrap();
+            (a.started, a.settled)
+        };
+        assert_eq!(entry(first), (false, false), "not listed until it starts a task");
 
         // Work is recorded without a task: a cloud call the game's rule denies.
         hub.command(Command::SetRule { workspace, env: Env::Live, action: Action::ReadData, rule: Rule::Deny });
@@ -3065,6 +3110,7 @@ mod tests {
         assert_eq!(hub.task(session, task(Some("Fix the door"), None)).unwrap(), "Your task is now Fix the door.");
         hub.task(session, task(Some("Fix the shop door"), None)).unwrap();
         assert_eq!(current(&hub, session), (first, "Fix the shop door".into(), Phase::Running));
+        assert_eq!(entry(first), (true, false));
         let reply = hub.task(session, task(None, Some(TaskOutcome::Done))).unwrap();
         assert_eq!(reply, "Marked Fix the shop door done.");
         assert!(
@@ -3083,8 +3129,9 @@ mod tests {
         let tree: StudioCall = serde_json::from_value(json!({"tool": "tree"})).unwrap();
         assert_eq!(hub.studio(session, tree).unwrap_err().status, 400, "no lane yet, but not refused");
 
-        // The process exits: the unfinished task ends, the finished one stays done, both saved.
+        // The process exits: the unfinished task ends, the finished one stays done, both settle.
         hub.end(session, EndSession).unwrap();
+        assert_eq!((entry(first), entry(second)), ((true, true), (true, true)));
         let saved = hub.store.load().unwrap().unwrap();
         let phase = |id: AgentId| saved.workspaces[0].agents.iter().find(|a| a.id == id).map(|a| a.phase);
         assert_eq!((phase(first), phase(second)), (Some(Phase::Done), Some(Phase::Ended)));
@@ -3313,15 +3360,51 @@ mod tests {
     }
 
     #[test]
-    fn session_ids_survive_a_restart_so_a_stale_session_registers_again() {
+    fn a_session_carries_on_after_a_restart_and_idle_ones_go() {
         let (dir, hub) = hub();
         let game = folder(&hub, 0);
         let old = register(&hub, &game).unwrap().session;
+        hub.task(old, task(Some("Fix the door"), None)).unwrap();
+        let idle = register(&hub, &game).unwrap().session;
         drop(hub);
         let store = Store::new(dir.path().join("data"));
         let (account, _) = Hub::load(&store).unwrap();
+        let agents = &account.workspaces[0].agents;
+        assert!(agents.iter().all(|a| a.id.0 != idle.0), "an entry that never started goes");
+        // One a host before this left disconnected with nothing recorded goes on the next start.
+        let mut ghost = Agent::start(
+            AgentId(900),
+            "Codex".into(),
+            "Codex in MyGame".into(),
+            game.clone(),
+            vec![],
+            SystemTime::now(),
+        );
+        ghost.started = true;
+        ghost.finish(Finish::Disconnected, None, SystemTime::now());
+        store.save_agent(account.workspaces[0].id, &ghost).unwrap();
+        let (account, _) = Hub::load(&store).unwrap();
+        assert!(account.workspaces[0].agents.iter().all(|a| a.id.0 != 900), "a ghost from before goes");
+        let agents = &account.workspaces[0].agents;
+        let left = agents.iter().find(|a| a.id.0 == old.0).unwrap();
+        assert!(left.phase == Phase::Ended && left.settled, "the one that left settles");
         let restarted = Hub::new(store, account, Settings::default(), dir.path().join("engine"), || {});
         assert_eq!(restarted.places(old, ListPlaces).unwrap_err().status, ControlError::UNKNOWN_SESSION);
+
+        // HangarMCP registers again with the session it had: the same entry runs again.
+        let resume = Register {
+            client: ClientInfo { name: "codex".into(), version: "1.0".into() },
+            cwd: game.clone(),
+            pid: 0,
+            resume: Some(old),
+        };
+        assert_eq!(restarted.register(resume).unwrap().session, old);
+        let state = restarted.lock();
+        let back = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == old.0).unwrap();
+        assert!(back.phase == Phase::Running && !back.settled && back.title == "Fix the door");
+        assert!(matches!(back.events.last().unwrap().kind, EventKind::Reconnected));
+        drop(state);
+
         let new = register(&restarted, &game).unwrap().session;
         assert_ne!(new, old, "the old id is never handed out again");
         restarted.end(new, EndSession).unwrap();
