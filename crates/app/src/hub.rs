@@ -3639,7 +3639,7 @@ mod tests {
         let state = hub.lock();
         let agent = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == session.0).unwrap();
         let EventKind::Approval(approval) = &agent.events.last().unwrap().kind else { panic!() };
-        assert_eq!(approval.detail.as_deref(), Some(game.join("art").join("icon.png").to_str().unwrap()));
+        assert_eq!(approval.detail.as_deref(), Some(normalize(&game).join("art").join("icon.png").to_str().unwrap()));
     }
 
     #[test]
