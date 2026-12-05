@@ -16,8 +16,10 @@
 -- A place file Hangar built for a Studio it opens holds a one-time token (an
 -- attribute on ServerStorage); the plugin removes it on load and activates once Hangar confirms it.
 -- An active Studio remembers so on CoreGui, which is never saved, so a reloaded plugin (an updated
--- bridge) activates again. A playtest's server is active when its Edit Studio was: ServerStorage's
--- HangarActive attribute comes along into the playtest. A playtest's client never makes requests.
+-- bridge) activates again. A playtest's server is active when its Edit Studio is: it asks the port
+-- (POST /serves, context server), which knows the Edit bridges connected there, so nothing about it
+-- is written into the place, where a save or publish would keep it. A playtest's client never makes
+-- requests.
 --
 -- Each answer names its host ("Hangar", "hangar-sync 0.1.0"), the project, its revision and the
 -- one this Studio applied while it takes file changes, and `pending` divergence counts after a first
@@ -201,9 +203,9 @@ local PLAYER_FOLDERS = { StarterPlayerScripts = true, StarterCharacterScripts = 
 -- ("Lobby-1a2b3c4d.rbxl") is kept in this attribute on ServerStorage, which goes into the playtest
 -- server along with its attributes.
 local PLACE_ATTRIBUTE = "HangarPlace"
--- On ServerStorage: the one-time token in a place file Hangar built, and whether this Studio's
--- bridge is active, which tells a playtest's server to start its own. ACTIVE_ATTRIBUTE also goes
--- on CoreGui (see start).
+-- On ServerStorage: the one-time token in a place file Hangar built. On CoreGui: whether this
+-- Studio's bridge is active (see activate). Older bridges also put ACTIVE_ATTRIBUTE on
+-- ServerStorage, where a save kept it; the bridge removes it as it loads.
 local TOKEN_ATTRIBUTE = "HangarToken"
 local ACTIVE_ATTRIBUTE = "HangarActive"
 -- On ServerStorage beside the token, and on CoreGui and ServerStorage while active: Hangar's port.
@@ -217,9 +219,9 @@ local function portIn(instance: Instance): number?
 end
 
 -- Studio puts a plugin's writes made outside a recording into the user's next undo step, so an
--- undo would bring the token back into the place, or take HangarActive, HangarPort or HangarPlace
--- away and leave a playtest's server without Hangar. So ServerStorage's markers go through
--- setMarker, which holds what the bridge last wrote to each, and holdMarkers writes them again
+-- undo would bring the token or an old HangarActive back into the place, or take HangarPort or
+-- HangarPlace away and leave a playtest's server without Hangar. So ServerStorage's markers go
+-- through setMarker, which holds what the bridge last wrote to each, and holdMarkers writes them again
 -- after every undo and redo (an unrecorded write there keeps the redo), as Sync.unstamp does for
 -- the HangarIds Sync.collect removed. Only what the bridge wrote is held, so a Studio that never
 -- connected (Hangar was not running) is never touched.
@@ -1887,10 +1889,14 @@ end)
 local storage = game:GetService("ServerStorage")
 if not RunService:IsEdit() then
 	if RunService:IsServer() then
-		if storage:GetAttribute(ACTIVE_ATTRIBUTE) == true then
-			hangarPort = portIn(storage) or DEFAULT_PORT_HANGAR
-			startServer()
-		end
+		-- A place saved by an older bridge may still carry ACTIVE_ATTRIBUTE; the host decides.
+		hangarPort = portIn(storage) or DEFAULT_PORT_HANGAR
+		task.spawn(function()
+			local reply = ask("serves", { placeId = game.PlaceId, context = "server" })
+			if reply and reply.serves == true and loaded then
+				startServer()
+			end
+		end)
 	else
 		-- Only listens for what an active playtest's server offers; no requests.
 		task.spawn(freeMouseWhileFlagged)
@@ -1904,8 +1910,8 @@ local stamped = portIn(storage)
 local token = takeToken()
 local coreGui = game:GetService("CoreGui")
 local remembered = coreGui:GetAttribute(ACTIVE_ATTRIBUTE) == true
--- Left by an active Studio whose place was saved; this one is not active yet.
-if not remembered and storage:GetAttribute(ACTIVE_ATTRIBUTE) ~= nil then
+-- Left by an older bridge's active Studio whose place was saved.
+if storage:GetAttribute(ACTIVE_ATTRIBUTE) ~= nil then
 	setMarker(ACTIVE_ATTRIBUTE, nil)
 end
 if storage:GetAttribute(PORT_ATTRIBUTE) ~= nil then
@@ -2117,7 +2123,6 @@ activate = function()
 	session += 1
 	coreGui:SetAttribute(OFF_ATTRIBUTE, nil)
 	coreGui:SetAttribute(ACTIVE_ATTRIBUTE, true)
-	setMarker(ACTIVE_ATTRIBUTE, true)
 	-- So a reloaded plugin and a playtest's server reach the same host.
 	local custom = if hangarPort ~= DEFAULT_PORT_HANGAR then hangarPort else nil
 	coreGui:SetAttribute(PORT_ATTRIBUTE, custom)
@@ -2144,7 +2149,6 @@ disconnect = function()
 	coreGui:SetAttribute(OFF_ATTRIBUTE, true)
 	coreGui:SetAttribute(ACTIVE_ATTRIBUTE, nil)
 	coreGui:SetAttribute(PORT_ATTRIBUTE, nil)
-	setMarker(ACTIVE_ATTRIBUTE, nil)
 	setMarker(PORT_ATTRIBUTE, nil)
 	task.spawn(ask, `disconnect/{bridgeId}`, {})
 	refresh()

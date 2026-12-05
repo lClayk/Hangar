@@ -4,7 +4,8 @@
 //! can send it.
 //!
 //! - POST /activate     whether a token from a place file is one the host issued (once each)
-//! - POST /serves       whether an Edit Studio connects on its own as it loads (see `Host::connects_studios`)
+//! - POST /serves       whether an Edit Studio connects on its own as it loads (see `Host::connects_studios`),
+//!   or a playtest's server starts its bridge: when its Edit Studio's is connected here
 //! - POST /bridge/<id>  a bridge's poll; held until a command or a sync for it, or BRIDGE_HOLD
 //! - POST /output       new lines of Studio's Output
 //! - POST /changes/<id> edits made in a bridge's Studio, written back to files (see docs/sync.md)
@@ -199,6 +200,15 @@ pub struct Hydrated {
     pub extra: u64,
 }
 
+/// A bridge asking whether to connect as it loads. Bridges before playtests asked send no context.
+#[derive(Debug, Default, Deserialize)]
+struct Serves {
+    #[serde(default, rename = "placeId")]
+    place_id: u64,
+    #[serde(default)]
+    context: Context,
+}
+
 /// A bridge asking to activate with the token it found in its place file.
 #[derive(Debug, Deserialize)]
 struct Activate {
@@ -326,7 +336,17 @@ fn route(engine: &Arc<Server>, port: u16, request: &mut tiny_http::Request) -> (
             Ok(activate) => (200, json!({ "ok": engine.host().activate(&activate.token) })),
             Err(error) => (400, json!({ "error": error })),
         },
-        (true, "serves", None) if rest.is_empty() => (200, json!({ "serves": engine.host().connects_studios() })),
+        // A playtest copies its place, so nothing in it says whether its Edit Studio is connected:
+        // an Edit bridge of the same place (any unpublished one for an unpublished place) is.
+        (true, "serves", None) if rest.is_empty() => {
+            let serves = match parse::<Serves>(request, MAX_BODY).unwrap_or_default() {
+                Serves { context: Context::Server, place_id } => {
+                    engine.studios().iter().any(|studio| studio.place_id == place_id)
+                }
+                _ => engine.host().connects_studios(),
+            };
+            (200, json!({ "serves": serves }))
+        }
         (true, "output", None) if rest.is_empty() => match parse::<OutputBatch>(request, MAX_BODY) {
             Ok(batch) => {
                 engine.report_output(batch, connection);

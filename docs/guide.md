@@ -22,7 +22,7 @@ Start with Windows (Open at login on macOS) is only on if you leave it on in set
 
 ## Agents
 
-**Connect.** Settings > Agents adds Hangar to Claude Code or Codex, or copies the command for any other MCP client. Claude Code gets it at user scope, so every Claude Code session, in any folder, carries Hangar's tools. Codex servers are always global. An agent belongs to the game whose folder it works in, or whose repo it is a worktree of, so set each game's folder on its Game page. An agent that starts in a Rojo project no game has yet adds it as a new game (its git repo, or else the folder), with the place folders New game would offer. When Hangar isn't running, an agent's Hangar MCP starts it in the tray.
+**Connect.** Settings > Agents adds Hangar to Claude Code or Codex, or copies the command for any other MCP client. Claude Code gets it at user scope, so every Claude Code session, in any folder, carries Hangar's tools. Codex servers are always global. An agent belongs to the game whose folder it works in, or whose repo it is a worktree of, so set each game's folder on its Game page. An agent that starts in a Rojo project no game has yet adds it as a new game (its git repo, or else the folder), with the place folders New game would offer. When Hangar isn't running, an agent's Hangar MCP starts it in the tray, unless you quit it from the tray: then agents ask you to open it.
 
 **Watch.** Each session appears when it connects, named after its tool and folder ("Claude Code in MyGame"). Its page shows:
 
@@ -66,7 +66,7 @@ A place is a Rojo project folder, used as it is. Each place picks a sync tool:
 - **Protected**: keeps files and agents out of the live place's Studio; agents get a lane. Off by default.
 - **Playtest sync**: sends file edits into a running playtest. Running scripts keep their old code until restart. Turn it on first in Settings > Places > Advanced.
 
-A place that syncs when Hangar quits or updates syncs again when it next starts; one you stopped stays off. Its journal and Rojo's Backups stay in its menu while it does not sync.
+A place that syncs when Hangar quits or updates syncs again when it next starts, on the same port when it runs a server; one you stopped stays off. Its journal and Rojo's Backups stay in its menu while it does not sync.
 
 **Tools.** Settings > Tools lists the tools in Rokit's global manifest with the version it pinned, and Rojo, Lune, Wally, Selene and StyLua while it lacks them. Install and Update run Rokit in a console, installing Rokit first when it is missing. A project's own `rokit.toml` pins stay as they are.
 
@@ -74,10 +74,11 @@ Defaults for new places are in Settings > Places. Click a place's sync status fo
 
 ## Lanes
 
-- **One agent:** an agent in the game folder uses your open Studio of the place, like you would, whether or not its sync runs; file edits reach it only while it does. Agents there share it, and it stays open when they leave. A Protected place gives them a lane instead, and says so.
-- **Several agents:** an agent in its own working copy, like a git worktree, gets a **lane**: its own Studio, synced from its copy. It opens shown unless the agent hides it; Settings > Agents > New Studio windows can force shown or hidden. Agents in the same folder share a lane.
+- **One agent:** an agent in the game folder uses your Studio of the place, like you would, whether or not its sync runs; file edits reach it only while it does. It opens the place in Studio when you have not, and when you have exactly one of the game's places open, its Studio tools go there without asking first. Agents there share it, and it stays open when they leave. A Protected place gives them a lane instead, and says so.
+- **Several agents:** an agent in its own working copy, like a git worktree, gets a **lane**: its own Studio, synced from its copy. It opens shown unless the agent hides it; Settings > Agents > New Studio windows can force shown or hidden. Agents in the same folder share a lane and are told so; an agent can ask for a lane of its own instead, even in the game folder.
+- **Any open Studio:** an agent can also work in a Studio you opened yourself, such as a baseplate or a place file, by its number in `sync status`. Nothing syncs into it.
 
-Lanes show under their place on the Places page, with their changed files. While any Studio is open, the Studios button in the title bar counts them and how many are hidden. It lists every lane Studio to show, hide or close, then your own Studios with their place and whether it syncs, which it shows, hides or closes only when Hangar opened them. The tray lists the hidden lanes too. An agent that comes back after Hangar restarts gets its lane back while that lane's Studio is still open, and your Studio back.
+Lanes show under their place on the Places page, with their changed files. While any Studio is open, the Studios button in the title bar counts them and how many are hidden. It lists every lane Studio to show, hide or close, then your own Studios with their place and whether it syncs, which it shows, hides or closes only when Hangar opened them. The tray lists the hidden lanes too. An agent that comes back after Hangar restarts gets its lane back while that lane's Studio is still open, and your Studio back; lane Studios no agent claims within two minutes close. Quitting Hangar closes the lane Studios it opened and shows any Studio it hid.
 
 A lane's Studio is built from the files alone, so anything kept only in the published place, such as a map, is missing there.
 
@@ -198,7 +199,7 @@ In Studio, click Hangar in the Plugins tab, then Connect. Also `build` (place or
 
 1. In Settings > Agents, Remove Hangar from Claude Code and Codex. Later, `claude mcp remove --scope user hangar` and `codex mcp remove hangar` do the same.
 2. Turn off Start with Windows (Open at login on macOS) in Settings > About.
-3. Quit Hangar from the tray (the menu bar on macOS).
+3. End your agent sessions, whose Hangar MCP runs from the app folder, then quit Hangar from the tray (the menu bar on macOS).
 4. Delete the app folder (Hangar.app on macOS).
 5. Delete the data folder, `%LOCALAPPDATA%\Hangar` (`~/Library/Application Support/Hangar` on macOS). It holds your games, settings and logs.
 6. Delete your keys' secrets: in Credential Manager > Windows Credentials, the entries named `Hangar/key/...`. On macOS, the Keychain items with the service `Hangar`.

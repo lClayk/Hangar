@@ -77,11 +77,14 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
             session.initialize(ClientInfo { name: text("name"), version: text("version") });
             let requested = params.get("protocolVersion").and_then(Value::as_str);
             let version = PROTOCOL_VERSIONS.into_iter().find(|version| Some(*version) == requested);
+            let instructions = instructions(session);
+            // Registered now, so the instructions hold the game's guidance.
+            session.take_briefing();
             json!({
                 "protocolVersion": version.unwrap_or(PROTOCOL_VERSIONS[0]),
                 "capabilities": {"tools": {"listChanged": true}},
                 "serverInfo": {"name": "hangar", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": instructions(session),
+                "instructions": instructions,
             })
         }
         "ping" => json!({}),
@@ -90,10 +93,22 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
             let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
             let no_args = Map::new();
             let args = params.get("arguments").and_then(Value::as_object).unwrap_or(&no_args);
-            match tools::run(session, name, args) {
-                Ok(reply) => json!({"content": content(reply), "isError": false}),
-                Err(message) => json!({"content": [{"type": "text", "text": message}], "isError": true}),
-            }
+            let reply = tools::run(session, name, args);
+            // A session that registered after initialize never had the game's guidance: the first
+            // reply after it registers brings it, ahead of the tool's own.
+            let briefing = session.take_briefing().then(|| json!({"type": "text", "text": instructions(session)}));
+            let mut out: Vec<Value> = briefing.into_iter().collect();
+            let failed = match reply {
+                Ok(reply) => {
+                    out.extend(content(reply));
+                    false
+                }
+                Err(message) => {
+                    out.push(json!({"type": "text", "text": message}));
+                    true
+                }
+            };
+            json!({"content": out, "isError": failed})
         }
         _ => return Some(error(id.clone(), -32601, &format!("Method not found: {method}"))),
     };

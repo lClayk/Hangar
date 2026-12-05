@@ -138,10 +138,17 @@ impl Handler for Fake {
     fn lane(&self, session: SessionId, call: LaneCall) -> Result<Option<Lane>, ControlError> {
         self.record("lane", Some(session), &call);
         Ok(match call {
-            LaneCall::Open { place, .. } => {
-                let folder = "C:/MyGame-lane-1".into();
-                Some(Lane { place, lane: 1, folder, studio: Studio::Hidden, syncs: true, instead: None })
-            }
+            LaneCall::Open { place, .. } => Some(Lane {
+                place: place.unwrap_or_default(),
+                lane: 1,
+                folder: "C:/MyGame-lane-1".into(),
+                studio: Studio::Hidden,
+                syncs: true,
+                instead: None,
+                picked: false,
+                shared: 0,
+                errors: Vec::new(),
+            }),
             LaneCall::Close => None,
         })
     }

@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE, IAudioSessionControl, IAudioSessionControl2, IAudioSessionManager2, IAudioSessionNotification,
@@ -44,19 +45,40 @@ pub fn set_data_dir(data_dir: &std::path::Path) {
 
 /// Mute the sessions of hidden Studios and unmute those shown since. Returns at once.
 pub fn sync() {
-    static WORK: OnceLock<Sender<()>> = OnceLock::new();
-    let work = WORK.get_or_init(|| {
-        let (send, receive) = channel();
+    let _ = work().send(None);
+}
+
+/// Unmute every Studio session muted here and stop muting, waiting (2 s at most) until done, so
+/// the last Studio mute Windows records is not a hidden Studio's. Hangar calls it as it quits.
+pub fn release() {
+    ENABLED.store(false, Ordering::Relaxed);
+    let muted = !MUTED.lock().unwrap_or_else(|p| p.into_inner()).is_empty();
+    if !muted && !marker().exists() {
+        return;
+    }
+    let (done, wait) = channel();
+    if work().send(Some(done)).is_ok() {
+        let _ = wait.recv_timeout(Duration::from_secs(2));
+    }
+}
+
+/// The audio thread's queue: each message applies the mutes, then answers on the sender it holds.
+fn work() -> &'static Sender<Option<Sender<()>>> {
+    static WORK: OnceLock<Sender<Option<Sender<()>>>> = OnceLock::new();
+    WORK.get_or_init(|| {
+        let (send, receive) = channel::<Option<Sender<()>>>();
         std::thread::spawn(move || {
             // SAFETY: COM is set up once for this thread, which keeps every audio object it makes.
             let Ok(managers) = (unsafe { start() }) else { return };
-            for () in receive {
+            for done in receive {
                 apply(&managers);
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
             }
         });
         send
-    });
-    let _ = work.send(());
+    })
 }
 
 /// Turn muting hidden Studios on or off, as Hangar starts and when its setting changes. At the start, while
