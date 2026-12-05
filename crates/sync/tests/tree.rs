@@ -429,3 +429,45 @@ fn a_service_folder_meta_file_without_its_class_says_what_to_add() {
     let [error] = &errors[..] else { panic!("one error: {errors:?}") };
     assert!(error.message.contains(r#"add "className": "ServerScriptService""#), "{}", error.message);
 }
+
+#[test]
+fn references_live_sync_cannot_set_are_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    let with = |target: &str, extra: &str| {
+        format!(
+            r#"{{"name": "Game", "tree": {{"$className": "DataModel", "Workspace": {{
+                "A": {{"$className": "Part", "$id": "a"}}, "B": {{"$className": "Part", "$id": "b"}}, {extra}
+                "Value": {{"$className": "ObjectValue", "$attributes": {{"Rojo_Target_Value": "{target}"}}}}}}}}}}"#
+        )
+    };
+    write(&project, &with("a", ""));
+    let mut tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    // Value retargeted, and a new C pointing outside itself: Studio gets neither live.
+    let added = r#""C": {"$className": "ObjectValue", "$attributes": {"Rojo_Target_Value": "a"}},"#;
+    write(&project, &with("b", added));
+    assert!(tree.refresh(std::slice::from_ref(&project)).is_some());
+    let errors: Vec<String> = tree.errors().into_iter().map(|e| e.message).collect();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].starts_with("C.Value is a reference") && errors[1].starts_with("Value.Value"), "{errors:?}");
+}
+
+#[test]
+fn an_unnamed_jsonc_default_project_is_named_after_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("MyGame");
+    std::fs::create_dir_all(folder.join("lib")).unwrap();
+    let project = folder.join("default.project.jsonc");
+    let root = r#"// No name, as Rojo allows
+{ "tree": { "$className": "Folder", "Lib": { "$path": "lib" } } }"#;
+    write(&project, root);
+    let nested = r#"{ "tree": { "$className": "Folder", "Inner": { "$className": "Folder" } } }"#;
+    write(&folder.join("lib/default.project.jsonc"), nested);
+    let tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    assert_eq!(hangar_sync::project_info(&project).unwrap().name, "MyGame");
+    let map = tree.sourcemap(true);
+    assert_eq!(map["name"], "MyGame");
+    assert_eq!(map["children"][0]["children"][0]["name"], "Inner", "the folder's own default project: {map}");
+}

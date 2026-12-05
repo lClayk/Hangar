@@ -12,8 +12,12 @@ connects.
   tree (rbx-dom `WeakDom`) where every node knows the file that owns it, reloads only what changed and
   turns it into a `Patch`, builds place and model files, writes the sourcemap. It follows Rojo 7's
   rules, including `emitLegacyScripts` defaulting to true (`.client.luau` is a LocalScript unless a
-  project sets it to false). Turns Studio's edits into file writes (`Tree::write_back`), journaling
-  what they overwrite.
+  project sets it to false), `.project.jsonc` files, and a project without `name` taking its
+  folder's (a default project) or file's name. Turns Studio's edits into file writes
+  (`Tree::write_back`), journaling what they overwrite. Its watcher never loses a burst: when the OS
+  reports it dropped changes (a `git checkout`, `wally install`) or a watch fails, the next batch is
+  every root, so everything under them is read again, a failed watch is made again, and a line is
+  logged.
 - `crates/server` (`hangar-server`): Hangar Sync's server, shared by its two hosts, the Hangar app
   and the standalone `hangar-sync` CLI. It serves the bridge port, holds a `hangar_sync::Tree` and a
   watcher per syncing target, builds a target's place file in process (`build_for_studio`, with
@@ -90,8 +94,11 @@ The poll answer can carry `sync`, applied before any command:
 - `updated`: `source` when only that changed (`name` is never set yet: a rename is a new id);
   `model` when other properties, attributes or tags changed. The bridge copies writable properties
   (not `Parent`), attributes and tags from the model onto the live instance. Ref properties are not
-  copied on update (the model holds the instance alone). When a readable but not writable property
-  differs (`MeshId`), it replaces the instance, moving its children and keeping its id.
+  copied on update (the model holds the instance alone), nor set by an added subtree when they point
+  outside it. A `Rojo_Target_<Property>` attribute that changes, or that points out of an added
+  subtree, is a file error on the target ("Value.Value is a reference, which live sync does not set
+  in Studio"); a place built from files has it. When a readable but not writable property differs
+  (`MeshId`), it replaces the instance, moving its children and keeping its id.
 - One `ChangeHistoryService` recording per patch ("Hangar sync"), so one undo reverts it, except
   script `Source` edits, which Studio keeps out of undo. An empty patch (the revision of the
   Studio's own edit, written back) records nothing, so the user's redo stays.
@@ -123,7 +130,11 @@ Bridge 5 adds:
   { "kind": "added", "parent": "id", "model": "<base64 rbxm of the new subtree>" }
   { "kind": "removed", "id": "id" }
   { "kind": "moved", "id": "id", "parent": "id", "model": "<base64 rbxm of the subtree>" }
+  { "kind": "refs", "id": "id", "names": ["PrimaryPart"] }
   ```
+
+  `refs` (bridge 20) names reference properties Studio changed, which a copy of the instance alone
+  cannot carry; each comes back in `skipped`.
 
   The reply is `{ "revision": 8, "remap": [["old", "new"]], "adopted": [{ "change": 3, "ids":
   ["id", ...] }], "skipped": ["Workspace/Baseplate: it is declared in default.project.json; change
@@ -166,11 +177,13 @@ Who owns what, and so where an edit goes:
   nodes without `$path`), anything under `$ignoreUnknownInstances` (Studio owns it), instances made
   from non-script files (`.json`, `.csv`, ...) except a `.txt` StringValue's `Value`, and values JSON
   cannot hold in a `.meta.json`. A service's own properties are among them: Studio cannot copy a
-  service, so the reason names the `init.meta.json` to set them in.
+  service, so the reason names the `init.meta.json` to set them in. So are reference properties
+  (`PrimaryPart`, `ObjectValue.Value`): files hold them only as Rojo's `Rojo_Target_<Property>`
+  attributes, which writeback does not make.
 
-Values go in the implicit form where the property's type allows (`[1, 2, 3]`), else fully
-qualified; each is read back with the same rules the loader uses, and only kept if it reads back as
-the same value. Only changed properties are written; one that returns to its default loses its key.
+Values go in the implicit form where Rojo 7 reads one (`[1, 2, 3]` for a Vector3, none for a UDim,
+UDim2 or NumberRange), else fully qualified; each is read back with the same rules the loader uses,
+and only kept if it reads back as the same value. Only changed properties are written; one that returns to its default loses its key.
 
 Each write is marked with `Watcher::ignore_next_write` (for 2 s), and the tree refreshes from the
 files at once. The originating Studio gets an empty patch with the new revision; the target's other
@@ -527,9 +540,10 @@ with no `windows` crate in its tree.
 - `serve [project] [--port N]`: serve a Rojo project (a folder with a `*.project.json`, or the file)
   on the bridge port, 34881 by default, so pick another while the app runs. Two-way sync, the
   journal, the live `sourcemap.json`, the barrier, playtest sync off, Team Create lock, first-connect
-  choice, all as in the app; every Studio that connects syncs this project. It prints what it serves,
-  the port, the journal folder, Studios connecting and leaving, sync errors and Studio edits written
-  back; nothing else. It serves the control API (Attach) and sleeps between changes.
+  choice, all as in the app; every Studio that connects syncs this project, unless the project's
+  `servePlaceIds` leaves its place out (that Studio stays connected for import). It prints what it
+  serves, the port, the journal folder, Studios connecting and leaving, sync errors and Studio edits
+  written back; nothing else. It serves the control API (Attach) and sleeps between changes.
 - `build [project] -o FILE`: `.rbxl` or `.rbxlx` for a project rooted at a DataModel, `.rbxm` or
   `.rbxmx` for any other, as `rojo build` writes them (no `HangarId`s).
 - `sourcemap [project] [-o FILE] [--watch] [--include-non-scripts]`: Rojo's sourcemap shape, to

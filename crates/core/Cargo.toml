@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 serde.workspace = true
+jsonc-parser = { version = "0.34", features = ["serde"] }
 serde_json.workspace = true
 
 [dev-dependencies]

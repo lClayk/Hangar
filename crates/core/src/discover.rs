@@ -1,6 +1,7 @@
 //! What a picked folder says about the places in it, so Add place and New game fill themselves in:
 //! the name in a Rojo project file, and the sync tool a toolchain file (rokit.toml, aftman.toml,
-//! foreman.toml) lists.
+//! foreman.toml) lists. Also the one way the app, the server and the CLI find a folder's project
+//! file ([`project_file`]).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,24 +11,22 @@ use crate::SyncMode;
 /// What a project folder suggests for its place.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Found {
-    /// The `name` in its project file.
+    /// The `name` in its project file, or as Rojo names an unnamed default project, its folder's.
     pub name: Option<String>,
     /// The sync tool a toolchain file in it or above it lists, Argon over Rojo, and that file's name.
     pub mode: Option<(SyncMode, &'static str)>,
 }
 
 const TOOLCHAINS: [&str; 3] = ["rokit.toml", "aftman.toml", "foreman.toml"];
+/// The files that make a folder a Rojo project, in Rojo's order of preference.
+const DEFAULT_PROJECTS: [&str; 2] = ["default.project.json", "default.project.jsonc"];
 /// How far above the folder a toolchain file is looked for when there is no game folder to stop at.
 const UP: usize = 3;
 
 /// Reads `folder`'s project file and the toolchain files in it and above it, up to `game` (the
 /// game folder) when the folder is inside it.
 pub fn project(folder: &Path, game: Option<&Path>) -> Found {
-    let name = project_file(folder)
-        .and_then(|file| fs::read(file).ok())
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|json| json.get("name")?.as_str().map(str::to_string))
-        .filter(|name| !name.trim().is_empty());
+    let name = project_file(folder).ok().and_then(|file| project_name(folder, &file));
     let inside = game.filter(|game| folder.starts_with(game));
     let mut mode = None;
     for (depth, dir) in folder.ancestors().enumerate() {
@@ -53,20 +52,49 @@ pub fn project(folder: &Path, game: Option<&Path>) -> Found {
     Found { name, mode }
 }
 
-/// The folder's Rojo project file: default.project.json, else the first `*.project.json`.
-fn project_file(folder: &Path) -> Option<PathBuf> {
-    let default = folder.join("default.project.json");
-    if default.is_file() {
-        return Some(default);
+/// The `name` in `folder`'s project file `file` (comments allowed, as Rojo reads it), or for an
+/// unnamed default project the folder's name.
+fn project_name(folder: &Path, file: &str) -> Option<String> {
+    let text = fs::read_to_string(folder.join(file)).ok()?;
+    let json = jsonc_parser::parse_to_serde_value(&text, &Default::default()).ok()??;
+    match json.get("name") {
+        Some(name) => name.as_str().map(str::to_string).filter(|name| !name.trim().is_empty()),
+        None if DEFAULT_PROJECTS.contains(&file) => Some(folder.file_name()?.to_string_lossy().into_owned()),
+        None => None,
     }
-    let mut files: Vec<PathBuf> = fs::read_dir(folder)
-        .ok()?
+}
+
+/// The Rojo project file in `folder`, by name: `default.project.json`, `default.project.jsonc`,
+/// else the first `*.project.json(c)`. Errors say what is missing in plain words.
+pub fn project_file(folder: &Path) -> Result<String, String> {
+    let entries = fs::read_dir(folder).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            // Name the part that is missing, from the deepest folder that exists.
+            let existing = folder.ancestors().skip(1).find(|a| a.is_dir());
+            match existing {
+                Some(base) => {
+                    let missing = folder.strip_prefix(base).unwrap_or(folder).to_string_lossy().replace('\\', "/");
+                    format!("the folder {missing} does not exist in {}", base.display())
+                }
+                None => format!("the folder {} does not exist", folder.display()),
+            }
+        }
+        _ => format!("could not open the folder {}: {e}", folder.display()),
+    })?;
+    let mut files: Vec<String> = entries
         .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file() && path.to_string_lossy().ends_with(".project.json"))
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".project.json") || name.ends_with(".project.jsonc"))
         .collect();
     files.sort();
-    files.into_iter().next()
+    match DEFAULT_PROJECTS.into_iter().find(|default| files.iter().any(|name| name == default)) {
+        Some(default) => Ok(default.to_string()),
+        None => files
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("{} has no Rojo project file (default.project.json)", folder.display())),
+    }
 }
 
 /// The place folders in a game folder, for New game to offer: the folder itself and folders up to
@@ -74,7 +102,7 @@ fn project_file(folder: &Path) -> Option<PathBuf> {
 /// package folders. Sorted by path.
 pub fn place_folders(game: &Path) -> Vec<PathBuf> {
     fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-        if project_file(dir).is_some() {
+        if project_file(dir).is_ok() {
             out.push(dir.to_path_buf());
         }
         if depth == 2 {
@@ -129,7 +157,14 @@ mod tests {
         let outside = project(&inner, Some(&inner));
         assert_eq!(outside, Found { name: Some("Shop".into()), mode: None });
 
+        // A folder with only an unnamed default.project.jsonc is a place named after the folder, as
+        // in Rojo.
+        let arena = game.join("Arena");
+        write(&arena.join("default.project.jsonc"), "// Arena\n{ \"tree\": {}, }");
+        assert_eq!(project_file(&arena), Ok("default.project.jsonc".into()));
+        assert_eq!(project(&arena, Some(game)).name, Some("Arena".into()));
+
         let folders = place_folders(game);
-        assert_eq!(folders, vec![inner, lobby], "depth first, by name");
+        assert_eq!(folders, vec![arena, inner, lobby], "depth first, by name");
     }
 }

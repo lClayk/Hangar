@@ -10,7 +10,7 @@ use rbx_dom_weak::types::{Attributes, Enum, Variant};
 use rbx_dom_weak::{WeakDom, types::Ref};
 
 use crate::lua;
-use crate::project::{JsonModel, Meta, Project, ProjectNode, parse_json};
+use crate::project::{DEFAULT_PROJECTS, JsonModel, Meta, Project, ProjectNode, parse_json};
 use crate::value;
 use crate::vfs::{Kind, Parsed, Vfs, normalize};
 
@@ -175,6 +175,7 @@ pub(crate) const DEFAULT_RULES: &[(&str, Middleware, &str)] = {
         ("*.luau", Script(Module), ".luau"),
         ("*.lua", Script(Module), ".lua"),
         ("*.project.json", Project, ".project.json"),
+        ("*.project.jsonc", Project, ".project.jsonc"),
         ("*.model.json", JsonModel, ".model.json"),
         ("*.meta.json", Ignore, ".meta.json"),
         ("*.json", Json, ".json"),
@@ -340,7 +341,7 @@ impl<'a> Builder<'a> {
             return None;
         }
         self.roots.push(file.to_path_buf());
-        let parsed = self.vfs.load(file, |bytes| Ok(Parsed::Project(Project::parse(text(bytes)?)?)))?;
+        let parsed = self.vfs.load(file, |bytes| Ok(Parsed::Project(Project::parse(text(bytes)?, file)?)))?;
         let Parsed::Project(project) = &*parsed else { return None };
         let dir = file.parent()?.to_path_buf();
         let ctx = match ctx.enter(project, &dir) {
@@ -473,8 +474,8 @@ impl<'a> Builder<'a> {
         let hint = self.class_hint.take();
         let list = self.vfs.list(dir);
         let has = |name: &str| list.iter().any(|(n, k)| n == name && *k == Kind::File);
-        if has("default.project.json") {
-            return self.project(ctx, &dir.join("default.project.json"));
+        if let Some(project) = DEFAULT_PROJECTS.iter().find(|&&name| has(name)) {
+            return self.project(ctx, &dir.join(project));
         }
         let name = dir.file_name()?.to_str()?.to_string();
         let init = INIT_FILES

@@ -5,12 +5,12 @@
 //! gives the same ids in every run (a Studio opened from an earlier build still matches), and two
 //! builds match up by comparing ids. A renamed instance is a new node.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use rbx_dom_weak::types::Variant;
 
-use crate::snapshot::Node;
+use crate::snapshot::{Node, attribute_text};
 use crate::{Added, Id, Patch, Updated, dom, value, writeback};
 
 /// The root node's id.
@@ -107,8 +107,54 @@ fn service_attributes(old: &Node, new: &Node, errors: &mut Vec<String>) -> Optio
     dom::model(&stand_in, None, false).map_err(|e| errors.push(format!("{}: {e}", new.name))).ok()
 }
 
+/// A node's `Rojo_Target_<Property>` attributes, as (property, the `Rojo_Id` it points at). A model
+/// file's own refs are left out: they go by index in the file, which a rewrite from Studio shifts.
+fn targets(node: &Node) -> Vec<(&str, &str)> {
+    let Some(Variant::Attributes(attributes)) = node.props.get("Attributes") else { return Vec::new() };
+    attributes
+        .iter()
+        .filter_map(|(key, value)| Some((key.strip_prefix("Rojo_Target_")?, attribute_text(value)?)))
+        .collect()
+}
+
+/// Live sync sends an updated instance alone and the bridge keeps the references it has, so it
+/// cannot point one at another instance. Each it would need to is an error, never dropped silently.
+fn unsynced(node: &Node, property: &str) -> String {
+    format!(
+        "{}.{property} is a reference, which live sync does not set in Studio; a place built from files has it",
+        node.name
+    )
+}
+
+/// References an update changed.
+fn changed_refs(old: &Node, new: &Node, errors: &mut Vec<String>) {
+    let (before, after) = (targets(old), targets(new));
+    let differ = after.iter().filter(|t| !before.contains(t)).chain(before.iter().filter(|t| !after.contains(t)));
+    let properties: BTreeSet<&str> = differ.map(|(property, _)| *property).collect();
+    errors.extend(properties.into_iter().map(|property| unsynced(new, property)));
+}
+
+/// References from an added subtree to instances outside it; those inside travel in its model.
+fn outside_refs(root: &Node, errors: &mut Vec<String>) {
+    fn each<'a>(node: &'a Node, f: &mut dyn FnMut(&'a Node)) {
+        f(node);
+        for child in &node.children {
+            each(child, f);
+        }
+    }
+    let mut ids = HashSet::new();
+    each(root, &mut |node| ids.extend(node.reference_id()));
+    each(root, &mut |node| {
+        for (property, id) in targets(node) {
+            if !ids.contains(id) {
+                errors.push(unsynced(node, property));
+            }
+        }
+    });
+}
+
 /// Diffs `old` against `new`, two versions of the node `id`, into `patch`. Errors are models that
-/// could not be written.
+/// could not be written, and references live sync cannot set.
 pub(crate) fn diff(old: &Node, new: &Node, id: &str, patch: &mut Patch, errors: &mut Vec<String>) {
     let source = match new.props.get("Source") {
         Some(Variant::String(s)) if old.props.get("Source") != new.props.get("Source") => Some(s.clone()),
@@ -118,6 +164,9 @@ pub(crate) fn diff(old: &Node, new: &Node, id: &str, patch: &mut Patch, errors: 
     let service = value::is_service(&new.class);
     let properties = if changed && service { service_properties(old, new, errors) } else { None };
     let attributes = if changed && service { service_attributes(old, new, errors) } else { None };
+    if changed && !service {
+        changed_refs(old, new, errors);
+    }
     let model = if changed && !service {
         dom::model(new, None, false).map_err(|e| errors.push(format!("{}: {e}", new.name))).ok()
     } else {
@@ -148,6 +197,7 @@ pub(crate) fn diff(old: &Node, new: &Node, id: &str, patch: &mut Patch, errors: 
             Some(before) => diff(before, child, child_id, patch, errors),
             None => match dom::model(child, Some(child_id), true) {
                 Ok(model) => {
+                    outside_refs(child, errors);
                     let mut owned = Vec::new();
                     owned_ids(child, child_id, &mut owned);
                     patch.added.push(Added { parent: id.to_string(), model, owned });

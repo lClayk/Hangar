@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use hangar_control::{Client, ClientError, ClientInfo, ControlServer, ImportFolder, Register, SyncCall, SyncReply};
+use hangar_core::discover::project_file;
 use hangar_server::{Attach, BRIDGE_PORT, Connection, Event, Host, OutputBatch, Poll, Route, Server, TargetId, plugin};
-use hangar_sync::{Format, Tree, Watcher};
+use hangar_sync::{Format, ProjectInfo, Tree, Watcher, is_project_file, project_info};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -114,13 +115,13 @@ impl Args {
         let path = self.folder()?;
         if path.is_file() {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if !name.ends_with(".project.json") {
+            if !is_project_file(&name) {
                 return Err(format!("{} is not a Rojo project file", path.display()));
             }
             let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
             return Ok((folder, name));
         }
-        let file = hangar_server::project_file(&path)?;
+        let file = project_file(&path)?;
         Ok((path, file))
     }
 
@@ -132,24 +133,19 @@ impl Args {
     }
 }
 
-/// The project's name, from its file; else the folder's.
-fn project_name(folder: &Path, file: &str) -> String {
-    let named = std::fs::read(folder.join(file))
-        .ok()
-        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
-        .and_then(|project| Some(project.get("name")?.as_str()?.to_string()));
-    named.unwrap_or_else(|| folder.file_name().map_or_else(|| "project".into(), |n| n.to_string_lossy().into_owned()))
-}
-
 fn data_dir() -> Result<PathBuf, String> {
     hangar_core::data_dir().ok_or_else(|| "No data folder found; set HANGAR_DATA_DIR".into())
 }
 
-/// Every Studio that connects syncs the one project served; without one, Studios still connect
-/// (for import).
+/// Every Studio that connects syncs the one project served, unless its `servePlaceIds` leaves the
+/// Studio's place out; without one, Studios still connect (for import).
 struct Cli {
     target: Option<TargetId>,
     name: String,
+    /// The project's `servePlaceIds`.
+    place_ids: Option<Vec<u64>>,
+    /// Places refused so far, each said once.
+    refused: Mutex<HashSet<u64>>,
 }
 
 /// Log lines too routine to print; everything else the server logs (errors, Studio edits written
@@ -179,8 +175,12 @@ impl Host for Cli {
         }
     }
 
-    fn route(&self, _: u64, _: &Poll, _: Option<Connection>) -> Route {
-        Route { target: self.target.clone(), ..Route::default() }
+    fn route(&self, _: u64, poll: &Poll, _: Option<Connection>) -> Route {
+        let listed = self.place_ids.as_ref().is_none_or(|ids| ids.contains(&poll.place_id));
+        if !listed && self.refused.lock().unwrap_or_else(|p| p.into_inner()).insert(poll.place_id) {
+            println!("Not syncing place {}: the project's servePlaceIds leaves it out", poll.place_id);
+        }
+        Route { target: self.target.clone().filter(|_| listed), ..Route::default() }
     }
 
     fn route_output(&self, _: &OutputBatch, _: Option<Connection>) -> Option<TargetId> {
@@ -197,9 +197,11 @@ fn in_use(port: u16, error: std::io::Error) -> String {
 fn serve(args: Args) -> Result<(), String> {
     let (folder, file) = args.project()?;
     let port = args.port()?;
-    let name = project_name(&folder, &file);
+    let ProjectInfo { name, serve_place_ids } = project_info(&folder.join(&file))?;
     let id = TargetId::place(&name);
-    let server = Server::new(data_dir()?, Cli { target: Some(id.clone()), name: name.clone() });
+    let cli =
+        Cli { target: Some(id.clone()), name: name.clone(), place_ids: serve_place_ids, refused: Mutex::default() };
+    let server = Server::new(data_dir()?, cli);
     server.listen(port).map_err(|e| in_use(port, e))?;
     server.add_target(&id, &folder, Some(file.clone()));
     server.start(&id)?;
@@ -308,7 +310,7 @@ const PROJECT_TEMPLATE: &str = r#"{
 /// Make a Rojo project in `folder`: a project file and a script each for the server, the client
 /// and shared code. Refuses a folder that already has a project.
 fn init(folder: PathBuf) -> Result<(), String> {
-    if hangar_server::project_file(&folder).is_ok() {
+    if project_file(&folder).is_ok() {
         return Err(format!("{} already has a Rojo project", folder.display()));
     }
     let name = folder.file_name().map_or_else(|| "MyGame".into(), |n| n.to_string_lossy().into_owned());
@@ -416,7 +418,7 @@ mod tests {
         let tree = Tree::open(&folder.join("default.project.json")).unwrap();
         assert!(tree.errors().is_empty());
         assert!(!tree.build(Format::Rbxl).unwrap().is_empty());
-        assert_eq!(project_name(&folder, "default.project.json"), "MyGame");
+        assert_eq!(project_info(&folder.join("default.project.json")).unwrap().name, "MyGame");
         assert!(init(folder).is_err());
     }
 

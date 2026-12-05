@@ -132,10 +132,11 @@ fn files_keep_their_line_endings() {
 fn properties_go_to_the_meta_file_and_keep_its_other_keys() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());
-    // Version 3 -> 4 and a new tag; HangarId never reaches a file.
+    // Version 3 -> 4 and a new tag; markers (HangarId, other tools' `__` names) never reach a file.
+    let marked = [("Version", Variant::Float64(4.0)), ("HangarId", "x".into()), ("__MCPTopologyMode", "x".into())];
     let copy = InstanceBuilder::new("ModuleScript")
         .with_name("Util")
-        .with_property("Attributes", attributes(&[("Version", Variant::Float64(4.0)), ("HangarId", "x".into())]))
+        .with_property("Attributes", attributes(&marked))
         .with_property("Tags", Tags::from(vec!["Core".to_string(), "Shared".into(), "New".into()]));
     let done =
         write_back(dir.path(), &mut tree, |t| vec![Change::Properties { id: id(t, UTIL), model: Some(model(copy)) }]);
@@ -240,7 +241,7 @@ fn new_instances_become_files() {
     assert_eq!(text(dir.path(), "src/shared/Ui/Hud.client.luau"), "print('hud')");
     assert_eq!(
         json(dir.path(), "src/shared/Ui/Panel.model.json"),
-        json!({ "className": "Frame", "properties": { "Size": [[0.5, 0], [0, 40]] } })
+        json!({ "className": "Frame", "properties": { "Size": { "UDim2": [[0.5, 0], [0.0, 40]] } } })
     );
     assert_eq!(done.patch.unwrap().added.len(), 2, "the other Studios get both subtrees");
     let ids = |path: &str| Some(id(&tree, &format!("ReplicatedStorage/Shared/{path}")));
@@ -364,6 +365,19 @@ fn declared_and_generated_instances_are_not_written() {
     assert!(skipped[0].1.contains("default.project.json"));
     assert_eq!(skipped[1].0, "Workspace/Wall");
     assert!(skipped[2].1.contains("Data.json"), "{}", skipped[2].1);
+}
+
+#[test]
+fn reference_changes_are_reported_as_not_written() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![Change::from_json(&json!({ "kind": "refs", "id": id(t, UTIL), "names": ["Value"] })).unwrap()]
+    });
+    assert!(done.files.is_empty() && done.patch.is_none());
+    let skipped: Vec<String> = done.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
+    assert_eq!(skipped.len(), 1);
+    assert!(skipped[0].starts_with(&format!("{UTIL}: Value is a reference")), "{skipped:?}");
 }
 
 #[test]
