@@ -255,6 +255,8 @@ pub struct Tree {
     /// Big files writeback wrote last, by a hash of what it wrote: one rewritten again is not
     /// journaled again, so the journal keeps it as it was before writeback first wrote it.
     rewritten: HashMap<PathBuf, u64>,
+    /// How instances writeback deleted were laid out, oldest first (see `writeback::Former`).
+    formers: VecDeque<writeback::Former>,
 }
 
 impl Tree {
@@ -272,6 +274,7 @@ impl Tree {
             legacy: true,
             index: OnceLock::new(),
             rewritten: HashMap::new(),
+            formers: VecDeque::new(),
         };
         let Some(root) = tree.snapshot() else {
             let reason = tree

@@ -400,6 +400,41 @@ fn adopt(shape: &Shape, found: Option<(&Node, &str)>, out: &mut Vec<Option<Id>>)
     }
 }
 
+/// How many deleted layouts writeback remembers (see `Former`).
+pub(crate) const FORMERS_KEPT: usize = 4096;
+
+/// How a deleted instance was laid out when that differs from what writeback makes by default, so
+/// an instance added back with the same name and class (an undo, a cut and paste) gets it again.
+pub(crate) struct Former {
+    dir: PathBuf,
+    name: String,
+    class: String,
+    form: Form,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// A script in a `.lua` file.
+    Lua,
+    /// A directory.
+    Dir,
+    /// An XML model file.
+    Xml,
+}
+
+/// The `Former` of `node`, deleted from `path` (a directory when `dir`), if it needs one.
+fn former_of(node: &Node, path: &Path, dir: bool) -> Option<Former> {
+    let ext = path.extension().and_then(|ext| ext.to_str());
+    let form = match (dir, ext) {
+        (true, _) => Form::Dir,
+        (false, Some("lua")) => Form::Lua,
+        (false, Some("rbxmx")) => Form::Xml,
+        _ => return None,
+    };
+    let (name, class) = (node.name.clone(), node.class.clone());
+    Some(Former { dir: path.parent()?.to_path_buf(), name, class, form })
+}
+
 /// Where an instance's content lives.
 enum Where {
     /// A file that is the whole instance: a script or a data file.
@@ -858,15 +893,15 @@ impl<'a> Plan<'a> {
             Where::Model { file, root } if root != id => drop(self.model(&file, &root).removed.insert(id.into())),
             Where::Model { file, .. } | Where::File(file) => {
                 let meta = meta_for(node, &file);
+                self.forgotten.extend(former_of(node, &file, false));
                 self.push(REMOVE, Op::Delete { path: file });
                 if meta.is_file() {
                     self.push(REMOVE, Op::Delete { path: meta });
                 }
-                formers_of(node, &mut self.forgotten);
             }
             Where::Dir(dir) => {
+                self.forgotten.extend(former_of(node, &dir, true));
                 self.push(REMOVE, Op::Delete { path: dir });
-                formers_of(node, &mut self.forgotten);
             }
             Where::Project => return Err(self.declared()),
         }
@@ -880,7 +915,7 @@ impl<'a> Plan<'a> {
     fn former(&self, dir: &Path, name: &str, class: &str) -> Option<Form> {
         let same = |former: &&Former| former.dir == dir && former.name == name && former.class == class;
         let found = self.forgotten.iter().rev().find(same).or_else(|| self.tree.formers.iter().rev().find(same));
-        found.map(|former| former.form.clone())
+        found.map(|former| former.form)
     }
 
     fn added(&mut self, index: usize, parent: &str, model: &[u8], holds: bool) -> Result<(), String> {
@@ -1001,6 +1036,7 @@ impl<'a> Plan<'a> {
         let mut props = kept(class, instance.properties.iter().map(|(k, v)| (k.as_str(), v)), false);
         let children = instance.children().to_vec();
         let apart = !shared_names(dom, &children);
+        let former = self.former(dir, name, class);
         if is_script(class) && (children.is_empty() || apart) {
             let source = match props.remove("Source") {
                 Some(Variant::String(source)) => source,
@@ -1012,7 +1048,11 @@ impl<'a> Plan<'a> {
             if implied.is_some() && implied == context {
                 props.remove("RunContext");
             }
-            let (folder, file, meta) = match children.is_empty() {
+            let suffix = match former {
+                Some(Form::Lua) => suffix.strip_suffix('u').unwrap_or(suffix),
+                _ => suffix,
+            };
+            let (folder, file, meta) = match children.is_empty() && former != Some(Form::Dir) {
                 true => (None, dir.join(file_for(name, suffix)?), dir.join(format!("{name}.meta.json"))),
                 false => {
                     let folder = dir.join(name);
@@ -1025,7 +1065,10 @@ impl<'a> Plan<'a> {
             for child in children {
                 self.create(folder.as_deref().expect("children make a folder"), dom, child, false)?;
             }
-        } else if apart && (class == "Folder" || ((holds || holds_script(dom, r)) && fits_json(class, &props))) {
+        } else if apart
+            && (class == "Folder"
+                || ((holds || former == Some(Form::Dir) || holds_script(dom, r)) && fits_json(class, &props)))
+        {
             // A directory without an init script is a Folder unless its init.meta.json names a class.
             let folder = dir.join(name);
             self.claim(&folder)?;
@@ -1037,7 +1080,14 @@ impl<'a> Plan<'a> {
         } else {
             let mut inside = HashSet::new();
             collect_refs(dom, r, &mut inside);
-            match dom_json(dom, r, true, &inside) {
+            match dom_json(dom, r, true, &inside).filter(|_| former != Some(Form::Xml)) {
+                None if former == Some(Form::Xml) => {
+                    let path = dir.join(file_for(name, ".rbxmx")?);
+                    self.claim(&path)?;
+                    let mut bytes = Vec::new();
+                    rbx_xml::to_writer_default(&mut bytes, dom, &[r]).map_err(|e| format!("could not write: {e}"))?;
+                    self.push(ADD, Op::Write { path, bytes });
+                }
                 Some(json) => {
                     let path = dir.join(file_for(name, ".model.json")?);
                     self.claim(&path)?;
