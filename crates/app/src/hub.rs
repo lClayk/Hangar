@@ -1041,13 +1041,17 @@ impl Hub {
         if let Some(status) = self.engine.status(&id) {
             let result = if new_ids != ids || new_folder != folder {
                 let running = status.sync.state != hangar_core::SyncState::Off;
-                self.engine.remove_place(&key).and_then(|()| match running {
-                    true => self.engine.add_place(&key, &new_folder, published, mode.clone()).and_then(|_| {
-                        self.apply_flags(workspace, name);
-                        self.engine.serve(&id).map(drop)
-                    }),
-                    false => Ok(()),
-                })
+                // Removing it forgets it even when its Studio could not be closed, so it is added
+                // again either way, and that error still shows.
+                let removed = self.engine.remove_place(&key);
+                let added = self.engine.add_place(&key, &new_folder, published, mode.clone()).and_then(|_| {
+                    self.apply_flags(workspace, name);
+                    match running {
+                        true => self.engine.serve(&id).map(drop),
+                        false => Ok(()),
+                    }
+                });
+                removed.and(added)
             } else {
                 self.engine.set_mode(&id, mode.clone())
             };
@@ -1961,8 +1965,10 @@ impl Handler for Hub {
             let key = place_key(workspace, &place);
             // In the game folder itself an agent works in the place's own Studio (lane 0) while it is
             // open and syncing, as the user does; files must reach it, so never a protected one.
+            let syncing = self.engine.status(&TargetId::place(&key)).map(|s| s.sync.state);
             let own = lane_key(&copy) == lane_key(game)
                 && !w.protects(found)
+                && syncing.is_some_and(|state| state != hangar_core::SyncState::Off)
                 && self.engine.studios().iter().any(|s| s.syncs.as_deref() == Some(key.as_str()));
             let target = match own {
                 true => TargetId::place(&key),
