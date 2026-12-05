@@ -174,7 +174,7 @@
   }
 }
 
-/* The privacy policy page: PRIVACY.md rendered as plain, readable prose. */
+/* The text pages (docs and privacy policy): Markdown rendered as plain, readable prose. */
 .policy {
   font-size: 15px;
   line-height: 1.65;
@@ -193,21 +193,43 @@
   font-size: 13.5px;
 }
 .policy h2 {
-  margin-top: 2.5rem;
-  font-size: 18px;
+  margin-top: 3rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--color-divider);
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--color-title);
+  scroll-margin-top: 1rem;
+}
+.policy h1 + h2 {
+  margin-top: 1.5rem;
+  padding-top: 0;
+  border-top: 0;
+}
+.policy h3 {
+  margin-top: 1.75rem;
+  font-size: 15px;
   font-weight: 600;
   color: var(--color-title);
 }
 .policy p,
-.policy ul {
+.policy ul,
+.policy ol,
+.policy table,
+.policy pre {
   margin-top: 0.85rem;
 }
 .policy ul {
   padding-left: 1.2rem;
   list-style: disc;
 }
+.policy ol {
+  padding-left: 1.4rem;
+  list-style: decimal;
+}
 .policy li + li {
-  margin-top: 0.4rem;
+  margin-top: 0.35rem;
 }
 .policy li::marker {
   color: var(--color-faint);
@@ -218,11 +240,49 @@
 }
 .policy code {
   font-family: var(--font-mono);
-  font-size: 0.88em;
+  font-size: 0.86em;
   color: var(--color-nav);
+}
+.policy :not(pre) > code {
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+  background: var(--color-card);
+}
+.policy pre {
+  overflow-x: auto;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-panel);
+  line-height: 1.55;
+}
+.policy table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.policy th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--color-faint);
+  font-size: 12.5px;
+}
+.policy th,
+.policy td {
+  padding: 0.5rem 1rem 0.5rem 0;
+  border-bottom: 1px solid var(--color-divider);
+  vertical-align: top;
+}
+@media (min-width: 640px) {
+  .policy td:first-child {
+    white-space: nowrap;
+  }
 }
 .policy a {
   text-decoration: underline;
   text-decoration-color: var(--color-border-2);
   text-underline-offset: 2px;
+}
+.policy a:hover {
+  text-decoration-color: var(--color-muted);
 }

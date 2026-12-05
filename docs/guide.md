@@ -1,0 +1,168 @@
+# Hangar guide
+
+Hangar is in beta. Report bugs on [GitHub Issues](https://github.com/lClayk/Hangar/issues). Attach `logs/hangar.log` (Settings > About > Logs), after removing place IDs, names and paths.
+
+## Install
+
+1. Download the ZIP from [Releases](https://github.com/lClayk/Hangar/releases).
+2. Extract the whole ZIP. Running Hangar.exe from inside the ZIP doesn't work, and Hangar says so.
+3. Run Hangar.exe from the extracted folder.
+
+Hangar is new and unsigned, so Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**. Antivirus may also flag it, since it is a new unsigned app that updates itself.
+
+**macOS (unstable).** A macOS build is on Releases too. It has never run on a real Mac and may break. Windows is the supported platform.
+
+## Setup
+
+1. Launch Hangar.
+2. Setup walks you through a theme, Claude Code and Codex, the Studio plugin, your first game, what Hangar may send and whether it starts with Windows. Settings > About > Setup runs it again.
+3. Hangar then lives in the tray (the menu bar on macOS). Closing the window frees its memory; agents keep working.
+
+Start with Windows (Open at login on macOS) is only on if you leave it on in setup's last step. Settings > About changes it later.
+
+## Agents
+
+**Connect.** Settings > Agents adds Hangar to Claude Code or Codex, or copies the command for any other MCP client. Claude Code gets it at user scope, so every Claude Code session, in any folder, carries Hangar's tools. Codex servers are always global. An agent belongs to the game whose folder it works in, or whose repo it is a worktree of, so set each game's folder on its Game page. An agent that starts in a Rojo project no game has yet adds it as a new game (its git repo, or else the folder), with the place folders New game would offer.
+
+**Watch.** Each session appears when it connects, named after its tool and folder ("Claude Code in MyGame"). Its page shows:
+
+- files it changed and synced
+- Studio changes, with revert
+- Studio's Output, DataStore reads and playtests
+- anything waiting on you
+
+To copy Output, select lines: drag or Shift+click for a range, Ctrl+click to add or remove one. The copy button and Ctrl+C copy the selected lines the Warn or Err filter shows, or every shown line when none is selected.
+
+Agents may name their work with the `task` tool; nothing requires it. **End session** revokes its tools, closes its Studio and tells the agent you ended it. **Settle**, beside End session or Remove on an agent's page or in its menu, takes any agent out of the sidebar and Overview. Settled agents sit folded under **Settled N** at the end of the sidebar's agents, unfolded while one of them is open, and one comes back by itself when it asks for an approval. Their events stay in Activity.
+
+**Guidance.** Agents start knowing the game's places, experiences, keys and rules. Settings > Advanced holds the instructions they get on connect; edit any block, or Reset it.
+
+## Places and sync
+
+A place is a Rojo project folder, used as it is. Each place picks a sync tool:
+
+| Tool | What runs |
+| --- | --- |
+| **Hangar** (default) | Hangar's own two-way sync. No server process. |
+| **Rojo**, **Argon** | That tool's server and its own Studio plugin. |
+| **Custom** | Any command; `{project}` and `{port}` are filled in. |
+| **None** | Nothing. |
+
+**Hangar sync.** File edits reach Studio, and Studio edits come back as files. Files it overwrites are copied to the journal first. If Studio and the files disagree when a Studio connects, you pick which side wins. `sourcemap.json` stays current for luau-lsp.
+
+**Rojo.** With the Rojo plugin from Settings > Agents, Rojo connects by itself and you approve its first sync in Hangar. Hangar restarts a crashed server, keeps the last 20 things Rojo removed that only existed in Studio (Backups), and Pull from Studio writes Studio back to files with `rojo syncback` (Rojo 7.7+).
+
+**A place's menu** has Open in Studio, Install tools (`rokit install` and `wally install`), Import place (turns the open place into a new project) and these switches:
+
+- **Two-way sync**: Studio edits come back as files. On by default.
+- **Protected**: keeps files out of the live place's Studio. Off by default.
+- **Playtest sync**: sends file edits into a running playtest. Running scripts keep their old code until restart. Turn it on first in Settings > Places > Advanced.
+
+Defaults for new places are in Settings > Places. Click a place's sync status for diagnostics: each Studio's revision, file errors and the sync log. In Team Create, one Studio syncs and the others show who.
+
+## Lanes
+
+- **One agent:** an agent in the game folder uses your open Studio, like you would. Agents there share it, and it stays open when they leave.
+- **Several agents:** an agent in its own working copy, like a git worktree, gets a **lane**: its own Studio, synced from its copy. It opens shown unless the agent hides it; Settings > Agents > New Studio windows can force shown or hidden. Agents in the same folder share a lane.
+
+Lanes show under their place on the Places page, with their changed files. The eye in the title bar counts hidden Studios and lets you show or close them; the tray lists them too.
+
+Playtests in a hidden Studio never grab your cursor. Keep your cursor in Settings > Agents sets whether agents may ask for the same in a shown Studio.
+
+## Keys and rules
+
+Paste an Open Cloud key and Hangar reads its expiry, scopes and the experiences it reaches, and names its owner (@user or group) and those experiences. Secrets are stored in Windows Credential Manager or the macOS Keychain. Agents never see them. When a key reaches experiences that aren't a game yet, Keys offers to add them.
+
+Each game sets a rule per action (read or write DataStores, publish, run Luau, upload assets, edit products), separately for live and test:
+
+- **Allow**: the agent goes ahead.
+- **Ask**: an approval waits in your Inbox. Allow once or for the session.
+- **Deny**: refused.
+
+A new game allows everything on test. On live it allows reading DataStores and running Luau, and asks for the rest. Agents act on the test experience unless they name live.
+
+When several keys reach an experience, Hangar picks, per action, a key with that action's scope there, preferring the one that expires last. Rules shows that key under each rule, "+N" for other keys (hover to compare them), and "No key" in orange when nothing can do an action you allow. Agents are told the same gaps.
+
+## Workspaces
+
+The title bar's switcher picks a workspace, a group of games, or All games:
+
+- Overview, Inbox and Activity cover every game in it, each row named by its game. Approvals from all of them land in one Inbox.
+- Places lists every game's places, so you can start and stop their syncs from one page.
+- The sidebar lists its agents and its games. Drag a game to reorder them. A dot shows a game with an agent running (yellow) or waiting on you (orange).
+- Clicking a game opens its pages (Game, Places, Rules, Skills). Its Game page holds the setup checklist and its Workspace field.
+
+New workspace and Edit workspace in the switcher pick the games; a game's Workspace field does the same one game at a time. To pick one game at a time instead, set Settings > Appearance > Switch between to Games.
+
+## Studio tools
+
+Hangar MCP gives agents Studio itself:
+
+| Tool | Does |
+| --- | --- |
+| `tree`, `search`, `inspect` | Look around. Synced instances name their file. |
+| `instance` | Create, change, move and delete, in one undo step. |
+| `script` | Read and edit scripts. |
+| `run_luau` | Run Luau in Edit mode or a playtest's server. |
+| `playtest` | Solo or 2 to 8 clients; run code and get its result and Output. |
+| `studio_output` | New Output lines since the last read. |
+| `render` | An image of a part, model, GUI or the camera. |
+| `check` | Type check with luau-lsp. |
+
+A change to a synced instance is written to its file. Every tool waits until Studio has the agent's latest edits.
+
+## Studio plugin
+
+Install or update it in Settings > Agents. It does nothing in a Studio Hangar didn't open, apart from a Hangar button in the Plugins tab: click it, then Connect. Lane Studios connect on their own. Hangar carries plugin version 17; when a feature needs a newer plugin than yours, Hangar says so.
+
+## Skills
+
+A skill is a folder with a `SKILL.md`. A game's skills live in its repo's `.agents/skills` and show on its Skills page. Global skills live in `~/.agents/skills`, are shared by every game and have their own page, Global skills, at the bottom of the sidebar. It works before you add a game.
+
+- **Add skill** and **From GitHub** add to the page you're on.
+- **Found on this computer** copies skills in: `~/.claude/skills` and `~/.codex/skills` on Global skills, the repo's `.claude/skills` on the game's page.
+- **From GitHub** takes a link to a skill or a folder of skills. Private repos use your [GitHub CLI](https://cli.github.com) sign-in.
+
+Linked skills check for updates at most hourly. Update replaces the skill and keeps your edits in `SKILL.md.bak`; Keep local skips that version; Unlink stops checking.
+
+## macOS (unstable)
+
+The macOS build has never run on a real Mac. Expect breakage; Windows is the supported platform.
+
+- Hangar lives in the menu bar.
+- Hidden Studios hide like Cmd+H; their Dock icon stays.
+- Install tools and GitHub sign-in open in Terminal.
+- Clicking a notification doesn't open the Inbox.
+
+## Without the app
+
+The sync and the MCP server also run on their own, on Windows, macOS and Linux.
+
+**Hangar Sync** (`cargo build -p hangar-sync-cli --release`):
+
+```
+hangar-sync plugin install   # once, then restart Studio
+hangar-sync serve MyGame     # port 34881
+```
+
+In Studio, click Hangar in the Plugins tab, then Connect. Also `build` (place or model files), `sourcemap --watch` and `import`.
+
+**Hangar MCP** (`cargo build -p hangar-mcp --release`): add `HangarMCP` to your agent as a stdio server. It uses whatever owns the bridge port:
+
+- **the Hangar app:** every tool
+- **`hangar-sync serve`:** the Studio tools, with edits written to files
+- **nothing:** the Studio tools on the open place, no sync
+
+## Uninstall
+
+1. In Settings > Agents, Remove Hangar from Claude Code and Codex. Later, `claude mcp remove --scope user hangar` and `codex mcp remove hangar` do the same.
+2. Turn off Start with Windows (Open at login on macOS) in Settings > About.
+3. Quit Hangar from the tray (the menu bar on macOS).
+4. Delete the app folder (Hangar.app on macOS).
+5. Delete the data folder, `%LOCALAPPDATA%\Hangar` (`~/Library/Application Support/Hangar` on macOS). It holds your games, settings and logs.
+6. Delete your keys' secrets: in Credential Manager > Windows Credentials, the entries named `Hangar/key/...`. On macOS, the Keychain items with the service `Hangar`.
+7. Delete `HangarBridge.rbxm`, and `HangarRojo.rbxm` if you installed it, from Studio's Plugins folder (Plugins tab > Plugins Folder).
+
+## Privacy
+
+Hangar sends no usage data until setup ends, and then only what you turn on. Update checks go to GitHub from the first launch. Settings > Privacy has the switches, all off until you turn them on: active install counts, anonymous usage data and crash reports. Names, IDs, paths, code, keys and anything agents say are never sent on purpose. See what's sent opens the log of every event. Details are in the [privacy policy](../PRIVACY.md).

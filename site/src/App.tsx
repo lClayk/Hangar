@@ -13,6 +13,7 @@ const nav = [
   { href: "#agents", label: "Agents" },
   { href: "#mcp", label: "MCP" },
   { href: "#open-source", label: "Open source" },
+  { href: `${import.meta.env.BASE_URL}docs/`, label: "Docs" },
 ];
 
 export function App() {
@@ -54,6 +55,11 @@ function DownloadButton({ size = "md" }: { size?: "sm" | "md" }) {
       {size === "sm" ? "Download" : "Download for Windows"}
     </a>
   );
+}
+
+// Hangar is in beta: said next to the big download buttons, as plain text.
+function BetaTag() {
+  return <span className="text-[14px] text-faint">Beta</span>;
 }
 
 function Header() {
@@ -101,7 +107,10 @@ function Hero() {
           the rules you set.
         </p>
         <div className="rise-3 mt-9 flex flex-wrap items-center gap-x-7 gap-y-4">
-          <DownloadButton />
+          <span className="flex items-center gap-3">
+            <DownloadButton />
+            <BetaTag />
+          </span>
           {links.repo ? (
             <a href={links.repo} className="text-[15px] text-text transition-colors duration-150 hover:text-white">
               View source on GitHub
@@ -147,8 +156,8 @@ function Shot({ name, bare = false }: { name: keyof typeof shots; bare?: boolean
   const shot = shots[name];
   return (
     <picture className={`block overflow-hidden rounded-[14px] ${bare ? "" : "border border-white/[0.09] bg-black"}`}>
-      <source media="(max-width: 639px)" srcSet={`/shots/${name}-sm.webp`} width={shot.sm.w} height={shot.sm.h} />
-      <img src={`/shots/${name}.webp`} alt={shot.alt} width={shot.w} height={shot.h} loading="lazy" decoding="async" className="block h-auto w-full" />
+      <source media="(max-width: 639px)" srcSet={`${import.meta.env.BASE_URL}shots/${name}-sm.webp`} width={shot.sm.w} height={shot.sm.h} />
+      <img src={`${import.meta.env.BASE_URL}shots/${name}.webp`} alt={shot.alt} width={shot.w} height={shot.h} loading="lazy" decoding="async" className="block h-auto w-full" />
     </picture>
   );
 }
@@ -263,7 +272,7 @@ function Sync() {
       <div className="mt-20 grid items-start gap-8 border-t border-divider pt-12 sm:mt-28 lg:grid-cols-[minmax(0,22rem)_1fr] lg:gap-16">
         <div>
           <h3 className="text-[15px] font-medium text-title">Also a command line tool</h3>
-          <p className="mt-1.5 text-[15px] leading-[1.6] text-muted">The same sync without the app, for Windows, macOS and Linux.</p>
+          <p className="mt-1.5 text-[15px] leading-[1.6] text-muted">The same sync without the app, built from source on Windows, macOS and Linux.</p>
         </div>
         <Terminal />
       </div>
@@ -271,7 +280,7 @@ function Sync() {
   );
 }
 
-// Real hangar-sync commands from the README, for the standalone CLI.
+// Real hangar-sync commands from docs/guide.md, for the standalone CLI.
 function Terminal() {
   const lines: [string, string][] = [
     ["hangar-sync plugin install", "once, then restart Studio"],
@@ -306,7 +315,7 @@ const controlPoints: Point[] = [
   },
   {
     title: "Keys stay with you",
-    body: "Open Cloud keys live in Windows Credential Manager. Hangar picks one that reaches the game; agents never see it.",
+    body: "Open Cloud keys live in Windows Credential Manager or the macOS Keychain. Hangar picks one that reaches the game; agents never see it.",
   },
 ];
 
@@ -409,9 +418,9 @@ function Mcp() {
 }
 
 const pieces: { name: string; what: string; platforms: string }[] = [
-  { name: "Hangar", what: "The app. Places, sync, agents, keys and rules.", platforms: "Windows. macOS later." },
-  { name: "hangar-sync", what: "Hangar Sync as a command line tool, Rojo project compatible.", platforms: "Windows, macOS, Linux" },
-  { name: "HangarMCP", what: "Studio tools for any coding agent, as a stdio MCP server.", platforms: "Windows, macOS, Linux" },
+  { name: "Hangar", what: "The app. Places, sync, agents, keys and rules.", platforms: "Windows. macOS (unstable)." },
+  { name: "hangar-sync", what: "Hangar Sync as a command line tool, Rojo project compatible.", platforms: "Windows, macOS, Linux, from source" },
+  { name: "HangarMCP", what: "Studio tools for any coding agent, as a stdio MCP server.", platforms: "Windows, macOS, Linux, from source" },
 ];
 
 function OpenSource() {
@@ -451,10 +460,23 @@ function Download() {
         </h2>
         <p className="max-w-[34rem] text-[17px] leading-[1.6] text-muted">
           {links.release
-            ? "The app for Windows, with hangar-sync and HangarMCP for Windows, macOS and Linux."
+            ? "The app for Windows. hangar-sync and HangarMCP build from source on Windows, macOS and Linux."
             : "Downloads and source open with the first release."}
         </p>
-        {links.release && <DownloadButton />}
+        {links.release && (
+          <>
+            <span className="flex items-center gap-3">
+              <DownloadButton />
+              <BetaTag />
+            </span>
+            <p className="max-w-[34rem] text-[14px] leading-[1.6] text-faint">
+              <a href={links.release} className="text-text underline decoration-edge underline-offset-4 hover:text-white">
+                macOS (unstable)
+              </a>
+              : not yet tested on a real Mac, and it may break. Windows is the supported platform.
+            </p>
+          </>
+        )}
       </Container>
     </section>
   );
@@ -466,20 +488,24 @@ function Footer() {
       <Container className="flex flex-col gap-4 text-[13.5px] text-faint sm:flex-row sm:items-center sm:gap-8">
         <Logo className="text-[15px]" />
         <span>Open source under GPL-3.0</span>
-        <a href="/privacy/" className="hover:text-text">
+        <a href={`${import.meta.env.BASE_URL}docs/`} className="hover:text-text">
+          Docs
+        </a>
+        <a href={`${import.meta.env.BASE_URL}privacy/`} className="hover:text-text">
           Privacy policy
         </a>
         <a href="https://mein.online-impressum.de/clayk/" className="hover:text-text">
           Impressum
         </a>
-        <span className="sm:ml-auto">Not affiliated with Roblox Corporation.</span>
+        <span className="sm:ml-auto">Roblox is a trademark of Roblox Corporation. Hangar is not affiliated with it.</span>
       </Container>
       <Container>
         <p id="privacy" className="mt-6 max-w-[46rem] text-[13.5px] leading-[1.6] text-faint">
-          Privacy: this site counts page views with PostHog, without cookies and without keeping your IP address. On
-          first launch the app asks what it may send: a daily install count without an ID (on by default), and anonymous
-          usage data and crash reports (off). It never sends names of your games, their IDs, paths, code or keys, and
-          everything it sends is in a log you can open.
+          Privacy: this site counts page views with PostHog, without cookies, without storing anything in your browser
+          and without keeping your IP address. On first launch the app asks what it may send: a daily install count
+          without an install ID, anonymous usage data and crash reports, all off unless you turn them on. It never sends
+          names of your games, their IDs, paths, code or keys on purpose, and everything it sends is in a log you can
+          open.
         </p>
       </Container>
     </footer>
