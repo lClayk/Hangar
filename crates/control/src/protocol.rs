@@ -988,7 +988,7 @@ pub struct Skill {
 pub struct EndSession;
 
 /// hangar-sync import: makes a Rojo project in `folder`, absolute and empty or new, from the place
-/// open in the Studio that connected last. Needs no session, like `register`, since the folder
+/// open in the one connected Studio (several are refused). Needs no session, like `register`, since the folder
 /// need not be in any game. Answers `SyncReply::Imported`; a host without it answers 404.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ImportFolder {

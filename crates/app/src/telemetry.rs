@@ -683,7 +683,8 @@ fn scrub_path(path: &str) -> Option<String> {
 
 /// A panic message as sent: paths become their `scrub_path` form (or "<path>"), and a message
 /// that could still name something of the user's (a path, a run of 6+ digits such as an ID, an
-/// email, quoted text, the user's name) is withheld entirely.
+/// email, quoted text, the user's name) is withheld entirely. Rust quotes data in backticks and
+/// single quotes ("inside 'ü' of `MyGame`"), so only its own fixed words may be in backticks.
 fn scrub_message(message: &str, user: &[String]) -> Option<String> {
     let first = message.lines().next().unwrap_or("").trim();
     let pathy = |word: &str| word.contains('\\') || word.contains(":/") || word.starts_with('/');
@@ -702,7 +703,10 @@ fn scrub_message(message: &str, user: &[String]) -> Option<String> {
     });
     let lower = text.to_lowercase();
     let named = user.iter().any(|name| lower.contains(&name.to_lowercase()));
-    let risky = long_digits || named || text.contains(['"', '@', '\\']) || text.contains(":/");
+    const RUST: [&str; 6] = ["Result::unwrap()", "Result::unwrap_err()", "Option::unwrap()", "Err", "Ok", "None"];
+    let ticked = text.split('`').skip(1).step_by(2).any(|span| !RUST.contains(&span));
+    let single = text.split(' ').any(|word| word.starts_with('\''));
+    let risky = long_digits || named || ticked || single || text.contains(['"', '@', '\\']) || text.contains(":/");
     (!risky && !text.is_empty()).then(|| text.chars().take(200).collect())
 }
 
@@ -921,6 +925,10 @@ stack backtrace:
         assert_eq!(scrub_message("place 123456 not found", &user), None);
         assert_eq!(scrub_message(r#"called `Result::unwrap()` on an `Err` value: "MyGame""#, &user), None);
         assert_eq!(scrub_message("Alex's folder", &user), None);
+        let boundary = "byte index 3 is not a char boundary; it is inside 'ü' (bytes 2..4) of `Lobby`";
+        assert_eq!(scrub_message(boundary, &user), None);
+        let unwrap = "called `Option::unwrap()` on a `None` value";
+        assert_eq!(scrub_message(unwrap, &user).as_deref(), Some(unwrap));
         assert_eq!(
             scrub_message("index out of bounds: the len is 3 but the index is 7", &user).as_deref(),
             Some("index out of bounds: the len is 3 but the index is 7")

@@ -599,11 +599,7 @@ pub fn rm_offers(config: &[u8], added: &[&Path]) -> Result<Vec<RmOffer>, String>
 /// live experience yet, this game takes the first other one as live; the rest go to a new game
 /// each. Unlinked projects come to this game. Worked out from the final selection, so unticking a
 /// project hands its experience to the next.
-pub fn rm_route(
-    offers: &[RmOffer],
-    games: &[Workspace],
-    current: WorkspaceId,
-) -> (Vec<Option<RmDest>>, Option<u64>) {
+pub fn rm_route(offers: &[RmOffer], games: &[Workspace], current: WorkspaceId) -> (Vec<Option<RmDest>>, Option<u64>) {
     let game = games.iter().find(|w| w.id == current);
     let universe = |env| game.and_then(|w| w.experience(env)).map(|e| e.universe_id);
     let (mut live, test) = (universe(Env::Live), universe(Env::Test));

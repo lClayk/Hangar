@@ -1231,6 +1231,26 @@ impl Hub {
         });
     }
 
+    /// The place's own Studio (lane 0) back for a session that resumed after Hangar restarted, when its
+    /// entry last worked there and still may: it never closed it, it is in the game folder, and the
+    /// place syncs again and is not protected.
+    fn resumed_own(&self, w: &Workspace, entry: &Agent, copy: &Path) -> Option<SessionLane> {
+        if entry.lane != 0 || entry.place.is_empty() {
+            return None;
+        }
+        let closed = entry.events.iter().rev().find_map(|e| match &e.kind {
+            EventKind::Lane { open, .. } => Some(!open),
+            _ => None,
+        });
+        let place = w.places.iter().find(|p| p.name == entry.place)?;
+        let game = w.folder.as_deref()?;
+        let target = TargetId::place(&place_key(w.id, &place.name));
+        let syncing = self.engine.status(&target).is_some_and(|s| s.sync.state != hangar_core::SyncState::Off);
+        let may = closed != Some(true) && lane_key(copy) == lane_key(game) && !w.protects(place) && syncing;
+        let folder = lane_folder(game, &place.folder, copy).filter(|_| may)?;
+        Some(SessionLane { place: place.name.clone(), number: 0, folder, target })
+    }
+
     /// Removes the lanes no live session uses any more, off this thread: closes their Studios and
     /// stops their servers. Their files stay, and a place's own Studio (lane 0) stays open.
     fn close_lanes(&self, lanes: Vec<TargetId>) {
@@ -1706,6 +1726,7 @@ impl Handler for Hub {
                 let flags = (place.two_way, place.playtest_sync && playtest_sync);
                 Some(Relane { lane, mode: place.mode.clone(), flags, minutes })
             });
+            let own = w.agents.iter().find(|a| a.id == agent).and_then(|entry| self.resumed_own(&*w, entry, &copy));
             let (workspace, default_env) = (w.id, w.default_env());
             self.save(&state);
             self.save_agent(&state, workspace, agent);
@@ -1717,7 +1738,7 @@ impl Handler for Hub {
                 default_env,
                 client: call.client,
                 agents,
-                lane: None,
+                lane: own,
                 diffing: Diffing::Idle,
                 diffed: None,
             };
@@ -1739,9 +1760,19 @@ impl Handler for Hub {
         if !call.folder.is_absolute() {
             return Err(ControlError::bad("folder must be an absolute path."));
         }
-        let studio = self.engine.studios().into_iter().next();
-        let studio = studio.ok_or_else(|| ControlError::bad("No Studio is connected. Connect one first."))?;
-        let imported = self.engine.import(studio.bridge, &call.folder, &call.name).map_err(ControlError::bad)?;
+        // Never a guess between Studios: with several, which one connected last says nothing.
+        let studio = match self.engine.studios().as_slice() {
+            [] => return Err(ControlError::bad("No Studio is connected. Connect one first.")),
+            [only] => only.bridge,
+            several => {
+                return Err(ControlError::bad(format!(
+                    "{} Studios are connected, so which place to import is unclear. Close the others, or use \
+                     Import place in Hangar, which asks.",
+                    several.len()
+                )));
+            }
+        };
+        let imported = self.engine.import(studio, &call.folder, &call.name).map_err(ControlError::bad)?;
         Ok(SyncReply::Imported {
             imported: call.folder,
             files: imported.files.len(),
@@ -1875,7 +1906,7 @@ impl Handler for Hub {
             (Some(env), _) => {
                 let other = Env::ALL.into_iter().find(|&other| linked(other));
                 let next = match other {
-                    Some(other) => format!(" Leave out env to use {}, its only one.", other.label().to_lowercase()),
+                    Some(other) => format!(" Pass env {}, its only one.", other.label().to_lowercase()),
                     None => " Ask the user to add its universe ID on the game's page in Hangar.".into(),
                 };
                 return Err(ControlError::bad(format!(
@@ -3561,22 +3592,6 @@ mod tests {
     }
 
     #[test]
-    fn leaving_env_out_never_changes_a_live_only_game() {
-        let (_dir, hub) = hub();
-        hub.lock().account.workspaces[1].set_experience(Env::Test, None);
-        let session = register(&hub, &folder(&hub, 1)).unwrap().session;
-        let call = |action: &str, params: Value| -> ActionRequest {
-            serde_json::from_value(json!({"action": action, "params": params})).unwrap()
-        };
-        let write = call("write_datastore", json!({"datastore": "PlayerData", "entry": "1", "value": 1}));
-        let refused = hub.request(session, write).unwrap_err();
-        assert!(refused.message.contains("pass env live"), "{}", refused.message);
-        // A read still goes to live; it fails only for the demo key's missing secret.
-        let read = hub.request(session, call("read_datastore", json!({"datastore": "PlayerData", "entry": "1"})));
-        assert!(!read.is_err_and(|e| e.message.contains("pass env")));
-    }
-
-    #[test]
     fn an_ended_session_never_runs_what_the_user_allowed() {
         let (_dir, hub) = hub();
         let workspace = hub.lock().account.workspaces[0].id;
@@ -3716,14 +3731,14 @@ mod tests {
         let error = hub.request(session, publish(None)).unwrap_err();
         assert!(error.message.contains("removed in Hangar after you connected"), "{}", error.message);
         let error = hub.request(session, publish(Some("test"))).unwrap_err();
-        assert_eq!(
-            error.message,
-            "This game has no test experience in Hangar. Leave out env to use live, its only one."
-        );
+        assert_eq!(error.message, "This game has no test experience in Hangar. Pass env live, its only one.");
 
-        // A session that starts now reaches live, the only one, and the approval names what it builds.
+        // A session that starts now must name live, the only one, to change it; the approval names
+        // what it builds.
         let session = register(&hub, &game).unwrap().session;
-        let ActionReply::Pending { .. } = hub.request(session, publish(None)).unwrap() else { panic!() };
+        let error = hub.request(session, publish(None)).unwrap_err();
+        assert!(error.message.contains("pass env live"), "{}", error.message);
+        let ActionReply::Pending { .. } = hub.request(session, publish(Some("live"))).unwrap() else { panic!() };
         let state = hub.lock();
         let agent = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == session.0).unwrap();
         let EventKind::Approval(approval) = &agent.events.last().unwrap().kind else { panic!() };
@@ -3737,6 +3752,17 @@ mod tests {
         let game = folder(&hub, 0);
         let old = register(&hub, &game).unwrap().session;
         hub.task(old, task(Some("Fix the door"), None)).unwrap();
+        // It worked in a place's own Studio (lane 0).
+        let (workspace, place) = {
+            let mut state = hub.lock();
+            let w = &mut state.account.workspaces[0];
+            let place = w.places.iter().find(|p| p.mode == SyncMode::Hangar).unwrap().name.clone();
+            let entry = w.agents.iter_mut().find(|a| a.id.0 == old.0).unwrap();
+            entry.place = place.clone();
+            let (workspace, agent) = (w.id, entry.id);
+            hub.save_agent(&state, workspace, agent);
+            (workspace, place)
+        };
         let idle = register(&hub, &game).unwrap().session;
         drop(hub);
         let store = Store::new(dir.path().join("data"));
@@ -3770,7 +3796,12 @@ mod tests {
             pid: 0,
             resume: Some(old),
         };
+        let own = restarted.place_target(workspace, &place).unwrap();
+        restarted.engine.serve(&own).unwrap();
         assert_eq!(restarted.register(resume).unwrap().session, old);
+        let lane = restarted.lock().sessions[&old].lane.as_ref().map(|l| (l.number, l.target.clone()));
+        assert_eq!(lane, Some((0, own.clone())), "back in the place's own Studio, which syncs again");
+        restarted.engine.stop(&own);
         let state = restarted.lock();
         let back = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == old.0).unwrap();
         assert!(back.phase == Phase::Running && !back.settled && back.title == "Fix the door");

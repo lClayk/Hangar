@@ -513,7 +513,7 @@ fn all() -> Vec<(Offered, Value)> {
                     "properties": {
                         "action": {"type": "string", "enum": cloud_actions()},
                         "env": {"type": "string", "enum": ["live", "test"], "description": "Omit for the game's test \
-                            experience, or its only one"},
+                            experience, or its only one; changing a live-only game needs live"},
                         "params": cloud_params()}},
             }),
         ),
@@ -887,8 +887,7 @@ fn setup(info: &SetupInfo) -> String {
         RojoPluginState::RojoManager => "Rojo Manager's, which Hangar leaves alone".to_string(),
     };
     let studio = if info.studio { "installed" } else { "not found; the user installs it from create.roblox.com" };
-    let mut text = info.installed.as_ref().map(|done| format!("{done}
-")).unwrap_or_default();
+    let mut text = info.installed.as_ref().map(|done| format!("{done}\n")).unwrap_or_default();
     let _ = writeln!(text, "Studio plugin (bridge): {bridge}.");
     let _ = writeln!(text, "Rojo plugin: {rojo}. The user installs and updates it in Settings > Agents.");
     let _ = write!(text, "Roblox Studio: {studio}.");
