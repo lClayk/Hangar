@@ -159,6 +159,14 @@ fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Hands a link (`roblox-studio:...`) to the app registered for it.
+pub fn open_link(link: &str) -> std::io::Result<()> {
+    match Command::new("open").arg(link).status()?.success() {
+        true => Ok(()),
+        false => Err(std::io::Error::other("macOS could not open the link")),
+    }
+}
+
 /// An error dialog, for when the host cannot start.
 pub fn show_error(text: &str) {
     let script = format!("display alert {} message {} as critical", quoted("Hangar could not start"), quoted(text));

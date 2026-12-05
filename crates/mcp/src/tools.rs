@@ -75,11 +75,15 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "places",
                 "description": "The game's places: live and test place IDs, project folder, sync mode and state, \
-                    lanes in use. open opens a place in a Studio the user sees, as Open in Studio in Hangar does; \
-                    for your own work, use lane open.",
+                    lanes in use. open opens a place in a Studio the user sees: one of the game's by name, as Open \
+                    in Studio in Hangar does, or any published place by place_id, and with version a saved version \
+                    of either, which nothing syncs. For your own work, use lane open.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["list", "open"], "description": "Omit to list"},
-                    "place": {"type": "string", "description": "For open"}}},
+                    "place": {"type": "string", "description": "For open: one of the game's places"},
+                    "place_id": {"type": "integer", "minimum": 1, "description": "For open: any published place"},
+                    "version": {"type": "integer", "minimum": 1,
+                        "description": "For open: a saved version, as numbered in the place's version history"}}},
             }),
         ),
         (
@@ -441,7 +445,8 @@ enum PlacesAction {
 #[derive(Deserialize)]
 struct PlacesArgs {
     action: Option<PlacesAction>,
-    place: Option<String>,
+    #[serde(flatten)]
+    open: OpenPlace,
 }
 
 #[derive(Deserialize)]
@@ -514,8 +519,11 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
     match name {
         "task" => session.call(&parse::<SetTask>(args)?),
         "places" => match parse::<PlacesArgs>(args)? {
-            PlacesArgs { action: Some(PlacesAction::Open), place: Some(place) } => session.call(&OpenPlace { place }),
-            PlacesArgs { action: Some(PlacesAction::Open), place: None } => Err("open needs place".into()),
+            PlacesArgs { action: Some(PlacesAction::Open), open } => match (&open.place, open.place_id) {
+                (Some(_), Some(_)) => Err("open takes place or place_id, not both".into()),
+                (None, None) => Err("open needs place or place_id".into()),
+                _ => session.call(&open),
+            },
             _ => Ok(places(cwd, &session.call(&ListPlaces)?, true)),
         },
         "lane" => Ok(match session.call(&parse::<LaneCall>(args)?)? {

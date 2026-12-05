@@ -1784,21 +1784,42 @@ impl Handler for Hub {
     }
 
     fn open_place(&self, session: SessionId, call: OpenPlace) -> Result<String, ControlError> {
-        let (workspace, published) = {
+        let found = {
             let state = self.lock();
             let s = Self::session(&state, session)?;
             let w = state.account.workspaces.iter().find(|w| w.id == s.workspace);
             let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
-            let found = w.places.iter().find(|p| p.name == call.place);
-            let found =
-                found.ok_or_else(|| ControlError::bad(format!("No place named {}. See places.", call.place)))?;
-            (w.id, w.published(found).is_some())
+            to_open(w, &call).map_err(ControlError::bad)?
         };
-        self.place_studio(workspace, &call.place).map_err(ControlError::bad)?;
-        (self.changed)();
-        let id = TargetId::place(&place_key(workspace, &call.place));
-        let syncing = sync_status(self.engine.status(&id)).state != hangar_core::SyncState::Off;
-        Ok(Self::opening(&call.place, syncing && published))
+        let (place_id, universe, version) = match found {
+            ToOpen::Own { name, published } => {
+                let workspace = self.lock().sessions[&session].workspace;
+                self.place_studio(workspace, &name).map_err(ControlError::bad)?;
+                (self.changed)();
+                let id = TargetId::place(&place_key(workspace, &name));
+                let syncing = sync_status(self.engine.status(&id)).state != hangar_core::SyncState::Off;
+                return Ok(Self::opening(&name, syncing && published));
+            }
+            ToOpen::Published { place_id, universe, version } => (place_id, universe, version),
+            // A place none of the game's experiences holds: Roblox says whose it is.
+            ToOpen::Elsewhere { place_id, version } => match self.cloud.place_universe(place_id) {
+                Ok(universe) => (place_id, universe, version),
+                Err(hangar_cloud::Error::NotFound) => {
+                    return Err(ControlError::bad(format!("No published place has ID {place_id}.")));
+                }
+                Err(error) => {
+                    return Err(ControlError::new(format!("Roblox did not say whose place it is: {error}"), 502));
+                }
+            },
+        };
+        crate::platform::open_link(&studio_link(place_id, universe, version))
+            .map_err(|error| ControlError::bad(format!("Could not open Studio: {error}")))?;
+        Ok(match version {
+            Some(version) => {
+                format!("Opening version {version} of place {place_id} in Studio, as a copy; nothing syncs it.")
+            }
+            None => format!("Opening place {place_id} in Studio, as it is on Roblox; nothing syncs it."),
+        })
     }
 
     fn lane(&self, session: SessionId, call: LaneCall) -> Result<Option<Lane>, ControlError> {
@@ -2354,6 +2375,63 @@ fn unlinked(cwd: &Path) -> String {
          Otherwise ask the user to set the game's folder on its Game page in Hangar, then try again.",
         cwd.display()
     )
+}
+
+/// What `places open` opens.
+#[derive(Debug, PartialEq)]
+enum ToOpen {
+    /// One of the game's places, as the window's Open in Studio does; `published` when its Studio
+    /// opens a published place.
+    Own { name: String, published: bool },
+    /// A published place of a known experience, or a saved version of it.
+    Published { place_id: u64, universe: u64, version: Option<u64> },
+    /// A place of an experience the game does not have, so Roblox must name it.
+    Elsewhere { place_id: u64, version: Option<u64> },
+}
+
+/// Resolves `places open` in `game`: a place by name, or any place by ID, with or without a version.
+/// A game's own place by ID opens as by name, unless a version is asked for.
+fn to_open(game: &Workspace, call: &OpenPlace) -> Result<ToOpen, String> {
+    match (&call.place, call.place_id) {
+        (Some(name), _) => {
+            let place = game.places.iter().find(|p| &p.name == name);
+            let place = place.ok_or_else(|| format!("No place named {name}. See places."))?;
+            match (call.version, game.published(place)) {
+                (None, published) => Ok(ToOpen::Own { name: name.clone(), published: published.is_some() }),
+                (Some(version), Some((place_id, universe))) => {
+                    Ok(ToOpen::Published { place_id, universe, version: Some(version) })
+                }
+                (Some(_), None) => Err(format!("{name} has no published place, so it has no versions.")),
+            }
+        }
+        (None, Some(place_id)) => {
+            let own = game.places.iter().find(|p| game.published(p).is_some_and(|(id, _)| id == place_id));
+            if let (Some(own), None) = (own, call.version) {
+                return Ok(ToOpen::Own { name: own.name.clone(), published: true });
+            }
+            // The game's experiences know their places' universes.
+            let universe = Env::ALL.into_iter().find_map(|env| {
+                let holds = game.places.iter().any(|p| p.ids.get(env) == Some(place_id));
+                holds.then(|| game.experience(env).map(|e| e.universe_id)).flatten()
+            });
+            Ok(match universe {
+                Some(universe) => ToOpen::Published { place_id, universe, version: call.version },
+                None => ToOpen::Elsewhere { place_id, version: call.version },
+            })
+        }
+        (None, None) => Err("Pass place or place_id.".into()),
+    }
+}
+
+/// The link that opens a published place, or a saved version of it, in Studio, as the Creator Hub's
+/// Edit in Studio does.
+fn studio_link(place_id: u64, universe: u64, version: Option<u64>) -> String {
+    match version {
+        None => format!("roblox-studio:1+launchmode:edit+task:EditPlace+placeId:{place_id}+universeId:{universe}"),
+        Some(version) => format!(
+            "roblox-studio:1+launchmode:edit+task:EditPlaceRevision+placeId:{place_id}+universeId:{universe}+placeVersion:{version}"
+        ),
+    }
 }
 
 /// A lane's project folder: the place's folder at the same spot in the session's working copy
@@ -3114,6 +3192,32 @@ mod tests {
         let agent = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == session.0).unwrap();
         let EventKind::Approval(approval) = &agent.events.last().unwrap().kind else { panic!() };
         assert_eq!(approval.detail.as_deref(), Some(game.join("art").join("icon.png").to_str().unwrap()));
+    }
+
+    #[test]
+    fn places_open_takes_names_any_place_id_and_versions() {
+        let (_dir, hub) = hub();
+        let state = hub.lock();
+        let game = &state.account.workspaces[0];
+        let lobby = game.places[0].name.clone();
+        let (id, universe) = game.published(&game.places[0]).unwrap();
+        let open = |place: Option<&str>, place_id: Option<u64>, version: Option<u64>| {
+            to_open(game, &OpenPlace { place: place.map(Into::into), place_id, version })
+        };
+        let own = Ok(ToOpen::Own { name: lobby.clone(), published: true });
+        assert_eq!(open(Some(&lobby), None, None), own);
+        assert_eq!(open(None, Some(id), None), own, "the game's own place by ID opens as by name");
+        let version = Ok(ToOpen::Published { place_id: id, universe, version: Some(3) });
+        assert_eq!(open(Some(&lobby), None, Some(3)), version);
+        assert_eq!(open(None, Some(id), Some(3)), version);
+        assert_eq!(open(None, Some(999), None), Ok(ToOpen::Elsewhere { place_id: 999, version: None }));
+        assert!(open(Some("Nope"), None, None).unwrap_err().contains("No place named Nope"));
+        assert_eq!(
+            studio_link(id, universe, Some(3)),
+            format!(
+                "roblox-studio:1+launchmode:edit+task:EditPlaceRevision+placeId:{id}+universeId:{universe}+placeVersion:3"
+            )
+        );
     }
 
     #[test]

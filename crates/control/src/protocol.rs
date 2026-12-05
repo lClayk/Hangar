@@ -625,12 +625,20 @@ pub struct PlaceInfo {
     pub lanes: u8,
 }
 
-/// Opens one of the game's places in a shown Studio, as the window's Open in Studio does: while it
-/// syncs, Studio syncs as usual (a published place's from its Hangar button); otherwise Studio opens
-/// it as it is. Replies with what happens next, in a sentence.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+/// Opens a place in a shown Studio, replying with what happens next, in a sentence. One of the
+/// game's places by name opens as the window's Open in Studio does: while it syncs, Studio syncs as
+/// usual (a published place's from its Hangar button); otherwise Studio opens it as it is. Any
+/// published place by `place_id`, or a saved `version` of either, opens as it is on Roblox, synced
+/// by nothing.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct OpenPlace {
-    pub place: String,
+    #[serde(default)]
+    pub place: Option<String>,
+    #[serde(default)]
+    pub place_id: Option<u64>,
+    /// A saved version, as numbered in the place's version history.
+    #[serde(default)]
+    pub version: Option<u64>,
 }
 
 /// Opens the session's lane on a place (the place's folder in the session's working copy, synced

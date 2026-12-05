@@ -132,7 +132,7 @@ impl Handler for Fake {
 
     fn open_place(&self, session: SessionId, call: OpenPlace) -> Result<String, ControlError> {
         self.record("open_place", Some(session), &call);
-        Ok(format!("Opening {} in Studio. Connect from its Hangar button.", call.place))
+        Ok(format!("Opening {} in Studio. Connect from its Hangar button.", call.place.unwrap_or_default()))
     }
 
     fn lane(&self, session: SessionId, call: LaneCall) -> Result<Option<Lane>, ControlError> {
