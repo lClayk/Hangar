@@ -1150,8 +1150,10 @@ struct Script {
 }
 
 impl Script {
-    fn read(session: &Session, path: &str) -> Result<Script, String> {
-        let reply = call(session, StudioTool::Source, json!({ "path": path }), LuauContext::Edit)?;
+    /// The script at `path`; `strict` (bridge 20) refuses a path several same-named siblings share,
+    /// as for an edit.
+    fn read(session: &Session, path: &str, strict: bool) -> Result<Script, String> {
+        let reply = call(session, StudioTool::Source, json!({ "path": path, "strict": strict }), LuauContext::Edit)?;
         Ok(Script::from(session.cwd(), &reply.result))
     }
 
@@ -1176,16 +1178,28 @@ impl Script {
     }
 }
 
-pub fn script(session: &Session, call: ScriptCall) -> Result<String, String> {
+/// The `script` tool. A read shows the text edits apply to (a synced script's file) and its version;
+/// an edit given a `version` is refused when that text has changed since, so it never lands on lines
+/// that moved.
+pub fn script(session: &Session, call: ScriptCall, version: Option<&str>) -> Result<String, String> {
     if let ScriptCall::FindReplace(find) = call {
         return find_replace(session, find);
     }
     let cwd = session.cwd();
-    let script = Script::read(session, call.path())?;
+    let reading = matches!(call, ScriptCall::Read { .. });
+    let script = Script::read(session, call.path(), !reading)?;
+    let before = script.before()?;
+    let current = hangar_server::short_hash(&before.replace("\r\n", "\n"));
     if let ScriptCall::Read { from, to, .. } = &call {
-        return Ok(format!("{}\n{}", script.head, numbered(&script.source, *from, *to)));
+        return Ok(format!("{} version {current}\n{}", script.head, numbered(&before, *from, *to)));
     }
-    let after = edited(&script.before()?, &call)?;
+    if let Some(version) = version.filter(|version| *version != current) {
+        return Err(format!(
+            "{} changed since the read of version {version} (it is {current} now). Read it again, then edit.",
+            script.head
+        ));
+    }
+    let after = edited(&before, &call)?;
     let Some(file) = &script.file else {
         let reply =
             self::call(session, StudioTool::Write, json!({ "path": call.path(), "source": after }), LuauContext::Edit)?;
@@ -1228,7 +1242,7 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
     let mut scripts = Vec::new();
     let mut paths = Vec::new();
     for hit in found["results"].as_array().into_iter().flatten() {
-        scripts.push(Script::read(session, text(&hit["path"]))?);
+        scripts.push(Script::read(session, text(&hit["path"]), true)?);
         paths.push(text(&hit["path"]).to_string());
     }
     let befores = scripts.iter().map(Script::before).collect::<Result<Vec<_>, _>>()?;

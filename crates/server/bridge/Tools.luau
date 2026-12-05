@@ -122,9 +122,50 @@ local function missing(at: Instance, walked: { string }, name: string): string
 	return `{where} has no child named {name}. It has: {has}`
 end
 
+-- Whether `resolve` refuses a name several siblings share: set while a tool changes the place, or
+-- reads what an edit will change (`strict`), so a change never lands on an arbitrary one of them.
+local strict = false
+
+-- The child of `at` that `name` names. "Name[n]" is the nth child named Name, in the order Studio
+-- keeps them, unless a child is named so itself.
+local function childNamed(at: Instance, name: string): Instance?
+	local child = at:FindFirstChild(name)
+	local base, nth = string.match(name, "^(.+)%[(%d+)%]$")
+	if not child and base then
+		local count = 0
+		for _, each in at:GetChildren() do
+			if each.Name == base then
+				count += 1
+				if count == tonumber(nth) then
+					return each
+				end
+			end
+		end
+		return nil
+	end
+	if child and strict then
+		local count = 0
+		for _, each in at:GetChildren() do
+			if each.Name == name then
+				count += 1
+			end
+		end
+		if count > 1 then
+			local where = if at == game then "The place" else pathOf(at)
+			error(
+				`{where} has {count} children named {name}, so a change could land on the wrong one. Name one as `
+					.. `{name}[1] to {name}[{count}], in the order they are in Studio, or rename them.`,
+				0
+			)
+		end
+	end
+	return child
+end
+
 -- The instance at `path`, "Workspace/Map/Door". "game" or "" is the DataModel. A path without a
 -- slash may use dots as Studio writes them in errors and stacks ("Workspace.Map.Door"), and a
--- service may go by its class name ("RunService"). Fails naming what is there instead.
+-- service may go by its class name ("RunService"). A name siblings share takes "[n]" (see
+-- childNamed). Fails naming what is there instead.
 local function resolve(path: any): Instance
 	if type(path) ~= "string" then
 		error("path must be a string such as Workspace/Map/Door", 0)
@@ -142,9 +183,10 @@ local function resolve(path: any): Instance
 	local index = 1
 	while index <= #names do
 		-- A name may hold dots itself, so a dotted path tries the longest run of names first.
-		local child, used = nil, 1
+		local child, used, name = nil, 1, names[index]
 		for count = if dotted then #names - index + 1 else 1, 1, -1 do
-			child = at:FindFirstChild(table.concat(names, ".", index, index + count - 1))
+			name = table.concat(names, ".", index, index + count - 1)
+			child = childNamed(at, name)
 			if child then
 				used = count
 				break
@@ -153,11 +195,12 @@ local function resolve(path: any): Instance
 		if not child and at == game then
 			local ok, service = pcall(game.FindService, game, names[index])
 			child = if ok then service else nil
+			name = if child then child.Name else name
 		end
 		if not child then
 			error(missing(at, walked, names[index]), 0)
 		end
-		table.insert(walked, child.Name)
+		table.insert(walked, name)
 		at = child
 		index += used
 	end
@@ -2202,7 +2245,9 @@ function Tools.run(args)
 	local label = if tool == "revert" then "Hangar revert" else "Hangar MCP"
 	local undoStep = if edit and CHANGES[tool] then ChangeHistoryService:TryBeginRecording(label) else nil
 	recording = if edit and CHANGES[tool] and tool ~= "revert" then {} else nil
+	strict = CHANGES[tool] == true or args.strict == true
 	local ok, result = pcall(handler, args)
+	strict = false
 	local ops = recording
 	recording = nil
 	if undoStep then

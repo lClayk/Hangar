@@ -177,7 +177,8 @@ fn all() -> Vec<(Offered, Value)> {
                     paths. clone: path into parent (its own when omitted). move: path or paths into parent. ops: \
                     several of these, each {action, ...}, in order, all or nothing. save: path or paths to file, a \
                     .rbxm or .rbxmx in your working directory. load: file's instances under parent. Changes to \
-                    synced instances are written to their files.",
+                    synced instances are written to their files. Siblings sharing a name are Door[1], Door[2] in \
+                    Studio's order; a change refuses a name siblings share without one.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["set", "create", "delete", "clone", "move", "save", "load"]},
                     "path": {"type": "string"},
@@ -207,7 +208,9 @@ fn all() -> Vec<(Offered, Value)> {
                     replace: old with new (old must match once, or pass all). lines: replace lines start to end with \
                     text. insert: text before line (one past the last appends). delete: lines start to end. \
                     find_replace: find in every script (under, class, match as search) and put replace there, \
-                    %1 a pattern's capture; preview lists the changes first. A synced script is changed in its file.",
+                    %1 a pattern's capture; preview lists the changes first. A synced script is changed in its file. \
+                    read gives the script's version; an edit given that version is refused if the script changed \
+                    since.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false,
                     "properties": {
                         "action": {"type": "string", "enum":
@@ -229,7 +232,8 @@ fn all() -> Vec<(Offered, Value)> {
                         "under": {"type": "string"},
                         "class": {"type": "string", "description": "For find_replace: Script, LocalScript or \
                             ModuleScript"},
-                        "preview": {"type": "boolean"}}},
+                        "preview": {"type": "boolean"},
+                        "version": {"type": "string", "description": "For edits: the version read gave"}}},
             }),
         ),
         (
@@ -749,7 +753,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         "search" => Ok(studio::search(cwd, &read(StudioTool::Search)?)),
         "inspect" => Ok(studio::inspect(cwd, &read(StudioTool::Inspect)?)),
         "instance" => studio::instance(session, value),
-        "script" => studio::script(session, parse(args)?),
+        "script" => studio::script(session, parse(args)?, args.get("version").and_then(Value::as_str)),
         "selection" => match parse::<SelectionCall>(&with_default_action(args))? {
             SelectionCall::Set { file: Some(file), .. } => match session.call(&SyncCall::Select { path: file })? {
                 SyncReply::Selected { selected } => Ok(format!("Selected {}", selected.join(", "))),
