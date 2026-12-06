@@ -444,6 +444,9 @@ pub trait Host: Send + Sync + 'static {
     fn open_script(&self, _file: &Path) -> bool {
         false
     }
+    /// The last bridge left: one timed out or disconnected, or a Studio process closed, and none is
+    /// left. Called on the thread that saw it, without the server's lock held.
+    fn bridges_gone(&self) {}
 }
 
 /// Hangar sync for one target: its tree and the watcher that refreshes it. The tree has a lock of
@@ -2075,15 +2078,15 @@ impl Server {
         }
         args.insert("tool".into(), Value::String(tool.into()));
         // A saved model is too large for a poll, so the bridge posts it. So is a MicroProfiler
-        // capture, which Edit mode and a server post with their summary (a client cannot post, and
-        // a dump's summary comes back alone).
+        // capture, which Edit mode and a server post with their summary, and a server a client's,
+        // read from it in parts (a dump's summary comes back alone).
         let note = |mut reply: Value| {
             if let (Some(unsynced), Some(object)) = (&unsynced, reply.as_object_mut()) {
                 object.insert("unsynced".into(), json!(unsynced));
             }
             reply
         };
-        let posts = tool == "microprofiler" && context != Context::Client && !args.contains_key("data");
+        let posts = tool == "microprofiler" && !args.contains_key("data");
         if tool == "save" || posts {
             let upload = self.run_for_upload(bridge, "tool", Value::Object(args));
             return Ok((note(upload.map_err(|error| self.unknown_to_old(bridge, error))?), None));
@@ -2844,16 +2847,17 @@ impl Server {
     /// would expire, so a host's idle loop sleeps until then (None: no bridge). A bridge running a
     /// long command is looked at again after BRIDGE_TTL.
     pub fn prune(&self) -> Option<Duration> {
-        let (events, next) = {
+        let (events, left, next) = {
             let mut state = self.lock();
+            let before = state.bridges.len();
             let events = self.expire(&mut state);
             let due = |(id, b): (&u64, &Bridge)| match self.link.busy(*id) {
                 true => BRIDGE_TTL,
                 false => BRIDGE_TTL.saturating_sub(b.seen.elapsed()),
             };
-            (events, state.bridges.iter().map(due).min())
+            (events, state.bridges.len() < before, state.bridges.iter().map(due).min())
         };
-        self.after_leaving(events);
+        self.after_leaving(events, left);
         next
     }
 
@@ -2875,10 +2879,12 @@ impl Server {
     pub(crate) fn disconnect(&self, bridge: u64) {
         let gone = self.lock().bridges.remove(&bridge);
         self.link.abandon(bridge);
-        self.after_leaving(gone.and_then(|b| b.studio_event(false)).into_iter().collect());
+        let left = gone.is_some();
+        self.after_leaving(gone.and_then(|b| b.studio_event(false)).into_iter().collect(), left);
     }
 
-    /// Forget the bridges of a Studio process that closed.
+    /// Forget the bridges of a Studio process that closed. With none left, `Host::bridges_gone` runs
+    /// even when its bridges had already timed out, now that its process is gone too.
     pub fn forget_process(&self, pid: u32) {
         let (mut events, mut gone) = (Vec::new(), Vec::new());
         self.lock().bridges.retain(|id, b| {
@@ -2890,15 +2896,19 @@ impl Server {
             !closed
         });
         gone.into_iter().for_each(|bridge| self.link.abandon(bridge));
-        self.after_leaving(events);
+        self.after_leaving(events, true);
     }
 
-    fn after_leaving(&self, events: Vec<Event>) {
+    /// Say what bridges leaving changed; `left` when some did, which tells the host once none is left.
+    fn after_leaving(&self, events: Vec<Event>, left: bool) {
         let targets: HashSet<TargetId> = events.iter().filter_map(event_target).collect();
         events.into_iter().for_each(|event| self.host.emit(event));
         targets.iter().for_each(|target| self.changed(target));
         if targets.is_empty() {
             self.bump();
+        }
+        if left && self.lock().bridges.is_empty() {
+            self.host.bridges_gone();
         }
     }
 

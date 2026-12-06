@@ -1599,16 +1599,44 @@ local function resetClients()
 	end
 end
 
--- In a multiplayer playtest's client: its last own render, each image as base64 RGBA, until the
--- server has read it (see clientActions.part).
+-- In a multiplayer playtest's client: its last own render, each image as base64 RGBA, or its last
+-- MicroProfiler capture as base64, until the server has read it (see clientActions.part).
 local heldShots: { string } = {}
+
+-- In a playtest's server: the `length` characters `player`'s client holds as its `index`th (see
+-- clientActions.part), read in parts, a pause as long as each read between them (back-to-back large
+-- reads were seen to drop a client). Takes the pause the last read set, and answers the next one's.
+local function readHeld(player: Player, index: number, length: number, what: string, pause: number): (string, number)
+	local parts, read = {}, 0
+	while read < length do
+		task.wait(pause)
+		local started = os.clock()
+		local part = invokeClient(player, "part", { shot = index, from = read + 1 })
+		if type(part) ~= "string" or part == "" then
+			error(`{player.Name}'s client stopped sending its {what}`, 0)
+		end
+		table.insert(parts, part)
+		read += #part
+		pause = os.clock() - started
+	end
+	return table.concat(parts), pause
+end
 
 -- In a playtest's client: what the server may pass on.
 local clientActions = {
 	luau = function(args)
 		return luau(args)
 	end,
-	tool = Tools.run,
+	-- With args.hold, a MicroProfiler capture stays here for the server to read in parts (see
+	-- serverActions.tool), and the summary says its length.
+	tool = function(args)
+		local result = Tools.run(args)
+		if args.hold == true and type(result) == "table" and type(result.data) == "string" then
+			heldShots = { result.data }
+			result.length, result.data = #result.data, nil
+		end
+		return result
+	end,
 	-- Captures (see snapshots) for Edit mode to read, which a client cannot: their content ids and
 	-- the width each is read at. Input then takes positions in it, unless it shows devices. With
 	-- args.own (bridge 21, a multiplayer client, whose Studio has no Edit mode), images it read
@@ -1649,8 +1677,8 @@ local clientActions = {
 		end)
 		return { captures = captures }
 	end,
-	-- Bridge 21: CLIENT_PART characters of held image args.shot from character args.from on. The
-	-- last part lets the image go.
+	-- Bridge 21: CLIENT_PART characters of held image (or capture) args.shot from character args.from
+	-- on. The last part lets it go.
 	part = function(args)
 		local rgba = heldShots[args.shot]
 		if type(rgba) ~= "string" or type(args.from) ~= "number" then
@@ -1808,12 +1836,35 @@ local serverActions = {
 	luau = function(args)
 		return if args.client ~= nil then toClient("luau", args) else luau(args)
 	end,
+	-- A client's MicroProfiler recording is read from it in parts and posted to /upload with its
+	-- summary, as Edit mode and a server post theirs.
 	tool = function(args)
-		return if args.client ~= nil then toClient("tool", args) else Tools.run(args)
+		if args.client == nil then
+			return Tools.run(args)
+		elseif args.tool ~= "microprofiler" or args.data ~= nil then
+			return toClient("tool", args)
+		end
+		local player = clientOf(args.client)
+		args.client, args.hold = nil, true
+		local result = invokeClient(player, "tool", args)
+		if type(result) ~= "table" then
+			error(`{player.Name}'s client sent no MicroProfiler summary`, 0)
+		end
+		if result.length ~= nil then
+			if type(result.length) ~= "number" or result.length > MAX_UPLOAD_BYTES then
+				error(`{player.Name}'s client sent an unreadable capture`, 0)
+			end
+			result.data = readHeld(player, 1, result.length, "capture", 0)
+			result.length = nil
+		end
+		local posted, problem = post(`upload/{bridgeId}`, result)
+		if not posted then
+			error(`Hangar did not take the capture: {problem}`, 0)
+		end
+		return { posted = true }
 	end,
-	-- With args.own (bridge 21), a multiplayer client's own images, read from it in parts, a pause
-	-- as long as each read between them (back-to-back large reads were seen to drop a client), and
-	-- posted to /upload as Edit mode's render posts them.
+	-- With args.own (bridge 21), a multiplayer client's own images, read from it in parts (see
+	-- readHeld), and posted to /upload as Edit mode's render posts them.
 	render = function(args)
 		if args.own ~= true then
 			return toClient("render", args)
@@ -1829,19 +1880,8 @@ local serverActions = {
 			if type(shot) ~= "table" or type(shot.length) ~= "number" or shot.length > MAX_UPLOAD_BYTES then
 				error(`{player.Name}'s client sent an unreadable image`, 0)
 			end
-			local parts, read = {}, 0
-			while read < shot.length do
-				task.wait(pause)
-				local started = os.clock()
-				local part = invokeClient(player, "part", { shot = index, from = read + 1 })
-				if type(part) ~= "string" or part == "" then
-					error(`{player.Name}'s client stopped sending its image`, 0)
-				end
-				table.insert(parts, part)
-				read += #part
-				pause = os.clock() - started
-			end
-			local rgba = table.concat(parts)
+			local rgba
+			rgba, pause = readHeld(player, index, shot.length, "image", pause)
 			local label = if type(shot.label) == "string" then shot.label else nil
 			table.insert(images, { width = shot.width, height = shot.height, rgba = rgba, label = label })
 		end

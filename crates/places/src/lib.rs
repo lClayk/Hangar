@@ -112,7 +112,8 @@ mod studio_sound;
 mod unsaved;
 
 pub use engine::{
-    Barrier, Engine, FIRST_PORT, LANE_GRACE, MAX_IDLE_CLOSE, Status, StudioPlace, StudioState, bridge_port,
+    Barrier, BridgeUpdate, Engine, FIRST_PORT, LANE_GRACE, MAX_IDLE_CLOSE, Status, StudioPlace, StudioState,
+    bridge_port,
 };
 pub use hangar_core::{Level, StudioSync, data_dir};
 pub use hangar_server::{

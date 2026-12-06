@@ -42,8 +42,8 @@ pub enum Place {
 
 /// Save the one Studio with `place` open, as File > Save does: a new version of a place from Roblox
 /// (never published), or the file a place file came from. `label` names the place in the reply;
-/// `notes` titles the version. Fails with what to do when StudioMCP is missing, not enabled, sees
-/// several Studios on the place, or the place was never saved.
+/// `notes` titles the version. Fails with what to do when StudioMCP is missing, not enabled, lists
+/// several Studios on the place (naming them to close), or the place was never saved.
 pub fn save(place: &Place, label: &str, notes: Option<&str>) -> Result<String, String> {
     // One at a time: a second StudioMCP of Hangar's would relay through the first, which ends with
     // its own save.
@@ -56,10 +56,12 @@ pub fn save(place: &Place, label: &str, notes: Option<&str>) -> Result<String, S
         let listed = listed(&client.tool("list_roblox_studios", json!({}), ANSWER)?)?;
         match pick(&listed, place) {
             Picked::One(id) => break id,
-            Picked::Several(n) => {
+            Picked::Several(open) => {
                 return Err(format!(
-                    "{n} Studios have {label} open, so Hangar can't tell which to save. Close the others, or save \
-                     in Studio."
+                    "Roblox's Studio MCP lists {} Studios with {label} open ({}), so Hangar can't tell which to \
+                     save. Close all but the one to save, or save in Studio.",
+                    open.len(),
+                    open.join(", ")
                 ));
             }
             Picked::Unsaved => {
@@ -264,35 +266,34 @@ fn listed(payload: &Value) -> Result<Vec<Listed>, String> {
 enum Picked {
     One(String),
     None,
-    Several(usize),
+    /// Each match, by its file or name, and its mode when not Edit.
+    Several(Vec<String>),
     /// No Studio has the place file, but one with an unsaved place of that name is listed.
     Unsaved,
 }
 
-/// The listed Studio in Edit mode with `place` open, by everything the bridge and the list both
-/// know: a place from Roblox by its place ID and universe ID, saved to Roblox and not to a file; a
-/// place file by its `file`'s name, or for an entry listed by name alone, by that name with or
-/// without the extension (any case, as on Windows). `save` refuses a playtest's Studio before this,
-/// so a Studio in Play mode is another one. The list holds no path or process Hangar knows, so two
-/// Studios on one place stay apart only when several match.
+/// The listed Studio with `place` open, matched only by what identifies it in both the bridge's
+/// report and the list: a place from Roblox by its place ID and universe ID, saved to Roblox and
+/// not to a file, or a place file by its `file`'s name (any case, as on Windows). An entry listed by
+/// name alone matches no place file. The list holds no path or process Hangar knows, so every match
+/// counts, in any mode, and only a single one in Edit mode is surely the bridge's Studio (`save`
+/// refuses a playtest's Studio before this, so one in Play mode is another).
 fn pick(listed: &[Listed], place: &Place) -> Picked {
-    let editing = |studio: &&Listed| studio.mode.as_deref().is_none_or(|mode| mode.eq_ignore_ascii_case("edit"));
+    let editing = |studio: &Listed| studio.mode.as_deref().is_none_or(|mode| mode.eq_ignore_ascii_case("edit"));
     let has = |studio: &&Listed| match place {
         Place::Published { place, universe } => {
             studio.place_id == Some(*place)
                 && studio.file.is_none()
                 && studio.cloud != Some(false)
-                && (*universe == 0 || studio.universe_id.is_none_or(|id| id == *universe))
+                && *universe != 0
+                && studio.universe_id == Some(*universe)
         }
         Place::File(name) => {
             studio.place_id.is_none()
-                && match studio.file.as_deref() {
-                    Some(file) => file_name(file).eq_ignore_ascii_case(name),
-                    None => saved_file(name) && stem(&studio.name).eq_ignore_ascii_case(stem(name)),
-                }
+                && studio.file.as_deref().is_some_and(|file| file_name(file).eq_ignore_ascii_case(name))
         }
     };
-    let found: Vec<&Listed> = listed.iter().filter(editing).filter(has).collect();
+    let found: Vec<&Listed> = listed.iter().filter(has).collect();
     // An unsaved place: no file, no place ID, not on Roblox, and named as the bridge names it, which
     // a saved place file's name is not (it ends in its extension).
     let unsaved = |studio: &&Listed| match place {
@@ -305,11 +306,19 @@ fn pick(listed: &[Listed], place: &Place) -> Picked {
         }
         Place::Published { .. } => false,
     };
+    let shown = |studio: &Listed| {
+        let what = studio.file.clone().unwrap_or_else(|| studio.name.clone());
+        match studio.mode.as_deref().filter(|_| !editing(studio)) {
+            Some(mode) => format!("{what} in {mode} mode"),
+            None => what,
+        }
+    };
     match found[..] {
-        [one] => Picked::One(one.id.clone()),
-        [] if listed.iter().filter(editing).any(|studio| unsaved(&studio)) => Picked::Unsaved,
+        [one] if editing(one) => Picked::One(one.id.clone()),
+        [_] => Picked::None,
+        [] if listed.iter().any(|studio| editing(studio) && unsaved(&studio)) => Picked::Unsaved,
         [] => Picked::None,
-        _ => Picked::Several(found.len()),
+        _ => Picked::Several(found.iter().copied().map(shown).collect()),
     }
 }
 
@@ -392,20 +401,28 @@ mod tests {
     #[test]
     fn picks_the_one_studio_on_the_place() {
         let payload = json!({ "studios": [
-            { "id": "a", "name": "Lobby (123456)", "placeId": 123456, "persistedToCloud": true },
+            { "id": "a", "name": "Lobby (123456)", "placeId": 123456, "universeId": 9, "persistedToCloud": true },
             { "id": "b", "name": "Copy.rbxl", "file": "C:\\Places\\Copy.rbxl" },
-            { "id": 7, "name": "Shop", "placeId": "654321" },
+            { "id": 7, "name": "Shop", "placeId": "654321", "universeId": "9" },
+            { "id": "c", "name": "Arena", "placeId": 111111 },
         ] });
         let studios = listed(&payload).unwrap();
-        let published = |place| Place::Published { place, universe: 0 };
+        let published = |place| Place::Published { place, universe: 9 };
         assert_eq!(pick(&studios, &published(123456)), Picked::One("a".into()));
         assert_eq!(pick(&studios, &published(654321)), Picked::One("7".into()), "ids and place IDs as text");
         let file = Place::File("copy.RBXL".into());
         assert_eq!(pick(&studios, &file), Picked::One("b".into()), "by file name, any case");
         assert_eq!(pick(&studios, &published(1)), Picked::None);
-        // Two Studios on one place: Hangar can't tell which is the one its bridge runs in.
-        let twice = listed(&json!([{ "id": "a", "placeId": 5 }, { "id": "b", "placeId": 5 }])).unwrap();
-        assert_eq!(pick(&twice, &published(5)), Picked::Several(2));
+        // A place ID alone is not enough: the universe must be known on both sides and match.
+        assert_eq!(pick(&studios, &published(111111)), Picked::None);
+        assert_eq!(pick(&studios, &Place::Published { place: 123456, universe: 0 }), Picked::None);
+        // Two Studios on one place, even one in a playtest: Hangar can't tell which its bridge runs in.
+        let twice = json!([
+            { "id": "a", "name": "Lobby", "placeId": 5, "universeId": 9 },
+            { "id": "b", "name": "Lobby", "mode": "Play", "placeId": 5, "universeId": 9 },
+        ]);
+        let several = Picked::Several(vec!["Lobby".into(), "Lobby in Play mode".into()]);
+        assert_eq!(pick(&listed(&twice).unwrap(), &published(5)), several);
     }
 
     #[test]
@@ -426,21 +443,26 @@ mod tests {
     }
 
     #[test]
-    fn a_place_file_listed_by_name_alone_is_matched_with_or_without_its_extension() {
+    fn a_place_file_is_matched_by_its_listed_file_alone() {
         let payload = json!([
             { "id": "shop", "name": "Shop.rbxl", "mode": "Edit" },
             { "id": "arena", "name": "Arena", "mode": "Edit" },
             { "id": "lobby", "name": "Lobby", "mode": "Edit", "placeId": 123456, "persistedToCloud": true },
         ]);
         let studios = listed(&payload).unwrap();
-        assert_eq!(pick(&studios, &Place::File("shop.RBXL".into())), Picked::One("shop".into()));
-        assert_eq!(pick(&studios, &Place::File("Arena.rbxlx".into())), Picked::One("arena".into()));
+        // A name or its stem could be another copy's, so an entry without its file is never the one.
+        assert_eq!(pick(&studios, &Place::File("Shop.rbxl".into())), Picked::None);
+        assert_eq!(pick(&studios, &Place::File("Arena.rbxlx".into())), Picked::None);
         // A place from Roblox is not a file of its name, and a name without an extension is no file.
         assert_eq!(pick(&studios, &Place::File("Lobby.rbxl".into())), Picked::None);
         assert_eq!(pick(&studios, &Place::File("Arena".into())), Picked::Unsaved);
-        // Two files of one name in different folders: Hangar can't tell which.
-        let twice = json!([{ "id": "a", "name": "Arena" }, { "id": "b", "name": "x", "file": "D:/Games/Arena.rbxlx" }]);
-        assert_eq!(pick(&listed(&twice).unwrap(), &Place::File("Arena.rbxlx".into())), Picked::Several(2));
+        // Two files of one name in different folders: Hangar can't tell which, and names both.
+        let twice = json!([
+            { "id": "a", "name": "Arena.rbxlx", "file": "C:/Games/Arena.rbxlx" },
+            { "id": "b", "name": "Arena.rbxlx", "file": "D:/Games/Arena.rbxlx" },
+        ]);
+        let several = Picked::Several(vec!["C:/Games/Arena.rbxlx".into(), "D:/Games/Arena.rbxlx".into()]);
+        assert_eq!(pick(&listed(&twice).unwrap(), &Place::File("Arena.rbxlx".into())), several);
     }
 
     #[test]

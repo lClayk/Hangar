@@ -787,6 +787,24 @@ fn rojo_jsonc_files_load_like_their_json_ones() {
 }
 
 #[test]
+fn argon_sync_rules_map_to_rojo_middleware_and_skip_what_has_none() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    let project = dir.path().join("default.project.json");
+    let rules = r#"[
+        { "type": "StringValue", "pattern": "*.notes", "suffix": ".notes", "exclude": ["src/Draft.notes"] },
+        { "type": "MsgpackModule", "pattern": "*.msgpack" }
+    ]"#;
+    write(&project, &format!(r#"{{ "name": "MyGame", "syncRules": {rules}, "tree": {{ "$path": "src" }} }}"#));
+    write(&dir.path().join("src/Readme.notes"), "hi");
+    write(&dir.path().join("src/Draft.notes"), "later");
+    let tree = Tree::open(&project).unwrap();
+    assert!(has(&tree, "Readme") && !has(&tree, "Draft"), "{}", tree.hydrate());
+    let errors = tree.errors();
+    assert!(errors.len() == 1 && errors[0].message.contains("MsgpackModule"), "{errors:?}");
+}
+
+#[test]
 fn an_unnamed_jsonc_default_project_is_named_after_its_folder() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("MyGame");

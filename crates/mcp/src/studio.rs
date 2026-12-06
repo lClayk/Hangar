@@ -696,8 +696,8 @@ const KEPT_CAPTURES: usize = 10;
 
 /// `profile action microprofiler`: record the engine's frame timings (Edit mode, or a playtest's
 /// server or client) or read a dump (`dump`, a file in the working directory or a capture saved
-/// before, read in Edit mode), and sum them up. A recording from Edit mode or a server is saved as a
-/// .gprx in the data folder's `microprofiler`, the newest KEPT_CAPTURES kept.
+/// before, read in Edit mode), and sum them up. A recording, a client's too, is saved as a .gprx in
+/// the data folder's `microprofiler`, the newest KEPT_CAPTURES kept.
 fn microprofiler(session: &Session, args: &ProfileArgs, mut raw: Value) -> Result<String, String> {
     use base64::Engine as _;
     let captures = hangar_core::data_dir().map(|dir| dir.join("microprofiler"));
@@ -737,8 +737,6 @@ fn microprofiler(session: &Session, args: &ProfileArgs, mut raw: Value) -> Resul
         );
     } else if let Some(unsaved) = result["unsaved"].as_str() {
         let _ = write!(out, "\nNot saved: {unsaved}.");
-    } else if source.is_none() && context == LuauContext::Client {
-        out.push_str("\nA client cannot send its capture, so only this summary is kept.");
     }
     Ok(out)
 }

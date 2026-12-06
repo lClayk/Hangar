@@ -391,7 +391,9 @@ end
 
 -- The `microprofiler` tool. With `data` (a dump, base64) it sums that up; else it records
 -- `seconds` (SECONDS by default, MAX_SECONDS at most) and, where `upload` posts to Hangar (Edit
--- mode, a server), posts the summary with the capture as `data` (base64) when it fits.
+-- mode, a server), posts the summary with the capture as `data` (base64) when it fits. A
+-- multiplayer client cannot post: with `args.hold` its summary carries the capture as `data` for
+-- its server to read in parts and post (see HangarBridge's serverActions.tool).
 function MicroProfiler.run(args: any, upload: ((any) -> (boolean, string?))?): any
 	local LibMP = loadLibMP()
 	if type(args.data) == "string" then
@@ -403,7 +405,7 @@ function MicroProfiler.run(args: any, upload: ((any) -> (boolean, string?))?): a
 	local result = summary(LibMP, data, args, { first = first, last = last, seconds = seconds })
 	result.recorded = seconds
 	result.note = note
-	if not upload then
+	if not upload and args.hold ~= true then
 		return result
 	end
 	if buffer.len(data) <= MAX_POSTED then
@@ -411,6 +413,9 @@ function MicroProfiler.run(args: any, upload: ((any) -> (boolean, string?))?): a
 	else
 		result.unsaved =
 			`The capture came to {math.ceil(buffer.len(data) / (1024 * 1024))} MB, more than Hangar keeps (22 MB)`
+	end
+	if not upload then
+		return result
 	end
 	local posted, problem = upload(result)
 	if not posted then
