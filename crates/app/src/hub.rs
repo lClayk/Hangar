@@ -26,9 +26,9 @@ use hangar_control::{
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
     EventKind, Finish, IdleClose, Keep, Key, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds,
-    PlaceStudio, RojoAction, RojoDone, RojoPlugin, RojoPluginState, Rule, Settings, SkillScope, Snapshot, Store, Studio,
-    StudioChange, SyncMode, SyncState, SyncStatus, Unanswered, Workspace, WorkspaceId, discover, pick_key, pick_key_for,
-    skills,
+    PlaceStudio, RojoAction, RojoDone, RojoPlugin, RojoPluginState, Rule, Settings, SkillScope, Snapshot, Store,
+    Studio, StudioChange, SyncMode, SyncState, SyncStatus, Unanswered, Workspace, WorkspaceId, discover, pick_key,
+    pick_key_for, skills,
 };
 use hangar_places::{
     Barrier, Engine, Event as EngineEvent, LANE_GRACE, StudioPlace, StudioState, TargetId, install, lanes,
@@ -2390,15 +2390,17 @@ impl Hub {
 impl Handler for Hub {
     fn register(&self, call: Register) -> Result<Registered, ControlError> {
         // A live session outside every game folder registers again when it joined or left a game
-        // (see `told`): it keeps its id and lanes, and hears that game.
+        // (see `told`): it keeps its id and lanes, and hears that game. Once a game holds its folder,
+        // it goes, and registers there as a new session (see `moved`).
         {
             let mut state = self.lock();
             let outside = call.resume.filter(|id| state.sessions.get(id).is_some_and(|s| s.workspace.is_none()));
-            if let Some(id) = outside
-                && game_for(&state.account, &call.cwd).is_none()
-                && let Some(registered) = Self::outside_registered(&mut state, id)
-            {
-                return Ok(registered);
+            if let Some(id) = outside {
+                if game_for(&state.account, &call.cwd).is_some() {
+                    let _ = self.moved(&mut state, id);
+                } else if let Some(registered) = Self::outside_registered(&mut state, id) {
+                    return Ok(registered);
+                }
             }
         }
         if game_for(&self.lock().account, &call.cwd).is_none() {
