@@ -494,9 +494,7 @@ mod tests {
     #[test]
     fn a_session_outside_every_game_learns_how_and_lists_the_connected_studios() {
         let fake = Arc::new(Fake { no_game: true, ..Fake::default() });
-        let named = call(3, "lane", json!({"action": "open", "place": "Lobby", "game": "MyGame"}));
-        let replies =
-            exchange(fake.clone(), Path::new("C:/Notes"), &[initialize(), call(2, "places", json!({})), named]);
+        let replies = exchange(fake.clone(), Path::new("C:/Notes"), &[initialize(), call(2, "places", json!({}))]);
         let instructions = replies["1"]["result"]["instructions"].as_str().unwrap();
         assert!(instructions.starts_with("Your folder is in no game in Hangar"), "{instructions}");
         assert!(!instructions.contains("Game:"), "{instructions}");
@@ -510,13 +508,15 @@ mod tests {
         );
 
         // Naming a game registers again as this session, into that game, and the reply says so after its
-        // guidance.
+        // guidance. Calls run at once, so this one goes in a session of its own.
+        let named = call(3, "lane", json!({"action": "open", "place": "Lobby", "game": "MyGame"}));
+        let replies = exchange(fake.clone(), Path::new("C:/Notes"), &[initialize(), named]);
         let content = replies["3"]["result"]["content"].as_array().unwrap();
         let texts: Vec<&str> = content.iter().filter_map(|c| c["text"].as_str()).collect();
         assert!(texts[0].contains("Game: MyGame. Your own folder is in no game"), "{}", texts[0]);
         assert!(texts[1].starts_with("You work in MyGame now: edit its files in C:/MyGame.\nLane 1 of Lobby"));
         let calls = fake.calls.lock().unwrap().clone();
-        let again = calls.iter().filter(|call| call[0] == "register").nth(1).unwrap();
+        let again = calls.iter().rfind(|call| call[0] == "register").unwrap();
         assert_eq!((&again[2]["resume"], &again[2]["game"]), (&json!(1), &json!("MyGame")));
     }
 
