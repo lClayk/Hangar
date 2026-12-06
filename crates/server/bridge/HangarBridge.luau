@@ -224,6 +224,9 @@ local TOKEN_ATTRIBUTE = "HangarToken"
 local ACTIVE_ATTRIBUTE = "HangarActive"
 -- On ServerStorage beside the token, and on CoreGui and ServerStorage while active: Hangar's port.
 local PORT_ATTRIBUTE = "HangarPort"
+-- On ServerStorage beside the token in a place file Hangar built over the published place (a
+-- published lane): "published" (see Sync.collect).
+local BASE_ATTRIBUTE = "HangarBase"
 
 -- A port from an attribute, if it is one. A place file Hangar built holds it as text.
 local function portIn(instance: Instance): number?
@@ -957,20 +960,21 @@ local MAX_UNSAVED_BYTES = 22 * 1024 * 1024
 
 -- Bridge 21, before Hangar closes a lane's Studio: post what lives only here, which no file holds
 -- (Sync.studioOnly), to /upload as `groups`, each parent's Studio-only children as one base64
--- binary model with the parent's path. Edits on their way to the files go first, so nothing two-way
--- sync takes is saved twice. `known` false: this Studio cannot tell, and nothing is posted.
+-- binary model with the parent's path, and `terrain`, a changed Terrain as one TerrainRegion of all
+-- of it. Edits on their way to the files go first, so nothing two-way sync takes is saved twice.
+-- `known` false: this Studio cannot tell, and nothing is posted. `published`: see Sync.collect.
 local function unsaved(_args)
 	Sync.flushNow()
 	local found = Sync.studioOnly(EXPORTED)
 	if not found then
 		return { known = false }
 	end
-	local groups, total = {}, 0
-	for _, group in found do
-		local parent = Tools.pathOf(group.parent)
-		local ok, data = pcall(SerializationService.SerializeInstancesAsync, SerializationService, group.children)
+	local total = 0
+	-- One model as base64, within MAX_UNSAVED_BYTES with the ones before it.
+	local function encode(instances: { Instance }, what: string): string
+		local ok, data = pcall(SerializationService.SerializeInstancesAsync, SerializationService, instances)
 		if not ok then
-			error(`What lives only under {parent} could not be saved as a model: {data}`, 0)
+			error(`{what} could not be saved as a model: {data}`, 0)
 		end
 		total += buffer.len(data)
 		if total > MAX_UNSAVED_BYTES then
@@ -980,16 +984,29 @@ local function unsaved(_args)
 				0
 			)
 		end
-		local encoded = buffer.tostring(EncodingService:Base64Encode(data))
-		table.insert(groups, { parent = parent, count = #group.children, data = encoded })
+		return buffer.tostring(EncodingService:Base64Encode(data))
 	end
-	if #groups > 0 then
-		local ok, problem = post(`upload/{bridgeId}`, { groups = groups })
+	local groups = {}
+	for _, group in found.groups do
+		local parent = Tools.pathOf(group.parent)
+		local data = encode(group.children, `What lives only under {parent}`)
+		table.insert(groups, { parent = parent, count = #group.children, data = data })
+	end
+	local terrain: string? = nil
+	local land = found.terrain
+	if land then
+		local region = land:CopyRegion(land.MaxExtents)
+		region.Name = "Terrain"
+		terrain = encode({ region }, "Terrain")
+		region:Destroy()
+	end
+	if #groups > 0 or terrain then
+		local ok, problem = post(`upload/{bridgeId}`, { groups = groups, terrain = terrain })
 		if not ok then
 			error(`Hangar did not take the models: {problem}`, 0)
 		end
 	end
-	return { known = true, groups = #groups }
+	return { known = true, groups = #groups, published = found.published }
 end
 
 -- Select the synced instances `args.ids` names, as far as this Studio has them.
@@ -2373,6 +2390,9 @@ local function takeToken(): string?
 	return if type(token) == "string" then token else nil
 end
 
+-- Whether this place file was built over the published place, taken out with the token at load.
+local overPublished = false
+
 -- POST `body` to Hangar's `path` and answer its JSON reply, or nil when there is none.
 local function ask(path: string, body: any): { [string]: any }?
 	local ok, response = pcall(HttpService.RequestAsync, HttpService, {
@@ -2400,7 +2420,7 @@ local connections: { RBXScriptConnection } = {}
 -- Start an active bridge in Edit mode: take the place's sync ids, then poll and forward Output.
 local function startEdit()
 	keepPlaceName()
-	Sync.collect()
+	Sync.collect(overPublished)
 	local history = game:GetService("ChangeHistoryService")
 	table.insert(connections, forwardOutput("edit"))
 	table.insert(connections, Selection.SelectionChanged:Connect(markActive))
@@ -2471,6 +2491,10 @@ end
 
 local stamped = portIn(storage)
 local token = takeToken()
+if storage:GetAttribute(BASE_ATTRIBUTE) ~= nil then
+	overPublished = storage:GetAttribute(BASE_ATTRIBUTE) == "published"
+	setMarker(BASE_ATTRIBUTE, nil)
+end
 local coreGui = game:GetService("CoreGui")
 local remembered = coreGui:GetAttribute(ACTIVE_ATTRIBUTE) == true
 -- Left by an older bridge's active Studio whose place was saved.

@@ -640,6 +640,34 @@ fn use_files_keeps_the_scripts_it_replaces_in_the_journal() {
     assert_eq!(std::fs::read(copy).unwrap(), [0, 1, 2]);
 }
 
+#[test]
+fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
+    let (_dir, server, _host, _lane) = hangar_lane();
+    server.report_bridge(1, writer(None, UNSAVED_BRIDGE), None);
+    let ask = || {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.studio_only(1))
+    };
+    let command = || (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("unsaved");
+
+    // A bridge with no record of what its Studio opened with cannot tell.
+    let asking = ask();
+    let unsaved = command();
+    assert_eq!(unsaved.action, "unsaved");
+    server.link.poll(1, Some((unsaved.id, Ok(json!({ "known": false })))), Duration::ZERO);
+    assert!(matches!(asking.join().unwrap(), Ok(StudioOnly::Unknown)));
+
+    let asking = ask();
+    let unsaved = command();
+    server.upload(1, json!({ "groups": [{ "parent": "Workspace", "count": 2, "data": "AAEC" }], "terrain": "AwQ=" }));
+    let known = json!({ "known": true, "groups": 1, "published": true });
+    server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+    let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+    let models: Vec<_> = found.models.iter().map(|m| (m.parent.as_str(), m.count, m.model.as_slice())).collect();
+    assert_eq!(models, [("Workspace", 2, &[0, 1, 2][..])]);
+    assert_eq!((found.terrain, found.published), (Some(vec![3, 4]), true));
+}
+
 /// A poll from a bridge 6 in `context`.
 fn bridge6(place_id: u64, place_name: Option<&str>, context: Context) -> Poll {
     let status = Reported { bridge: Some(PLAYTEST_BRIDGE), ..Reported::default() };
