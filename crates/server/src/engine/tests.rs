@@ -384,6 +384,18 @@ fn diverged_hydrate(server: &Arc<Server>, lane: &TargetId, bridge: u32) -> Poll 
     }
 }
 
+/// The resolve command bridge 1 gets, past the copy of Studio's differing scripts Use files takes
+/// first (bridge 15).
+fn resolve_command(server: &Arc<Server>) -> crate::link::Command {
+    let command = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a command");
+    if command.action != "capture" {
+        return command;
+    }
+    server.upload(1, json!({ "entries": [{ "path": ["ServerScriptService", "Main"], "count": 1 }], "data": "AAEC" }));
+    let done = Some((command.id, Ok(json!({ "entries": 1 }))));
+    server.link.poll(1, done, Duration::from_secs(5)).expect("a resolve")
+}
+
 #[test]
 fn a_divergence_is_listed_and_holds_back_studio_edits_there() {
     let (dir, server, _host, lane) = hangar_lane();
@@ -419,7 +431,7 @@ fn a_divergence_is_listed_and_holds_back_studio_edits_there() {
         let (server, lane) = (Arc::clone(&server), lane.clone());
         std::thread::spawn(move || server.resolve(&lane, &[format!("1:{main}")], Keep::Files))
     };
-    let command = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a resolve");
+    let command = resolve_command(&server);
     let updated = &command.args["updated"][0];
     assert!(updated["source"] == "print(1)" && updated["model"].is_string(), "{updated}");
     server.link.poll(1, Some((command.id, Ok(json!({ "kept": "files" })))), Duration::ZERO);
@@ -459,7 +471,7 @@ fn a_capped_hydrate_lists_the_rest_once_the_listed_are_resolved() {
         let (server, lane) = (Arc::clone(&server), lane.clone());
         std::thread::spawn(move || server.resolve(&lane, &[format!("1:{main}")], Keep::Files))
     };
-    let command = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a resolve");
+    let command = resolve_command(&server);
     server.link.poll(1, Some((command.id, Ok(json!({ "kept": "files" })))), Duration::ZERO);
     assert!(resolving.join().unwrap().is_ok());
     // The bridge listed only the first divergences: matching again lists the rest.
