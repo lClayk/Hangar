@@ -130,9 +130,10 @@ Hangar holds the keys; never ask for one.
 
 const NO_GAME: &str = "Your folder is in no game in Hangar. To work on a game, name it: pass game (its name; places \
 lists the games and their places) on lane open, task or places open. You then work in that game as if from its \
-folder: its lanes, sync, tasks and Open Cloud, and your file edits go to its folder, which the reply names. With one \
-game in Hangar, a call that needs a game gets it without the name. You work in one game at a time; naming another \
-switches once your lanes are closed. Subagents sharing your connection work in the game you named with no setup: each \
+folder: its lanes, sync, tasks and Open Cloud, and your file edits go to its folder, which the reply names; the \
+files tools take are in it, and relative ones start there. With one game in Hangar, a call that needs a game gets it \
+without the name. You work in one game at a time; naming another switches once your lanes are closed and no other \
+call is running. Subagents sharing your connection work in the game you named with no setup: each \
 passes its own owner on lane and Studio calls; one on a connection of its own names the game itself. Without a game \
 you work in Studio itself with the Studio tools, in a Studio connected to Hangar. With one connected, the tools use \
 it; with several, they list them and you pick one with lane open (studio takes its number, place its name or place \

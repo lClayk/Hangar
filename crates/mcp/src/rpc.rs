@@ -195,7 +195,7 @@ fn instructions(session: &Session) -> String {
         }
         return text;
     }
-    let places = tools::places(session.cwd(), &registered.places, false);
+    let places = tools::places(&session.folder(), &registered.places, false);
     let sides = sides(&registered.sides, say(Block::TestFirst));
     let _ = write!(text, "\n\nGame: {}.", registered.workspace);
     // A game named from outside every game folder, or the only one (`Registered::folder`).
@@ -518,6 +518,28 @@ mod tests {
         let calls = fake.calls.lock().unwrap().clone();
         let again = calls.iter().rfind(|call| call[0] == "register").unwrap();
         assert_eq!((&again[2]["resume"], &again[2]["game"]), (&json!(1), &json!("MyGame")));
+    }
+
+    #[test]
+    fn a_call_keeps_its_game_until_it_ends_and_a_named_game_is_where_files_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.json");
+        let fake = Arc::new(Fake { no_game: true, ..Fake::default() });
+        let wait = Duration::from_millis(200);
+        let server = ControlServer::start_at(fake, Notifier::default(), path.clone(), wait).unwrap();
+        let session = Session::with_client(Client::new(path), Path::new("C:/Notes").to_path_buf());
+        // Calls run at once, so one may not switch the connection's game while another runs in it.
+        let running = session.begin(None).unwrap();
+        let Err(refused) = session.begin(Some("MyGame")) else { panic!("switched under a running call") };
+        assert!(refused.starts_with("Another call on this connection is still running"), "{refused}");
+        assert_eq!(session.folder(), Path::new("C:/Notes"));
+        drop(running);
+        let (_running, named) = session.begin(Some("MyGame")).unwrap();
+        assert_eq!(named.as_deref(), Some("You work in MyGame now: edit its files in C:/MyGame."));
+        // The files its tools take are the game's now, and so is whether check runs there.
+        assert_eq!(session.folder(), Path::new("C:/MyGame"));
+        assert!(session.take_changed(), "the tool list may have changed");
+        server.close();
     }
 
     #[test]

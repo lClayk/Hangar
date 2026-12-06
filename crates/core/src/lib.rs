@@ -1120,8 +1120,8 @@ pub struct Agent {
     /// Actions the user allowed for the rest of this session, per environment.
     #[serde(default)]
     pub session_allows: Vec<(Action, Env)>,
-    /// The folder its session worked in (its MCP client's working directory); the diff sheet reads
-    /// its changes there.
+    /// The folder its session worked in (its MCP client's working directory, or the folder of the
+    /// game it named from outside every game folder); the diff sheet reads its changes there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
     /// Studio's Output from the agent's lane, oldest first. Runtime only, never saved.

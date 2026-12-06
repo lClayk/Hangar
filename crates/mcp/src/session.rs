@@ -44,6 +44,8 @@ pub struct Session {
     briefed: AtomicBool,
     /// The owners holding a lane of their own (see `owners`).
     owners: Mutex<BTreeSet<String>>,
+    /// How many tool calls run on this connection (see `begin`).
+    running: Mutex<usize>,
 }
 
 struct State {
@@ -82,7 +84,7 @@ impl Session {
         let info = ClientInfo { name: "unknown".into(), version: String::new() };
         let state = Mutex::new(State { info, phase: Phase::New(None) });
         let (changed, briefed, owners) = (AtomicBool::new(false), AtomicBool::new(false), Mutex::default());
-        Session { port, cwd, fixed: None, state, changed, briefed, owners }
+        Session { port, cwd, fixed: None, state, changed, briefed, owners, running: Mutex::new(0) }
     }
 
     /// The owners holding a lane of their own on this connection, as `tools::run` notes their lane
@@ -125,8 +127,11 @@ impl Session {
         self.port
     }
 
-    pub fn cwd(&self) -> &Path {
-        &self.cwd
+    /// Where the agent works, which every file a tool takes must be inside and a relative one starts
+    /// from: its working directory, or the folder of the game it works in from outside every game
+    /// folder (`Registered::folder`), since it works there as if from that folder.
+    pub fn folder(&self) -> PathBuf {
+        self.registered().and_then(|registered| registered.folder).unwrap_or_else(|| self.cwd.clone())
     }
 
     /// Records the MCP client and connects, without waiting for a Hangar app it has to start.
@@ -196,10 +201,26 @@ impl Session {
         Ok(found)
     }
 
+    /// Starts a tool call, first working in `game` when it names one (see `name_game`). Answers what
+    /// to hold while the call runs, and the line `name_game` answered. A connection works in one game
+    /// at a time and runs its calls at once, so naming another game is refused while any other call
+    /// runs, and the switch happens under the lock that counts calls, so none starts during it: each
+    /// call keeps the game it started in until it ends.
+    pub fn begin(&self, game: Option<&str>) -> Result<(Running<'_>, Option<String>), String> {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let named = match game {
+            Some(game) => self.name_game(game, *running)?,
+            None => None,
+        };
+        *running += 1;
+        Ok((Running(self), named))
+    }
+
     /// Works in `game` from outside every game folder, as if from its folder (`Register::game`):
-    /// registers again naming it, unless the session works in it already. Answers a line saying so
-    /// when it switched; a refusal, such as from a game folder, leaves the session as it was.
-    pub fn name_game(&self, game: &str) -> Result<Option<String>, String> {
+    /// registers again naming it, unless the session works in it already. Refused while `others`
+    /// calls run (see `begin`). Answers a line saying so when it switched; a refusal, such as from a
+    /// game folder, leaves the session as it was.
+    fn name_game(&self, game: &str, others: usize) -> Result<Option<String>, String> {
         let game = game.trim();
         if self.live()?.2 != HostKind::App {
             return Err("game needs the Hangar app; this session's host serves one project.".into());
@@ -210,10 +231,18 @@ impl Session {
         if !r.no_game && r.workspace.eq_ignore_ascii_case(game) {
             return Ok(None);
         }
+        if others > 0 {
+            return Err(format!(
+                "Another call on this connection is still running, and a connection works in one game at a time: \
+                 name {game} once it ends."
+            ));
+        }
         let live = self.connect(&state.info, Some(r.session), Some(game.to_string()), true)?;
         let (name, folder) = (live.registered.workspace.clone(), live.registered.folder.clone());
         state.phase = Phase::Live(Box::new(live));
         self.briefed.store(false, Ordering::Relaxed);
+        // Its folder changed, and with it whether check runs there (`tools::can_check`).
+        self.changed.store(true, Ordering::Relaxed);
         Ok(Some(match folder {
             Some(folder) => format!("You work in {name} now: edit its files in {}.", folder.display()),
             None => format!("You work in {name} now."),
@@ -317,6 +346,15 @@ impl Session {
             return Ok(());
         }
         live.client.call(Some(live.registered.session), &EndSession).map_err(|error| error.to_string())
+    }
+}
+
+/// A tool call running on a session, from `Session::begin` until this drops.
+pub struct Running<'a>(&'a Session);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        *self.0.running.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
     }
 }
 

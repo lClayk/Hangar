@@ -657,11 +657,11 @@ pub fn profile(session: &Session, args: ProfileArgs, mut raw: Value) -> Result<S
                 let _ = write!(out, "\n{:>9} us  {}{at}", f["us"].as_f64().unwrap_or(0.0).round(), text(&f["name"]));
             }
             if let Some(file) = &args.file {
-                let path = hangar_sync::inside(session.cwd(), Path::new(file))
+                let path = hangar_sync::inside(&session.folder(), Path::new(file))
                     .ok_or("file must be inside your working directory")?;
                 std::fs::write(&path, text(&result["raw"]))
                     .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
-                let _ = write!(out, "\nRaw profile: {}", shown(session.cwd(), &path.to_string_lossy()));
+                let _ = write!(out, "\nRaw profile: {}", shown(&session.folder(), &path.to_string_lossy()));
             }
             Ok(out)
         }
@@ -701,7 +701,8 @@ fn microprofiler(session: &Session, args: &ProfileArgs, mut raw: Value) -> Resul
     let mut context = args.context;
     let mut source = None;
     if let Some(dump) = &args.dump {
-        let named = [Some(session.cwd()), captures.as_deref()].into_iter().flatten();
+        let folder = session.folder();
+        let named = [Some(folder.as_path()), captures.as_deref()].into_iter().flatten();
         let path = named
             .filter_map(|base| hangar_sync::inside(base, Path::new(dump)))
             .find(|path| path.is_file())
@@ -713,7 +714,7 @@ fn microprofiler(session: &Session, args: &ProfileArgs, mut raw: Value) -> Resul
         raw["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
         // Read in Edit mode, whatever runs: the dump holds what it measured.
         context = LuauContext::Edit;
-        source = Some(shown(session.cwd(), &path.to_string_lossy()));
+        source = Some(shown(&folder, &path.to_string_lossy()));
     }
     if let Some(object) = raw.as_object_mut() {
         object.remove("dump");
@@ -729,7 +730,7 @@ fn microprofiler(session: &Session, args: &ProfileArgs, mut raw: Value) -> Resul
         let _ = write!(
             out,
             "\nCapture: {} (the newest {KEPT_CAPTURES} are kept; dump reads it again).",
-            shown(session.cwd(), &path.to_string_lossy())
+            shown(&session.folder(), &path.to_string_lossy())
         );
     } else if let Some(unsaved) = result["unsaved"].as_str() {
         let _ = write!(out, "\nNot saved: {unsaved}.");
@@ -943,7 +944,7 @@ pub fn asset(session: &Session, args: AssetArgs, mut raw: Value) -> Result<Reply
         AssetAction::Preview => {
             need()?;
             let result = call(session, StudioTool::Preview, raw, LuauContext::Edit)?.result;
-            let shown = tree(session.cwd(), &result)
+            let shown = tree(&session.folder(), &result)
                 .replace("Pass a deeper path, or a larger depth or limit,", "Pass a larger depth (at most 10)");
             let mut out = format!("{} instances:\n{shown}", result["total"]);
             let scripts = result["scripts"].as_array().cloned().unwrap_or_default();
@@ -962,7 +963,7 @@ pub fn asset(session: &Session, args: AssetArgs, mut raw: Value) -> Result<Reply
             let result = &reply.result;
             let inserted = result["inserted"].as_array().cloned().unwrap_or_default();
             let lines: Vec<String> =
-                inserted.iter().map(|item| line(session.cwd(), text(&item["path"]), item)).collect();
+                inserted.iter().map(|item| line(&session.folder(), text(&item["path"]), item)).collect();
             let mut out = format!("Inserted {}", lines.join(", "));
             if let Some(stripped) = result["stripped"].as_array() {
                 let _ = write!(out, "\nTook out {} scripts (pass keep to insert them):", stripped.len());
@@ -980,7 +981,7 @@ pub fn asset(session: &Session, args: AssetArgs, mut raw: Value) -> Result<Reply
                 raw["size"] = studs;
             }
             let reply = call(session, StudioTool::Generate, raw, args.context)?;
-            let mut out = format!("Generated {}", line(session.cwd(), text(&reply.result["path"]), &reply.result));
+            let mut out = format!("Generated {}", line(&session.folder(), text(&reply.result["path"]), &reply.result));
             wrote(&mut out, reply.wrote.as_ref(), syncs(session));
             out
         }
@@ -1256,7 +1257,7 @@ fn change_with(
         StudioTool::Batch => reply.result["results"].as_array().cloned().unwrap_or_default(),
         _ => vec![reply.result.clone()],
     };
-    let cwd = session.cwd();
+    let cwd = &session.folder();
     let changes: Vec<String> =
         actions.iter().zip(&results).map(|(action, result)| change(cwd, *action, result)).collect();
     let mut out = changes.join("\n");
@@ -1336,7 +1337,7 @@ fn change(cwd: &Path, action: InstanceAction, result: &Value) -> String {
 fn model_file(session: &Session, args: &Value) -> Result<(std::path::PathBuf, bool), String> {
     let file = args["file"].as_str().ok_or("Give file, a .rbxm or .rbxmx")?;
     let path =
-        hangar_sync::inside(session.cwd(), Path::new(file)).ok_or("file must be inside your working directory")?;
+        hangar_sync::inside(&session.folder(), Path::new(file)).ok_or("file must be inside your working directory")?;
     match path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase).as_deref() {
         Some("rbxm") => Ok((path, false)),
         Some("rbxmx") => Ok((path, true)),
@@ -1363,7 +1364,10 @@ fn save_model(session: &Session, args: Value, context: LuauContext) -> Result<St
     }
     std::fs::write(&path, &bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
     let count = saved["count"].as_u64().unwrap_or(0);
-    Ok(format!("Saved {count} instances (with all they hold) to {}.", shown(session.cwd(), &path.to_string_lossy())))
+    Ok(format!(
+        "Saved {count} instances (with all they hold) to {}.",
+        shown(&session.folder(), &path.to_string_lossy())
+    ))
 }
 
 /// The model file a load names (`file`), as the bridge takes it: binary, base64. Answers its size too.
@@ -1378,7 +1382,7 @@ fn model_data(session: &Session, args: &Value) -> Result<(String, usize), String
     if model.len() > hangar_control::MAX_MODEL {
         return Err(format!(
             "{} is {} MB; instance load takes models up to {} MB. Split it into smaller model files.",
-            shown(session.cwd(), &path.to_string_lossy()),
+            shown(&session.folder(), &path.to_string_lossy()),
             model.len().div_ceil(1024 * 1024),
             hangar_control::MAX_MODEL / (1024 * 1024)
         ));
@@ -1390,7 +1394,7 @@ fn model_data(session: &Session, args: &Value) -> Result<(String, usize), String
 fn load_model(session: &Session, args: Value, context: LuauContext) -> Result<String, String> {
     let (data, _) = model_data(session, &args)?;
     let reply = call(session, StudioTool::Load, json!({ "parent": args["parent"], "data": data }), context)?;
-    let mut out = change(session.cwd(), InstanceAction::Load, &reply.result);
+    let mut out = change(&session.folder(), InstanceAction::Load, &reply.result);
     if context == LuauContext::Edit {
         wrote(&mut out, reply.wrote.as_ref(), syncs(session));
     }
@@ -1507,7 +1511,7 @@ impl Script {
     /// as for an edit.
     fn read(session: &Session, path: &str, strict: bool) -> Result<Script, String> {
         let reply = call(session, StudioTool::Source, json!({ "path": path, "strict": strict }), LuauContext::Edit)?;
-        Ok(Script::from(session.cwd(), &folders(session), &reply.result))
+        Ok(Script::from(&session.folder(), &folders(session), &reply.result))
     }
 
     /// `result` from the bridge's source tool; `folders` are where its file may be read and written.
@@ -1557,7 +1561,7 @@ impl Script {
 /// game's place folders in its working copy.
 fn folders(session: &Session) -> Vec<PathBuf> {
     let places = session.registered().map(|registered| registered.places).unwrap_or_default();
-    std::iter::once(session.cwd().to_path_buf()).chain(places.into_iter().map(|place| place.folder)).collect()
+    std::iter::once(session.folder()).chain(places.into_iter().map(|place| place.folder)).collect()
 }
 
 /// Writes each `(file, before, after)` only if every file still holds its `before`, so an edit made
@@ -1594,7 +1598,7 @@ pub fn script(session: &Session, call: ScriptCall, version: Option<&str>) -> Res
     if let ScriptCall::FindReplace(find) = call {
         return find_replace(session, find);
     }
-    let cwd = session.cwd();
+    let cwd = &session.folder();
     let reading = matches!(call, ScriptCall::Read { .. });
     let script = Script::read(session, call.path(), !reading)?;
     let before = script.before()?;
@@ -1696,7 +1700,7 @@ const MAX_REPLACED_SCRIPTS: u64 = 200;
 /// and does the replacing (Lua's gsub, so patterns mean what they mean in Luau); each script is then
 /// changed where it lives, as `script` changes one: its Luau file, or Studio.
 fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> {
-    let cwd = session.cwd();
+    let cwd = &session.folder();
     let mut search = json!({ "source": args.find, "match": args.mode, "limit": MAX_REPLACED_SCRIPTS });
     if let Some(under) = &args.under {
         search["under"] = json!(under);
