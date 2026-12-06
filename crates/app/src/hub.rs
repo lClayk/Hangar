@@ -2525,7 +2525,9 @@ impl Handler for Hub {
                         ActionReply::Running { approval }
                     }
                     _ => {
-                        self.show_current(workspace, agent, event, env, &asked.call);
+                        if let Job::Cloud(call) = &asked.job {
+                            self.show_current(workspace, agent, event, env, call);
+                        }
                         ActionReply::Pending { approval }
                     }
                 };
