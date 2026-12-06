@@ -1496,8 +1496,9 @@ calls! {
     /// Waits like a cloud call: `wait` takes a pending one.
     PlaceChange => place_change -> ActionReply, CLOUD_TIMEOUT;
     ListGames => games -> Vec<GameInfo>, 15;
-    /// Starting Roblox's Studio MCP, waiting for Studio to join it and a save to Roblox.
-    SaveStudio => save_place -> String, 150;
+    /// The host's sync barrier, then starting Roblox's Studio MCP, waiting for Studio to join it and a
+    /// save to Roblox.
+    SaveStudio => save_place -> String, 165;
 }
 
 /// The error for a call this host does not offer.

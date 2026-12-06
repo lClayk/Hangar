@@ -27,18 +27,19 @@ const SAVE: Duration = Duration::from_secs(90);
 const ENABLE: &str = "turn on Roblox's Studio MCP: in Studio, open Assistant, click its ... menu > Manage MCP \
     Servers, and turn on Enable Studio as MCP server. Then save again.";
 
-/// The place a save aims at, as Hangar's bridge reports it: a published place by ID, or a place file
-/// by its file name.
+/// The place a save aims at, as Hangar's bridge reports it, in Edit mode: a place from Roblox by its
+/// place ID and universe ID (0 when unknown), or a place file by its file name (an unsaved place
+/// has no file, and is named as Studio names it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
-    Published(u64),
+    Published { place: u64, universe: u64 },
     File(String),
 }
 
 /// Save the one Studio with `place` open, as File > Save does: a new version of a place from Roblox
 /// (never published), or the file a place file came from. `label` names the place in the reply;
-/// `notes` titles the version. Fails with what to do when StudioMCP is missing, not enabled, or sees
-/// several Studios on the place.
+/// `notes` titles the version. Fails with what to do when StudioMCP is missing, not enabled, sees
+/// several Studios on the place, or the place was never saved.
 pub fn save(place: &Place, label: &str, notes: Option<&str>) -> Result<String, String> {
     let exe = exe().ok_or("This Roblox Studio has no Studio MCP. Update Roblox Studio, then save again.")?;
     let mut client = Client::start(&exe)?;
@@ -53,15 +54,23 @@ pub fn save(place: &Place, label: &str, notes: Option<&str>) -> Result<String, S
                      in Studio."
                 ));
             }
+            Picked::Unsaved => {
+                return Err(format!(
+                    "{label} was never saved, so Studio can only save it through a dialog. Ask the user to save it \
+                     once in Studio with File > Save to File; later saves work."
+                ));
+            }
             Picked::None if Instant::now() < waited => thread::sleep(RETRY),
             Picked::None if listed.is_empty() => {
                 return Err(format!("No Studio is connected to Roblox's Studio MCP. To save, {ENABLE}"));
             }
             Picked::None => {
+                let names: Vec<&str> = listed.iter().map(|studio| studio.name.as_str()).collect();
                 return Err(format!(
-                    "Roblox's Studio MCP lists {} other Studios but not the one with {label} open. If that Studio \
-                     was open before Studio MCP was turned on, or is older, restart it; otherwise {ENABLE}",
-                    listed.len()
+                    "Roblox's Studio MCP lists other Studios ({}) but not the one with {label} open in Edit mode. \
+                     If that Studio was open before Studio MCP was turned on, or is older, restart it; otherwise \
+                     {ENABLE}",
+                    names.join(", ")
                 ));
             }
         }
@@ -197,11 +206,17 @@ fn payload(result: &Value) -> Result<Value, String> {
     }
 }
 
-/// One Studio list_roblox_studios lists.
+/// One Studio list_roblox_studios lists. Its fields, from Studio's tool description: `id` and `name`
+/// always, `mode` (Edit or Play) and `state` with Studio's state, and `persistedToCloud`, `placeId`,
+/// `universeId` or `file` (a path) with how the place is saved.
 #[derive(Debug, PartialEq, Eq)]
 struct Listed {
     id: String,
+    name: String,
+    mode: Option<String>,
+    cloud: Option<bool>,
     place_id: Option<u64>,
+    universe_id: Option<u64>,
     file: Option<String>,
 }
 
@@ -222,10 +237,15 @@ fn listed(payload: &Value) -> Result<Vec<Listed>, String> {
         Value::Number(number) => Some(number.to_string()),
         _ => None,
     };
+    let nonzero = |value: &Value| text(value).and_then(|id| id.parse::<u64>().ok()).filter(|id| *id != 0);
     let studio = |entry: &Value| {
         Some(Listed {
             id: text(&entry["id"])?,
-            place_id: text(&entry["placeId"]).and_then(|id| id.parse().ok()),
+            name: entry["name"].as_str().unwrap_or_default().to_string(),
+            mode: entry["mode"].as_str().map(str::to_string),
+            cloud: entry["persistedToCloud"].as_bool(),
+            place_id: nonzero(&entry["placeId"]),
+            universe_id: nonzero(&entry["universeId"]),
             file: entry["file"].as_str().map(str::to_string),
         })
     };
@@ -237,20 +257,45 @@ enum Picked {
     One(String),
     None,
     Several(usize),
+    /// No Studio has the place file, but one with an unsaved place of that name is listed.
+    Unsaved,
 }
 
-/// The listed Studio with `place` open: by place ID, or by the file name of its file (any case, as on
-/// Windows).
+/// The listed Studio in Edit mode with `place` open, by everything the bridge and the list both
+/// know: a place from Roblox by its place ID and universe ID, saved to Roblox and not to a file; a
+/// place file by its file's name (any case, as on Windows). `save` refuses a playtest's Studio
+/// before this, so a Studio in Play mode is another one. The list holds no path or process Hangar
+/// knows, so two Studios on one place stay apart only when several match.
 fn pick(listed: &[Listed], place: &Place) -> Picked {
+    let editing = |studio: &&Listed| studio.mode.as_deref().is_none_or(|mode| mode.eq_ignore_ascii_case("edit"));
     let has = |studio: &&Listed| match place {
-        Place::Published(id) => studio.place_id == Some(*id),
-        Place::File(name) => studio.file.as_deref().is_some_and(|file| file_name(file).eq_ignore_ascii_case(name)),
+        Place::Published { place, universe } => {
+            studio.place_id == Some(*place)
+                && studio.file.is_none()
+                && studio.cloud != Some(false)
+                && (*universe == 0 || studio.universe_id.is_none_or(|id| id == *universe))
+        }
+        Place::File(name) => {
+            studio.place_id.is_none()
+                && studio.file.as_deref().is_some_and(|file| file_name(file).eq_ignore_ascii_case(name))
+        }
     };
-    let mut found = listed.iter().filter(has);
-    match (found.next(), found.count()) {
-        (None, _) => Picked::None,
-        (Some(studio), 0) => Picked::One(studio.id.clone()),
-        (Some(_), more) => Picked::Several(more + 1),
+    let found: Vec<&Listed> = listed.iter().filter(editing).filter(has).collect();
+    // An unsaved place: no file, no place ID, not on Roblox, and named as the bridge names it.
+    let unsaved = |studio: &&Listed| match place {
+        Place::File(name) => {
+            studio.file.is_none()
+                && studio.place_id.is_none()
+                && studio.cloud != Some(true)
+                && studio.name.eq_ignore_ascii_case(name)
+        }
+        Place::Published { .. } => false,
+    };
+    match found[..] {
+        [one] => Picked::One(one.id.clone()),
+        [] if listed.iter().filter(editing).any(|studio| unsaved(&studio)) => Picked::Unsaved,
+        [] => Picked::None,
+        _ => Picked::Several(found.len()),
     }
 }
 
@@ -321,14 +366,32 @@ mod tests {
             { "id": 7, "name": "Shop", "placeId": "654321" },
         ] });
         let studios = listed(&payload).unwrap();
-        assert_eq!(pick(&studios, &Place::Published(123456)), Picked::One("a".into()));
-        assert_eq!(pick(&studios, &Place::Published(654321)), Picked::One("7".into()), "ids and place IDs as text");
+        let published = |place| Place::Published { place, universe: 0 };
+        assert_eq!(pick(&studios, &published(123456)), Picked::One("a".into()));
+        assert_eq!(pick(&studios, &published(654321)), Picked::One("7".into()), "ids and place IDs as text");
         let file = Place::File("copy.RBXL".into());
         assert_eq!(pick(&studios, &file), Picked::One("b".into()), "by file name, any case");
-        assert_eq!(pick(&studios, &Place::Published(1)), Picked::None);
+        assert_eq!(pick(&studios, &published(1)), Picked::None);
         // Two Studios on one place: Hangar can't tell which is the one its bridge runs in.
         let twice = listed(&json!([{ "id": "a", "placeId": 5 }, { "id": "b", "placeId": 5 }])).unwrap();
-        assert_eq!(pick(&twice, &Place::Published(5)), Picked::Several(2));
+        assert_eq!(pick(&twice, &published(5)), Picked::Several(2));
+    }
+
+    #[test]
+    fn another_studio_on_the_same_place_is_never_picked() {
+        let payload = json!([
+            { "id": "play", "name": "Lobby", "mode": "Play", "placeId": 5, "universeId": 9, "persistedToCloud": true },
+            { "id": "copy", "name": "Lobby.rbxl", "mode": "Edit", "placeId": 5, "file": "C:\\Old\\Lobby.rbxl" },
+            { "id": "other", "name": "Lobby", "mode": "Edit", "placeId": 5, "universeId": 8 },
+            { "id": "new", "name": "Place1", "mode": "Edit", "persistedToCloud": false },
+        ]);
+        let studios = listed(&payload).unwrap();
+        // A playtest, a local file and another universe are not the published place in Edit mode.
+        assert_eq!(pick(&studios, &Place::Published { place: 5, universe: 9 }), Picked::None);
+        assert_eq!(pick(&studios, &Place::Published { place: 5, universe: 8 }), Picked::One("other".into()));
+        // A place never saved is told at once, not waited for as a file.
+        assert_eq!(pick(&studios, &Place::File("Place1".into())), Picked::Unsaved);
+        assert_eq!(pick(&studios, &Place::File("Place2".into())), Picked::None);
     }
 
     #[test]
