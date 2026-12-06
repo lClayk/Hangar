@@ -172,7 +172,7 @@ impl Handler for Fake {
                 saved: None,
                 errors: Vec::new(),
             }),
-            LaneCall::Close => None,
+            LaneCall::Close { .. } => None,
         })
     }
 

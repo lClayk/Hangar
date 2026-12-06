@@ -309,10 +309,22 @@ pub struct CaptureEntry {
 /// What lives only in a Studio, which no file holds (see `Server::studio_only`).
 #[derive(Debug)]
 pub enum StudioOnly {
-    /// The Studio did not open Hangar's build (Rojo, Argon, a reloaded bridge), so it cannot tell.
+    /// The Studio has no record of what it opened Hangar's build with (Rojo, Argon, or a reloaded
+    /// bridge that lost it), so it cannot tell.
     Unknown,
-    /// Each parent's Studio-only children; empty when nothing lives only there.
-    Known(Vec<UnsavedModel>),
+    Known(Unsaved),
+}
+
+/// What lives only in a Studio that can tell (see `StudioOnly`).
+#[derive(Debug, Default)]
+pub struct Unsaved {
+    /// Each parent's Studio-only children; empty when none live only there.
+    pub models: Vec<UnsavedModel>,
+    /// Its Terrain as one TerrainRegion model, when no file holds Terrain and it changed in Studio.
+    pub terrain: Option<Vec<u8>>,
+    /// Its place file was built over the published place (a published lane), whose own instances
+    /// were there when it opened, so edits to them are not seen.
+    pub published: bool,
 }
 
 /// The children that live only in a Studio under one parent, as one binary model.
@@ -2334,15 +2346,23 @@ impl Server {
         if reply.get("known") != Some(&Value::Bool(true)) {
             return Ok(StudioOnly::Unknown);
         }
-        let Some(mut upload) = upload else { return Ok(StudioOnly::Known(Vec::new())) };
+        let published = reply.get("published") == Some(&Value::Bool(true));
+        let Some(mut upload) = upload else {
+            return Ok(StudioOnly::Known(Unsaved { published, ..Unsaved::default() }));
+        };
+        let decode = |data: &str| base64::engine::general_purpose::STANDARD.decode(data);
         let groups = upload.get_mut("groups").map(Value::take).unwrap_or_default();
-        let mut groups: Vec<UnsavedModel> =
+        // Absent or null when none came.
+        let models: Option<Vec<UnsavedModel>> =
             serde_json::from_value(groups).map_err(|e| format!("Studio sent unreadable models: {e}"))?;
-        for group in &mut groups {
-            let model = base64::engine::general_purpose::STANDARD.decode(std::mem::take(&mut group.data));
-            group.model = model.map_err(|e| format!("Studio sent a damaged model: {e}"))?;
+        let mut models = models.unwrap_or_default();
+        for model in &mut models {
+            let data = std::mem::take(&mut model.data);
+            model.model = decode(&data).map_err(|e| format!("Studio sent a damaged model: {e}"))?;
         }
-        Ok(StudioOnly::Known(groups))
+        let terrain = upload.get("terrain").and_then(Value::as_str).map(decode).transpose();
+        let terrain = terrain.map_err(|e| format!("Studio sent a damaged Terrain: {e}"))?;
+        Ok(StudioOnly::Known(Unsaved { models, terrain, published }))
     }
 
     /// Select in the target's Studio the instances `file` makes (a script, a model file or a

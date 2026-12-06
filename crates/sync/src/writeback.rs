@@ -1748,7 +1748,8 @@ pub(crate) fn default(class: &str, property: &str) -> Option<&'static Variant> {
 }
 
 /// Attributes the bridge keeps on ServerStorage, which files never hold.
-const BRIDGE_MARKERS: [&str; 5] = [ID_ATTRIBUTE, "HangarToken", "HangarActive", "HangarPort", "HangarPlace"];
+const BRIDGE_MARKERS: [&str; 6] =
+    [ID_ATTRIBUTE, "HangarToken", "HangarActive", "HangarPort", "HangarPlace", "HangarBase"];
 
 /// Whether an attribute is a marker, not part of what files hold, as the bridge's `isMarker` has it:
 /// the bridge's own, and `__` names other tools set (robloxstudio-mcp's `__MCPTopologyMode`).

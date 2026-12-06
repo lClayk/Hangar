@@ -28,7 +28,8 @@ connects.
 - `crates/server` (`hangar-server`): Hangar Sync's server, shared by its two hosts, the Hangar app
   and the standalone `hangar-sync` CLI. It serves the bridge port, holds a `hangar_sync::Tree` and a
   watcher per syncing target, builds a target's place file in process (`build_for_studio`, with
-  `HangarToken` and `HangarPort` for Studios the app opens), sends patches to the target's Studios
+  `HangarToken` and `HangarPort` for Studios the app opens, and `HangarBase` for a lane built over
+  the published place), sends patches to the target's Studios
   through the bridge poll, tracks the revision each Studio applied, and writes `sourcemap.json` beside
   the project file whenever the tree changes. With two-way sync on (per target, on by default) it
   writes Studio's edits to files and lists where a Studio and the files disagree. It also runs the
@@ -79,7 +80,8 @@ addition. Studio maps ids to instances:
   keep their instance and take the node's properties over their own. An instance's other children
   stay where the files do not own them (`$ignoreUnknownInstances`, the default for a node without
   `$path`, and the DataModel's services) and go elsewhere, apart from Workspace's Terrain and
-  Camera. Old `HangarId`, `HangarToken` and `HangarPort` attributes in the download go first. The
+  Camera. Old `HangarId`, `HangarToken`, `HangarPort` and `HangarBase` attributes in the download go
+  first. The
   build matches the tree, so its Studio starts at the tree's revision with no hydrate, and a later
   hydrate finds Studio-only instances only where the files do not own them.
 - A Studio that did not open Hangar's build gets a `hydrate` message on its first poll: the synced
@@ -594,7 +596,8 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   folder's `init.meta.json`) travel as `attributes` on its `updated` entry: a binary model of a
   Folder holding the whole set, whose attributes and tags the bridge gives the service, replacing
   the set as Rojo does. Markers stay: the bridge's own (`HangarId`, `HangarToken`, `HangarActive`,
-  `HangarPort`, `HangarPlace`) and other tools' `__` names, which are never sent as edits either. An
+  `HangarPort`, `HangarPlace`, `HangarBase`) and other tools' `__` names, which are never sent as
+  edits either. An
   older bridge ignores the field; the target warns "Update the Hangar plugin"
   (`SERVICE_ATTRIBUTES_BRIDGE`).
 - Studio puts a plugin's writes made outside a recording into the user's next undo step, so an undo
@@ -736,14 +739,22 @@ apart and treats both as old.
 - **Write.** `expect` needs bridge 21 (see Strict changes).
 - **Unsaved.** Before Hangar closes a lane's Studio (`Engine::close_studio`, and on quit or after a
   restart for lanes no session claimed), it sends `unsaved`. The bridge first sends edits waiting for
-  two-way sync, then posts `{ "groups": [{ "parent", "count", "data": "<base64 rbxm>" }] }` to
-  `/upload`: under Workspace and the other exported services, each Archivable instance that is neither
-  synced (in the id map) nor in the baseline, what was outside the map when the Studio opened
-  Hangar's build (a Camera, Terrain, chat settings), grouped under the nearest parent that is, 22 MB
-  at most. It answers `{ "known", "groups" }`; `known` is false where it opened no such build (Rojo,
-  Argon, a reloaded bridge). The app writes each group to `.hangar/unsaved/<time>/<parent>.rbxm` in
-  the lane's folder (`crates/places/src/unsaved.rs`). When the bridge is older, does not answer or
-  the write fails, the Studio stays open; a lane in another sync mode says it cannot tell.
+  two-way sync, then posts `{ "groups": [{ "parent", "count", "data": "<base64 rbxm>" }], "terrain" }`
+  to `/upload`: under Workspace and the other exported services, each Archivable instance that is
+  neither synced (in the id map) nor in the baseline, grouped under the nearest parent that is, and
+  `terrain`, all of Terrain as one TerrainRegion, when no file holds Terrain and its non-empty cells
+  (`CountCells`) differ from the count at open; 22 MB at most. The baseline is what was outside the
+  map when the Studio opened Hangar's build: a Camera, Terrain, chat settings and, in a lane built
+  over the published place, that place's own instances. Edits to baseline instances are not seen.
+  `Sync.collect` takes it once per place and keeps it in Luau's `shared` table, which a reloaded
+  bridge finds again. A place file built over the published place carries `HangarBase =
+  "published"` on ServerStorage beside the token, which the bridge removes. It answers `{ "known",
+  "groups", "published" }`; `known` is false without a baseline (Rojo, Argon, or a reload that
+  `shared` did not outlive). The app writes each group to `.hangar/unsaved/<time>/<parent>.rbxm` and
+  Terrain to `Terrain.rbxm` there, in the lane's folder (`crates/places/src/unsaved.rs`), and for a
+  published lane says that edits to the place's own instances were not saved. When the bridge is
+  older, does not answer, answers `known` false, or the write fails, the Studio stays open, unless
+  the agent's `lane close` passed `discard`; a lane in another sync mode says it cannot tell.
 
 ## Attach
 

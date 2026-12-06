@@ -889,7 +889,7 @@ pub struct SetupInfo {
 /// Opens the session's lane on a place (the place's folder in the session's working copy, synced
 /// into a Studio of its own), or closes it; the owner's lane when the call has one (see `owner`).
 /// Replies with the lane, None once closed, or the closed lane (studio `Closed`) with `saved` when
-/// closing saved work that lived only in its Studio.
+/// closing said what it did with work that lived only in its Studio.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LaneCall {
@@ -913,7 +913,12 @@ pub enum LaneCall {
         #[serde(default)]
         keep_cursor: Option<bool>,
     },
-    Close,
+    Close {
+        /// Close the lane's Studio even when Hangar cannot save what lives only there, losing it
+        /// (see `Engine::close_studio`). Without it, that Studio stays open.
+        #[serde(default)]
+        discard: bool,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

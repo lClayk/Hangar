@@ -57,7 +57,7 @@
 //! engine.launch_studio(&id)?;                          // shown, as it is: no sync, no wait
 //! engine.wait_studio(&id)?;                            // until its bridge reports (3 min at most, or it closes)
 //! engine.set_hidden(&id, hidden)?;
-//! engine.close_studio(&id)?;                           // only a Studio Hangar opened; a lane's saves
+//! engine.close_studio(&id, discard)?;                  // only a Studio Hangar opened; a lane's saves
 //!                                                      // what lives only there first (bridge 21)
 //! engine.set_idle_close(&id, Some(minutes))?;          // None turns it off
 //!

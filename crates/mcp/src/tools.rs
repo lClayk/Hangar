@@ -121,8 +121,10 @@ fn all() -> Vec<(Offered, Value)> {
                     game folder, game names the game whose places you open, as if from its folder (with one game in \
                     Hangar you get it unnamed); without it, open puts you in a Studio connected to Hangar, by studio \
                     or place (its name or place ID). \
-                    close closes a lane's Studio, ending its playtest first and saving what no file holds there to \
-                    .hangar/unsaved, or keeping it open when that fails; the place's own stays open. Playtests \
+                    close closes a lane's Studio, ending its playtest first and saving to .hangar/unsaved the \
+                    instances there that no file holds and a changed Terrain; edits to what it opened with (a \
+                    published lane's own instances, services' properties no file holds) are not saved. When \
+                    saving fails it stays open, unless discard. The place's own stays open. Playtests \
                     leave the user's cursor alone while its Studio is hidden; keep_cursor true does so in a shown \
                     one too, so mouse lock never grabs the user's mouse.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
@@ -137,7 +139,10 @@ fn all() -> Vec<(Offered, Value)> {
                         to show it. The user's setting can overrule it."},
                     "keep_cursor": {"type": "boolean", "description": "For open: playtests leave the user's cursor \
                         alone, hidden or shown. Omit to keep it only while hidden. The user's setting can overrule \
-                        it."}}},
+                        it."},
+                    "discard": {"type": "boolean", "description": "For close: close the Studio even when Hangar \
+                        cannot save what lives only there, losing it. Only on purpose, after instance save keeps \
+                        what matters."}}},
             }),
         ),
         (

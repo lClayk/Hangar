@@ -880,7 +880,7 @@ impl Engine {
     /// not have is already forgotten.
     fn forget(&self, id: &TargetId) -> Result<Option<String>, String> {
         let opened = self.lock().targets.get(id).is_some_and(|t| t.opened.is_some());
-        let closed = if opened { self.close_studio(id) } else { Ok(None) };
+        let closed = if opened { self.close_studio(id, false) } else { Ok(None) };
         self.stop(id);
         let Some(target) = self.lock().targets.remove(id) else { return closed };
         if let Some(opened) = target.opened.filter(|_| closed.is_err()) {
@@ -1579,14 +1579,18 @@ impl Engine {
     /// place `on_lane_base` gives it, if any.
     fn build_place(&self, id: &TargetId, path: &Path, token: Option<&str>) -> Result<(), String> {
         let port = bridge_port().to_string();
-        let attributes = match token {
-            Some(token) => vec![("HangarToken", token), ("HangarPort", port.as_str())],
-            None => Vec::new(),
-        };
         let base = match self.lane_base.get().filter(|_| id.lane.is_some()) {
             Some(hook) => hook(id)?,
             None => None,
         };
+        let mut attributes = match token {
+            Some(token) => vec![("HangarToken", token), ("HangarPort", port.as_str())],
+            None => Vec::new(),
+        };
+        // Tells the bridge its baseline holds the published place's own instances (see `NOT_SAVED`).
+        if base.is_some() {
+            attributes.push(("HangarBase", "published"));
+        }
         let bytes = self.server.build_for_studio(id, &attributes, base.as_deref())?;
         let places = path.parent().ok_or("Invalid place folder")?;
         std::fs::create_dir_all(places).map_err(|e| format!("Could not make {}: {e}", places.display()))?;
@@ -1615,7 +1619,7 @@ impl Engine {
     /// What to do about a stalled Studio (see `stalled`).
     fn stalled_error(&self, id: &TargetId, pid: u32) -> String {
         let way_out = if id.lane.is_some() {
-            "or lane close, then lane open, for a new Studio (unsaved changes there are lost)"
+            "or lane close with discard true, then lane open, for a new Studio (what lives only in it is lost)"
         } else {
             "or close that Studio and open the place again"
         };
@@ -1713,9 +1717,10 @@ impl Engine {
     }
 
     /// Close the target's Studio by force. Only a Studio Hangar opened is closed. A lane's Studio
-    /// first saves what lives only there (see `save_studio_only`) and stays open when that fails;
-    /// answers what that did, in a sentence. Anything else unsaved there is lost.
-    pub fn close_studio(&self, id: &TargetId) -> Result<Option<String>, String> {
+    /// first saves what lives only there (see `save_studio_only`) and stays open when that fails,
+    /// unless `discard`, which an agent asks for on purpose: it then closes, saying what is lost.
+    /// Answers what that did, in a sentence. Anything else unsaved there is lost.
+    pub fn close_studio(&self, id: &TargetId, discard: bool) -> Result<Option<String>, String> {
         let (bridge, pid) = self.studio(id)?;
         let Some(pid) = pid else {
             // Opened without a known process, and its bridge never reported: nothing to close.
@@ -1741,7 +1746,15 @@ impl Engine {
                 };
                 let folder = self.lock().targets.get(id).map(|t| t.folder.clone());
                 let folder = folder.unwrap_or_else(|| self.data_dir.clone());
-                self.save_studio_only(id, bridge, reported, &folder).map_err(|error| kept_open(id, &error))?
+                match self.save_studio_only(id, bridge, reported, &folder) {
+                    Ok(said) => said,
+                    Err(error) if discard => Some(format!(
+                        "{}. Closed anyway, as discard asked, so what lived only in its Studio is lost: instances \
+                         there that no file holds, and Terrain edits.",
+                        error.trim_end_matches('.')
+                    )),
+                    Err(error) => return Err(kept_open(id, &error)),
+                }
             }
             false => None,
         };
@@ -1752,10 +1765,11 @@ impl Engine {
 
     /// Before Hangar closes the lane Studio of `id`, saves what lives only there, which no file
     /// holds, in `folder` (see `crate::unsaved`), as its Edit-mode `bridge` says it (bridge 21).
-    /// Answers what it did, in a sentence: what it saved where, or why it could not tell. None when
-    /// nothing lived only there, or no bridge ever `reported` from that Studio, so nothing was made
-    /// there through Hangar. Fails, and the Studio must stay open, when Studio could not say (an
-    /// older bridge, no answer) or the models could not be written.
+    /// Answers what it did, in a sentence: what it saved where, what a published lane did not save
+    /// (see `NOT_SAVED`), or that a lane in another sync mode cannot tell. None when nothing lived
+    /// only there, or no bridge ever `reported` from that Studio, so nothing was made there through
+    /// Hangar. Fails, and the Studio must stay open, when Studio could not say (an older bridge, no
+    /// answer, no record of what it opened with) or the models could not be written.
     fn save_studio_only(
         &self,
         id: &TargetId,
@@ -1771,17 +1785,21 @@ impl Engine {
             )));
         }
         let Some(bridge) = bridge else {
-            let lost = "Its Hangar bridge stopped answering, so nothing that lived only in its Studio could be saved.";
-            return Ok(reported.then(|| lost.to_string()));
+            return match reported {
+                true => Err("Its Hangar bridge stopped answering, so it cannot say what lives only there.".into()),
+                false => Ok(None),
+            };
         };
         match self.server.studio_only(bridge)? {
-            StudioOnly::Unknown => Ok(Some(
-                "Its Studio did not open Hangar's build, so it could not tell what lived only there, and nothing was \
-                 saved."
-                    .into(),
-            )),
-            StudioOnly::Known(models) if models.is_empty() => Ok(None),
-            StudioOnly::Known(models) => unsaved::save(folder, &models, SystemTime::now()).map(Some),
+            StudioOnly::Unknown => Err(NO_RECORD.into()),
+            StudioOnly::Known(found) => {
+                let saved = unsaved::save(folder, &found, SystemTime::now())?;
+                Ok(match (saved, found.published) {
+                    (Some(saved), true) => Some(format!("{saved} {NOT_SAVED}")),
+                    (None, true) => Some(NOT_SAVED.into()),
+                    (saved, false) => saved,
+                })
+            }
         }
     }
 
@@ -2091,7 +2109,7 @@ impl Engine {
 
     /// Close an idle Studio. One Hangar did not open stays, and stays marked so this runs once.
     fn close_idle(&self, id: &TargetId, bridge: u64, minutes: u32) {
-        match self.close_studio(id) {
+        match self.close_studio(id, false) {
             Ok(said) => {
                 let closed = format!("{}: closed its Studio after {minutes} min idle", label(id));
                 match said {
@@ -2158,9 +2176,24 @@ impl Target {
     }
 }
 
+/// Why a lane's Studio cannot say what lives only there: its bridge has no record of what it opened
+/// with (see `opened` in Sync.luau), as after a bridge update that `shared` did not outlive.
+const NO_RECORD: &str = "Its Hangar bridge has no record of what the Studio opened with, so it cannot tell what \
+                         lives only there.";
+
+/// What closing a published lane's Studio never saves: Studio-only work is told from what the
+/// place opened with, so edits to that are not seen.
+const NOT_SAVED: &str = "Edits to what it opened with, the published place's own instances and services' properties \
+                         no file holds, were not saved.";
+
 /// Why Hangar left the lane Studio of `id` open: what lives only there could not be saved.
 fn kept_open(id: &TargetId, error: &str) -> String {
-    format!("{}'s Studio stays open, as Hangar could not save what lives only there: {error}", label(id))
+    format!(
+        "{}'s Studio stays open, as Hangar could not save what lives only there: {}. To let that go, close it in \
+         Studio.",
+        label(id),
+        error.trim_end_matches('.')
+    )
 }
 
 /// Force-end a Studio Hangar opened, with the playtest Studios it started (a multiplayer playtest's

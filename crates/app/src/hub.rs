@@ -1572,7 +1572,7 @@ impl Hub {
                 Studio::Shown => self.place_studio(workspace, place).map(drop),
                 Studio::Hidden => self.place_target(workspace, place).and_then(|id| self.engine.set_hidden(&id, true)),
                 Studio::Closed => {
-                    self.place_target(workspace, place).and_then(|id| self.engine.close_studio(&id)).map(drop)
+                    self.place_target(workspace, place).and_then(|id| self.engine.close_studio(&id, false)).map(drop)
                 }
             };
             match result {
@@ -1589,7 +1589,7 @@ impl Hub {
         let open = self.engine.status(&target).is_some_and(|s| s.studio != StudioState::Closed);
         let result = match studio {
             // What lives only there is saved first; the user hears what it did.
-            Studio::Closed => self.engine.close_studio(&target).map(|said| {
+            Studio::Closed => self.engine.close_studio(&target, false).map(|said| {
                 if let Some(said) = said {
                     self.notice(format!("{place} lane {lane}: {said}"));
                     self.lane_saved(&target, &said);
@@ -3063,7 +3063,7 @@ impl Handler for Hub {
         self.moved(&mut self.lock(), session)?;
         let owner = caller();
         let (place, hidden, keep_cursor, separate) = match call {
-            LaneCall::Close => return self.close_lane(session, &owner),
+            LaneCall::Close { discard } => return self.close_lane(session, &owner, discard),
             LaneCall::Open { studio: Some(bridge), keep_cursor, .. } => {
                 return self.studio_lane(session, bridge, keep_cursor);
             }
@@ -3710,9 +3710,9 @@ impl Hub {
 
     /// Closes the lane `owner` works in. The last to leave a lane's Studio closes it, once what lives
     /// only there is saved (see `Engine::close_studio`), which the reply says; when that fails the
-    /// lane stays, with its Studio. A session from outside every game leaves the game it joined
-    /// with its last lane there (see `settle_game`).
-    fn close_lane(&self, session: SessionId, owner: &Caller) -> Result<Option<Lane>, ControlError> {
+    /// lane stays, with its Studio, unless `discard`. A session from outside every game leaves the
+    /// game it joined with its last lane there (see `settle_game`).
+    fn close_lane(&self, session: SessionId, owner: &Caller, discard: bool) -> Result<Option<Lane>, ControlError> {
         let (lane, last) = {
             let mut state = self.lock();
             let s = Self::session(&state, session)?;
@@ -3730,12 +3730,15 @@ impl Hub {
         // Only a lane's Studio closes; a place's own stays open.
         let closes = last && lane.target.lane.is_some() && self.engine.opened_by_hangar(&lane.target);
         let saved = match closes {
-            true => match self.engine.close_studio(&lane.target) {
+            true => match self.engine.close_studio(&lane.target, discard) {
                 Ok(saved) => saved,
                 Err(error) => {
                     if let Some(s) = self.lock().sessions.get_mut(&session) {
                         s.set_lane(owner, Some(lane));
                     }
+                    let hint = "lane close with discard true closes it anyway, losing that; save what matters first \
+                                with instance save.";
+                    let error = if discard { error } else { format!("{error} Or {hint}") };
                     return Err(ControlError::bad(error));
                 }
             },

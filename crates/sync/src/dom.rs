@@ -42,7 +42,7 @@ pub fn read_base(bytes: &[u8]) -> Result<WeakDom, String> {
     for referent in all {
         let Some(instance) = dom.get_by_ref_mut(referent) else { continue };
         if let Some(Variant::Attributes(attributes)) = instance.properties.get_mut(&"Attributes".into()) {
-            for marker in [ID_ATTRIBUTE, "HangarToken", "HangarPort"] {
+            for marker in [ID_ATTRIBUTE, "HangarToken", "HangarPort", "HangarBase"] {
                 attributes.remove(marker);
             }
         }
@@ -452,7 +452,8 @@ const UNCOMPARED: [&str; 4] = ["Source", "Attributes", "Tags", "MaterialColors"]
 
 /// Attributes that are markers, never the files' (the bridge's `isMarker`).
 fn is_marker(name: &str) -> bool {
-    name.starts_with("__") || ["HangarId", "HangarToken", "HangarActive", "HangarPort", "HangarPlace"].contains(&name)
+    name.starts_with("__")
+        || ["HangarId", "HangarToken", "HangarActive", "HangarPort", "HangarPlace", "HangarBase"].contains(&name)
 }
 
 /// Rojo's reference attributes: `Rojo_Id` names an instance, `Rojo_Target_<Property>` points a

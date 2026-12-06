@@ -47,6 +47,7 @@ local BRIDGE_MARKERS = {
 	HangarActive = true,
 	HangarPort = true,
 	HangarPlace = true,
+	HangarBase = true,
 }
 -- How long edits wait to be sent together: a batch goes once BATCH passes without an edit, or
 -- MAX_WAIT after its first, so dragging a part in a big model file rewrites it every few seconds,
@@ -78,10 +79,20 @@ local extras: { [string]: Instance } = {}
 -- Ids whose properties, attributes or tags the last hydrate found apart from the files', until
 -- resolved: Keep Studio sends them back.
 local statesDiffer: { [string]: boolean } = {}
--- What was in the place outside the map when this Studio opened Hangar's build: what Studio makes
--- itself (a Camera, Terrain, chat settings), which is never taken for work done here (bridge 21,
--- Sync.studioOnly). Nil when this Studio opened no such build (Rojo, Argon, a reloaded bridge).
-local baseline: { [Instance]: boolean }? = nil
+-- What this Studio opened Hangar's build with (bridge 21, Sync.studioOnly), taken once per place by
+-- Sync.collect. `baseline`: what was in the place outside the map, what Studio makes itself (a
+-- Camera, Terrain, chat settings) and, `published`, the published place's own instances (a
+-- published lane), never taken for work done here. `cells`: Terrain's non-empty cells then. Kept
+-- in `shared` too, which a reloaded plugin (an updated bridge) finds again. Nil when this Studio
+-- opened no such build (Rojo, Argon) or `shared` did not outlive a reload.
+type Opened = {
+	place: DataModel,
+	baseline: { [Instance]: boolean },
+	cells: number,
+	published: boolean,
+}
+local OPENED_KEY = "HangarOpened"
+local opened: Opened? = nil
 -- Ids whose references the last hydrate found pointing elsewhere than the files say, with those
 -- properties, until resolved: Keep Studio sends them back.
 local refsDiffer: { [string]: { [string]: boolean } } = {}
@@ -182,9 +193,33 @@ local function take(root: Instance): { [PVInstance]: CFrame }
 	return pivots
 end
 
+-- Terrain's non-empty cells, 0 without Terrain.
+local function cellsOf(terrain: Terrain?): number
+	if not terrain then
+		return 0
+	end
+	local ok, cells = pcall(terrain.CountCells, terrain)
+	return if ok and type(cells) == "number" then cells else 0
+end
+
+-- What an earlier plugin of this place left in `shared` (see opened), checked: other plugins can
+-- write there too.
+local function openedBefore(): Opened?
+	local store: any = shared
+	local kept = store[OPENED_KEY]
+	if type(kept) ~= "table" or kept.place ~= game then
+		return nil
+	end
+	if type(kept.baseline) ~= "table" or type(kept.cells) ~= "number" or type(kept.published) ~= "boolean" then
+		return nil
+	end
+	return kept :: Opened
+end
+
 -- Record the HangarIds of a place file Hangar built, and set its pivots; with any found, note what
--- Studio made beside them (see baseline). Called once, when the bridge activates.
-function Sync.collect()
+-- the place opened with (see opened), unless an earlier plugin of this place did. `published`: it
+-- was built over the published place. Called whenever the bridge activates.
+function Sync.collect(published: boolean)
 	local pivots: { [PVInstance]: CFrame } = {}
 	quietly(function()
 		for _, service in game:GetChildren() do
@@ -196,7 +231,9 @@ function Sync.collect()
 			end)
 		end
 	end)
-	if next(ids) ~= nil then
+	-- Taken again later, it would count what was made here since as what the place opened with.
+	opened = openedBefore()
+	if not opened and next(ids) ~= nil then
 		local found: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
 		for _, service in game:GetChildren() do
 			pcall(function()
@@ -207,7 +244,11 @@ function Sync.collect()
 				end
 			end)
 		end
-		baseline = found
+		local terrain = game:GetService("Workspace"):FindFirstChildOfClass("Terrain")
+		local record: Opened = { place = game, baseline = found, cells = cellsOf(terrain), published = published }
+		opened = record
+		local store: any = shared
+		store[OPENED_KEY] = record
 	end
 	if next(pivots) ~= nil then
 		-- An undo step of its own: unrecorded, Studio would put it into the user's next one.
@@ -2022,16 +2063,20 @@ function Sync.idOf(instance: Instance): string?
 end
 
 export type StudioOnly = { parent: Instance, children: { Instance } }
+-- `terrain`: Terrain, when no file holds it and its non-empty cells are not what the place opened
+-- with (a repaint that adds or clears no cell goes unseen). `published`: see opened.
+export type Unsaved = { groups: { StudioOnly }, terrain: Terrain?, published: boolean }
 
 -- What lives only in this Studio, which no file holds (bridge 21): under the services `containers`
 -- names, each instance neither in the map nor in the baseline, under the nearest one that is, by
--- that parent. What cannot be saved (not Archivable) is left out. Nil when this Studio cannot tell
--- (no baseline).
-function Sync.studioOnly(containers: { string }): { StudioOnly }?
-	local known = baseline
-	if not known then
+-- that parent, and Terrain when it changed. What cannot be saved (not Archivable) is left out. Nil
+-- when this Studio cannot tell (see opened). Edits to what the place opened with are not seen.
+function Sync.studioOnly(containers: { string }): Unsaved?
+	local record = opened
+	if not record then
 		return nil
 	end
+	local known = record.baseline
 	local found: { StudioOnly } = {}
 	local function visit(parent: Instance)
 		local group: StudioOnly? = nil
@@ -2053,7 +2098,10 @@ function Sync.studioOnly(containers: { string }): { StudioOnly }?
 			visit(service)
 		end
 	end
-	return found
+	local terrain = game:GetService("Workspace"):FindFirstChildOfClass("Terrain")
+	local cells = cellsOf(terrain)
+	local changed = if terrain and not idOf[terrain] and cells > 0 and cells ~= record.cells then terrain else nil
+	return { groups = found, terrain = changed, published = record.published }
 end
 
 return Sync
