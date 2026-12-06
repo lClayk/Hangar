@@ -1847,10 +1847,13 @@ impl Engine {
                 let lost = match &found.edited {
                     None => return Ok(saved),
                     Some(Edited::First(changed)) => format!(
-                        "Its edits to the published place's own instances or services, first {changed}, are lost, \
-                         as discard asked."
+                        "Its edits to the published place's own instances, first {changed}, are lost, as discard \
+                         asked."
                     ),
                     Some(Edited::Untracked) => LOST_UNTRACKED.to_string(),
+                    Some(Edited::Service(changed)) => {
+                        format!("Its edits to services' own properties, first {changed}, are lost, as discard asked.")
+                    }
                 };
                 Ok(Some(match saved {
                     Some(saved) => format!("{saved} {lost}"),
@@ -2320,23 +2323,30 @@ const UNHEARD: &str = "Its Hangar bridge has not answered yet (Studio may still 
 /// Why a lane's Studio cannot say what lives only there: its bridge has no record of what it opened
 /// with (see `opened` in Sync.luau), as after a bridge update that `shared` did not outlive.
 const NO_RECORD: &str = "Its Hangar bridge has no record of what the Studio opened with, so it cannot tell what \
-                         lives only there.";
+                         lives only there; keep what matters with instance save first.";
 
 /// What closing a published lane's Studio with discard says of edits its bridge cannot tell.
 const LOST_UNTRACKED: &str = "Any edits to the published place's own instances or services are lost, as discard asked.";
 
-/// Why a published lane's Studio stays open: it changed the published place's own instances or
-/// services, which no model holds, or its bridge cannot tell (see `Edited`). Its place file is
-/// Hangar's copy, which the next lane open builds again, so saving it there keeps nothing. Never
-/// advises publishing: that Studio holds a working copy's unreviewed state.
+/// Why a lane's Studio stays open: it made edits no model holds, or its bridge cannot tell (see
+/// `Edited`). A published lane's place file is Hangar's copy, which the next lane open builds
+/// again, so saving it there keeps nothing. Never advises publishing: that Studio holds a working
+/// copy's unreviewed state. A service's own property lasts only in the files.
 fn edited(changed: &Edited) -> String {
     const UNTRACKED: &str = "its Hangar bridge was updated after the Studio opened, so Hangar cannot tell whether \
                              that place's own instances or services were changed, which closing cannot save";
     let what = match changed {
-        Edited::First(changed) => format!(
-            "its Studio changed that place's own instances or services, which closing cannot save (first {changed})"
-        ),
+        Edited::First(changed) => {
+            format!("its Studio changed that place's own instances, which closing cannot save (first {changed})")
+        }
         Edited::Untracked => UNTRACKED.to_string(),
+        Edited::Service(changed) => {
+            return format!(
+                "Its Studio changed a service's own property or attribute that no file sets, which closing cannot \
+                 save (first {changed}). To keep it, set it on that service in the project file ($properties or \
+                 $attributes) or its init.meta.json, so it syncs"
+            );
+        }
     };
     format!(
         "It started from the published place, and {what}. To keep such edits, save the changed instances with \

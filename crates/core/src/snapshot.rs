@@ -67,6 +67,10 @@ pub struct BridgeStatus {
     /// The installed bridge's version, when Hangar recorded it; another build of `bundled` than
     /// this Hangar's counts as the version before it.
     pub version: Option<u32>,
+    /// That bridge is another build of `bundled`, which `version` counts as one older: shown as an
+    /// older build of this version, never as the version before it.
+    #[serde(default)]
+    pub older_build: bool,
     /// The bridge version this Hangar carries.
     pub bundled: u32,
     pub installing: bool,

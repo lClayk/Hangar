@@ -785,21 +785,30 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   is what was outside the map in the exported services when the Studio opened Hangar's build: a
   Camera, Terrain, chat settings and, in a lane built over the published place, that place's own
   instances. Never other services: plugin widgets (Hangar's own in PluginGuiService) and CoreGui
-  change by themselves. In a published lane the bridge watches the baseline and the exported
-  services (`Changed`, `AttributeChanged` and CollectionService's tag signals, dropped at the first
-  edit; not a Camera or what is in it, what is not Archivable, computed or world-space properties
-  but a Model's `WorldPivot`, markers or Hangar's own changes) and records the first edit, with
-  `tracked` on the record. `Sync.collect` takes the baseline once per place and keeps it, with
-  what it noted, in Luau's `shared` table, which a reloaded bridge finds again. A place file built
+  change by themselves. In a published lane the bridge watches the baseline (`Changed`,
+  `AttributeChanged` and CollectionService's tag signals, dropped at the first edit; not a Camera
+  or what is in it, what is not Archivable, computed or world-space properties but a Model's
+  `WorldPivot`, markers or Hangar's own changes) and records the first edit, with `tracked` on the
+  record. In any lane it also keeps the exported services' own state at open: each property a
+  service saves or a plugin can set, but references, world-space ones and `ShowDevelopmentGui`
+  (View > UI toggles it), and each attribute but markers. Studio cannot copy a service, so close
+  compares that state instead of watching it. `Sync.collect` takes the baseline and that state
+  once per place and keeps them, with what it noted, in Luau's `shared` table, which a reloaded
+  bridge finds again (one whose record lacks the state takes it then). A place file built
   over the published place carries `HangarBase = "published"` on ServerStorage beside the token,
   which the bridge removes. It answers `{ "known", "groups", "published", "changed", "tracked",
-  "cleared" }`; `known` is false without a baseline (Rojo, Argon, or a reload that `shared` did not
+  "cleared", "services" }`; `known` is false without a baseline (Rojo, Argon, or a reload that `shared` did not
   outlive), `changed` names a published lane's first edit, `tracked` says edits were watched since
   the Studio opened (a record an older bridge left in `shared` lacks it, so a published lane without
-  it counts as edited), and `cleared` says Terrain lost every cell. The app
+  it counts as edited), `cleared` says Terrain lost every cell, and `services` lists each service
+  property and attribute that differs from the state at open, as `{ "service", "property" }` or
+  `{ "service", "attribute" }`. The server keeps the first one the files do not set
+  (`Tree::sets_on_service`: the property, or for an attribute any attributes or tags) as an edit
+  closing loses; what the files set is the sync's. The app
   writes each group to `.hangar/unsaved/<time>/<parent>.rbxm` and Terrain to `Terrain.rbxm` there,
   in the lane's folder (`crates/places/src/unsaved.rs`). When the bridge is older, does not answer,
-  answers `known` false, `changed` or a published lane without `tracked`, or the write fails, the
+  answers `known` false, `changed`, a published lane without `tracked`, a service edit the files do
+  not set, or the write fails, the
   Studio stays open, unless the agent's `lane close` passed `discard` (which still saves the rest). No answer from a Studio that never
   reported closes it only when Hangar opened it hidden since it last started; studios.json keeps
   each lane's sync mode, so a Rojo or Argon lane says it cannot tell, after a restart too. A hidden

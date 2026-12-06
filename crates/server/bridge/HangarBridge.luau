@@ -971,7 +971,7 @@ local MAX_UNSAVED_BYTES = 22 * 1024 * 1024
 -- of it, named SavedTerrain, with the cell it was copied from as its Corner attribute for PasteRegion
 -- (see unsaved.rs). Edits on their way to the files go first, so nothing two-way sync takes is saved
 -- twice. `known` false: this Studio cannot tell, and nothing is posted. `published`, `changed`,
--- `tracked` and `cleared`: see Sync.studioOnly.
+-- `tracked`, `cleared` and `services`: see Sync.studioOnly.
 local function unsaved(_args)
 	Sync.flushNow()
 	local found = Sync.studioOnly(EXPORTED)
@@ -1024,6 +1024,7 @@ local function unsaved(_args)
 		changed = found.changed,
 		tracked = found.tracked,
 		cleared = found.cleared,
+		services = found.services,
 	}
 end
 

@@ -710,7 +710,7 @@ fn use_files_keeps_the_scripts_it_replaces_in_the_journal() {
 
 #[test]
 fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
-    let (_dir, server, _host, _lane) = hangar_lane();
+    let (_dir, server, _host, lane) = hangar_lane();
     server.report_bridge(1, writer(None, UNSAVED_BRIDGE), None);
     let ask = || {
         let server = Arc::clone(&server);
@@ -757,6 +757,26 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
         let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
         assert_eq!(found.edited, edited, "tracked: {tracked}");
     }
+
+    // In any lane, a service's own edit is lost unless the files set it, which the sync owns.
+    let project = server.status(&lane).unwrap().folder.join("default.project.json");
+    let text = r#"{"name": "Game", "tree": {"$className": "DataModel", "ServerScriptService": {
+        "$className": "ServerScriptService", "$properties": {"LoadStringEnabled": true},
+        "Main": {"$path": "src/main.server.luau"}}}}"#;
+    std::fs::write(&project, text).unwrap();
+    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+    server.on_files(&lane, &sync, vec![std::path::absolute(project).unwrap()]);
+    let asking = ask();
+    let unsaved = command();
+    let services = json!([
+        { "service": 5 },
+        { "service": "ServerScriptService", "property": "LoadStringEnabled" },
+        { "service": "Lighting", "attribute": "Mood" },
+    ]);
+    let known = json!({ "known": true, "groups": 0, "published": false, "tracked": true, "services": services });
+    server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+    let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+    assert_eq!(found.edited, Some(Edited::Service("Lighting (attribute Mood)".into())));
 }
 
 /// A poll from a bridge 6 in `context`.

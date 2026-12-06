@@ -79,17 +79,20 @@ local extras: { [string]: Instance } = {}
 -- Ids whose properties, attributes or tags the last hydrate found apart from the files', until
 -- resolved: Keep Studio sends them back.
 local statesDiffer: { [string]: boolean } = {}
+-- A service's own properties and attributes ("@" and its name), by name (see stateOfServices).
+type ServiceState = { [string]: any }
 -- What this Studio opened Hangar's build with (bridge 21, Sync.studioOnly), taken once per place by
 -- Sync.collect. `baseline`: what was in the place outside the map, what Studio makes itself (a
 -- Camera, Terrain, chat settings) and, `published`, the published place's own instances (a
 -- published lane), never taken for work done here. `cells`: Terrain's non-empty cells then, and
 -- `mark`, Terrain as markOf read it then, with `terrainChanged` once a change from it was seen
 -- (see Sync.checkTerrain). `changed`: in a published lane, the first edit seen to the place's own
--- instances or services, which closing cannot save (see watchOpened), with `tracked` once edits are
--- watched from the start: a record an older bridge left lacks it, so an edit made before the update
--- may have gone unseen. Kept in `shared` too, which a reloaded plugin (an updated bridge) finds
--- again. Nil when this Studio opened no such build (Rojo, Argon) or `shared` did not outlive a
--- reload.
+-- instances, which closing cannot save (see watchOpened), with `tracked` once edits are watched
+-- from the start: a record an older bridge left lacks it, so an edit made before the update may
+-- have gone unseen. `services`: the exported services' own state then, by name, which closing
+-- compares in any lane (see stateOfServices); a record an older bridge left takes it on reload.
+-- Kept in `shared` too, which a reloaded plugin (an updated bridge) finds again. Nil when this
+-- Studio opened no such build (Rojo, Argon) or `shared` did not outlive a reload.
 type Opened = {
 	place: DataModel,
 	baseline: { [Instance]: boolean },
@@ -99,11 +102,13 @@ type Opened = {
 	terrainChanged: boolean?,
 	changed: string?,
 	tracked: boolean?,
+	services: { [string]: ServiceState }?,
 }
 local OPENED_KEY = "HangarOpened"
 local opened: Opened? = nil
--- Defined with the properties it reads (see propertiesOf).
-local watchOpened: (record: Opened, containers: { string }) -> ()
+-- Defined with the properties they read (see propertiesOf).
+local watchOpened: (record: Opened) -> ()
+local stateOfServices: (containers: { string }) -> { [string]: ServiceState }
 -- Ids whose references the last hydrate found pointing elsewhere than the files say, with those
 -- properties, until resolved: Keep Studio sends them back.
 local refsDiffer: { [string]: { [string]: boolean } } = {}
@@ -245,7 +250,8 @@ local function openedBefore(): Opened?
 		return value == nil or type(value) == kind
 	end
 	local terrainKept = either(kept.mark, "string") and either(kept.terrainChanged, "boolean")
-	if not (terrainKept and either(kept.changed, "string") and either(kept.tracked, "boolean")) then
+	local editsKept = either(kept.changed, "string") and either(kept.tracked, "boolean")
+	if not (terrainKept and editsKept and either(kept.services, "table")) then
 		return nil
 	end
 	return kept :: Opened
@@ -319,13 +325,17 @@ function Sync.collect(published: boolean, containers: { string })
 			mark = markOf(terrain),
 			terrainChanged = false,
 			tracked = true,
+			services = stateOfServices(containers),
 		}
 		opened = record
 		local store: any = shared
 		store[OPENED_KEY] = record
 	end
 	if opened then
-		watchOpened(opened, containers)
+		if opened.services == nil then
+			opened.services = stateOfServices(containers)
+		end
+		watchOpened(opened)
 	end
 	if next(pivots) ~= nil then
 		-- An undo step of its own: unrecorded, Studio would put it into the user's next one.
@@ -506,8 +516,9 @@ local openedConnections: { RBXScriptConnection } = {}
 
 -- In a published lane, note in `record.changed` the first edit to what the place opened with, which
 -- closing cannot save: a baseline instance renamed, moved, removed, tagged, or a property or
--- attribute set, or a property of a service `containers` names. The baseline holds only those
--- services' instances (see Sync.collect). Not edits, so not watched:
+-- attribute set. The baseline holds only the exported services' instances (see Sync.collect);
+-- those services' own state is compared at close in any lane instead (see Sync.studioOnly). Not
+-- edits, so not watched:
 -- - Hangar's own changes (`applying`) and its markers;
 -- - a Camera and what is in it: Studio moves its view;
 -- - what is not Archivable (Hangar's sync lock): never saved, so closing loses none of it;
@@ -515,7 +526,7 @@ local openedConnections: { RBXScriptConnection } = {}
 --   which the pivot tools set on its own.
 -- Event driven: a Changed and an AttributeChanged per instance and two signals per tag, all dropped
 -- at the first edit. A record without `tracked` is not watched: Sync.studioOnly reports it as such.
-watchOpened = function(record: Opened, containers: { string })
+watchOpened = function(record: Opened)
 	if not record.published or not record.tracked or record.changed ~= nil or #openedConnections > 0 then
 		return
 	end
@@ -551,7 +562,7 @@ watchOpened = function(record: Opened, containers: { string })
 			on(instance.Changed, function(property: string)
 				local world = string.sub(property, 1, 5) == "World" and property ~= "WorldPivot"
 				local edit = property == "Parent" or (tracked[property] and not world)
-				if edit and property ~= "CurrentCamera" then
+				if edit then
 					note(instance, property)
 				end
 			end)
@@ -565,12 +576,6 @@ watchOpened = function(record: Opened, containers: { string })
 	for instance in record.baseline do
 		if instance.Archivable then
 			pcall(watch, instance)
-		end
-	end
-	for _, name in containers do
-		local service = game:FindService(name)
-		if service then
-			pcall(watch, service)
 		end
 	end
 	-- Tags fire neither Changed nor AttributeChanged: CollectionService's signals per tag, as the
@@ -776,6 +781,40 @@ end
 -- Read a property, false where Luau cannot (no closure per read: a hydrate reads many).
 local function read(instance: Instance, name: string): (boolean, any)
 	return pcall(index, instance, name)
+end
+
+-- Properties Studio sets as the user views the place, not edits: View > UI toggles this one.
+local VIEW_STATE = { ShowDevelopmentGui = true }
+
+-- The own state of each service `containers` names, by name: each property a service saves or a
+-- plugin can set but references, world-space ones and VIEW_STATE, and each attribute but markers
+-- as "@" and its name. Studio cannot copy a service, so closing compares this with the state at
+-- open (see Sync.studioOnly) instead of watching: a handful of reads, and no connection at all.
+stateOfServices = function(containers: { string }): { [string]: ServiceState }
+	local states: { [string]: ServiceState } = {}
+	for _, name in containers do
+		local service = game:FindService(name)
+		if service then
+			local state: ServiceState = {}
+			local properties = propertiesOf(service.ClassName)
+			for property in properties.tracked do
+				local world = string.sub(property, 1, 5) == "World"
+				if not (properties.refs[property] or VIEW_STATE[property] or world) then
+					local ok, value = read(service, property)
+					if ok and value ~= nil then
+						state[property] = value
+					end
+				end
+			end
+			for attribute, value in service:GetAttributes() do
+				if not isMarker(attribute) then
+					state["@" .. attribute] = value
+				end
+			end
+			states[name] = state
+		end
+	end
+	return states
 end
 
 -- Copy `from`'s attributes and tags onto `to`, leaving out markers, which files never hold.
@@ -2294,6 +2333,9 @@ export type StudioOnly = { parent: Instance, children: { Instance } }
 -- adds or clears no cell is seen only through a Terrain undo step, see Sync.stepped) and has cells. No file holds voxels, so this is the only copy,
 -- even where a file sets Terrain's properties. `cleared`: it changed to no cells at all.
 -- `published`, `changed` and `tracked`: see opened.
+-- `services`: each service property and attribute that differs from the place's at open (see
+-- stateOfServices), in any lane. Hangar keeps only those the files hold nothing of as edits closing
+-- loses: what the files set of a service is Hangar's to sync.
 export type Unsaved = {
 	groups: { StudioOnly },
 	terrain: Terrain?,
@@ -2301,13 +2343,16 @@ export type Unsaved = {
 	published: boolean,
 	changed: string?,
 	tracked: boolean,
+	services: { ServiceEdit },
 }
+-- A service's property or attribute that changed in this Studio (see Unsaved).
+export type ServiceEdit = { service: string, property: string?, attribute: string? }
 
 -- What lives only in this Studio, which no file holds (bridge 21): under the services `containers`
 -- names, each instance neither in the map nor in the baseline, under the nearest one that is, by
 -- that parent, and Terrain when it changed. What cannot be saved (not Archivable) is left out. Nil
 -- when this Studio cannot tell (see opened). Edits to baseline instances are only noted, in a
--- published lane (`changed`).
+-- published lane (`changed`), and services' own edits listed (`services`).
 function Sync.studioOnly(containers: { string }): Unsaved?
 	local record = opened
 	if not record then
@@ -2339,6 +2384,33 @@ function Sync.studioOnly(containers: { string }): Unsaved?
 	Sync.checkTerrain()
 	local cells = cellsOf(terrain)
 	local changed = record.terrainChanged == true or cells ~= record.cells
+	local edits: { ServiceEdit } = {}
+	local before, now = record.services or {}, stateOfServices(containers)
+	for _, name in containers do
+		local was, is = before[name], now[name]
+		if was and is then
+			local function compare(key: string)
+				-- By text too: NaN, or a datatype that would compare by reference, reads the same.
+				local a, b = was[key], is[key]
+				if a ~= b and not (typeof(a) == typeof(b) and tostring(a) == tostring(b)) then
+					local attribute = string.sub(key, 1, 1) == "@"
+					table.insert(edits, {
+						service = name,
+						property = if attribute then nil else key,
+						attribute = if attribute then string.sub(key, 2) else nil,
+					})
+				end
+			end
+			for key in was do
+				compare(key)
+			end
+			for key in is do
+				if was[key] == nil then
+					compare(key)
+				end
+			end
+		end
+	end
 	return {
 		groups = found,
 		terrain = if terrain and changed and cells > 0 then terrain else nil,
@@ -2346,6 +2418,7 @@ function Sync.studioOnly(containers: { string }): Unsaved?
 		published = record.published,
 		changed = record.changed,
 		tracked = record.tracked == true,
+		services = edits,
 	}
 end
 

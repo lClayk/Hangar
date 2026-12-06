@@ -1352,6 +1352,9 @@ pub fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         _ if !b.installed => "Not installed. Studio cannot reach Hangar without it.".to_string(),
         None => format!("Installed, version unknown. This Hangar carries version {}.", b.bundled),
         Some(version) if version == b.bundled => format!("Version {version}, up to date."),
+        Some(_) if b.older_build => {
+            format!("An older build of version {}. This Hangar carries a newer one.", b.bundled)
+        }
         Some(version) => format!("Version {version}. This Hangar carries version {}.", b.bundled),
     };
     let label = match () {

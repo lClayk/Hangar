@@ -876,6 +876,9 @@ pub struct SetupInfo {
     pub bridge_installed: bool,
     /// The installed bridge's version, when Hangar recorded it.
     pub bridge_version: Option<u32>,
+    /// That bridge is another build of `bridge_bundled`, which `bridge_version` counts as one older.
+    #[serde(default)]
+    pub bridge_older_build: bool,
     /// The bridge version this Hangar carries.
     pub bridge_bundled: u32,
     /// Hangar's Rojo plugin, which places that sync with Rojo connect with.
