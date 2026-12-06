@@ -253,7 +253,7 @@ fn a_shared_container_takes_only_what_the_files_set() {
     // Once the files set nothing, Use files still sends its id, so the bridge clears the
     // references (and their Rojo_Target_ attributes) the files no longer name.
     with("");
-    tree.refresh(std::slice::from_ref(&project)).unwrap();
+    assert!(tree.refresh(std::slice::from_ref(&project)).is_none(), "nothing for Studio to take");
     assert_eq!(tree.file_update(&hud), Some(serde_json::json!({ "id": hud })));
 }
 
@@ -636,9 +636,9 @@ fn terrain_material_colors_come_from_the_project_file() {
     let bare = r#"{"name": "Game", "tree": {"$className": "DataModel", "Workspace": {"$className": "Workspace",
         "Terrain": {}}}}"#;
     write(&project, bare);
-    let patch = tree.refresh(std::slice::from_ref(&project)).unwrap();
+    let patch = tree.refresh(std::slice::from_ref(&project));
     assert!(tree.errors().is_empty(), "{:?}", tree.errors());
-    assert!(patch.updated.is_empty(), "{:?}", patch.updated);
+    assert!(patch.is_none(), "{patch:?}");
 }
 
 #[test]
