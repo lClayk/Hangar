@@ -2190,7 +2190,7 @@ impl Server {
     /// which cannot say.
     pub fn studio_only(&self, bridge: u64) -> Result<StudioOnly, String> {
         use base64::Engine as _;
-        self.require(bridge, UNSAVED_BRIDGE, "Saving what lives only in this Studio")?;
+        self.require(bridge, UNSAVED_BRIDGE, "Saving it")?;
         let (reply, upload) = self.link.run_uploading(bridge, "unsaved", json!({}), EXPORT_TIMEOUT)?;
         if reply.get("known") != Some(&Value::Bool(true)) {
             return Ok(StudioOnly::Unknown);

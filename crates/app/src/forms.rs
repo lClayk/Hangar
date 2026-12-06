@@ -1969,13 +1969,17 @@ impl Hangar {
             ),
             Confirm::CloseStudio(Some(lane)) => {
                 let game = self.account.workspaces.iter().find(|w| w.id == lane.workspace);
-                let place = name(game.and_then(|g| g.places.get(lane.place)).map(|p| &p.name));
+                let found = game.and_then(|g| g.places.get(lane.place));
+                let place = name(found.map(|p| &p.name));
+                // Only Hangar's own sync tells what no file holds (see `Engine::close_studio`).
+                let saves = found.is_some_and(|p| p.mode == SyncMode::Hangar);
                 let text = match lane.lane {
                     0 => format!("{place}'s Studio closes. Anything unsaved in it is lost."),
-                    n => format!(
+                    n if saves => format!(
                         "{place} lane {n}'s Studio closes. Instances there that no file holds are saved first as \
                          models in .hangar/unsaved in the lane's folder."
                     ),
+                    n => format!("{place} lane {n}'s Studio closes. Anything unsaved in it is lost."),
                 };
                 ("Close Studio", text, "Close")
             }
