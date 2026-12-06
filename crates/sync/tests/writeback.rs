@@ -383,11 +383,13 @@ fn declared_and_generated_instances_are_not_written() {
     assert_eq!(text(dir.path(), "default.project.json"), project);
     assert!(done.files.is_empty() && done.patch.is_none());
     let skipped: Vec<(&str, &str)> = done.skipped.iter().map(|s| (s.instance.as_str(), s.reason.as_str())).collect();
-    assert_eq!(skipped.len(), 3, "{skipped:?}");
-    assert_eq!(skipped[0].0, "Workspace/Baseplate");
-    assert!(skipped[0].1.contains("default.project.json"));
-    assert_eq!(skipped[1].0, "Workspace/Wall");
-    assert!(skipped[2].1.contains("Data.json"), "{}", skipped[2].1);
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert_eq!(skipped[0].0, "Workspace/Wall");
+    assert!(skipped[1].1.contains("Data.json"), "{}", skipped[1].1);
+    // A refusal the project file holds is apart, so the host lists it once a session.
+    let [declared] = &done.declared[..] else { panic!("{:?}", done.declared) };
+    assert_eq!(declared.instance, "Workspace/Baseplate");
+    assert!(declared.reason.contains("default.project.json"), "{}", declared.reason);
 }
 
 #[test]

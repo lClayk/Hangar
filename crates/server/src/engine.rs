@@ -84,6 +84,8 @@ pub const BATCH_BRIDGE: u32 = 9;
 pub const PROPERTIES_BRIDGE: u32 = 11;
 /// The first bridge that sets a service's attributes and tags from files (`attributes` in a patch).
 pub const SERVICE_ATTRIBUTES_BRIDGE: u32 = 12;
+/// The first bridge that adds a service new to the project (`service` in a patch's `added`).
+pub const NEW_SERVICE_BRIDGE: u32 = 20;
 /// How long an export or a render may take in Studio.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The first bridge that runs Luau, Studio tools and renders in a playtest's client, Luau among the
@@ -1208,12 +1210,14 @@ impl Server {
                 Ok(next) => {
                     let next = next.map(|q| (q.revision, q.for_bridge(bridge)));
                     if let Some((revision, patch)) = next {
-                        // The bridge the patch's service changes need, which older ones skip.
+                        // The bridge the patch's service changes need, which older ones skip (or fail, for a new service).
                         let needs = patch["updated"].as_array().into_iter().flatten().filter_map(|u| {
                             let attributes = u.get("attributes").map(|_| SERVICE_ATTRIBUTES_BRIDGE);
                             attributes.or(u.get("properties").map(|_| PROPERTIES_BRIDGE))
                         });
-                        let needs = needs.max();
+                        let added = patch["added"].as_array().into_iter().flatten();
+                        let services = added.filter(|a| a.get("service").is_some()).map(|_| NEW_SERVICE_BRIDGE);
+                        let needs = needs.chain(services).max();
                         answer.insert("sync".into(), patch);
                         if let Some(b) = state.bridges.get_mut(&bridge) {
                             b.sync.sent = Some(revision);
