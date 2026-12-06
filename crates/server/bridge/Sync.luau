@@ -416,6 +416,8 @@ local refused: { [Instance]: boolean } = {}
 local scheduled = false
 -- While a batch waits for Hangar's answer: the next goes after it, with the ids it gives.
 local sending = false
+-- Ids Hangar wrote from the files while a batch waited for its answer (see noteWrites).
+local writtenMeanwhile: { [string]: boolean } = {}
 -- When the batch waiting to go saw its first edit, and its last.
 local firstEdit, lastEdit = 0, 0
 local historyConnections: { RBXScriptConnection } = {}
@@ -854,6 +856,9 @@ local function overwritten(id: string)
 	if record and record.unwritten then
 		record.unwritten[id] = nil
 	end
+	if sending then
+		writtenMeanwhile[id] = true
+	end
 end
 
 -- Hangar wrote the service `live` from the files (`change`, a patch's update), which was in `before`
@@ -1155,7 +1160,8 @@ type Sent = { instance: Instance, state: ServiceState? }
 -- files write its instance (see overwritten), or Studio's next edit of that kind is written. A
 -- service's own properties are never written: closing compares them (see Sync.studioOnly), with
 -- attributes written taken into its state at open. Additions not written stay Studio-only, saved as
--- models at close, as is an instance that left sync.
+-- models at close, as is an instance that left sync. An instance the files wrote while the batch
+-- waited is theirs already.
 local function noteWrites(reply: any, changes: { any }, sent: { [number]: Sent })
 	local record = opened
 	local unwritten = if record then record.unwritten else nil
@@ -1171,7 +1177,9 @@ local function noteWrites(reply: any, changes: { any }, sent: { [number]: Sent }
 	for index, entry in sent do
 		local change, instance = changes[index], entry.instance
 		local id = idOf[instance] or change.id
-		if instance.Parent == game then
+		if writtenMeanwhile[id] then
+			continue
+		elseif instance.Parent == game then
 			local state = if record.services then record.services[instance.Name] else nil
 			if state and entry.state and not refused[index] then
 				for key in state do
@@ -1352,6 +1360,7 @@ flush = function(): boolean
 		return true
 	end
 	sending = true
+	table.clear(writtenMeanwhile)
 	local sent, reply = pcall(sender, changes)
 	sending = false
 	if not sent or type(reply) ~= "table" then
