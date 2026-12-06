@@ -50,7 +50,7 @@ use vfs::{Vfs, normalize};
 pub use dom::{ID_ATTRIBUTE, PIVOT_ATTRIBUTE, read_binary, source_hash};
 pub use import::{ImportRoot, Imported, import};
 pub use journal::{JOURNAL_BYTES, JOURNAL_ENTRIES, keep_in_journal};
-pub use project::{ProjectInfo, is_project_file, project_info};
+pub use project::{PlaceRules, ProjectInfo, is_project_file, project_info};
 pub use vfs::inside;
 pub use watch::Watcher;
 pub use writeback::{Change, FileAction, FileChange, RefTarget, Skipped, WriteBack};
@@ -79,6 +79,13 @@ pub struct SetRef {
     pub id: Id,
     pub property: String,
     pub target: Option<Id>,
+}
+
+impl SetRef {
+    /// As a patch's `refs` hold it: `{ id, property, target }`, target null for nil.
+    pub fn to_json(&self) -> Value {
+        json!({ "id": self.id, "property": self.property, "target": self.target })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -199,8 +206,7 @@ impl Patch {
             "updated": updated,
         });
         if !self.refs.is_empty() {
-            let refs = self.refs.iter().map(|r| json!({ "id": r.id, "property": r.property, "target": r.target }));
-            message["refs"] = Value::Array(refs.collect());
+            message["refs"] = Value::Array(self.refs.iter().map(SetRef::to_json).collect());
         }
         message
     }
@@ -578,6 +584,13 @@ impl Tree {
             diff::additions(node, id, parent, &mut out, &mut Vec::new());
         }
         out
+    }
+
+    /// The references Use files sets in Studio after giving the nodes `updated` the files' version
+    /// and adding the subtrees `added` (see [`Tree::subtree`]): those of and into what it updated,
+    /// and those into and out of what it added, each as a build resolves it.
+    pub fn use_files_refs(&self, updated: &[Id], added: &[Id]) -> Vec<SetRef> {
+        diff::use_files_refs(&self.root, updated, added)
     }
 
     /// Whether Studio-only children of the node are left alone (`$ignoreUnknownInstances`).

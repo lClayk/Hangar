@@ -3,7 +3,8 @@
 //! data file or directory go to its `.meta.json` (`init.meta.json` for a directory); anything inside
 //! a `.model.json`, `.rbxm` or `.rbxmx` rewrites that file; a new instance under a directory becomes
 //! new files; removals delete or rewrite what owned the instance; renames and moves move files.
-//! Instances a project file declares are left alone and reported as not written.
+//! References go as Rojo keeps them (see `Plan::refs`). Instances a project file declares, and
+//! roblox-ts output, are left alone and reported as not written.
 //!
 //! Changes are planned against the tree as it is, then done in an order that keeps every planned
 //! path valid: file contents, additions, moves (before removals, so what moves out of a removed
@@ -19,11 +20,12 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use rbx_dom_weak::WeakDom;
-use rbx_dom_weak::types::{Attributes, Color3, Ref, Variant, VariantType};
+use rbx_dom_weak::types::{Attributes, Color3, Ref, UniqueId, Variant, VariantType};
 use rbx_reflection::{DataType, PropertyKind, PropertySerialization, Scriptability};
 use serde_json::{Map, Value, json};
 
 use crate::diff::child_ids;
+use crate::dom::is_reference_attribute;
 use crate::journal::Journal;
 use crate::project::parse_json;
 use crate::snapshot::{DEFAULT_RULES, INIT_FILES, Node, from_dom};
@@ -67,8 +69,8 @@ pub enum Change {
     },
     /// Reference properties Studio changed (PrimaryPart, WeldConstraint.Part0, ObjectValue.Value)
     /// and what each points at now. Studio's copy of an instance alone loses its references, so they
-    /// come apart (bridge 20). A binary model file keeps those between its own instances; anything
-    /// else is reported as skipped.
+    /// come apart (bridge 20). A binary model file keeps those between its own instances; any other
+    /// goes as Rojo's `Rojo_Target_<Property>` and `Rojo_Id` attributes (see `Plan::refs`).
     Refs {
         id: Id,
         refs: Vec<(String, RefTarget)>,
@@ -473,6 +475,8 @@ struct ModelEdit {
     props: HashMap<Id, Vec<(String, Option<Variant>)>>,
     /// Reference properties set to another instance of the file (by its file index), or to nil.
     refs: HashMap<Id, Vec<(String, Option<u32>)>>,
+    /// Rojo's reference attributes set (or with None removed), after `props`.
+    attributes: HashMap<Id, Vec<(String, Option<String>)>>,
     sources: HashMap<Id, String>,
     names: HashMap<Id, String>,
     removed: HashSet<Id>,
@@ -495,10 +499,6 @@ enum Follow {
     /// The instances an Added (or Moved) change brought, under `parent`.
     Added { change: usize, parent: Id, shape: Shape, before: HashSet<Id> },
 }
-
-/// How files outside a binary model keep a reference, which writeback does not make.
-const ROJO_TARGET: &str = "which files outside a binary model keep only as a Rojo_Target_<Property> attribute \
-                           naming a Rojo_Id";
 
 /// Why a `Left` change is not written.
 const LEFT: &str = "it moved where the files do not own new instances (under $ignoreUnknownInstances, or under an \
@@ -524,10 +524,13 @@ struct Plan<'a> {
     follows: Vec<Follow>,
     siblings: BTreeMap<Id, Siblings>,
     skipped: Vec<Skipped>,
-    /// Refusals because a project file declares it (see `WriteBack::declared`).
+    /// Refusals that come back with every edit there (see `WriteBack::declared`): a project file
+    /// declares it, or it is roblox-ts output.
     in_project: Vec<Skipped>,
     /// How what this batch deletes was laid out (see `Former`).
     forgotten: Vec<Former>,
+    /// The `Rojo_Id`s this batch gives instances, by id.
+    new_ids: HashMap<Id, String>,
 }
 
 /// How far a [`Plan`] had got, to take back an addition that fails halfway: a change is written
@@ -557,6 +560,7 @@ impl<'a> Plan<'a> {
             skipped: Vec::new(),
             in_project: Vec::new(),
             forgotten: Vec::new(),
+            new_ids: HashMap::new(),
         }
     }
 
@@ -623,7 +627,10 @@ impl<'a> Plan<'a> {
                 },
                 _ => at,
             };
-            match reason == self.declared() || reason.ends_with(&self.set_there()) {
+            // roblox-ts output is named once, as its folder, however many instances an edit touches.
+            let compiled = self.tree.compiled.as_deref().filter(|out| reason == self.compiled(out));
+            let instance = compiled.map_or(instance, |out| self.shown(out));
+            match compiled.is_some() || reason == self.declared() || reason.ends_with(&self.set_there()) {
                 true => self.in_project.push(Skipped { instance, reason }),
                 false => self.skip(instance, reason),
             }
@@ -635,6 +642,9 @@ impl<'a> Plan<'a> {
         let tree = self.tree;
         let node = tree.node(id).ok_or("Hangar no longer has this instance")?;
         let owner = node.owner.clone().ok_or("it comes from no file")?;
+        if let Some(out) = tree.compiled.as_deref().filter(|out| owner.starts_with(out)) {
+            return Err(self.compiled(out));
+        }
         let name = file_name(&owner);
         let place = if crate::is_project_file(&name) {
             Where::Project
@@ -679,6 +689,11 @@ impl<'a> Plan<'a> {
     /// How a refusal for a property the project file sets ends.
     fn set_there(&self) -> String {
         format!(" is set in {}; change it there", self.shown(&self.tree.project_file))
+    }
+
+    /// Why nothing is written to `out`, the folder roblox-ts compiles the project into.
+    fn compiled(&self, out: &Path) -> String {
+        format!("{} is roblox-ts output, which rbxtsc overwrites; edit the .ts sources instead", self.shown(out))
     }
 
     fn source(&mut self, id: &str, source: &str) -> Result<(), String> {
@@ -761,23 +776,15 @@ impl<'a> Plan<'a> {
         names_class: bool,
         changes: Vec<(String, Option<Variant>)>,
     ) -> Result<(), String> {
-        let mut map = match std::fs::read(&path) {
-            Ok(bytes) => {
-                let text = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", self.shown(&path)))?;
-                match parse_json(&text).map_err(|e| format!("{}: {e}", self.shown(&path)))? {
-                    Value::Object(map) => map,
-                    _ => return Err(format!("{} is not a JSON object", self.shown(&path))),
-                }
-            }
-            Err(_) => Map::new(),
-        };
+        let mut map = self.read_meta(&path)?;
         let at = self.tree.instance_path(id).unwrap_or_default();
         for (key, value) in changes {
             if key == "Attributes" {
-                let attributes = match &value {
+                let mut attributes = match &value {
                     Some(Variant::Attributes(a)) => self.attributes_json(&at, a),
                     _ => Map::new(),
                 };
+                keep_references(map.get("attributes"), &mut attributes);
                 match attributes.is_empty() {
                     true => drop(map.remove("attributes")),
                     false => drop(map.insert("attributes".into(), Value::Object(attributes))),
@@ -806,14 +813,48 @@ impl<'a> Plan<'a> {
         if names_class && map.contains_key("properties") && !map.contains_key("className") {
             map.insert("className".into(), json!(class));
         }
-        if map.is_empty() {
-            if path.is_file() {
-                self.push(CONTENT, Op::Delete { path });
-            }
-        } else {
-            self.push(CONTENT, Op::Write { path, bytes: pretty(&Value::Object(map)) });
-        }
+        self.write_meta(path, map);
         Ok(())
+    }
+
+    /// A meta file's JSON as this batch leaves it so far: what an earlier change planned for it,
+    /// else the file's (empty when there is none).
+    fn read_meta(&self, path: &Path) -> Result<Map<String, Value>, String> {
+        let planned = self.phases[CONTENT].iter().rev().find_map(|op| match op {
+            Op::Write { path: at, bytes } if at == path => Some(Some(bytes.clone())),
+            Op::Delete { path: at } if at == path => Some(None),
+            _ => None,
+        });
+        let Some(bytes) = planned.unwrap_or_else(|| std::fs::read(path).ok()) else { return Ok(Map::new()) };
+        let text = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", self.shown(path)))?;
+        match parse_json(&text).map_err(|e| format!("{}: {e}", self.shown(path)))? {
+            Value::Object(map) => Ok(map),
+            _ => Err(format!("{} is not a JSON object", self.shown(path))),
+        }
+    }
+
+    /// Plan writing a meta file, deleting it when empty, in place of what an earlier change of this
+    /// batch planned for it (see `read_meta`).
+    fn write_meta(&mut self, path: PathBuf, map: Map<String, Value>) {
+        let op = match map.is_empty() {
+            true => Op::Delete { path: path.clone() },
+            false => Op::Write { path: path.clone(), bytes: pretty(&Value::Object(map)) },
+        };
+        let planned = self.phases[CONTENT].iter().position(|op| match op {
+            Op::Write { path: at, .. } | Op::Delete { path: at } => *at == path,
+            _ => false,
+        });
+        match planned {
+            Some(index) => {
+                match &op {
+                    Op::Delete { .. } => drop(self.deleted.insert(path)),
+                    _ => drop(self.written.insert(path)),
+                }
+                self.phases[CONTENT][index] = op;
+            }
+            None if matches!(op, Op::Delete { .. }) && !path.is_file() => {}
+            None => self.push(CONTENT, op),
+        }
     }
 
     fn attributes_json(&mut self, at: &str, attributes: &Attributes) -> Map<String, Value> {
@@ -964,33 +1005,116 @@ impl<'a> Plan<'a> {
         first
     }
 
-    /// Point reference properties of an instance at what Studio has them point at now. A binary
-    /// model file keeps those between its own instances; anything else is skipped with why.
+    /// Point reference properties of an instance at what Studio has them point at now, the way
+    /// Rojo keeps references: between instances of one binary model file, the file's own; any
+    /// other as a `Rojo_Target_<Property>` attribute naming the target's id (see `rojo_id`). What
+    /// cannot be written is skipped with why.
     fn refs(&mut self, id: &str, refs: &[(String, RefTarget)]) -> Result<(), String> {
-        let (_, place) = self.locate(id)?;
+        let (node, place) = self.locate(id)?;
         let at = self.tree.instance_path(id).unwrap_or_else(|| id.to_string());
-        let Where::Model { file, root } = place else {
-            for (name, _) in refs {
-                self.skip(at.clone(), format!("{name} is a reference, {ROJO_TARGET}"));
-            }
-            return Ok(());
+        let binary = match place {
+            Where::Model { file, root } if !file_name(&file).ends_with(".model.json") => Some((file, root)),
+            _ => None,
         };
-        let json = file_name(&file).ends_with(".model.json");
         for (name, target) in refs {
-            let index = match target {
-                _ if json => Err(format!("{name} is a reference, {ROJO_TARGET}")),
-                RefTarget::Nil => Ok(None),
-                RefTarget::Synced(target) => match self.tree.node(target) {
-                    Some(t) if t.owner.as_ref() == Some(&file) && t.file_index.is_some() => Ok(t.file_index),
-                    _ => Err(format!("{name} points outside {}, which keeps only its own refs", self.shown(&file))),
-                },
-                RefTarget::Unsynced => Err(format!("{name} points at an instance that is not synced")),
-            };
-            match index {
-                Ok(index) => self.model(&file, &root).refs.entry(id.into()).or_default().push((name.clone(), index)),
-                Err(reason) => self.skip(at.clone(), reason),
+            if let Err(reason) = self.reference(id, node, binary.as_ref(), name, target) {
+                self.skip(at.clone(), reason);
             }
         }
+        Ok(())
+    }
+
+    /// One reference of `refs`; `binary` is the binary model file the instance is in, with its root.
+    fn reference(
+        &mut self,
+        id: &str,
+        node: &Node,
+        binary: Option<&(PathBuf, Id)>,
+        name: &str,
+        target: &RefTarget,
+    ) -> Result<(), String> {
+        let target = match target {
+            RefTarget::Unsynced => return Err(format!("{name} points at an instance that is not synced")),
+            RefTarget::Nil => None,
+            RefTarget::Synced(target) => Some(target.as_str()),
+        };
+        let attribute = format!("Rojo_Target_{name}");
+        let has = attribute_of(node, &attribute).map(str::to_string);
+        if let Some((file, root)) = binary {
+            let index = match target {
+                None => Some(None),
+                Some(target) => {
+                    let inside = self.tree.node(target).filter(|t| t.owner.as_ref() == Some(file));
+                    inside.and_then(|t| t.file_index).map(Some)
+                }
+            };
+            // Nil, or another instance of the file: the file keeps it, and an attribute would win.
+            if let Some(index) = index {
+                self.model(file, root).refs.entry(id.into()).or_default().push((name.to_string(), index));
+                return match has {
+                    Some(_) => self.set_attributes(id, vec![(attribute, None)]),
+                    None => Ok(()),
+                };
+            }
+        }
+        let value = match target {
+            Some(target) => {
+                let shown = self.tree.instance_path(target).unwrap_or_else(|| target.to_string());
+                Some(self.rojo_id(target).map_err(|why| format!("{name} points at {shown}, {why}"))?)
+            }
+            None => None,
+        };
+        if let Some((file, root)) = binary {
+            // The attribute holds it now, so the file's own ref goes.
+            self.model(file, root).refs.entry(id.into()).or_default().push((name.to_string(), None));
+        }
+        match value == has {
+            true => Ok(()),
+            false => self.set_attributes(id, vec![(attribute, value)]),
+        }
+    }
+
+    /// The id a reference to the node `target` names, as Rojo resolves it: its own (`$id`, a meta
+    /// `id` or a `Rojo_Id` attribute), else a new `Rojo_Id` written to its files, made as Rojo's
+    /// syncback makes one. The error ends a sentence naming the target.
+    fn rojo_id(&mut self, target: &str) -> Result<String, String> {
+        if let Some(id) = self.new_ids.get(target) {
+            return Ok(id.clone());
+        }
+        let tree = self.tree;
+        let node = tree.node(target).ok_or("which Hangar no longer has")?;
+        if let Some(reference) = node.reference_id() {
+            return match uses(&tree.root, reference) {
+                1 => Ok(reference.to_string()),
+                _ => Err(format!("whose id {reference} other instances have too")),
+            };
+        }
+        let id = UniqueId::now().map_err(|e| format!("which could not get an id: {e}"))?.to_string();
+        self.set_attributes(target, vec![("Rojo_Id".into(), Some(id.clone()))])
+            .map_err(|why| format!("which cannot take a Rojo_Id: {why}"))?;
+        self.new_ids.insert(target.into(), id.clone());
+        Ok(id)
+    }
+
+    /// Set (or with None remove) Rojo's reference attributes in the files of the instance `id`: its
+    /// model file, or its meta file.
+    fn set_attributes(&mut self, id: &str, edits: Vec<(String, Option<String>)>) -> Result<(), String> {
+        let (node, place) = self.locate(id)?;
+        if node.project_props.iter().any(|key| key == "Attributes") {
+            return Err(format!("its $attributes{}", self.set_there()));
+        }
+        let meta = match place {
+            Where::Model { file, root } => {
+                self.model(&file, &root).attributes.entry(id.into()).or_default().extend(edits);
+                return Ok(());
+            }
+            Where::Project => return Err(self.declared()),
+            Where::File(path) => meta_for(node, &path),
+            Where::Dir(dir) => dir.join("init.meta.json"),
+        };
+        let mut map = self.read_meta(&meta)?;
+        edit_attributes(&mut map, &edits);
+        self.write_meta(meta, map);
         Ok(())
     }
 
@@ -1267,9 +1391,23 @@ fn own_content(root: &mut Node, file: &Path) {
 /// Apply a model file's edits to its tree, `node` being the instance `id`.
 fn apply(node: &mut Node, id: &str, edit: &ModelEdit) {
     for (key, value) in edit.props.get(id).into_iter().flatten() {
+        let value = match key.as_str() {
+            "Attributes" => with_references(node.props.get(key), value.as_ref()),
+            _ => value.clone(),
+        };
         match value {
-            Some(value) => drop(node.props.insert(key.clone(), value.clone())),
+            Some(value) => drop(node.props.insert(key.clone(), value)),
             None => drop(node.props.remove(key)),
+        }
+    }
+    for (key, value) in edit.attributes.get(id).into_iter().flatten() {
+        match value {
+            Some(value) => drop(node.attributes_mut().insert(key.clone(), Variant::String(value.clone()))),
+            None => {
+                if let Some(Variant::Attributes(attributes)) = node.props.get_mut("Attributes") {
+                    attributes.remove(key.as_str());
+                }
+            }
         }
     }
     for (key, index) in edit.refs.get(id).into_iter().flatten() {
@@ -1331,6 +1469,7 @@ fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &
                     }
                 }
             }
+            keep_references(map.get("attributes"), &mut attributes);
             match attributes.is_empty() {
                 true => drop(map.remove("attributes")),
                 false => drop(map.insert("attributes".into(), Value::Object(attributes))),
@@ -1351,6 +1490,9 @@ fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &
         if properties.is_empty() {
             map.remove(properties_key);
         }
+    }
+    if let Some(edits) = edit.attributes.get(id) {
+        edit_attributes(map, edits);
     }
     if let Some(name) = edit.names.get(id) {
         map.insert(key(map, "name", "Name").into(), json!(name));
@@ -1534,7 +1676,7 @@ impl Run<'_> {
 // ------------------------------------------------------------- values
 
 /// Properties never written: unique to each instance, or set by Studio itself.
-const IGNORED: &[&str] =
+pub(crate) const IGNORED: &[&str] =
     &["UniqueId", "HistoryId", "ScriptGuid", "SourceAssetId", "Capabilities", "DefinesCapabilities"];
 
 fn descriptor(class: &str, property: &str) -> Option<&'static rbx_reflection::PropertyDescriptor<'static>> {
@@ -1640,6 +1782,73 @@ fn clean_attributes(attributes: &Attributes) -> BTreeMap<String, Variant> {
     attributes.iter().filter(|(key, _)| !is_marker(key)).map(|(key, value)| (key.clone(), text(value))).collect()
 }
 
+/// Attributes as Studio's copy decides them: without markers or Rojo's reference attributes, which
+/// writeback keeps in files as they are (see `Plan::refs`).
+fn own_attributes(attributes: &Attributes) -> Attributes {
+    let mut out = Attributes::new();
+    for (key, value) in clean_attributes(attributes).into_iter().filter(|(key, _)| !is_reference_attribute(key)) {
+        out.insert(key, value);
+    }
+    out
+}
+
+/// Studio's attributes `new` (None: none) with Rojo's reference attributes as `old` holds them.
+/// None when that leaves none.
+fn with_references(old: Option<&Variant>, new: Option<&Variant>) -> Option<Variant> {
+    let mut out = Attributes::new();
+    if let Some(Variant::Attributes(new)) = new {
+        for (key, value) in new.iter().filter(|(key, _)| !is_reference_attribute(key)) {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(Variant::Attributes(old)) = old {
+        for (key, value) in old.iter().filter(|(key, _)| is_reference_attribute(key)) {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    (!out.is_empty()).then_some(Variant::Attributes(out))
+}
+
+/// A JSON "attributes" object (`new`) with Rojo's reference attributes as `old` holds them.
+fn keep_references(old: Option<&Value>, new: &mut Map<String, Value>) {
+    new.retain(|key, _| !is_reference_attribute(key));
+    if let Some(Value::Object(old)) = old {
+        let kept = old.iter().filter(|(key, _)| is_reference_attribute(key));
+        new.extend(kept.map(|(key, value)| (key.clone(), value.clone())));
+    }
+}
+
+/// Set (or with None remove) string attributes in a meta or model JSON object.
+fn edit_attributes(map: &mut Map<String, Value>, edits: &[(String, Option<String>)]) {
+    let mut attributes = match map.remove("attributes") {
+        Some(Value::Object(attributes)) => attributes,
+        _ => Map::new(),
+    };
+    for (key, value) in edits {
+        match value {
+            Some(value) => drop(attributes.insert(key.clone(), json!(value))),
+            None => drop(attributes.remove(key)),
+        }
+    }
+    if !attributes.is_empty() {
+        map.insert("attributes".into(), Value::Object(attributes));
+    }
+}
+
+/// A string attribute the files give a node.
+fn attribute_of<'n>(node: &'n Node, key: &str) -> Option<&'n str> {
+    match node.props.get("Attributes")? {
+        Variant::Attributes(attributes) => crate::snapshot::attribute_text(attributes.get(key)?),
+        _ => None,
+    }
+}
+
+/// How many nodes under `node` (it included) have the reference id `reference`.
+fn uses(node: &Node, reference: &str) -> usize {
+    let own = usize::from(node.reference_id() == Some(reference));
+    own + node.children.iter().map(|child| uses(child, reference)).sum::<usize>()
+}
+
 /// A string read back from a binary file as a BinaryString, as text.
 fn text(value: &Variant) -> Variant {
     match value {
@@ -1689,19 +1898,15 @@ fn changed<'v>(node: &Node, copy: impl Iterator<Item = (&'v str, &'v Variant)>) 
         if key == "Source" || matches!(studio, Variant::Ref(_)) || !written(class, key, true) {
             continue;
         }
-        let studio = match studio {
-            Variant::Attributes(a) => {
-                let mut cleaned = Attributes::new();
-                for (k, v) in clean_attributes(a) {
-                    cleaned.insert(k, v);
-                }
-                Variant::Attributes(cleaned)
-            }
+        // Rojo's reference attributes stay as the files have them (see `Plan::refs`).
+        let own = |value: &Variant| match value {
+            Variant::Attributes(a) => Variant::Attributes(own_attributes(a)),
             other => text(other),
         };
+        let studio = own(studio);
         let fallback = default(class, key);
-        let Some(files) = node.props.get(key).or(fallback) else { continue };
-        if same(&studio, files) {
+        let Some(files) = node.props.get(key).or(fallback).map(own) else { continue };
+        if same(&studio, &files) {
             continue;
         }
         // RunContext may come from a script's file name, so it is written even when default.

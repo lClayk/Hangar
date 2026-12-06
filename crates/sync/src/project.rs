@@ -1,8 +1,10 @@
 //! Rojo's file formats that describe instances: project files, `.meta.json` and `.model.json`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
+
+use crate::vfs::normalize;
 
 /// The files that make their folder a project, in Rojo's order of preference.
 pub(crate) const DEFAULT_PROJECTS: [&str; 2] = ["default.project.json", "default.project.jsonc"];
@@ -27,18 +29,49 @@ fn fallback_name(file: &Path) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectInfo {
     pub name: String,
-    /// `servePlaceIds`: when set, only Studios open on these places may sync the project.
-    pub serve_place_ids: Option<Vec<u64>>,
+    pub places: PlaceRules,
 }
 
-/// Reads a project file's name (made up as Rojo does when it has none) and `servePlaceIds`.
+/// Which places a project syncs with, as Rojo restricts serving it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaceRules {
+    /// `servePlaceIds`: when set, only Studios open on these places sync.
+    pub serve: Option<Vec<u64>>,
+    /// `blockedPlaceIds`: Studios open on these places never sync.
+    pub blocked: Vec<u64>,
+}
+
+impl PlaceRules {
+    /// Why a Studio open on `place_id` does not sync; None when it may.
+    pub fn refusal(&self, place_id: u64) -> Option<String> {
+        if self.blocked.contains(&place_id) {
+            return Some(format!("the project's blockedPlaceIds lists place {place_id}"));
+        }
+        let listed = self.serve.as_ref().is_none_or(|ids| ids.contains(&place_id));
+        (!listed).then(|| format!("the project's servePlaceIds leaves place {place_id} out"))
+    }
+}
+
+/// Reads a project file's name (made up as Rojo does when it has none) and place rules.
 pub fn project_info(file: &Path) -> Result<ProjectInfo, String> {
     let shown = file.display();
     let bytes = std::fs::read(file).map_err(|e| format!("Could not read {shown}: {e}"))?;
     let text = std::str::from_utf8(&bytes).map_err(|_| format!("{shown} is not valid UTF-8"))?;
     let absolute = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
     let project = Project::parse(text, &absolute).map_err(|e| format!("{shown}: {e}"))?;
-    Ok(ProjectInfo { name: project.name, serve_place_ids: project.serve_place_ids })
+    Ok(ProjectInfo { name: project.name, places: project.places })
+}
+
+/// The folder roblox-ts compiles TypeScript into (`compilerOptions.outDir` of a tsconfig.json),
+/// when `dir` holds a roblox-ts project: its package.json names roblox-ts or `@rbxts/` packages, or
+/// it has rbxtsc installed. What is there is rbxtsc's to write.
+pub(crate) fn roblox_ts_out(dir: &Path) -> Option<PathBuf> {
+    let read = |name: &str| std::fs::read(dir.join(name)).ok().and_then(|bytes| String::from_utf8(bytes).ok());
+    let tsconfig = parse_json(&read("tsconfig.json")?).ok()?;
+    let out = tsconfig.get("compilerOptions")?.get("outDir")?.as_str()?;
+    let package = read("package.json").is_some_and(|text| text.contains("\"roblox-ts\"") || text.contains("\"@rbxts/"));
+    let installed = dir.join("node_modules").join(".bin").join("rbxtsc").exists();
+    (package || installed).then(|| normalize(&dir.join(out)))
 }
 
 /// Parses JSON the way Rojo does: comments and trailing commas allowed.
@@ -52,7 +85,7 @@ pub(crate) fn parse_json(text: &str) -> Result<Value, String> {
 #[derive(Debug)]
 pub(crate) struct Project {
     pub name: String,
-    pub serve_place_ids: Option<Vec<u64>>,
+    pub places: PlaceRules,
     pub tree: ProjectNode,
     pub glob_ignore_paths: Vec<String>,
     pub sync_rules: Vec<SyncRule>,
@@ -97,12 +130,16 @@ impl Project {
             Some(name) => string(name, "name")?,
             None => fallback_name(file).ok_or("the project has no \"name\"")?,
         };
-        let place_id = |id: &Value| id.as_u64().ok_or("servePlaceIds entries must be place IDs");
-        let serve_place_ids = match map.get("servePlaceIds") {
-            Some(Value::Array(ids)) => Some(ids.iter().map(place_id).collect::<Result<Vec<u64>, _>>()?),
-            Some(Value::Null) | None => None,
-            Some(_) => return Err("servePlaceIds must be an array".into()),
+        let place_ids = |key: &str| match map.get(key) {
+            Some(Value::Array(ids)) => {
+                let id = |id: &Value| id.as_u64().ok_or_else(|| format!("{key} entries must be place IDs"));
+                ids.iter().map(id).collect::<Result<Vec<u64>, _>>().map(Some)
+            }
+            Some(Value::Null) | None => Ok(None),
+            Some(_) => Err(format!("{key} must be an array")),
         };
+        let places =
+            PlaceRules { serve: place_ids("servePlaceIds")?, blocked: place_ids("blockedPlaceIds")?.unwrap_or_default() };
         let tree = ProjectNode::parse(map.get("tree").ok_or("the project has no \"tree\"")?, "tree")?;
         let glob_ignore_paths = match map.get("globIgnorePaths") {
             Some(Value::Array(items)) => {
@@ -128,7 +165,7 @@ impl Project {
             None => Vec::new(),
         };
         let emit_legacy_scripts = map.get("emitLegacyScripts").and_then(Value::as_bool);
-        Ok(Project { name, serve_place_ids, tree, glob_ignore_paths, sync_rules, emit_legacy_scripts })
+        Ok(Project { name, places, tree, glob_ignore_paths, sync_rules, emit_legacy_scripts })
     }
 }
 

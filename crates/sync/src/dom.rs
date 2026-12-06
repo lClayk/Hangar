@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rbx_dom_weak::types::{CFrame, Color3uint8, FontStyle, Matrix3, Ref, Variant, Vector3};
+use rbx_dom_weak::types::{CFrame, Color3uint8, ContentType, FontStyle, Matrix3, Ref, Variant, Vector3};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use rbx_reflection::Scriptability;
 use serde_json::{Value, json};
@@ -230,19 +230,71 @@ pub fn source_hash(source: &str) -> u32 {
 /// `{ id, name, className, children }`, with `ignoreUnknownInstances` where it is set, `hash` (see
 /// [`source_hash`]) on scripts, and `state` with `keys` where the node has file-owned properties,
 /// attributes or tags to compare (see [`state`]). `keys` indexes `keySets` on the root: each set
-/// lists the properties compared, "@" for attributes and tags, so nodes alike share one, and
-/// `state` holds a hash for each of them in that order.
+/// lists the properties compared, "@" for attributes and tags, so nodes of a class alike share
+/// one, each key as `[key, hash]` with the hash its class default has, or alone when it has none.
+/// `state` holds a hash for each key in that order, a run of keys at their default as one negative
+/// number (minus the run's length) and a run at the end left out (see [`runs`]): a model file holds
+/// every property, most at their defaults.
 pub(crate) fn hydrate(node: &Node, id: &str) -> Value {
     let mut sets = KeySets::default();
     let mut tree = hydrate_node(node, id, &mut sets);
-    tree["keySets"] = json!(sets.list);
+    tree["keySets"] = Value::Array(sets.list);
     tree
 }
 
 #[derive(Default)]
 struct KeySets {
-    list: Vec<Vec<String>>,
-    index: HashMap<Vec<String>, usize>,
+    /// Each set as the hydrate sends it (see [`hydrate`]).
+    list: Vec<Value>,
+    /// Each set's index and its keys' default hashes, by class and keys.
+    index: HashMap<(String, Vec<String>), (usize, Vec<Option<u32>>)>,
+}
+
+impl KeySets {
+    /// The index of the set of `keys` for `class`, and each key's default hash.
+    fn of(&mut self, class: &str, keys: Vec<String>) -> (usize, &[Option<u32>]) {
+        let KeySets { list, index } = self;
+        let next = list.len();
+        let (at, defaults) = index.entry((class.to_string(), keys)).or_insert_with_key(|(class, keys)| {
+            let defaults: Vec<Option<u32>> = keys.iter().map(|key| default_hash(class, key)).collect();
+            let set = keys.iter().zip(&defaults).map(|(key, default)| match default {
+                Some(hash) => json!([key, hash]),
+                None => json!(key),
+            });
+            list.push(Value::Array(set.collect()));
+            (next, defaults)
+        });
+        (*at, defaults.as_slice())
+    }
+}
+
+/// The hash [`state`] gives `key` of a `class` instance at its default: "@" with no attributes or
+/// tags is 0. None for a property with no default it can write, and for the saved pivot.
+fn default_hash(class: &str, key: &str) -> Option<u32> {
+    match key {
+        "@" => Some(0),
+        "WorldPivot" => None,
+        _ => crate::writeback::default(class, key).and_then(canonical).map(|v| source_hash(&format!("p{key}={v}"))),
+    }
+}
+
+/// A state as the hydrate sends it: each hash in order, but a run of keys at their default (see
+/// [`default_hash`]) is minus its length, and a run at the end is left out.
+fn runs(hashes: &[u32], defaults: &[Option<u32>]) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut run = 0i64;
+    for (hash, default) in hashes.iter().zip(defaults) {
+        if *default == Some(*hash) {
+            run += 1;
+            continue;
+        }
+        if run > 0 {
+            out.push(-run);
+            run = 0;
+        }
+        out.push(i64::from(*hash));
+    }
+    out
 }
 
 fn hydrate_node(node: &Node, id: &str, sets: &mut KeySets) -> Value {
@@ -258,12 +310,9 @@ fn hydrate_node(node: &Node, id: &str, sets: &mut KeySets) -> Value {
     }
     let keys = compared(node);
     if !keys.is_empty() {
-        map.insert("state".into(), json!(state(node, &keys)));
-        let next = sets.list.len();
-        let index = *sets.index.entry(keys.clone()).or_insert(next);
-        if index == next {
-            sets.list.push(keys);
-        }
+        let hashes = state(node, &keys);
+        let (index, defaults) = sets.of(&node.class, keys);
+        map.insert("state".into(), json!(runs(&hashes, defaults)));
         map.insert("keys".into(), json!(index));
     }
     let ids = child_ids(id, &node.children);
@@ -280,26 +329,41 @@ fn is_marker(name: &str) -> bool {
     name.starts_with("__") || ["HangarId", "HangarToken", "HangarActive", "HangarPort", "HangarPlace"].contains(&name)
 }
 
-/// The properties of a model file (.rbxm, .rbxmx) a hydrate compares: where parts and UI sit, their
-/// size and their look. A model file holds every property, and Studio keeps some of them otherwise
-/// than the file saved them, so only these well-known ones count there.
-const MODEL_FILE_COMPARED: [&str; 6] = ["CFrame", "Color", "Material", "Position", "Size", "Transparency"];
+/// Rojo's reference attributes: `Rojo_Id` names an instance, `Rojo_Target_<Property>` points a
+/// reference at one. They stand for references, which writeback keeps in the files as they are
+/// (the Studio that made an edit never gets the ones writeback adds), so a hydrate leaves them out.
+pub(crate) fn is_reference_attribute(name: &str) -> bool {
+    name == "Rojo_Id" || name.starts_with("Rojo_Target_")
+}
+
+/// Properties a model file (.rbxm, .rbxmx) holds that a hydrate leaves out, since Studio sets them
+/// on its own and they read apart from the file with no edit made: a part's velocities (physics
+/// state), its collision group's number (the place's groups decide it), a sound's position (it
+/// moves while the sound plays) and a scrolling frame's (Studio keeps it inside the canvas). The
+/// ids writeback never writes are left out too (`writeback::IGNORED`), and every property of a
+/// PackageLink, which Studio rewrites when it updates the package.
+const STUDIO_SET: [&str; 5] = ["Velocity", "RotVelocity", "CollisionGroupId", "TimePosition", "CanvasPosition"];
 
 /// What a hydrate compares of a node, sorted, as `hydrate`'s key sets list it: the properties its
-/// files set that Luau can read and [`canonical`] writes (of a model file's, those of
-/// [`MODEL_FILE_COMPARED`]), a Model's saved pivot as "WorldPivot" (see [`pivot`]), then "@" for its
-/// attributes and tags. A service's attributes and tags count only where the files set them.
+/// files set that Luau can read and [`canonical`] writes (of a model file, which holds every
+/// property, those place files save, but [`STUDIO_SET`]), a Model's saved pivot as "WorldPivot"
+/// (see [`pivot`]), then "@" for its attributes and tags. A service's attributes and tags count
+/// only where the files set them.
 fn compared(node: &Node) -> Vec<String> {
     let extension = node.owner.as_deref().and_then(Path::extension).and_then(|ext| ext.to_str());
     let model = extension.is_some_and(|ext| ext.eq_ignore_ascii_case("rbxm") || ext.eq_ignore_ascii_case("rbxmx"));
+    let class = node.class.as_str();
+    let studio_set = |key: &str| {
+        STUDIO_SET.contains(&key) || crate::writeback::IGNORED.contains(&key) || class == "PackageLink"
+    };
     let mut keys: Vec<String> = node
         .props
         .iter()
         .filter(|(key, value)| {
             let key = key.as_str();
             !UNCOMPARED.contains(&key)
-                && (!model || MODEL_FILE_COMPARED.contains(&key))
-                && readable(&node.class, key)
+                && readable(class, key)
+                && (!model || (crate::value::saved(class, key) && !studio_set(key)))
                 && canonical(value).is_some()
         })
         .map(|(key, _)| key.clone())
@@ -343,8 +407,8 @@ fn readable(class: &str, property: &str) -> bool {
 /// A node's file-owned state for the hydrate to compare: a hash per key of `keys`, so the bridge
 /// compares only what Studio can read. A property's is the [`source_hash`] of "p<name>=<value>";
 /// "@"'s is the sum (mod 2^32, so order does not matter) of one of "a<name>=<value>" per attribute
-/// but markers ("?" for a type [`canonical`] skips) and one of "t<tag>" per tag. The bridge (20)
-/// hashes the instance in Studio the same way.
+/// but markers and reference attributes ("?" for a type [`canonical`] skips) and one of "t<tag>"
+/// per tag. The bridge (20) hashes the instance in Studio the same way.
 fn state(node: &Node, keys: &[String]) -> Vec<u32> {
     let mut hashes = Vec::with_capacity(keys.len());
     for key in keys {
@@ -359,7 +423,8 @@ fn state(node: &Node, keys: &[String]) -> Vec<u32> {
         }
         let mut entries: Vec<String> = Vec::new();
         if let Some(Variant::Attributes(attributes)) = node.props.get("Attributes") {
-            for (name, value) in attributes.iter().filter(|(name, _)| !is_marker(name)) {
+            let compared = |name: &str| !is_marker(name) && !is_reference_attribute(name);
+            for (name, value) in attributes.iter().filter(|(name, _)| compared(name)) {
                 entries.push(format!("a{name}={}", canonical(value).unwrap_or_else(|| "?".into())));
             }
         }
@@ -400,6 +465,12 @@ fn canonical(value: &Variant) -> Option<String> {
         Variant::Float64(x) => format!("n{}", quantized(*x)),
         Variant::String(s) => format!("s{}:{s}", s.len()),
         Variant::ContentId(c) => format!("s{}:{}", c.as_str().len(), c.as_str()),
+        // As the URI's text, "" for none, as the bridge writes a Content; an object it cannot write.
+        Variant::Content(c) => match c.value() {
+            ContentType::None => "s0:".into(),
+            ContentType::Uri(uri) => format!("s{}:{uri}", uri.len()),
+            _ => return None,
+        },
         Variant::Enum(e) => format!("e{}", e.to_u32()),
         Variant::EnumItem(e) => format!("e{}", e.value),
         Variant::BrickColor(b) => format!("b{}", *b as u16),
@@ -496,16 +567,27 @@ mod tests {
         let before = state(&part, &keys);
         let attributes = source_hash("tDoor").wrapping_add(source_hash("aLocked=t"));
         assert_eq!(before, [source_hash("pAnchored=t"), source_hash("pSize=v4000,1000,2000"), attributes]);
-        // Markers are never the files'; anything else changes the state.
+        // Markers and reference attributes are never compared; anything else changes the state.
         part.attributes_mut().insert("__MCPTopologyMode".into(), Variant::Bool(true));
+        part.attributes_mut().insert("Rojo_Id".into(), Variant::String("door".into()));
         assert_eq!(state(&part, &keys), before);
         part.attributes_mut().insert("Locked".into(), Variant::Bool(false));
         assert_ne!(state(&part, &keys), before);
 
-        // Of a model file's properties, only the well-known ones; a Model's saved pivot reads as
-        // WorldPivot, unless a PrimaryPart sets it.
+        // A model file holds every property: those place files save count, but what Studio sets
+        // on its own and what they never save. A Model's saved pivot reads as WorldPivot, unless a
+        // PrimaryPart sets it.
+        part.props.insert("CollisionGroupId".into(), Variant::Int32(3));
+        part.props.insert("Velocity".into(), Variant::Vector3(Vector3::new(0.0, -2.0, 0.0)));
+        part.props.insert("Position".into(), Variant::Vector3(Vector3::new(0.0, 5.0, 0.0)));
         part.owner = Some(PathBuf::from("src/Door.rbxm"));
-        assert_eq!(compared(&part), ["Size", "@"]);
+        assert_eq!(compared(&part), ["Anchored", "Size", "@"]);
+        let mut label = Node::new("Title", "TextLabel");
+        label.owner = part.owner.clone();
+        label.props.insert("Text".into(), Variant::String("Shop".into()));
+        label.props.insert("Visible".into(), Variant::Bool(false));
+        label.props.insert("LayoutOrder".into(), Variant::Int32(2));
+        assert_eq!(compared(&label), ["LayoutOrder", "Text", "Visible", "@"]);
         let mut facade = Node::new("Facade", "Model");
         facade.owner = part.owner.clone();
         let at = CFrame::new(Vector3::new(0.0, -180.0, 1.5), Matrix3::identity());
@@ -563,13 +645,17 @@ mod tests {
     }
 
     #[test]
-    fn nodes_alike_share_a_key_set() {
+    fn nodes_alike_share_a_key_set_and_send_keys_at_their_default_as_runs() {
         let mut storage = Node::new("ReplicatedStorage", "ReplicatedStorage");
-        for name in ["A", "B"] {
+        for (name, anchored) in [("A", true), ("B", false)] {
             let mut part = Node::new(name, "Part");
-            part.props.insert("Anchored".into(), Variant::Bool(true));
+            part.props.insert("Anchored".into(), Variant::Bool(anchored));
             storage.children.push(Arc::new(part));
         }
+        let mut sized = Node::new("C", "Part");
+        sized.props.insert("Anchored".into(), Variant::Bool(false));
+        sized.props.insert("Size".into(), Variant::Vector3(Vector3::new(1.0, 1.0, 1.0)));
+        storage.children.push(Arc::new(sized));
         let mut root = Node::new("Game", "DataModel");
         root.children.push(Arc::new(storage));
         let tree = hydrate(&root, "0");
@@ -578,6 +664,11 @@ mod tests {
         let parts = service["children"].as_array().unwrap();
         assert_eq!(parts[0]["keys"], parts[1]["keys"]);
         let set = parts[0]["keys"].as_u64().unwrap() as usize;
-        assert_eq!(tree["keySets"][set], json!(["Anchored", "@"]));
+        let unanchored = source_hash("pAnchored=f");
+        assert_eq!(tree["keySets"][set], json!([["Anchored", unanchored], ["@", 0]]));
+        // Keys at their default go as a run, left out at the end.
+        assert_eq!(parts[0]["state"], json!([source_hash("pAnchored=t")]));
+        assert_eq!(parts[1]["state"], json!([]));
+        assert_eq!(parts[2]["state"], json!([-1, source_hash("pSize=v1000,1000,1000")]));
     }
 }

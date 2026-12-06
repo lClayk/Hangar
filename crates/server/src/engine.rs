@@ -18,7 +18,7 @@ use hangar_control::{LuauContext, ReadOutput, Render, Rendered, RunLuau};
 pub use hangar_core::discover::project_file;
 pub use hangar_core::{Divergence, DivergenceKind, Keep, StudioWrite};
 use hangar_core::{OpenStudio, Selected, StudioSync, SyncState, SyncStatus};
-use hangar_sync::{Added, Change, FileAction, FileError, Format, ImportRoot, Patch, Tree, Watcher, WriteBack};
+use hangar_sync::{Added, Change, FileAction, FileError, Format, ImportRoot, Patch, SetRef, Tree, Watcher, WriteBack};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -1565,15 +1565,18 @@ impl Server {
                     }
                     let args = {
                         let tree = sync.tree();
-                        // The files' whole version: source, properties, attributes and tags.
-                        let updated: Vec<Value> =
-                            of(DivergenceKind::Differs).filter_map(|id| tree.file_update(&id)).collect();
-                        let added: Vec<Value> = of(DivergenceKind::FilesOnly)
-                            .flat_map(|id| tree.subtree(&id))
-                            .map(|added| added.to_json())
-                            .collect();
+                        // The files' whole version: source, properties, attributes, tags and refs.
+                        let (differs, missing): (Vec<String>, Vec<String>) =
+                            (of(DivergenceKind::Differs).collect(), of(DivergenceKind::FilesOnly).collect());
+                        let updated: Vec<Value> = differs.iter().filter_map(|id| tree.file_update(id)).collect();
+                        let added: Vec<Value> =
+                            missing.iter().flat_map(|id| tree.subtree(id)).map(|added| added.to_json()).collect();
+                        let refs: Vec<Value> =
+                            tree.use_files_refs(&differs, &missing).iter().map(SetRef::to_json).collect();
                         let discard: Vec<String> = of(DivergenceKind::StudioOnly).collect();
-                        json!({ "keep": "files", "updated": updated, "added": added, "discard": discard })
+                        json!({
+                            "keep": "files", "updated": updated, "added": added, "refs": refs, "discard": discard
+                        })
                     };
                     // Studio takes in every model at once: a missing map can take a while.
                     let megabytes = args.to_string().len() / (1024 * 1024);
