@@ -75,13 +75,17 @@ addition. Studio maps ids to instances:
 - A lane of a place with Lanes start from the published place (`Place::published_lanes`) builds
   its place file over the published place (`Tree::place_file_over`), which the host downloads
   with Open Cloud's asset-delivery-api (`Engine::on_lane_base`), as Rojo serves into an open place:
-  each node replaces the instance of its name and class there, except services and Terrain, which
-  keep their instance and take the node's properties over their own. An instance's other children
-  stay where the files do not own them (`$ignoreUnknownInstances`, the default for a node without
-  `$path`, and the DataModel's services) and go elsewhere, apart from Workspace's Terrain and
-  Camera. Old `HangarId`, `HangarToken` and `HangarPort` attributes in the download go first. The
-  build matches the tree, so its Studio starts at the tree's revision with no hydrate, and a later
-  hydrate finds Studio-only instances only where the files do not own them.
+  each node takes the instance of its name and class there (siblings alike in order), so a
+  reference from the rest of the place into what the files hold still points at it. An instance
+  the files own takes exactly the node's properties, attributes and tags. One they share keeps its
+  own where the files set none: a service, Terrain, and a node with `$ignoreUnknownInstances` (the
+  default for a node without `$path`). A shared instance keeps its other children, as the DataModel
+  keeps its other services; elsewhere they go, apart from Workspace's Terrain and Camera. Old
+  `HangarId`, `HangarToken` and `HangarPort` attributes in the download go first. The build matches
+  the tree, so its Studio starts at the tree's revision with no hydrate. A later hydrate finds
+  Studio-only instances only where the files do not own them, and, since the files own the
+  attributes and tags of anything but a service (see Divergence), a shared instance's own as a
+  divergence until they are written to the files.
 - A Studio that did not open Hangar's build gets a `hydrate` message on its first poll: the synced
   services as `{ id, name, className, children }`, scripts with `hash` (djb2 of their Source, mod
   2^32), `state` with `keys` where the files set properties, attributes or tags (see Divergence;
