@@ -1846,16 +1846,25 @@ impl Hub {
 
     /// Refuses a call of a session outside every game folder once a game holds its folder (the user
     /// set it since): the session goes as unknown, so HangarMCP registers it again, into that game,
-    /// and repeats the call. Its entries in a game it joined leave, as at the end of a session.
+    /// and repeats the call. Its entries in a game it joined leave and its lanes close, as at the end
+    /// of a session.
     fn moved(&self, state: &mut State, session: SessionId) -> Result<(), ControlError> {
         let s = Self::session(state, session)?;
         if s.workspace.is_some() || game_for(&state.account, &s.cwd).is_none() {
             return Ok(());
         }
-        if let Some(s) = state.sessions.remove(&session)
-            && let Some(joined) = s.joined
-        {
-            self.leave_entries(state, joined, &s.agents);
+        if let Some(s) = state.sessions.remove(&session) {
+            if let Some(joined) = s.joined {
+                self.leave_entries(state, joined, &s.agents);
+            }
+            // Its lanes close as at the end of a session, once the caller lets go of the state.
+            let lanes: Vec<TargetId> = s.lanes.into_values().map(|lane| lane.target).collect();
+            let hub = self.me.clone();
+            std::thread::spawn(move || {
+                if let Some(hub) = hub.upgrade() {
+                    hub.close_lanes(lanes);
+                }
+            });
         }
         Err(ControlError::new("A game holds this folder now.", ControlError::UNKNOWN_SESSION))
     }
@@ -3552,7 +3561,13 @@ impl Hub {
     fn close_lane(&self, session: SessionId, owner: &Caller) -> Result<Option<Lane>, ControlError> {
         let (lane, last) = {
             let mut state = self.lock();
-            Self::session(&state, session)?;
+            let s = Self::session(&state, session)?;
+            if owner.is_some() && !s.lanes.contains_key(owner) && s.lanes.contains_key(&None) {
+                return Err(ControlError::bad(
+                    "This owner has no lane of its own; it works in the session's lane, which stays open. \
+                     Close that one without owner.",
+                ));
+            }
             let lane = state.sessions.get_mut(&session).and_then(|s| s.set_lane(owner, None));
             let last = lane.as_ref().is_some_and(|lane| !state.sessions.values().any(|s| s.works_in(&lane.target)));
             (lane, last)
@@ -3800,6 +3815,11 @@ impl Hub {
         }
         if saved.is_empty() {
             return None;
+        }
+        // Git leaves the saved models out of the working copy's changes.
+        let ignore = unsaved.copy.join(".hangar").join(".gitignore");
+        if !ignore.exists() {
+            let _ = std::fs::write(ignore, "*\n");
         }
         let (count, shown) = (saved.len(), folder.display());
         let text = format!("Saved {count} instance(s) changed only in its Studio, as models in {shown}.");
