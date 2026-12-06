@@ -3795,11 +3795,10 @@ impl Hub {
     fn record(&self, session: SessionId, kind: EventKind) {
         let mut state = self.lock();
         let Some(s) = state.sessions.get(&session) else { return };
+        let used = s.lane(&caller()).map(|lane| game_of(&state.account, &lane.target));
         let game = match s.workspace {
             Some(game) => Some(game),
-            None => s.lane(&caller()).map_or(s.joined, |lane| {
-                game_of(&state.account, &lane.target).filter(|game| s.joined == Some(*game))
-            }),
+            None => used.map_or(s.joined, |used| used.filter(|game| s.joined == Some(*game))),
         };
         let Some(game) = game else { return };
         if let Ok((workspace, agent)) = self.entry(&mut state, session, game) {
@@ -5721,6 +5720,43 @@ mod tests {
         assert_eq!(lane_folder(&game, &root.join("Elsewhere").join("Lobby"), &copy), None);
         let shouted = root.join("work").join("mygame-fix");
         assert_eq!(lane_key(&copy), lane_key(&shouted), "one lane per working copy");
+    }
+
+    #[test]
+    fn a_session_outside_every_game_records_under_the_game_of_the_lane_used() {
+        let (dir, hub) = hub();
+        let outside = register(&hub, dir.path()).unwrap().session;
+        let (game, lobby) = {
+            let state = hub.lock();
+            let w = &state.account.workspaces[0];
+            (w.id, TargetId::place(&place_key(w.id, &w.places[0].name)))
+        };
+        let lane = |place: &str, target: TargetId| SessionLane {
+            place: place.into(),
+            number: 0,
+            folder: dir.path().into(),
+            target,
+            bridge: Some(1),
+        };
+        // Its own lane is a baseplate's, of no game; an owner's is in the game, which it joins.
+        if let Some(s) = hub.lock().sessions.get_mut(&outside) {
+            s.lanes.insert(None, lane("Baseplate", TargetId::place(&format!("{STUDIO_KEY}Baseplate.rbxlx"))));
+            s.lanes.insert(Some("scout".into()), lane("Lobby", lobby));
+        }
+        hub.settle_game(outside);
+        assert_eq!(hub.lock().sessions[&outside].joined, Some(game));
+        let recorded = || {
+            let state = hub.lock();
+            let agent = state.sessions[&outside].agent().unwrap();
+            let (w, a) = find(&state.account, game, agent).unwrap();
+            state.account.workspaces[w].agents[a].events.len()
+        };
+        let ran = |code: &str| EventKind::RanLuau { code: code.into(), error: None };
+        let before = recorded();
+        hub.record(outside, ran("print(1)"));
+        assert_eq!(recorded(), before, "the baseplate is in no game");
+        hangar_control::with_owner(Some("Scout".into()), || hub.record(outside, ran("print(2)")));
+        assert_eq!(recorded(), before + 1, "the owner's Studio is the game's");
     }
 
     #[test]
