@@ -724,7 +724,7 @@ const OWNED: [&str; 16] = [
 ];
 
 /// The tools that take `game`, the game a session outside every game folder works in (see
-/// `Session::name_game`).
+/// `Session::begin`).
 const NAMES_GAME: [&str; 3] = ["task", "places", "lane"];
 
 /// The tools/list entries for `host`. `check` lists the check tool: luau-lsp is there, and so is a
@@ -735,8 +735,9 @@ pub fn specs(host: HostKind, check: bool) -> Vec<Value> {
             as your name. lane open with separate true gives each owner a lane of its own, and every call that \
             passes it works there."});
     let game = json!({"type": "string", "description": "Outside every game folder: the game to work on, by its \
-        name as places lists it. You then work in it as if from its folder, and so does every agent sharing this \
-        connection; naming another switches once your lanes are closed."});
+        name as places lists it. You then work in it as if from its folder (the files tools take are in it), and so \
+        does every agent sharing this connection; naming another switches once your lanes are closed and no other \
+        call is running."});
     all()
         .into_iter()
         .filter(|(offered, spec)| offered.by(host) && (check || spec["name"] != "check"))
@@ -851,12 +852,14 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<Reply, String> 
         Some(Value::String(owner)) if hangar_control::valid_owner(&owner) => Some(owner),
         Some(_) => return Err(format!("owner takes 1 to {} letters, digits, - and _.", hangar_control::MAX_OWNER)),
     };
-    // A game named outside every game folder: the session works in it before the call runs.
-    let named = match NAMES_GAME.contains(&name).then(|| args.remove("game")).flatten() {
+    // A game named outside every game folder: the session works in it before the call runs, and
+    // every call keeps the game it started in until it ends (`Session::begin`).
+    let game = match NAMES_GAME.contains(&name).then(|| args.remove("game")).flatten() {
         None => None,
-        Some(Value::String(game)) => session.name_game(&game)?,
+        Some(Value::String(game)) => Some(game),
         Some(_) => return Err("game takes a game's name, as places lists it.".into()),
     };
+    let (_running, named) = session.begin(game.as_deref())?;
     let mut reply = hangar_control::with_owner(owner.clone(), || run_owned(session, name, &args))?;
     if let Some(named) = named {
         reply.text = format!("{named}\n{}", reply.text);
@@ -904,7 +907,7 @@ fn run_owned(session: &Session, name: &str, args: &Args) -> Result<Reply, String
 /// Runs a tool whose result is text alone.
 fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
     let host = session.host();
-    let cwd = session.cwd();
+    let cwd = &session.folder();
     let value = Value::Object(args.clone());
     let read = |tool: StudioTool| {
         let context = parse::<ContextArgs>(args)?.context;
@@ -995,7 +998,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                 return session.call(&PlaceSync { place, on: action == "start" });
             }
             match session.call(&parse::<SyncCall>(args)?)? {
-                SyncReply::Status { targets, studios } => Ok(sync_status(session.cwd(), &targets, &studios)),
+                SyncReply::Status { targets, studios } => Ok(sync_status(&session.folder(), &targets, &studios)),
                 reply => serde_json::to_string(&reply).map_err(|error| error.to_string()),
             }
         }
@@ -1345,7 +1348,7 @@ fn with_default_action(args: &Args) -> Args {
 /// Type check the project: the session's target whose folder is in the working directory (the
 /// lane, in the app), else its first; without a host that syncs, the working directory's project.
 fn check(session: &Session, files: Vec<PathBuf>) -> Result<String, String> {
-    let cwd = session.cwd();
+    let cwd = &session.folder();
     let (folder, syncing) = match session.host() {
         HostKind::Studio => (cwd.to_path_buf(), false),
         host => {
@@ -1419,8 +1422,9 @@ fn settled(reply: ActionReply) -> Result<String, String> {
 /// Whether to list the check tool: a project to check (without a host that syncs, one in the
 /// working directory), and a luau-lsp that runs there.
 pub fn can_check(session: &Session) -> bool {
-    let project = session.host() != HostKind::Studio || hangar_server::project_file(session.cwd()).is_ok();
-    project && check::runs_in(session.cwd())
+    let folder = session.folder();
+    let project = session.host() != HostKind::Studio || hangar_server::project_file(&folder).is_ok();
+    project && check::runs_in(&folder)
 }
 
 #[cfg(test)]

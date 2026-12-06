@@ -178,6 +178,16 @@ impl Session {
         self.workspace.or(self.joined)
     }
 
+    /// Where the agent works, which every file it names must be inside and a relative one starts
+    /// from: its own folder, or the game's (`copy`) once it named a game from outside every game
+    /// folder, as it works there as if from that folder. HangarMCP's `Session::folder` matches it.
+    fn folder(&self) -> &Path {
+        match self.named.and(self.workspace) {
+            Some(_) => &self.copy,
+            None => &self.cwd,
+        }
+    }
+
     /// The lane `owner`'s calls work in: its own, else the session's.
     fn lane(&self, owner: &Caller) -> Option<&SessionLane> {
         self.lanes.get(owner).or_else(|| self.lanes.get(&None))
@@ -2082,7 +2092,7 @@ impl Hub {
         if find(&state.account, workspace, agent).is_some() {
             return Ok((workspace, agent));
         }
-        let (client, title, cwd) = (client_label(&s.client), untitled(&s.client, &s.cwd), s.cwd.clone());
+        let (client, title, cwd) = (client_label(&s.client), untitled(&s.client, &s.cwd), s.folder().to_path_buf());
         let lane = s.lane(&caller()).map(|l| (l.place.clone(), l.number, self.engine.status(&l.target)));
         let next = AgentId(state.account.next_id());
         let w = state.account.workspaces.iter_mut().find(|w| w.id == workspace);
@@ -2237,16 +2247,17 @@ impl Hub {
         Ok(lane)
     }
 
-    /// Records what the session changed in its working copy, as its agent's latest Changed event.
-    /// A run of changes with nothing between updates one event instead of adding more.
+    /// Records what the session changed in its folder (`Session::folder`, where its entry's diff
+    /// sheet reads too), as its agent's latest Changed event. A run of changes with nothing between
+    /// updates one event instead of adding more.
     fn refresh_diff(&self, session: SessionId) {
         let found = {
             let state = self.lock();
-            state.sessions.get(&session).and_then(|s| Some((s.cwd.clone(), s.workspace?, s.agent()?)))
+            state.sessions.get(&session).and_then(|s| Some((s.folder().to_path_buf(), s.workspace?, s.agent()?)))
         };
-        let Some((cwd, workspace, agent)) = found else { return };
+        let Some((folder, workspace, agent)) = found else { return };
         let started = Instant::now();
-        let Ok(diff) = lanes::diff_stats(&cwd) else { return };
+        let Ok(diff) = lanes::diff_stats(&folder) else { return };
         let mut state = self.lock();
         // A refresh that started later already recorded a newer diff; an ended session records none.
         let Some(s) = state.sessions.get_mut(&session).filter(|s| s.diffed.is_none_or(|at| at <= started)) else {
@@ -2613,7 +2624,9 @@ impl Handler for Hub {
                 None => {
                     let (client, title) = (client_label(&call.client), untitled(&call.client, &call.cwd));
                     let agent = AgentId(session.0);
-                    w.agents.push(Agent::start(agent, client, title, call.cwd.clone(), w.skill_names(), now));
+                    // Where it works (`Session::folder`), so its diff sheet reads its changes there.
+                    let folder = if named.is_some() { copy.clone() } else { call.cwd.clone() };
+                    w.agents.push(Agent::start(agent, client, title, folder, w.skill_names(), now));
                     vec![agent]
                 }
             };
@@ -2840,8 +2853,8 @@ impl Handler for Hub {
         };
         let action = call.call.action();
         let copy = state.sessions[&session].copy.clone();
-        // A file is the agent's, inside its working directory, never Hangar's or another folder's.
-        let cwd = state.sessions[&session].cwd.clone();
+        // A file is the agent's, inside its folder, never Hangar's or another folder's.
+        let cwd = state.sessions[&session].folder().to_path_buf();
         let file = match &mut call.call {
             CloudCall::UploadAsset { file, .. } => Some(file),
             CloudCall::CreateProduct { fields }
@@ -3299,7 +3312,7 @@ impl Handler for Hub {
                             "{name}'s project folder is outside the game folder, so it cannot be built."
                         ))
                     })?;
-                    (folder, s.cwd.clone())
+                    (folder, s.folder().to_path_buf())
                 };
                 let out = inside(&cwd, &path)
                     .filter(|out| out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rbxl")))
@@ -3334,7 +3347,7 @@ impl Handler for Hub {
             SyncCall::Select { path } => {
                 let lane = self.lane_of(session)?;
                 let folder = self.engine.status(&lane.target).map(|s| s.folder).unwrap_or_default();
-                let cwd = Self::session(&self.lock(), session)?.cwd.clone();
+                let cwd = Self::session(&self.lock(), session)?.folder().to_path_buf();
                 let file = inside(&cwd, &path).filter(|file| inside(&folder, file).is_some()).ok_or_else(|| {
                     ControlError::bad(
                         "path must be a file or folder inside your lane's folder, from your working directory.",
@@ -3346,7 +3359,7 @@ impl Handler for Hub {
             // Reads a Studio and writes only inside the session's working directory, like build, so
             // no rule gates it: rules gate keyed Open Cloud actions.
             SyncCall::Import { studio, path, name } => {
-                let cwd = Self::session(&self.lock(), session)?.cwd.clone();
+                let cwd = Self::session(&self.lock(), session)?.folder().to_path_buf();
                 let folder = inside(&cwd, &path)
                     .ok_or_else(|| ControlError::bad("path must be a folder inside your working directory."))?;
                 let name = name
@@ -3463,7 +3476,7 @@ impl Handler for Hub {
         let (workspace, agent) = self.working(&mut state, session)?;
         let (w, a) = find(&state.account, workspace, agent).ok_or_else(|| ControlError::bad("The agent is gone"))?;
         let s = &state.sessions[&session];
-        let (cwd, copy) = (s.cwd.clone(), s.copy.clone());
+        let (cwd, copy) = (s.folder().to_path_buf(), s.copy.clone());
         let game = &state.account.workspaces[w];
         let edit = place_edit(game, call, &cwd, &copy).map_err(ControlError::bad)?;
         let (env, target, detail) = edit.describe(&game.name);
@@ -3609,9 +3622,9 @@ impl PlaceEdit {
 /// The longest place name an agent may give.
 const MAX_PLACE_NAME: usize = 100;
 
-/// `call` as a change to `game`, from a session working in `cwd` with the game folder at `copy` in
-/// its working copy; or why it cannot be made. Every ID is a positive integer, a new place's name
-/// is unique in the game, and a folder is one inside `cwd`.
+/// `call` as a change to `game`, from a session working in `cwd` (`Session::folder`) with the game
+/// folder at `copy` in its working copy; or why it cannot be made. Every ID is a positive integer,
+/// a new place's name is unique in the game, and a folder is one inside `cwd`.
 fn place_edit(game: &Workspace, call: PlaceChange, cwd: &Path, copy: &Path) -> Result<PlaceEdit, String> {
     let ids = |link: &PlaceLink| -> Result<(PlaceIds, PlaceIds), String> {
         let ids = [link.place_id, link.live_universe, link.test_universe];
@@ -3842,30 +3855,29 @@ impl Hub {
         keep_cursor: Option<bool>,
     ) -> Result<Option<Lane>, ControlError> {
         let owner = caller();
-        // A session outside every game records in the one game it joined, so its lanes stay in one
-        // game (see `settle_game`). A Studio target made for this one goes again.
-        let other = {
-            let state = self.lock();
+        let (before, held) = {
+            let mut state = self.lock();
+            // A session outside every game records in the one game it joined, so its lanes stay in
+            // one game (see `settle_game`). Checked and taken under one lock, so two owners entering
+            // Studios of different games at once cannot both pass. A Studio target made for this one
+            // goes again.
             let s = Self::session(&state, session)?;
             let game = game_of(&state.account, &lane.target).filter(|_| s.workspace.is_none());
             let others = s.lanes.iter().filter(|(held, _)| **held != owner);
             let mut games = others.filter_map(|(_, held)| game_of(&state.account, &held.target));
             let other = games.find(|other| game.is_some_and(|game| game != *other));
-            other.and_then(|other| state.account.workspaces.iter().find(|w| w.id == other)).map(|w| w.name.clone())
-        };
-        if let Some(other) = other {
-            if lane.target.place.starts_with(STUDIO_KEY) {
-                self.close_lanes(vec![lane.target]);
+            let other = other.and_then(|other| state.account.workspaces.iter().find(|w| w.id == other));
+            if let Some(other) = other.map(|w| w.name.clone()) {
+                drop(state);
+                if lane.target.place.starts_with(STUDIO_KEY) {
+                    self.close_lanes(vec![lane.target]);
+                }
+                return Err(ControlError::bad(format!(
+                    "Another agent on this connection works in {other}'s Studio. Agents sharing one connection work \
+                     in one game at a time, so its activity stays with that game: close that lane first, or work in \
+                     this Studio from a connection of your own."
+                )));
             }
-            return Err(ControlError::bad(format!(
-                "Another agent on this connection works in {other}'s Studio. Agents sharing one connection work in \
-                 one game at a time, so its activity stays with that game: close that lane first, or work in this \
-                 Studio from a connection of your own."
-            )));
-        }
-        let (before, held) = {
-            let mut state = self.lock();
-            Self::session(&state, session)?;
             let s = state.sessions.get_mut(&session).expect("checked above");
             // Its own lane on the same target is not shared, as when lane open runs again after the
             // session registered anew (see `told`).
@@ -3920,7 +3932,7 @@ impl Hub {
     /// Opens a place file in a shown Studio, synced by nothing (`places open`): `file`, inside the
     /// session's working directory, or else a new baseplate in a folder of its own in the temp folder.
     fn open_file(&self, session: SessionId, file: Option<&Path>) -> Result<String, ControlError> {
-        let cwd = Self::session(&self.lock(), session)?.cwd.clone();
+        let cwd = Self::session(&self.lock(), session)?.folder().to_path_buf();
         let path = match file {
             Some(file) => {
                 let place = |path: &PathBuf| {
@@ -5956,6 +5968,22 @@ mod tests {
         assert!(named.places.iter().all(|p| p.folder.starts_with(normalize(&game))));
         let copy = hub.lock().sessions[&named.session].copy.clone();
         assert_eq!(copy, normalize(&game));
+        // The files it names are in the game folder, relative ones too, and its entry's diff sheet
+        // reads its changes there.
+        {
+            let state = hub.lock();
+            let s = &state.sessions[&named.session];
+            assert_eq!(s.folder(), normalize(&game));
+            let (w, a) = find(&state.account, my_game, s.agent().unwrap()).unwrap();
+            assert_eq!(state.account.workspaces[w].agents[a].cwd, Some(normalize(&game)));
+        }
+        std::fs::create_dir_all(game.join("Shop")).unwrap();
+        let add = |folder: &str| -> PlaceChange {
+            serde_json::from_value(json!({"action": "add", "name": "Shop", "folder": folder})).unwrap()
+        };
+        assert!(matches!(hub.place_change(named.session, add("Shop")), Ok(ActionReply::Pending { .. })));
+        let error = hub.place_change(named.session, add("../Elsewhere")).unwrap_err();
+        assert!(error.message.contains("inside your working directory"), "{}", error.message);
         hub.task(named.session, task(Some("Fix the door"), None)).unwrap();
         // Its lane is the game's, as for an agent in the game folder; without the place's project
         // it fails the same way, before any Studio could open.
