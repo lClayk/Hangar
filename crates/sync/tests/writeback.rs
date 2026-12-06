@@ -378,10 +378,13 @@ fn declared_and_generated_instances_are_not_written() {
             added(id(t, "Workspace"), model(InstanceBuilder::new("Part").with_name("Wall"))),
             // Data.json makes a ModuleScript; its source is not a script file's.
             Change::Source { id: id(t, "ReplicatedStorage/Shared/Data"), source: "return 1".into() },
+            Change::Source { id: id(t, UTIL), source: "return 42\n".into() },
         ]
     });
     assert_eq!(text(dir.path(), "default.project.json"), project);
-    assert!(done.files.is_empty() && done.patch.is_none());
+    assert_eq!(done.files.len(), 1, "only Util is written: {:?}", done.files);
+    // Studio keeps the edits not written until the files write those instances.
+    assert_eq!(done.unwritten, [0, 1, 2]);
     let skipped: Vec<(&str, &str)> = done.skipped.iter().map(|s| (s.instance.as_str(), s.reason.as_str())).collect();
     assert_eq!(skipped.len(), 2, "{skipped:?}");
     assert_eq!(skipped[0].0, "Workspace/Wall");

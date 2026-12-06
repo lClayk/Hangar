@@ -1977,8 +1977,8 @@ impl Hangar {
                     0 => format!("{place}'s Studio closes. Anything unsaved in it is lost."),
                     n if saves => format!(
                         "{place} lane {n}'s Studio closes. Instances there that no file holds, and changed Terrain, \
-                         are saved first in .hangar/unsaved in the lane's folder. Edits to services' properties are \
-                         lost; a lane started from the published place whose own instances were edited stays open."
+                         are saved first in .hangar/unsaved in the lane's folder. An edit no file or model holds (a \
+                         service's property, one two-way sync did not write) keeps it open."
                     ),
                     n => format!("{place} lane {n}'s Studio closes. Anything unsaved in it is lost."),
                 };

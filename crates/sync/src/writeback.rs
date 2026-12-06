@@ -198,10 +198,15 @@ pub struct WriteBack {
     /// roblox-ts output, which come back with every edit there (a lighting plugin, a script's
     /// loop): the host logs each once per Studio session, but tells an agent's call every time.
     pub declared: Vec<Skipped>,
+    /// The changes (by index) not written whole: refused, or with something left out. A file that
+    /// failed belongs to no one change, so then every change counts. Studio keeps such an edit
+    /// until its files write that instance (see `opened` in Sync.luau), so closing never loses it.
+    pub unwritten: Vec<usize>,
 }
 
 impl WriteBack {
-    /// The answer to the bridge that sent the changes: `{ revision, remap, adopted, skipped }`.
+    /// The answer to the bridge that sent the changes: `{ revision, remap, adopted, skipped,
+    /// unwritten }`, changes counted from 1.
     pub fn reply(&self) -> Value {
         let skipped = self.skipped.iter().chain(&self.declared);
         json!({
@@ -209,6 +214,7 @@ impl WriteBack {
             "remap": self.remap.iter().map(|(old, new)| json!([old, new])).collect::<Vec<_>>(),
             "adopted": self.adopted.iter().map(|(change, ids)| json!({ "change": change + 1, "ids": ids })).collect::<Vec<_>>(),
             "skipped": skipped.map(|s| format!("{}: {}", s.instance, s.reason)).collect::<Vec<_>>(),
+            "unwritten": self.unwritten.iter().map(|change| change + 1).collect::<Vec<_>>(),
         })
     }
 }
@@ -224,10 +230,14 @@ impl Tree {
         before_write: &dyn Fn(&Path),
     ) -> WriteBack {
         let mut plan = Plan::new(self);
+        let mut unwritten = Vec::new();
         for (index, change) in changes.iter().enumerate() {
-            plan.change(index, change);
+            if !plan.change(index, change) {
+                unwritten.push(index);
+            }
         }
         let (declared, forgotten) = (std::mem::take(&mut plan.in_project), std::mem::take(&mut plan.forgotten));
+        let refused = plan.skipped.len();
         let (ops, follows, siblings, mut skipped) = plan.finish();
         let base = self.project_file.parent().unwrap_or(Path::new("")).to_path_buf();
         let mut run = Run {
@@ -244,6 +254,9 @@ impl Tree {
                 skipped.push(Skipped { instance: shown(&run.base, &path), reason: error });
             }
         }
+        if skipped.len() > refused {
+            unwritten = (0..changes.len()).collect();
+        }
         let Run { journal, files, touched, rewritten, .. } = run;
         self.rewritten = rewritten;
         self.formers.extend(forgotten);
@@ -254,7 +267,7 @@ impl Tree {
         }
         let patch = if touched.is_empty() { None } else { self.refresh(&touched) };
         let (remap, adopted) = self.follow(follows, siblings);
-        WriteBack { patch, remap, adopted, files, skipped, declared }
+        WriteBack { patch, remap, adopted, files, skipped, declared, unwritten }
     }
 
     /// Find where renamed, moved and added instances ended up in the refreshed tree, and where the
@@ -611,7 +624,9 @@ impl<'a> Plan<'a> {
         self.skipped.push(Skipped { instance, reason });
     }
 
-    fn change(&mut self, index: usize, change: &Change) {
+    /// Plan one change. Answers whether it is written whole: nothing of it refused or left out.
+    fn change(&mut self, index: usize, change: &Change) -> bool {
+        let refusals = self.skipped.len() + self.in_project.len();
         let result = match change {
             Change::Source { id, source } => self.source(id, source),
             Change::Name { id, name } => self.name(id, name),
@@ -639,6 +654,7 @@ impl<'a> Plan<'a> {
                 false => self.skip(instance, reason),
             }
         }
+        self.skipped.len() + self.in_project.len() == refusals
     }
 
     /// The node and where its content lives.

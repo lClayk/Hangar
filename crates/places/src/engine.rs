@@ -1813,8 +1813,8 @@ impl Engine {
     /// it (bridge 21), or as `silent` tells without one. Answers what it did, in a sentence: what it
     /// saved where, or that a lane in another sync mode cannot tell. None when nothing lived only
     /// there. Fails, and the Studio must stay open, when Studio could not say (an older bridge, no
-    /// answer from a Studio that may hold work, no record of what it opened with), a published lane
-    /// holds edits to the place's own instances (see `edited`), or the models could not be written.
+    /// answer from a Studio that may hold work, no record of what it opened with), an edit there is
+    /// accounted for by no file and no model (see `edited`), or the models could not be written.
     /// `discard` lets those edits go, saving the rest.
     fn save_studio_only(
         &self,
@@ -1851,6 +1851,9 @@ impl Engine {
                          asked."
                     ),
                     Some(Edited::Untracked) => LOST_UNTRACKED.to_string(),
+                    Some(Edited::Unwritten(changed)) => {
+                        format!("Its edits two-way sync did not write, first {changed}, are lost, as discard asked.")
+                    }
                     Some(Edited::Service(changed)) => {
                         format!("Its edits to services' own properties, first {changed}, are lost, as discard asked.")
                     }
@@ -2325,25 +2328,35 @@ const UNHEARD: &str = "Its Hangar bridge has not answered yet (Studio may still 
 const NO_RECORD: &str = "Its Hangar bridge has no record of what the Studio opened with, so it cannot tell what \
                          lives only there; keep what matters with instance save first.";
 
-/// What closing a published lane's Studio with discard says of edits its bridge cannot tell.
-const LOST_UNTRACKED: &str = "Any edits to the published place's own instances or services are lost, as discard asked.";
+/// What closing a lane's Studio with discard says of edits its bridge cannot tell.
+const LOST_UNTRACKED: &str = "Any edits its Hangar bridge did not see, which no file or model holds, are lost, as discard \
+                              asked.";
 
-/// Why a lane's Studio stays open: it made edits no model holds, or its bridge cannot tell (see
-/// `Edited`). A published lane's place file is Hangar's copy, which the next lane open builds
-/// again, so saving it there keeps nothing. Never advises publishing: that Studio holds a working
-/// copy's unreviewed state. A service's own property lasts only in the files.
+/// Why a lane's Studio stays open: it made an edit no file or model accounts for, or its bridge
+/// cannot tell (see `Edited`). A published lane's place file is Hangar's copy, which the next lane
+/// open builds again, so saving it there keeps nothing. Never advises publishing: that Studio holds
+/// a working copy's unreviewed state. What two-way sync did not write, and a service's own
+/// property, last only in the files.
 fn edited(changed: &Edited) -> String {
-    const UNTRACKED: &str = "its Hangar bridge was updated after the Studio opened, so Hangar cannot tell whether \
-                             that place's own instances or services were changed, which closing cannot save";
     let what = match changed {
         Edited::First(changed) => {
             format!("its Studio changed that place's own instances, which closing cannot save (first {changed})")
         }
-        Edited::Untracked => UNTRACKED.to_string(),
+        Edited::Untracked => {
+            return "Its Hangar bridge was updated after the Studio opened, so it cannot tell whether every edit made \
+                    there reached the files. Keep what matters with instance save, or make it in the files"
+                .to_string();
+        }
+        Edited::Unwritten(changed) => {
+            return format!(
+                "Its Studio made an edit two-way sync did not write to the files (first {changed}; the place's log \
+                 says why). To keep it, make that change in the files, so Hangar writes it from there"
+            );
+        }
         Edited::Service(changed) => {
             return format!(
-                "Its Studio changed a service's own property or attribute that no file sets, which closing cannot \
-                 save (first {changed}). To keep it, set it on that service in the project file ($properties or \
+                "Its Studio changed a service's own property or attribute, which closing cannot save (first \
+                 {changed}). To keep it, set that value on the service in the project file ($properties or \
                  $attributes) or its init.meta.json, so it syncs"
             );
         }

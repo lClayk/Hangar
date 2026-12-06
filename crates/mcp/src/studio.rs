@@ -120,8 +120,8 @@ fn wrote(out: &mut String, wrote: Option<&StudioWrite>, only_studio: bool) {
 
 /// What becomes of a change two-way sync did not write (see `wrote`).
 const ONLY_STUDIO: &str = "\nIt lives only in Studio. As a lane's Studio closes, Hangar saves the instances no file \
-                           holds to .hangar/unsaved, but not services' properties; a published lane whose own \
-                           instances were edited stays open instead.";
+                           holds to .hangar/unsaved; an edit nothing saves (a service's property, a published \
+                           lane's own instances) keeps it open instead.";
 
 /// Whether the host syncs files, so a change to something without a file is worth a note.
 fn syncs(session: &Session) -> bool {

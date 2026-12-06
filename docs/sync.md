@@ -234,9 +234,11 @@ Bridge 5 adds:
 
   The reply is `{ "revision": 8, "remap": [["old", "new"]], "adopted": [{ "change": 3, "ids":
   ["id", ...] }], "skipped": ["Workspace/Baseplate: it is declared in default.project.json; change
-  it there"] }`. `remap` gives renamed and moved instances their new ids; `adopted` gives the
-  instances of an `added` change (1-based) their ids, root first, depth first. Skipped changes stay
-  in Studio; the bridge warns in Output.
+  it there"], "unwritten": [1] }`. `remap` gives renamed and moved instances their new ids; `adopted`
+  gives the instances of an `added` change (1-based) their ids, root first, depth first. `unwritten`
+  lists the changes (1-based) not written whole: refused, partly left out, or every change when a
+  file failed. Skipped changes stay in Studio; the bridge warns in Output, and in a lane keeps each
+  such edit to a synced instance until the files write that instance (see Unsaved).
 
 ## Sync barrier
 
@@ -776,11 +778,11 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   to `/upload`: under Workspace and the other exported services, each Archivable instance that is
   neither synced (in the id map) nor in the baseline, grouped under the nearest parent that is, and
   `terrain`, all of Terrain as one TerrainRegion named SavedTerrain with the cell it was copied from
-  as its `Corner` attribute, when Terrain changed and has cells; 22 MB at most. Terrain changed when
-  its mark (`CountCells` and `MaxExtents`) differed from the one at open after any undo step that is
-  not Hangar's sync, after `run_luau`, or at close. An undo step whose name holds "terrain" (Roblox's
-  terrain tools name theirs after the tool) counts as a change outright, which catches a repaint that
-  adds or clears no cell; one made by Luau alone is not seen.
+  as its `Corner` attribute, when Terrain may have changed and has cells; 22 MB at most, past which
+  close stays open and says so. Terrain may have changed after any `run_luau` (Luau can repaint it
+  without changing what is cheap to read), after an undo step whose name holds "terrain" (Roblox's
+  terrain tools name theirs after the tool), or when its mark (`CountCells` and `MaxExtents`)
+  differed from the one at open after any other undo step that is not Hangar's sync, or at close.
   Files never hold voxels, so this holds even where a file sets Terrain's properties. The baseline
   is what was outside the map in the exported services when the Studio opened Hangar's build: a
   Camera, Terrain, chat settings and, in a lane built over the published place, that place's own
@@ -788,27 +790,33 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   change by themselves. In a published lane the bridge watches the baseline (`Changed`,
   `AttributeChanged` and CollectionService's tag signals, dropped at the first edit; not a Camera
   or what is in it, what is not Archivable, computed or world-space properties but a Model's
-  `WorldPivot`, markers or Hangar's own changes) and records the first edit, with `tracked` on the
-  record. In any lane it also keeps the exported services' own state at open: each property a
-  service saves or a plugin can set, but references, world-space ones and `ShowDevelopmentGui`
-  (View > UI toggles it), and each attribute but markers. Studio cannot copy a service, so close
-  compares that state instead of watching it. `Sync.collect` takes the baseline and that state
-  once per place and keeps them, with what it noted, in Luau's `shared` table, which a reloaded
-  bridge finds again (one whose record lacks the state takes it then). A place file built
+  `WorldPivot`, markers or Hangar's own changes) and records the first edit. In any lane the record
+  also keeps the edits to synced instances that two-way sync did not write (`unwritten` in the
+  reply to their batch), by id and kind, until a patch or Use files writes that instance from the
+  files, or Studio's next edit of that kind is written; and the exported services' own state at open: each property a
+  service saves and a plugin can set, but aliases (Lighting's `ClockTime` counts as its
+  `TimeOfDay`), references, world-space ones and `ShowDevelopmentGui` (View > UI toggles it), and
+  each attribute but markers. Studio cannot copy a service and two-way sync never writes its
+  properties, so close compares that state instead of watching it. Hangar's own writes to a service
+  from the files move that state along: each property the write set, and each one that changed with
+  it (`TimeOfDay` as `ClockTime` is set); attributes it matches whole, or two-way sync wrote. So the
+  rule is one: the Studio closes only when every edit made since it opened is written to a file,
+  saved as a model or TerrainRegion, or overwritten by Hangar's write from the files.
+  `Sync.collect` takes the baseline and that state once per place and keeps them, with what it
+  noted, in Luau's `shared` table, which a reloaded bridge finds again. A place file built
   over the published place carries `HangarBase = "published"` on ServerStorage beside the token,
-  which the bridge removes. It answers `{ "known", "groups", "published", "changed", "tracked",
-  "cleared", "services" }`; `known` is false without a baseline (Rojo, Argon, or a reload that `shared` did not
-  outlive), `changed` names a published lane's first edit, `tracked` says edits were watched since
-  the Studio opened (a record an older bridge left in `shared` lacks it, so a published lane without
-  it counts as edited), `cleared` says Terrain lost every cell, and `services` lists each service
-  property and attribute that differs from the state at open, as `{ "service", "property" }` or
-  `{ "service", "attribute" }`. The server keeps the first one the files do not set
-  (`Tree::sets_on_service`: the property, or for an attribute any attributes or tags) as an edit
-  closing loses; what the files set is the sync's. The app
+  which the bridge removes. It answers `{ "known", "groups", "published", "changed", "accounted",
+  "unwritten", "cleared", "services" }`; `known` is false without a baseline (Rojo, Argon, or a
+  reload that `shared` did not outlive), `changed` names a published lane's first edit,
+  `accounted` says the record saw every edit since the Studio opened (a record an older bridge left
+  in `shared` lacks the unwritten edits or the services' state, and an older bridge's reply lacks
+  `accounted`, so Hangar cannot tell), `unwritten` names the first edit two-way sync did not
+  write, `cleared` says Terrain lost every cell, and `services` lists each service property and
+  attribute that differs from the state at open, as `{ "service", "property" }` or `{ "service",
+  "attribute" }`, each an edit closing loses. The app
   writes each group to `.hangar/unsaved/<time>/<parent>.rbxm` and Terrain to `Terrain.rbxm` there,
   in the lane's folder (`crates/places/src/unsaved.rs`). When the bridge is older, does not answer,
-  answers `known` false, `changed`, a published lane without `tracked`, a service edit the files do
-  not set, or the write fails, the
+  answers `known` false, `changed`, no `accounted`, `unwritten`, a service edit, or the write fails, the
   Studio stays open, unless the agent's `lane close` passed `discard` (which still saves the rest). No answer from a Studio that never
   reported closes it only when Hangar opened it hidden since it last started; studios.json keeps
   each lane's sync mode, so a Rojo or Argon lane says it cannot tell, after a restart too. A hidden
