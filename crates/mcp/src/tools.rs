@@ -413,9 +413,8 @@ fn all() -> Vec<(Offered, Value)> {
                     memory: MB by memory tag. scene: what the scene costs (SceneAnalysisService, a Studio beta), mode \
                     one part or all. microprofiler: record the engine's CPU timings with Studio's MicroProfiler for \
                     seconds (at most 10) and list frame times and the scopes taking the most time; Studio and a solo \
-                    playtest are one capture, while a multiplayer test's server and each client are their own. From \
-                    Edit mode or the server the capture is saved, and dump reads it again, as it reads a .gprx \
-                    Studio's MicroProfiler dumped.",
+                    playtest are one capture, while a multiplayer test's server and each client are their own. The \
+                    capture is saved, and dump reads it again, as it reads a .gprx Studio's MicroProfiler dumped.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["script", "memory", "scene", "microprofiler"]},
                     "context": context,
@@ -577,7 +576,7 @@ fn all() -> Vec<(Offered, Value)> {
                 "name": "setup",
                 "description": "What Hangar needs on this computer: the Studio plugin (bridge) installed and its \
                     version, Hangar's Rojo plugin, and whether Roblox Studio is installed. install installs or \
-                    updates the bridge, as Update bridge in Hangar does; Studio loads it on its next start. Use it \
+                    updates the bridge, as Update bridge in Hangar does; open Studios reload it. Use it \
                     when Studio cannot reach Hangar.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "install": {"type": "boolean", "description": "Install or update the bridge first"}}},

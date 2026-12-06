@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use hangar_control::{ControlServer, Handler};
 use hangar_core::{AgentId, Sent, Settings, Store, WorkspaceId};
+use hangar_places::BridgeUpdate;
 
 use crate::hub::Hub;
 use crate::ipc::{self, Open, ToHost, ToWindow, Unclean};
@@ -502,14 +503,6 @@ pub fn run() {
         let _ = std::fs::remove_file(quit);
     }
     let Some(data) = hangar_core::data_dir() else { return platform::show_error("Hangar has no data folder.") };
-    // Before Settings reads the plugin. Lane Studios kept open across an update keep the build they
-    // loaded, which still saves and closes them (see `Server::studio_only`).
-    let plugins = hangar_places::install::plugins_dir();
-    match plugins.and_then(|plugins| hangar_places::install::update_bridge(&plugins, &data)) {
-        Some(Ok(_)) => log::line("updated the bridge plugin Hangar installed to this build"),
-        Some(Err(error)) => log::line(&format!("could not update the bridge plugin: {error}")),
-        None => {}
-    }
     let store = Store::new(data.clone());
     let (account, account_aside) = match Hub::load(&store) {
         Ok(loaded) => loaded,
@@ -529,6 +522,17 @@ pub fn run() {
             post(Msg::Changed);
         }
     });
+    // Before any Studio opens. Studio reloads a plugin whose file changes, so while one runs (a lane
+    // kept open across an update, the user's own) the update waits until the last one closes.
+    match hub.engine().update_bridge() {
+        Some(BridgeUpdate::Updated(_)) => {
+            log::line("updated the bridge plugin Hangar installed to this build");
+            hub.refresh_bridge();
+        }
+        Some(BridgeUpdate::Waits) => log::line("a Studio is open, so the bridge plugin updates once none is"),
+        Some(BridgeUpdate::Failed(error)) => log::line(&format!("could not update the bridge plugin: {error}")),
+        None => {}
+    }
     let bridge = hub.engine().listen().inspect_err(|error| hub.notice(bridge_down(error)));
     hub.start_places();
     let parent = platform::parent().map_or("unknown".into(), |(pid, name)| format!("{name} {pid}"));

@@ -127,15 +127,15 @@ pub fn install_bridge(plugins: &Path, data_dir: &Path) -> Result<String, String>
     let built = BridgeBuild { bridge: BRIDGE_VERSION, size: plugin.len() as u64, build };
     let _ = std::fs::create_dir_all(data_dir);
     let _ = std::fs::write(data_dir.join("bridge.json"), serde_json::to_vec(&built).map_err(|e| e.to_string())?);
-    Ok(format!("Installed bridge {BRIDGE_VERSION}. Open Studios load it on their next start."))
+    Ok(format!("Installed bridge {BRIDGE_VERSION}. Open Studios reload it."))
 }
 
-/// Install this build of the bridge over an older one Hangar wrote (its record in bridge.json
-/// matches the file), so Studios load it on their next start. Hosts call it as they start. None,
-/// and nothing touched, for a plugin Hangar did not write, this build, or a newer bridge.
-pub fn update_bridge(plugins: &Path, data_dir: &Path) -> Option<Result<String, String>> {
-    let installed = installed_bridge(plugins, data_dir)?;
-    (installed.version() < BRIDGE_VERSION).then(|| install_bridge(plugins, data_dir))
+/// Whether the plugin in `plugins` is an older bridge Hangar wrote (its record in bridge.json
+/// matches the file), which `install_bridge` may update. False for a plugin Hangar did not write,
+/// this build, or a newer bridge. Studio reloads a plugin whose file changes, so a host updates it
+/// only while no Studio runs (see `hangar_places::Engine::update_bridge`).
+pub fn bridge_outdated(plugins: &Path, data_dir: &Path) -> bool {
+    installed_bridge(plugins, data_dir).is_some_and(|installed| installed.version() < BRIDGE_VERSION)
 }
 
 #[cfg(test)]
@@ -198,21 +198,22 @@ mod tests {
         assert_eq!(modules, expected);
         let built = BridgeBuild { bridge: BRIDGE_VERSION, size: file.len() as u64, build: Some(build) };
         assert_eq!(installed_bridge(&plugins, &data).map(|b| (b.version(), b)), Some((BRIDGE_VERSION, built)));
-        assert_eq!(update_bridge(&plugins, &data), None, "this build stays");
+        assert!(!bridge_outdated(&plugins, &data), "this build stays");
         // A record from before builds were recorded counts as one older, and is updated.
         let old = serde_json::json!({ "bridge": BRIDGE_VERSION, "size": file.len() });
         std::fs::write(data.join("bridge.json"), old.to_string()).unwrap();
         assert_eq!(installed_bridge(&plugins, &data).map(|b| b.version()), Some(BRIDGE_VERSION - 1));
-        assert!(update_bridge(&plugins, &data).is_some_and(|updated| updated.is_ok()));
+        assert!(bridge_outdated(&plugins, &data));
+        install_bridge(&plugins, &data).unwrap();
         assert_eq!(installed_bridge(&plugins, &data).map(|b| b.version()), Some(BRIDGE_VERSION));
         // A newer bridge is left as it is.
         let newer = serde_json::json!({ "bridge": BRIDGE_VERSION + 1, "size": file.len() });
         std::fs::write(data.join("bridge.json"), newer.to_string()).unwrap();
-        assert_eq!(update_bridge(&plugins, &data), None);
+        assert!(!bridge_outdated(&plugins, &data));
         // A record left from another plugin file does not count, and that plugin is never touched.
         std::fs::write(plugins.join(BRIDGE_PLUGIN), b"another plugin").unwrap();
         assert_eq!(installed_bridge(&plugins, &data), None);
-        assert_eq!(update_bridge(&plugins, &data), None);
+        assert!(!bridge_outdated(&plugins, &data));
         assert_eq!(std::fs::read(plugins.join(BRIDGE_PLUGIN)).unwrap(), b"another plugin");
     }
 }

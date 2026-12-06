@@ -329,7 +329,10 @@ holding a deletion (the journal is the only copy of a deleted file), up to 1 GB,
 first (always the newest). A file over 1 MB that writeback itself wrote last is journaled once, not again
 on every rewrite. A lane's journal outlives the lane, within the same limits, and the same lane
 (place, name and folder) takes it up again; when it holds a deletion, closing the lane names it in the
-reply and a notice. Lanes keep their Rojo Backups the same way.
+reply and a notice. Lanes keep their Rojo Backups the same way. A journal or Backups folder no place
+or lane Hangar has uses is deleted 30 days after its last change, and the oldest such go first while
+together they pass 1 GB; Hangar sweeps them two minutes after it starts, once sessions took up their
+lanes again, and as a lane goes. One a place or lane uses is never swept.
 
 ### Divergence
 
@@ -491,8 +494,10 @@ stream reads the frames Studio's history kept. Capture is paused again after. Th
 the capture with a log iterator, at most 25 s and a frame's slice at a time, and answers frame times
 and each scope's self time over every CPU thread, without idle scopes. In Edit mode and a server it
 posts that with the capture (`data`, base64, up to 22 MB) to `/upload`, and Hangar MCP saves it as
-`<data>/microprofiler/<ms>-<context>.gprx`, keeping the newest 10; a client answers the summary
-alone. With `data` (a dump the agent names) it reads that instead, in Edit mode.
+`<data>/microprofiler/<ms>-<context>.gprx`, keeping the newest 10. A multiplayer client cannot
+post, so with `hold` it keeps the capture and answers its length; its server reads it in parts of
+`CLIENT_PART`, as a client's render, and posts it with the summary. With `data` (a dump the agent
+names) it reads that instead, in Edit mode.
 
 ## Bridge 7: the widget
 
@@ -657,8 +662,13 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
 - While a Rojo or Argon server runs the app keeps the project's tree (`hangar_server::Sourcemap`),
   read by Hangar itself without running the tool: for Rojo it writes `sourcemap.json`, and for both
   the Studio tools name each instance's file by its path (`Tree::owner_of_names`), so `script` edits
-  a script's Luau file. A name siblings share maps to no file. A Rojo or Argon server that had come
-  up and stops by itself starts again, at most 3 times a minute.
+  a script's Luau file. A name siblings share maps to no file. When Hangar can't read the project,
+  the place's sync status warns and names what goes without the tree. Argon's `syncRules` entries
+  map their `type` to the Rojo middleware it matches (`ServerScript` to `serverScript`, `StringValue`
+  to `text`, and so on), with `exclude` as a list; a rule Hangar has no middleware for
+  (`InstanceData`, `RichStringValue`, `MsgpackModule`) is skipped and logged, and `childPattern` is
+  not read. A Rojo or Argon server that had come up and stops by itself starts again, at most 3
+  times a minute.
 - The poll's `status.rojo` (`{"state", "port", "error"}`) says where Rojo stands: the place reads
   Connected, or says what to do (accept the first sync, disconnect it from another server).
   `open_studio` returns once the bridge reports and never waits for Rojo; the Studio tools say when
@@ -882,7 +892,7 @@ with no `windows` crate in its tree.
   or not), else hosting the bridge until a Studio connects. With several Studios connected,
   `--studio` names one by its place name or bridge id; without it the import is refused.
 - `plugin install`: writes `HangarBridge.rbxm` into Studio's Plugins folder (`HANGAR_PLUGINS_DIR`
-  overrides it). Studio loads it on its next start.
+  overrides it). Open Studios reload it.
 
 ## Phases
 

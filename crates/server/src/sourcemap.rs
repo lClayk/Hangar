@@ -31,6 +31,10 @@ impl Sourcemap {
         log: impl Fn(String) + Send + Sync + 'static,
     ) -> Result<Sourcemap, String> {
         let tree = Tree::open(project)?;
+        // What the project file itself got wrong, such as a sync rule Hangar skips, for the log.
+        for error in tree.errors().into_iter().filter(|error| error.path == project) {
+            log(format!("{}: {}", project.display(), error.message));
+        }
         let roots = tree.watched_roots();
         let kept = Arc::new(Kept {
             tree: Mutex::new(tree),

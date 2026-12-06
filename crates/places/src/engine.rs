@@ -14,6 +14,7 @@ use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -31,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::procs::{self, Job};
-use crate::{backups, pull, studio_mcp, studio_process, unsaved};
+use crate::{backups, install, pull, studio_mcp, studio_process, unsaved};
 
 /// Tool servers take the first free port from here. Rojo Manager numbers its projects up from 34872.
 pub const FIRST_PORT: u16 = 34900;
@@ -175,6 +176,8 @@ struct Target {
     server: Option<ToolServer>,
     /// Rojo and Argon: the project's tree while the server runs (see `keep_sourcemap`).
     sourcemap: Option<Sourcemap>,
+    /// Rojo and Argon: why Hangar could not read that tree, while the server runs; its status warns.
+    unmapped: Option<String>,
     /// When its server lately stopped by itself.
     crashes: Vec<Instant>,
     /// Rojo mode: copies of what Rojo removed, newest first (see `backups`).
@@ -423,12 +426,64 @@ fn journal_folder(data_dir: &Path, id: &TargetId, folder: &Path) -> PathBuf {
 }
 
 /// Where the lane journal at `journal` keeps files two-way sync deleted, in a sentence for when the
-/// lane closes; None when it keeps none. It outlives the lane (see `Engine::forget`).
+/// lane closes; None when it keeps none. It outlives the lane (see `Engine::forget`) by KEPT_DAYS.
 fn journal_kept(journal: &Path) -> Option<String> {
     if !hangar_sync::journal_holds_deletion(journal) {
         return None;
     }
-    Some(format!("Copies of the files two-way sync deleted or overwrote stay in its journal: {}.", journal.display()))
+    Some(format!(
+        "Copies of the files two-way sync deleted or overwrote stay in its journal for {KEPT_DAYS} days: {}.",
+        journal.display()
+    ))
+}
+
+/// How many days the journal and Rojo backups of a place or lane Hangar no longer has stay after
+/// their last change (see `sweep`).
+const KEPT_DAYS: u64 = 30;
+
+/// Delete the folders in `parents` (the data folder's `journal` and `backups`) that `held` lacks,
+/// as no place or lane Hangar has uses them: each untouched for KEPT_DAYS before `now`, then the
+/// oldest while together they pass `budget` bytes. A folder `held` names is never touched.
+fn sweep(parents: &[PathBuf], held: &HashSet<PathBuf>, now: SystemTime, budget: u64) {
+    let folders = parents.iter().flat_map(|parent| std::fs::read_dir(parent).into_iter().flatten().flatten());
+    let mut gone: Vec<(SystemTime, PathBuf)> = folders
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|entry| entry.path())
+        .filter(|path| !held.contains(path))
+        .map(|path| (touched(&path), path))
+        .collect();
+    gone.sort();
+    let cutoff = now.checked_sub(Duration::from_secs(KEPT_DAYS * 24 * 60 * 60)).unwrap_or(SystemTime::UNIX_EPOCH);
+    let (old, kept): (Vec<_>, Vec<_>) = gone.into_iter().partition(|(at, _)| *at < cutoff);
+    for (_, path) in old {
+        let _ = std::fs::remove_dir_all(path);
+    }
+    let sized: Vec<(u64, PathBuf)> = kept.into_iter().map(|(_, path)| (folder_size(&path), path)).collect();
+    let mut total: u64 = sized.iter().map(|(size, _)| size).sum();
+    for (size, path) in sized {
+        if total <= budget {
+            break;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            total -= size;
+        }
+    }
+}
+
+/// When a folder or anything directly in it last changed: a journal adds an entry folder per batch,
+/// a backups folder a file per backup.
+fn touched(folder: &Path) -> SystemTime {
+    let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let inside = std::fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|entry| modified(&entry.path()));
+    inside.chain(modified(folder)).max().unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// The bytes of the files in a folder and everything in it.
+fn folder_size(path: &Path) -> u64 {
+    match std::fs::read_dir(path) {
+        Ok(entries) => entries.flatten().map(|entry| folder_size(&entry.path())).sum(),
+        Err(_) => std::fs::metadata(path).map_or(0, |m| m.len()),
+    }
 }
 
 /// How long after Hangar starts the lane Studios it opened before restarting wait for their sessions
@@ -484,6 +539,18 @@ pub struct Engine {
     emit: Box<dyn Fn(Event) + Send + Sync>,
     /// Runs once Hangar closed a lane's Studio by itself (see `on_saved`).
     saved: OnceLock<SavedHook>,
+    /// A bridge update waits for every Studio to close (see `update_bridge`).
+    bridge_due: AtomicBool,
+}
+
+/// What `Engine::update_bridge` did with an older bridge Hangar installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeUpdate {
+    /// Installed this build; the message says so.
+    Updated(String),
+    /// A Studio runs, so it waits until none does.
+    Waits,
+    Failed(String),
 }
 
 /// What runs once Hangar closed a lane's Studio by itself, with its target and what closing it did
@@ -565,6 +632,16 @@ impl Host for AppHost {
         (engine.emit)(Event::OpenScript(file.to_path_buf()));
         true
     }
+
+    /// A bridge update that waited goes in once the last Studio closed. Taking the flag first lets
+    /// one thread try when bridges leave on several at once; a Studio still running sets it again.
+    fn bridges_gone(&self) {
+        if let Some(engine) = self.0.upgrade()
+            && engine.bridge_due.swap(false, Ordering::SeqCst)
+        {
+            let _ = engine.update_bridge();
+        }
+    }
 }
 
 impl Engine {
@@ -602,6 +679,29 @@ impl Engine {
             saving: Mutex::new(()),
             emit: Box::new(emit),
             saved: OnceLock::new(),
+            bridge_due: AtomicBool::new(false),
+        })
+    }
+
+    /// Install this build of the bridge over an older one Hangar installed (see `bridge_outdated`),
+    /// unless a Studio runs: Studio reloads a plugin whose file changes, which would swap the bridge
+    /// under the lanes and edits open there. It then waits, and goes in once the last bridge left and
+    /// no Studio runs (`Host::bridges_gone`), or at the next start. Hosts call it as they start,
+    /// before opening any Studio. None when there is nothing to update.
+    pub fn update_bridge(&self) -> Option<BridgeUpdate> {
+        let plugins = install::plugins_dir().filter(|plugins| install::bridge_outdated(plugins, &self.data_dir));
+        let Some(plugins) = plugins else {
+            self.bridge_due.store(false, Ordering::SeqCst);
+            return None;
+        };
+        if procs::studio_running() {
+            self.bridge_due.store(true, Ordering::SeqCst);
+            return Some(BridgeUpdate::Waits);
+        }
+        self.bridge_due.store(false, Ordering::SeqCst);
+        Some(match install::install_bridge(&plugins, &self.data_dir) {
+            Ok(said) => BridgeUpdate::Updated(said),
+            Err(error) => BridgeUpdate::Failed(error),
         })
     }
 
@@ -760,6 +860,25 @@ impl Engine {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+        self.sweep_kept();
+    }
+
+    /// Delete, off this thread, the journals and Rojo backups of places and lanes Hangar no longer
+    /// has, by age and total size (see `sweep`). Runs `LANE_GRACE` after start, once every place is
+    /// added and the sessions still around took up their lanes again, and as a lane goes.
+    fn sweep_kept(&self) {
+        let held: HashSet<PathBuf> = {
+            let state = self.lock();
+            let targets = state.targets.iter().map(|(id, t)| (id, Some(&t.folder)));
+            let restored = state.restored.iter().map(|(id, r)| (id, r.folder.as_ref()));
+            let folders = targets.chain(restored).flat_map(|(id, folder)| {
+                let journal = folder.map(|folder| journal_folder(&self.data_dir, id, folder));
+                journal.into_iter().chain([backups_folder(&self.data_dir, id)])
+            });
+            folders.collect()
+        };
+        let parents = [self.data_dir.join("journal"), self.data_dir.join("backups")];
+        std::thread::spawn(move || sweep(&parents, &held, SystemTime::now(), hangar_sync::JOURNAL_BYTES));
     }
 
     /// Mute hidden Studios, or stop muting them. On by default.
@@ -931,8 +1050,12 @@ impl Engine {
         }
         self.server.remove_target(id);
         // A lane ends with its session, but its journal and Rojo's backups stay, each within its own
-        // limits: they may hold the only copy of a file or instance. The same lane takes them up again.
+        // limits, for KEPT_DAYS: they may hold the only copy of a file or instance. The same lane
+        // takes them up again.
         let kept = id.lane.as_ref().and_then(|_| journal_kept(&journal_folder(&self.data_dir, id, &target.folder)));
+        if id.lane.is_some() {
+            self.sweep_kept();
+        }
         closed.map(|said| match (said, kept) {
             (Some(said), Some(kept)) => Some(format!("{said} {kept}")),
             (said, kept) => said.or(kept),
@@ -1036,6 +1159,20 @@ impl Engine {
             SyncMode::Argon => Some(SyncTool::Argon),
             _ => None,
         };
+        // The agents' file tools there go by the tree Hangar reads itself (see `keep_sourcemap`).
+        if let Some(error) = target.unmapped.as_ref().filter(|_| target.server.is_some()) {
+            let sourcemap = if target.mode == SyncMode::Rojo { ", and sourcemap.json is not kept" } else { "" };
+            let unmapped = format!(
+                "Hangar can't read {}: {error}. Studio still syncs, but agents' Studio tools name no file for its \
+                 instances, so script edits Studio's source instead of the Luau file, which the next sync \
+                 overwrites{sourcemap}. Fix the project, then restart the sync.",
+                target.project_file
+            );
+            sync.warning = Some(match sync.warning.take() {
+                Some(warning) => format!("{warning} {unmapped}"),
+                None => unmapped,
+            });
+        }
         if let Some(tool) =
             synced.other_sync.filter(|tool| own.is_some_and(|own| own != *tool) && target.server.is_some())
         {
@@ -1246,18 +1383,22 @@ impl Engine {
                 log_to.log(&target, &line);
             }
         };
-        std::thread::spawn(move || match Sourcemap::keep(&project, write, log) {
-            Ok(sourcemap) => {
-                let mut state = engine.lock();
-                let target = state.targets.get_mut(&id);
-                if let Some(target) = target.filter(|t| t.server.as_ref().is_some_and(|s| s.id == server)) {
-                    target.sourcemap = Some(sourcemap);
-                }
-            }
-            Err(error) => {
+        std::thread::spawn(move || {
+            let kept = Sourcemap::keep(&project, write, log);
+            if let Err(error) = &kept {
                 let what = if write { "sourcemap.json is not kept and the" } else { "The" };
                 engine.server.log(&id, &format!("{what} Studio tools name no files: {error}"));
             }
+            {
+                let mut state = engine.lock();
+                let target = state.targets.get_mut(&id);
+                let Some(target) = target.filter(|t| t.server.as_ref().is_some_and(|s| s.id == server)) else { return };
+                (target.sourcemap, target.unmapped) = match kept {
+                    Ok(sourcemap) => (Some(sourcemap), None),
+                    Err(error) => (None, Some(error)),
+                };
+            }
+            engine.changed(&id);
         });
     }
 
@@ -1278,7 +1419,7 @@ impl Engine {
             let target = state.targets.get_mut(id);
             let ours = target.as_ref().is_some_and(|t| t.server.as_ref().is_some_and(|s| s.id == server));
             target.filter(|_| ours).and_then(|target| {
-                target.sourcemap = None;
+                (target.sourcemap, target.unmapped) = (None, None);
                 let server = target.server.take()?;
                 let tool = matches!(target.mode, SyncMode::Rojo | SyncMode::Argon);
                 let again = tool && server.phase == Phase::Listening && restarts(&mut target.crashes, Instant::now());
@@ -1344,7 +1485,7 @@ impl Engine {
     /// `stop`, leaving syncing.json as it is.
     fn halt(&self, id: &TargetId) {
         let server = self.lock().targets.get_mut(id).and_then(|target| {
-            target.sourcemap = None;
+            (target.sourcemap, target.unmapped) = (None, None);
             target.server.take()
         });
         if let Some(server) = server {
@@ -2105,20 +2246,31 @@ impl Engine {
         let studio = studio.ok_or("That Studio's Hangar bridge is no longer connected.")?;
         // The bridge names a place file by its file name, so a path in it is no file of Hangar's.
         let built = !studio.name.contains(['/', '\\']) && self.data_dir.join("places").join(&studio.name).is_file();
+        // The bridge names a place from Roblox by its ID alone.
+        let label = if studio.name.is_empty() { id.to_string() } else { studio.name.clone() };
         let place = match studio.place_id {
             0 if built => return Err(BUILT.into()),
             0 => studio_mcp::Place::File(studio.name.clone()),
+            _ if studio.universe_id == 0 => {
+                return Err(format!(
+                    "Studio names no experience for {label}, so Hangar can't tell Roblox's Studio MCP which Studio \
+                     to save. Save in Studio."
+                ));
+            }
             place => studio_mcp::Place::Published { place, universe: studio.universe_id },
         };
-        // The bridge names a place from Roblox by its ID alone.
-        let label = if studio.name.is_empty() { id.to_string() } else { studio.name.clone() };
-        // Roblox's list holds nothing that tells apart Studios the bridges report alike, so while
-        // another is open, the one listed might be it.
-        let alike = studios.iter().filter(|s| (s.place_id, &s.name) == (studio.place_id, &studio.name)).count();
+        // Roblox's list holds nothing that tells apart Studios the bridges report alike (a place from
+        // Roblox by its IDs, a place file by its name), so while another is open, the one listed might
+        // be it. `studio_mcp::save` then needs a single match in its list too.
+        let alike = |s: &&OpenStudio| match studio.place_id {
+            0 => s.place_id == 0 && s.name.eq_ignore_ascii_case(&studio.name),
+            place => (s.place_id, s.universe_id) == (place, studio.universe_id),
+        };
+        let alike = studios.iter().filter(alike).count();
         if alike > 1 {
             return Err(format!(
-                "{alike} Studios have {label} open, so Hangar can't tell Roblox's Studio MCP which one to save. \
-                 Close the others, or save in Studio."
+                "{alike} Studios connected to Hangar have {label} open, so Hangar can't tell Roblox's Studio MCP \
+                 which one to save. Close all but this one, or save in Studio."
             ));
         }
         if self.playtest(id)?.is_some() {
@@ -2300,6 +2452,7 @@ impl Target {
             port: None,
             server: None,
             sourcemap: None,
+            unmapped: None,
             crashes: Vec::new(),
             backups: Vec::new(),
             pulling: false,
@@ -2604,6 +2757,20 @@ mod tests {
         let said = engine.remove_lane("Lobby", "fix-door").unwrap().expect("where the journal is");
         assert!(said.contains(&journal.display().to_string()), "{said}");
         assert!(journal.join("20261130-142502-123").is_dir(), "the only copy of the deleted file stays");
+        // Gone with its lane, the journal goes once untouched for KEPT_DAYS, or the oldest first past
+        // the budget; never while a lane holds it.
+        let parents = [data.join("journal"), data.join("backups")];
+        let other = data.join("backups").join("Lobby-other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("1.rbxm"), [0; 10]).unwrap();
+        let month = SystemTime::now() + Duration::from_secs((KEPT_DAYS + 1) * 24 * 60 * 60);
+        sweep(&parents, &HashSet::from([journal.clone(), other.clone()]), month, 0);
+        sweep(&parents, &HashSet::new(), SystemTime::now(), u64::MAX);
+        assert!(journal.is_dir() && other.is_dir(), "held, or recent and within the budget");
+        sweep(&parents, &HashSet::from([other.clone()]), SystemTime::now(), 10);
+        assert!(!journal.exists() && other.is_dir(), "past the budget");
+        sweep(&parents, &HashSet::new(), month, u64::MAX);
+        assert!(!other.exists(), "untouched for KEPT_DAYS");
     }
 
     #[test]

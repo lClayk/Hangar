@@ -165,7 +165,7 @@ impl Middleware {
 /// the built-in ones match the file name.
 struct Rule {
     glob: GlobMatcher,
-    exclude: Option<GlobMatcher>,
+    exclude: Vec<GlobMatcher>,
     middleware: Middleware,
     /// Stripped from the file name to get the instance name; without it the last extension is.
     suffix: Option<String>,
@@ -247,7 +247,7 @@ impl Ctx {
             .iter()
             .map(|(pattern, middleware, suffix)| Rule {
                 glob: Glob::new(pattern).expect("built-in globs are valid").compile_matcher(),
-                exclude: None,
+                exclude: Vec::new(),
                 middleware: *middleware,
                 suffix: Some(suffix.to_string()),
                 base: None,
@@ -257,16 +257,27 @@ impl Ctx {
         Ctx { rules: Arc::new(rules), ignores: Arc::new(Vec::new()), legacy: true }
     }
 
-    /// The context inside `project`, whose folder is `dir`.
-    fn enter(&self, project: &Project, dir: &Path) -> Result<Ctx, String> {
+    /// The context inside `project`, whose folder is `dir`, and why each sync rule it skips is
+    /// skipped (one Hangar has no middleware for); the others still apply.
+    fn enter(&self, project: &Project, dir: &Path) -> Result<(Ctx, Vec<String>), String> {
         let glob = |pattern: &str| Glob::new(pattern).map(|g| g.compile_matcher()).map_err(|e| e.to_string());
-        let mut rules = Vec::new();
+        let (mut rules, mut skipped) = (Vec::new(), Vec::new());
         for rule in &project.sync_rules {
+            let middleware = rule.use_.clone().and_then(|name| {
+                let unknown = || format!("the sync rule for {} uses unknown {name}", rule.pattern);
+                Middleware::parse(&name).ok_or_else(unknown)
+            });
+            let middleware = match middleware {
+                Ok(middleware) => middleware,
+                Err(why) => {
+                    skipped.push(format!("{why}, so it is skipped"));
+                    continue;
+                }
+            };
             rules.push(Rule {
                 glob: glob(&rule.pattern)?,
-                exclude: rule.exclude.as_deref().map(glob).transpose()?,
-                middleware: Middleware::parse(&rule.use_)
-                    .ok_or_else(|| format!("unknown sync rule \"use\": {}", rule.use_))?,
+                exclude: rule.exclude.iter().map(|pattern| glob(pattern)).collect::<Result<_, _>>()?,
+                middleware,
                 suffix: rule.suffix.clone(),
                 base: Some(dir.to_path_buf()),
             });
@@ -322,7 +333,7 @@ impl Ctx {
                 Some(base) => path.strip_prefix(base).unwrap_or(path),
                 None => file_name,
             };
-            rule.glob.is_match(subject) && !rule.exclude.as_ref().is_some_and(|e| e.is_match(subject))
+            rule.glob.is_match(subject) && !rule.exclude.iter().any(|e| e.is_match(subject))
         })
     }
 }
@@ -376,7 +387,10 @@ impl<'a> Builder<'a> {
         let Parsed::Project(project) = &*parsed else { return None };
         let dir = file.parent()?.to_path_buf();
         let ctx = match ctx.enter(project, &dir) {
-            Ok(ctx) => ctx,
+            Ok((ctx, skipped)) => {
+                skipped.into_iter().for_each(|why| self.error(file, why));
+                ctx
+            }
             Err(e) => {
                 self.error(file, e);
                 ctx.clone()
