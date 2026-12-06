@@ -331,9 +331,20 @@ pub struct Unsaved {
     /// Its place file was built over the published place (a published lane), whose own instances
     /// were there when it opened, so they cannot be saved as models.
     pub published: bool,
-    /// In a published lane, the first edit Studio saw to the place's own instances or services, as
-    /// "<instance> (<property>)": closing would lose it.
-    pub changed: Option<String>,
+    /// In a published lane, what Studio knows of edits to the place's own instances or services,
+    /// which closing would lose; None when it saw none, and always elsewhere.
+    pub edited: Option<Edited>,
+}
+
+/// Edits a published lane's Studio made to the place's own instances or services (see
+/// `Unsaved::edited`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Edited {
+    /// The first edit Studio saw, as "<instance> (<property>)".
+    First(String),
+    /// Its bridge has not watched since the Studio opened (an older bridge, or one updated with the
+    /// lane open), so an edit may have gone unseen.
+    Untracked,
 }
 
 /// The children that live only in a Studio under one parent, as one binary model.
@@ -2368,10 +2379,15 @@ impl Server {
         let cleared = reply.get("cleared") == Some(&Value::Bool(true));
         // Untrusted: a name in a sentence, kept short.
         const MAX_CHANGED: usize = 300;
-        let changed = reply.get("changed").and_then(Value::as_str);
-        let changed = changed.map(|what| what.chars().take(MAX_CHANGED).collect());
+        let tracked = reply.get("tracked") == Some(&Value::Bool(true));
+        let edited = match reply.get("changed").and_then(Value::as_str) {
+            _ if !published => None,
+            Some(what) => Some(Edited::First(what.chars().take(MAX_CHANGED).collect())),
+            None if tracked => None,
+            None => Some(Edited::Untracked),
+        };
         let Some(mut upload) = upload else {
-            return Ok(StudioOnly::Known(Unsaved { cleared, published, changed, ..Unsaved::default() }));
+            return Ok(StudioOnly::Known(Unsaved { cleared, published, edited, ..Unsaved::default() }));
         };
         let decode = |data: &str| base64::engine::general_purpose::STANDARD.decode(data);
         let groups = upload.get_mut("groups").map(Value::take).unwrap_or_default();
@@ -2385,7 +2401,7 @@ impl Server {
         }
         let terrain = upload.get("terrain").and_then(Value::as_str).map(decode).transpose();
         let terrain = terrain.map_err(|e| format!("Studio sent a damaged Terrain: {e}"))?;
-        Ok(StudioOnly::Known(Unsaved { models, terrain, cleared, published, changed }))
+        Ok(StudioOnly::Known(Unsaved { models, terrain, cleared, published, edited }))
     }
 
     /// Select in the target's Studio the instances `file` makes (a script, a model file or a

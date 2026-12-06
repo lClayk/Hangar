@@ -85,9 +85,11 @@ local statesDiffer: { [string]: boolean } = {}
 -- published lane), never taken for work done here. `cells`: Terrain's non-empty cells then, and
 -- `mark`, Terrain as markOf read it then, with `terrainChanged` once a change from it was seen
 -- (see Sync.checkTerrain). `changed`: in a published lane, the first edit seen to the place's own
--- instances or services, which closing cannot save (see watchOpened). Kept in `shared` too, which
--- a reloaded plugin (an updated bridge) finds again. Nil when this Studio opened no such build
--- (Rojo, Argon) or `shared` did not outlive a reload.
+-- instances or services, which closing cannot save (see watchOpened), with `tracked` once edits are
+-- watched from the start: a record an older bridge left lacks it, so an edit made before the update
+-- may have gone unseen. Kept in `shared` too, which a reloaded plugin (an updated bridge) finds
+-- again. Nil when this Studio opened no such build (Rojo, Argon) or `shared` did not outlive a
+-- reload.
 type Opened = {
 	place: DataModel,
 	baseline: { [Instance]: boolean },
@@ -96,6 +98,7 @@ type Opened = {
 	mark: string?,
 	terrainChanged: boolean?,
 	changed: string?,
+	tracked: boolean?,
 }
 local OPENED_KEY = "HangarOpened"
 local opened: Opened? = nil
@@ -215,7 +218,7 @@ local function terrainOf(): Terrain?
 end
 
 -- Terrain as far as it reads cheaply, without its voxels: its non-empty cells and the extents its
--- chunks take. Cells added or cleared change it; a repaint does not.
+-- chunks take. Cells added or cleared change it; a repaint does not (see Sync.stepped).
 local function markOf(terrain: Terrain?): string
 	if not terrain then
 		return ""
@@ -242,7 +245,7 @@ local function openedBefore(): Opened?
 		return value == nil or type(value) == kind
 	end
 	local terrainKept = either(kept.mark, "string") and either(kept.terrainChanged, "boolean")
-	if not (terrainKept and either(kept.changed, "string")) then
+	if not (terrainKept and either(kept.changed, "string") and either(kept.tracked, "boolean")) then
 		return nil
 	end
 	return kept :: Opened
@@ -259,11 +262,17 @@ function Sync.checkTerrain()
 end
 
 -- An undo step named `name` finished (or came first in the history): unless it is Hangar's sync, it
--- may have changed Terrain.
+-- may have changed Terrain. One whose name says Terrain counts as a change outright, since a repaint
+-- keeps what markOf reads: Roblox's terrain tools name their steps Terrain and the tool.
 function Sync.stepped(name: string?)
-	if not (name and SYNC_STEPS[name]) then
-		Sync.checkTerrain()
+	if name and SYNC_STEPS[name] then
+		return
 	end
+	local record = opened
+	if record and name and string.find(string.lower(name), "terrain", 1, true) then
+		record.terrainChanged = true
+	end
+	Sync.checkTerrain()
 end
 
 -- Record the HangarIds of a place file Hangar built, and set its pivots; with any found, note what
@@ -286,14 +295,20 @@ function Sync.collect(published: boolean, containers: { string })
 	opened = openedBefore()
 	if not opened and next(ids) ~= nil then
 		local found: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
-		for _, service in game:GetChildren() do
-			pcall(function()
-				for _, instance in service:GetDescendants() do
-					if not idOf[instance] then
-						found[instance] = true
+		-- Only the services `containers` names, the ones Sync.studioOnly saves from: elsewhere
+		-- (PluginGuiService with Hangar's own widget, CoreGui) plugins and Studio change what they
+		-- like, and nothing there is the place's.
+		for _, name in containers do
+			local service = game:FindService(name)
+			if service then
+				pcall(function()
+					for _, instance in service:GetDescendants() do
+						if not idOf[instance] then
+							found[instance] = true
+						end
 					end
-				end
-			end)
+				end)
+			end
 		end
 		local terrain = terrainOf()
 		local record: Opened = {
@@ -303,6 +318,7 @@ function Sync.collect(published: boolean, containers: { string })
 			published = published,
 			mark = markOf(terrain),
 			terrainChanged = false,
+			tracked = true,
 		}
 		opened = record
 		local store: any = shared
@@ -489,12 +505,18 @@ end
 local openedConnections: { RBXScriptConnection } = {}
 
 -- In a published lane, note in `record.changed` the first edit to what the place opened with, which
--- closing cannot save: a baseline instance renamed, moved, removed, or a property or attribute set,
--- or a property of a service `containers` names. Hangar's own changes, a Camera (Studio's view),
--- computed and world-space properties (moved with their part) and markers are not edits. Event
--- driven: a Changed and an AttributeChanged per instance, all dropped at the first edit.
+-- closing cannot save: a baseline instance renamed, moved, removed, tagged, or a property or
+-- attribute set, or a property of a service `containers` names. The baseline holds only those
+-- services' instances (see Sync.collect). Not edits, so not watched:
+-- - Hangar's own changes (`applying`) and its markers;
+-- - a Camera and what is in it: Studio moves its view;
+-- - what is not Archivable (Hangar's sync lock): never saved, so closing loses none of it;
+-- - computed and world-space properties, which move with their part, but for a Model's WorldPivot,
+--   which the pivot tools set on its own.
+-- Event driven: a Changed and an AttributeChanged per instance and two signals per tag, all dropped
+-- at the first edit. A record without `tracked` is not watched: Sync.studioOnly reports it as such.
 watchOpened = function(record: Opened, containers: { string })
-	if not record.published or record.changed ~= nil or #openedConnections > 0 then
+	if not record.published or not record.tracked or record.changed ~= nil or #openedConnections > 0 then
 		return
 	end
 	local function note(instance: Instance, what: string)
@@ -511,7 +533,7 @@ watchOpened = function(record: Opened, containers: { string })
 		table.insert(openedConnections, signal:Connect(handler))
 	end
 	local function watch(instance: Instance)
-		if instance:IsA("Camera") then
+		if instance:IsA("Camera") or instance:FindFirstAncestorOfClass("Camera") then
 			return
 		end
 		if instance:IsA("ValueBase") then
@@ -527,7 +549,8 @@ watchOpened = function(record: Opened, containers: { string })
 		else
 			local tracked = propertiesOf(instance.ClassName).tracked
 			on(instance.Changed, function(property: string)
-				local edit = property == "Parent" or (tracked[property] and string.sub(property, 1, 5) ~= "World")
+				local world = string.sub(property, 1, 5) == "World" and property ~= "WorldPivot"
+				local edit = property == "Parent" or (tracked[property] and not world)
 				if edit and property ~= "CurrentCamera" then
 					note(instance, property)
 				end
@@ -540,7 +563,9 @@ watchOpened = function(record: Opened, containers: { string })
 		end)
 	end
 	for instance in record.baseline do
-		pcall(watch, instance)
+		if instance.Archivable then
+			pcall(watch, instance)
+		end
 	end
 	for _, name in containers do
 		local service = game:FindService(name)
@@ -548,6 +573,28 @@ watchOpened = function(record: Opened, containers: { string })
 			pcall(watch, service)
 		end
 	end
+	-- Tags fire neither Changed nor AttributeChanged: CollectionService's signals per tag, as the
+	-- sync's own watchTag. A tag new to the place fires TagAdded once its first instance has it.
+	local function tagged(tag: string, what: string)
+		return function(instance: Instance)
+			if record.baseline[instance] then
+				note(instance, `tag {tag} {what}`)
+			end
+		end
+	end
+	local function watchTag(tag: string)
+		on(CollectionService:GetInstanceAddedSignal(tag), tagged(tag, "added"))
+		on(CollectionService:GetInstanceRemovedSignal(tag), tagged(tag, "removed"))
+	end
+	for _, tag in CollectionService:GetAllTags() do
+		watchTag(tag)
+	end
+	on(CollectionService.TagAdded, function(tag: string)
+		watchTag(tag)
+		for _, instance in CollectionService:GetTagged(tag) do
+			tagged(tag, "added")(instance)
+		end
+	end)
 end
 
 local function moved(instance: Instance)
@@ -2244,15 +2291,16 @@ end
 
 export type StudioOnly = { parent: Instance, children: { Instance } }
 -- `terrain`: Terrain, when it changed since the place opened (see Sync.checkTerrain; a repaint that
--- adds or clears no cell goes unseen) and has cells. No file holds voxels, so this is the only copy,
+-- adds or clears no cell is seen only through a Terrain undo step, see Sync.stepped) and has cells. No file holds voxels, so this is the only copy,
 -- even where a file sets Terrain's properties. `cleared`: it changed to no cells at all.
--- `published` and `changed`: see opened.
+-- `published`, `changed` and `tracked`: see opened.
 export type Unsaved = {
 	groups: { StudioOnly },
 	terrain: Terrain?,
 	cleared: boolean,
 	published: boolean,
 	changed: string?,
+	tracked: boolean,
 }
 
 -- What lives only in this Studio, which no file holds (bridge 21): under the services `containers`
@@ -2297,6 +2345,7 @@ function Sync.studioOnly(containers: { string }): Unsaved?
 		cleared = cells == 0 and record.cells > 0,
 		published = record.published,
 		changed = record.changed,
+		tracked = record.tracked == true,
 	}
 end
 

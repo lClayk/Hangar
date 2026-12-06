@@ -109,6 +109,12 @@ pub fn keep_in_journal(root: &Path, name: &str, bytes: &[u8], changes: &[String]
     Ok(path)
 }
 
+/// Whether the journal at `root` keeps a file writeback deleted, which may be the only copy of it.
+pub fn journal_holds_deletion(root: &Path) -> bool {
+    let mut entries = std::fs::read_dir(root).into_iter().flatten().flatten();
+    entries.any(|entry| holds_a_deletion(&entry.path()))
+}
+
 /// Whether a journal entry keeps a file writeback deleted (a "deleted" line in its `changes.txt`).
 fn holds_a_deletion(entry: &Path) -> bool {
     let changes = std::fs::read_to_string(entry.join("changes.txt")).unwrap_or_default();
