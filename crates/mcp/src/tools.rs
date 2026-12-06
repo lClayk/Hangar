@@ -124,7 +124,8 @@ fn all() -> Vec<(Offered, Value)> {
                     close closes a lane's Studio, ending its playtest first and saving to .hangar/unsaved the \
                     instances there that no file holds and a changed Terrain; services' properties no file holds \
                     are not saved. When saving fails, or a published lane's own instances or services were \
-                    edited, it stays open, unless discard. The place's own stays open. Playtests \
+                    edited, it stays open, unless discard. The reply names the lane's journal when it keeps a file \
+                    two-way sync deleted. The place's own stays open. Playtests \
                     leave the user's cursor alone while its Studio is hidden; keep_cursor true does so in a shown \
                     one too, so mouse lock never grabs the user's mouse. \
                     save saves the place in your Studio as File > Save does, through Roblox's Studio MCP, and never \

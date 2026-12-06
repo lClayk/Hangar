@@ -23,9 +23,9 @@ use hangar_core::{
     SyncState, SyncStatus,
 };
 use hangar_server::{
-    BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Event, Host, Keep, LogLine, MAX_PLACE_NAME, OutputBatch, OutputPage,
-    Playtest, Poll, Removed, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server, Sourcemap, StudioOnly,
-    SyncTool, TargetId, file_stem, project_file, short_hash,
+    BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Edited, Event, Host, Keep, LogLine, MAX_PLACE_NAME, OutputBatch,
+    OutputPage, Playtest, Poll, Removed, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server, Sourcemap,
+    StudioOnly, SyncTool, TargetId, file_stem, project_file, short_hash,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -420,6 +420,15 @@ fn journal_folder(data_dir: &Path, id: &TargetId, folder: &Path) -> PathBuf {
     let key = folder.to_string_lossy().to_lowercase().replace('/', "\\");
     let name = format!("{}-{}", file_stem(&id.to_string()), short_hash(key.trim_end_matches('\\')));
     data_dir.join("journal").join(name)
+}
+
+/// Where the lane journal at `journal` keeps files two-way sync deleted, in a sentence for when the
+/// lane closes; None when it keeps none. It outlives the lane (see `Engine::forget`).
+fn journal_kept(journal: &Path) -> Option<String> {
+    if !hangar_sync::journal_holds_deletion(journal) {
+        return None;
+    }
+    Some(format!("Copies of the files two-way sync deleted or overwrote stay in its journal: {}.", journal.display()))
 }
 
 /// How long after Hangar starts the lane Studios it opened before restarting wait for their sessions
@@ -893,7 +902,8 @@ impl Engine {
     }
 
     /// Stop the lane's sync, close the Studio Hangar opened for it, and forget it. Its folder stays.
-    /// Answers what closing its Studio did with what lived only there (see `close_studio`).
+    /// Answers what closing its Studio did with what lived only there (see `close_studio`), and where
+    /// its journal keeps a file two-way sync deleted (see `forget`).
     pub fn remove_lane(&self, place: &str, lane: &str) -> Result<Option<String>, String> {
         self.forget(&TargetId::lane(place, lane))
     }
@@ -901,7 +911,8 @@ impl Engine {
     /// Stop the target's sync and drop it with its place file, always. A Studio Hangar opened for it
     /// closes (see `close_studio`). Fails only when Hangar's Studio could not be closed: it is then
     /// kept in studios.json, so the next start or quit can still close it, and shown (see
-    /// `show_kept`). A target the engine does not have is already forgotten.
+    /// `show_kept`). A target the engine does not have is already forgotten. A lane's journal stays,
+    /// which the answer names when it keeps a deleted file (see `journal_kept`).
     fn forget(&self, id: &TargetId) -> Result<Option<String>, String> {
         let opened = self.lock().targets.get(id).is_some_and(|t| t.opened.is_some());
         let closed = if opened { self.close_studio(id, false) } else { Ok(None) };
@@ -918,13 +929,21 @@ impl Engine {
             let _ = std::fs::remove_file(format!("{}.lock", path.display()));
             let _ = std::fs::remove_file(path);
         }
-        // A lane ends with its session, its journal with it; a place may be added again.
-        if id.lane.is_some() {
-            let _ = std::fs::remove_dir_all(backups_folder(&self.data_dir, id));
-            let _ = std::fs::remove_dir_all(journal_folder(&self.data_dir, id, &target.folder));
-        }
         self.server.remove_target(id);
-        closed
+        // A lane ends with its session, but its journal and Rojo's backups stay, each within its own
+        // limits: they may hold the only copy of a file or instance. The same lane takes them up again.
+        let kept = id.lane.as_ref().and_then(|_| journal_kept(&journal_folder(&self.data_dir, id, &target.folder)));
+        closed.map(|said| match (said, kept) {
+            (Some(said), Some(kept)) => Some(format!("{said} {kept}")),
+            (said, kept) => said.or(kept),
+        })
+    }
+
+    /// Where the lane `id`'s journal keeps files two-way sync deleted, in a sentence (see
+    /// `journal_kept`), for its close reply.
+    pub fn kept_journal(&self, id: &TargetId) -> Option<String> {
+        let folder = self.lock().targets.get(id)?.folder.clone();
+        journal_kept(&journal_folder(&self.data_dir, id, &folder))
     }
 
     /// Switch the target to another sync mode, restarting its sync if it ran.
@@ -1821,16 +1840,18 @@ impl Engine {
         match self.server.studio_only(bridge)? {
             StudioOnly::Unknown => Err(NO_RECORD.into()),
             StudioOnly::Known(found) => {
-                let changed = found.changed.as_deref().filter(|_| found.published);
-                if let Some(changed) = changed.filter(|_| !discard) {
+                if let Some(changed) = found.edited.as_ref().filter(|_| !discard) {
                     return Err(edited(changed));
                 }
                 let saved = unsaved::save(folder, &found, SystemTime::now())?;
-                let Some(changed) = changed else { return Ok(saved) };
-                let lost = format!(
-                    "Its edits to the published place's own instances or services, first {changed}, are lost, as \
-                     discard asked."
-                );
+                let lost = match &found.edited {
+                    None => return Ok(saved),
+                    Some(Edited::First(changed)) => format!(
+                        "Its edits to the published place's own instances or services, first {changed}, are lost, \
+                         as discard asked."
+                    ),
+                    Some(Edited::Untracked) => LOST_UNTRACKED.to_string(),
+                };
                 Ok(Some(match saved {
                     Some(saved) => format!("{saved} {lost}"),
                     None => lost,
@@ -2232,9 +2253,10 @@ impl Engine {
                 }
             }
             Err(error) => {
-                if let Some(bridge) = self.lock().bridges.get_mut(&bridge) {
-                    bridge.active = Instant::now(); // try again after another idle period
-                    bridge.closing = false;
+                // What keeps it open needs someone, so it is not tried again each idle period (the
+                // bridge stays `closing`), and a hidden one shows.
+                if self.lock().bridges.get(&bridge).is_some_and(|b| b.hidden) {
+                    let _ = self.set_hidden(id, false);
                 }
                 self.notice(format!("{}: its Studio is idle but was not closed: {error}", label(id)));
             }
@@ -2300,15 +2322,26 @@ const UNHEARD: &str = "Its Hangar bridge has not answered yet (Studio may still 
 const NO_RECORD: &str = "Its Hangar bridge has no record of what the Studio opened with, so it cannot tell what \
                          lives only there.";
 
-/// Why a published lane's Studio stays open: it `changed` the published place's own instances or
-/// services ("<instance> (<property>)"), which no model holds. Its place file is Hangar's copy,
-/// which the next lane open builds again, so saving it there keeps nothing.
-fn edited(changed: &str) -> String {
+/// What closing a published lane's Studio with discard says of edits its bridge cannot tell.
+const LOST_UNTRACKED: &str = "Any edits to the published place's own instances or services are lost, as discard asked.";
+
+/// Why a published lane's Studio stays open: it changed the published place's own instances or
+/// services, which no model holds, or its bridge cannot tell (see `Edited`). Its place file is
+/// Hangar's copy, which the next lane open builds again, so saving it there keeps nothing. Never
+/// advises publishing: that Studio holds a working copy's unreviewed state.
+fn edited(changed: &Edited) -> String {
+    const UNTRACKED: &str = "its Hangar bridge was updated after the Studio opened, so Hangar cannot tell whether \
+                             that place's own instances or services were changed, which closing cannot save";
+    let what = match changed {
+        Edited::First(changed) => format!(
+            "its Studio changed that place's own instances or services, which closing cannot save (first {changed})"
+        ),
+        Edited::Untracked => UNTRACKED.to_string(),
+    };
     format!(
-        "It started from the published place, and its Studio changed that place's own instances or services, which \
-         closing cannot save (first {changed}). To keep them, publish the place from that Studio or save a copy with \
-         File > Save to File As; Ctrl+S saves Hangar's copy, which the next lane open replaces. lane close with \
-         discard true lets them go"
+        "It started from the published place, and {what}. To keep such edits, save the changed instances with \
+         instance save, or a copy of the place with File > Save to File As; Ctrl+S saves Hangar's copy, which the \
+         next lane open replaces"
     )
 }
 
@@ -2541,6 +2574,26 @@ mod tests {
         assert_eq!(save(&SyncMode::Hangar, Silent::Unheard), Err(UNHEARD.to_string()), "it stays open");
         let rojo = save(&SyncMode::Rojo, Silent::Unheard).unwrap().unwrap();
         assert!(rojo.contains("synced with Rojo"), "a Rojo lane cannot tell, so it closes as before: {rojo}");
+    }
+
+    #[test]
+    fn a_lanes_journal_outlives_it_and_its_close_names_a_deleted_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("default.project.json"), "{}").unwrap();
+        let data = dir.path().join("data");
+        let engine = Engine::new(data.clone(), |_| {});
+        let id = engine.add_lane("Lobby", "fix-door", dir.path(), None, SyncMode::None).unwrap();
+        let journal = journal_folder(&data, &id, dir.path());
+        let entry = |name: &str, line: &str| {
+            std::fs::create_dir_all(journal.join(name)).unwrap();
+            std::fs::write(journal.join(name).join("changes.txt"), line).unwrap();
+        };
+        entry("20261130-142501-123", "wrote src/Door.luau\n");
+        assert_eq!(engine.kept_journal(&id), None, "only an overwritten file, which the working copy still has");
+        entry("20261130-142502-123", "deleted src/Main.server.luau\n");
+        let said = engine.remove_lane("Lobby", "fix-door").unwrap().expect("where the journal is");
+        assert!(said.contains(&journal.display().to_string()), "{said}");
+        assert!(journal.join("20261130-142502-123").is_dir(), "the only copy of the deleted file stays");
     }
 
     #[test]

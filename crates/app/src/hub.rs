@@ -3752,7 +3752,10 @@ impl Hub {
         let closes = last && lane.target.lane.is_some() && self.engine.opened_by_hangar(&lane.target);
         let saved = match closes {
             true => match self.engine.close_studio(&lane.target, discard) {
-                Ok(saved) => saved,
+                Ok(saved) => match (saved, self.engine.kept_journal(&lane.target)) {
+                    (Some(saved), Some(kept)) => Some(format!("{saved} {kept}")),
+                    (saved, kept) => saved.or(kept),
+                },
                 Err(error) => {
                     if let Some(s) = self.lock().sessions.get_mut(&session) {
                         s.set_lane(owner, Some(lane));

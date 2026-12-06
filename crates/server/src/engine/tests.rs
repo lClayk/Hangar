@@ -708,13 +708,13 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
     let unsaved = command();
     server.upload(1, json!({ "groups": [{ "parent": "Workspace", "count": 2, "data": "AAEC" }], "terrain": "AwQ=" }));
     let changed = "Workspace.Map.Door (CFrame)";
-    let known = json!({ "known": true, "groups": 1, "published": true, "changed": changed });
+    let known = json!({ "known": true, "groups": 1, "published": true, "changed": changed, "tracked": true });
     server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
     let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
     let models: Vec<_> = found.models.iter().map(|m| (m.parent.as_str(), m.count, m.model.as_slice())).collect();
     assert_eq!(models, [("Workspace", 2, &[0, 1, 2][..])]);
     assert_eq!((found.terrain, found.cleared, found.published), (Some(vec![3, 4]), false, true));
-    assert_eq!(found.changed.as_deref(), Some(changed), "an edit to the published place's own instances");
+    assert_eq!(found.edited, Some(Edited::First(changed.into())), "an edit to the published place's own instances");
 
     // A cleared Terrain uploads nothing, and a name past its limit is cut.
     let asking = ask();
@@ -724,7 +724,18 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
     server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
     let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
     assert!(found.cleared && found.terrain.is_none());
-    assert!(found.changed.is_some_and(|changed| changed.len() < long.len()));
+    assert!(matches!(found.edited, Some(Edited::First(changed)) if changed.len() < long.len()));
+
+    // A published lane's edits are known only where its bridge watched them from the start: not
+    // through an older bridge's record.
+    for (tracked, edited) in [(true, None), (false, Some(Edited::Untracked))] {
+        let asking = ask();
+        let unsaved = command();
+        let known = json!({ "known": true, "groups": 0, "published": true, "tracked": tracked });
+        server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+        let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+        assert_eq!(found.edited, edited, "tracked: {tracked}");
+    }
 }
 
 /// A poll from a bridge 6 in `context`.
