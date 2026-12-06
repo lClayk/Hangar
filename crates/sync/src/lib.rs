@@ -119,8 +119,9 @@ pub struct Updated {
     /// and source changed: attributes and tags included.
     pub model: Option<Vec<u8>>,
     /// For an instance the files share with the place (`$ignoreUnknownInstances`, see
-    /// `Node::shared`), the properties the bridge takes from `model`, whose files' value changed.
-    /// It keeps the instance and the rest of it (bridge 21).
+    /// `Node::shared`), the properties the bridge takes from `model`, whose files' value changed
+    /// (none when only its saved pivot did, which travels on the model). It keeps the instance and
+    /// the rest of it, and fails the patch when Studio does not take one (bridge 21).
     pub keys: Option<Vec<String>>,
     /// A service's or Terrain's changed properties as `{"Name": json}`, in place of `model`: Studio
     /// cannot load a service from a model. Values are written the way a project file holds them.
@@ -128,8 +129,8 @@ pub struct Updated {
     /// A shared instance's attributes and tags, the whole set, when the files set and changed them:
     /// rbxm of a Folder holding them, which the bridge copies onto the instance (bridge 12).
     pub attributes: Option<Vec<u8>>,
-    /// Terrain's `MaterialColors`, every material's color as `{"Grass": [r, g, b], ...}`, when it
-    /// changed. Studio has no property for them (only `Terrain:SetMaterialColor`), so they travel
+    /// Terrain's `MaterialColors`, every material's color as `{"Grass": [r, g, b], ...}`, when the
+    /// files set it and it changed. Studio has no property for them (only `Terrain:SetMaterialColor`), so they travel
     /// apart from `model`.
     pub material_colors: Option<Value>,
     /// The model must replace the instance rather than be copied onto it: a saved property Luau
