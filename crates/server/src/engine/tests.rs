@@ -226,11 +226,13 @@ fn patches_queue_for_every_studio_until_each_applies_them() {
 
     server.report_bridge(1, synced(Some(1)), None);
     assert_eq!(next(&server, 1), None);
-    // The barrier waits for the poll that says how the hydrate went: it may have to choose a side.
-    assert_eq!(server.synced(&lane), Ok(false));
+    // A call in that Studio waits for the poll that says how the hydrate went: it may have to choose
+    // a side. The first Studio's calls do not wait on it.
+    assert_eq!(server.synced(&lane), Ok(true));
+    assert_eq!(aimed(Some(2), || server.synced(&lane)), Ok(false));
     let hydrated = Poll { hydrated: Some(Hydrated { matched: 2, missing: 0, extra: 0 }), ..synced(None) };
     server.report_bridge(2, hydrated, None);
-    assert_eq!(server.synced(&lane), Ok(true));
+    assert_eq!(aimed(Some(2), || server.synced(&lane)), Ok(true));
     assert_eq!(server.status(&lane).unwrap().sync.state, SyncState::Connected);
 
     // A patch the Studio failed to apply is reported, and the Studio matches the tree again.
