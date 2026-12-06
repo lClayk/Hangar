@@ -324,11 +324,16 @@ pub enum StudioOnly {
 pub struct Unsaved {
     /// Each parent's Studio-only children; empty when none live only there.
     pub models: Vec<UnsavedModel>,
-    /// Its Terrain as one TerrainRegion model, when no file holds Terrain and it changed in Studio.
+    /// Its Terrain as one TerrainRegion model, when its voxels changed in Studio (no file holds them).
     pub terrain: Option<Vec<u8>>,
+    /// Its Terrain changed to no cells at all, which no TerrainRegion holds.
+    pub cleared: bool,
     /// Its place file was built over the published place (a published lane), whose own instances
-    /// were there when it opened, so edits to them are not seen.
+    /// were there when it opened, so they cannot be saved as models.
     pub published: bool,
+    /// In a published lane, the first edit Studio saw to the place's own instances or services, as
+    /// "<instance> (<property>)": closing would lose it.
+    pub changed: Option<String>,
 }
 
 /// The children that live only in a Studio under one parent, as one binary model.
@@ -2360,8 +2365,13 @@ impl Server {
             return Ok(StudioOnly::Unknown);
         }
         let published = reply.get("published") == Some(&Value::Bool(true));
+        let cleared = reply.get("cleared") == Some(&Value::Bool(true));
+        // Untrusted: a name in a sentence, kept short.
+        const MAX_CHANGED: usize = 300;
+        let changed = reply.get("changed").and_then(Value::as_str);
+        let changed = changed.map(|what| what.chars().take(MAX_CHANGED).collect());
         let Some(mut upload) = upload else {
-            return Ok(StudioOnly::Known(Unsaved { published, ..Unsaved::default() }));
+            return Ok(StudioOnly::Known(Unsaved { cleared, published, changed, ..Unsaved::default() }));
         };
         let decode = |data: &str| base64::engine::general_purpose::STANDARD.decode(data);
         let groups = upload.get_mut("groups").map(Value::take).unwrap_or_default();
@@ -2375,7 +2385,7 @@ impl Server {
         }
         let terrain = upload.get("terrain").and_then(Value::as_str).map(decode).transpose();
         let terrain = terrain.map_err(|e| format!("Studio sent a damaged Terrain: {e}"))?;
-        Ok(StudioOnly::Known(Unsaved { models, terrain, published }))
+        Ok(StudioOnly::Known(Unsaved { models, terrain, cleared, published, changed }))
     }
 
     /// Select in the target's Studio the instances `file` makes (a script, a model file or a

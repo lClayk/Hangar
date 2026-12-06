@@ -388,6 +388,7 @@ local function checkStep()
 	if step ~= lastStep then
 		lastStep = step
 		noteStep(step)
+		Sync.stepped(step)
 	end
 end
 
@@ -714,6 +715,8 @@ local function luau(args)
 	end
 	setfenv(chunk, env :: any)
 	local results = table.pack(pcall(chunk))
+	-- Its Luau may have changed Terrain, which records no undo step of its own.
+	Sync.checkTerrain()
 	if not results[1] then
 		local printed = if #output > 0 then "\nOutput:\n" .. table.concat(output, "\n") else ""
 		error(codeLines(tostring(results[2])) .. printed, 0)
@@ -965,8 +968,10 @@ local MAX_UNSAVED_BYTES = 22 * 1024 * 1024
 -- Bridge 21, before Hangar closes a lane's Studio: post what lives only here, which no file holds
 -- (Sync.studioOnly), to /upload as `groups`, each parent's Studio-only children as one base64
 -- binary model with the parent's path, and `terrain`, a changed Terrain as one TerrainRegion of all
--- of it. Edits on their way to the files go first, so nothing two-way sync takes is saved twice.
--- `known` false: this Studio cannot tell, and nothing is posted. `published`: see Sync.collect.
+-- of it, named SavedTerrain, with the cell it was copied from as its Corner attribute for PasteRegion
+-- (see unsaved.rs). Edits on their way to the files go first, so nothing two-way sync takes is saved
+-- twice. `known` false: this Studio cannot tell, and nothing is posted. `published`, `changed` and
+-- `cleared`: see Sync.studioOnly.
 local function unsaved(_args)
 	Sync.flushNow()
 	local found = Sync.studioOnly(EXPORTED)
@@ -999,8 +1004,10 @@ local function unsaved(_args)
 	local terrain: string? = nil
 	local land = found.terrain
 	if land then
-		local region = land:CopyRegion(land.MaxExtents)
-		region.Name = "Terrain"
+		local extents = land.MaxExtents
+		local region = land:CopyRegion(extents)
+		region.Name = "SavedTerrain"
+		region:SetAttribute("Corner", Vector3.new(extents.Min.X, extents.Min.Y, extents.Min.Z))
 		terrain = encode({ region }, "Terrain")
 		region:Destroy()
 	end
@@ -1010,7 +1017,13 @@ local function unsaved(_args)
 			error(`Hangar did not take the models: {problem}`, 0)
 		end
 	end
-	return { known = true, groups = #groups, published = found.published }
+	return {
+		known = true,
+		groups = #groups,
+		published = found.published,
+		changed = found.changed,
+		cleared = found.cleared,
+	}
 end
 
 -- Select the synced instances `args.ids` names, as far as this Studio has them.
@@ -2424,7 +2437,7 @@ local connections: { RBXScriptConnection } = {}
 -- Start an active bridge in Edit mode: take the place's sync ids, then poll and forward Output.
 local function startEdit()
 	keepPlaceName()
-	Sync.collect(overPublished)
+	Sync.collect(overPublished, EXPORTED)
 	local history = game:GetService("ChangeHistoryService")
 	table.insert(connections, forwardOutput("edit"))
 	table.insert(connections, Selection.SelectionChanged:Connect(markActive))
@@ -2520,6 +2533,8 @@ local function restore()
 end
 history.OnUndo:Connect(restore)
 history.OnRedo:Connect(restore)
+-- A lane's Terrain is checked after each undo step that may have changed it (see Sync.checkTerrain).
+history.OnRecordingFinished:Connect(Sync.stepped)
 history.OnRecordingFinished:Connect(function(_, _, _, operation)
 	if operation == Enum.FinishRecordingOperation.Cancel then
 		restore()

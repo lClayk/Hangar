@@ -769,19 +769,28 @@ gate below treats it as 20. The same goes for the build recorded in `bridge.json
   two-way sync, then posts `{ "groups": [{ "parent", "count", "data": "<base64 rbxm>" }], "terrain" }`
   to `/upload`: under Workspace and the other exported services, each Archivable instance that is
   neither synced (in the id map) nor in the baseline, grouped under the nearest parent that is, and
-  `terrain`, all of Terrain as one TerrainRegion, when no file holds Terrain and its non-empty cells
-  (`CountCells`) differ from the count at open; 22 MB at most. The baseline is what was outside the
-  map when the Studio opened Hangar's build: a Camera, Terrain, chat settings and, in a lane built
-  over the published place, that place's own instances. Edits to baseline instances are not seen.
-  `Sync.collect` takes it once per place and keeps it in Luau's `shared` table, which a reloaded
-  bridge finds again. A place file built over the published place carries `HangarBase =
-  "published"` on ServerStorage beside the token, which the bridge removes. It answers `{ "known",
-  "groups", "published" }`; `known` is false without a baseline (Rojo, Argon, or a reload that
-  `shared` did not outlive). The app writes each group to `.hangar/unsaved/<time>/<parent>.rbxm` and
-  Terrain to `Terrain.rbxm` there, in the lane's folder (`crates/places/src/unsaved.rs`), and for a
-  published lane says that edits to the place's own instances were not saved. When the bridge is
-  older, does not answer, answers `known` false, or the write fails, the Studio stays open, unless
-  the agent's `lane close` passed `discard`; a lane in another sync mode says it cannot tell.
+  `terrain`, all of Terrain as one TerrainRegion named SavedTerrain with the cell it was copied from
+  as its `Corner` attribute, when Terrain changed and has cells; 22 MB at most. Terrain changed when
+  its mark (`CountCells` and `MaxExtents`) differed from the one at open after any undo step that is
+  not Hangar's sync, after `run_luau`, or at close; a repaint that adds or clears no cell is not seen.
+  Files never hold voxels, so this holds even where a file sets Terrain's properties. The baseline
+  is what was outside the map when the Studio opened Hangar's build: a Camera, Terrain, chat
+  settings and, in a lane built over the published place, that place's own instances. There the
+  bridge watches the baseline and the exported services (`Changed` and `AttributeChanged`, dropped at
+  the first edit; not a Camera, computed or world-space properties, markers or Hangar's own changes)
+  and records the first edit. `Sync.collect` takes the baseline once per place and keeps it, with
+  what it noted, in Luau's `shared` table, which a reloaded bridge finds again. A place file built
+  over the published place carries `HangarBase = "published"` on ServerStorage beside the token,
+  which the bridge removes. It answers `{ "known", "groups", "published", "changed", "cleared" }`;
+  `known` is false without a baseline (Rojo, Argon, or a reload that `shared` did not outlive),
+  `changed` names a published lane's first edit, and `cleared` says Terrain lost every cell. The app
+  writes each group to `.hangar/unsaved/<time>/<parent>.rbxm` and Terrain to `Terrain.rbxm` there,
+  in the lane's folder (`crates/places/src/unsaved.rs`). When the bridge is older, does not answer,
+  answers `known` false or `changed`, or the write fails, the Studio stays open, unless the agent's
+  `lane close` passed `discard` (which still saves the rest). No answer from a Studio that never
+  reported closes it only when Hangar opened it hidden since it last started; studios.json keeps
+  each lane's sync mode, so a Rojo or Argon lane says it cannot tell, after a restart too. A hidden
+  Studio kept open that no session holds is shown.
 
 ## Attach
 
