@@ -819,7 +819,7 @@ mod tests {
         assert!(nodes[0].get("refs").is_none());
         // Use files clears it in Studio.
         let wagon = nodes[5]["id"].as_str().unwrap().to_string();
-        let set = crate::diff::use_files_refs(&tree(&link), &[wagon.clone()], &[]);
+        let set = crate::diff::use_files_refs(&tree(&link), std::slice::from_ref(&wagon), &[]);
         assert_eq!(set, [crate::SetRef { id: wagon, property: "PrimaryPart".into(), target: None }]);
         // Only the file changed where it points: the hydrate says so, and the bridge finds Studio apart.
         let nodes = build(&named("Link", "ObjectValue", "Rojo_Target_Value", "gate"));
