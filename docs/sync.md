@@ -779,8 +779,8 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   neither synced (in the id map) nor in the baseline, grouped under the nearest parent that is, and
   `terrain`, all of Terrain as one TerrainRegion named SavedTerrain with the cell it was copied from
   as its `Corner` attribute, when Terrain may have changed and has cells; 22 MB at most, past which
-  close stays open and says so. Terrain may have changed after any `run_luau` (Luau can repaint it
-  without changing what is cheap to read), after an undo step whose name holds "terrain" (Roblox's
+  close stays open and says so. Terrain may have changed after a `run_luau` whose code names `Terrain`
+  or `Voxel` (Luau can repaint it without changing what is cheap to read), after an undo step whose name holds "terrain" (Roblox's
   terrain tools name theirs after the tool), or when its mark (`CountCells` and `MaxExtents`)
   differed from the one at open after any other undo step that is not Hangar's sync, or at close.
   Files never hold voxels, so this holds even where a file sets Terrain's properties. The baseline

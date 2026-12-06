@@ -715,8 +715,12 @@ local function luau(args)
 	end
 	setfenv(chunk, env :: any)
 	local results = table.pack(pcall(chunk))
-	-- Its Luau may have changed Terrain, which records no undo step of its own.
-	Sync.terrainTouched()
+	-- Its Luau may have changed Terrain, which records no undo step of its own: code that names
+	-- Terrain or its voxels, so a big map is not saved again after every unrelated run.
+	local code = tostring(args.code)
+	if string.find(code, "Terrain", 1, true) or string.find(code, "Voxel", 1, true) then
+		Sync.terrainTouched()
+	end
 	if not results[1] then
 		local printed = if #output > 0 then "\nOutput:\n" .. table.concat(output, "\n") else ""
 		error(codeLines(tostring(results[2])) .. printed, 0)
