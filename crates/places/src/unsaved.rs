@@ -1,7 +1,8 @@
 //! What lived only in a lane's Studio, which no file holds, kept before Hangar closes that Studio
 //! (see `Engine::close_studio`): each parent's Studio-only children as one model in
 //! `<lane folder>/.hangar/unsaved/<time>/`, named after that parent, for the user to insert there
-//! again in Studio, and a changed Terrain as one TerrainRegion in `Terrain.rbxm` there.
+//! again in Studio, and a changed Terrain as one TerrainRegion in `Terrain.rbxm` there, which
+//! `PASTE` puts back where it was.
 
 use std::path::Path;
 use std::time::SystemTime;
@@ -13,13 +14,21 @@ const MAX_NAME: usize = 120;
 /// The file a changed Terrain is saved to. No parent's model takes it: each path starts with a
 /// service.
 const TERRAIN: &str = "Terrain.rbxm";
+/// How a saved Terrain goes back: the bridge names its TerrainRegion SavedTerrain and gives it the
+/// cell it was copied from as its Corner attribute (see `unsaved` in HangarBridge.luau).
+const PASTE: &str = "insert it into Workspace, then run local r = workspace.SavedTerrain local c = \
+                     r:GetAttribute(\"Corner\") workspace.Terrain:PasteRegion(r, Vector3int16.new(c.X, c.Y, c.Z), \
+                     true) in the command bar to put it back where it was";
+/// What a Terrain cleared of every cell takes to make again.
+const CLEARED: &str = "Its Terrain was cleared, which no file holds: workspace.Terrain:Clear() clears it again.";
 
 /// Save `unsaved` in `folder`'s `.hangar/unsaved/<time>`. Answers what it saved where, in a
-/// sentence; None when there was nothing to save.
+/// sentence, and how to clear Terrain again when it was cleared; None when there was nothing to
+/// save.
 pub fn save(folder: &Path, unsaved: &Unsaved, at: SystemTime) -> Result<Option<String>, String> {
     let models = &unsaved.models;
     if models.is_empty() && unsaved.terrain.is_none() {
-        return Ok(None);
+        return Ok(unsaved.cleared.then(|| CLEARED.to_string()));
     }
     let saved = folder.join(".hangar").join("unsaved").join(hangar_sync::stamp(at));
     let failed = |e: std::io::Error| format!("Could not save what lives only in Studio to {}: {e}", saved.display());
@@ -35,10 +44,9 @@ pub fn save(folder: &Path, unsaved: &Unsaved, at: SystemTime) -> Result<Option<S
     if !ignore.exists() {
         let _ = std::fs::write(ignore, "*\n");
     }
-    let paste = "insert it, then workspace.Terrain:PasteRegion(region, region.ExtentsMin, true) puts it back";
     if models.is_empty() {
         let file = saved.join(TERRAIN);
-        return Ok(Some(format!("Saved its changed Terrain as a TerrainRegion in {}: {paste}.", file.display())));
+        return Ok(Some(format!("Saved its changed Terrain as a TerrainRegion in {}: {PASTE}.", file.display())));
     }
     let count: u64 = models.iter().map(|m| m.count).sum();
     let said = format!(
@@ -46,9 +54,10 @@ pub fn save(folder: &Path, unsaved: &Unsaved, at: SystemTime) -> Result<Option<S
          parent, named after it.",
         saved.display()
     );
-    Ok(Some(match unsaved.terrain {
-        Some(_) => format!("{said} Its changed Terrain is there too, as a TerrainRegion in {TERRAIN}: {paste}."),
-        None => said,
+    Ok(Some(match (&unsaved.terrain, unsaved.cleared) {
+        (Some(_), _) => format!("{said} Its changed Terrain is there too, as a TerrainRegion in {TERRAIN}: {PASTE}."),
+        (None, true) => format!("{said} {CLEARED}"),
+        (None, false) => said,
     }))
 }
 
@@ -101,5 +110,8 @@ mod tests {
         let file = dir.path().join(".hangar").join("unsaved").join(hangar_sync::stamp(at)).join(TERRAIN);
         assert_eq!(std::fs::read(&file).unwrap(), [1, 2, 3]);
         assert!(said.contains(&file.display().to_string()) && said.contains("PasteRegion"), "{said}");
+        // A cleared Terrain has nothing to save, only how to clear it again.
+        let cleared = Unsaved { cleared: true, ..Unsaved::default() };
+        assert_eq!(save(dir.path(), &cleared, at).unwrap().as_deref(), Some(CLEARED));
     }
 }
