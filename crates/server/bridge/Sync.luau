@@ -1770,6 +1770,17 @@ local function fromJson(current: any, json: any): any
 	return if ok then value else nil
 end
 
+-- Set the property `name` the files own to `value`, which the files' value read as when `ok`. One
+-- Studio does not take fails the patch, which is undone whole, so Studio never acks a revision it
+-- lacks.
+local function assign(live: Instance, name: string, ok: boolean, value: any)
+	if not ok or not pcall(function()
+		(live :: any)[name] = value
+	end) then
+		error(`Studio could not set {live:GetFullName()}.{name} from the files`, 0)
+	end
+end
+
 local function update(change: any)
 	if type(change) ~= "table" then
 		error("each update must be a table", 0)
@@ -1785,11 +1796,10 @@ local function update(change: any)
 		-- properties from the copy, as a service takes `properties` (bridge 21).
 		if type(change.keys) == "table" then
 			for _, name in change.keys do
-				local ok, wanted = read(copy, if type(name) == "string" then name else "")
-				if ok and typeof(wanted) ~= "Instance" and not pcall(function()
-					(live :: any)[name] = wanted
-				end) then
-					warn(`[Hangar] Could not set {live.Name}.{name} from files`)
+				local key = tostring(name)
+				local ok, wanted = read(copy, key)
+				if not ok or typeof(wanted) ~= "Instance" then
+					assign(live, key, ok, wanted)
 				end
 			end
 			copy:Destroy()
@@ -1809,13 +1819,9 @@ local function update(change: any)
 	-- load a service from a model). Each value is read against the type the property has now.
 	if type(change.properties) == "table" then
 		for name, json in change.properties do
-			local ok, current = read(live, name)
+			local ok, current = read(live, tostring(name))
 			local value = if ok then fromJson(current, json) else nil
-			if value == nil or not pcall(function()
-				(live :: any)[name] = value
-			end) then
-				warn(`[Hangar] Could not set {live.Name}.{name} from files`)
-			end
+			assign(live, tostring(name), value ~= nil, value)
 		end
 	end
 	-- A shared instance's attributes and tags, on a stand-in Folder (bridge 12).
@@ -2005,12 +2011,15 @@ function Sync.resolve(args: any): any
 					apart[entry.property] = nil
 				end
 			end
+			-- Their Rojo_Target_ attribute goes too: the files name no target, and a shared instance
+			-- whose files set no attributes keeps Studio's, the stale one included.
 			for id, properties in cleared do
 				local instance = ids[id]
 				for property in if instance then properties else {} do
 					pcall(function()
 						(instance :: any)[property] = nil
 					end)
+					pcall((instance :: Instance).SetAttribute, instance, `Rojo_Target_{property}`, nil)
 				end
 			end
 			for _, key in ipairs(if type(args.discard) == "table" then args.discard else {}) do

@@ -249,6 +249,36 @@ fn a_shared_container_takes_only_what_the_files_set() {
     let update = tree.file_update(&hud).unwrap();
     assert_eq!(update["keys"], serde_json::json!(["ResetOnSpawn"]));
     assert!(update["model"].is_string() && update["attributes"].is_string(), "{update}");
+
+    // Once the files set nothing, Use files still sends its id, so the bridge clears the
+    // references (and their Rojo_Target_ attributes) the files no longer name.
+    with("");
+    assert!(tree.refresh(std::slice::from_ref(&project)).is_none(), "nothing for Studio to take");
+    assert_eq!(tree.file_update(&hud), Some(serde_json::json!({ "id": hud })));
+}
+
+#[test]
+fn a_shared_models_pivot_travels_on_its_model_without_keys() {
+    // The bridge sets a saved pivot from the model's marker. Luau cannot write WorldPivotData, so
+    // it is never a key: the bridge fails a patch with a key Studio does not take.
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    let with = |y: u32| {
+        let text = r#"{"name": "MyGame", "tree": {"$className": "DataModel", "Workspace": {
+            "Map": {"$className": "Model", "$properties": {"WorldPivot": {"CFrame":
+                {"position": [0, {Y}, 0], "orientation": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]}}}}}}}"#;
+        write(&project, &text.replace("{Y}", &y.to_string()));
+    };
+    with(0);
+    let mut tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    with(5);
+    let patch = tree.refresh(std::slice::from_ref(&project)).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let [update] = &patch.updated[..] else { panic!("{:?}", patch.updated) };
+    assert_eq!(update.id, id(&tree, "Workspace/Map"));
+    assert_eq!(update.keys, Some(Vec::new()));
+    assert!(update.model.is_some());
 }
 
 #[test]
@@ -608,6 +638,14 @@ fn terrain_material_colors_come_from_the_project_file() {
     assert_eq!(sent["Grass"], serde_json::json!([1, 2, 3]));
     assert!(sent["Mud"].is_array(), "defaults are named too: {sent}");
     assert_eq!(patch.to_json()["updated"][0]["materialColors"], *sent);
+
+    // Once the files stop setting them, Studio keeps its colors, as any shared property.
+    let bare = r#"{"name": "Game", "tree": {"$className": "DataModel", "Workspace": {"$className": "Workspace",
+        "Terrain": {}}}}"#;
+    write(&project, bare);
+    let patch = tree.refresh(std::slice::from_ref(&project));
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    assert!(patch.is_none(), "{patch:?}");
 }
 
 #[test]

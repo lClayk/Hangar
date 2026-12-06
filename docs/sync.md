@@ -176,10 +176,14 @@ The poll answer can carry `sync`, applied before any command:
   the instance, moving its children and keeping its id.
 - An instance the files share with the place (`Node::shared`) takes updates by property, as Rojo
   serves it: the properties the files set win, the rest stay as Studio has them, and a property the
-  files stop setting stays too. A service's and Terrain's travel as `properties` (bridge 11);
-  another's as its `model` with `keys` (bridge 21), the properties whose files' value changed, the
-  only ones the bridge copies from it, never replacing the instance. Its attributes and tags travel
-  as `attributes` (bridge 12), the whole set, only while the files set either.
+  files stop setting stays too, Terrain's `MaterialColors` included. A service's and Terrain's travel
+  as `properties` (bridge 11); another's as its `model` with `keys` (bridge 21), the properties whose
+  files' value changed, the only ones the bridge copies from it, never replacing the instance (a
+  changed saved pivot sends the model with no keys). One Luau cannot write is a file error, as for a
+  service. One Studio does not take (it cannot read it from the model, or refuses it, as a MeshPart's
+  `MeshId`) fails the patch with a sync error naming it, and so does a service's property. Its
+  attributes and tags travel as `attributes` (bridge 12), the whole set, only while the files set
+  either.
 - `refs` (bridge 20): reference properties to set once the rest is applied, `target` left out for
   nil. A model carries no references out of itself, so Hangar lists those that changed (in a model
   file, or a `Rojo_Target_<Property>` attribute), those an added subtree points at outside itself,
@@ -339,7 +343,8 @@ the node the files point it at (a model file's own refs and `Rojo_Target_<Proper
 a build resolves them), "" for none (a model file's nil ref, or one left unresolved), compared once
 every id is matched. A reference whose `Rojo_Target_<Property>` attribute Studio still has from the
 files, though they no longer name one, compares as nil: the files cleared it, and Use files sets it
-to nil. The bridge compares only the properties it can read in that Studio. An instance from a model file (.rbxm, .rbxmx) holds every
+to nil and removes the attribute (an instance the files set nothing of still gets an update holding
+its id). The bridge compares only the properties it can read in that Studio. An instance from a model file (.rbxm, .rbxmx) holds every
 property: those place files save count (not aliases or migrated ones), but those Studio sets on
 its own (`Velocity`, `RotVelocity`, `CollisionGroupId`, a sound's `TimePosition`, a scrolling
 frame's `CanvasPosition`), ids writeback never writes (`UniqueId`, ...) and a PackageLink's,
@@ -380,7 +385,7 @@ skips anything sent.
 Polls also report `gameId` (the universe, for Import place) and `lockedBy` (see Team Create). New:
 
 - `updated` entries can carry `materialColors` (`{"Grass": [r, g, b], ...}`, every material) for
-  Terrain; the bridge applies it with `Terrain:SetMaterialColor`. `Terrain` under Workspace in a
+  Terrain, when the files set them; the bridge applies it with `Terrain:SetMaterialColor`. `Terrain` under Workspace in a
   project file is a Terrain without `$className`, so its `MaterialColors` property reaches builds
   and patches. Terrain's other properties travel as `properties`, as a service's do.
 - `POST /selection/<bridgeId>` with `{ "ids": ["id"], "others": ["Workspace/Spare"] }`, sent 0.25 s

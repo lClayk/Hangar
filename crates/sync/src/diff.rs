@@ -60,19 +60,30 @@ fn by_properties(class: &str) -> bool {
 }
 
 /// The properties of a shared instance whose files' value changed, which Studio takes from its
-/// model and nothing else. One the files stop setting stays as Studio has it, as Rojo leaves it.
-/// References travel apart, as the patch's `refs`.
-fn shared_keys(old: &Node, new: &Node) -> Vec<String> {
-    let apart = |key: &str| APART.contains(&key) || ON_STAND_IN.contains(&key);
-    let changed = |(key, value): &(&String, &Variant)| {
-        !apart(key.as_str()) && !matches!(value, Variant::Ref(_)) && old.props.get(*key) != Some(*value)
+/// model (a service's, from JSON) and nothing else. One the files stop setting stays as Studio has
+/// it, as Rojo leaves it. References travel apart, as the patch's `refs`. One Luau cannot write
+/// (`Lighting.Technology`) is an error: the place file takes it, an open Studio cannot. The bridge
+/// fails a patch with a key Studio still refuses (a MeshPart's `MeshId`).
+fn shared_keys(old: &Node, new: &Node, errors: &mut Vec<String>) -> Vec<String> {
+    let differs = |(key, value): &(&String, &Variant)| {
+        !NEVER_REPLACE.contains(&key.as_str())
+            && !matches!(value, Variant::Ref(_))
+            && old.props.get(*key) != Some(*value)
     };
-    new.props.iter().filter(changed).map(|(key, _)| key.clone()).collect()
+    let changed = new.props.iter().filter(differs).map(|(key, _)| key.clone());
+    let (keys, unwritable): (Vec<String>, Vec<String>) = changed.partition(|key| value::scriptable(&new.class, key));
+    for key in unwritable {
+        errors.push(format!(
+            "{}.{key} cannot be set in an open Studio; it applies when Hangar builds the place",
+            new.name
+        ));
+    }
+    keys
 }
 
-/// Saved properties Luau cannot write that still never call for a new instance: identity and
-/// caches Studio keeps itself, streaming meshes it remakes, and what travels apart (attributes,
-/// tags, Source, Terrain's colors, a pivot set from its marker).
+/// Saved properties Luau cannot write that still never call for a new instance, nor travel in a
+/// shared instance's keys: identity and caches Studio keeps itself, streaming meshes it remakes,
+/// and what travels apart (attributes, tags, Source, Terrain's colors, a pivot set from its marker).
 const NEVER_REPLACE: [&str; 14] = [
     "Attributes",
     "Tags",
@@ -104,17 +115,14 @@ fn needs_replace(old: &Node, new: &Node) -> bool {
     })
 }
 
-/// Terrain's colors for every material, when they changed: a material left out of the project
-/// file is its default color.
+/// Terrain's colors for every material, when the files set them and they changed: a material left
+/// out of the project file is its default color. Colors the files stop setting stay as Studio has
+/// them, as any property of a shared instance does.
 fn material_colors(old: &Node, new: &Node) -> Option<serde_json::Value> {
-    let (before, after) = (old.props.get("MaterialColors"), new.props.get("MaterialColors"));
-    if before == after {
+    let Some(Variant::MaterialColors(colors)) = new.props.get("MaterialColors") else { return None };
+    if old.props.get("MaterialColors") == new.props.get("MaterialColors") {
         return None;
     }
-    let colors = match after {
-        Some(Variant::MaterialColors(colors)) => colors.clone(),
-        _ => Default::default(),
-    };
     // Decoding the encoded colors names every material, defaults included.
     let full = rbx_dom_weak::types::MaterialColors::decode(&colors.encode()).ok()?;
     serde_json::to_value(full).ok()
@@ -124,18 +132,11 @@ fn material_colors(old: &Node, new: &Node) -> Option<serde_json::Value> {
 const ON_STAND_IN: [&str; 2] = ["Attributes", "Tags"];
 
 /// A service's (or Terrain's) changed properties as JSON (see `shared_keys`). Studio cannot load a
-/// service from a model, so these travel instead of one. What JSON cannot hold, and what Luau
-/// cannot set (`Lighting.Technology`), is an error: the place file takes it, an open Studio cannot.
+/// service from a model, so these travel instead of one. What JSON cannot hold is an error, as is
+/// what Luau cannot set.
 fn service_properties(old: &Node, new: &Node, errors: &mut Vec<String>) -> Option<serde_json::Value> {
     let mut out = serde_json::Map::new();
-    for key in shared_keys(old, new) {
-        if !value::scriptable(&new.class, &key) {
-            errors.push(format!(
-                "{}.{key} cannot be set in an open Studio; it applies when Hangar builds the place",
-                new.name
-            ));
-            continue;
-        }
+    for key in shared_keys(old, new, errors) {
         match new.props.get(&key).and_then(|v| writeback::json_value(&new.class, &key, v)) {
             Some(json) => drop(out.insert(key, json)),
             None => errors.push(format!("{}: Studio cannot take {key} on a {} from files", new.name, new.class)),
@@ -480,7 +481,10 @@ fn diff_node<'a>(
     let json = shared && by_properties(&new.class);
     let properties = if changed && json { service_properties(old, new, errors) } else { None };
     let attributes = if changed && shared { shared_attributes(old, new, errors) } else { None };
-    let keys = (changed && shared && !json).then(|| shared_keys(old, new)).filter(|keys| !keys.is_empty());
+    // A saved pivot travels as the model's marker, so a changed one sends the model, keys or not.
+    let keys = (changed && shared && !json)
+        .then(|| shared_keys(old, new, errors))
+        .filter(|keys| !keys.is_empty() || old.props.get("WorldPivotData") != new.props.get("WorldPivotData"));
     let model = if (changed && !shared) || keys.is_some() {
         dom::model(new, None, false).map_err(|e| errors.push(format!("{}: {e}", new.name))).ok()
     } else {

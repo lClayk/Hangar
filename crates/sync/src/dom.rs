@@ -659,7 +659,8 @@ impl crate::Tree {
     /// The update that gives a Studio instance the files' version of the node `id`, as a patch's
     /// `updated` entry: its properties, attributes, tags and source, of a shared instance only what
     /// the files set (see `Node::shared`). Use files sends it where a hydrate found Studio and the
-    /// files apart. None for an unknown id.
+    /// files apart. A shared instance the files set nothing of still gets one, holding only its id,
+    /// so the bridge clears the references the files no longer name. None for an unknown id.
     pub fn file_update(&self, id: &str) -> Option<Value> {
         let node = self.node(id)?;
         // Diffed against a bare copy with the same children, so only the node itself travels.
@@ -672,7 +673,7 @@ impl crate::Tree {
         }
         let mut patch = crate::Patch::default();
         crate::diff::diff(&bare, node, id, &mut patch, &mut Vec::new());
-        patch.to_json()["updated"].get(0).cloned()
+        Some(patch.to_json()["updated"].get(0).cloned().unwrap_or_else(|| json!({ "id": id })))
     }
 }
 
