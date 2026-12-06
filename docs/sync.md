@@ -540,7 +540,7 @@ Studio; a host that does not sync (Hangar MCP on its own) never refuses. In Edit
 first required them.
 
 `Server::studio` needs bridge 8 and passes the barrier first, like `run_luau` (see Sync barrier); an
-older bridge gets "This Studio tool needs Hangar bridge 8; this Studio runs N. Update the Hangar
+older bridge gets "This Studio tool needs Hangar bridge 8; this Studio runs bridge N. Update the Hangar
 plugin ...".
 
 ## Bridge 9: batches and a themed widget
@@ -749,8 +749,12 @@ Bridge 20 shipped twice, before and after its hydrate format changed, so Hangar 
 apart and treats both as old. So that it never happens again, bridge 21 reports `build` in its
 status, a hash of its Luau sources that Hangar writes into the plugin as it builds it
 (`BRIDGE_BUILD`). Only the build this Hangar carries counts as 21. Any other build of 21, and one
-from before builds were reported, counts as 20 everywhere: Settings offers Update, and every version
-gate below treats it as 20. The same goes for the build recorded in `bridge.json` at install.
+from before builds were reported, counts as 20: Settings offers Update, and every version gate below
+but Unsaved treats it as 20. Every build of 21 answers `unsaved`, so a lane Studio left open across a
+Hangar update still saves and closes. Messages name it "an older build of bridge 21", never 20. The
+same goes for the build recorded in `bridge.json` at install. As the app starts, it reinstalls the
+plugin when `bridge.json` says Hangar wrote the file there (its size matches) and its build is older
+(`plugin::update_bridge`); a plugin Hangar did not write, or a newer bridge, is left alone.
 
 - **Hydrate.** Each key is compared alone, attributes and tags hash their sorted entries, and
   `refs` are compared (see Divergence). Siblings alike are still found by the sum of their hashes,

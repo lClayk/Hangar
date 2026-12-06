@@ -545,6 +545,27 @@ fn a_divergence_is_listed_and_holds_back_studio_edits_there() {
 }
 
 #[test]
+fn an_older_build_of_21_still_saves_its_lane_but_takes_nothing_only_this_build_takes() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    // As a poll reads another build of BRIDGE_VERSION (see effective_version).
+    let older = Reported { bridge: Some(STATE_BRIDGE - 1), older_build: true, ..Reported::default() };
+    server.report_bridge(1, Poll { status: older, ..writer(Some(0), 0) }, None);
+    let checked = json!({ "path": "x", "source": "", "expect": "" });
+    let refused = server.studio(&lane, "write", checked, Context::Edit).unwrap_err();
+    let needed = "This Studio tool needs Hangar bridge 21; this Studio runs an older build of bridge 21.";
+    assert!(refused.starts_with(needed), "{refused}");
+    // Its lane, open across a Hangar update, is still asked what lives only in its Studio.
+    let asking = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.studio_only(1))
+    };
+    let unsaved = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("unsaved");
+    assert_eq!(unsaved.action, "unsaved");
+    server.link.poll(1, Some((unsaved.id, Ok(json!({ "known": false })))), Duration::ZERO);
+    assert!(matches!(asking.join().unwrap(), Ok(StudioOnly::Unknown)));
+}
+
+#[test]
 fn a_bridge_before_21_is_matched_without_states_and_cannot_resolve() {
     let (_dir, server, _host, lane) = hangar_lane();
     server.report_bridge(1, writer(None, STATE_BRIDGE), None);
@@ -560,7 +581,7 @@ fn a_bridge_before_21_is_matched_without_states_and_cannot_resolve() {
     // Its resolve would neither set references nor fail when Studio's side went unwritten.
     server.report_bridge(3, diverged_hydrate(&server, &lane, LOAD_OPS_BRIDGE), None);
     let refused = server.resolve(&lane, &[], Keep::Files).unwrap_err();
-    assert!(refused.starts_with("Resolving needs Hangar bridge 21; this Studio runs 20."), "{refused}");
+    assert!(refused.starts_with("Resolving needs Hangar bridge 21; this Studio runs bridge 20."), "{refused}");
 }
 
 #[test]
@@ -990,7 +1011,7 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
     let main = main_id(&server, &lane);
     server.report_bridge(1, writer(Some(0), SYNC_BRIDGE), None);
     let refused = server.studio(&lane, "tree", json!({}), Context::Edit).unwrap_err();
-    assert!(refused.starts_with("This Studio tool needs Hangar bridge 8; this Studio runs 4."), "{refused}");
+    assert!(refused.starts_with("This Studio tool needs Hangar bridge 8; this Studio runs bridge 4."), "{refused}");
 
     server.report_bridge(1, writer(Some(0), CLIENT_BRIDGE), None);
     // An older bridge would change an arbitrary one of same-named siblings, or a script edited
@@ -1003,12 +1024,12 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
         ("search", json!({ "tag": "Lava" }), LOAD_OPS_BRIDGE),
     ] {
         let refused = server.studio(&lane, tool, args, Context::Edit).unwrap_err();
-        let needed = format!("This Studio tool needs Hangar bridge {needs}; this Studio runs 18.");
+        let needed = format!("This Studio tool needs Hangar bridge {needs}; this Studio runs bridge 18.");
         assert!(refused.starts_with(&needed), "{refused}");
     }
     server.report_bridge(1, writer(Some(0), LOAD_OPS_BRIDGE), None);
     let refused = server.studio(&lane, "write", checked, Context::Edit).unwrap_err();
-    assert!(refused.starts_with("This Studio tool needs Hangar bridge 21; this Studio runs 20."), "{refused}");
+    assert!(refused.starts_with("This Studio tool needs Hangar bridge 21; this Studio runs bridge 20."), "{refused}");
     server.sync_answer(1); // owned
     let write = |path: &'static str| {
         let (calling, target) = (Arc::clone(&server), lane.clone());

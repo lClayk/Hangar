@@ -2,12 +2,16 @@
 //! can: File > Save without a dialog. Studio ships it as StudioMCP, a stdio MCP server (see
 //! create.roblox.com/docs/studio/mcp). The first one running hosts a local socket that every Studio
 //! with "Enable Studio as MCP server" on joins, and later ones reach the Studios through it, so
-//! Hangar starts its own for one save and ends it after: nothing runs at rest.
+//! Hangar starts its own for one save and ends it after: nothing runs at rest. When another client's
+//! StudioMCP already hosts, Hangar's relays through it; when Hangar's hosted, the others bind the
+//! socket again once it ends and their Studios rejoin (StudioMCP's own reconnect). Hangar only ends
+//! the process it started.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -41,6 +45,10 @@ pub enum Place {
 /// `notes` titles the version. Fails with what to do when StudioMCP is missing, not enabled, sees
 /// several Studios on the place, or the place was never saved.
 pub fn save(place: &Place, label: &str, notes: Option<&str>) -> Result<String, String> {
+    // One at a time: a second StudioMCP of Hangar's would relay through the first, which ends with
+    // its own save.
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
     let exe = exe().ok_or("This Roblox Studio has no Studio MCP. Update Roblox Studio, then save again.")?;
     let mut client = Client::start(&exe)?;
     let waited = Instant::now() + CONNECT;
@@ -263,9 +271,10 @@ enum Picked {
 
 /// The listed Studio in Edit mode with `place` open, by everything the bridge and the list both
 /// know: a place from Roblox by its place ID and universe ID, saved to Roblox and not to a file; a
-/// place file by its file's name (any case, as on Windows). `save` refuses a playtest's Studio
-/// before this, so a Studio in Play mode is another one. The list holds no path or process Hangar
-/// knows, so two Studios on one place stay apart only when several match.
+/// place file by its `file`'s name, or for an entry listed by name alone, by that name with or
+/// without the extension (any case, as on Windows). `save` refuses a playtest's Studio before this,
+/// so a Studio in Play mode is another one. The list holds no path or process Hangar knows, so two
+/// Studios on one place stay apart only when several match.
 fn pick(listed: &[Listed], place: &Place) -> Picked {
     let editing = |studio: &&Listed| studio.mode.as_deref().is_none_or(|mode| mode.eq_ignore_ascii_case("edit"));
     let has = |studio: &&Listed| match place {
@@ -277,14 +286,19 @@ fn pick(listed: &[Listed], place: &Place) -> Picked {
         }
         Place::File(name) => {
             studio.place_id.is_none()
-                && studio.file.as_deref().is_some_and(|file| file_name(file).eq_ignore_ascii_case(name))
+                && match studio.file.as_deref() {
+                    Some(file) => file_name(file).eq_ignore_ascii_case(name),
+                    None => saved_file(name) && stem(&studio.name).eq_ignore_ascii_case(stem(name)),
+                }
         }
     };
     let found: Vec<&Listed> = listed.iter().filter(editing).filter(has).collect();
-    // An unsaved place: no file, no place ID, not on Roblox, and named as the bridge names it.
+    // An unsaved place: no file, no place ID, not on Roblox, and named as the bridge names it, which
+    // a saved place file's name is not (it ends in its extension).
     let unsaved = |studio: &&Listed| match place {
         Place::File(name) => {
-            studio.file.is_none()
+            !saved_file(name)
+                && studio.file.is_none()
                 && studio.place_id.is_none()
                 && studio.cloud != Some(true)
                 && studio.name.eq_ignore_ascii_case(name)
@@ -302,6 +316,23 @@ fn pick(listed: &[Listed], place: &Place) -> Picked {
 /// A path's file name, after its last / or \.
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The extensions of the place files Studio saves.
+const PLACE_FILES: [&str; 2] = [".rbxl", ".rbxlx"];
+
+/// A place file's name without its extension, in any case.
+fn stem(name: &str) -> &str {
+    let cut = |ext: &'static str| {
+        let at = name.len().checked_sub(ext.len())?;
+        name.get(at..).filter(|end| end.eq_ignore_ascii_case(ext)).map(|_| &name[..at])
+    };
+    PLACE_FILES.into_iter().find_map(cut).unwrap_or(name)
+}
+
+/// Whether the bridge's name for a place is a saved place file's: Studio names it after its file.
+fn saved_file(name: &str) -> bool {
+    stem(name).len() < name.len()
 }
 
 /// What save_place's reply says, for the agent; a save that did not happen is an error.
@@ -392,6 +423,24 @@ mod tests {
         // A place never saved is told at once, not waited for as a file.
         assert_eq!(pick(&studios, &Place::File("Place1".into())), Picked::Unsaved);
         assert_eq!(pick(&studios, &Place::File("Place2".into())), Picked::None);
+    }
+
+    #[test]
+    fn a_place_file_listed_by_name_alone_is_matched_with_or_without_its_extension() {
+        let payload = json!([
+            { "id": "shop", "name": "Shop.rbxl", "mode": "Edit" },
+            { "id": "arena", "name": "Arena", "mode": "Edit" },
+            { "id": "lobby", "name": "Lobby", "mode": "Edit", "placeId": 123456, "persistedToCloud": true },
+        ]);
+        let studios = listed(&payload).unwrap();
+        assert_eq!(pick(&studios, &Place::File("shop.RBXL".into())), Picked::One("shop".into()));
+        assert_eq!(pick(&studios, &Place::File("Arena.rbxlx".into())), Picked::One("arena".into()));
+        // A place from Roblox is not a file of its name, and a name without an extension is no file.
+        assert_eq!(pick(&studios, &Place::File("Lobby.rbxl".into())), Picked::None);
+        assert_eq!(pick(&studios, &Place::File("Arena".into())), Picked::Unsaved);
+        // Two files of one name in different folders: Hangar can't tell which.
+        let twice = json!([{ "id": "a", "name": "Arena" }, { "id": "b", "name": "x", "file": "D:/Games/Arena.rbxlx" }]);
+        assert_eq!(pick(&listed(&twice).unwrap(), &Place::File("Arena.rbxlx".into())), Picked::Several(2));
     }
 
     #[test]

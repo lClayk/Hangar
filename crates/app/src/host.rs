@@ -502,6 +502,14 @@ pub fn run() {
         let _ = std::fs::remove_file(quit);
     }
     let Some(data) = hangar_core::data_dir() else { return platform::show_error("Hangar has no data folder.") };
+    // Before Settings reads the plugin. Lane Studios kept open across an update keep the build they
+    // loaded, which still saves and closes them (see `Server::studio_only`).
+    let plugins = hangar_places::install::plugins_dir();
+    match plugins.and_then(|plugins| hangar_places::install::update_bridge(&plugins, &data)) {
+        Some(Ok(_)) => log::line("updated the bridge plugin Hangar installed to this build"),
+        Some(Err(error)) => log::line(&format!("could not update the bridge plugin: {error}")),
+        None => {}
+    }
     let store = Store::new(data.clone());
     let (account, account_aside) = match Hub::load(&store) {
         Ok(loaded) => loaded,
