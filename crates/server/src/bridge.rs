@@ -14,6 +14,8 @@
 //! - POST /selection/<id> what is selected in a bridge's Studio, when it changes
 //! - POST /resolve/<id> the widget's Use files or Keep Studio, for every divergence of its Studio
 //! - POST /disconnect/<id> the widget's Disconnect: forget the bridge now
+//! - POST /open/<id>    a synced script the user opened in a bridge's Studio, opened in their editor
+//!   instead when the host does (see `Host::open_script`); 404 when it does not
 //! - GET  /keep-cursor  whether the playtest asking keeps the user's cursor (see `Host::keep_cursor`)
 
 use std::io::{self, Read, Write};
@@ -230,6 +232,12 @@ struct Activate {
     token: String,
 }
 
+/// A synced script the user opened in a bridge's Studio, by its Hangar id.
+#[derive(Debug, Deserialize)]
+struct OpenScript {
+    id: String,
+}
+
 /// The widget's pick for every divergence of its Studio.
 #[derive(Debug, Deserialize)]
 struct Resolve {
@@ -347,6 +355,11 @@ fn route(engine: &Arc<Server>, port: u16, request: &mut tiny_http::Request) -> (
             engine.disconnect(id);
             (200, json!({}))
         }
+        (true, "open", Some(id)) => match parse::<OpenScript>(request, MAX_BODY) {
+            Ok(open) if engine.open_script(id, &open.id) => (200, json!({})),
+            Ok(_) => (404, json!({})),
+            Err(refused) => refused.answer(),
+        },
         (true, "activate", None) if rest.is_empty() => match parse::<Activate>(request, MAX_BODY) {
             Ok(activate) => (200, json!({ "ok": engine.host().activate(&activate.token) })),
             Err(refused) => refused.answer(),

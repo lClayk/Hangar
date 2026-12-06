@@ -910,7 +910,7 @@ pub fn output_text(
                 .on_click(ranges, move |at, _, cx| {
                     cx.stop_propagation();
                     if let Some(r) = refs.get(at) {
-                        crate::editor::open(editor, &r.file, r.line, cx);
+                        crate::editor::open(editor, &r.file, r.line);
                     }
                 })
                 .tooltip(move |char, _, cx| {

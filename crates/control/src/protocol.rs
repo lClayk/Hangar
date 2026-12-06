@@ -1177,6 +1177,22 @@ pub enum ImageFormat {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Rendered {
     pub images: Vec<RenderedImage>,
+    /// In Edit mode with a sync, whether Studio had the latest file edits when it captured; None in
+    /// a client, or where nothing syncs the place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<FilesSynced>,
+}
+
+/// Whether Studio had the latest file edits, as the sync barrier before a render found.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesSynced {
+    /// It had applied every file edit.
+    Synced,
+    /// A tool Hangar hears nothing from (Rojo, Argon) syncs the place: why it cannot tell.
+    Unverified(String),
+    /// Sync could not finish: why. The image may show older files.
+    Failed(String),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

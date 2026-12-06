@@ -17,7 +17,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use hangar_control::{ReadOutput, Render, Rendered, RunLuau};
+use hangar_control::{FilesSynced, LuauContext, ReadOutput, Render, Rendered, RunLuau};
 use hangar_core::{
     KeepCursor, OpenStudio, Pulled, RojoAction, RojoBackup, RojoDone, RojoSync, ScriptRef, StudioWrite, SyncMode,
     SyncState, SyncStatus,
@@ -224,6 +224,8 @@ struct State {
     closing: bool,
     /// The user's keep cursor setting.
     keep_cursor: KeepCursor,
+    /// The user's setting to open synced scripts Studio opens in their editor (see `Host::open_script`).
+    open_scripts: bool,
 }
 
 impl State {
@@ -499,6 +501,15 @@ impl Host for AppHost {
         let state = engine.lock();
         let Some(b) = state.bridges.get(&bridge) else { return false };
         state.keeps_cursor(b.target.as_ref(), b.hidden)
+    }
+
+    fn open_script(&self, file: &Path) -> bool {
+        let Some(engine) = self.0.upgrade() else { return false };
+        if !engine.lock().open_scripts {
+            return false;
+        }
+        (engine.emit)(Event::OpenScript(file.to_path_buf()));
+        true
     }
 }
 
@@ -1179,7 +1190,8 @@ impl Engine {
                 return Ok(port);
             }
             if Instant::now() >= deadline {
-                self.stop(id);
+                // Not noted as stopped: a slow cold start, as at login, still syncs on the next launch.
+                self.halt(id);
                 return Err(format!("The sync server did not start serving {id} within 30 seconds. See its log."));
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -1190,6 +1202,11 @@ impl Engine {
     /// Hangar quitting stops them through `shutdown` instead, which leaves syncing.json as it was.
     pub fn stop(&self, id: &TargetId) {
         self.note_syncing(id, false);
+        self.halt(id);
+    }
+
+    /// `stop`, leaving syncing.json as it is.
+    fn halt(&self, id: &TargetId) {
         let server = self.lock().targets.get_mut(id).and_then(|target| {
             target.sourcemap = None;
             target.server.take()
@@ -1576,6 +1593,12 @@ impl Engine {
         self.server.recheck_keep_cursor();
     }
 
+    /// Whether a synced script opened in Studio opens in the user's editor instead (an
+    /// `Event::OpenScript` for the app to open).
+    pub fn set_open_scripts(&self, on: bool) {
+        self.lock().open_scripts = on;
+    }
+
     /// Whether the target's agent wants playtests in its Studio to keep the user's cursor, hidden or
     /// shown; None leaves it to the setting. The user's setting still decides (see `KeepCursor`).
     pub fn set_agent_keep_cursor(&self, id: &TargetId, keep: Option<bool>) -> Result<(), String> {
@@ -1801,7 +1824,14 @@ impl Engine {
     /// renders (see `Server::render`).
     pub fn render(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
         self.touch(id);
-        self.explain(id, self.server.render(id, call))
+        let mut rendered = self.explain(id, self.server.render(id, call))?;
+        // Rojo or Argon: the server had nothing to wait on.
+        if call.context == LuauContext::Edit
+            && let Some(why) = self.unverified(id)?
+        {
+            rendered.files = Some(FilesSynced::Unverified(why));
+        }
+        Ok(rendered)
     }
 
     // ------------------------------------------------------------- the bridges, for the server

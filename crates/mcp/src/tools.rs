@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 
 use hangar_control::{
     Action, ActionReply, ActionRequest, DivergenceKind, GetSkill, HostKind, Lane, LaneCall, Level, ListPlaces,
-    ListSkills, ListStudios, LuauContext, OpenPlace, OpenStudio, PlaceChange, PlaceInfo, PlaceSync, Render,
-    RojoPluginState, RunLuau, SetTask, Setup, SetupInfo, Studio, StudioTool, SyncCall, SyncLog, SyncMode, SyncReply,
-    SyncState, TargetSync, WaitApproval, studio_lines,
+    ListSkills, ListStudios, LuauContext, OpenPlace, OpenStudio, PlaceChange, PlaceInfo, PlaceSync, RojoPluginState,
+    RunLuau, SetTask, Setup, SetupInfo, Studio, StudioTool, SyncCall, SyncLog, SyncMode, SyncReply, SyncState,
+    TargetSync, WaitApproval, studio_lines,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -210,7 +210,8 @@ fn all() -> Vec<(Offered, Value)> {
                     paths. create: class under parent, with name, properties, attributes, tags, source and children \
                     (each the same shape). delete: path or paths. clone: path into parent (its own when omitted). \
                     move: path or paths into parent. save: path or paths to file, a .rbxm or .rbxmx in your working \
-                    directory. load: file's instances under parent. ops: several of these, each {action, ...}, in \
+                    directory, up to about 22 MB of model. load: file's instances under parent, up to 32 MB. ops: \
+                    several of these, each {action, ...}, in \
                     order, all or nothing; a save among them runs on its own, between the ops around it. Where \
                     Hangar syncs the place with two-way sync on, changes to synced instances are written to their \
                     files; one made under $ignoreUnknownInstances stays in Studio only, as in Rojo; under Rojo or Argon \
@@ -248,8 +249,10 @@ fn all() -> Vec<(Offered, Value)> {
                     text. insert: text before line (one past the last appends). delete: lines start to end. \
                     find_replace: find in every script (under, class, match as search) and put replace there, \
                     %1 a pattern's capture; preview lists the changes first. A script synced from a Luau file \
-                    (by Hangar, Rojo or Argon) is changed in that file; any other in Studio. read gives the \
-                    script's version; an edit given that version is refused if the script changed since.",
+                    (by Hangar, Rojo or Argon) is changed in that file; any other in Studio. A file outside your \
+                    folder (another game's) is never changed. read gives the script's version; an edit given that \
+                    version is refused if the script changed since, and any edit is refused if it changed while \
+                    being made.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false,
                     "properties": {
                         "action": {"type": "string", "enum":
@@ -296,8 +299,10 @@ fn all() -> Vec<(Offered, Value)> {
                     camera sees, with StarterGui's GUIs over it. A Studio that stopped drawing is an error, not an \
                     old frame. context client: what a solo playtest's player sees, GUIs included (Studio reads a \
                     client's capture only in its own window, so not in multiplayer); input then takes positions in \
-                    this image. devices: one image per simulated device (at most 6), then the device goes back; \
-                    in Edit mode each takes its device's shape, in a client the window's.",
+                    this image. Roblox's capture leaves out BillboardGuis and SurfaceGuis. An image is no wider \
+                    than Studio's viewport; the reply says so, and whether Studio had your latest file edits. \
+                    devices: one image per simulated device (at most 6), then the device goes back; in Edit mode \
+                    each takes its device's shape, in a client the window's.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "instance": {"type": "string"},
                     "width": {"type": "integer", "minimum": 16, "maximum": 1600, "description": "Default 768"},
@@ -762,25 +767,7 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<Reply, String> 
         return Err(format!("Unknown tool {name}"));
     }
     let reply = match name {
-        "render" => {
-            let rendered = session.call(&parse::<Render>(args)?).map_err(|error| studio::hint(session, error))?;
-            let lines: Vec<String> = rendered
-                .images
-                .iter()
-                .map(|image| {
-                    let label = image.label.as_ref().map(|label| format!("{label}: ")).unwrap_or_default();
-                    format!("{label}saved {} ({}x{}).", image.path.display(), image.width, image.height)
-                })
-                .collect();
-            let images = rendered.images.into_iter().map(|image| image.path).collect();
-            Ok(Reply {
-                text: lines.join(
-                    "
-",
-                ),
-                images,
-            })
-        }
+        "render" => studio::render(session, parse(args)?),
         "asset" => studio::asset(session, parse(args)?, Value::Object(args.clone())),
         _ => text(session, name, args).map(|text| Reply { text, images: Vec::new() }),
     };

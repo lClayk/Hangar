@@ -191,6 +191,7 @@ impl Handler for Fake {
                 height: 432,
                 label: None,
             }],
+            files: None,
         })
     }
 

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use hangar_control::{LuauContext, ReadOutput, Render, Rendered, RunLuau};
+use hangar_control::{FilesSynced, LuauContext, ReadOutput, Render, Rendered, RunLuau};
 pub use hangar_core::discover::project_file;
 pub use hangar_core::{Divergence, DivergenceKind, Keep, StudioWrite};
 use hangar_core::{OpenStudio, Selected, StudioSync, SyncState, SyncStatus};
@@ -100,6 +100,8 @@ pub const CLIENT_BRIDGE: u32 = 18;
 pub const RENDER_BRIDGE: u32 = 19;
 /// The first bridge whose batches take loads, whose set clears properties (`clear`), and whose
 /// search takes `tag` and `attribute`; an older one would ignore them and answer as if it had not.
+/// Also the first whose changes refuse a name several siblings share and whose write takes
+/// `expect` (see `tool_bridge`).
 pub const LOAD_OPS_BRIDGE: u32 = 20;
 /// How long generating a model may take; Roblox takes up to two minutes.
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(170);
@@ -249,6 +251,9 @@ pub enum Event {
     },
     /// A short message for the user, such as a crashed server or an idle Studio closed.
     Notice(String),
+    /// A synced script's Luau file for the app to open in the user's editor: a host's
+    /// `open_script` sends it (the app's).
+    OpenScript(PathBuf),
 }
 
 /// Instances read from a Studio for a pull.
@@ -342,6 +347,11 @@ pub trait Host: Send + Sync + 'static {
     /// answers say so, and the bridge starts a solo playtest already keeping it. Asked for each poll
     /// and answer; call `Server::recheck_keep_cursor` when it may have changed.
     fn bridge_keeps_cursor(&self, _bridge: u64) -> bool {
+        false
+    }
+    /// Open `file`, the Luau file of a synced script the user opened in Studio, in their editor, as
+    /// their setting allows. True when it does, so the bridge closes Studio's own editor for it.
+    fn open_script(&self, _file: &Path) -> bool {
         false
     }
 }
@@ -2136,14 +2146,24 @@ impl Server {
             Context::Client if call.instance.is_some() => {
                 return Err("instance frames a render in Edit mode; a client shows what its player sees".into());
             }
+            Context::Client if matches!(self.status(id).and_then(|s| s.playtest), Some(Playtest::Multiplayer(_))) => {
+                return Err(
+                    "A multiplayer playtest's clients run in Studios of their own, whose captures this Studio \
+                     cannot read, so render shows a client only in a solo playtest (players 1)."
+                        .into(),
+                );
+            }
             _ => {}
         }
         let edit = self.edit_bridge(id)?;
         self.require(edit, RENDER_BRIDGE, "Render")?;
-        if context == Context::Edit {
-            // A render shows Studio as it is; a sync that cannot finish does not stop it.
-            let _ = self.sync_barrier(id, SYNC_TIMEOUT);
-        }
+        // A render shows Studio as it is; a sync that cannot finish does not stop it, and the reply
+        // says so.
+        let syncs = self.lock().targets.get(id).is_some_and(|t| t.hangar.is_some());
+        let files = (context == Context::Edit && syncs).then(|| match self.sync_barrier(id, SYNC_TIMEOUT) {
+            Ok(_) => FilesSynced::Synced,
+            Err(problem) => FilesSynced::Failed(problem),
+        });
         let instance = call.instance.as_deref();
         // Bridge 20 resolves `instance` as the other tools do; older ones take names split on "/".
         let path: Option<Vec<&str>> = instance.map(|i| i.split('/').filter(|n| !n.is_empty()).collect());
@@ -2167,7 +2187,29 @@ impl Server {
         let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
         let folder = self.data_dir.join("renders");
         let images = crate::render::save(&folder, &format!("{name}-{at}"), &upload, call.format, call.quality)?;
-        Ok(Rendered { images })
+        Ok(Rendered { images, files })
+    }
+
+    /// Open the Luau file a bridge's synced script (`id`, its Hangar id) comes from in the user's
+    /// editor, when the host does (see `Host::open_script`). `id` is untrusted: only a file Hangar
+    /// sync maps an instance of that bridge's tree to can open, never a path it names.
+    pub(crate) fn open_script(&self, bridge: u64, id: &str) -> bool {
+        let sync = {
+            let state = self.lock();
+            let target = state.bridges.get(&bridge).and_then(|b| b.target.clone());
+            target.and_then(|t| state.targets.get(&t)?.hangar.clone())
+        };
+        let Some(sync) = sync else { return false };
+        let Some(owner) = sync.tree().owner(id).map(Path::to_path_buf) else { return false };
+        // A script made by a folder's init file is owned by the folder.
+        let file = match owner.is_dir() {
+            true => std::fs::read_dir(&owner).ok().and_then(|entries| {
+                let mut files = entries.flatten().map(|entry| entry.path());
+                files.find(|path| path.is_file() && luau(path) && path.file_name().is_some_and(is_init))
+            }),
+            false => Some(owner).filter(|path| path.is_file() && luau(path)),
+        };
+        file.is_some_and(|file| self.host().open_script(&file))
     }
 
     /// What a bridge says is selected in its Studio, kept with the file each instance comes from.
@@ -2571,27 +2613,22 @@ fn divergences(tree: &Tree, folder: &Path, bridge: u64, diverged: &Diverged) -> 
 const CHANGE_TOOLS: [&str; 11] =
     ["set", "create", "delete", "clone", "move", "insert", "write", "batch", "load", "generate", "revert"];
 
-/// The bridge a Studio tool call needs. A bridge 8 would ignore `children`, `paths` and `unset` and
-/// answer as if it had made the whole change, so those calls need bridge 9. An insert before bridge
-/// 18 keeps the asset's scripts, and a search ignores `match`, so they need it too; tools it added
-/// an older bridge would only call unknown. What bridge 20 added needs it (see LOAD_OPS_BRIDGE).
+/// The bridge a Studio tool call needs. Before bridge 20 a change resolved a name several siblings
+/// share to an arbitrary one of them, and write took no `expect`, so every change but a revert (by
+/// the ids of changes) needs bridge 20, as does the strict source read an edit starts from (see
+/// LOAD_OPS_BRIDGE). A search ignores `tag` and `attribute` before bridge 20 and `match` before 18.
+/// Tools an older bridge lacks it only calls unknown.
 fn tool_bridge(tool: &str, args: &Map<String, Value>) -> u32 {
-    let several = matches!(tool, "set" | "move" | "delete") && args.contains_key("paths");
-    let matching = tool == "search" && args.get("match").is_some_and(|m| m != "exact");
-    let ops = args.get("ops").and_then(Value::as_array);
-    let inserts = tool == "insert" || ops.is_some_and(|ops| ops.iter().any(|op| op["action"] == "insert"));
-    let loads = ops.is_some_and(|ops| ops.iter().any(|op| op["action"] == "load"));
-    let clears = args.contains_key("clear") || ops.is_some_and(|ops| ops.iter().any(|op| op.get("clear").is_some()));
+    let changes = CHANGE_TOOLS.contains(&tool) && tool != "revert";
+    let strict = tool == "source" && args.get("strict").is_some_and(|strict| strict == true);
     let tagged = tool == "search" && (args.contains_key("tag") || args.contains_key("attribute"));
-    if loads || clears || tagged {
-        return LOAD_OPS_BRIDGE;
-    }
-    if inserts || matching {
-        return CLIENT_BRIDGE;
-    }
-    match tool == "batch" || args.contains_key("children") || args.contains_key("unset") || several {
-        true => BATCH_BRIDGE,
-        false => TOOLS_BRIDGE,
+    let matching = tool == "search" && args.get("match").is_some_and(|m| m != "exact");
+    if changes || strict || tagged {
+        LOAD_OPS_BRIDGE
+    } else if matching {
+        CLIENT_BRIDGE
+    } else {
+        TOOLS_BRIDGE
     }
 }
 
@@ -2615,6 +2652,16 @@ fn files_for_ids(value: &mut Value, tree: Option<&Tree>) {
         Value::Array(items) => items.iter_mut().for_each(|value| files_for_ids(value, tree)),
         _ => {}
     }
+}
+
+/// Whether a file's name is a folder's init file ("init.server.luau", "init.meta.json").
+fn is_init(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| name.starts_with("init."))
+}
+
+/// Whether a file is Luau by its extension.
+fn luau(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("luau") || ext == "lua")
 }
 
 /// A file error as the host and agents show it: its path inside the target's folder.

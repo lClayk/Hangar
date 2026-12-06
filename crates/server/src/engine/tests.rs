@@ -11,6 +11,8 @@ struct TestHost {
     events: Mutex<Vec<Event>>,
     rojo: Mutex<Option<RojoOffer>>,
     keep_cursor: std::sync::atomic::AtomicBool,
+    /// The files `open_script` was asked to open.
+    opened: Mutex<Vec<PathBuf>>,
 }
 
 impl TestHost {
@@ -40,6 +42,10 @@ impl Host for Arc<TestHost> {
     }
     fn bridge_keeps_cursor(&self, _: u64) -> bool {
         self.keep_cursor.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn open_script(&self, file: &Path) -> bool {
+        self.opened.lock().unwrap().push(file.to_path_buf());
+        true
     }
 }
 
@@ -265,8 +271,8 @@ fn the_barrier_waits_for_every_studio_and_names_why_one_cannot_sync() {
 #[test]
 fn a_tool_that_only_reads_runs_while_sync_is_stuck_and_says_so() {
     let (_dir, server, _host, lane) = hangar_lane();
-    server.report_bridge(1, writer(None, TOOLS_BRIDGE), None);
-    let failed = Poll { sync_error: Some("Hydrate failed: boom".into()), ..writer(None, TOOLS_BRIDGE) };
+    server.report_bridge(1, writer(None, LOAD_OPS_BRIDGE), None);
+    let failed = Poll { sync_error: Some("Hydrate failed: boom".into()), ..writer(None, LOAD_OPS_BRIDGE) };
     server.report_bridge(1, failed, None);
     let refused = server.studio(&lane, "set", json!({ "path": "Workspace" }), Context::Edit).unwrap_err();
     assert!(refused.contains("Hydrate failed: boom"), "{refused}");
@@ -764,27 +770,19 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
     let refused = server.studio(&lane, "tree", json!({}), Context::Edit).unwrap_err();
     assert!(refused.starts_with("This Studio tool needs Hangar bridge 8; this Studio runs 4."), "{refused}");
 
-    server.report_bridge(1, writer(Some(0), TOOLS_BRIDGE), None);
-    // A bridge 8 would make only part of a batch, a subtree or a change to several paths.
+    server.report_bridge(1, writer(Some(0), CLIENT_BRIDGE), None);
+    // An older bridge would change an arbitrary one of same-named siblings, or a script edited
+    // meanwhile; and it would leave out a search's tag.
     for (tool, args) in [
-        ("batch", json!({ "ops": [] })),
-        ("create", json!({ "children": [] })),
-        ("set", json!({ "paths": [] })),
-        ("delete", json!({ "paths": [] })),
+        ("set", json!({ "path": "Workspace/Door" })),
+        ("write", json!({ "path": "x", "source": "", "expect": "" })),
+        ("source", json!({ "path": "x", "strict": true })),
+        ("search", json!({ "tag": "Lava" })),
     ] {
         let refused = server.studio(&lane, tool, args, Context::Edit).unwrap_err();
-        assert!(refused.starts_with("This Studio tool needs Hangar bridge 9; this Studio runs 8."), "{refused}");
+        assert!(refused.starts_with("This Studio tool needs Hangar bridge 20; this Studio runs 18."), "{refused}");
     }
-    // An older bridge would insert an asset with its scripts, in a batch too.
-    for (tool, args) in [("insert", json!({ "asset": 1 })), ("batch", json!({ "ops": [{ "action": "insert" }] }))] {
-        let refused = server.studio(&lane, tool, args, Context::Edit).unwrap_err();
-        assert!(refused.starts_with("This Studio tool needs Hangar bridge 18; this Studio runs 8."), "{refused}");
-    }
-    // An older bridge would leave out a batch's loads, or a search's tag.
-    for (tool, args) in [("batch", json!({ "ops": [{ "action": "load" }] })), ("search", json!({ "tag": "Lava" }))] {
-        let refused = server.studio(&lane, tool, args, Context::Edit).unwrap_err();
-        assert!(refused.starts_with("This Studio tool needs Hangar bridge 20; this Studio runs 8."), "{refused}");
-    }
+    server.report_bridge(1, writer(Some(0), LOAD_OPS_BRIDGE), None);
     server.sync_answer(1); // owned
     let write = |path: &'static str| {
         let (calling, target) = (Arc::clone(&server), lane.clone());
@@ -798,7 +796,7 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
     let next = write("y");
     std::thread::sleep(SETTLE * 5);
     server.studio_changes(1, source_change(&main, "print(2)", Some(0)));
-    server.report_bridge(1, writer(Some(1), TOOLS_BRIDGE), None);
+    server.report_bridge(1, writer(Some(1), LOAD_OPS_BRIDGE), None);
     let answer = json!({ "path": "ServerScriptService/Main", "hangarId": main });
     // Polls end early on a nudge (the revision the edit made); the bridge polls again.
     let mut result = Some((command.id, Ok(answer.clone())));
@@ -816,6 +814,21 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
     server.link.poll(1, Some((second.id, Ok(answer))), Duration::ZERO);
     let (_, wrote) = next.join().unwrap().unwrap();
     assert_eq!(wrote.expect("the second call's writes").files, ["wrote src/main.server.luau"]);
+}
+
+#[test]
+fn a_script_opened_in_studio_opens_only_the_luau_file_its_tree_maps_it_to() {
+    let (dir, server, host, lane) = hangar_lane();
+    let main = main_id(&server, &lane);
+    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+    let service = sync.tree().hydrate()["children"][0]["id"].as_str().unwrap().to_string();
+    server.report_bridge(1, writer(None, LOAD_OPS_BRIDGE), None);
+    assert!(server.open_script(1, &main));
+    assert!(!server.open_script(1, r"C:\Windows\notepad.exe"), "an id is not a path");
+    assert!(!server.open_script(1, &service), "its project file is no script's");
+    assert!(!server.open_script(2, &main), "only the bridge's own tree");
+    let file = dir.path().join("game").join("src").join("main.server.luau");
+    assert_eq!(*host.opened.lock().unwrap(), [file]);
 }
 
 /// Waits up to 5 s for the target's file errors to satisfy `done`.
