@@ -116,14 +116,15 @@ for one.
 - skill reads a skill by name; read the ones that fit your work. Only the user updates skills, in Hangar.";
 
 const STUDIO: &str = "Studio tools work on the connected Studio's place. Instances are named by their path from the \
-DataModel, Workspace/Map/Door, as tree and search show them (Studio's dotted Workspace.Map.Door works too); \
-inspect's values go back into instance set as they are. Every Studio tool and run_luau in Edit mode first waits until \
-Studio has your latest file edits; while sync cannot finish, a change is refused and anything else runs with a note \
-saying so. Use tree, search and inspect to look, instance and script to change, run_luau for anything else. Batch \
-changes: instance ops, create with children, set and move on paths. playtest run plays, waits for its players to \
-load, runs your code in the server and clients, stops, and returns the Output in one call; studio_output returns \
-only lines since your last read. In Output, a client's lines start with [its player's name] and the rest come from \
-the server or Edit; (x5) is one line 5 times in a row. While a playtest runs (yours or one the user started), pass \
+DataModel, Workspace/Map/Door, as tree and search show them (Studio's dotted Workspace.Map.Door works too; a / or \\ \
+in a name is escaped with \\, HP\\/MP); inspect's values go back into instance set as they are. Every Studio tool and \
+run_luau in Edit mode first waits until Studio has your latest file edits; while sync cannot finish, a change is \
+refused and anything else runs with a note saying so. Use tree, search and inspect to look, instance and script to \
+change, run_luau for anything else. Batch changes: instance ops, create with children, set and move on paths. \
+playtest run plays, waits for its players to load, runs your code in the server and clients, stops, and returns the \
+Output in one call; studio_output returns only lines since your last read, and with level error only errors. In \
+Output, once a playtest prints, each run of lines starts with [edit], [server] or [client], and a client's lines with \
+[its player's name]; (x5) is one line 5 times in a row. While a playtest runs (yours or one the user started), pass \
 context server to work in its server, or context client (player picks whose) to work in a client, where render and \
 input see and play as that player.";
 

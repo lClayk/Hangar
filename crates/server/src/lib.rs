@@ -21,7 +21,7 @@
 //! server.sync_barrier(&id, SYNC_TIMEOUT)?;             // every Studio applied the latest change
 //! server.run_luau(&id, &RunLuau { code, context: LuauContext::Edit, .. })?;  // after the barrier
 //! server.start_playtest(&id, Playtest::Play)?;  server.stop_playtest(&id)?;
-//! server.output(&id, since, Level::Warning, 100)?;
+//! server.output(&id, &ReadOutput { after, limit, level, oldest })?;
 //! server.studio(&id, "tree", json!({ "path": "Workspace" }), Context::Edit)?;  // Tools.luau, bridge 8
 //! // Context::Client (bridge 18): a playtest's client, args.player naming whose.
 //! server.resolve(&id, &keys, Keep::Files)?;            // divergences, see Status::sync

@@ -2422,15 +2422,8 @@ impl Handler for Hub {
 
     fn output(&self, session: SessionId, call: ReadOutput) -> Result<Output, ControlError> {
         let target = self.lane_target(session)?;
-        let limit = call.limit.unwrap_or(200).clamp(1, 500) as usize;
-        let page =
-            self.engine.output(&target, call.after.unwrap_or(0), Level::Output, limit).map_err(ControlError::bad)?;
-        let lines = page
-            .lines
-            .into_iter()
-            .map(|line| hangar_control::OutputLine { seq: line.seq, level: line.level, text: line.text })
-            .collect();
-        Ok(Output { lines })
+        let page = self.engine.output(&target, &call).map_err(ControlError::bad)?;
+        Ok(Output { lines: page.lines.into_iter().map(hangar_server::OutputLine::into_control).collect() })
     }
 
     fn places(&self, session: SessionId, _: ListPlaces) -> Result<Vec<PlaceInfo>, ControlError> {

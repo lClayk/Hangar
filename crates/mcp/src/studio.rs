@@ -12,8 +12,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use hangar_control::{
-    HostKind, LuauContext, LuauResult, OutputLine, Playtest, ReadOutput, RunLuau, StudioCall, StudioReply, StudioTool,
-    StudioWrite, SyncCall, SyncReply,
+    HostKind, Level, LuauContext, LuauResult, OutputLine, Playtest, ReadOutput, RunLuau, StudioCall, StudioReply,
+    StudioTool, StudioWrite, SyncCall, SyncReply,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,6 +25,8 @@ use crate::tools::Reply;
 const MAX_READ_LINES: usize = 400;
 /// Output lines a read shows at most, the newest.
 pub const OUTPUT_LINES: u32 = 200;
+/// The first warnings and errors a playtest run shows when its newest lines leave them out.
+const FIRST_PROBLEMS: u32 = 20;
 /// How long a playtest run lets its last Output reach Hangar before stopping (the bridge sends it
 /// every half second).
 const OUTPUT_SETTLE: Duration = Duration::from_millis(700);
@@ -87,7 +89,7 @@ fn text(value: &Value) -> &str {
 fn line(cwd: &Path, name: &str, item: &Value) -> String {
     let mut out = name.to_string();
     let class = text(&item["class"]);
-    if !class.is_empty() && class != name.rsplit('/').next().unwrap_or(name) {
+    if !class.is_empty() && hangar_core::path_names(name).last().is_none_or(|last| class != last.as_str()) {
         let _ = write!(out, " [{class}]");
     }
     if let Some(file) = item["file"].as_str() {
@@ -148,7 +150,8 @@ fn output_lines(out: &mut String, lines: &[OutputLine]) {
 }
 
 /// Studio's Output lines, oldest first, a run of the same line once with how many times it came.
-/// `cut` says older lines were left out.
+/// Where a playtest printed some, each run of lines from one context (edit, server, client) starts
+/// with its name in brackets. `cut` says older lines were left out.
 pub fn output(lines: &[OutputLine], cut: bool) -> String {
     if lines.is_empty() {
         return "No new output.".into();
@@ -157,8 +160,15 @@ pub fn output(lines: &[OutputLine], cut: bool) -> String {
     if cut {
         let _ = writeln!(out, "(Only the newest {} lines.)", lines.len());
     }
+    let tagged = lines.iter().any(|line| line.context != LuauContext::Edit);
+    let mut context = None;
     let mut rest = lines;
     while let Some(line) = rest.first() {
+        if tagged && context != Some(line.context) {
+            context = Some(line.context);
+            let name = serde_json::to_value(line.context).ok();
+            let _ = writeln!(out, "[{}]", name.as_ref().and_then(Value::as_str).unwrap_or_default());
+        }
         // Studio prints an error's stack as lines between Stack Begin and Stack End: one line here.
         if line.text == "Stack Begin" {
             let frames: Vec<String> =
@@ -167,7 +177,8 @@ pub fn output(lines: &[OutputLine], cut: bool) -> String {
             rest = &rest[(frames.len() + 2).min(rest.len())..];
             continue;
         }
-        let run = rest.iter().take_while(|next| next.level == line.level && next.text == line.text).count();
+        let key = (line.level, &line.text, line.context);
+        let run = rest.iter().take_while(|next| (next.level, &next.text, next.context) == key).count();
         let level = serde_json::to_value(line.level).ok();
         if let Some(level) = level.as_ref().and_then(Value::as_str).filter(|level| *level != "output") {
             let _ = write!(out, "{level}: ");
@@ -189,20 +200,25 @@ fn frame(text: &str) -> String {
 }
 
 /// Studio's Output since the session last read it (or all Hangar keeps, with `all`), at most
-/// `limit` lines, the newest.
-pub fn read_output(session: &Session, all: bool, limit: Option<u32>) -> Result<String, String> {
+/// `limit` lines, the newest, only those at least as severe as `level` when given.
+pub fn read_output(session: &Session, all: bool, limit: Option<u32>, level: Option<Level>) -> Result<String, String> {
     let after = if all { None } else { Some(session.output_seen()) };
-    let (lines, cut) = newest(session, after, limit.unwrap_or(OUTPUT_LINES))?;
+    let (lines, cut) = newest(session, after, limit.unwrap_or(OUTPUT_LINES), level)?;
     if let Some(last) = lines.last() {
         session.saw_output(last.seq);
     }
     Ok(output(&lines, cut))
 }
 
-/// The newest `limit` Output lines after `after`, and whether older ones were left out: one more is
-/// asked for, to tell.
-fn newest(session: &Session, after: Option<u64>, limit: u32) -> Result<(Vec<OutputLine>, bool), String> {
-    let mut lines = session.call(&ReadOutput { after, limit: Some(limit + 1) })?.lines;
+/// The newest `limit` Output lines after `after` (at least as severe as `level`), and whether older
+/// ones were left out: one more is asked for, to tell.
+fn newest(
+    session: &Session,
+    after: Option<u64>,
+    limit: u32,
+    level: Option<Level>,
+) -> Result<(Vec<OutputLine>, bool), String> {
+    let mut lines = session.call(&ReadOutput { after, limit: Some(limit + 1), level, oldest: false })?.lines;
     let cut = lines.len() > limit as usize;
     if cut {
         lines = lines.split_off(lines.len() - limit as usize);
@@ -498,7 +514,7 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
     if let Some(test_args) = &args.args {
         call(session, StudioTool::Test, json!({ "args": test_args }), LuauContext::Edit)?;
     }
-    let before = session.call(&ReadOutput { after: None, limit: Some(1) })?.lines;
+    let before = session.call(&ReadOutput { after: None, limit: Some(1), level: None, oldest: false })?.lines;
     let mark = before.last().map_or(0, |line| line.seq).max(session.output_seen());
     let (names, loaded) = start(session, players).inspect_err(|_| {
         // One that got going after all ends too.
@@ -560,9 +576,20 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
     if !matches!(end, Ended::Failed(_)) {
         returned(session, &mut out);
     }
-    let (lines, cut) = newest(session, Some(mark), OUTPUT_LINES)?;
+    let (lines, cut) = newest(session, Some(mark), OUTPUT_LINES, None)?;
     if let Some(last) = lines.last() {
         session.saw_output(last.seq);
+    }
+    // A game that prints a lot pushes its first warnings and errors, often the ones that matter,
+    // out of the newest lines, so those come first.
+    if cut {
+        let shown = lines.first().map_or(u64::MAX, |line| line.seq);
+        let read =
+            ReadOutput { after: Some(mark), limit: Some(FIRST_PROBLEMS), level: Some(Level::Warning), oldest: true };
+        let first: Vec<OutputLine> = session.call(&read)?.lines.into_iter().filter(|line| line.seq < shown).collect();
+        if !first.is_empty() {
+            let _ = write!(out, "\nFirst warnings and errors:\n{}", output(&first, false));
+        }
     }
     match lines.is_empty() {
         true => out.push_str("\nNo output."),
@@ -1085,6 +1112,11 @@ fn change_with(
         let unfiled = results.iter().any(|result| result["path"].is_string() && result["file"].is_null());
         let single = actions.iter().any(|action| !matches!(action, InstanceAction::Delete));
         wrote(&mut out, reply.wrote.as_ref(), syncs(session) && single && unfiled);
+        // Rojo and Argon (whose results come unverified) never write Studio's changes to files.
+        let filed = results.iter().any(|result| result["file"].is_string());
+        if filed && reply.wrote.is_none() && reply.unverified.is_some() {
+            out.push_str("\nIts file was not changed, so its next sync can undo this; edit the file instead.");
+        }
     }
     Ok(out)
 }
@@ -1551,8 +1583,6 @@ fn invalid(error: serde_json::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use hangar_control::Level;
-
     use super::*;
 
     #[test]
@@ -1647,7 +1677,7 @@ mod tests {
 
     #[test]
     fn output_folds_repeats_and_stacks() {
-        let line = |seq, level, text: &str| OutputLine { seq, level, text: text.into() };
+        let line = |seq, level, text: &str| OutputLine { seq, level, context: LuauContext::Edit, text: text.into() };
         let lines = [
             line(1, Level::Error, "attempt to index nil"),
             line(2, Level::Info, "Stack Begin"),
@@ -1662,6 +1692,10 @@ mod tests {
             output(&lines, false),
             "error: attempt to index nil\n  at ServerScriptService.Main:3, ReplicatedStorage.Util:10\ntick (x2)\nwarning: tick"
         );
+        // Once a playtest prints too, each context's lines say where they come from.
+        let server = |seq, text: &str| OutputLine { context: LuauContext::Server, ..line(seq, Level::Error, text) };
+        let mixed = [line(1, Level::Error, "boom"), server(2, "boom"), server(3, "boom"), line(4, Level::Output, "hi")];
+        assert_eq!(output(&mixed, false), "[edit]\nerror: boom\n[server]\nerror: boom (x2)\n[edit]\nhi");
     }
 
     #[test]

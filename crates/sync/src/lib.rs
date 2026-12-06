@@ -468,6 +468,21 @@ impl Tree {
         self.node(id)?.owner.as_deref()
     }
 
+    /// The file (or directory) behind the instance at `names` from the root, for a place another
+    /// tool syncs, whose instances carry no Hangar id. None where a name is shared by siblings, so
+    /// it never names the wrong one.
+    pub fn owner_of_names(&self, names: &[String]) -> Option<&Path> {
+        let mut node = &self.root;
+        for name in names {
+            let mut found = node.children.iter().filter(|child| child.name == *name);
+            node = found.next()?.as_ref();
+            if found.next().is_some() {
+                return None;
+            }
+        }
+        node.owner.as_deref()
+    }
+
     /// The instances `path` makes (a script or model file, or a directory), outermost only: a
     /// model file's root, not everything inside it. A directory with an init file counts as that
     /// file's.
@@ -490,13 +505,14 @@ impl Tree {
     }
 
     /// A node's path in the place, names joined by `/` from below the root:
-    /// "ReplicatedStorage/Shared/Util".
+    /// "ReplicatedStorage/Shared/Util". A "/" or "\" in a name is escaped by "\", as the Studio
+    /// tools write paths (hangar_core::path_name).
     pub fn instance_path(&self, id: &str) -> Option<String> {
         self.entry(id)?;
         let mut names = Vec::new();
         let mut current = id;
         while let Some(parent) = self.parent_id(current) {
-            names.push(self.node(current)?.name.as_str());
+            names.push(self.node(current)?.name.replace('\\', "\\\\").replace('/', "\\/"));
             current = parent;
         }
         names.reverse();

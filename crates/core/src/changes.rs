@@ -26,7 +26,8 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
-/// One thing a change did. Paths are names from the DataModel, "StarterGui/Shop/Frame".
+/// One thing a change did. Paths are names from the DataModel, "StarterGui/Shop/Frame" (see
+/// `crate::path_name`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ChangeOp {
@@ -61,16 +62,14 @@ impl ChangeOp {
         }
     }
 
-    /// Where it happened: the parent an instance was made in, removed from or moved into, else
-    /// the instance itself.
-    fn place(&self) -> &str {
-        let path = self.path();
-        match self {
-            ChangeOp::Created { .. } | ChangeOp::Removed { .. } | ChangeOp::Moved { .. } => {
-                path.rsplit_once('/').map_or("", |(parent, _)| parent)
-            }
-            ChangeOp::Set { .. } | ChangeOp::Source { .. } => path,
+    /// Where it happened, as path parts (see `crate::path_parts`): the parent an instance was made
+    /// in, removed from or moved into, else the instance itself.
+    fn place(&self) -> Vec<&str> {
+        let mut parts = crate::path_parts(self.path());
+        if matches!(self, ChangeOp::Created { .. } | ChangeOp::Removed { .. } | ChangeOp::Moved { .. }) {
+            parts.pop();
         }
+        parts
     }
 }
 
@@ -100,7 +99,7 @@ pub fn summary<'a>(changes: impl IntoIterator<Item = &'a StudioChange>) -> Strin
                 ChangeOp::Set { .. } => set += 1,
                 ChangeOp::Source { .. } => scripts += 1,
             }
-            let names: Vec<&str> = op.place().split('/').filter(|n| !n.is_empty()).collect();
+            let names = op.place();
             shared = Some(match shared {
                 None => names,
                 Some(prefix) => prefix.into_iter().zip(names).take_while(|(a, b)| a == b).map(|(a, _)| a).collect(),
@@ -157,6 +156,9 @@ mod tests {
 
         let one = change(vec![set("StarterGui/Shop/Frame", "Size"), set("StarterGui/Shop/Frame", "Position")]);
         assert_eq!(summary([&one]), "Changed 2 properties in StarterGui/Shop/Frame");
+        // A "/" in a name is escaped, so it never splits the name.
+        let slashed = change(vec![set("StarterGui/HP\\/MP", "Size"), set("StarterGui/HP\\/XP", "Size")]);
+        assert_eq!(summary([&slashed]), "Changed 2 properties in StarterGui");
 
         let removed = change(vec![ChangeOp::Removed { path: "Workspace/Baseplate".into(), class: "Part".into() }]);
         let mut cut = change(vec![set("Lighting", "ClockTime")]);

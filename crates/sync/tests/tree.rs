@@ -291,6 +291,11 @@ fn owners_point_at_the_file_behind_each_node() {
     assert_eq!(named("ReplicatedStorage.Shared.Util"), Some(absolute("src/shared/Util.luau")));
     assert_eq!(named("ReplicatedStorage.Lib"), Some(absolute("lib/src/init.luau")));
     assert_eq!(named("ReplicatedStorage.Shared.Missing"), None);
+    // By names, as the Studio tools name instances in a place Rojo syncs.
+    let names = |path: &str| path.split('/').map(String::from).collect::<Vec<_>>();
+    let by_names = |path: &str| tree.owner_of_names(&names(path)).map(Path::to_path_buf);
+    assert_eq!(by_names(UTIL), Some(absolute("src/shared/Util.luau")));
+    assert_eq!(by_names("ReplicatedStorage/Shared/Missing"), None);
     assert!(tree.ignores_unknown(&id(&tree, "ReplicatedStorage/Config")));
     assert!(!tree.ignores_unknown(&id(&tree, "ReplicatedStorage/Shared")));
 }

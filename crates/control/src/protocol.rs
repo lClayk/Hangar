@@ -740,13 +740,19 @@ pub struct PlaytestStatus {
     pub unverified: Option<String>,
 }
 
-/// Reads the session's Studio Output, oldest first: lines after `after`, at most `limit`.
+/// Reads the session's Studio Output, oldest first: lines after `after`, at most `limit`, the
+/// newest unless `oldest`, and only those at least as severe as `level` when given. Warnings and
+/// errors stay longer than other lines, so a chatty game never pushes out its first errors.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ReadOutput {
     #[serde(default)]
     pub after: Option<u64>,
     #[serde(default)]
     pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<Level>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oldest: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -759,6 +765,9 @@ pub struct OutputLine {
     /// Increases by one per line, so `after` can resume.
     pub seq: u64,
     pub level: Level,
+    /// Where it was printed: Edit mode, or a playtest's server or client.
+    #[serde(default)]
+    pub context: LuauContext,
     pub text: String,
 }
 
@@ -1380,8 +1389,9 @@ mod tests {
         ] {
             assert_eq!(serde_json::from_value::<SyncReply>(serde_json::to_value(&reply).unwrap()).unwrap(), reply);
         }
-        let line = OutputLine { seq: 1, level: Level::Output, text: "hi".into() };
-        assert_eq!(serde_json::to_value(line).unwrap()["level"], "output");
+        let line = OutputLine { seq: 1, level: Level::Output, context: LuauContext::Server, text: "hi".into() };
+        assert_eq!(serde_json::to_value(&line).unwrap()["level"], "output");
+        assert_eq!(serde_json::to_value(line).unwrap()["context"], "server");
         assert_eq!(serde_json::to_value(Studio::Hidden).unwrap(), "hidden");
     }
 

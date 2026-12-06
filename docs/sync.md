@@ -445,7 +445,10 @@ plugin ...".
   (`defaults` counts them); a class Studio cannot create shows them all. `tree` shows siblings with
   the same name and class once with their `count`, not opened: a path names only the first anyway.
 - Bridge 20: `Door[2]` names the second child named Door, in Studio's order, and a change (or a
-  read with `strict`, as `script` edits do) refuses a name siblings share without one.
+  read with `strict`, as `script` edits do) refuses a name siblings share without one. A `/` or `\`
+  in a name is escaped with `\` in every path the tools take and write (`StarterGui/Hud/HP\/MP`),
+  and so in `Tree::instance_path`. Faces and Axes are lists of names, as Rojo writes them
+  (`["Top", "Front"]`, `["X", "Z"]`).
 
 `Server::studio` needs bridge 9 for `batch`, `children`, `unset`, and `paths` on set and move, since a
 bridge 8 would ignore them and answer as if it had made the whole change.
@@ -529,8 +532,11 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   nodes, the app puts them into a place built from the project, and `rojo syncback` (7.7 or later)
   writes the difference. Rojo is disconnected and its server stopped while files are written. Studio
   wins: files of instances it lacks go. `HangarId`s are stripped first.
-- While a Rojo server runs the app keeps `sourcemap.json` (`hangar_server::Sourcemap`). A Rojo or Argon
-  server that had come up and stops by itself starts again, at most 3 times a minute.
+- While a Rojo or Argon server runs the app keeps the project's tree (`hangar_server::Sourcemap`),
+  read by Hangar itself without running the tool: for Rojo it writes `sourcemap.json`, and for both
+  the Studio tools name each instance's file by its path (`Tree::owner_of_names`), so `script` edits
+  a script's Luau file. A name siblings share maps to no file. A Rojo or Argon server that had come
+  up and stops by itself starts again, at most 3 times a minute.
 - The poll's `status.rojo` (`{"state", "port", "error"}`) says where Rojo stands: the place reads
   Connected, or says what to do (accept the first sync, disconnect it from another server).
   `open_studio` returns once the bridge reports and never waits for Rojo; the Studio tools say when
@@ -626,7 +632,7 @@ base64; Hangar MCP refuses a larger model file before sending it. Start with
 | `sync` | `import` (`studio`, `path`, `name`), `select` (`path`), `build` (`path`) | as in the app |
 | `studio` | `{ "tool": "tree" \| "set" \| ..., "args", "context" }` | `{ result, wrote }`, see Bridge 8 |
 | `playtest` | `{ "action": "start", "players": 1 }` or `{ "action": "stop" }` | `{ running, players }` |
-| `output` | `{ "after", "limit" }` | `{ lines: [{ seq, level, text }] }`; Hangar MCP's `studio_output` keeps `after` per session |
+| `output` | `{ "after", "limit", "level", "oldest" }` | `{ lines: [{ seq, level, context, text }] }`, the newest `limit` unless `oldest`; warnings and errors outlast other lines (500 beyond the 2000 kept); Hangar MCP's `studio_output` keeps `after` per session |
 | `render` | `{ "instance", "width", "context", "player", "format", "quality", "devices" }` | `{ images: [{ path, width, height, label }] }` |
 
 The app answers these for the session's lane and everything else it offers; `hangar-sync serve`

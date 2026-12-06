@@ -15,7 +15,7 @@ use hangar_control::{
 use hangar_core::{Level, StudioWrite, SyncState};
 use serde_json::Value;
 
-use crate::{Context, Playtest, SYNC_TIMEOUT, Server, Status, TargetId};
+use crate::{Context, OutputLine, Playtest, SYNC_TIMEOUT, Server, Status, TargetId};
 
 /// Answers the control API with one target of `server`; every session shares it.
 pub struct Attach {
@@ -59,6 +59,7 @@ pub fn luau_result(result: Result<Value, String>) -> LuauResult {
                 .map(|(seq, line)| hangar_control::OutputLine {
                     seq: seq as u64 + 1,
                     level: Level::Output,
+                    context: LuauContext::Edit,
                     text: line.as_str().map_or_else(|| line.to_string(), str::to_string),
                 })
                 .collect();
@@ -126,15 +127,8 @@ impl Handler for Attach {
     }
 
     fn output(&self, _: SessionId, call: ReadOutput) -> Result<Output, ControlError> {
-        let limit = call.limit.unwrap_or(200).clamp(1, 500) as usize;
-        let after = call.after.unwrap_or(0);
-        let page = self.server.output(&self.target, after, Level::Output, limit).map_err(ControlError::bad)?;
-        let lines = page
-            .lines
-            .into_iter()
-            .map(|line| hangar_control::OutputLine { seq: line.seq, level: line.level, text: line.text })
-            .collect();
-        Ok(Output { lines })
+        let page = self.server.output(&self.target, &call).map_err(ControlError::bad)?;
+        Ok(Output { lines: page.lines.into_iter().map(OutputLine::into_control).collect() })
     }
 
     fn render(&self, _: SessionId, call: Render) -> Result<Rendered, ControlError> {
