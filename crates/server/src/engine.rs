@@ -1233,9 +1233,15 @@ impl Server {
     }
 
     /// The target's place file for a Studio the host opens, built in process with `attributes` on
-    /// ServerStorage (the one-time token its bridge activates with). The first poll of the Studio
-    /// that opens it starts at the tree's revision instead of matching the tree.
-    pub fn build_for_studio(&self, id: &TargetId, attributes: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+    /// ServerStorage (the one-time token its bridge activates with), over `base` when given (a
+    /// lane's published place; see `Tree::place_file_over`). The first poll of the Studio that
+    /// opens it starts at the tree's revision instead of matching the tree.
+    pub fn build_for_studio(
+        &self,
+        id: &TargetId,
+        attributes: &[(&str, &str)],
+        base: Option<&[u8]>,
+    ) -> Result<Vec<u8>, String> {
         let (sync, project) = {
             let mut state = self.lock();
             let target = state.target(id)?;
@@ -1245,9 +1251,9 @@ impl Server {
         let (bytes, revision) = match (&sync, project) {
             (Some(sync), _) => {
                 let tree = sync.tree();
-                (tree.place_file(attributes)?, Some(tree.revision()))
+                (tree.place_file_over(base, attributes)?, Some(tree.revision()))
             }
-            (None, Some(project)) => (Tree::open(&project)?.place_file(attributes)?, None),
+            (None, Some(project)) => (Tree::open(&project)?.place_file_over(base, attributes)?, None),
             (None, None) => return Err(format!("{id} has no Rojo project to build")),
         };
         self.lock().target(id)?.fresh = revision;

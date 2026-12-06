@@ -445,6 +445,8 @@ struct Restored {
 
 pub struct Engine {
     data_dir: PathBuf,
+    /// Gives a lane the place file it builds on (see `on_lane_base`).
+    lane_base: OnceLock<BaseHook>,
     /// Hangar Sync, the bridge port and the Studio tools.
     server: Arc<Server>,
     state: Mutex<State>,
@@ -458,6 +460,10 @@ pub struct Engine {
 /// What runs once Hangar closed a lane's Studio by itself, with its target and what closing it did
 /// with what lived only there.
 type SavedHook = Box<dyn Fn(&TargetId, &str) + Send + Sync>;
+
+/// What gives a lane, by its target, the place file its Studio's file is built on: None builds
+/// from its files alone, and an error keeps its Studio from opening.
+type BaseHook = Box<dyn Fn(&TargetId) -> Result<Option<Vec<u8>>, String> + Send + Sync>;
 
 /// The server's host: the app's engine, which it must not keep alive.
 struct AppHost(Weak<Engine>);
@@ -563,6 +569,7 @@ impl Engine {
             server: Server::new(data_dir.clone(), AppHost(engine.clone())),
             data_dir,
             state: Mutex::new(State { restored, syncing, ports, ..State::default() }),
+            lane_base: OnceLock::new(),
             saving: Mutex::new(()),
             emit: Box::new(emit),
             saved: OnceLock::new(),
@@ -853,6 +860,12 @@ impl Engine {
         }
         self.server.add_target(&id, folder, Some(project_file));
         Ok(id)
+    }
+
+    /// Sets what gives a lane the place its Studio's file is built on, such as its place's published
+    /// one, asked each time a lane's file is built. Set once; later calls are ignored.
+    pub fn on_lane_base(&self, hook: impl Fn(&TargetId) -> Result<Option<Vec<u8>>, String> + Send + Sync + 'static) {
+        let _ = self.lane_base.set(Box::new(hook));
     }
 
     /// Stop the lane's sync, close the Studio Hangar opened for it, and forget it. Its folder stays.
@@ -1562,14 +1575,19 @@ impl Engine {
     }
 
     /// Build the target's place file at `path` in process, with the one-time token its bridge
-    /// activates with and the bridge port that confirms it, when given.
+    /// activates with and the bridge port that confirms it, when given. A lane's is built over the
+    /// place `on_lane_base` gives it, if any.
     fn build_place(&self, id: &TargetId, path: &Path, token: Option<&str>) -> Result<(), String> {
         let port = bridge_port().to_string();
         let attributes = match token {
             Some(token) => vec![("HangarToken", token), ("HangarPort", port.as_str())],
             None => Vec::new(),
         };
-        let bytes = self.server.build_for_studio(id, &attributes)?;
+        let base = match self.lane_base.get().filter(|_| id.lane.is_some()) {
+            Some(hook) => hook(id)?,
+            None => None,
+        };
+        let bytes = self.server.build_for_studio(id, &attributes, base.as_deref())?;
         let places = path.parent().ok_or("Invalid place folder")?;
         std::fs::create_dir_all(places).map_err(|e| format!("Could not make {}: {e}", places.display()))?;
         hangar_core::write_atomic(path, &bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;

@@ -112,8 +112,10 @@ fn all() -> Vec<(Offered, Value)> {
                 "name": "lane",
                 "description": "Where you work on a place. In the game folder itself, open gives you the place's own \
                     Studio, the user's, opening it if needed; otherwise your lane: the place's folder in your working \
-                    copy, synced into a Studio of its own. Sessions in one working copy share it; separate true gives \
-                    you a Studio of your own. open gives the folder; edit files there; open again to change hidden or \
+                    copy, synced into a Studio of its own: a place built from the files or, where places says its \
+                    lanes start from the published place, a copy of that place with the files served in. Sessions \
+                    in one working copy share it; separate true gives you a Studio of your own. open gives the \
+                    folder; edit files there; open again to change hidden or \
                     keep_cursor. studio puts you in another open Studio instead, such as a baseplate. Outside every \
                     game, open puts you in a Studio connected to Hangar, by studio or place (its name or place ID). \
                     close closes a lane's Studio, ending its playtest first and saving what no file holds there to \
@@ -1153,6 +1155,9 @@ pub fn places(cwd: &Path, places: &[PlaceInfo], now: bool) -> String {
         let ids = if ids.is_empty() { "no place IDs".into() } else { ids.join(", ") };
         let folder = studio::shown(cwd, &place.folder.to_string_lossy());
         let _ = write!(text, "\n- {}: {folder}, {mode}, {ids}", place.name);
+        if place.published_lanes {
+            text.push_str("; its lanes start from the published place");
+        }
         if now && place.sync != SyncState::Off {
             text.push_str("; the user's Studio syncs it");
         }
@@ -1405,12 +1410,14 @@ mod tests {
             mode: SyncMode::Hangar,
             sync: SyncState::Off,
             lanes: 0,
+            published_lanes: name == "Arena",
         };
         let places = [place("Lobby", "/work"), place("Arena", "/work/places/Arena")];
         assert_eq!(
             super::places(Path::new("/work"), &places, false),
             "Places (folder, sync, place IDs):\n- Lobby: ., Hangar sync, test 123456\n- Arena: places/Arena, Hangar \
-             sync, test 123456\nStart with lane open on the place you work on."
+             sync, test 123456; its lanes start from the published place\nStart with lane open on the place you work \
+             on."
         );
     }
 

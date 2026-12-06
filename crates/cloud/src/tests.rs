@@ -30,8 +30,14 @@ type Canned = (u16, Vec<(&'static str, &'static str)>, String);
 /// Serves `responses` in order, one per request, and reports each request it saw.
 /// Returns a client pointed at it.
 fn serve(responses: Vec<Canned>) -> (Client, mpsc::Receiver<Seen>) {
+    serve_at(|_| responses)
+}
+
+/// `serve`, with responses made from the server's port, for answers that name its URL.
+fn serve_at(responses: impl FnOnce(u16) -> Vec<Canned>) -> (Client, mpsc::Receiver<Seen>) {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let port = server.server_addr().to_ip().unwrap().port();
+    let responses = responses(port);
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         for (status, headers, body) in responses {
@@ -304,4 +310,28 @@ fn experiences_and_names_come_from_the_public_apis_without_a_key() {
             ("/groups/v1/groups/7".into(), None)
         ]
     );
+}
+
+#[test]
+fn download_place_follows_the_location_without_the_key() {
+    let (client, seen) = serve_at(|port| {
+        let location = json!({ "location": format!("http://127.0.0.1:{port}/cdn/abc") });
+        vec![(200, vec![], location.to_string()), (200, vec![], "<roblox!place".into())]
+    });
+
+    let place = client.download_place(&ApiKey::new(FAKE_KEY), 123456, Some(7)).unwrap();
+    assert_eq!(place, b"<roblox!place");
+    let urls: Vec<_> = seen.try_iter().map(|s| (s.url.clone(), s.header("x-api-key").map(String::from))).collect();
+    assert_eq!(
+        urls,
+        [
+            ("/asset-delivery-api/v1/assetId/123456/version/7".to_string(), Some(FAKE_KEY.to_string())),
+            ("/cdn/abc".into(), None)
+        ]
+    );
+
+    // The CDN may send it gzipped.
+    let mut zipped = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut zipped, b"<roblox!place").unwrap();
+    assert_eq!(crate::places::gunzip(zipped.finish().unwrap()).unwrap(), b"<roblox!place");
 }

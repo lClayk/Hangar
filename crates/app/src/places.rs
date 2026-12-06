@@ -233,9 +233,9 @@ pub fn render_all(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
 }
 
 /// Place `index` of game `w` as one card: its row, what needs the user, then its lanes. Its
-/// switches (two-way, protected, playtest sync) live in its menu; the row tags what they change:
-/// Protected, One-way, Playtest sync. Its buttons act on the current game, which `w` must be by
-/// the time they are pressed.
+/// switches (two-way, protected, playtest sync, published lanes) live in its menu; the row tags
+/// what they change: Protected, One-way, Playtest sync, Published lanes. Its buttons act on the
+/// current game, which `w` must be by the time they are pressed.
 fn place_card(view: &Hangar, w: usize, index: usize, place: &Place, cx: &mut Context<Hangar>) -> AnyElement {
     let key = place_key(w, index);
     let workspace = &view.account.workspaces[w];
@@ -246,6 +246,8 @@ fn place_card(view: &Hangar, w: usize, index: usize, place: &Place, cx: &mut Con
     let protects = hangar && workspace.protects(place);
     let only_files = hangar && !place.flag(PlaceFlag::TwoWay);
     let playtest = hangar && view.settings.playtest_sync && place.flag(PlaceFlag::PlaytestSync);
+    let published = workspace.published(place).is_some() && place.mode != SyncMode::None;
+    let published_lanes = published && place.flag(PlaceFlag::PublishedLanes);
     let menu_open = w == view.current && view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Place(index));
     let more = format!("place-more-{w}-{index}");
     let old = old_bridge(view, sync, eid("place-bridge", key), cx);
@@ -305,6 +307,13 @@ fn place_card(view: &Hangar, w: usize, index: usize, place: &Place, cx: &mut Con
                                     tag("Playtest sync")
                                         .id(eid("place-playtest", key))
                                         .tip(tip("File edits also reach a running playtest's server")),
+                                )
+                            })
+                            .when(published_lanes, |d| {
+                                d.child(
+                                    tag("Published lanes")
+                                        .id(eid("place-published-lanes", key))
+                                        .tip(tip("Lanes start from a copy of the published place")),
                                 )
                             })
                             .when_some(sync.locked_by.clone(), |d, user| {

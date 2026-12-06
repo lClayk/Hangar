@@ -382,6 +382,19 @@ impl Hangar {
                         rows.push(item(Lead::Icon("file"), "Open journal folder", MenuAction::OpenJournal(index)));
                     }
                 }
+                // Lanes of a published place may start from a copy of it, checked while on.
+                if place.mode != hangar_core::SyncMode::None && self.workspace().published(place).is_some() {
+                    rows.push(Row::Rule);
+                    rows.push(Row::Item {
+                        lead: Lead::Icon("copy"),
+                        label: "Lanes start from the published place".into(),
+                        keys: None,
+                        danger: false,
+                        checked: place.flag(PlaceFlag::PublishedLanes),
+                        badge: 0,
+                        action: MenuAction::PlaceFlag(index, PlaceFlag::PublishedLanes),
+                    });
+                }
                 rows.push(Row::Rule);
                 rows.push(danger("trash", "Remove", MenuAction::RemovePlace(index)));
                 rows
