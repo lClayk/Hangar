@@ -363,11 +363,12 @@ pub(crate) fn diff(old: &Node, new: &Node, id: &str, patch: &mut Patch, errors: 
     patch.refs.extend(refs.set.into_iter().map(|((id, property), target)| SetRef { id, property, target }));
 }
 
-/// What a reference names before it is resolved: an instance of its own model file by index, or a
-/// `Rojo_Id`.
+/// What a reference names before it is resolved: an instance of its own model file by index, a
+/// `Rojo_Id`, or nothing (a model file's nil ref, which it holds as surely as the others).
 enum Pointer<'a> {
     File(&'a Path, u32),
     Rojo(&'a str),
+    Nil,
 }
 
 /// A node's id, and which of the added subtrees it is in (see [`use_files_refs`]).
@@ -391,6 +392,11 @@ impl<'a> AllRefs<'a> {
             for (property, target) in &node.refs {
                 self.refs.push((placed.clone(), property.as_str(), Pointer::File(owner, *target)));
             }
+            for (property, value) in &node.props {
+                if matches!(value, Variant::Ref(target) if target.is_none()) {
+                    self.refs.push((placed.clone(), property.as_str(), Pointer::Nil));
+                }
+            }
         }
         if let Some(reference) = node.reference_id() {
             self.rojo.entry(reference).and_modify(|slot| *slot = None).or_insert_with(|| Some(placed.clone()));
@@ -409,13 +415,14 @@ impl<'a> AllRefs<'a> {
         match pointer {
             Pointer::File(owner, index) => self.files.get(&(*owner, *index)),
             Pointer::Rojo(reference) => self.rojo.get(reference).and_then(Option::as_ref),
+            Pointer::Nil => None,
         }
     }
 }
 
 /// Every reference of the tree under `root` (the node `id`) as a build resolves it, by the
 /// referring node's id: each property with the id it points at, None where the files leave it
-/// unresolved. A hydrate compares them with Studio's once it has matched the ids.
+/// unresolved or nil. A hydrate compares them with Studio's once it has matched the ids.
 pub(crate) fn resolved_refs(root: &Node, id: &str) -> HashMap<Id, BTreeMap<String, Option<Id>>> {
     let mut all = AllRefs::default();
     all.walk(root, id, None, &HashMap::new());
@@ -432,7 +439,7 @@ pub(crate) fn resolved_refs(root: &Node, id: &str) -> HashMap<Id, BTreeMap<Strin
 /// version and added the subtrees `added`: those of each updated instance and those into it (its
 /// copy has none, and Studio may replace it), and those into or out of an added subtree (one
 /// between its own instances travels in its model). Each as a build resolves it; an updated
-/// instance's reference the files leave unresolved is set to nil.
+/// instance's reference the files leave nil or unresolved is set to nil.
 pub(crate) fn use_files_refs(root: &Node, updated: &[Id], added: &[Id]) -> Vec<SetRef> {
     let regions: HashMap<&str, usize> = added.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
     let mut all = AllRefs::default();

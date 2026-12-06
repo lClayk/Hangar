@@ -1493,6 +1493,21 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 				if differs then
 					listedDiffers[node.id] = listed(diverged.differs, node.id)
 				end
+				-- A reference the files set once but no longer do is nil in them: Studio still has the
+				-- Rojo_Target_ attribute their build or patch gave it, and they name none there.
+				for property in propertiesOf(hit.ClassName).refs do
+					local refs = node.refs
+					if type(refs) ~= "table" or refs[property] == nil then
+						local ok, value = pcall(hit.GetAttribute, hit, `Rojo_Target_{property}`)
+						if ok and value ~= nil then
+							if type(refs) ~= "table" then
+								refs = {}
+								node.refs = refs
+							end
+							refs[property] = ""
+						end
+					end
+				end
 				if type(node.refs) == "table" then
 					table.insert(referrers, { node = node, instance = hit })
 				end
@@ -1918,7 +1933,11 @@ function Sync.resolve(args: any): any
 	end
 	if args.keep == "files" then
 		recorded("Hangar: keep files", function()
+			-- References found apart that `refs` does not set are ones the files cleared (see
+			-- Sync.hydrate): nil, as the files have them.
+			local cleared: { [string]: { [string]: boolean } } = {}
 			for _, change in ipairs(if type(args.updated) == "table" then args.updated else {}) do
+				cleared[change.id] = refsDiffer[change.id]
 				update(change)
 				statesDiffer[change.id] = nil
 				refsDiffer[change.id] = nil
@@ -1927,6 +1946,20 @@ function Sync.resolve(args: any): any
 				add(addition)
 			end
 			setRefs(args.refs)
+			for _, entry in ipairs(if type(args.refs) == "table" then args.refs else {}) do
+				local apart = if type(entry) == "table" then cleared[entry.id] else nil
+				if apart and type(entry.property) == "string" then
+					apart[entry.property] = nil
+				end
+			end
+			for id, properties in cleared do
+				local instance = ids[id]
+				for property in if instance then properties else {} do
+					pcall(function()
+						(instance :: any)[property] = nil
+					end)
+				end
+			end
 			for _, key in ipairs(if type(args.discard) == "table" then args.discard else {}) do
 				local instance = if type(key) == "string" then extras[key] else nil
 				if instance then

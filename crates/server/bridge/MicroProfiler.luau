@@ -7,7 +7,8 @@
 --
 -- MicroProfilerService speaks only to Roblox's LibMP library, which Hangar does not ship: the first
 -- capture in a Studio loads it from the Creator Store, where Roblox publishes it (LibMP's readme
--- links the asset), and keeps it while the Studio runs.
+-- links the asset), and keeps it while the Studio runs. It runs with the bridge's powers, so it is
+-- loaded only while Roblox's group still owns the asset.
 --
 -- A capture records into a LibMP memory stream, which keeps every frame; Studio's live history
 -- keeps only what fits its memory, as few as a dozen frames when busy. Without a stream it falls
@@ -16,11 +17,12 @@
 
 local EncodingService = game:GetService("EncodingService")
 local InsertService = game:GetService("InsertService")
+local MarketplaceService = game:GetService("MarketplaceService")
 
 local MicroProfiler = {}
 
--- Roblox's LibMP on the Creator Store, published by Roblox Resources.
-local LIBMP_ASSET = 109009378620272
+-- Roblox's LibMP on the Creator Store, and the group that publishes it (Roblox Resources).
+local LIBMP_ASSET, LIBMP_GROUP = 109009378620272, 3529469
 -- A capture's length in seconds: the default and the most.
 local SECONDS, MAX_SECONDS = 1, 10
 -- The user slot (1 to 4) a stream finalizes into; it is cleared after.
@@ -41,10 +43,25 @@ local NO_FRAMES = "MicroProfiler recorded no frames. Studio draws frames only wh
 
 local libmp: any = nil
 
--- Roblox's LibMP, loaded from the Creator Store on first use.
+-- Roblox's LibMP, loaded from the Creator Store on first use once its owner is checked.
 local function loadLibMP(): any
 	if libmp then
 		return libmp
+	end
+	local okInfo, info = pcall(function()
+		return MarketplaceService:GetProductInfo(LIBMP_ASSET, Enum.InfoType.Asset)
+	end)
+	local creator = if okInfo and type(info) == "table" and type(info.Creator) == "table" then info.Creator else nil
+	if not creator then
+		local why = if okInfo then "its details name no creator" else tostring(info)
+		error(`Could not check who publishes LibMP (Creator Store asset {LIBMP_ASSET}): {why}`, 0)
+	end
+	if creator.CreatorType ~= "Group" or creator.CreatorTargetId ~= LIBMP_GROUP then
+		error(
+			`Hangar did not load LibMP: Creator Store asset {LIBMP_ASSET} belongs to {tostring(creator.Name)}, not `
+				.. `Roblox Resources (group {LIBMP_GROUP}), so its code may not be Roblox's`,
+			0
+		)
 	end
 	local objects: { Instance } = {}
 	local ok, problem = pcall(function()
