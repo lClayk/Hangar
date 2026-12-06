@@ -93,7 +93,8 @@ pub const SERVICE_ATTRIBUTES_BRIDGE: u32 = 12;
 /// The first bridge that adds a service new to the project (`service` in a patch's `added`).
 pub const NEW_SERVICE_BRIDGE: u32 = 20;
 /// The first bridge that takes only the files' properties onto an instance they share with the
-/// place (`keys` in a patch); an older one copies the whole model over it.
+/// place (`keys` in a patch); an older one would copy the whole model over it, so it never gets
+/// those updates.
 const SHARED_BRIDGE: u32 = 21;
 /// The first bridge that says what lives only in its Studio (see `Server::studio_only`).
 const UNSAVED_BRIDGE: u32 = 21;
@@ -1380,6 +1381,7 @@ impl Server {
             let Some(sync) = target.hangar.clone() else { return answer };
             let owned = b.writes() && !b.sync.owned_sent;
             let states = b.status.bridge.is_some_and(|v| v >= STATE_BRIDGE);
+            let shared = b.status.bridge.is_some_and(|v| v >= SHARED_BRIDGE);
             let next = match b.sync.at {
                 // A protected target's Studios are matched, never sent file changes; one choosing a
                 // side gets nothing until it has.
@@ -1391,7 +1393,7 @@ impl Server {
             match next {
                 Ok(next) => {
                     let next = next.map(|q| (q.revision, q.for_bridge(bridge)));
-                    if let Some((revision, patch)) = next {
+                    if let Some((revision, mut patch)) = next {
                         // The bridge a patch's shared changes need; older ones skip them (or fail on a new service).
                         let needs = patch["updated"].as_array().into_iter().flatten().filter_map(|u| {
                             let keys = u.get("keys").map(|_| SHARED_BRIDGE);
@@ -1401,6 +1403,11 @@ impl Server {
                         let added = patch["added"].as_array().into_iter().flatten();
                         let services = added.filter(|a| a.get("service").is_some()).map(|_| NEW_SERVICE_BRIDGE);
                         let needs = needs.chain(services).max();
+                        // An older bridge would copy the whole model over an instance the files share
+                        // with the place, so it skips those updates as it skips what it cannot read.
+                        if let Some(Value::Array(updated)) = patch.get_mut("updated").filter(|_| !shared) {
+                            updated.retain(|u| u.get("keys").is_none());
+                        }
                         answer.insert("sync".into(), patch);
                         if let Some(b) = state.bridges.get_mut(&bridge) {
                             b.sync.sent = Some(revision);

@@ -44,7 +44,7 @@ cargo test --workspace
 | `renders/` | The newest 20 renders. |
 | `luau-lsp/` | Roblox type definitions (refreshed weekly) and sourcemaps. |
 | `docs/` | Roblox engine reference pages agents looked up (refreshed weekly). |
-| `bridge.json` | The installed Studio plugin's version. |
+| `bridge.json` | The installed Studio plugin's version and build. |
 | `control.json` | The running app's control API (port, token, bridge port). |
 | `logs/hangar.log` | Starts, exits, panics and crashes; `hangar.live` marks a running host. |
 | `logs/telemetry.log` | Every event sent (see the [privacy policy](../PRIVACY.md)). |

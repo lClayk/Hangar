@@ -11,10 +11,53 @@ pub const BRIDGE_PLUGIN: &str = "HangarBridge.rbxm";
 /// The `VERSION` in bridge/HangarBridge.luau; raise both together.
 pub const BRIDGE_VERSION: u32 = 21;
 const BRIDGE_SCRIPT: &str = include_str!("../bridge/HangarBridge.luau");
-const SYNC_MODULE: &str = include_str!("../bridge/Sync.luau");
-const TOOLS_MODULE: &str = include_str!("../bridge/Tools.luau");
-const WIDGET_MODULE: &str = include_str!("../bridge/Widget.luau");
-const MICROPROFILER_MODULE: &str = include_str!("../bridge/MicroProfiler.luau");
+/// The HangarBridge Script's ModuleScripts, by name.
+const MODULES: [(&str, &str); 4] = [
+    ("Sync", include_str!("../bridge/Sync.luau")),
+    ("Tools", include_str!("../bridge/Tools.luau")),
+    ("Widget", include_str!("../bridge/Widget.luau")),
+    ("MicroProfiler", include_str!("../bridge/MicroProfiler.luau")),
+];
+/// The line in HangarBridge.luau that the plugin build replaces with this build's id.
+const BUILD_LINE: &str = "local BUILD = \"\"";
+
+/// This build of the bridge: a hash of its Luau sources, which the bridge reports as `build` (16 hex
+/// digits). Two builds that both report BRIDGE_VERSION can differ in what they take, so only this
+/// exact build counts as BRIDGE_VERSION (see `effective_version`), and VERSION need not change
+/// for an unreleased edit.
+pub const BRIDGE_BUILD: u64 = build_id(BRIDGE_SCRIPT, &MODULES);
+
+/// FNV-1a over the script and each module's name and source, each followed by a 0xff byte (never
+/// in UTF-8), so text moved between them changes it too.
+const fn build_id(script: &str, modules: &[(&str, &str)]) -> u64 {
+    const fn eat(mut hash: u64, text: &str) -> u64 {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            hash = (hash ^ bytes[i] as u64).wrapping_mul(0x0100_0000_01b3);
+            i += 1;
+        }
+        (hash ^ 0xff).wrapping_mul(0x0100_0000_01b3)
+    }
+    let mut hash = eat(0xcbf2_9ce4_8422_2325, script);
+    let mut i = 0;
+    while i < modules.len() {
+        hash = eat(eat(hash, modules[i].0), modules[i].1);
+        i += 1;
+    }
+    hash
+}
+
+/// The version a bridge that reports `version` and `build` counts as: BRIDGE_VERSION only for this
+/// exact build, and one older for any other build of it (one from before builds were reported
+/// included), so it is offered Update bridge and never sent what only this build takes.
+pub fn effective_version(version: u32, build: Option<&str>) -> u32 {
+    let current = build.and_then(|build| u64::from_str_radix(build, 16).ok()) == Some(BRIDGE_BUILD);
+    match version == BRIDGE_VERSION && !current {
+        true => version - 1,
+        false => version,
+    }
+}
 
 /// What an installed bridge was built from, recorded as bridge.json in Hangar's data folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +68,16 @@ pub struct BridgeBuild {
     /// not trusted.
     #[serde(default)]
     pub size: u64,
+    /// Its BRIDGE_BUILD, in hex; missing in records from before builds were recorded.
+    #[serde(default)]
+    pub build: Option<String>,
+}
+
+impl BridgeBuild {
+    /// The version the installed bridge counts as (see `effective_version`).
+    pub fn version(&self) -> u32 {
+        effective_version(self.bridge, self.build.as_deref())
+    }
 }
 
 /// Studio's local plugins folder: %LOCALAPPDATA%\Roblox\Plugins on Windows, ~/Documents/Roblox/Plugins
@@ -45,15 +98,11 @@ pub fn plugins_dir() -> Option<PathBuf> {
     Some(local.join("Roblox").join("Plugins"))
 }
 
-/// The bridge plugin: the HangarBridge Script with its Sync, Tools, Widget and MicroProfiler ModuleScripts.
+/// The bridge plugin: the HangarBridge Script, with this build's id in it, and its ModuleScripts.
 pub fn bridge_plugin() -> Vec<u8> {
-    let modules = [
-        ("ModuleScript", "Sync", SYNC_MODULE),
-        ("ModuleScript", "Tools", TOOLS_MODULE),
-        ("ModuleScript", "Widget", WIDGET_MODULE),
-        ("ModuleScript", "MicroProfiler", MICROPROFILER_MODULE),
-    ];
-    hangar_sync::script_model(("Script", "HangarBridge", BRIDGE_SCRIPT), &modules)
+    let script = BRIDGE_SCRIPT.replacen(BUILD_LINE, &format!("local BUILD = \"{BRIDGE_BUILD:016x}\""), 1);
+    let modules = MODULES.map(|(name, source)| ("ModuleScript", name, source));
+    hangar_sync::script_model(("Script", "HangarBridge", script.as_str()), &modules)
 }
 
 /// The installed bridge's build, if Hangar installed the plugin now in `plugins`.
@@ -74,7 +123,8 @@ pub fn install_bridge(plugins: &Path, data_dir: &Path) -> Result<String, String>
         .and_then(|()| std::fs::rename(&partial, plugins.join(BRIDGE_PLUGIN)))
         .map_err(|e| format!("Could not install the plugin: {e}"))?;
     // Only used to tell when the bridge needs updating; the plugin works without it.
-    let built = BridgeBuild { bridge: BRIDGE_VERSION, size: plugin.len() as u64 };
+    let build = Some(format!("{BRIDGE_BUILD:016x}"));
+    let built = BridgeBuild { bridge: BRIDGE_VERSION, size: plugin.len() as u64, build };
     let _ = std::fs::create_dir_all(data_dir);
     let _ = std::fs::write(data_dir.join("bridge.json"), serde_json::to_vec(&built).map_err(|e| e.to_string())?);
     Ok(format!("Installed bridge {BRIDGE_VERSION}. Open Studios load it on their next start."))
@@ -91,6 +141,30 @@ mod tests {
     }
 
     #[test]
+    fn the_build_id_changes_with_any_bridge_source() {
+        assert_eq!(build_id(BRIDGE_SCRIPT, &MODULES), BRIDGE_BUILD);
+        assert_ne!(build_id(&format!("{BRIDGE_SCRIPT} "), &MODULES), BRIDGE_BUILD);
+        for (i, (name, source)) in MODULES.iter().enumerate() {
+            let edited = format!("{source} ");
+            let mut modules: [(&str, &str); 4] = MODULES;
+            modules[i].1 = &edited;
+            assert_ne!(build_id(BRIDGE_SCRIPT, &modules), BRIDGE_BUILD, "{name}");
+        }
+        // Only this build counts as BRIDGE_VERSION, as a poll reads it; any other build of it, or
+        // none, is one older.
+        let reads = |status: serde_json::Value| {
+            let poll = serde_json::json!({ "placeId": 1, "status": status });
+            serde_json::from_value::<crate::bridge::Poll>(poll).unwrap().status.bridge
+        };
+        let this = format!("{BRIDGE_BUILD:016x}");
+        assert_eq!(reads(serde_json::json!({ "bridge": BRIDGE_VERSION, "build": this })), Some(BRIDGE_VERSION));
+        let other = serde_json::json!({ "bridge": BRIDGE_VERSION, "build": "0123456789abcdef" });
+        assert_eq!(reads(other), Some(BRIDGE_VERSION - 1));
+        assert_eq!(reads(serde_json::json!({ "bridge": BRIDGE_VERSION })), Some(BRIDGE_VERSION - 1));
+        assert_eq!(reads(serde_json::json!({ "bridge": 3 })), Some(3));
+    }
+
+    #[test]
     fn the_installed_plugin_is_the_bridge_script_with_its_modules() {
         let dir = tempfile::tempdir().unwrap();
         let (plugins, data) = (dir.path().join("plugins"), dir.path().join("data"));
@@ -103,20 +177,23 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!((script.name.as_str(), script.class.as_str()), ("HangarBridge", "Script"));
-        assert_eq!(source(script), BRIDGE_SCRIPT);
+        // The script carries this build's id in place of its BUILD line.
+        let build = format!("{BRIDGE_BUILD:016x}");
+        assert_eq!(BRIDGE_SCRIPT.matches(BUILD_LINE).count(), 1);
+        assert_eq!(source(script), BRIDGE_SCRIPT.replace(BUILD_LINE, &format!("local BUILD = \"{build}\"")));
         let modules: Vec<_> = script.children().iter().map(|child| dom.get_by_ref(*child).unwrap()).collect();
         let modules: Vec<_> = modules.iter().map(|m| (m.name.as_str(), m.class.as_str(), source(m))).collect();
-        assert_eq!(
-            modules,
-            [
-                ("Sync", "ModuleScript", SYNC_MODULE.into()),
-                ("Tools", "ModuleScript", TOOLS_MODULE.into()),
-                ("Widget", "ModuleScript", WIDGET_MODULE.into()),
-                ("MicroProfiler", "ModuleScript", MICROPROFILER_MODULE.into())
-            ]
-        );
-        let built = BridgeBuild { bridge: BRIDGE_VERSION, size: file.len() as u64 };
-        assert_eq!(installed_bridge(&plugins, &data), Some(built));
+        let names = ["Sync", "Tools", "Widget", "MicroProfiler"];
+        let expected = MODULES.iter().map(|(name, source)| (*name, "ModuleScript", source.to_string()));
+        let expected: Vec<_> = expected.collect();
+        assert_eq!(MODULES.map(|(name, _)| name), names);
+        assert_eq!(modules, expected);
+        let built = BridgeBuild { bridge: BRIDGE_VERSION, size: file.len() as u64, build: Some(build) };
+        assert_eq!(installed_bridge(&plugins, &data).map(|b| (b.version(), b)), Some((BRIDGE_VERSION, built)));
+        // A record from before builds were recorded counts as one older.
+        let old = serde_json::json!({ "bridge": BRIDGE_VERSION, "size": file.len() });
+        std::fs::write(data.join("bridge.json"), old.to_string()).unwrap();
+        assert_eq!(installed_bridge(&plugins, &data).map(|b| b.version()), Some(BRIDGE_VERSION - 1));
         // A record left from another plugin file does not count.
         std::fs::write(plugins.join(BRIDGE_PLUGIN), b"another plugin").unwrap();
         assert_eq!(installed_bridge(&plugins, &data), None);

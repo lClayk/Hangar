@@ -258,8 +258,15 @@ fn a_nested_project_reloads_with_its_own_rules() {
     let helper = id(&tree, "ReplicatedStorage/Lib/Helper");
     let nested = dir.path().join("lib/default.project.json");
     write(&nested, r#"{ "name": "Lib", "globIgnorePaths": ["src/Helper.luau"], "tree": { "$path": "src" } }"#);
-    let patch = tree.refresh(&[nested]).unwrap();
+    let patch = tree.refresh(std::slice::from_ref(&nested)).unwrap();
     assert_eq!(patch.removed, vec![helper]);
+
+    // Argon's name for them, ignoreGlobs, ignores files too.
+    write(&nested, r#"{ "name": "Lib", "tree": { "$path": "src" } }"#);
+    tree.refresh(std::slice::from_ref(&nested)).unwrap();
+    let helper = id(&tree, "ReplicatedStorage/Lib/Helper");
+    write(&nested, r#"{ "name": "Lib", "ignoreGlobs": ["src/Helper.luau"], "tree": { "$path": "src" } }"#);
+    assert_eq!(tree.refresh(&[nested]).unwrap().removed, vec![helper]);
 }
 
 #[test]

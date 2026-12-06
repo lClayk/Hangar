@@ -739,7 +739,11 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
 ## Bridge 21
 
 Bridge 20 shipped twice, before and after its hydrate format changed, so Hangar cannot tell the two
-apart and treats both as old.
+apart and treats both as old. So that it never happens again, bridge 21 reports `build` in its
+status, a hash of its Luau sources that Hangar writes into the plugin as it builds it
+(`BRIDGE_BUILD`). Only the build this Hangar carries counts as 21. Any other build of 21, and one
+from before builds were reported, counts as 20 everywhere: Settings offers Update, and every version
+gate below treats it as 20. The same goes for the build recorded in `bridge.json` at install.
 
 - **Hydrate.** Each key is compared alone, attributes and tags hash their sorted entries, and
   `refs` are compared (see Divergence). Siblings alike are still found by the sum of their hashes,
@@ -752,8 +756,9 @@ apart and treats both as old.
   hint.
 - **Write.** `expect` needs bridge 21 (see Strict changes).
 - **Shared instances.** An update's `keys` names the properties the bridge copies from its `model`
-  onto an instance the files share with the place (see Bridge messages). An older bridge copies the
-  whole model over it, so its target warns to update it (`SHARED_BRIDGE`).
+  onto an instance the files share with the place (see Bridge messages). An older bridge would copy
+  the whole model over it, so it is sent the patch without those updates, and its target warns to
+  update it (`SHARED_BRIDGE`).
 - **Unsaved.** Before Hangar closes a lane's Studio (`Engine::close_studio`, and on quit or after a
   restart for lanes no session claimed), it sends `unsaved`. The bridge first sends edits waiting for
   two-way sync, then posts `{ "groups": [{ "parent", "count", "data": "<base64 rbxm>" }], "terrain" }`

@@ -64,7 +64,8 @@ pub struct OpenStudio {
 pub struct BridgeStatus {
     /// The plugin file is in Studio's Plugins folder.
     pub installed: bool,
-    /// The installed bridge's version, when Hangar recorded it.
+    /// The installed bridge's version, when Hangar recorded it; another build of `bundled` than
+    /// this Hangar's counts as the version before it.
     pub version: Option<u32>,
     /// The bridge version this Hangar carries.
     pub bundled: u32,

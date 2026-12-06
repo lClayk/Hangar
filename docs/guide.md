@@ -166,7 +166,7 @@ Profiling with `profile scene` and breakpoints need Studio beta features (Scene 
 
 ## Studio plugin
 
-Install or update it in Settings > Agents. While Hangar runs, every Studio connects to it on its own, so agents can use the Studio tools there; it syncs only a place whose sync is on, and connecting never starts a sync. Each Studio asks once as it opens, then again every few seconds while Hangar is closed. The Hangar button in the Plugins tab shows the connection; Disconnect keeps that Studio out until it closes. For `hangar-sync serve`, click it, then Connect. With Settings > Agents > Open synced scripts in your editor on, a script Hangar syncs from a file opens in your editor (Open files in) when you open it in Studio, as Rojo's Open Scripts Externally does. Hangar carries plugin version 21; when a feature needs a newer plugin than yours, Hangar says so.
+Install or update it in Settings > Agents. While Hangar runs, every Studio connects to it on its own, so agents can use the Studio tools there; it syncs only a place whose sync is on, and connecting never starts a sync. Each Studio asks once as it opens, then again every few seconds while Hangar is closed. The Hangar button in the Plugins tab shows the connection; Disconnect keeps that Studio out until it closes. For `hangar-sync serve`, click it, then Connect. With Settings > Agents > Open synced scripts in your editor on, a script Hangar syncs from a file opens in your editor (Open files in) when you open it in Studio, as Rojo's Open Scripts Externally does. Hangar carries plugin version 21; when a feature needs a newer plugin than yours, Hangar says so. A plugin another Hangar build installed counts as older, even with the same version, so Settings offers Update.
 
 ## Skills
 
