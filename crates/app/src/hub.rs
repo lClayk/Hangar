@@ -1915,7 +1915,7 @@ impl Hub {
     fn settle_game(&self, session: SessionId) {
         let mut state = self.lock();
         let Some(s) = state.sessions.get(&session).filter(|s| s.workspace.is_none()) else { return };
-        let lanes = s.lanes.get(&None).into_iter().chain(s.lanes.values());
+        let mut lanes = s.lanes.get(&None).into_iter().chain(s.lanes.values());
         let found = lanes.find_map(|lane| Some((game_of(&state.account, &lane.target)?, lane.clone())));
         let (game, lane) = found.unzip();
         if game == s.joined {
