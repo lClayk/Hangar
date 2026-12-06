@@ -69,7 +69,7 @@ pub struct Poll {
     #[serde(default)]
     pub context: Context,
     /// Bridges before 4 call it `rojo`.
-    #[serde(default, alias = "rojo")]
+    #[serde(default, alias = "rojo", deserialize_with = "Reported::effective")]
     pub status: Reported,
     #[serde(default)]
     pub result: Option<CommandResult>,
@@ -150,8 +150,12 @@ pub(crate) struct Changes {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reported {
+    /// Its version, as `effective_version` counts it once read from a poll.
     #[serde(default)]
     pub bridge: Option<u32>,
+    /// Its build id (bridge 21; see BRIDGE_BUILD).
+    #[serde(default)]
+    pub build: Option<String>,
     /// The playtest an Edit bridge started, "play", "run" or "multi", or "studio" for one the user
     /// started in Studio (bridge 20).
     #[serde(default)]
@@ -168,6 +172,17 @@ pub struct Reported {
     /// Another tool that wrote to its Studio in the last minutes (bridge 13).
     #[serde(default)]
     pub other_sync: Option<SyncTool>,
+}
+
+impl Reported {
+    /// Read what a bridge says, with its version as the one it counts as: another build of
+    /// BRIDGE_VERSION than this Hangar's takes only what the version before it takes.
+    fn effective<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let mut reported = Self::deserialize(from)?;
+        let build = reported.build.as_deref();
+        reported.bridge = reported.bridge.map(|version| crate::plugin::effective_version(version, build));
+        Ok(reported)
+    }
 }
 
 /// A sync tool the bridge recognizes by its steps in Studio's undo history.

@@ -103,6 +103,9 @@ local Tools = require(script.Tools)
 local Widget = require(script.Widget)
 
 local VERSION = 21
+-- This build's id, which Hangar writes in when it builds the plugin (BRIDGE_BUILD in plugin.rs). Hangar
+-- counts another build of this VERSION as the one before it.
+local BUILD = ""
 -- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
@@ -398,6 +401,7 @@ local function status()
 	end
 	return {
 		bridge = VERSION,
+		build = BUILD,
 		playtest = playing or (if edit and not StudioTestService.EditModeActive then "studio" else nil),
 		players = if playing then players elseif not edit then #Players:GetPlayers() else nil,
 		playtestError = if edit then playtestError else nil,

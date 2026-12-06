@@ -147,13 +147,19 @@ impl Project {
             blocked: place_ids("blockedPlaceIds")?.unwrap_or_default(),
         };
         let tree = ProjectNode::parse(map.get("tree").ok_or("the project has no \"tree\"")?, "tree")?;
-        let glob_ignore_paths = match map.get("globIgnorePaths") {
-            Some(Value::Array(items)) => {
-                items.iter().map(|v| string(v, "globIgnorePaths entries")).collect::<Result<_, _>>()?
+        // Argon calls globIgnorePaths ignoreGlobs, and emitLegacyScripts legacyScripts. Rojo refuses a
+        // project with keys it does not know, so only an Argon project has these, and both are read.
+        let mut glob_ignore_paths = Vec::new();
+        for key in ["globIgnorePaths", "ignoreGlobs"] {
+            match map.get(key) {
+                Some(Value::Array(items)) => {
+                    let entries = items.iter().map(|v| string(v, &format!("{key} entries")));
+                    glob_ignore_paths.extend(entries.collect::<Result<Vec<_>, _>>()?);
+                }
+                Some(_) => return Err(format!("{key} must be an array")),
+                None => {}
             }
-            Some(_) => return Err("globIgnorePaths must be an array".into()),
-            None => Vec::new(),
-        };
+        }
         let sync_rules = match map.get("syncRules") {
             Some(Value::Array(items)) => items
                 .iter()
@@ -170,7 +176,8 @@ impl Project {
             Some(_) => return Err("syncRules must be an array".into()),
             None => Vec::new(),
         };
-        let emit_legacy_scripts = map.get("emitLegacyScripts").and_then(Value::as_bool);
+        let legacy = map.get("emitLegacyScripts").or_else(|| map.get("legacyScripts"));
+        let emit_legacy_scripts = legacy.and_then(Value::as_bool);
         Ok(Project { name, places, tree, glob_ignore_paths, sync_rules, emit_legacy_scripts })
     }
 }

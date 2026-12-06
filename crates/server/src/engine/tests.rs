@@ -310,6 +310,38 @@ fn a_studio_whose_bridge_skips_service_properties_is_told_to_update() {
 }
 
 #[test]
+fn an_older_bridge_never_gets_an_update_meant_for_one_the_files_share() {
+    // Bridge 21 takes only the files' properties onto a shared instance (`keys`); an older one
+    // would copy the whole model over it and wipe what only Studio set, so it skips the update.
+    let (_dir, server, _host, lane) = hangar_lane();
+    server.report_bridge(1, writer(None, SHARED_BRIDGE - 1), None);
+    server.report_bridge(2, writer(None, SHARED_BRIDGE), None);
+    assert_eq!(next(&server, 2).unwrap().0, "hydrate");
+    let project = std::path::absolute(server.status(&lane).unwrap().folder.join("default.project.json")).unwrap();
+    let text = std::fs::read_to_string(&project).unwrap();
+    let set = |reset: bool| {
+        let gui = format!(
+            r#""Gui": {{"$className": "ScreenGui", "$ignoreUnknownInstances": true,
+                "$properties": {{"ResetOnSpawn": {reset}}}}}, "Main""#
+        );
+        std::fs::write(&project, text.replace(r#""Main""#, &gui)).unwrap();
+        let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+        server.on_files(&lane, &sync, vec![project.clone()]);
+    };
+    set(false);
+    for bridge in [1, 2] {
+        assert_eq!(next(&server, bridge).unwrap().1["added"].as_array().map(Vec::len), Some(1));
+    }
+    server.report_bridge(1, writer(Some(1), SHARED_BRIDGE - 1), None);
+    server.report_bridge(2, writer(Some(1), SHARED_BRIDGE), None);
+    set(true);
+    assert_eq!(next(&server, 2).unwrap().1["updated"][0]["keys"], json!(["ResetOnSpawn"]));
+    assert_eq!(next(&server, 1).unwrap().1["updated"], json!([]));
+    let warning = server.status(&lane).unwrap().sync.warning.unwrap_or_default();
+    assert!(warning.contains(&format!("bridge {}, which misses", SHARED_BRIDGE - 1)), "{warning}");
+}
+
+#[test]
 fn the_barrier_waits_for_the_studio_a_call_uses_and_names_why_it_cannot_sync() {
     let (_dir, server, _host, lane) = hangar_lane();
     server.report_bridge(1, synced(None), None);

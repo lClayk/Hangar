@@ -4094,7 +4094,7 @@ fn bridge_status(data: &Path) -> BridgeStatus {
     let plugins = install::plugins_dir().unwrap_or_default();
     BridgeStatus {
         installed: plugins.join(install::BRIDGE_PLUGIN).is_file(),
-        version: install::installed_bridge(&plugins, data).map(|b| b.bridge),
+        version: install::installed_bridge(&plugins, data).map(|b| b.version()),
         bundled: install::BRIDGE_VERSION,
         installing: false,
         last: None,
