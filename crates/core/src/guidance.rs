@@ -109,7 +109,9 @@ starts it); otherwise your lane, the place's folder in your working copy synced 
 sessions in the same working copy. separate true gives you a Studio of your own; studio with a number from sync \
 status puts you in another open Studio, such as a baseplate. Subagents sharing your connection share your lane unless \
 each passes its own owner (a short key) on every lane and Studio call; with separate true each owner gets a Studio. \
-Closing a lane saves what you changed only in its Studio as models in .hangar/unsaved. sync status shows what \
+Before a lane's Studio closes (lane close, the user, idle close, quitting), Hangar saves each instance there that no \
+file holds, made with instance, run_luau or by hand, as models in .hangar/unsaved in the lane's folder; it keeps the \
+Studio open when that fails. A Rojo or Argon lane cannot tell, so nothing is saved there. sync status shows what \
 synced and which files failed to load; check, listed when luau-lsp is installed, type checks them. \
 A lane's Studio opens a place built from the files alone: it holds only what the files hold, so a map, UI or assets \
 kept only in the published place are missing, and DataStores and other services that need a published place fail in \

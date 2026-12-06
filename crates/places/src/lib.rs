@@ -27,7 +27,7 @@
 //! engine.set_also(&place, Some(test_place_id))?;      // its test place's Studios belong to it too
 //! engine.add_studio("studio:123", StudioPlace::Published { .. }, cwd)?;  // any open Studio, for its tools
 //! engine.set_mode(&id, SyncMode::Rojo)?;               // restarts its sync if it ran
-//! engine.remove_lane("Lobby", "a1b2c3d4")?;            // stops it and closes its Studio; files stay
+//! engine.remove_lane("Lobby", "a1b2c3d4")?;            // stops it and closes its Studio (close_studio)
 //! engine.remove_place("Lobby")?;
 //! lanes::diff_stats(working_copy)?;                    // DiffStats { files, added, removed } against HEAD
 //! engine.targets(); engine.status(&id); engine.logs(&id);
@@ -57,7 +57,8 @@
 //! engine.launch_studio(&id)?;                          // shown, as it is: no sync, no wait
 //! engine.wait_studio(&id)?;                            // until its bridge reports (3 min at most, or it closes)
 //! engine.set_hidden(&id, hidden)?;
-//! engine.close_studio(&id)?;                           // only a Studio Hangar opened
+//! engine.close_studio(&id)?;                           // only a Studio Hangar opened; a lane's saves
+//!                                                      // what lives only there first (bridge 21)
 //! engine.set_idle_close(&id, Some(minutes))?;          // None turns it off
 //!
 //! // Studio tools, through the bridge (blocking)
@@ -107,6 +108,7 @@ mod pull;
 mod studio_process;
 #[cfg(windows)]
 mod studio_sound;
+mod unsaved;
 
 pub use engine::{
     Barrier, Engine, FIRST_PORT, LANE_GRACE, MAX_IDLE_CLOSE, Status, StudioPlace, StudioState, bridge_port,

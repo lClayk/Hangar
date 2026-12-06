@@ -1,8 +1,8 @@
 //! Studios: every open Studio, across every game, behind the Studios button in the title bar
 //! (shown while one is open). Lane Studios come first, shown or hidden, with the memory each uses,
 //! read once when the list opens, never polled; then the user's own Studios, which Hangar shows,
-//! hides and closes only when it opened them for a place. Closing always asks first: unsaved work
-//! in that Studio is lost.
+//! hides and closes only when it opened them for a place. Closing always asks first, saying what is
+//! lost or, for a lane, saved first.
 
 use std::collections::HashMap;
 

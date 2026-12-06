@@ -78,6 +78,10 @@ local extras: { [string]: Instance } = {}
 -- Ids whose properties, attributes or tags the last hydrate found apart from the files', until
 -- resolved: Keep Studio sends them back.
 local statesDiffer: { [string]: boolean } = {}
+-- What was in the place outside the map when this Studio opened Hangar's build: what Studio makes
+-- itself (a Camera, Terrain, chat settings), which is never taken for work done here (bridge 21,
+-- Sync.studioOnly). Nil when this Studio opened no such build (Rojo, Argon, a reloaded bridge).
+local baseline: { [Instance]: boolean }? = nil
 
 -- Above zero while Hangar changes the place, and through the deferred events that causes.
 local applying = 0
@@ -175,8 +179,8 @@ local function take(root: Instance): { [PVInstance]: CFrame }
 	return pivots
 end
 
--- Record the HangarIds of a place file Hangar built, and set its pivots. Called once, when the
--- bridge activates.
+-- Record the HangarIds of a place file Hangar built, and set its pivots; with any found, note what
+-- Studio made beside them (see baseline). Called once, when the bridge activates.
 function Sync.collect()
 	local pivots: { [PVInstance]: CFrame } = {}
 	quietly(function()
@@ -189,6 +193,19 @@ function Sync.collect()
 			end)
 		end
 	end)
+	if next(ids) ~= nil then
+		local found: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+		for _, service in game:GetChildren() do
+			pcall(function()
+				for _, instance in service:GetDescendants() do
+					if not idOf[instance] then
+						found[instance] = true
+					end
+				end
+			end)
+		end
+		baseline = found
+	end
 	if next(pivots) ~= nil then
 		-- An undo step of its own: unrecorded, Studio would put it into the user's next one.
 		local recording = ChangeHistoryService:TryBeginRecording("Hangar pivots")
@@ -1908,6 +1925,41 @@ end
 -- The id of a synced instance.
 function Sync.idOf(instance: Instance): string?
 	return idOf[instance]
+end
+
+export type StudioOnly = { parent: Instance, children: { Instance } }
+
+-- What lives only in this Studio, which no file holds (bridge 21): under the services `containers`
+-- names, each instance neither in the map nor in the baseline, under the nearest one that is, by
+-- that parent. What cannot be saved (not Archivable) is left out. Nil when this Studio cannot tell
+-- (no baseline).
+function Sync.studioOnly(containers: { string }): { StudioOnly }?
+	local known = baseline
+	if not known then
+		return nil
+	end
+	local found: { StudioOnly } = {}
+	local function visit(parent: Instance)
+		local group: StudioOnly? = nil
+		for _, child in parent:GetChildren() do
+			if idOf[child] or known[child] then
+				visit(child)
+			elseif child.Archivable then
+				if not group then
+					group = { parent = parent, children = {} }
+					table.insert(found, group :: StudioOnly)
+				end
+				table.insert((group :: StudioOnly).children, child)
+			end
+		end
+	end
+	for _, name in containers do
+		local service = game:FindService(name)
+		if service then
+			visit(service)
+		end
+	end
+	return found
 end
 
 return Sync
