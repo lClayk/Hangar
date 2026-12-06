@@ -310,7 +310,8 @@ impl Ctx {
             all.push(Ignore { base: dir.to_path_buf(), globs });
             Arc::new(all)
         };
-        Ok(Ctx { rules: ctx_rules, ignores, legacy: project.emit_legacy_scripts.unwrap_or(self.legacy) })
+        let legacy = project.emit_legacy_scripts.unwrap_or(self.legacy);
+        Ok((Ctx { rules: ctx_rules, ignores, legacy }, skipped))
     }
 
     fn ignored(&self, path: &Path) -> bool {
