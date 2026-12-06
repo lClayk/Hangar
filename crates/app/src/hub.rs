@@ -3457,6 +3457,14 @@ impl Handler for Hub {
         Ok(self.studio_choices())
     }
 
+    fn save_place(&self, session: SessionId, call: hangar_control::SaveStudio) -> Result<String, ControlError> {
+        let lane = self.lane_of(session)?;
+        let saved = lane.run(|target| self.engine.save_studio(target, call.notes.as_deref()));
+        let saved = saved.map_err(ControlError::bad)?;
+        self.record(session, EventKind::StudioTool { tool: "save".into(), change: None });
+        Ok(saved)
+    }
+
     fn games(
         &self,
         session: SessionId,

@@ -105,6 +105,7 @@ pub mod lanes;
 mod output;
 mod procs;
 mod pull;
+mod studio_mcp;
 mod studio_process;
 #[cfg(windows)]
 mod studio_sound;

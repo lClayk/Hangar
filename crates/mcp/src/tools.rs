@@ -126,9 +126,12 @@ fn all() -> Vec<(Offered, Value)> {
                     published lane's own instances, services' properties no file holds) are not saved. When \
                     saving fails it stays open, unless discard. The place's own stays open. Playtests \
                     leave the user's cursor alone while its Studio is hidden; keep_cursor true does so in a shown \
-                    one too, so mouse lock never grabs the user's mouse.",
+                    one too, so mouse lock never grabs the user's mouse. \
+                    save saves the place in your Studio as File > Save does, through Roblox's Studio MCP, and never \
+                    publishes: a place from Roblox as a new version, a place file to its file. A lane's place is \
+                    built again from the files on every open, so it has nothing to save.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["open", "close"]},
+                    "action": {"type": "string", "enum": ["open", "close", "save"]},
                     "place": {"type": "string", "description": "For open: one of the game's places; outside every \
                         game without game, a connected Studio's place name or ID"},
                     "separate": {"type": "boolean", "description": "For open: a lane only you use, a Studio of your \
@@ -142,7 +145,9 @@ fn all() -> Vec<(Offered, Value)> {
                         it."},
                     "discard": {"type": "boolean", "description": "For close: close the Studio even when Hangar \
                         cannot save what lives only there, losing it. Only on purpose, after instance save keeps \
-                        what matters."}}},
+                        what matters."},
+                    "notes": {"type": "string", "description": "For save: a title for this version in the place's \
+                        version history, only when the user asked to label it"}}},
             }),
         ),
         (
@@ -956,7 +961,10 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                 Ok(places(cwd, &session.call(&ListPlaces)?, true))
             }
         },
-        "lane" => Ok(lane(cwd, session.call(&parse::<LaneCall>(args)?)?)),
+        "lane" => match args.get("action").and_then(Value::as_str) {
+            Some("save") => session.call(&parse::<hangar_control::SaveStudio>(args)?),
+            _ => Ok(lane(cwd, session.call(&parse::<LaneCall>(args)?)?)),
+        },
         "run_luau" => {
             let ran = session.call(&parse::<RunLuau>(args)?).map_err(|error| studio::hint(session, error))?;
             studio::luau(session, ran)

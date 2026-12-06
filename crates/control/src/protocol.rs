@@ -957,6 +957,16 @@ pub struct Lane {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ListStudios;
 
+/// Saves the place open in the Studio the session works in, as File > Save does, through Roblox's
+/// Studio MCP: a new version of a published place (never published), or its place file. Replies
+/// with what happened, in a sentence.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SaveStudio {
+    /// The version's title in the place's version history.
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
 /// The games in the app with a folder, which a session outside every game folder can name
 /// (`Register::game`).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -1486,6 +1496,8 @@ calls! {
     /// Waits like a cloud call: `wait` takes a pending one.
     PlaceChange => place_change -> ActionReply, CLOUD_TIMEOUT;
     ListGames => games -> Vec<GameInfo>, 15;
+    /// Starting Roblox's Studio MCP, waiting for Studio to join it and a save to Roblox.
+    SaveStudio => save_place -> String, 150;
 }
 
 /// The error for a call this host does not offer.

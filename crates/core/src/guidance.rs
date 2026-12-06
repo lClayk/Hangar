@@ -119,7 +119,10 @@ synced and which files failed to load; check, listed when luau-lsp is installed,
 A lane's Studio opens a place built from the files alone: it holds only what the files hold, so a map, UI or assets \
 kept only in the published place are missing. Where places says a place's lanes start from the published place, its \
 lanes open a local copy of that place instead, the files served in as Rojo does, so the rest of the place is there. \
-Either way DataStores and other services that need a published place fail in a lane's playtests.
+Either way DataStores and other services that need a published place fail in a lane's playtests. \
+lane save saves the place in your Studio as File > Save does, through Roblox's Studio MCP, and never publishes: a \
+place from Roblox (the place's own Studio) as a new version, a place file to its file. A lane's place is built again \
+from the files on every open, so it has nothing to save.
 - places open opens a place in a Studio the user sees, when they ask to see it, or a temporary baseplate or a place \
 file to try something in. places add adds a place to the game, and places link gives a place or the game an ID it \
 lacks; the user may have to approve either. setup says what is installed when Studio cannot reach Hangar, and \
@@ -140,10 +143,10 @@ call is running. Subagents sharing your connection work in the game you named wi
 passes its own owner on lane and Studio calls; one on a connection of its own names the game itself. Without a game \
 you work in Studio itself with the Studio tools, in a Studio connected to Hangar. With one connected, the tools use \
 it; with several, they list them and you pick one with lane open (studio takes its number, place its name or place \
-ID). You stay in the Studio you work in until it closes. What you change lives in its place, so the user saves it in \
-Studio. In a Studio of a game in Hangar you join that game while you work there: the user sees what you do under it \
-and can revert your Studio changes, and subagents sharing your connection stay in that game. places open opens a \
-published place, a temporary baseplate or a place file in your folder.";
+ID). You stay in the Studio you work in until it closes. What you change lives in its place: lane save saves it, or \
+the user saves it in Studio. In a Studio of a game in Hangar you join that game while you work there: the user sees \
+what you do under it and can revert your Studio changes, and subagents sharing your connection stay in that game. \
+places open opens a published place, a temporary baseplate or a place file in your folder.";
 
 const STUDIO: &str = "Studio tools work on the connected Studio's place. Instances are named by their path from the \
 DataModel, Workspace/Map/Door, as tree and search show them (Studio's dotted Workspace.Map.Door works too; a / or \\ \

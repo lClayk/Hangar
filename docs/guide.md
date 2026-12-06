@@ -151,6 +151,7 @@ Hangar MCP gives agents Studio itself:
 | `breakpoint` | Breakpoints and logpoints through Studio's debugger. A breakpoint pauses the playtest only when asked to. |
 | `asset` | Search the Creator Store, read an asset's details, see its thumbnail, look inside it, insert it, or generate a model from a prompt. |
 | `studio_output` | New Output lines since the last read, marked edit, server or client once a playtest prints, or only errors or warnings. Warnings and errors are kept longer, so a game that prints a lot never hides its first errors. |
+| `lane save` | Save the place in the agent's Studio as File > Save does, through Roblox's built-in Studio MCP: a place from Roblox as a new version in its version history, never published, or a place file back to its file. Turn it on once in Studio: Assistant, its ... menu > Manage MCP Servers > Enable Studio as MCP server. A lane's place is built again from the files on every open, so a lane has nothing to save, and a place never saved needs one save by hand first. |
 | `docs` | Roblox's engine reference for a class, datatype, enum, library, global or one member, fetched from Roblox's docs and kept a week in the data folder. |
 | `check` | Type check with luau-lsp. Listed only when luau-lsp runs in the agent's folder: installed on PATH, or named in the project's `rokit.toml`. |
 
