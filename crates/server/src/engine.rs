@@ -105,9 +105,14 @@ pub const RENDER_BRIDGE: u32 = 19;
 const CAPTURE_BRIDGE: u32 = 21;
 /// The first bridge whose batches take loads, whose set clears properties (`clear`), and whose
 /// search takes `tag` and `attribute`; an older one would ignore them and answer as if it had not.
-/// Also the first whose changes refuse a name several siblings share and whose write takes
-/// `expect` (see `tool_bridge`).
+/// Also the first whose changes refuse a name several siblings share (see `tool_bridge`).
 pub const LOAD_OPS_BRIDGE: u32 = 20;
+/// The first bridge that reads a hydrate's states as Hangar writes them now (key sets with default
+/// runs, each key compared alone, attributes and tags sorted) and compares its references; an older
+/// one gets a hydrate without either (see `stateless`). Also the first that honors write's `expect`
+/// (see `tool_bridge`), and whose resolve sets references and fails when Studio's side was not
+/// written. Bridges 20 shipped before and after the hydrate changed, so one cannot tell them apart.
+pub const STATE_BRIDGE: u32 = 21;
 /// How long generating a model may take; Roblox takes up to two minutes.
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(170);
 
@@ -617,7 +622,8 @@ struct Applied {
     /// widget (bridge 7): nothing is sent or written until then.
     choosing: bool,
     /// It was sent a service's properties, attributes or tags its bridge (older than
-    /// PROPERTIES_BRIDGE or SERVICE_ATTRIBUTES_BRIDGE) skips.
+    /// PROPERTIES_BRIDGE or SERVICE_ATTRIBUTES_BRIDGE) skips, or a hydrate without states (older
+    /// than STATE_BRIDGE).
     outdated: bool,
     /// Its last hydrate listed only the first divergences (the bridge's cap): once the listed
     /// ones are resolved, it is matched again so the rest are listed.
@@ -717,7 +723,7 @@ impl State {
         let reported = first.map(|(_, b)| &b.status);
         let diverged = edits.iter().flat_map(|(_, b)| b.diverged.iter().cloned()).collect();
         let other_sync = edits.iter().find_map(|(_, b)| b.status.other_sync);
-        let outdated = edits.iter().find(|(_, b)| b.sync.outdated).and_then(|(_, b)| b.status.bridge);
+        let outdated = edits.iter().filter(|(_, b)| b.sync.outdated).filter_map(|(_, b)| b.status.bridge).min();
         let one_way = hangar && target.writeback && edits.iter().any(|(_, b)| b.syncs() && !b.writes());
         Some(Status {
             folder: target.folder.clone(),
@@ -739,8 +745,9 @@ impl State {
                     .map(|tool| two_syncs(tool, "Hangar"))
                     .or(outdated.map(|version| {
                         format!(
-                            "A Studio runs Hangar bridge {version}, which cannot set all of a service's properties, \
-                             attributes and tags from files. Update the Hangar plugin, then restart that Studio."
+                            "A Studio runs Hangar bridge {version}, which misses some of what the files set, or of \
+                             where Studio and the files differ when it connects. Update the Hangar plugin, then \
+                             restart that Studio."
                         )
                     }))
                     .filter(|_| hangar),
@@ -819,6 +826,18 @@ fn live(id: u64, bridge: &Bridge, link: &Link) -> bool {
 /// The fix for a Studio whose bridge is too old. Studio loads plugins only when it starts.
 const UPDATE_BRIDGE: &str = "Update the bridge (Hangar Settings > Agents, or plugin install with hangar-sync or \
                              HangarMCP), then restart that Studio to load it.";
+
+/// Strip a hydrate's tree to what every bridge reads alike, for one before STATE_BRIDGE: names,
+/// classes and sources, without states or references, so it never matches them another way.
+fn stateless(node: &mut Value) {
+    let Some(map) = node.as_object_mut() else { return };
+    for key in ["state", "keys", "refs", "keySets"] {
+        map.remove(key);
+    }
+    if let Some(Value::Array(children)) = map.get_mut("children") {
+        children.iter_mut().for_each(stateless);
+    }
+}
 
 /// A loaded bridge's version as an error says it: 0 is a bridge too old to report one.
 fn runs(loaded: u32) -> String {
@@ -1315,7 +1334,7 @@ impl Server {
     /// host's place file and sends its edits back.
     fn sync_answer(&self, bridge: u64) -> Map<String, Value> {
         let mut answer = Map::new();
-        let (sync, hydrate) = {
+        let (sync, hydrate, states) = {
             let mut guard = self.lock();
             let state = &mut *guard;
             let Some(b) = state.bridges.get(&bridge) else { return answer };
@@ -1325,6 +1344,7 @@ impl Server {
             }
             let Some(sync) = target.hangar.clone() else { return answer };
             let owned = b.writes() && !b.sync.owned_sent;
+            let states = b.status.bridge.is_some_and(|v| v >= STATE_BRIDGE);
             let next = match b.sync.at {
                 // A protected target's Studios are matched, never sent file changes; one choosing a
                 // side gets nothing until it has.
@@ -1354,18 +1374,21 @@ impl Server {
                     if !owned {
                         return answer;
                     }
-                    (sync, false)
+                    (sync, false, states)
                 }
-                Err(()) => (sync, true),
+                Err(()) => (sync, true, states),
             }
         };
-        let (revision, tree) = {
+        let (revision, mut tree) = {
             let tree = sync.tree();
             match hydrate {
                 true => (tree.revision(), tree.hydrate()),
                 false => (tree.revision(), json!(tree.owned())),
             }
         };
+        if hydrate && !states {
+            stateless(&mut tree);
+        }
         let mut state = self.lock();
         let Some(b) = state.bridges.get_mut(&bridge) else { return Map::new() };
         b.sync.owned_sent = true;
@@ -1373,8 +1396,9 @@ impl Server {
             // Optimistic for patches: a hydrate that fails leaves the old map, so the next patch fails
             // and asks again. The barrier waits for the poll that says how it went (`hydrating`).
             (b.sync.at, b.sync.sent, b.sync.hydrating) = (Some(revision), None, true);
+            b.sync.outdated |= !states;
             answer.insert("hydrate".into(), tree.get("children").cloned().unwrap_or_else(|| json!([])));
-            // What the nodes' states cover, which bridges from 20 compare.
+            // What the nodes' states cover, empty for a bridge before STATE_BRIDGE.
             answer.insert("hydrateKeys".into(), tree.get("keySets").cloned().unwrap_or_else(|| json!([])));
         } else {
             answer.insert("owned".into(), tree);
@@ -1656,6 +1680,10 @@ impl Server {
         };
         let local = |d: &Divergence| d.key.split_once(':').map_or(String::new(), |(_, local)| local.to_string());
         let (mut resolved, mut left, mut kept) = (0, 0, Vec::new());
+        // An older bridge's resolve neither sets references nor fails when Studio's side went unwritten.
+        for bridge in by_bridge.keys() {
+            self.require(*bridge, STATE_BRIDGE, "Resolving")?;
+        }
         for (bridge, mut items) in std::mem::take(&mut by_bridge) {
             if all && keep == Keep::Studio {
                 let before = items.len();
@@ -2833,16 +2861,19 @@ const CHANGE_TOOLS: [&str; 11] =
     ["set", "create", "delete", "clone", "move", "insert", "write", "batch", "load", "generate", "revert"];
 
 /// The bridge a Studio tool call needs. Before bridge 20 a change resolved a name several siblings
-/// share to an arbitrary one of them, and write took no `expect`, so every change but a revert (by
-/// the ids of changes) needs bridge 20, as does the strict source read an edit starts from (see
-/// LOAD_OPS_BRIDGE). A search ignores `tag` and `attribute` before bridge 20 and `match` before 18.
-/// Tools an older bridge lacks it only calls unknown.
+/// share to an arbitrary one of them, so every change but a revert (by the ids of changes) needs
+/// bridge 20, as does the strict source read an edit starts from (see LOAD_OPS_BRIDGE). A write
+/// with `expect` needs bridge 21, since an older one would ignore it (see STATE_BRIDGE). A search
+/// ignores `tag` and `attribute` before bridge 20 and `match` before 18. Tools an older bridge
+/// lacks it only calls unknown.
 fn tool_bridge(tool: &str, args: &Map<String, Value>) -> u32 {
     let changes = CHANGE_TOOLS.contains(&tool) && tool != "revert";
     let strict = tool == "source" && args.get("strict").is_some_and(|strict| strict == true);
     let tagged = tool == "search" && (args.contains_key("tag") || args.contains_key("attribute"));
     let matching = tool == "search" && args.get("match").is_some_and(|m| m != "exact");
-    if changes || strict || tagged {
+    if tool == "write" && args.contains_key("expect") {
+        STATE_BRIDGE
+    } else if changes || strict || tagged {
         LOAD_OPS_BRIDGE
     } else if matching {
         CLIENT_BRIDGE

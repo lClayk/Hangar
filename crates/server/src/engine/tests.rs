@@ -286,7 +286,7 @@ fn a_studio_whose_bridge_skips_service_properties_is_told_to_update() {
         // A warning, not a sync problem: the rest of each patch applies, so the barrier still passes.
         let status = server.status(&lane).unwrap();
         let warning = status.sync.warning.unwrap_or_default();
-        assert!(warning.contains(&format!("bridge {}, which cannot set", needs - 1)), "{field}: {warning}");
+        assert!(warning.contains(&format!("bridge {}, which misses", needs - 1)), "{field}: {warning}");
         assert!(status.sync.studios.iter().all(|s| s.problem.is_none()), "{field}");
         server.report_bridge(1, writer(Some(1), needs - 1), None);
         server.report_bridge(2, writer(Some(1), needs), None);
@@ -442,12 +442,24 @@ fn diverged_hydrate(server: &Arc<Server>, lane: &TargetId, bridge: u32) -> Poll 
     }
 }
 
+/// The resolve command bridge 1 gets, past the copy of Studio's differing scripts Use files takes
+/// first (bridge 15).
+fn resolve_command(server: &Arc<Server>) -> crate::link::Command {
+    let command = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a command");
+    if command.action != "capture" {
+        return command;
+    }
+    server.upload(1, json!({ "entries": [{ "path": ["ServerScriptService", "Main"], "count": 1 }], "data": "AAEC" }));
+    let done = Some((command.id, Ok(json!({ "entries": 1 }))));
+    server.link.poll(1, done, Duration::from_secs(5)).expect("a resolve")
+}
+
 #[test]
 fn a_divergence_is_listed_and_holds_back_studio_edits_there() {
     let (dir, server, _host, lane) = hangar_lane();
     let main = main_id(&server, &lane);
-    server.report_bridge(1, writer(None, WRITEBACK_BRIDGE), None);
-    server.report_bridge(1, diverged_hydrate(&server, &lane, WRITEBACK_BRIDGE), None);
+    server.report_bridge(1, writer(None, STATE_BRIDGE), None);
+    server.report_bridge(1, diverged_hydrate(&server, &lane, STATE_BRIDGE), None);
     let diverged = server.status(&lane).unwrap().sync.diverged;
     assert_eq!(
         diverged,
@@ -467,7 +479,8 @@ fn a_divergence_is_listed_and_holds_back_studio_edits_there() {
         ]
     );
     let reply = server.studio_changes(1, source_change(&main, "print('studio')", None));
-    assert!(reply["skipped"][0].as_str().unwrap().contains("resolve it first"), "{reply}");
+    // Held back: this bridge has the widget, so it waits for a side to be picked.
+    assert!(reply["skipped"][0].as_str().unwrap().contains("Use files or Keep Studio"), "{reply}");
     assert_eq!(std::fs::read_to_string(dir.path().join("game/src/main.server.luau")).unwrap(), "print(1)");
     assert!(server.resolve(&lane, &["1:nope".into()], Keep::Files).is_err());
 
@@ -477,7 +490,7 @@ fn a_divergence_is_listed_and_holds_back_studio_edits_there() {
         let (server, lane) = (Arc::clone(&server), lane.clone());
         std::thread::spawn(move || server.resolve(&lane, &[format!("1:{main}")], Keep::Files))
     };
-    let command = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a resolve");
+    let command = resolve_command(&server);
     let updated = &command.args["updated"][0];
     assert!(updated["source"] == "print(1)" && updated["model"].is_string(), "{updated}");
     server.link.poll(1, Some((command.id, Ok(json!({ "kept": "files" })))), Duration::ZERO);
@@ -485,12 +498,31 @@ fn a_divergence_is_listed_and_holds_back_studio_edits_there() {
 }
 
 #[test]
+fn a_bridge_before_21_is_matched_without_states_and_cannot_resolve() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    server.report_bridge(1, writer(None, STATE_BRIDGE), None);
+    server.sync_answer(1); // owned
+    server.report_bridge(2, writer(None, STATE_BRIDGE), None);
+    server.report_bridge(3, writer(None, LOAD_OPS_BRIDGE), None);
+    let (current, old) = (server.sync_answer(2), server.sync_answer(3));
+    assert!(current["hydrate"].to_string().contains(r#""state""#), "{current:?}");
+    // Bridges 20 read states two ways, so one gets none to misread.
+    assert!(!old["hydrate"].to_string().contains(r#""state""#), "{old:?}");
+    assert_eq!(old["hydrateKeys"], json!([]));
+    assert!(server.status(&lane).unwrap().sync.warning.unwrap_or_default().contains("bridge 20, which misses"));
+    // Its resolve would neither set references nor fail when Studio's side went unwritten.
+    server.report_bridge(3, diverged_hydrate(&server, &lane, LOAD_OPS_BRIDGE), None);
+    let refused = server.resolve(&lane, &[], Keep::Files).unwrap_err();
+    assert!(refused.starts_with("Resolving needs Hangar bridge 21; this Studio runs 20."), "{refused}");
+}
+
+#[test]
 fn a_capped_hydrate_lists_the_rest_once_the_listed_are_resolved() {
     let (_dir, server, _host, lane) = hangar_lane();
     let main = main_id(&server, &lane);
-    server.report_bridge(1, writer(None, WRITEBACK_BRIDGE), None);
+    server.report_bridge(1, writer(None, STATE_BRIDGE), None);
     server.sync_answer(1); // owned
-    let mut hydrate = diverged_hydrate(&server, &lane, WRITEBACK_BRIDGE);
+    let mut hydrate = diverged_hydrate(&server, &lane, STATE_BRIDGE);
     hydrate.diverged = Some(Diverged { differs: vec![main.clone()], capped: true, ..Diverged::default() });
     server.report_bridge(1, hydrate, None);
     assert!(!server.sync_answer(1).contains_key("hydrate"));
@@ -498,7 +530,7 @@ fn a_capped_hydrate_lists_the_rest_once_the_listed_are_resolved() {
         let (server, lane) = (Arc::clone(&server), lane.clone());
         std::thread::spawn(move || server.resolve(&lane, &[format!("1:{main}")], Keep::Files))
     };
-    let command = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a resolve");
+    let command = resolve_command(&server);
     server.link.poll(1, Some((command.id, Ok(json!({ "kept": "files" })))), Duration::ZERO);
     assert!(resolving.join().unwrap().is_ok());
     // The bridge listed only the first divergences: matching again lists the rest.
@@ -508,10 +540,10 @@ fn a_capped_hydrate_lists_the_rest_once_the_listed_are_resolved() {
 #[test]
 fn a_studio_with_the_widget_holds_sync_until_a_side_is_picked() {
     let (_dir, server, _host, lane) = hangar_lane();
-    server.report_bridge(1, writer(None, CHOOSE_BRIDGE), None);
+    server.report_bridge(1, writer(None, STATE_BRIDGE), None);
     server.sync_answer(1); // owned
     let started = Instant::now();
-    let answer = server.poll_bridge(1, diverged_hydrate(&server, &lane, CHOOSE_BRIDGE), None);
+    let answer = server.poll_bridge(1, diverged_hydrate(&server, &lane, STATE_BRIDGE), None);
     assert!(started.elapsed() < Duration::from_secs(1), "the widget hears at once, not after a held poll");
     assert_eq!(answer["pending"], json!({ "differs": 1, "filesOnly": 0, "studioOnly": 1 }));
     assert_eq!((answer["host"].as_str(), answer["project"].as_str()), (Some("test"), Some("Lobby/a1")));
@@ -543,10 +575,10 @@ fn keeping_studio_touches_the_files_only_once_studio_has_kept_its_side() {
     let (_dir, server, _host, lane) = hangar_lane();
     // A file Studio lacks would go; Main's is declared in the project file, so the attempt is logged.
     let tried = || server.logs(&lane).iter().any(|line| line.text.contains("ServerScriptService/Main"));
-    server.report_bridge(1, writer(None, CHOOSE_BRIDGE), None);
+    server.report_bridge(1, writer(None, STATE_BRIDGE), None);
     server.sync_answer(1); // owned
     // Studio lacks Main and has a script of its own.
-    let mut hydrate = diverged_hydrate(&server, &lane, CHOOSE_BRIDGE);
+    let mut hydrate = diverged_hydrate(&server, &lane, STATE_BRIDGE);
     let diverged = hydrate.diverged.as_mut().unwrap();
     diverged.missing = std::mem::take(&mut diverged.differs);
     server.report_bridge(1, hydrate, None);
@@ -589,8 +621,8 @@ fn keeping_studio_touches_the_files_only_once_studio_has_kept_its_side() {
 fn use_files_keeps_the_scripts_it_replaces_in_the_journal() {
     let (_dir, server, _host, lane) = hangar_lane();
     let main = main_id(&server, &lane);
-    server.report_bridge(1, writer(None, ROJO_BRIDGE), None);
-    server.report_bridge(1, diverged_hydrate(&server, &lane, ROJO_BRIDGE), None);
+    server.report_bridge(1, writer(None, STATE_BRIDGE), None);
+    server.report_bridge(1, diverged_hydrate(&server, &lane, STATE_BRIDGE), None);
     let resolving = {
         let (server, lane) = (Arc::clone(&server), lane.clone());
         std::thread::spawn(move || server.resolve(&lane, &[format!("1:{main}")], Keep::Files))
@@ -864,17 +896,21 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
 
     server.report_bridge(1, writer(Some(0), CLIENT_BRIDGE), None);
     // An older bridge would change an arbitrary one of same-named siblings, or a script edited
-    // meanwhile; and it would leave out a search's tag.
-    for (tool, args) in [
-        ("set", json!({ "path": "Workspace/Door" })),
-        ("write", json!({ "path": "x", "source": "", "expect": "" })),
-        ("source", json!({ "path": "x", "strict": true })),
-        ("search", json!({ "tag": "Lava" })),
+    // meanwhile (bridge 20 too); and it would leave out a search's tag.
+    let checked = json!({ "path": "x", "source": "", "expect": "" });
+    for (tool, args, needs) in [
+        ("set", json!({ "path": "Workspace/Door" }), LOAD_OPS_BRIDGE),
+        ("write", checked.clone(), STATE_BRIDGE),
+        ("source", json!({ "path": "x", "strict": true }), LOAD_OPS_BRIDGE),
+        ("search", json!({ "tag": "Lava" }), LOAD_OPS_BRIDGE),
     ] {
         let refused = server.studio(&lane, tool, args, Context::Edit).unwrap_err();
-        assert!(refused.starts_with("This Studio tool needs Hangar bridge 20; this Studio runs 18."), "{refused}");
+        let needed = format!("This Studio tool needs Hangar bridge {needs}; this Studio runs 18.");
+        assert!(refused.starts_with(&needed), "{refused}");
     }
     server.report_bridge(1, writer(Some(0), LOAD_OPS_BRIDGE), None);
+    let refused = server.studio(&lane, "write", checked, Context::Edit).unwrap_err();
+    assert!(refused.starts_with("This Studio tool needs Hangar bridge 21; this Studio runs 20."), "{refused}");
     server.sync_answer(1); // owned
     let write = |path: &'static str| {
         let (calling, target) = (Arc::clone(&server), lane.clone());

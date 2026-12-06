@@ -403,6 +403,29 @@ impl<'a> AllRefs<'a> {
             self.walk(child, &child_id, region, added);
         }
     }
+
+    /// What `pointer` names, as a build resolves it; None where the files leave it unresolved.
+    fn target(&self, pointer: &Pointer<'a>) -> Option<&Placed> {
+        match pointer {
+            Pointer::File(owner, index) => self.files.get(&(*owner, *index)),
+            Pointer::Rojo(reference) => self.rojo.get(reference).and_then(Option::as_ref),
+        }
+    }
+}
+
+/// Every reference of the tree under `root` (the node `id`) as a build resolves it, by the
+/// referring node's id: each property with the id it points at, None where the files leave it
+/// unresolved. A hydrate compares them with Studio's once it has matched the ids.
+pub(crate) fn resolved_refs(root: &Node, id: &str) -> HashMap<Id, BTreeMap<String, Option<Id>>> {
+    let mut all = AllRefs::default();
+    all.walk(root, id, None, &HashMap::new());
+    let mut out: HashMap<Id, BTreeMap<String, Option<Id>>> = HashMap::new();
+    for ((referrer, _), property, pointer) in &all.refs {
+        // In walk order, so an attribute wins over the file's own ref, as in a build.
+        let target = all.target(pointer).map(|(target, _)| target.clone());
+        out.entry(referrer.clone()).or_default().insert(property.to_string(), target);
+    }
+    out
 }
 
 /// The references Use files sets in Studio once it has given the instances `updated` the files'
@@ -417,10 +440,7 @@ pub(crate) fn use_files_refs(root: &Node, updated: &[Id], added: &[Id]) -> Vec<S
     let updated: HashSet<&str> = updated.iter().map(String::as_str).collect();
     let mut set: BTreeMap<(Id, String), Option<Id>> = BTreeMap::new();
     for ((referrer, region), property, pointer) in &all.refs {
-        let target = match pointer {
-            Pointer::File(owner, index) => all.files.get(&(*owner, *index)),
-            Pointer::Rojo(reference) => all.rojo.get(reference).and_then(Option::as_ref),
-        };
+        let target = all.target(pointer);
         let touches = updated.contains(referrer.as_str()) || target.is_some_and(|(t, _)| updated.contains(t.as_str()));
         let crosses = target.is_some_and(|(_, other)| other != region && (region.is_some() || other.is_some()));
         if touches || crosses {
