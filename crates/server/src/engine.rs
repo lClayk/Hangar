@@ -2147,9 +2147,11 @@ impl Server {
                 return Err("instance frames a render in Edit mode; a client shows what its player sees".into());
             }
             Context::Client if matches!(self.status(id).and_then(|s| s.playtest), Some(Playtest::Multiplayer(_))) => {
-                return Err("A multiplayer playtest's clients run in Studios of their own, whose captures this Studio \
-                            cannot read, so render shows a client only in a solo playtest (players 1)."
-                    .into());
+                return Err(
+                    "A multiplayer playtest's clients run in Studios of their own, whose captures this Studio \
+                     cannot read, so render shows a client only in a solo playtest (players 1)."
+                        .into(),
+                );
             }
             _ => {}
         }
