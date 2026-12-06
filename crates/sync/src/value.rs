@@ -34,6 +34,24 @@ fn descriptor(class: &str, property: &str) -> Option<(&'static str, &'static Pro
     None
 }
 
+/// Whether `class` is `ancestor` or inherits from it.
+pub(crate) fn is_a(class: &str, ancestor: &str) -> bool {
+    let db = database();
+    let mut current = db.classes.get(class);
+    while let Some(descriptor) = current {
+        if descriptor.name == ancestor {
+            return true;
+        }
+        current = descriptor.superclass.and_then(|s| db.classes.get(s));
+    }
+    false
+}
+
+/// Whether Luau can set `class.property`, so an open Studio can take a new value of it.
+pub(crate) fn scriptable(class: &str, property: &str) -> bool {
+    descriptor(class, property).is_some_and(|(_, prop)| matches!(prop.scriptability, Scriptability::ReadWrite))
+}
+
 /// The type of `class.property`, looked up through its superclasses.
 pub(crate) fn property_type(class: &str, property: &str) -> Option<DataType<'static>> {
     descriptor(class, property).map(|(_, prop)| prop.data_type.clone())
@@ -178,10 +196,19 @@ pub(crate) fn properties(
     for key in order {
         let read = property(class, key, &values[key.as_str()]).and_then(|value| match unsaved(class, key) {
             Some(how) => keep(class, key, how, value, props),
-            None => {
-                props.insert(key.clone(), value);
-                Ok(key.clone())
-            }
+            None => match migrated(class, key, &value) {
+                // Kept as what it became, unless the file sets that too: then the new key wins.
+                Some((names, value)) => {
+                    for name in names.iter().filter(|name| !values.contains_key(**name)) {
+                        props.insert(name.to_string(), value.clone());
+                    }
+                    Ok(names.first().map_or_else(|| key.clone(), |name| name.to_string()))
+                }
+                None => {
+                    props.insert(key.clone(), value);
+                    Ok(key.clone())
+                }
+            },
         });
         match read {
             Ok(saved) => keys.push(saved),
@@ -190,6 +217,16 @@ pub(crate) fn properties(
     }
     keys.dedup();
     (keys, errors)
+}
+
+/// A legacy property the reflection database migrates (`Image` to `ImageContent`, `Font` to
+/// `FontFace`, `BrickColor` to `Color`): the properties it became and its value as theirs, the way
+/// a binary file read back has it, so a file's old key and Studio's new one name the same thing.
+/// None for any other property, or a value the migration does not take.
+fn migrated(class: &str, key: &str, value: &Variant) -> Option<(&'static [&'static str], Variant)> {
+    let (_, prop) = descriptor(class, key)?;
+    let Some(PropertySerialization::Migrate(migration)) = serialization(prop) else { return None };
+    Some((migration.new_property_names(), migration.perform(value).ok()?))
 }
 
 /// A value written as `{"Type": value}`.
@@ -457,5 +494,17 @@ mod tests {
         // A service's go to the bridge, which sets them one by one.
         let (keys, _, _) = read("Workspace", json!({ "FilteringEnabled": true }));
         assert_eq!(keys, ["FilteringEnabled"]);
+
+        // A legacy key reads as what it became, as a binary file read back has it.
+        let (keys, _, props) = read("ImageLabel", json!({ "Image": "rbxassetid://1" }));
+        assert_eq!(keys, ["ImageContent"]);
+        assert_eq!(props.get("ImageContent"), Some(&Content::from_uri("rbxassetid://1").into()));
+        assert!(!props.contains_key("Image"));
+        // Beside the new key, the new key wins.
+        let family = "rbxasset://fonts/families/Ubuntu.json";
+        let (_, errors, props) = read("TextLabel", json!({ "Font": "Arial", "FontFace": { "family": family } }));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(props.get("FontFace"), Some(&Font::regular(family).into()));
+        assert!(!props.contains_key("Font"));
     }
 }

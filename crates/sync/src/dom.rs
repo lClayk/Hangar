@@ -13,9 +13,9 @@ use crate::snapshot::{Node, attribute_text};
 
 /// The attribute that carries a node's id into Studio.
 pub const ID_ATTRIBUTE: &str = "HangarId";
-/// The attribute that carries a saved pivot into Studio, which may not load it from a place file
-/// (see `saved_pivot`); the bridge sets the pivot from it and removes it. A "__" name, so older
-/// bridges never write it back to files.
+/// The attribute that carries a saved pivot into Studio (see `saved_pivot`); the bridge sets the
+/// pivot from it and removes it. A "__" name, which every bridge treats as a marker: never sent
+/// back as an edit, and writeback drops it from anything it writes.
 pub const PIVOT_ATTRIBUTE: &str = "__HangarPivot";
 
 /// Reads a binary model or place. rbx_binary panics on some damaged files, such as one cut short
@@ -28,9 +28,10 @@ pub fn read_binary(bytes: &[u8]) -> Result<WeakDom, String> {
 }
 
 /// A pivot a model file saved: a Model's `WorldPivotData`, or a part's `PivotOffset` when it is
-/// not the identity. A place file Hangar builds holds them, yet Studio opening it can drop
-/// `WorldPivotData` (every Model's pivot at its bounding box center), so what Hangar sends to Studio
-/// also carries each as [`PIVOT_ATTRIBUTE`].
+/// not the identity. What Hangar sends to Studio carries each as [`PIVOT_ATTRIBUTE`] too:
+/// `WorldPivotData` is a property no plugin can set, so an update copied onto a live Model could not
+/// carry it otherwise, and Studios opening Hangar's place files were seen with every Model's pivot at
+/// its bounding box center even with `WorldPivotData` and `NeedsPivotMigration` in the file.
 fn saved_pivot(node: &Node) -> Option<CFrame> {
     let identity = CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity());
     match (node.props.get("WorldPivotData"), node.props.get("PivotOffset")) {
@@ -74,6 +75,12 @@ impl<'a> DomBuilder<'a> {
             .with_name(node.name.as_str());
         for (key, value) in &node.props {
             builder.add_property(key.as_str(), value.clone());
+        }
+        // Studio does not apply the saved pivot of a Model loaded without NeedsPivotMigration
+        // (rojo-rbx/rojo#628), and rbx_binary writes it only where some instance of the class has
+        // it. So every Model Hangar writes carries it: false, as Studio saves it.
+        if !node.props.contains_key("NeedsPivotMigration") && crate::value::is_a(&node.class, "Model") {
+            builder.add_property("NeedsPivotMigration", Variant::Bool(false));
         }
         let pivot = if self.pivots { saved_pivot(node) } else { None };
         if id.is_some() || pivot.is_some() {
@@ -273,29 +280,51 @@ fn is_marker(name: &str) -> bool {
     name.starts_with("__") || ["HangarId", "HangarToken", "HangarActive", "HangarPort", "HangarPlace"].contains(&name)
 }
 
+/// The properties of a model file (.rbxm, .rbxmx) a hydrate compares: where parts and UI sit, their
+/// size and their look. A model file holds every property, and Studio keeps some of them otherwise
+/// than the file saved them, so only these well-known ones count there.
+const MODEL_FILE_COMPARED: [&str; 6] = ["CFrame", "Color", "Material", "Position", "Size", "Transparency"];
+
 /// What a hydrate compares of a node, sorted, as `hydrate`'s key sets list it: the properties its
-/// files set that Luau can read and [`canonical`] writes, then "@" for its attributes and tags. A
-/// model file's (.rbxm, .rbxmx) properties are left out: it holds every property, some of which
-/// Studio loads differently. A service's attributes and tags count only where the files set them.
+/// files set that Luau can read and [`canonical`] writes (of a model file's, those of
+/// [`MODEL_FILE_COMPARED`]), a Model's saved pivot as "WorldPivot" (see [`pivot`]), then "@" for its
+/// attributes and tags. A service's attributes and tags count only where the files set them.
 fn compared(node: &Node) -> Vec<String> {
     let extension = node.owner.as_deref().and_then(Path::extension).and_then(|ext| ext.to_str());
     let model = extension.is_some_and(|ext| ext.eq_ignore_ascii_case("rbxm") || ext.eq_ignore_ascii_case("rbxmx"));
-    let mut keys: Vec<String> = match model {
-        true => Vec::new(),
-        false => node
-            .props
-            .iter()
-            .filter(|(key, value)| {
-                !UNCOMPARED.contains(&key.as_str()) && readable(&node.class, key) && canonical(value).is_some()
-            })
-            .map(|(key, _)| key.clone())
-            .collect(),
-    };
+    let mut keys: Vec<String> = node
+        .props
+        .iter()
+        .filter(|(key, value)| {
+            let key = key.as_str();
+            !UNCOMPARED.contains(&key)
+                && (!model || MODEL_FILE_COMPARED.contains(&key))
+                && readable(&node.class, key)
+                && canonical(value).is_some()
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    if pivot(node).is_some() {
+        keys.push("WorldPivot".into());
+        keys.sort();
+    }
     let files_set = node.props.contains_key("Attributes") || node.props.contains_key("Tags");
     if files_set || !crate::value::is_service(&node.class) {
         keys.push("@".into());
     }
     keys
+}
+
+/// A Model's saved pivot (`WorldPivotData`, which Luau cannot read), as Studio's `WorldPivot` reads
+/// it: only without a PrimaryPart, whose CFrame sets the pivot instead.
+fn pivot(node: &Node) -> Option<CFrame> {
+    let Some(Variant::OptionalCFrame(Some(pivot))) = node.props.get("WorldPivotData") else { return None };
+    let target = match node.props.get("Attributes") {
+        Some(Variant::Attributes(attributes)) => attributes.get("Rojo_Target_PrimaryPart").is_some(),
+        _ => false,
+    };
+    let primary = node.refs.contains_key("PrimaryPart") || target;
+    (!primary).then_some(*pivot)
 }
 
 /// Whether Luau can read `class.property`, looked up through its superclasses.
@@ -320,7 +349,11 @@ fn state(node: &Node, keys: &[String]) -> Vec<u32> {
     let mut hashes = Vec::with_capacity(keys.len());
     for key in keys {
         if key != "@" {
-            let value = node.props.get(key).and_then(canonical).unwrap_or_else(|| "!".into());
+            let value = match (key.as_str(), pivot(node)) {
+                ("WorldPivot", Some(pivot)) => canonical(&Variant::CFrame(pivot)),
+                _ => node.props.get(key).and_then(canonical),
+            };
+            let value = value.unwrap_or_else(|| "!".into());
             hashes.push(source_hash(&format!("p{key}={value}")));
             continue;
         }
@@ -469,9 +502,20 @@ mod tests {
         part.attributes_mut().insert("Locked".into(), Variant::Bool(false));
         assert_ne!(state(&part, &keys), before);
 
-        // A model file's properties are left out; a service's attributes count where the files set them.
+        // Of a model file's properties, only the well-known ones; a Model's saved pivot reads as
+        // WorldPivot, unless a PrimaryPart sets it.
         part.owner = Some(PathBuf::from("src/Door.rbxm"));
-        assert_eq!(compared(&part), ["@"]);
+        assert_eq!(compared(&part), ["Size", "@"]);
+        let mut facade = Node::new("Facade", "Model");
+        facade.owner = part.owner.clone();
+        let at = CFrame::new(Vector3::new(0.0, -180.0, 1.5), Matrix3::identity());
+        facade.props.insert("WorldPivotData".into(), Variant::OptionalCFrame(Some(at)));
+        let keys = compared(&facade);
+        assert_eq!(keys, ["WorldPivot", "@"]);
+        assert_eq!(state(&facade, &keys)[0], source_hash("pWorldPivot=f0,-180000,1500,1000,0,0,0,1000,0,0,0,1000"));
+        facade.refs.insert("PrimaryPart".into(), 1);
+        assert_eq!(compared(&facade), ["@"]);
+        // A service's attributes count where the files set them.
         let mut lighting = Node::new("Lighting", "Lighting");
         lighting.props.insert("ClockTime".into(), Variant::Float32(14.0));
         assert_eq!(compared(&lighting), ["ClockTime"]);
@@ -502,6 +546,8 @@ mod tests {
         // The pivot stays a property too; the attribute is what the bridge sets it from.
         let properties = &dom.get_by_ref(root).unwrap().properties;
         assert_eq!(properties.get(&"WorldPivotData".into()), Some(&Variant::OptionalCFrame(Some(pivot))));
+        // Without it, Studio would not apply the pivot.
+        assert_eq!(properties.get(&"NeedsPivotMigration".into()), Some(&Variant::Bool(false)));
         assert_eq!(stamped(&dom, root), Some(Variant::CFrame(pivot)));
         assert_eq!(stamped(&dom, *panel), Some(Variant::CFrame(offset)));
         assert_eq!(stamped(&dom, *trim), None, "an identity offset is no saved pivot");
@@ -510,7 +556,10 @@ mod tests {
         let mut builder = DomBuilder::new(InstanceBuilder::new("DataModel"));
         let root = builder.dom.root_ref();
         let built = builder.insert(root, &facade, None, true);
-        assert_eq!(stamped(&builder.resolve_refs(), built), None);
+        let dom = builder.resolve_refs();
+        assert_eq!(stamped(&dom, built), None);
+        let properties = &dom.get_by_ref(built).unwrap().properties;
+        assert_eq!(properties.get(&"NeedsPivotMigration".into()), Some(&Variant::Bool(false)));
     }
 
     #[test]

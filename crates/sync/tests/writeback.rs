@@ -297,6 +297,27 @@ fn removals_delete_what_owned_the_instance() {
 }
 
 #[test]
+fn an_instance_added_back_takes_the_form_its_deleted_files_had() {
+    // An undo or a cut and paste removes an instance and adds it back: its files come back as they were.
+    let dir = common::scratch("place");
+    std::fs::write(dir.path().join("src/shared/Old.lua"), "return 3").unwrap();
+    let mut tree = open(dir.path());
+    let shared = id(&tree, "ReplicatedStorage/Shared");
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let gone = |name: &str| Change::Removed { id: id(t, &format!("ReplicatedStorage/Shared/{name}")) };
+        vec![gone("Old"), gone("Module")]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let script = |name: &str| InstanceBuilder::new("ModuleScript").with_name(name).with_property("Source", "return 4");
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![added(shared.clone(), model(script("Old"))), added(shared, model(script("Module")))]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/shared/Old.lua"), "return 4", ".lua stays .lua");
+    assert_eq!(text(dir.path(), "src/shared/Module/init.luau"), "return 4", "a directory stays one");
+}
+
+#[test]
 fn renames_and_moves_move_files_and_remap_ids() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());
@@ -362,11 +383,13 @@ fn declared_and_generated_instances_are_not_written() {
     assert_eq!(text(dir.path(), "default.project.json"), project);
     assert!(done.files.is_empty() && done.patch.is_none());
     let skipped: Vec<(&str, &str)> = done.skipped.iter().map(|s| (s.instance.as_str(), s.reason.as_str())).collect();
-    assert_eq!(skipped.len(), 3, "{skipped:?}");
-    assert_eq!(skipped[0].0, "Workspace/Baseplate");
-    assert!(skipped[0].1.contains("default.project.json"));
-    assert_eq!(skipped[1].0, "Workspace/Wall");
-    assert!(skipped[2].1.contains("Data.json"), "{}", skipped[2].1);
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert_eq!(skipped[0].0, "Workspace/Wall");
+    assert!(skipped[1].1.contains("Data.json"), "{}", skipped[1].1);
+    // A refusal the project file holds is apart, so the host lists it once a session.
+    let [declared] = &done.declared[..] else { panic!("{:?}", done.declared) };
+    assert_eq!(declared.instance, "Workspace/Baseplate");
+    assert!(declared.reason.contains("default.project.json"), "{}", declared.reason);
 }
 
 #[test]
@@ -382,7 +405,7 @@ fn refs_outside_a_binary_model_and_instances_leaving_sync_are_reported_as_not_wr
     let skipped: Vec<String> = done.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
     assert_eq!(skipped.len(), 2, "{skipped:?}");
     assert!(skipped[0].starts_with(&format!("{UTIL}: Value is a reference")), "{skipped:?}");
-    assert!(skipped[1].contains("left sync and its files stay"), "{skipped:?}");
+    assert!(skipped[1].contains("stays in Studio only, as in Rojo, and its files stay"), "{skipped:?}");
     assert!(dir.path().join("src/shared/Module").is_dir());
 }
 
@@ -583,12 +606,13 @@ fn a_service_studio_cannot_copy_says_where_its_properties_go() {
             Change::Properties { id: id(t, "ServerScriptService"), model: None },
         ]
     });
-    let skipped: Vec<String> = done.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
+    let lines = |list: &[hangar_sync::Skipped]| list.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
+    let skipped: Vec<String> = lines(&done.skipped);
     assert_eq!(
         skipped,
-        [
-            "ReplicatedStorage: it is declared in default.project.json; change it there",
-            "ServerScriptService: Studio cannot copy a service's properties; set them in src/server/init.meta.json",
-        ]
+        ["ServerScriptService: Studio cannot copy a service's properties; set them in src/server/init.meta.json"]
     );
+    // A project file's refusal comes back with every edit there, so the host shows it once a session.
+    let declared: Vec<String> = lines(&done.declared);
+    assert_eq!(declared, ["ReplicatedStorage: it is declared in default.project.json; change it there"]);
 }

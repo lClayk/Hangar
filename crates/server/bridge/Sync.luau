@@ -62,7 +62,8 @@ local SYNC_STEPS = { ["Hangar sync"] = true, ["Hangar: keep files"] = true, ["Ha
 local MAX_LISTED = 1000
 
 export type Counts = { matched: number, missing: number, extra: number }
-export type Diverged = { differs: { string }, missing: { string }, extra: { any } }
+-- `capped`: a list stopped at MAX_LISTED, so more divergences remain than it names.
+export type Diverged = { differs: { string }, missing: { string }, extra: { any }, capped: boolean? }
 
 local Sync = {}
 
@@ -448,8 +449,18 @@ watchOne = function(instance: Instance)
 			end
 		end)
 	)
-	if not isOwned(instance) then
-		table.insert(list, instance.ChildAdded:Connect(childAdded))
+	-- New children of watched instances, through one DescendantAdded per service rather than a
+	-- ChildAdded on each instance: a map of many thousands of parts would hold one per part.
+	if instance.Parent == game then
+		table.insert(
+			list,
+			instance.DescendantAdded:Connect(function(descendant: Instance)
+				local parent = descendant.Parent
+				if parent and connections[parent] and not isOwned(parent) then
+					childAdded(descendant)
+				end
+			end)
+		)
 	end
 	connections[instance] = list
 end
@@ -1144,7 +1155,8 @@ type States = { mask: { [number]: number }, states: { [number]: Cursor } }
 -- Studio-only children of matched instances. Also lists where Studio and the files disagree:
 -- scripts whose Source hash differs and instances whose state differs (`differs`), missing nodes,
 -- and extra children where the files own the children (each extra keyed for resolving), each list
--- at most MAX_LISTED long so the poll carrying them stays small. Changes nothing in the place.
+-- at most MAX_LISTED long so the poll carrying them stays small (`capped` when one is cut short;
+-- Hangar matches again once the listed ones are resolved). Changes nothing in the place.
 function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 	if type(roots) ~= "table" then
 		error("hydrate must be a list of services", 0)
@@ -1171,6 +1183,15 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 	local diverged: Diverged = { differs = {}, missing = {}, extra = {} }
 	local foundExtras: { [string]: Instance } = {}
 	local statesFound: { [string]: boolean } = {}
+	-- Add `entry` to one of the lists while it is below MAX_LISTED; answers whether it did.
+	local function listed(list: { any }, entry: any): boolean
+		if #list >= MAX_LISTED then
+			diverged.capped = true
+			return false
+		end
+		table.insert(list, entry)
+		return true
+	end
 	local function match(nodes: any, children: { Instance }, parent: any)
 		if type(nodes) ~= "table" then
 			error("children must be a list", 0)
@@ -1263,16 +1284,14 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 						statesFound[node.id] = true
 					end
 				end
-				if differs and #diverged.differs < MAX_LISTED then
-					table.insert(diverged.differs, node.id)
+				if differs then
+					listed(diverged.differs, node.id)
 				end
 				local ok, inside = pcall(hit.GetChildren, hit)
 				match(node.children or {}, if ok then inside else {}, node)
 			else
 				counts.missing += 1
-				if #diverged.missing < MAX_LISTED then
-					table.insert(diverged.missing, node.id)
-				end
+				listed(diverged.missing, node.id)
 			end
 		end
 		-- Services Hangar does not sync are not Studio-only instances.
@@ -1280,13 +1299,12 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 			for _, child in children do
 				if not claimed[child] then
 					counts.extra += 1
-					if parent.ignoreUnknownInstances ~= true and child.Archivable and #diverged.extra < MAX_LISTED then
+					if parent.ignoreUnknownInstances ~= true and child.Archivable then
 						local key = `x{#diverged.extra + 1}`
-						foundExtras[key] = child
-						table.insert(
-							diverged.extra,
-							{ key = key, parent = parent.id, name = child.Name, className = child.ClassName }
-						)
+						local entry = { key = key, parent = parent.id, name = child.Name, className = child.ClassName }
+						if listed(diverged.extra, entry) then
+							foundExtras[key] = child
+						end
 					end
 				end
 			end
@@ -1528,17 +1546,38 @@ local function update(change: any)
 end
 
 -- Add a model under the instance named `parent`, recording its ids and the owned ones among them.
+-- A service under the root comes as its class (`service`) and `id` instead (bridge 20): Studio
+-- cannot load a service from a model, so it is taken as it is, with the files' properties,
+-- attributes and tags set on it, and its children come as additions of their own.
 local function add(addition: any)
 	if type(addition) ~= "table" then
 		error("each addition must be a table", 0)
 	end
-	local parent = lookup(addition.parent)
+	local parent = if addition.service == nil then lookup(addition.parent) else nil
 	if owned and type(addition.owned) == "table" then
 		for _, id in addition.owned do
 			if type(id) == "string" then
 				owned[id] = true
 			end
 		end
+	end
+	if addition.service ~= nil then
+		local class, id = addition.service, addition.id
+		if type(class) ~= "string" or type(id) ~= "string" then
+			error("a service addition needs its class and id", 0)
+		end
+		local ok, service = pcall(function(): Instance
+			return game:GetService(class :: any)
+		end)
+		if not ok or typeof(service) ~= "Instance" then
+			error(`Studio has no service {class}`, 0)
+		end
+		setId(id, service)
+		update({ id = id, properties = addition.properties, attributes = addition.attributes })
+		if watching then
+			watchOne(service)
+		end
+		return
 	end
 	for _, root in instancesIn(addition.model) do
 		local pivots = take(root)

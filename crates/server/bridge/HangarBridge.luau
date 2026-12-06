@@ -1640,6 +1640,29 @@ end
 -- Poll until the plugin unloads. In Edit mode, apply the hydrate and sync an answer carries before
 -- its command, and report how they went with the next poll: `hydrated` once, `syncError` once,
 -- and `synced` (the last revision applied since the last hydrate) every time.
+-- How many divergences of each kind a poll Hangar refused as too large sends again (see `trimmed`).
+local TRIMMED_DIVERGENCES = 100
+-- Whether the Output has said a poll was too large, which it says once a session.
+local warnedTooLarge = false
+
+-- A hydrate's divergences cut to the first TRIMMED_DIVERGENCES of each kind and marked capped, so
+-- Hangar lists the rest once these are resolved. Nil when no list is longer.
+local function trimmed(diverged: Sync.Diverged): Sync.Diverged?
+	local function first(list: { any }): { any }
+		return table.move(list, 1, math.min(#list, TRIMMED_DIVERGENCES), 1, {})
+	end
+	local longest = math.max(#diverged.differs, #diverged.missing, #diverged.extra)
+	if longest <= TRIMMED_DIVERGENCES then
+		return nil
+	end
+	return {
+		differs = first(diverged.differs),
+		missing = first(diverged.missing),
+		extra = first(diverged.extra),
+		capped = true,
+	}
+end
+
 local function poll(context: string, mine: number)
 	local edit = context == "edit"
 	-- A playtest's server applies file changes too, when Hangar sends them (playtest sync).
@@ -1698,7 +1721,24 @@ local function poll(context: string, mine: number)
 			-- Delivered; a failed poll sends them again.
 			result, syncError, rematch, hydrated, diverged = nil, nil, nil, nil, nil
 		end
-		misses = if body then 0 else misses + 1
+		-- Hangar refused the poll as too large: send it again at once without what made it so (a
+		-- command's result, or the most divergences), when there is something to leave out.
+		local shrunk = false
+		if ok and response.StatusCode == 413 then
+			if result and result.ok ~= false then
+				result = { id = result.id, ok = false, value = "The result was too large for Hangar to take. Return less." }
+				shrunk = true
+			end
+			local fewer = if diverged then trimmed(diverged) else nil
+			if fewer then
+				diverged, shrunk = fewer, true
+			end
+			if shrunk and not warnedTooLarge then
+				warnedTooLarge = true
+				warn("Hangar could not take a poll this large, so it was sent again with less.")
+			end
+		end
+		misses = if body or shrunk then 0 else misses + 1
 		if syncing and body and body.hydrate ~= nil then
 			local matched, counts, found = pcall(Sync.hydrate, body.hydrate, body.hydrateKeys)
 			if matched then
@@ -1742,7 +1782,7 @@ local function poll(context: string, mine: number)
 		end
 		if body and type(body.command) == "table" then
 			result = runWithin(if edit then actions else serverActions, body.command)
-		elseif body == nil then
+		elseif body == nil and not shrunk then
 			-- Hangar is not running: ask again, further apart the longer it stays away.
 			task.wait(math.min(RETRY_SECONDS * 2 ^ (misses - 1), MAX_RETRY_SECONDS))
 		elseif os.clock() - started < 1 and body.sync == nil and body.hydrate == nil and not keepChanged then

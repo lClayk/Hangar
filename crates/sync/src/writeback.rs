@@ -192,16 +192,21 @@ pub struct WriteBack {
     pub adopted: Adopted,
     pub files: Vec<FileChange>,
     pub skipped: Vec<Skipped>,
+    /// Changes refused because a project file declares the instance or the property, which come
+    /// back with every edit there (a lighting plugin, a script's loop): the host shows each once per
+    /// Studio session and moves the rest into `skipped`.
+    pub declared: Vec<Skipped>,
 }
 
 impl WriteBack {
     /// The answer to the bridge that sent the changes: `{ revision, remap, adopted, skipped }`.
     pub fn reply(&self) -> Value {
+        let skipped = self.skipped.iter().chain(&self.declared);
         json!({
             "revision": self.patch.as_ref().map(|p| p.revision),
             "remap": self.remap.iter().map(|(old, new)| json!([old, new])).collect::<Vec<_>>(),
             "adopted": self.adopted.iter().map(|(change, ids)| json!({ "change": change + 1, "ids": ids })).collect::<Vec<_>>(),
-            "skipped": self.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect::<Vec<_>>(),
+            "skipped": skipped.map(|s| format!("{}: {}", s.instance, s.reason)).collect::<Vec<_>>(),
         })
     }
 }
@@ -220,6 +225,7 @@ impl Tree {
         for (index, change) in changes.iter().enumerate() {
             plan.change(index, change);
         }
+        let (declared, forgotten) = (std::mem::take(&mut plan.in_project), std::mem::take(&mut plan.forgotten));
         let (ops, follows, siblings, mut skipped) = plan.finish();
         let base = self.project_file.parent().unwrap_or(Path::new("")).to_path_buf();
         let mut run = Run {
@@ -238,12 +244,15 @@ impl Tree {
         }
         let Run { journal, files, touched, rewritten, .. } = run;
         self.rewritten = rewritten;
+        self.formers.extend(forgotten);
+        let past = self.formers.len().saturating_sub(FORMERS_KEPT);
+        self.formers.drain(..past);
         if let Some(journal) = journal {
             journal.finish();
         }
         let patch = if touched.is_empty() { None } else { self.refresh(&touched) };
         let (remap, adopted) = self.follow(follows, siblings);
-        WriteBack { patch, remap, adopted, files, skipped }
+        WriteBack { patch, remap, adopted, files, skipped, declared }
     }
 
     /// Find where renamed, moved and added instances ended up in the refreshed tree, and where the
@@ -391,6 +400,41 @@ fn adopt(shape: &Shape, found: Option<(&Node, &str)>, out: &mut Vec<Option<Id>>)
     }
 }
 
+/// How many deleted layouts writeback remembers (see `Former`).
+pub(crate) const FORMERS_KEPT: usize = 4096;
+
+/// How a deleted instance was laid out when that differs from what writeback makes by default, so
+/// an instance added back with the same name and class (an undo, a cut and paste) gets it again.
+pub(crate) struct Former {
+    dir: PathBuf,
+    name: String,
+    class: String,
+    form: Form,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// A script in a `.lua` file.
+    Lua,
+    /// A directory.
+    Dir,
+    /// An XML model file.
+    Xml,
+}
+
+/// The `Former` of `node`, deleted from `path` (a directory when `dir`), if it needs one.
+fn former_of(node: &Node, path: &Path, dir: bool) -> Option<Former> {
+    let ext = path.extension().and_then(|ext| ext.to_str());
+    let form = match (dir, ext) {
+        (true, _) => Form::Dir,
+        (false, Some("lua")) => Form::Lua,
+        (false, Some("rbxmx")) => Form::Xml,
+        _ => return None,
+    };
+    let (name, class) = (node.name.clone(), node.class.clone());
+    Some(Former { dir: path.parent()?.to_path_buf(), name, class, form })
+}
+
 /// Where an instance's content lives.
 enum Where {
     /// A file that is the whole instance: a script or a data file.
@@ -458,7 +502,7 @@ const ROJO_TARGET: &str = "which files outside a binary model keep only as a Roj
 
 /// Why a `Left` change is not written.
 const LEFT: &str = "it moved where the files do not own new instances (under $ignoreUnknownInstances, or under an \
-                    instance that is not synced), so it left sync and its files stay";
+                    instance that is not synced), so it stays in Studio only, as in Rojo, and its files stay";
 
 const CONTENT: usize = 0;
 const ADD: usize = 1;
@@ -480,6 +524,10 @@ struct Plan<'a> {
     follows: Vec<Follow>,
     siblings: BTreeMap<Id, Siblings>,
     skipped: Vec<Skipped>,
+    /// Refusals because a project file declares it (see `WriteBack::declared`).
+    in_project: Vec<Skipped>,
+    /// How what this batch deletes was laid out (see `Former`).
+    forgotten: Vec<Former>,
 }
 
 /// How far a [`Plan`] had got, to take back an addition that fails halfway: a change is written
@@ -507,6 +555,8 @@ impl<'a> Plan<'a> {
             follows: Vec::new(),
             siblings: BTreeMap::new(),
             skipped: Vec::new(),
+            in_project: Vec::new(),
+            forgotten: Vec::new(),
         }
     }
 
@@ -573,7 +623,10 @@ impl<'a> Plan<'a> {
                 },
                 _ => at,
             };
-            self.skip(instance, reason);
+            match reason == self.declared() || reason.ends_with(&self.set_there()) {
+                true => self.in_project.push(Skipped { instance, reason }),
+                false => self.skip(instance, reason),
+            }
         }
     }
 
@@ -623,6 +676,11 @@ impl<'a> Plan<'a> {
         format!("it is declared in {}; change it there", self.shown(&self.tree.project_file))
     }
 
+    /// How a refusal for a property the project file sets ends.
+    fn set_there(&self) -> String {
+        format!(" is set in {}; change it there", self.shown(&self.tree.project_file))
+    }
+
     fn source(&mut self, id: &str, source: &str) -> Result<(), String> {
         let (node, place) = self.locate(id)?;
         if !is_script(&node.class) {
@@ -670,7 +728,7 @@ impl<'a> Plan<'a> {
         // A project node with a `$path` keeps its properties in that path's meta file, except
         // what the project node sets itself.
         if let Some((key, _)) = changes.iter().find(|(key, _)| node.project_props.contains(key)) {
-            return Err(format!("its {key} is set in {}; change it there", self.shown(&self.tree.project_file)));
+            return Err(format!("its {key}{}", self.set_there()));
         }
         match place {
             Where::Model { file, root } => drop(self.model(&file, &root).props.insert(id.into(), changes)),
@@ -835,12 +893,16 @@ impl<'a> Plan<'a> {
             Where::Model { file, root } if root != id => drop(self.model(&file, &root).removed.insert(id.into())),
             Where::Model { file, .. } | Where::File(file) => {
                 let meta = meta_for(node, &file);
+                self.forgotten.extend(former_of(node, &file, false));
                 self.push(REMOVE, Op::Delete { path: file });
                 if meta.is_file() {
                     self.push(REMOVE, Op::Delete { path: meta });
                 }
             }
-            Where::Dir(dir) => self.push(REMOVE, Op::Delete { path: dir }),
+            Where::Dir(dir) => {
+                self.forgotten.extend(former_of(node, &dir, true));
+                self.push(REMOVE, Op::Delete { path: dir });
+            }
             Where::Project => return Err(self.declared()),
         }
         let tree = self.tree;
@@ -848,8 +910,17 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
+    /// How the instance named `name` of `class` in `dir` was laid out before writeback deleted it,
+    /// in this batch or earlier (see `Former`).
+    fn former(&self, dir: &Path, name: &str, class: &str) -> Option<Form> {
+        let same = |former: &&Former| former.dir == dir && former.name == name && former.class == class;
+        let found = self.forgotten.iter().rev().find(same).or_else(|| self.tree.formers.iter().rev().find(same));
+        found.map(|former| former.form)
+    }
+
     fn added(&mut self, index: usize, parent: &str, model: &[u8], holds: bool) -> Result<(), String> {
-        let dom = read_model(model)?;
+        let mut dom = read_model(model)?;
+        strip_markers(&mut dom);
         let root = dom.root().children()[0];
         let (parent_node, place) = self.locate(parent)?;
         let mark = self.mark();
@@ -966,6 +1037,7 @@ impl<'a> Plan<'a> {
         let mut props = kept(class, instance.properties.iter().map(|(k, v)| (k.as_str(), v)), false);
         let children = instance.children().to_vec();
         let apart = !shared_names(dom, &children);
+        let former = self.former(dir, name, class);
         if is_script(class) && (children.is_empty() || apart) {
             let source = match props.remove("Source") {
                 Some(Variant::String(source)) => source,
@@ -977,7 +1049,11 @@ impl<'a> Plan<'a> {
             if implied.is_some() && implied == context {
                 props.remove("RunContext");
             }
-            let (folder, file, meta) = match children.is_empty() {
+            let suffix = match former {
+                Some(Form::Lua) => suffix.strip_suffix('u').unwrap_or(suffix),
+                _ => suffix,
+            };
+            let (folder, file, meta) = match children.is_empty() && former != Some(Form::Dir) {
                 true => (None, dir.join(file_for(name, suffix)?), dir.join(format!("{name}.meta.json"))),
                 false => {
                     let folder = dir.join(name);
@@ -990,7 +1066,10 @@ impl<'a> Plan<'a> {
             for child in children {
                 self.create(folder.as_deref().expect("children make a folder"), dom, child, false)?;
             }
-        } else if apart && (class == "Folder" || ((holds || holds_script(dom, r)) && fits_json(class, &props))) {
+        } else if apart
+            && (class == "Folder"
+                || ((holds || former == Some(Form::Dir) || holds_script(dom, r)) && fits_json(class, &props)))
+        {
             // A directory without an init script is a Folder unless its init.meta.json names a class.
             let folder = dir.join(name);
             self.claim(&folder)?;
@@ -1002,7 +1081,14 @@ impl<'a> Plan<'a> {
         } else {
             let mut inside = HashSet::new();
             collect_refs(dom, r, &mut inside);
-            match dom_json(dom, r, true, &inside) {
+            match dom_json(dom, r, true, &inside).filter(|_| former != Some(Form::Xml)) {
+                None if former == Some(Form::Xml) => {
+                    let path = dir.join(file_for(name, ".rbxmx")?);
+                    self.claim(&path)?;
+                    let mut bytes = Vec::new();
+                    rbx_xml::to_writer_default(&mut bytes, dom, &[r]).map_err(|e| format!("could not write: {e}"))?;
+                    self.push(ADD, Op::Write { path, bytes });
+                }
                 Some(json) => {
                     let path = dir.join(file_for(name, ".model.json")?);
                     self.claim(&path)?;
@@ -1527,6 +1613,26 @@ const BRIDGE_MARKERS: [&str; 5] = [ID_ATTRIBUTE, "HangarToken", "HangarActive", 
 /// the bridge's own, and `__` names other tools set (robloxstudio-mcp's `__MCPTopologyMode`).
 fn is_marker(name: &str) -> bool {
     BRIDGE_MARKERS.contains(&name) || name.starts_with("__")
+}
+
+/// Drops marker attributes from every instance of a model Studio sent, so no file writeback writes
+/// from it (a binary or XML model file included) holds them.
+fn strip_markers(dom: &mut WeakDom) {
+    let mut stack = vec![dom.root_ref()];
+    while let Some(r) = stack.pop() {
+        let Some(instance) = dom.get_by_ref_mut(r) else { continue };
+        stack.extend(instance.children().iter().copied());
+        let Some(Variant::Attributes(attributes)) = instance.properties.get_mut(&"Attributes".into()) else {
+            continue;
+        };
+        if attributes.iter().any(|(key, _)| is_marker(key)) {
+            let mut kept = Attributes::new();
+            for (key, value) in attributes.iter().filter(|(key, _)| !is_marker(key)) {
+                kept.insert(key.clone(), value.clone());
+            }
+            *attributes = kept;
+        }
+    }
 }
 
 /// Attributes without markers, strings as text.

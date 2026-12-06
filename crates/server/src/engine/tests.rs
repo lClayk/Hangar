@@ -200,7 +200,7 @@ fn patches_queue_for_every_studio_until_each_applies_them() {
 fn a_studio_whose_bridge_skips_service_properties_is_told_to_update() {
     // A service's properties need bridge 11; its attributes and tags, sent apart, need 12.
     let cases = [
-        (r#""$properties": {"LoadStringEnabled": true}"#, "properties", PROPERTIES_BRIDGE),
+        (r#""$properties": {"Sandboxed": true}"#, "properties", PROPERTIES_BRIDGE),
         (r#""$attributes": {"Round": 1}"#, "attributes", SERVICE_ATTRIBUTES_BRIDGE),
     ];
     for (set, field, needs) in cases {
@@ -372,6 +372,7 @@ fn diverged_hydrate(server: &Arc<Server>, lane: &TargetId, bridge: u32) -> Poll 
             differs: vec![main_id(server, lane)],
             missing: Vec::new(),
             extra: vec![Extra { key: "x1".into(), parent, name: "Spare".into(), class_name: "Script".into() }],
+            capped: false,
         }),
         ..writer(None, bridge)
     }
@@ -417,6 +418,27 @@ fn a_divergence_is_listed_and_holds_back_studio_edits_there() {
     assert!(updated["source"] == "print(1)" && updated["model"].is_string(), "{updated}");
     server.link.poll(1, Some((command.id, Ok(json!({ "kept": "files" })))), Duration::ZERO);
     assert!(resolving.join().unwrap().is_ok());
+}
+
+#[test]
+fn a_capped_hydrate_lists_the_rest_once_the_listed_are_resolved() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    let main = main_id(&server, &lane);
+    server.report_bridge(1, writer(None, WRITEBACK_BRIDGE), None);
+    server.sync_answer(1); // owned
+    let mut hydrate = diverged_hydrate(&server, &lane, WRITEBACK_BRIDGE);
+    hydrate.diverged = Some(Diverged { differs: vec![main.clone()], capped: true, ..Diverged::default() });
+    server.report_bridge(1, hydrate, None);
+    assert!(!server.sync_answer(1).contains_key("hydrate"));
+    let resolving = {
+        let (server, lane) = (Arc::clone(&server), lane.clone());
+        std::thread::spawn(move || server.resolve(&lane, &[format!("1:{main}")], Keep::Files))
+    };
+    let command = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a resolve");
+    server.link.poll(1, Some((command.id, Ok(json!({ "kept": "files" })))), Duration::ZERO);
+    assert!(resolving.join().unwrap().is_ok());
+    // The bridge listed only the first divergences: matching again lists the rest.
+    assert!(server.sync_answer(1).contains_key("hydrate"));
 }
 
 #[test]

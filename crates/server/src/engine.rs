@@ -18,7 +18,7 @@ use hangar_control::{LuauContext, ReadOutput, Render, Rendered, RunLuau};
 pub use hangar_core::discover::project_file;
 pub use hangar_core::{Divergence, DivergenceKind, Keep, StudioWrite};
 use hangar_core::{OpenStudio, Selected, StudioSync, SyncState, SyncStatus};
-use hangar_sync::{Change, FileAction, FileError, Format, ImportRoot, Patch, Tree, Watcher, WriteBack};
+use hangar_sync::{Added, Change, FileAction, FileError, Format, ImportRoot, Patch, Tree, Watcher, WriteBack};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -47,6 +47,8 @@ const BRIDGE_HOLD: Duration = Duration::from_secs(5);
 const LUAU_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long other bridge commands may take.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+/// How much longer Use files may take for each MB of models it hands Studio.
+const RESOLVE_PER_MEGABYTE: Duration = Duration::from_secs(2);
 /// How long a new playtest's server has to report; a multiplayer one starts a Studio of its own.
 const PLAYTEST_TIMEOUT: Duration = Duration::from_secs(75);
 /// The longest unpublished place name kept from a bridge; Hangar's place files are much shorter.
@@ -87,6 +89,8 @@ pub const BATCH_BRIDGE: u32 = 9;
 pub const PROPERTIES_BRIDGE: u32 = 11;
 /// The first bridge that sets a service's attributes and tags from files (`attributes` in a patch).
 pub const SERVICE_ATTRIBUTES_BRIDGE: u32 = 12;
+/// The first bridge that adds a service new to the project (`service` in a patch's `added`).
+pub const NEW_SERVICE_BRIDGE: u32 = 20;
 /// How long an export or a render may take in Studio.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The first bridge that runs Luau, Studio tools and renders in a playtest's client, Luau among the
@@ -452,7 +456,7 @@ impl Queued {
             let source = u.source.as_ref().map_or(0, String::len);
             source + u.model.as_ref().map_or(0, Vec::len) + u.attributes.as_ref().map_or(0, Vec::len)
         });
-        let size = patch.added.iter().map(|a| a.model.len()).chain(updated).sum();
+        let size = patch.added.iter().map(Added::size).chain(updated).sum();
         Queued { revision: patch.revision, patch: patch.to_json(), origin, touched, size }
     }
 
@@ -546,6 +550,12 @@ struct Applied {
     /// It was sent a service's properties, attributes or tags its bridge (older than
     /// PROPERTIES_BRIDGE or SERVICE_ATTRIBUTES_BRIDGE) skips.
     outdated: bool,
+    /// Its last hydrate listed only the first divergences (the bridge's cap): once the listed
+    /// ones are resolved, it is matched again so the rest are listed.
+    capped: bool,
+    /// The refusals of its edits a project file causes that it was told of, each once a session
+    /// (see `WriteBack::declared`).
+    refused: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -1228,12 +1238,14 @@ impl Server {
                 Ok(next) => {
                     let next = next.map(|q| (q.revision, q.for_bridge(bridge)));
                     if let Some((revision, patch)) = next {
-                        // The bridge the patch's service changes need, which older ones skip.
+                        // The bridge the patch's service changes need, which older ones skip (or fail, for a new service).
                         let needs = patch["updated"].as_array().into_iter().flatten().filter_map(|u| {
                             let attributes = u.get("attributes").map(|_| SERVICE_ATTRIBUTES_BRIDGE);
                             attributes.or(u.get("properties").map(|_| PROPERTIES_BRIDGE))
                         });
-                        let needs = needs.max();
+                        let added = patch["added"].as_array().into_iter().flatten();
+                        let services = added.filter(|a| a.get("service").is_some()).map(|_| NEW_SERVICE_BRIDGE);
+                        let needs = needs.chain(services).max();
                         answer.insert("sync".into(), patch);
                         if let Some(b) = state.bridges.get_mut(&bridge) {
                             b.sync.sent = Some(revision);
@@ -1422,7 +1434,7 @@ impl Server {
         else {
             return WriteBack::default();
         };
-        let (done, errors, rebuilt) = {
+        let (mut done, errors, rebuilt) = {
             let mut tree = sync.tree();
             let watcher = sync.watcher.get();
             let done = tree.write_back(changes, Some(&journal), &|path| {
@@ -1433,6 +1445,15 @@ impl Server {
             let map = done.patch.is_some().then(|| tree.sourcemap(true));
             (done, tree.errors(), (tree.watched_roots(), map))
         };
+        // What a project file declares is refused on every edit there: once per Studio session.
+        let mut declared = std::mem::take(&mut done.declared);
+        if let Some(bridge) = origin {
+            let mut state = self.lock();
+            if let Some(b) = state.bridges.get_mut(&bridge) {
+                declared.retain(|s| b.sync.refused.insert(format!("{}: {}", s.instance, s.reason)));
+            }
+        }
+        done.skipped.extend(declared);
         self.after_refresh(id, sync, done.patch.clone(), errors, rebuilt, origin);
         let shown = |path: &Path| relative_to(&folder, path);
         let files: Vec<String> = done
@@ -1547,12 +1568,17 @@ impl Server {
                         // The files' whole version: source, properties, attributes and tags.
                         let updated: Vec<Value> =
                             of(DivergenceKind::Differs).filter_map(|id| tree.file_update(&id)).collect();
-                        let added: Vec<Value> =
-                            of(DivergenceKind::FilesOnly).filter_map(|id| Some(tree.subtree(&id)?.to_json())).collect();
+                        let added: Vec<Value> = of(DivergenceKind::FilesOnly)
+                            .flat_map(|id| tree.subtree(&id))
+                            .map(|added| added.to_json())
+                            .collect();
                         let discard: Vec<String> = of(DivergenceKind::StudioOnly).collect();
                         json!({ "keep": "files", "updated": updated, "added": added, "discard": discard })
                     };
-                    self.link.run(bridge, "resolve", args, COMMAND_TIMEOUT).map(drop)
+                    // Studio takes in every model at once: a missing map can take a while.
+                    let megabytes = args.to_string().len() / (1024 * 1024);
+                    let timeout = COMMAND_TIMEOUT + RESOLVE_PER_MEGABYTE * megabytes as u32;
+                    self.link.run(bridge, "resolve", args, timeout).map(drop)
                 }
                 Keep::Studio => {
                     // Studio sends its side as edits, written only once its Studio stops choosing (the
@@ -1586,6 +1612,7 @@ impl Server {
                 return Err(error);
             }
             self.settle(bridge, &items);
+            self.list_the_rest(bridge);
             self.link.nudge(bridge);
             resolved += items.len();
         }
@@ -1660,6 +1687,16 @@ impl Server {
         let Some(b) = state.bridges.get_mut(&bridge) else { return false };
         b.diverged.retain(|d| !items.iter().any(|i| i.key == d.key));
         std::mem::take(&mut b.sync.choosing)
+    }
+
+    /// Once a bridge's listed divergences are resolved (bar files-only ones Keep Studio leaves),
+    /// match its Studio again when its hydrate listed only the first ones, so the rest are listed.
+    fn list_the_rest(&self, bridge: u64) {
+        let mut state = self.lock();
+        let Some(b) = state.bridges.get_mut(&bridge) else { return };
+        if b.sync.capped && b.diverged.iter().all(|d| d.kind == DivergenceKind::FilesOnly) {
+            (b.sync.at, b.sync.capped) = (None, false);
+        }
     }
 
     /// Put back what `settle` took, after Studio failed to resolve.
@@ -2498,6 +2535,7 @@ impl Applied {
                 "Studio matched {} instances ({} missing, {} only in Studio)",
                 h.matched, h.missing, h.extra
             ));
+            self.capped = poll.diverged.as_ref().is_some_and(|d| d.capped);
         }
         self
     }

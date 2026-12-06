@@ -17,8 +17,9 @@ connects.
   properties newer than its reflection database. A property place files never save is kept as the
   one that holds it (`Position`, `Orientation` and `Rotation` in `CFrame`, `Enabled` as `Disabled`,
   `WorldPivot` as `WorldPivotData`, `Transparency` as `BackgroundTransparency`, `TextColor` as
-  `TextColor3`, `Pitch` as `PlaybackSpeed`, `Health` as `Health_XML`); any other is a file error, as
-  are attribute names and types Roblox refuses. A service's properties are kept as they are, since
+  `TextColor3`, `Pitch` as `PlaybackSpeed`, `Health` as `Health_XML`), and a key Roblox replaced
+  as its replacement (`Image` as `ImageContent`, `Font` as `FontFace`; the new key wins when a file
+  sets both); any other is a file error, as are attribute names and types Roblox refuses. A service's properties are kept as they are, since
   the bridge sets them one by one. Turns Studio's edits into file writes
   (`Tree::write_back`), journaling what they overwrite. Its watcher never loses a burst: when the OS
   reports it dropped changes (a `git checkout`, `wally install`) or a watch fails, the next batch is
@@ -90,6 +91,11 @@ when it is not the identity. Studio opening a place file built from `.rbxm` file
 `WorldPivot` (on a Model without a PrimaryPart) or `PivotOffset` from it once the instance is in
 place, and removes it; a place file's pivots get an undo step of their own. Older bridges keep the
 attribute and, as a `__` name, never send it back. `hangar-sync build` writes no such attribute.
+
+Every Model Hangar writes (place files, `added` and `updated` models) also carries
+`NeedsPivotMigration` false, as Studio saves it: Studio ignores the saved pivot of a Model loaded
+without it (rojo-rbx/rojo#628), and rbx_binary writes the property only where some instance of the
+class has it. The attribute stays, since a plugin cannot set `WorldPivotData` on a live Model.
 
 ## Connecting
 
@@ -216,8 +222,9 @@ run_luau and a playtest an agent starts say so too.
 
 ## Studio to files (writeback)
 
-The bridge watches the synced trees in Edit mode: `Changed`, `AttributeChanged`, tag signals and
-`ChildAdded` on synced instances only, nothing per frame. Changes the bridge makes itself (a patch,
+The bridge watches the synced trees in Edit mode: `Changed`, `AttributeChanged` and tag signals on
+synced instances, and one `DescendantAdded` per service for children new to a synced instance,
+nothing per frame. Changes the bridge makes itself (a patch,
 a resolve) are not sent: a counter is raised while it applies and lowered in `task.defer`. Edits are
 sent once Studio has been quiet for a moment (2 s at most after the first). Undo and redo in Studio
 are edits like any other, except undoing a step Hangar made (a sync, a resolve): the bridge asks to
@@ -232,17 +239,25 @@ Who owns what, and so where an edit goes:
   Rojo, and Hangar with it, reads one without it as a Folder's.
 - `.model.json`, `.rbxm`, `.rbxmx`: the whole subtree inside. A `.model.json` is patched in place,
   keeping keys Hangar does not read; a binary model is rewritten as it was, with only Studio's
-  edit changed (refs between its instances kept, no pivots added).
+  edit changed (refs between its instances kept, no pivots added). A model file is rewritten only
+  when Studio sends an edit inside it, so one whose instances Studio never changed keeps its bytes,
+  even where Studio would save it differently.
 - A new instance under a folder the files own: a new file. Scripts get `.luau` with the suffix their
   class, `RunContext` and `emitLegacyScripts` call for; a Folder, or a container (such as a Ctrl+G
   Model) holding scripts or other instances whose properties fit an `init.meta.json`, becomes a
   directory with `"className"`; anything else a `.model.json`, or `.rbxm` when JSON cannot hold a
   value, the subtree has refs inside it, or two children share a name. A script file that gains a
-  child becomes a directory with an init file. A new instance is written whole or not at all.
+  child becomes a directory with an init file. A new instance is written whole or not at all, and
+  without markers (`HangarId`, `__` attributes). One added back where writeback deleted one of the
+  same name and class (an undo, a cut and paste) takes the deleted one's form: a `.lua` script
+  stays `.lua`, a directory stays a directory, an `.rbxmx` stays one. Hangar remembers the last 4096
+  such forms per target while it runs.
 - Removals delete what owned the instance; renames and moves rename or move its files (renaming
   changes ids, given back in `remap`, with the same-named siblings that shift).
 - Not written, and listed with why: anything declared in the project file (names, and properties of
-  nodes without `$path`), anything under `$ignoreUnknownInstances` (Studio owns it), instances made
+  nodes without `$path`; listed once per Studio session, as it holds until the project file
+  changes), anything under `$ignoreUnknownInstances` (Studio owns it, as in Rojo: an instance added
+  or moved there stays in Studio only, and the files of one moved there stay), instances made
   from non-script files (`.json`, `.csv`, ...) except a `.txt` StringValue's `Value`, and values JSON
   cannot hold in a `.meta.json`. A service's own properties are among them: Studio cannot copy a
   service, so the reason names the `init.meta.json` to set them in (its attributes and tags are
@@ -264,8 +279,9 @@ than the Studio's `synced` touched is skipped.
 
 Before a file is overwritten or deleted, its old content is copied to
 `<data>/journal/<target>-<hash>/<UTC timestamp>/` at its path relative to the target's folder, with
-a `changes.txt` of what the batch did. The newest 200 entries per target are kept, up to 1 GB
-(always the newest). A file over 1 MB that writeback itself wrote last is journaled once, not again
+a `changes.txt` of what the batch did. The newest 200 entries per target are kept, and older ones
+holding a deletion (the journal is the only copy of a deleted file), up to 1 GB, oldest dropped
+first (always the newest). A file over 1 MB that writeback itself wrote last is journaled once, not again
 on every rewrite.
 
 ### Divergence
@@ -276,9 +292,15 @@ reports, as `differs`, instances whose `state` differs: a djb2 hash per property
 (`p<name>=<value>`), and one for attributes and tags, the sum (mod 2^32) of one per attribute but
 markers (`a<name>=<value>`) and per tag (`t<tag>`), values written alike on both sides
 (`dom::canonical`, Sync.luau's `canonical`). The bridge compares only the properties it can read in
-that Studio. Properties of model files (.rbxm, .rbxmx), properties Luau cannot read and types neither
-side writes are left out, and a service's attributes and tags count only where the files set them.
-Each list holds 1000 at most, so the poll stays small; the rest are only counted. The server lists
+that Studio. Of an instance from a model file (.rbxm, .rbxmx) only `CFrame`, `Color`, `Material`,
+`Position`, `Size` and `Transparency` count, plus a Model's pivot (`WorldPivot`, from
+`WorldPivotData`) when it has no PrimaryPart. Properties Luau cannot read and types neither side
+writes are left out, and a service's attributes and tags count only where the files set them.
+Each list holds 1000 at most, so the poll stays small; the rest are only counted, and the poll says
+`capped`. Once a capped Studio's listed divergences are resolved (files-only ones aside), Hangar
+matches it again, which lists the rest. A poll Hangar refuses as too large (413) is sent again with
+100 of each kind, capped, or without its command result, and the Output says so once. Use files
+waits 2 s longer per MB it sends. The server lists
 them in `Status::diverged` (`Divergence { key, kind, instance, file }`, kind `Differs`, `FilesOnly`
 or `StudioOnly`, key `<bridge>:<id or extra key>`), and holds back Studio's edits to those
 instances until they are resolved. `Server::resolve(target, keys, Keep::Files | Keep::Studio)`
@@ -603,6 +625,11 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   need bridge 20 (`LOAD_OPS_BRIDGE`). `render` takes `instance`, a path as the tools take it, and
   frames a folder by its parts; a capture that repeats the last one after the camera moved is refused
   as stale. Polls carry up to 32 MB.
+- **Services.** A service the project file gains while Studio is open is added at the root as
+  `{ parent, service: "<class>", id, owned, properties?, attributes? }` (the bridge's `GetService`),
+  its children as additions of their own. A service property a plugin cannot set
+  (`Lighting.Technology`, `ServerScriptService.LoadStringEnabled`) is a target error saying it
+  applies when Hangar builds the place, instead of a patch the bridge fails.
 
 ## Attach
 
