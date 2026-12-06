@@ -242,12 +242,15 @@ pub(crate) fn hydrate(node: &Node, id: &str) -> Value {
     tree
 }
 
+/// A key set's class and keys.
+type SetKey = (String, Vec<String>);
+
 #[derive(Default)]
 struct KeySets {
     /// Each set as the hydrate sends it (see [`hydrate`]).
     list: Vec<Value>,
     /// Each set's index and its keys' default hashes, by class and keys.
-    index: HashMap<(String, Vec<String>), (usize, Vec<Option<u32>>)>,
+    index: HashMap<SetKey, (usize, Vec<Option<u32>>)>,
 }
 
 impl KeySets {
