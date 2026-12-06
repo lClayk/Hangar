@@ -137,6 +137,9 @@ struct Envelope {
     op: String,
     #[serde(default)]
     session: Option<SessionId>,
+    /// Who in the session calls (see `protocol::owner`).
+    #[serde(default)]
+    owner: Option<String>,
     #[serde(default)]
     args: Value,
 }
@@ -173,8 +176,14 @@ impl Route {
         if envelope.op == WaitApproval::OP {
             return protocol::run(envelope.args, |call: WaitApproval| self.wait(session, call.approval));
         }
-        protocol::dispatch(&*self.handler, session, &envelope.op, envelope.args)
-            .unwrap_or_else(|| Err(ControlError::new(format!("Unknown call {}", envelope.op), 404)))
+        if envelope.owner.as_deref().is_some_and(|owner| !protocol::valid_owner(owner)) {
+            let error = format!("owner takes 1 to {} letters, digits, - and _.", protocol::MAX_OWNER);
+            return Err(ControlError::bad(error));
+        }
+        protocol::with_owner(envelope.owner, || {
+            protocol::dispatch(&*self.handler, session, &envelope.op, envelope.args)
+        })
+        .unwrap_or_else(|| Err(ControlError::new(format!("Unknown call {}", envelope.op), 404)))
     }
 
     /// Asks the handler until the approval settles or the wait limit passes, sleeping between

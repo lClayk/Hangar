@@ -154,15 +154,18 @@ impl Handler for Fake {
     fn lane(&self, session: SessionId, call: LaneCall) -> Result<Option<Lane>, ControlError> {
         self.record("lane", Some(session), &call);
         Ok(match call {
+            // An owner's call (see `owner`) gets a lane of its own.
             LaneCall::Open { place, .. } => Some(Lane {
                 place: place.unwrap_or_default(),
-                lane: 1,
+                lane: if crate::owner().is_some() { 2 } else { 1 },
                 folder: "C:/MyGame-lane-1".into(),
                 studio: Studio::Hidden,
                 syncs: true,
                 instead: None,
                 picked: false,
                 shared: 0,
+                held: false,
+                saved: None,
                 errors: Vec::new(),
             }),
             LaneCall::Close => None,

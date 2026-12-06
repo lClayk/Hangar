@@ -107,8 +107,10 @@ with a summary. Work that never touches the game needs none.
 Studio, the user's, opened if they have not, synced or not (file edits reach it only while its sync runs: sync start \
 starts it); otherwise your lane, the place's folder in your working copy synced into a Studio of its own, shared with \
 sessions in the same working copy. separate true gives you a Studio of your own; studio with a number from sync \
-status puts you in another open Studio, such as a baseplate. sync status shows what synced and which files failed \
-to load; check, listed when luau-lsp is installed, type checks them. \
+status puts you in another open Studio, such as a baseplate. Subagents sharing your connection share your lane unless \
+each passes its own owner (a short key) on every lane and Studio call; with separate true each owner gets a Studio. \
+Closing a lane saves what you changed only in its Studio as models in .hangar/unsaved. sync status shows what \
+synced and which files failed to load; check, listed when luau-lsp is installed, type checks them. \
 A lane's Studio opens a place built from the files alone: it holds only what the files hold, so a map, UI or assets \
 kept only in the published place are missing, and DataStores and other services that need a published place fail in \
 its playtests.
@@ -127,9 +129,10 @@ const NO_GAME: &str = "Your folder is in no game in Hangar, so there are no file
 Cloud here: you work in Studio itself with the Studio tools, in a Studio connected to Hangar. With one connected, the \
 tools use it; with several, they list them and you pick one with lane open (studio takes its number, place its name \
 or place ID). places lists them too. You stay in the Studio you work in until it closes. What you change lives in its \
-place, so the user saves it in Studio. places open opens a published place, a temporary baseplate or a place file in \
-your folder. Tools that need a game say so: a folder with a Rojo project file, or one the user sets as a game's \
-folder in Hangar, brings files, sync, lanes, tasks and Open Cloud.";
+place, so the user saves it in Studio. In a Studio of a game in Hangar you join that game while you work there: the \
+user sees what you do under it and can revert your Studio changes. places open opens a published place, a temporary \
+baseplate or a place file in your folder. Tools that need a game say so: a folder with a Rojo project file, or one \
+the user sets as a game's folder in Hangar, brings files, sync, lanes, tasks and Open Cloud.";
 
 const STUDIO: &str = "Studio tools work on the connected Studio's place. Instances are named by their path from the \
 DataModel, Workspace/Map/Door, as tree and search show them (Studio's dotted Workspace.Map.Door works too; a / or \\ \

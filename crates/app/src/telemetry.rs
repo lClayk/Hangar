@@ -813,7 +813,7 @@ fn iso(at: SystemTime) -> String {
 }
 
 /// The (year, month, day) `days` after 1970-01-01 (Howard Hinnant's algorithm).
-fn civil(days: u64) -> (i64, i64, i64) {
+pub(crate) fn civil(days: u64) -> (i64, i64, i64) {
     let z = days as i64 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;

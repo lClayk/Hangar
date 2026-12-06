@@ -193,9 +193,13 @@ pub fn line_of(agent: &Agent, event: &Event) -> Line {
                 ),
             }
         }
-        EventKind::Lane { place, lane, open } => {
+        EventKind::Lane { place, lane, open, saved } => {
             let lane = format!("{place}, lane {lane}");
-            line("cube", p.muted, &[(if *open { "Opened " } else { "Closed " }, false), (&lane, true)])
+            let verb = if *open { "Opened " } else { "Closed " };
+            match saved {
+                None => line("cube", p.muted, &[(verb, false), (&lane, true)]),
+                Some(saved) => line("cube", p.muted, &[(verb, false), (&lane, true), (". ", false), (saved, false)]),
+            }
         }
         EventKind::Ended => {
             // Lane 0 is the user's own Studio, which stays open.

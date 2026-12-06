@@ -7,10 +7,10 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use hangar_control::{
-    Action, ActionReply, ActionRequest, DivergenceKind, GetSkill, HostKind, Lane, LaneCall, Level, ListPlaces,
-    ListSkills, ListStudios, LuauContext, OpenPlace, OpenStudio, PlaceChange, PlaceInfo, PlaceSync, RojoPluginState,
-    RunLuau, SetTask, Setup, SetupInfo, Studio, StudioTool, SyncCall, SyncLog, SyncMode, SyncReply, SyncState,
-    TargetSync, WaitApproval, studio_lines,
+    Action, ActionReply, ActionRequest, ApprovalId, DivergenceKind, GetSkill, HostKind, Lane, LaneCall, Level,
+    ListPlaces, ListSkills, ListStudios, LuauContext, OpenPlace, OpenStudio, PlaceChange, PlaceInfo, PlaceSync,
+    RojoPluginState, RunLuau, SetTask, Setup, SetupInfo, Studio, StudioTool, SyncCall, SyncLog, SyncMode, SyncReply,
+    SyncState, TargetSync, WaitApproval, studio_lines,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -580,9 +580,13 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::App,
             json!({
                 "name": "wait",
-                "description": "Keep waiting for a cloud action reported as waiting or running.",
-                "inputSchema": {"type": "object", "required": ["approval"], "additionalProperties": false,
-                    "properties": {"approval": {"type": "integer"}}},
+                "description": "Keep waiting for a cloud action or place change reported as waiting or running. \
+                    Without approval, wait for Hangar itself, such as after the user quit it: it answers once \
+                    Hangar is back, so you carry on without asking again.",
+                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                    "approval": {"type": "integer"},
+                    "seconds": {"type": "integer", "minimum": 1, "maximum": 600,
+                        "description": "Without approval: how long to wait for Hangar; default 45"}}},
             }),
         ),
         (
@@ -676,13 +680,44 @@ fn sync_actions(host: HostKind) -> &'static [&'static str] {
     }
 }
 
+/// The tools that work in the session's lane, which take `owner` from the app (see
+/// `hangar_control::owner`).
+const OWNED: [&str; 16] = [
+    "lane",
+    "run_luau",
+    "tree",
+    "search",
+    "inspect",
+    "instance",
+    "script",
+    "selection",
+    "render",
+    "playtest",
+    "input",
+    "profile",
+    "breakpoint",
+    "asset",
+    "studio_output",
+    "sync",
+];
+
 /// The tools/list entries for `host`. `check` lists the check tool: luau-lsp is there, and so is a
 /// project.
 pub fn specs(host: HostKind, check: bool) -> Vec<Value> {
+    let owner = json!({"type": "string", "maxLength": hangar_control::MAX_OWNER, "pattern": "^[A-Za-z0-9_-]+$",
+        "description": "Yours alone when you share this connection with other agents (subagents): a short key such \
+            as your name. lane open with separate true gives each owner a lane of its own, and every call that \
+            passes it works there."});
     all()
         .into_iter()
         .filter(|(offered, spec)| offered.by(host) && (check || spec["name"] != "check"))
         .map(|(_, mut spec)| {
+            if host == HostKind::App
+                && OWNED.iter().any(|name| spec["name"] == *name)
+                && let Some(properties) = spec["inputSchema"]["properties"].as_object_mut()
+            {
+                properties.insert("owner".into(), owner.clone());
+            }
             if spec["name"] == "sync" {
                 spec["inputSchema"]["properties"]["action"]["enum"] = json!(sync_actions(host));
                 if host != HostKind::App
@@ -747,6 +782,14 @@ struct OutputArgs {
 }
 
 #[derive(Deserialize)]
+struct WaitArgs {
+    #[serde(default)]
+    approval: Option<ApprovalId>,
+    #[serde(default)]
+    seconds: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct DocsArgs {
     name: String,
     #[serde(default)]
@@ -759,13 +802,26 @@ struct CheckArgs {
     files: Vec<PathBuf>,
 }
 
-/// Runs a tool the session's host offers; the reply is the agent's result.
+/// Runs a tool the session's host offers; the reply is the agent's result. Its `owner`, when it
+/// has one, goes with every call it makes (see `hangar_control::owner`).
 pub fn run(session: &Session, name: &str, args: &Args) -> Result<Reply, String> {
     let host = session.host();
     let offered = all().into_iter().find(|(_, spec)| spec["name"] == name).map(|(offered, _)| offered);
     if !offered.is_some_and(|offered| offered.by(host)) {
         return Err(format!("Unknown tool {name}"));
     }
+    let mut args = args.clone();
+    let owner = match args.remove("owner") {
+        None => None,
+        Some(_) if !OWNED.contains(&name) => return Err(format!("{name} takes no owner")),
+        Some(Value::String(owner)) if hangar_control::valid_owner(&owner) => Some(owner),
+        Some(_) => return Err(format!("owner takes 1 to {} letters, digits, - and _.", hangar_control::MAX_OWNER)),
+    };
+    hangar_control::with_owner(owner, || run_owned(session, name, &args))
+}
+
+/// `run`, as the owner the tool call has.
+fn run_owned(session: &Session, name: &str, args: &Args) -> Result<Reply, String> {
     let reply = match name {
         "render" => studio::render(session, parse(args)?),
         "asset" => studio::asset(session, parse(args)?, Value::Object(args.clone())),
@@ -813,13 +869,20 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                     }
                     reply => reply,
                 };
-                match reply {
-                    ActionReply::Done { result: Value::String(done), .. } => Ok(done),
-                    reply => settled(reply),
-                }
+                settled(reply)
             }
-            _ if session.registered().is_some_and(|r| r.no_game) => Ok(studios(&session.call(&ListStudios)?)),
-            _ => Ok(places(cwd, &session.call(&ListPlaces)?, true)),
+            _ => {
+                // Outside every game, until a game comes to hold the folder: the call that finds it
+                // registers the session there again.
+                let no_game = || session.registered().is_some_and(|r| r.no_game);
+                if no_game() {
+                    let listed = session.call(&ListStudios)?;
+                    if no_game() {
+                        return Ok(studios(&listed));
+                    }
+                }
+                Ok(places(cwd, &session.call(&ListPlaces)?, true))
+            }
         },
         "lane" => Ok(lane(cwd, session.call(&parse::<LaneCall>(args)?)?)),
         "run_luau" => {
@@ -885,7 +948,13 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             }
             reply => settled(reply),
         },
-        "wait" => settled(session.call(&parse::<WaitApproval>(args)?)?),
+        "wait" => match parse::<WaitArgs>(args)? {
+            WaitArgs { approval: Some(approval), .. } => settled(session.call(&WaitApproval { approval })?),
+            WaitArgs { approval: None, seconds } => {
+                let limit = std::time::Duration::from_secs(seconds.unwrap_or(45).clamp(1, 600));
+                session.wait_for_host(limit, crate::rpc::cancelled)
+            }
+        },
         "setup" => {
             let mut text = setup(&session.call(&parse::<Setup>(args)?)?);
             // Outside every game, which Studios the tools can reach.
@@ -939,7 +1008,13 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
 /// The `lane` tool's text: where the session works now, who else works there, and what its files
 /// could not load.
 fn lane(cwd: &Path, lane: Option<Lane>) -> String {
-    let Some(lane) = lane else { return "Your lane is closed. lane open opens it again.".into() };
+    let closed = "Your lane is closed. lane open opens it again.";
+    let Some(lane) = lane else { return closed.into() };
+    if lane.studio == Studio::Closed
+        && let Some(saved) = &lane.saved
+    {
+        return format!("{closed} {saved}");
+    }
     let folder = studio::shown(cwd, &lane.folder.to_string_lossy());
     let mut text = if lane.picked {
         match lane.syncs {
@@ -978,6 +1053,12 @@ fn lane(cwd: &Path, lane: Option<Lane>) -> String {
         (n, false) => format!(" Shared with {n} other session(s); separate true gives you a Studio of your own."),
     };
     text.push_str(&shared);
+    if lane.held {
+        text.push_str(
+            " Your session already worked in this lane, so agents sharing your connection (subagents) share it: give \
+             each its own owner, with separate true for a Studio each.",
+        );
+    }
     if !lane.errors.is_empty() {
         text.push_str("\nIts files did not all load:");
         for error in &lane.errors {
@@ -1238,9 +1319,11 @@ fn parse<T: DeserializeOwned>(args: &Args) -> Result<T, String> {
     serde_json::from_value(Value::Object(args.clone())).map_err(|error| format!("Invalid arguments: {error}"))
 }
 
-/// A gated action's result; a refusal is a tool error, and still waiting says to call wait.
+/// A gated action's result; a refusal is a tool error, and still waiting says to call wait. A place
+/// change answers a sentence, while cloud results are JSON objects.
 fn settled(reply: ActionReply) -> Result<String, String> {
     match reply {
+        ActionReply::Done { result: Value::String(done), .. } => Ok(done),
         ActionReply::Done { env, result } => Ok(format!("On {}: {result}", env.label().to_lowercase())),
         ActionReply::Denied { reason } => Err(format!("Denied: {reason}")),
         ActionReply::Pending { approval } => Ok(format!(

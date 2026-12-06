@@ -1,9 +1,10 @@
 //! The calls HangarMCP makes and the replies the host gives, one typed pair per call.
 //!
-//! On the wire every call is one `POST /call` with `{"op": Call::OP, "session": id, "args": call}`;
-//! the reply body is `Call::Reply` as JSON, or `{"error": message}` with an error status.
-//! `register` is the only call without a session.
+//! On the wire every call is one `POST /call` with `{"op": Call::OP, "session": id, "args": call}`,
+//! and `"owner"` when the agent named one (see [`owner`]); the reply body is `Call::Reply` as JSON,
+//! or `{"error": message}` with an error status. `register` is the only call without a session.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -58,6 +59,34 @@ pub struct SessionId(pub u64);
 #[serde(transparent)]
 pub struct ApprovalId(pub u64);
 
+thread_local! {
+    static OWNER: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The longest owner an agent may pass.
+pub const MAX_OWNER: usize = 32;
+
+/// Whether `owner` may name a caller within a session: 1 to 32 letters, digits, - and _.
+pub fn valid_owner(owner: &str) -> bool {
+    (1..=MAX_OWNER).contains(&owner.len()) && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Runs `call` as `owner`: a key an agent picks for one caller within its session, such as each of
+/// several subagents that share one MCP connection, so `lane open` with `separate` gives each a lane
+/// of its own and Studio calls go to it. HangarMCP sends the owner of the tool call it runs (see
+/// `Client::call_as`); the host's control server runs the call as the owner it got.
+pub fn with_owner<R>(owner: Option<String>, call: impl FnOnce() -> R) -> R {
+    let before = OWNER.with(|cell| cell.replace(owner));
+    let result = call();
+    OWNER.with(|cell| *cell.borrow_mut() = before);
+    result
+}
+
+/// The owner this thread runs as (see `with_owner`); None for the session itself.
+pub fn owner() -> Option<String> {
+    OWNER.with(|cell| cell.borrow().clone())
+}
+
 /// The MCP client running the agent, from MCP `initialize`'s clientInfo.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ClientInfo {
@@ -98,8 +127,9 @@ pub struct Registered {
     /// The guidance blocks the user rewrote; the rest read Hangar's text (`Block::default_text`).
     #[serde(default)]
     pub guidance: BTreeMap<Block, String>,
-    /// The session's folder is in no game: no files, places or Open Cloud, only the Studio tools on
-    /// the Studios connected to the app (`ListStudios`). `workspace` is empty then.
+    /// The session's folder is in no game: no places, tasks or Open Cloud, only the Studio tools on
+    /// the Studios connected to the app (`ListStudios`). `workspace` is empty then, or names the
+    /// game whose Studio it works in, which records what it does there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_game: bool,
 }
@@ -839,7 +869,9 @@ pub struct SetupInfo {
 }
 
 /// Opens the session's lane on a place (the place's folder in the session's working copy, synced
-/// into a Studio of its own), or closes it. Replies with the lane, None once closed.
+/// into a Studio of its own), or closes it; the owner's lane when the call has one (see `owner`).
+/// Replies with the lane, None once closed, or the closed lane (studio `Closed`) with `saved` when
+/// closing saved work that lived only in its Studio.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LaneCall {
@@ -885,6 +917,13 @@ pub struct Lane {
     /// How many other sessions work in the same Studio.
     #[serde(default)]
     pub shared: usize,
+    /// Another owner in this session, or the session itself, already works in this lane: callers
+    /// sharing the agent's MCP connection (subagents) share it unless each passes its own owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+    /// Where closing it saved what the session changed only in its Studio, in a sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<String>,
     /// Files the lane's project could not load, such as a gitignored folder a fresh working copy lacks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,

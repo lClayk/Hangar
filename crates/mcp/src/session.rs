@@ -15,7 +15,8 @@
 //!   tool. Other sessions then attach to it.
 //!
 //! A host that goes away is looked for again on the next call (the app is started again), and a
-//! host that no longer knows the session (it restarted) gets a new registration. The session ends
+//! host that no longer knows the session (it restarted) gets a new registration. While the user
+//! has quit the app, `wait_for_host` lets an agent wait for it to come back. The session ends
 //! when stdin closes.
 
 use std::path::{Path, PathBuf};
@@ -25,8 +26,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use hangar_control::{
-    Call, Client, ClientError, ClientInfo, ControlError, ControlServer, EndSession, HostKind, Register, Registered,
-    SessionId, quit_path,
+    Call, Client, ClientError, ClientInfo, ControlError, ControlServer, EndSession, HostKind, ListStudios, Register,
+    Registered, SessionId, quit_path,
 };
 use hangar_server::{Attach, Connection, Event, Host, OutputBatch, Poll, Route, Server, TargetId};
 
@@ -154,12 +155,13 @@ impl Session {
 
     /// Connects again after the host answered that it does not know session `stale`, or went away.
     /// Another call may have done it first; then that registration is used. A session that moved
-    /// into a game (a game came to hold its folder) gets that game's guidance with its next reply.
+    /// into a game (a game came to hold its folder), or from outside every game into a game's
+    /// Studio or out of it, gets that game's guidance with its next reply.
     fn reconnect(&self, stale: SessionId) -> Result<Found, String> {
         let mut state = self.state();
-        let (before, no_game) = match &state.phase {
+        let (before, no_game, game) = match &state.phase {
             Phase::Live(live) if live.registered.session != stale => return Ok(live.found()),
-            Phase::Live(live) => (live.registered.host, live.registered.no_game),
+            Phase::Live(live) => (live.registered.host, live.registered.no_game, live.registered.workspace.clone()),
             _ => return Err("This session has ended.".into()),
         };
         let live = self.connect(&state.info, Some(stale), true)?;
@@ -167,7 +169,7 @@ impl Session {
         if found.2 != before {
             self.changed.store(true, Ordering::Relaxed);
         }
-        if live.registered.no_game != no_game {
+        if live.registered.no_game != no_game || live.registered.workspace != game {
             self.briefed.store(false, Ordering::Relaxed);
         }
         state.phase = Phase::Live(Box::new(live));
@@ -186,6 +188,32 @@ impl Session {
         }
         let (client, id, _) = self.reconnect(id)?;
         client.call(Some(id), call).map_err(|error| error.to_string())
+    }
+
+    /// Waits up to `limit` for the host to answer, looking about once a second, so an agent carries
+    /// on by itself once the user opens Hangar again. Like any call it never starts an app the
+    /// user quit, and starts one that is simply not running. Ends early once `cancelled`.
+    pub fn wait_for_host(&self, limit: Duration, cancelled: impl Fn() -> bool) -> Result<String, String> {
+        let deadline = Instant::now() + limit;
+        loop {
+            // Any answer means the host is up, even one refusing the call (a host without it).
+            let error = match self.live() {
+                Ok((client, id, _)) => match client.call(Some(id), &ListStudios) {
+                    Err(ClientError::NotRunning) => self.reconnect(id).err(),
+                    Err(ClientError::Refused(error)) if error.status == ControlError::UNKNOWN_SESSION => {
+                        self.reconnect(id).err()
+                    }
+                    Err(ClientError::Unreachable(error)) => Some(error),
+                    Ok(_) | Err(ClientError::Refused(_)) => None,
+                },
+                Err(error) => Some(error),
+            };
+            let Some(error) = error else { return Ok("Hangar is running; its tools work.".into()) };
+            if Instant::now() >= deadline || cancelled() {
+                return Err(format!("Not back yet: {error} Call wait again to keep waiting."));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
 
     /// What the host told us at registration, while live.
@@ -273,12 +301,13 @@ fn connect(port: u16, cwd: &Path, info: &ClientInfo, resume: Option<SessionId>, 
     }
     if app {
         if quit_path().is_some_and(|quit| quit.is_file()) {
-            return Err("The user quit Hangar. Ask them to open it, then try again.".into());
+            let quit = "The user quit Hangar. Ask them to open it; wait without approval waits until it is back.";
+            return Err(quit.into());
         }
         let client = Client::locate();
         if !wait {
             start_app().map_err(|error| error.to_string())?;
-            return Err("Hangar is starting in the background; its tools work once it is up.".into());
+            return Err("Hangar is starting in the background; wait waits until its tools work.".into());
         }
         let reply = launch_app(&client, &register);
         return registered(client, reply);
