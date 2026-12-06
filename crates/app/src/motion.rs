@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use hangar_core::{Account, AgentId, ApprovalState, EventKind, LaneStudio, SyncState, WorkspaceId};
+use hangar_core::{Account, AgentId, ApprovalState, EventKind, LaneStudio, Status, SyncState, WorkspaceId};
 
 /// A sync: (game, place, lane), lane 0 for the place's own.
 pub type SyncKey = (WorkspaceId, String, u8);
@@ -25,22 +25,53 @@ pub struct Changes {
     pub inbox: Vec<WorkspaceId>,
 }
 
-/// What changed from `old` (with its lane Studios) to `new`.
-pub fn diff(old: &Account, old_lanes: &[LaneStudio], new: &Account, new_lanes: &[LaneStudio]) -> Changes {
+/// The window's copy before a snapshot, as much of it as `diff` compares, so the copy's events can
+/// move into the new state instead of being cloned for the comparison.
+#[derive(Default)]
+pub struct Before {
+    /// Each game's count of approvals waiting.
+    waiting: HashMap<WorkspaceId, usize>,
+    /// Each agent's status, event count and approvals waiting.
+    agents: HashMap<AgentId, (Status, usize, Vec<usize>)>,
+    /// Each place's sync state (lane 0) and each lane's.
+    syncs: HashMap<SyncKey, SyncState>,
+}
+
+impl Before {
+    pub fn of(account: &Account, lanes: &[LaneStudio]) -> Before {
+        let mut before = Before::default();
+        for workspace in &account.workspaces {
+            before.waiting.insert(workspace.id, workspace.pending().count());
+            for agent in &workspace.agents {
+                before.agents.insert(agent.id, (agent.status(), agent.events.len(), agent.pending().collect()));
+            }
+            for place in &workspace.places {
+                before.syncs.insert((workspace.id, place.name.clone(), 0), place.sync.state);
+            }
+        }
+        for lane in lanes {
+            before.syncs.insert((lane.workspace, lane.place.clone(), lane.lane), lane.sync.state);
+        }
+        before
+    }
+}
+
+/// What changed from `old` to `new` (with its lane Studios).
+pub fn diff(old: &Before, new: &Account, new_lanes: &[LaneStudio]) -> Changes {
     let mut changes = Changes::default();
+    let sync = |key: &SyncKey| old.syncs.get(key).copied().unwrap_or(SyncState::Off);
     for workspace in &new.workspaces {
-        let before = old.workspaces.iter().find(|w| w.id == workspace.id);
-        if workspace.pending().count() > before.map_or(0, |w| w.pending().count()) {
+        if workspace.pending().count() > old.waiting.get(&workspace.id).copied().unwrap_or(0) {
             changes.inbox.push(workspace.id);
         }
         for agent in &workspace.agents {
-            let was = before.and_then(|w| w.agents.iter().find(|a| a.id == agent.id));
-            if was.is_none_or(|was| was.status() != agent.status()) {
+            let was = old.agents.get(&agent.id);
+            if was.is_none_or(|(status, ..)| *status != agent.status()) {
                 changes.statuses.push(agent.id);
             }
-            let seen = was.map_or(0, |was| was.events.len());
+            let seen = was.map_or(0, |(_, seen, _)| *seen);
             changes.events.extend((seen..agent.events.len()).map(|event| (agent.id, event)));
-            for event in was.into_iter().flat_map(|was| was.pending()) {
+            for &event in was.into_iter().flat_map(|(.., pending)| pending) {
                 let still = matches!(
                     agent.events.get(event).map(|e| &e.kind),
                     Some(EventKind::Approval(approval)) if approval.state == ApprovalState::Pending
@@ -51,17 +82,16 @@ pub fn diff(old: &Account, old_lanes: &[LaneStudio], new: &Account, new_lanes: &
             }
         }
         for place in &workspace.places {
-            let was = before.and_then(|w| w.places.iter().find(|p| p.name == place.name));
-            if was.map_or(SyncState::Off, |p| p.sync.state) != place.sync.state {
-                changes.syncs.push((workspace.id, place.name.clone(), 0));
+            let key = (workspace.id, place.name.clone(), 0);
+            if sync(&key) != place.sync.state {
+                changes.syncs.push(key);
             }
         }
     }
     for lane in new_lanes {
-        let was =
-            old_lanes.iter().find(|l| l.workspace == lane.workspace && l.place == lane.place && l.lane == lane.lane);
-        if was.map_or(SyncState::Off, |l| l.sync.state) != lane.sync.state {
-            changes.syncs.push((lane.workspace, lane.place.clone(), lane.lane));
+        let key = (lane.workspace, lane.place.clone(), lane.lane);
+        if sync(&key) != lane.sync.state {
+            changes.syncs.push(key);
         }
     }
     changes
@@ -166,17 +196,18 @@ mod tests {
         let (after, (agent, event)) = asked(now);
         let game = after.workspaces[0].id;
 
-        let changes = diff(&before, &[], &after, &[]);
+        let changes = diff(&Before::of(&before, &[]), &after, &[]);
         assert_eq!(changes.events, vec![(agent, event)], "only the new event");
         assert_eq!(changes.inbox, vec![game], "one more approval waits");
         assert_eq!(changes.syncs, vec![(game, after.workspaces[0].places[0].name.clone(), 0)]);
         assert!(changes.decided.is_empty());
-        assert_eq!(diff(&after, &[], &asked(now).0, &[]), Changes::default(), "nothing changed, nothing moves");
+        let unchanged = diff(&Before::of(&after, &[]), &asked(now).0, &[]);
+        assert_eq!(unchanged, Changes::default(), "nothing changed, nothing moves");
 
         // The host denies it (the agent ended, or nobody answered): decided, though not by the user.
         let (mut denied, _) = asked(now);
         denied.workspaces[0].agents[0].decide(event, Decision::Deny);
-        let changes = diff(&after, &[], &denied, &[]);
+        let changes = diff(&Before::of(&after, &[]), &denied, &[]);
         assert_eq!(changes.decided, vec![(agent, event)]);
         assert!(changes.inbox.is_empty() && changes.events.is_empty());
     }

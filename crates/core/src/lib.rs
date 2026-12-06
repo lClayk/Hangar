@@ -27,7 +27,7 @@ pub use settings::{
     Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, NewStudios, Notify, Settings, Switcher,
     SyncTool, Theme, Unanswered, custom_background, data_dir,
 };
-pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, PlaceStudio, RojoPlugin, RojoPluginState, Snapshot};
+pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, PlaceStudio, RojoPlugin, RojoPluginState, Sent, Snapshot};
 pub use store::{SetAside, Store, write_atomic};
 
 use std::collections::BTreeMap;
@@ -1215,14 +1215,14 @@ pub enum Status {
 }
 
 /// One entry of an agent's activity, and one line of its jsonl file.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Event {
     pub at: SystemTime,
     #[serde(flatten)]
     pub kind: EventKind,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
     /// The session started, or started this task after finishing another.
@@ -1298,7 +1298,7 @@ pub enum Finish {
     Disconnected,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Approval {
     pub action: Action,
     pub env: Env,

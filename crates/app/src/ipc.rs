@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
-use hangar_core::{AgentId, Command, RojoAction, RojoDone, WorkspaceId};
+use hangar_core::{AgentId, Command, Keep, RojoAction, RojoDone, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -61,6 +61,16 @@ pub enum ToHost {
         place: String,
         lane: u8,
     },
+    /// Settle where place `place`'s Studio (`lane` None) or its lane's and the files disagree, by
+    /// `Divergence::key` (none: all of them), keeping `keep`'s side; the answer carries `id`.
+    Resolve {
+        id: u64,
+        workspace: WorkspaceId,
+        place: String,
+        lane: Option<u8>,
+        keys: Vec<String>,
+        keep: Keep,
+    },
     /// Do `action` with Rojo for place `place` (`lane` 0) or its lane; the answer carries `id`.
     Rojo {
         id: u64,
@@ -100,6 +110,8 @@ pub enum ToHost {
     Track {
         event: crate::telemetry::Usage,
     },
+    /// A state could not be read or merged (`Snapshot::merge`): send every agent's events again.
+    Resync,
     /// The window is closing: a show request from now on opens a new window instead of reaching
     /// this one while its process winds down.
     Closing,
@@ -144,6 +156,11 @@ pub enum ToWindow {
     Rojo {
         id: u64,
         result: Result<RojoDone, String>,
+    },
+    /// How a `Resolve` went: what was kept, or why nothing was.
+    Resolved {
+        id: u64,
+        result: Result<String, String>,
     },
     /// How a revert went: what to tell the user, or why nothing was reverted.
     Reverted {

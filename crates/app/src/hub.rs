@@ -418,8 +418,9 @@ impl Hub {
         urls
     }
 
-    /// The window's state: the account with runtime state, lane Studios, and the last notice.
-    pub fn snapshot(&self) -> Value {
+    /// The window's state: the account with runtime state, lane Studios, and the last notice. Each
+    /// agent's events go from the first one `sent`, what the window has, lacks.
+    pub fn snapshot(&self, sent: &mut hangar_core::Sent) -> Value {
         let mut state = self.lock();
         let state = &mut *state;
         for workspace in &mut state.account.workspaces {
@@ -478,7 +479,7 @@ impl Hub {
             .map(|studio| OpenStudio { syncs: studio.syncs.as_deref().and_then(|t| target_label(state, t)), ..studio })
             .collect();
         let notice = self.notice.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        Snapshot::encode(&state.account, &studios, notice.as_deref(), &state.bridge, &open, &places)
+        Snapshot::encode(&state.account, &studios, notice.as_deref(), &state.bridge, &open, &places, sent)
     }
 
     /// The open lane Studios, once each (sessions in one working copy share one), as (game, place,
@@ -855,13 +856,6 @@ impl Hub {
                 });
                 return;
             }
-            Command::Resolve { workspace, place, lane, keys, keep } => {
-                let (workspace, place, lane, keys, keep) = (*workspace, place.clone(), *lane, keys.clone(), *keep);
-                self.in_order(place_key(workspace, &place), move |hub| {
-                    hub.resolve(workspace, &place, lane, &keys, keep)
-                });
-                return;
-            }
             Command::ImportPlace { workspace, studio, name, folder } => {
                 let (workspace, studio, name, folder) = (*workspace, *studio, name.clone(), folder.clone());
                 self.in_order(place_key(workspace, &name), move |hub| {
@@ -1061,9 +1055,30 @@ impl Hub {
         }
     }
 
-    /// Settles a place's or lane's divergences from the window.
-    fn resolve(&self, workspace: WorkspaceId, place: &str, lane: Option<u8>, keys: &[String], keep: Keep) {
-        self.retry();
+    /// Settles a place's or lane's divergences for the window (see `ToHost::Resolve`), after its
+    /// earlier commands for the place; `done` gets what was kept, or why nothing was.
+    pub fn resolve(
+        &self,
+        workspace: WorkspaceId,
+        place: String,
+        lane: Option<u8>,
+        keys: Vec<String>,
+        keep: Keep,
+        done: impl FnOnce(Result<String, String>) + Send + 'static,
+    ) {
+        self.in_order(place_key(workspace, &place), move |hub| {
+            done(hub.resolve_now(workspace, &place, lane, &keys, keep))
+        });
+    }
+
+    fn resolve_now(
+        &self,
+        workspace: WorkspaceId,
+        place: &str,
+        lane: Option<u8>,
+        keys: &[String],
+        keep: Keep,
+    ) -> Result<String, String> {
         let target = match lane {
             None => Some(TargetId::place(&place_key(workspace, place))),
             Some(number) => {
@@ -1073,10 +1088,8 @@ impl Hub {
                 })
             }
         };
-        let Some(target) = target else { return };
-        if let Err(error) = self.engine.resolve(&target, keys, keep) {
-            self.action_failed(error);
-        }
+        let target = target.ok_or_else(|| format!("{place}'s lane {} closed.", lane.unwrap_or_default()))?;
+        self.engine.resolve(&target, keys, keep)
     }
 
     /// What the window asks of Rojo for a place (lane 0) or a lane. Blocks until it is done.
@@ -2081,6 +2094,62 @@ impl Hub {
         let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
         Ok(w.folder.as_deref().map(skills::load_game).unwrap_or_default())
     }
+
+    /// For a DataStore write or delete waiting on the user: reads the entry off this thread, with
+    /// the key the call would use when it can read entries, and shows it in the approval beside the
+    /// new value. Without that key, or when the read fails, the approval says it is unavailable.
+    fn show_current(&self, workspace: WorkspaceId, agent: AgentId, event: usize, env: Env, call: &CloudCall) {
+        if !matches!(call, CloudCall::WriteDatastore { .. } | CloudCall::DeleteEntry { .. }) {
+            return;
+        }
+        let Some(hub) = self.me.upgrade() else { return };
+        let call = call.clone();
+        std::thread::spawn(move || {
+            let current = hub.read_current(workspace, env, &call);
+            let mut state = hub.lock();
+            let Some((w, a)) = find(&state.account, workspace, agent) else { return };
+            let events = &mut state.account.workspaces[w].agents[a].events;
+            let Some(Event { kind: EventKind::Approval(approval), .. }) = events.get_mut(event) else { return };
+            if approval.state != ApprovalState::Pending {
+                return;
+            }
+            approval.detail = detail(&call, &current);
+            hub.save_agent(&state, workspace, agent);
+            drop(state);
+            (hub.changed)();
+        });
+    }
+
+    /// The entry a DataStore write or delete names, as it is now (see `show_current`). Blocks.
+    fn read_current(&self, workspace: WorkspaceId, env: Env, call: &CloudCall) -> Current {
+        let (datastore, entry, scope) = match call {
+            CloudCall::WriteDatastore { datastore, entry, scope, .. } => (datastore, entry, scope),
+            CloudCall::DeleteEntry { datastore, entry, scope } => (datastore, entry, scope),
+            _ => return Current::NotRead,
+        };
+        let found = {
+            let state = self.lock();
+            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
+            w.and_then(|w| {
+                let universe = w.experience(env)?.universe_id;
+                let key = pick_key_for(&state.account.keys, universe, call.action(), call.scopes(), SystemTime::now())?;
+                let reads = key.has(&[("universe-datastores.objects", "read")], universe) == Some(true);
+                reads.then(|| (key.id.clone(), universe))
+            })
+        };
+        let Some((key, universe)) = found else { return Current::Unavailable };
+        let Ok(Some(secret)) = secrets::load(&key) else { return Current::Unavailable };
+        let store = hangar_cloud::Store::new(universe, datastore);
+        let store = match scope {
+            Some(scope) => store.scope(scope),
+            None => store,
+        };
+        match self.cloud.get_entry(&secret, &store, entry) {
+            Ok(found) => Current::Value(found.value),
+            Err(hangar_cloud::Error::NotFound(_)) => Current::Missing,
+            Err(_) => Current::Unavailable,
+        }
+    }
 }
 
 impl Handler for Hub {
@@ -2414,7 +2483,7 @@ impl Handler for Hub {
         }
         let keys = state.account.keys.clone();
         // What the approval shows comes from the call itself, never from the agent's `target`.
-        let mut detail = detail(&call.call);
+        let mut detail = detail(&call.call, &Current::NotRead);
         if let CloudCall::Publish { place, version_type, .. } = &call.call
             && let Ok((p, _)) = state.account.workspaces[w].place_in(place, env)
         {
@@ -2455,7 +2524,10 @@ impl Handler for Hub {
                         self.start(&mut asked, approval);
                         ActionReply::Running { approval }
                     }
-                    _ => ActionReply::Pending { approval },
+                    _ => {
+                        self.show_current(workspace, agent, event, env, &asked.call);
+                        ActionReply::Pending { approval }
+                    }
                 };
                 state.approvals.insert(approval, asked);
                 reply
@@ -4012,12 +4084,31 @@ fn describe(call: &CloudCall) -> String {
     }
 }
 
-/// The whole call an approval can unfold, when `describe` leaves part of it out.
-fn detail(call: &CloudCall) -> Option<String> {
+/// A DataStore entry as it was when a write or delete of it was asked for, which its approval
+/// shows beside the new value (see `Hub::show_current`).
+enum Current {
+    /// Not read: the call ran without asking, or the read is on its way.
+    NotRead,
+    Value(Value),
+    /// There is no such entry yet.
+    Missing,
+    /// The key the call uses cannot read entries, or the read failed.
+    Unavailable,
+}
+
+/// The whole call an approval can unfold, when `describe` leaves part of it out; a DataStore
+/// write or delete with the entry's `current` value.
+fn detail(call: &CloudCall, current: &Current) -> Option<String> {
     let pretty = |value: &Value| serde_json::to_string_pretty(value).unwrap_or_default();
+    let current = match current {
+        Current::NotRead => String::new(),
+        Current::Value(value) => format!("\n\nCurrent value:\n{}", pretty(value)),
+        Current::Missing => "\n\nCurrent value: none, no such entry yet".into(),
+        Current::Unavailable => "\n\nCurrent value unavailable".into(),
+    };
     match call {
         CloudCall::WriteDatastore { value, users, attributes, etag, .. } => {
-            let mut text = pretty(value);
+            let mut text = format!("New value:\n{}{current}", pretty(value));
             match users {
                 Some(users) => {
                     let users: Vec<String> = users.iter().map(u64::to_string).collect();
@@ -4074,9 +4165,12 @@ fn detail(call: &CloudCall) -> Option<String> {
         CloudCall::RestartServers { bleed_off_minutes: Some(minutes), .. } => {
             Some(format!("Matchmaking stops at once; servers on older versions stay up {minutes} minutes."))
         }
+        // Roblox's delete endpoint takes no etag, so nothing can make it fail on a newer value.
+        CloudCall::DeleteEntry { .. } => {
+            Some(format!("Deletes the entry even if it changed since the agent read it.{current}"))
+        }
         CloudCall::RestartServers { bleed_off_minutes: None, .. }
         | CloudCall::ReadDatastore { .. }
-        | CloudCall::DeleteEntry { .. }
         | CloudCall::Publish { .. }
         | CloudCall::ListProducts { .. }
         | CloudCall::GetProduct { .. }
@@ -5078,7 +5172,7 @@ mod tests {
         let mut samples: Vec<Duration> = (0..20)
             .map(|_| {
                 let started = Instant::now();
-                std::hint::black_box(hub.snapshot());
+                std::hint::black_box(hub.snapshot(&mut hangar_core::Sent::default()));
                 started.elapsed()
             })
             .collect();

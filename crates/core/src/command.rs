@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Account, Action, Agent, AgentId, Decision, Env, Keep, Key, Place, PlaceFlag, PlaceIds, Rule, RulePreset, Secret,
+    Account, Action, Agent, AgentId, Decision, Env, Key, Place, PlaceFlag, PlaceIds, Rule, RulePreset, Secret,
     Settings, Studio, SyncMode, Workspace, WorkspaceId,
 };
 
@@ -118,15 +118,6 @@ pub enum Command {
         place: usize,
         flag: PlaceFlag,
         on: bool,
-    },
-    /// Settles where a place's (or one of its lanes') Studio and files disagree, by
-    /// `Divergence::key`; no keys settles every one. The host's engine only.
-    Resolve {
-        workspace: WorkspaceId,
-        place: String,
-        lane: Option<u8>,
-        keys: Vec<String>,
-        keep: Keep,
     },
     /// Makes a project in `folder` (missing or empty) from the place open in the Studio whose
     /// bridge is `studio` (see `Snapshot::open`), then adds it as the place `name`. The host only;
@@ -388,7 +379,6 @@ impl Command {
                 with_agent(account, *id, *agent, |a| a.revoke_allow(*action, *env))
             }
             Command::Sync { .. }
-            | Command::Resolve { .. }
             | Command::ImportPlace { .. }
             | Command::ClearNotice
             | Command::Notice { .. }
