@@ -195,6 +195,7 @@ impl Handler for Fake {
                 label: None,
             }],
             files: None,
+            storyboard: None,
         })
     }
 

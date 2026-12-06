@@ -178,6 +178,8 @@ local MAX_UPLOAD_BYTES = 30 * 1024 * 1024
 local RENDER_WIDTH, MAX_RENDER_WIDTH = 768, 1600
 -- A render of several devices: the most devices, and the widest each image may be.
 local MAX_DEVICES, MATRIX_WIDTH = 6, 768
+-- A storyboard (bridge 21): the most frames, and the longest span in seconds.
+local MAX_FRAMES, MAX_SPAN = 16, 30
 -- How long a viewport capture may take.
 local CAPTURE_TIMEOUT = 10
 -- How long selection changes wait to be reported together, and how many instances are reported.
@@ -1024,7 +1026,7 @@ end
 
 -- A capture (the viewport now by default), `wanted` pixels wide at most, as RGBA pixels with its
 -- size and `scale`, the viewport pixels per pixel of it.
-type Snapshot = { width: number, height: number, pixels: buffer, scale: number, label: string? }
+type Snapshot = { width: number, height: number, pixels: buffer, scale: number, label: string?, at: number? }
 local function snapshot(wanted: any, captured: string?): Snapshot
 	local ok, image = pcall(function()
 		return AssetService:CreateEditableImageAsync(Content.fromUri(captured or capture()))
@@ -1085,6 +1087,44 @@ local function snapshots(args, take: ((width: any) -> any)?): { any }
 	return taken
 end
 
+-- Bridge 21: `frames` (2 to MAX_FRAMES) taken by `take` spread evenly over `seconds`, each with
+-- `at`, its time in seconds after the first. A take that runs late delays the rest, and `at` says so.
+local function timed(args, take: () -> { [string]: any }): { any }
+	local count = math.clamp(math.floor(tonumber(args.frames) or 2), 2, MAX_FRAMES)
+	local span = math.clamp(tonumber(args.seconds) or 0, 0, MAX_SPAN)
+	local taken = {}
+	local started = os.clock()
+	for index = 0, count - 1 do
+		local early = span * index / (count - 1) - (os.clock() - started)
+		if early > 0 then
+			task.wait(early)
+		end
+		local shot = take()
+		shot.at = os.clock() - started
+		table.insert(taken, shot)
+	end
+	local first = taken[1].at
+	for _, shot in taken do
+		shot.at -= first
+	end
+	return taken
+end
+
+-- A storyboard of Edit mode's viewport (see timed), each frame `args.width` wide at most. Every
+-- capture is taken before any is read, so reading one never delays the next.
+local function storyboard(args): { any }
+	local taken = timed(args, function()
+		return { content = capture() }
+	end)
+	local shots = {}
+	for _, each in taken do
+		local shot = snapshot(args.width, each.content)
+		shot.at = each.at
+		table.insert(shots, shot)
+	end
+	return shots
+end
+
 -- A Studio can stop drawing its viewport, as a hidden one was seen to after a playtest; its captures
 -- then repeat the last frame. So each source of captures (Edit mode, or a client) keeps a
 -- fingerprint of its last one and where its camera was, and a capture that repeats it after the
@@ -1120,7 +1160,7 @@ local function postSnapshots(shots: { any })
 	local images = {}
 	for _, shot in shots do
 		local rgba = buffer.tostring(EncodingService:Base64Encode(shot.pixels))
-		table.insert(images, { width = shot.width, height = shot.height, rgba = rgba, label = shot.label })
+		table.insert(images, { width = shot.width, height = shot.height, rgba = rgba, label = shot.label, at = shot.at })
 	end
 	local posted, problem = post(`upload/{bridgeId}`, { images = images })
 	if not posted then
@@ -1166,6 +1206,7 @@ local function render(args)
 			end
 			local shot = snapshot(taken.width or args.width, taken.content)
 			shot.label = if type(taken.label) == "string" then taken.label else nil
+			shot.at = if type(taken.at) == "number" then taken.at else nil
 			table.insert(shots, shot)
 		end
 		local only = args.captures[1]
@@ -1207,7 +1248,7 @@ local function render(args)
 		task.wait(0.2)
 	end
 	local shotFrom = camera.CFrame
-	local ok, shots = pcall(snapshots, args)
+	local ok, shots = pcall(if type(args.frames) == "number" then storyboard else snapshots, args)
 	if target then
 		camera.CFrame, camera.Focus = saved, savedFocus
 		Selection:Set(selected)
@@ -1215,7 +1256,7 @@ local function render(args)
 	if not ok then
 		error(shots, 0)
 	end
-	if #shots == 1 and type(args.devices) ~= "table" then
+	if #shots == 1 and type(args.devices) ~= "table" and type(args.frames) ~= "number" then
 		checkFresh("edit", shots[1], shotFrom)
 	end
 	postSnapshots(shots)
@@ -1405,6 +1446,15 @@ local clientActions = {
 	-- Captures (see snapshots) for Edit mode to read, which a client cannot: their content ids and
 	-- the width each is read at. Input then takes positions in it, unless it shows devices.
 	render = function(args)
+		-- A storyboard (bridge 21): its timed captures, as Edit mode reads them.
+		if type(args.frames) == "number" then
+			local player = (Players.LocalPlayer :: Player).Name
+			return {
+				captures = timed(args, function()
+					return { content = capture(), width = args.width, player = player }
+				end),
+			}
+		end
 		local devices = type(args.devices) == "table" and #args.devices > 0
 		local captures = snapshots(args, function(width)
 			if not devices then

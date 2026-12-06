@@ -99,6 +99,16 @@ const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 pub const CLIENT_BRIDGE: u32 = 18;
 /// The first bridge whose every render captures anew; an older one hands back its first capture.
 pub const RENDER_BRIDGE: u32 = 19;
+/// The first bridge with MicroProfiler captures (the `microprofiler` tool) and render storyboards
+/// (`seconds`); an older one would call the tool unknown and take one image.
+pub const PROFILER_BRIDGE: u32 = 21;
+/// A storyboard: its frames by default and at most, its longest span, and its whole width by
+/// default and at most (each frame is as wide as its column).
+const STORYBOARD_FRAMES: u32 = 9;
+const MAX_STORYBOARD_FRAMES: u32 = 16;
+const MAX_STORYBOARD_SECONDS: f64 = 30.0;
+const STORYBOARD_WIDTH: u32 = 1200;
+const MAX_STORYBOARD_WIDTH: u32 = 1600;
 /// The first bridge whose batches take loads, whose set clears properties (`clear`), and whose
 /// search takes `tag` and `attribute`; an older one would ignore them and answer as if it had not.
 /// Also the first whose changes refuse a name several siblings share and whose write takes
@@ -1886,14 +1896,17 @@ impl Server {
             args.insert("client".into(), client(player.as_ref().and_then(Value::as_str)));
         }
         args.insert("tool".into(), Value::String(tool.into()));
-        // A saved model is too large for a poll, so the bridge posts it.
+        // A saved model is too large for a poll, so the bridge posts it. So is a MicroProfiler
+        // capture, which Edit mode and a server post with their summary (a client cannot post, and
+        // a dump's summary comes back alone).
         let note = |mut reply: Value| {
             if let (Some(unsynced), Some(object)) = (&unsynced, reply.as_object_mut()) {
                 object.insert("unsynced".into(), json!(unsynced));
             }
             reply
         };
-        if tool == "save" {
+        let posts = tool == "microprofiler" && context != Context::Client && !args.contains_key("data");
+        if tool == "save" || posts {
             let upload = self.run_for_upload(bridge, "tool", Value::Object(args));
             return Ok((note(upload.map_err(|error| self.unknown_to_old(bridge, error))?), None));
         }
@@ -2182,9 +2195,25 @@ impl Server {
     /// Render the target's Studio viewport to images in the data folder's renders (see `Render`):
     /// in Edit mode, once file changes have synced as far as they can, framed on what is at
     /// `instance` (a path as the other tools take it, "Workspace/Map/Door") or what the camera sees,
-    /// or what a playtest client's player sees.
+    /// or what a playtest client's player sees. With `seconds`, a storyboard of that span.
     pub fn render(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
         let context = crate::context(call.context);
+        // A storyboard's span and frames, each frame as wide as its column of the whole width.
+        let storyboard = match (call.seconds, call.frames) {
+            (None, Some(_)) => return Err("frames makes a storyboard over seconds; give seconds too".into()),
+            (None, None) => None,
+            (Some(_), _) if call.devices.as_ref().is_some_and(|devices| !devices.is_empty()) => {
+                return Err("A storyboard shows one view over time, devices one image per device; ask for one".into());
+            }
+            (Some(seconds), frames) => {
+                let frames = frames.unwrap_or(STORYBOARD_FRAMES).clamp(2, MAX_STORYBOARD_FRAMES);
+                let width = call.width.unwrap_or(STORYBOARD_WIDTH).clamp(64, MAX_STORYBOARD_WIDTH);
+                let each = width / crate::render::columns(frames as usize) as u32;
+                Some((seconds.clamp(0.1, MAX_STORYBOARD_SECONDS), frames, each))
+            }
+        };
+        let (version, what) =
+            if storyboard.is_some() { (PROFILER_BRIDGE, "A storyboard") } else { (RENDER_BRIDGE, "Render") };
         match context {
             Context::Server => {
                 return Err("A playtest's server has no viewport; render its client (context client)".into());
@@ -2202,7 +2231,7 @@ impl Server {
             _ => {}
         }
         let edit = self.edit_bridge(id)?;
-        self.require(edit, RENDER_BRIDGE, "Render")?;
+        self.require(edit, version, what)?;
         // A render shows Studio as it is; a sync that cannot finish does not stop it, and the reply
         // says so.
         let syncs = self.lock().targets.get(id).is_some_and(|t| t.hangar.is_some());
@@ -2217,13 +2246,19 @@ impl Server {
         if let Some(devices) = &call.devices {
             args["devices"] = json!(devices);
         }
+        if let Some((seconds, frames, each)) = storyboard {
+            args["seconds"] = json!(seconds);
+            args["frames"] = json!(frames);
+            args["width"] = json!(each);
+        }
         // A client captures but cannot read its captures; Edit mode in the same Studio reads them.
         if context == Context::Client {
             let server = self.server_bridge(id)?;
-            self.require(server, RENDER_BRIDGE, "Render")?;
+            self.require(server, version, what)?;
             args["client"] = client(call.player.as_deref());
+            let width = args["width"].clone();
             let taken = self.link.run(server, "render", args, EXPORT_TIMEOUT)?;
-            args = json!({ "captures": taken["captures"], "width": call.width });
+            args = json!({ "captures": taken["captures"], "width": width });
         }
         let upload = self.run_for_upload(edit, "render", args)?;
         let last = instance.and_then(|i| hangar_core::path_parts(i).pop());
@@ -2232,8 +2267,13 @@ impl Server {
             last.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(40).collect();
         let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
         let folder = self.data_dir.join("renders");
+        if storyboard.is_some() {
+            let (image, board) =
+                crate::render::storyboard(&folder, &format!("{name}-{at}"), &upload, call.format, call.quality)?;
+            return Ok(Rendered { images: vec![image], files, storyboard: Some(board) });
+        }
         let images = crate::render::save(&folder, &format!("{name}-{at}"), &upload, call.format, call.quality)?;
-        Ok(Rendered { images, files })
+        Ok(Rendered { images, files, storyboard: None })
     }
 
     /// Open the Luau file a bridge's synced script (`id`, its Hangar id) comes from in the user's
@@ -2679,6 +2719,9 @@ const CHANGE_TOOLS: [&str; 11] =
 /// LOAD_OPS_BRIDGE). A search ignores `tag` and `attribute` before bridge 20 and `match` before 18.
 /// Tools an older bridge lacks it only calls unknown.
 fn tool_bridge(tool: &str, args: &Map<String, Value>) -> u32 {
+    if tool == "microprofiler" {
+        return PROFILER_BRIDGE;
+    }
     let changes = CHANGE_TOOLS.contains(&tool) && tool != "revert";
     let strict = tool == "source" && args.get("strict").is_some_and(|strict| strict == true);
     let tagged = tool == "search" && (args.contains_key("tag") || args.contains_key("attribute"));
