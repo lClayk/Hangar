@@ -214,6 +214,44 @@ fn a_services_attributes_and_tags_travel_on_a_folder() {
 }
 
 #[test]
+fn a_shared_container_takes_only_what_the_files_set() {
+    // A node with $ignoreUnknownInstances shares its instance with the place, as a service does:
+    // Studio keeps it, takes the properties the files changed and keeps the rest, attributes and
+    // tags included while the files set neither.
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    let with = |properties: &str| {
+        let text = r#"{"name": "MyGame", "tree": {"$className": "DataModel", "StarterGui": {
+            "Hud": {"$className": "ScreenGui", "$ignoreUnknownInstances": true, "$properties": {SET}}}}}"#;
+        write(&project, &text.replace("SET", properties));
+    };
+    with(r#""ResetOnSpawn": false, "DisplayOrder": 2"#);
+    let mut tree = Tree::open(&project).unwrap();
+    let hud = id(&tree, "StarterGui/Hud");
+
+    // DisplayOrder, no longer set, stays as Studio has it, as Rojo leaves it.
+    with(r#""ResetOnSpawn": true"#);
+    let patch = tree.refresh(std::slice::from_ref(&project)).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let [update] = &patch.updated[..] else { panic!("{:?}", patch.updated) };
+    assert_eq!(update.id, hud);
+    assert_eq!(update.keys, Some(vec!["ResetOnSpawn".to_string()]));
+    assert!(update.model.is_some() && update.attributes.is_none() && !update.replace);
+    assert_eq!(patch.to_json()["updated"][0]["keys"], serde_json::json!(["ResetOnSpawn"]));
+
+    // Its attributes and tags travel once the files set either, the whole set as for a service.
+    with(r#""ResetOnSpawn": true, "Tags": ["Hud"]"#);
+    let patch = tree.refresh(std::slice::from_ref(&project)).unwrap();
+    let [update] = &patch.updated[..] else { panic!("{:?}", patch.updated) };
+    assert!(update.model.is_none() && update.attributes.is_some());
+
+    // Use files sends what the files set too, never the whole instance.
+    let update = tree.file_update(&hud).unwrap();
+    assert_eq!(update["keys"], serde_json::json!(["ResetOnSpawn"]));
+    assert!(update["model"].is_string() && update["attributes"].is_string(), "{update}");
+}
+
+#[test]
 fn a_nested_project_reloads_with_its_own_rules() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());
@@ -290,6 +328,7 @@ fn patches_serialize_to_the_bridge_shape() {
             name: None,
             source: Some("print(1)".into()),
             model: None,
+            keys: None,
             properties: None,
             attributes: None,
             material_colors: None,

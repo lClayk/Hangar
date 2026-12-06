@@ -52,10 +52,22 @@ fn same_except_apart(a: &Node, b: &Node) -> bool {
     a.props.iter().filter(kept).eq(b.props.iter().filter(kept))
 }
 
-/// Whether a class's changes travel as `properties` rather than a model: a service, which Studio
-/// cannot load from a model, and Terrain, which there is only one of.
+/// Whether a shared class's changes (see `Node::shared`) travel as JSON `properties` rather than a
+/// model: a service, which Studio cannot load from a model, and Terrain, which there is only one
+/// of. Another shared instance's travel as a model with the `keys` Studio takes from it.
 fn by_properties(class: &str) -> bool {
     value::is_service(class) || class == "Terrain"
+}
+
+/// The properties of a shared instance whose files' value changed, which Studio takes from its
+/// model and nothing else. One the files stop setting stays as Studio has it, as Rojo leaves it.
+/// References travel apart, as the patch's `refs`.
+fn shared_keys(old: &Node, new: &Node) -> Vec<String> {
+    let apart = |key: &str| APART.contains(&key) || ON_STAND_IN.contains(&key);
+    let changed = |(key, value): &(&String, &Variant)| {
+        !apart(key.as_str()) && !matches!(value, Variant::Ref(_)) && old.props.get(*key) != Some(*value)
+    };
+    new.props.iter().filter(changed).map(|(key, _)| key.clone()).collect()
 }
 
 /// Saved properties Luau cannot write that still never call for a new instance: identity and
@@ -108,44 +120,36 @@ fn material_colors(old: &Node, new: &Node) -> Option<serde_json::Value> {
     serde_json::to_value(full).ok()
 }
 
-/// A service's attributes and tags, which travel on a stand-in (see `service_attributes`).
+/// A shared instance's attributes and tags, which travel on a stand-in (see `shared_attributes`).
 const ON_STAND_IN: [&str; 2] = ["Attributes", "Tags"];
 
-/// A service's (or Terrain's) changed properties as JSON, a removed one as its default. Studio
-/// cannot load a service from a model, so these travel instead of one. What JSON cannot hold, and
-/// what Luau cannot set (`Lighting.Technology`), is an error: the place file takes it, an open
-/// Studio cannot.
+/// A service's (or Terrain's) changed properties as JSON (see `shared_keys`). Studio cannot load a
+/// service from a model, so these travel instead of one. What JSON cannot hold, and what Luau
+/// cannot set (`Lighting.Technology`), is an error: the place file takes it, an open Studio cannot.
 fn service_properties(old: &Node, new: &Node, errors: &mut Vec<String>) -> Option<serde_json::Value> {
     let mut out = serde_json::Map::new();
-    let keys: std::collections::BTreeSet<&String> = old.props.keys().chain(new.props.keys()).collect();
-    for key in keys {
-        let after = new.props.get(key);
-        if APART.contains(&key.as_str()) || ON_STAND_IN.contains(&key.as_str()) || old.props.get(key) == after {
-            continue;
-        }
-        if !value::scriptable(&new.class, key) {
+    for key in shared_keys(old, new) {
+        if !value::scriptable(&new.class, &key) {
             errors.push(format!(
                 "{}.{key} cannot be set in an open Studio; it applies when Hangar builds the place",
                 new.name
             ));
             continue;
         }
-        let json = after
-            .or_else(|| writeback::default(&new.class, key))
-            .and_then(|v| writeback::json_value(&new.class, key, v));
-        match json {
-            Some(json) => drop(out.insert(key.clone(), json)),
+        match new.props.get(&key).and_then(|v| writeback::json_value(&new.class, &key, v)) {
+            Some(json) => drop(out.insert(key, json)),
             None => errors.push(format!("{}: Studio cannot take {key} on a {} from files", new.name, new.class)),
         }
     }
     (!out.is_empty()).then_some(serde_json::Value::Object(out))
 }
 
-/// A service's whole set of attributes and tags as an rbxm of a Folder holding them, when either
-/// changed. A model carries every attribute type as it is, and the bridge copies them onto the
-/// service, replacing the set as Rojo does.
-fn service_attributes(old: &Node, new: &Node, errors: &mut Vec<String>) -> Option<Vec<u8>> {
-    if ON_STAND_IN.iter().all(|key| old.props.get(*key) == new.props.get(*key)) {
+/// A shared instance's whole set of attributes and tags as an rbxm of a Folder holding them, when
+/// the files set either and either changed. A model carries every attribute type as it is, and the
+/// bridge copies them onto the instance, replacing the set as Rojo does. Where the files set
+/// neither, Studio's stay.
+fn shared_attributes(old: &Node, new: &Node, errors: &mut Vec<String>) -> Option<Vec<u8>> {
+    if !new.sets_attributes() || ON_STAND_IN.iter().all(|key| old.props.get(*key) == new.props.get(*key)) {
         return None;
     }
     let mut stand_in = Node::new(&new.name, "Folder");
@@ -471,24 +475,26 @@ fn diff_node<'a>(
         _ => None,
     };
     let changed = !same_except_apart(old, new);
-    let service = by_properties(&new.class);
-    let properties = if changed && service { service_properties(old, new, errors) } else { None };
-    let attributes = if changed && service { service_attributes(old, new, errors) } else { None };
-    let model = if changed && !service {
+    // The files set only some of a shared instance, so Studio keeps it and takes what they set.
+    let shared = new.shared();
+    let json = shared && by_properties(&new.class);
+    let properties = if changed && json { service_properties(old, new, errors) } else { None };
+    let attributes = if changed && shared { shared_attributes(old, new, errors) } else { None };
+    let keys = (changed && shared && !json).then(|| shared_keys(old, new)).filter(|keys| !keys.is_empty());
+    let model = if (changed && !shared) || keys.is_some() {
         dom::model(new, None, false).map_err(|e| errors.push(format!("{}: {e}", new.name))).ok()
     } else {
         None
     };
-    if !service {
-        refs.update(old, new, id, model.is_some());
-    }
-    let replace = model.is_some() && needs_replace(old, new);
+    refs.update(old, new, id, model.is_some() && !shared);
+    let replace = model.is_some() && !shared && needs_replace(old, new);
     let material_colors = material_colors(old, new);
     let any =
         [source.is_some(), model.is_some(), properties.is_some(), attributes.is_some(), material_colors.is_some()];
     if any.contains(&true) {
         let (id, name) = (id.to_string(), None);
-        patch.updated.push(Updated { id, name, source, model, properties, attributes, material_colors, replace });
+        let update = Updated { id, name, source, model, keys, properties, attributes, material_colors, replace };
+        patch.updated.push(update);
     }
 
     // A model file's children come from its cached parse, so an unchanged model hands the same
@@ -545,7 +551,7 @@ pub(crate) fn additions<'a>(
         id: id.to_string(),
         class: node.class.clone(),
         properties: service_properties(&bare, node, errors),
-        attributes: service_attributes(&bare, node, errors),
+        attributes: shared_attributes(&bare, node, errors),
     };
     let owned = if node.ignore_unknown { vec![id.to_string()] } else { Vec::new() };
     out.push(Added { parent: parent.to_string(), addition, owned });

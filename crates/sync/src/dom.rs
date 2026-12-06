@@ -128,6 +128,10 @@ impl<'a> DomBuilder<'a> {
         let properties = &mut instance.properties;
         if !keep {
             properties.clear();
+        } else if node.sets_attributes() {
+            // The files own its attributes and tags as one set where they set either.
+            properties.remove(&"Attributes".into());
+            properties.remove(&"Tags".into());
         }
         for (key, value) in &node.props {
             properties.insert(key.as_str().into(), value.clone());
@@ -172,10 +176,10 @@ impl<'a> DomBuilder<'a> {
     /// name and class there (in order, for siblings alike), its children the same way, so a
     /// reference into what the files hold still points at it. An instance the files own gets
     /// exactly the files' properties, and its other children go. One they share with the place
-    /// keeps its own properties, attributes and tags where the files set none, and its other
-    /// children: a service or Terrain, which Studio never makes twice, and a node with
-    /// `$ignoreUnknownInstances`. The DataModel keeps its other services. With an empty `parent`
-    /// this is `insert` of every child.
+    /// (see `Node::shared`) keeps the properties the files do not set, and its attributes and tags
+    /// where they set neither. Other children stay under a node with `$ignoreUnknownInstances`,
+    /// and the DataModel keeps its other services. With an empty `parent` this is `insert` of every
+    /// child.
     pub fn overlay(&mut self, parent: Ref, node: &'a Node, id: &str) {
         let at_root = parent == self.dom.root_ref();
         let mut existing: HashMap<(String, String), VecDeque<Ref>> = HashMap::new();
@@ -189,9 +193,7 @@ impl<'a> DomBuilder<'a> {
             let alike = existing.get_mut(&(child.name.clone(), child.class.clone()));
             match alike.and_then(VecDeque::pop_front) {
                 Some(base) => {
-                    let services = at_root && crate::value::is_service(&child.class);
-                    let shared = services || child.class == "Terrain" || child.ignore_unknown;
-                    self.fill(base, child, Some(&child_id), shared);
+                    self.fill(base, child, Some(&child_id), child.shared());
                     self.record(base, child);
                     self.overlay(base, child, &child_id);
                 }
@@ -467,8 +469,8 @@ const STUDIO_SET: [&str; 5] = ["Velocity", "RotVelocity", "CollisionGroupId", "T
 /// What a hydrate compares of a node, sorted, as `hydrate`'s key sets list it: the properties its
 /// files set that Luau can read and [`canonical`] writes (of a model file, which holds every
 /// property, those place files save, but [`STUDIO_SET`]), a Model's saved pivot as "WorldPivot"
-/// (see [`pivot`]), then "@" for its attributes and tags. A service's attributes and tags count
-/// only where the files set them.
+/// (see [`pivot`]), then "@" for its attributes and tags. A shared instance's (see `Node::shared`)
+/// count only where the files set them.
 fn compared(node: &Node) -> Vec<String> {
     let extension = node.owner.as_deref().and_then(Path::extension).and_then(|ext| ext.to_str());
     let model = extension.is_some_and(|ext| ext.eq_ignore_ascii_case("rbxm") || ext.eq_ignore_ascii_case("rbxmx"));
@@ -491,8 +493,7 @@ fn compared(node: &Node) -> Vec<String> {
         keys.push("WorldPivot".into());
         keys.sort();
     }
-    let files_set = node.props.contains_key("Attributes") || node.props.contains_key("Tags");
-    if files_set || !crate::value::is_service(&node.class) {
+    if node.sets_attributes() || !node.shared() {
         keys.push("@".into());
     }
     keys
@@ -655,16 +656,16 @@ fn canonical(value: &Variant) -> Option<String> {
 }
 
 impl crate::Tree {
-    /// The update that gives a Studio instance the files' version of the node `id` whole, as a
-    /// patch's `updated` entry: its properties, attributes, tags and source. Use files sends it
-    /// where a hydrate found Studio and the files apart. None for an unknown id.
+    /// The update that gives a Studio instance the files' version of the node `id`, as a patch's
+    /// `updated` entry: its properties, attributes, tags and source, of a shared instance only what
+    /// the files set (see `Node::shared`). Use files sends it where a hydrate found Studio and the
+    /// files apart. None for an unknown id.
     pub fn file_update(&self, id: &str) -> Option<Value> {
         let node = self.node(id)?;
         // Diffed against a bare copy with the same children, so only the node itself travels.
         let mut bare = Node::new(&node.name, &node.class);
         bare.children = node.children.clone();
-        let files_set = node.props.contains_key("Attributes") || node.props.contains_key("Tags");
-        if files_set || !crate::value::is_service(&node.class) {
+        if node.sets_attributes() || !node.shared() {
             // Never the files' own value, so the whole set of attributes and tags travels and
             // Studio's others go.
             bare.props.insert("Tags".into(), Variant::Bool(false));
@@ -860,10 +861,17 @@ mod tests {
         assert_eq!(state(&facade, &keys)[0], source_hash("pWorldPivot=f0,-180000,1500,1000,0,0,0,1000,0,0,0,1000"));
         facade.refs.insert("PrimaryPart".into(), 1);
         assert_eq!(compared(&facade), ["@"]);
-        // A service's attributes count where the files set them.
+        // A service's attributes count where the files set them, as any shared instance's: a
+        // container with $ignoreUnknownInstances keeps its own after a hydrate.
         let mut lighting = Node::new("Lighting", "Lighting");
         lighting.props.insert("ClockTime".into(), Variant::Float32(14.0));
         assert_eq!(compared(&lighting), ["ClockTime"]);
+        let mut hud = Node::new("Hud", "ScreenGui");
+        hud.ignore_unknown = true;
+        hud.props.insert("ResetOnSpawn".into(), Variant::Bool(false));
+        assert_eq!(compared(&hud), ["ResetOnSpawn"]);
+        hud.props.insert("Tags".into(), Variant::Tags(Tags::from(vec!["Hud".to_string()])));
+        assert_eq!(compared(&hud), ["ResetOnSpawn", "@"]);
     }
 
     #[test]

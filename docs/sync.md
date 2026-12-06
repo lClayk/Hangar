@@ -78,15 +78,16 @@ addition. Studio maps ids to instances:
   with Open Cloud's asset-delivery-api (`Engine::on_lane_base`), as Rojo serves into an open place:
   each node takes the instance of its name and class there (siblings alike in order), so a
   reference from the rest of the place into what the files hold still points at it. An instance
-  the files own takes exactly the node's properties, attributes and tags. One they share keeps its
-  own where the files set none: a service, Terrain, and a node with `$ignoreUnknownInstances` (the
-  default for a node without `$path`). A shared instance keeps its other children, as the DataModel
-  keeps its other services; elsewhere they go, apart from Workspace's Terrain and Camera. Old
+  the files own takes exactly the node's properties, attributes and tags. One they share
+  (`Node::shared`: a service, Terrain, and a node with `$ignoreUnknownInstances`, the default for a
+  node without `$path`) keeps the properties the files do not set, and its attributes and tags where
+  they set neither, as live sync treats it (see Bridge messages). A node with
+  `$ignoreUnknownInstances` keeps its other children, as the DataModel keeps its other services;
+  elsewhere they go, apart from Workspace's Terrain and Camera. Old
   `HangarId`, `HangarToken`, `HangarPort` and `HangarBase` attributes in the download go first. The build matches
   the tree, so its Studio starts at the tree's revision with no hydrate. A later hydrate finds
-  Studio-only instances only where the files do not own them, and, since the files own the
-  attributes and tags of anything but a service (see Divergence), a shared instance's own as a
-  divergence until they are written to the files.
+  Studio-only instances only where the files do not own them, and compares only what the files set
+  of a shared instance (see Divergence).
 - A Studio that did not open Hangar's build gets a `hydrate` message on its first poll: the synced
   services as `{ id, name, className, children }`, scripts with `hash` (djb2 of their Source, mod
   2^32), `state` with `keys` where the files set properties, attributes or tags (see Divergence;
@@ -173,6 +174,12 @@ The poll answer can carry `sync`, applied before any command:
   but not writable property differs (`MeshId`), or Hangar marks the update `replace` (bridge 20: a
   saved property Luau cannot read differs, such as a union's geometry or `Model.Scale`), it replaces
   the instance, moving its children and keeping its id.
+- An instance the files share with the place (`Node::shared`) takes updates by property, as Rojo
+  serves it: the properties the files set win, the rest stay as Studio has them, and a property the
+  files stop setting stays too. A service's and Terrain's travel as `properties` (bridge 11);
+  another's as its `model` with `keys` (bridge 21), the properties whose files' value changed, the
+  only ones the bridge copies from it, never replacing the instance. Its attributes and tags travel
+  as `attributes` (bridge 12), the whole set, only while the files set either.
 - `refs` (bridge 20): reference properties to set once the rest is applied, `target` left out for
   nil. A model carries no references out of itself, so Hangar lists those that changed (in a model
   file, or a `Rojo_Target_<Property>` attribute), those an added subtree points at outside itself,
@@ -337,8 +344,9 @@ property: those place files save count (not aliases or migrated ones), but those
 its own (`Velocity`, `RotVelocity`, `CollisionGroupId`, a sound's `TimePosition`, a scrolling
 frame's `CanvasPosition`), ids writeback never writes (`UniqueId`, ...) and a PackageLink's,
 plus a Model's pivot (`WorldPivot`, from `WorldPivotData`) when it has no PrimaryPart. Properties
-Luau cannot read and types neither side writes are left out, and a service's attributes and tags
-count only where the files set them. `hydrateKeys` lists each key set, per class: each key as
+Luau cannot read and types neither side writes are left out, and a shared instance's attributes
+and tags (a service's, Terrain's, or a node's with `$ignoreUnknownInstances`) count only where the
+files set them. `hydrateKeys` lists each key set, per class: each key as
 `[key, hash]` with the hash it has at the class default, or alone when it has none. A `state` holds
 a hash per key, a run of keys at their default as minus the run's length, and leaves out a run at
 the end, since most of a model file's properties sit at their defaults.
@@ -351,7 +359,7 @@ them in `Status::diverged` (`Divergence { key, kind, instance, file }`, kind `Di
 or `StudioOnly`, key `<bridge>:<id or extra key>`), and holds back Studio's edits to those
 instances until they are resolved. `Server::resolve(target, keys, Keep::Files | Keep::Studio)`
 sends Studio the files' version (each differing instance whole, as a patch's update with its
-Source, properties, attributes and tags; missing instances; references of and into what it
+Source, properties, attributes and tags, of a shared instance only what the files set; missing instances; references of and into what it
 updated, and into and out of what it added, as a patch's `refs`; removing Studio-only ones), or
 sends Studio's version as edits and then deletes files-only instances' files (none when Hangar
 does not answer Studio's edits: the resolve fails). Keeping Studio for every
@@ -583,8 +591,8 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
 ## Bridge 11: services, moves into new instances
 
 - A service's properties travel as `properties` on its `updated` entry (`{"ShowDevelopmentGui":
-  false}`, values as a project file writes them, a removed key as the class default) instead of a
-  `model`, since Studio cannot load a service from a model. The bridge reads each value against
+  false}`, values as a project file writes them; a key the files stop setting stays as Studio has
+  it) instead of a `model`, since Studio cannot load a service from a model. The bridge reads each value against
   the type the property has now. An older bridge skips the key and applies the rest; the target
   warns "Update the Hangar plugin" (`PROPERTIES_BRIDGE`), and the barrier still passes. Attributes and tags travel apart
   (bridge 12).
@@ -601,7 +609,7 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
 - A service's attributes and tags (`$attributes`, `Attributes` and `Tags` in `$properties`, or its
   folder's `init.meta.json`) travel as `attributes` on its `updated` entry: a binary model of a
   Folder holding the whole set, whose attributes and tags the bridge gives the service, replacing
-  the set as Rojo does. Markers stay: the bridge's own (`HangarId`, `HangarToken`, `HangarActive`,
+  the set as Rojo does. Where the files set neither, Studio's stay. Markers stay: the bridge's own (`HangarId`, `HangarToken`, `HangarActive`,
   `HangarPort`, `HangarPlace`, `HangarBase`) and other tools' `__` names, which are never sent as
   edits either. An
   older bridge ignores the field; the target warns "Update the Hangar plugin"
@@ -743,6 +751,9 @@ apart and treats both as old.
   side. Both need bridge 21 (`STATE_BRIDGE`); an older bridge's resolve is refused with the update
   hint.
 - **Write.** `expect` needs bridge 21 (see Strict changes).
+- **Shared instances.** An update's `keys` names the properties the bridge copies from its `model`
+  onto an instance the files share with the place (see Bridge messages). An older bridge copies the
+  whole model over it, so its target warns to update it (`SHARED_BRIDGE`).
 - **Unsaved.** Before Hangar closes a lane's Studio (`Engine::close_studio`, and on quit or after a
   restart for lanes no session claimed), it sends `unsaved`. The bridge first sends edits waiting for
   two-way sync, then posts `{ "groups": [{ "parent", "count", "data": "<base64 rbxm>" }], "terrain" }`
