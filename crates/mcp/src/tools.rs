@@ -195,8 +195,8 @@ fn all() -> Vec<(Offered, Value)> {
                     directory. load: file's instances under parent. ops: several of these, each {action, ...}, in \
                     order, all or nothing; a save among them runs on its own, between the ops around it. Where \
                     Hangar syncs the place with two-way sync on, changes to synced instances are written to their \
-                    files. Siblings sharing a name are Door[1], Door[2] in Studio's order; a change refuses a name \
-                    siblings share without one.",
+                    files; one made under $ignoreUnknownInstances stays in Studio only, as in Rojo. Siblings sharing a \
+                    name are Door[1], Door[2] in Studio's order; a change refuses a name siblings share without one.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["set", "create", "delete", "clone", "move", "save", "load"]},
                     "path": {"type": "string"},

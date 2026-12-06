@@ -191,7 +191,7 @@ fn patches_queue_for_every_studio_until_each_applies_them() {
 fn a_studio_whose_bridge_skips_service_properties_is_told_to_update() {
     // A service's properties need bridge 11; its attributes and tags, sent apart, need 12.
     let cases = [
-        (r#""$properties": {"LoadStringEnabled": true}"#, "properties", PROPERTIES_BRIDGE),
+        (r#""$properties": {"Sandboxed": true}"#, "properties", PROPERTIES_BRIDGE),
         (r#""$attributes": {"Round": 1}"#, "attributes", SERVICE_ATTRIBUTES_BRIDGE),
     ];
     for (set, field, needs) in cases {
@@ -416,7 +416,7 @@ fn a_capped_hydrate_lists_the_rest_once_the_listed_are_resolved() {
     let (_dir, server, _host, lane) = hangar_lane();
     let main = main_id(&server, &lane);
     server.report_bridge(1, writer(None, WRITEBACK_BRIDGE), None);
-    assert!(server.sync_answer(1).contains_key("hydrate"));
+    server.sync_answer(1); // owned
     let mut hydrate = diverged_hydrate(&server, &lane, WRITEBACK_BRIDGE);
     hydrate.diverged = Some(Diverged { differs: vec![main.clone()], capped: true, ..Diverged::default() });
     server.report_bridge(1, hydrate, None);

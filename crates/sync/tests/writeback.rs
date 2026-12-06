@@ -297,6 +297,27 @@ fn removals_delete_what_owned_the_instance() {
 }
 
 #[test]
+fn an_instance_added_back_takes_the_form_its_deleted_files_had() {
+    // An undo or a cut and paste removes an instance and adds it back: its files come back as they were.
+    let dir = common::scratch("place");
+    std::fs::write(dir.path().join("src/shared/Old.lua"), "return 3").unwrap();
+    let mut tree = open(dir.path());
+    let shared = id(&tree, "ReplicatedStorage/Shared");
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let gone = |name: &str| Change::Removed { id: id(t, &format!("ReplicatedStorage/Shared/{name}")) };
+        vec![gone("Old"), gone("Module")]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let script = |name: &str| InstanceBuilder::new("ModuleScript").with_name(name).with_property("Source", "return 4");
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![added(shared.clone(), model(script("Old"))), added(shared, model(script("Module")))]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/shared/Old.lua"), "return 4", ".lua stays .lua");
+    assert_eq!(text(dir.path(), "src/shared/Module/init.luau"), "return 4", "a directory stays one");
+}
+
+#[test]
 fn renames_and_moves_move_files_and_remap_ids() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());
@@ -382,7 +403,7 @@ fn refs_outside_a_binary_model_and_instances_leaving_sync_are_reported_as_not_wr
     let skipped: Vec<String> = done.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
     assert_eq!(skipped.len(), 2, "{skipped:?}");
     assert!(skipped[0].starts_with(&format!("{UTIL}: Value is a reference")), "{skipped:?}");
-    assert!(skipped[1].contains("left sync and its files stay"), "{skipped:?}");
+    assert!(skipped[1].contains("stays in Studio only, as in Rojo, and its files stay"), "{skipped:?}");
     assert!(dir.path().join("src/shared/Module").is_dir());
 }
 

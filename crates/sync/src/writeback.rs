@@ -502,7 +502,7 @@ const ROJO_TARGET: &str = "which files outside a binary model keep only as a Roj
 
 /// Why a `Left` change is not written.
 const LEFT: &str = "it moved where the files do not own new instances (under $ignoreUnknownInstances, or under an \
-                    instance that is not synced), so it left sync and its files stay";
+                    instance that is not synced), so it stays in Studio only, as in Rojo, and its files stay";
 
 const CONTENT: usize = 0;
 const ADD: usize = 1;

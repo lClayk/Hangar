@@ -130,7 +130,8 @@ input see and play as that player.";
 const SYNC: &str = "Files and Studio stay in step both ways (Hangar Sync). Edit the project's files: each save \
 reaches Studio. tree, search and inspect name the file each synced instance comes from. A change you make in Studio \
 (instance, run_luau) to an instance synced from files is written to those files, and the reply names them; script \
-edits on a synced script go to its file. Read a file again before you edit it after such a change. Where Studio and \
+edits on a synced script go to its file. A new instance under one the project marks $ignoreUnknownInstances stays \
+in Studio only, as in Rojo. Read a file again before you edit it after such a change. Where Studio and \
 the files disagree (sync status lists them with their keys), Studio's edits are held until resolved; sync resolve settles them.";
 
 const ROJO: &str =
