@@ -421,7 +421,8 @@ fn a_divergence_is_listed_and_holds_back_studio_edits_there() {
         ]
     );
     let reply = server.studio_changes(1, source_change(&main, "print('studio')", None));
-    assert!(reply["skipped"][0].as_str().unwrap().contains("resolve it first"), "{reply}");
+    // Held back: this bridge has the widget, so it waits for a side to be picked.
+    assert!(reply["skipped"][0].as_str().unwrap().contains("Use files or Keep Studio"), "{reply}");
     assert_eq!(std::fs::read_to_string(dir.path().join("game/src/main.server.luau")).unwrap(), "print(1)");
     assert!(server.resolve(&lane, &["1:nope".into()], Keep::Files).is_err());
 
