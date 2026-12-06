@@ -902,7 +902,8 @@ impl Engine {
     }
 
     /// Stop the lane's sync, close the Studio Hangar opened for it, and forget it. Its folder stays.
-    /// Answers what closing its Studio did with what lived only there (see `close_studio`).
+    /// Answers what closing its Studio did with what lived only there (see `close_studio`), and where
+    /// its journal keeps a file two-way sync deleted (see `forget`).
     pub fn remove_lane(&self, place: &str, lane: &str) -> Result<Option<String>, String> {
         self.forget(&TargetId::lane(place, lane))
     }
