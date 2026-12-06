@@ -75,7 +75,8 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "places",
                 "description": "The game's places: live and test place IDs, project folder, sync mode and state, \
-                    lanes in use; outside every game, the Studios connected to Hangar, which lane open picks from. \
+                    lanes in use; outside every game folder, the games you can name with game, and the Studios \
+                    connected to Hangar, which lane open picks from. \
                     open opens a place in a Studio the user sees: one of the game's by name, as Open in Studio in \
                     Hangar does (it answers once that Studio is connected, synced or not), or any published place \
                     by place_id, and with version a saved version of either; or a new temporary baseplate, or a \
@@ -115,14 +116,16 @@ fn all() -> Vec<(Offered, Value)> {
                     copy, synced into a Studio of its own. Sessions in one working copy share it; separate true gives \
                     you a Studio of your own. open gives the folder; edit files there; open again to change hidden or \
                     keep_cursor. studio puts you in another open Studio instead, such as a baseplate. Outside every \
-                    game, open puts you in a Studio connected to Hangar, by studio or place (its name or place ID). \
+                    game folder, game names the game whose places you open, as if from its folder (with one game in \
+                    Hangar you get it unnamed); without it, open puts you in a Studio connected to Hangar, by studio \
+                    or place (its name or place ID). \
                     close closes a lane's Studio, ending its playtest first; the place's own stays open. Playtests \
                     leave the user's cursor alone while its Studio is hidden; keep_cursor true does so in a shown \
                     one too, so mouse lock never grabs the user's mouse.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["open", "close"]},
                     "place": {"type": "string", "description": "For open: one of the game's places; outside every \
-                        game, a connected Studio's place name or ID"},
+                        game without game, a connected Studio's place name or ID"},
                     "separate": {"type": "boolean", "description": "For open: a lane only you use, a Studio of your \
                         own built from your files, even in the game folder"},
                     "studio": {"type": "integer", "minimum": 1, "description": "For open, instead of place: an open \
@@ -703,6 +706,10 @@ const OWNED: [&str; 16] = [
     "sync",
 ];
 
+/// The tools that take `game`, the game a session outside every game folder works in (see
+/// `Session::name_game`).
+const NAMES_GAME: [&str; 3] = ["task", "places", "lane"];
+
 /// The tools/list entries for `host`. `check` lists the check tool: luau-lsp is there, and so is a
 /// project.
 pub fn specs(host: HostKind, check: bool) -> Vec<Value> {
@@ -710,6 +717,9 @@ pub fn specs(host: HostKind, check: bool) -> Vec<Value> {
         "description": "Yours alone when you share this connection with other agents (subagents): a short key such \
             as your name. lane open with separate true gives each owner a lane of its own, and every call that \
             passes it works there."});
+    let game = json!({"type": "string", "description": "Outside every game folder: the game to work on, by its \
+        name as places lists it. You then work in it as if from its folder, and so does every agent sharing this \
+        connection; naming another switches once your lanes are closed."});
     all()
         .into_iter()
         .filter(|(offered, spec)| offered.by(host) && (check || spec["name"] != "check"))
@@ -719,6 +729,11 @@ pub fn specs(host: HostKind, check: bool) -> Vec<Value> {
                 && let Some(properties) = spec["inputSchema"]["properties"].as_object_mut()
             {
                 properties.insert("owner".into(), owner.clone());
+            }
+            if NAMES_GAME.iter().any(|name| spec["name"] == *name)
+                && let Some(properties) = spec["inputSchema"]["properties"].as_object_mut()
+            {
+                properties.insert("game".into(), game.clone());
             }
             if spec["name"] == "sync" {
                 spec["inputSchema"]["properties"]["action"]["enum"] = json!(sync_actions(host));
@@ -819,7 +834,16 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<Reply, String> 
         Some(Value::String(owner)) if hangar_control::valid_owner(&owner) => Some(owner),
         Some(_) => return Err(format!("owner takes 1 to {} letters, digits, - and _.", hangar_control::MAX_OWNER)),
     };
+    // A game named outside every game folder: the session works in it before the call runs.
+    let named = match NAMES_GAME.contains(&name).then(|| args.remove("game")).flatten() {
+        None => None,
+        Some(Value::String(game)) => session.name_game(&game)?,
+        Some(_) => return Err("game takes a game's name, as places lists it.".into()),
+    };
     let mut reply = hangar_control::with_owner(owner.clone(), || run_owned(session, name, &args))?;
+    if let Some(named) = named {
+        reply.text = format!("{named}\n{}", reply.text);
+    }
     let mut owners = session.owners();
     match owner {
         // An owner's lane open gives it a lane of its own, and its close ends it.
@@ -894,13 +918,14 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                 settled(reply)
             }
             _ => {
-                // Outside every game, until a game comes to hold the folder: the call that finds it
-                // registers the session there again.
+                // Outside every game, until a game comes to hold the folder or the session names one:
+                // the call that finds a game holds it registers the session there again.
                 let no_game = || session.registered().is_some_and(|r| r.no_game);
                 if no_game() {
                     let listed = session.call(&ListStudios)?;
                     if no_game() {
-                        return Ok(studios(&listed));
+                        let games = session.call(&hangar_control::ListGames)?;
+                        return Ok(format!("{}\n{}", games_line(&games), studios(&listed)));
                     }
                 }
                 Ok(places(cwd, &session.call(&ListPlaces)?, true))
@@ -1117,16 +1142,28 @@ fn setup(info: &SetupInfo) -> String {
     text
 }
 
+/// The games a session outside every game folder can name, as `places` lists them.
+fn games_line(games: &[hangar_control::GameInfo]) -> String {
+    if games.is_empty() {
+        return "No game in Hangar has a folder yet.".into();
+    }
+    let mut text = "Games you can work on by passing game (on lane open, task or places open):".to_string();
+    for game in games {
+        let _ = write!(text, "\n- {}: {}", game.name, game.places.join(", "));
+    }
+    text
+}
+
 /// The Studios a session outside every game can work in, as `places` lists them.
 fn studios(studios: &[hangar_control::StudioChoice]) -> String {
-    let head = "Your folder is in no game in Hangar, so it has no places.";
+    let head = "Without a game, you work in a Studio connected to Hangar.";
     let lines = studio_lines(studios);
     match studios {
         [] => format!("{head} No Studio is connected to Hangar; the user opens one, or places open does."),
         [_] => format!("{head} The Studio tools work in the one Studio connected to Hangar:\n{lines}"),
         _ => format!(
-            "{head} Studios connected to Hangar; lane open picks one by studio (its number) or place (its name or \
-             place ID), and you stay in it until it closes:\n{lines}"
+            "{head} lane open picks one by studio (its number) or place (its name or place ID), and you stay in it \
+             until it closes:\n{lines}"
         ),
     }
 }

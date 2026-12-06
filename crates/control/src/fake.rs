@@ -19,7 +19,8 @@ pub struct Fake {
     pub request: ActionReply,
     /// What `approval` answers; None is still pending.
     pub decided: Mutex<Option<ActionReply>>,
-    /// `register` says the session's folder is in no game; `studios` then lists two Studios.
+    /// `register` says the session's folder is in no game, until it names MyGame; `studios` then
+    /// lists two Studios.
     pub no_game: bool,
 }
 
@@ -69,7 +70,7 @@ impl Handler for Fake {
             Side { env: Env::Test, rules: rules(Rule::Allow), key: true, missing: vec![Action::Assets] },
             Side { env: Env::Live, rules: rules(Rule::Ask), key: false, missing: Action::ALL.to_vec() },
         ];
-        if self.no_game {
+        if self.no_game && call.game.is_none() {
             return Ok(Registered {
                 session: SessionId(1),
                 workspace: String::new(),
@@ -79,6 +80,7 @@ impl Handler for Fake {
                 places: Vec::new(),
                 guidance: Default::default(),
                 no_game: true,
+                folder: None,
             });
         }
         Ok(Registered {
@@ -90,6 +92,7 @@ impl Handler for Fake {
             places: vec![lobby()],
             guidance: Default::default(),
             no_game: false,
+            folder: call.game.map(|_| "C:/MyGame".into()),
         })
     }
 
@@ -229,5 +232,10 @@ impl Handler for Fake {
         let lane = Some("Arena lane 1".into());
         let arena = StudioChoice { studio: 7, place_id: 234567, name: "Arena".into(), lane };
         Ok(vec![lobby, arena])
+    }
+
+    fn games(&self, session: SessionId, call: ListGames) -> Result<Vec<GameInfo>, ControlError> {
+        self.record("games", Some(session), call);
+        Ok(vec![GameInfo { name: "MyGame".into(), places: vec!["Lobby".into()] }])
     }
 }

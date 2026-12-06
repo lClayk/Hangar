@@ -393,7 +393,7 @@ fn import_through(client: &Client, call: &ImportFolder) -> Result<String, Client
 fn import_in_session(client: &Client, call: &ImportFolder) -> Result<SyncReply, ClientError> {
     let client_info = ClientInfo { name: "hangar-sync".into(), version: VERSION.into() };
     let cwd = call.folder.parent().unwrap_or(&call.folder).to_path_buf();
-    let register = Register { client: client_info, cwd, pid: std::process::id(), resume: None };
+    let register = Register { client: client_info, cwd, pid: std::process::id(), resume: None, game: None };
     let session = client.call(None, &register)?.session;
     let SyncReply::Status { studios, .. } = client.call(Some(session), &SyncCall::Status)? else {
         return Err(ClientError::Unreachable("an unexpected reply".into()));

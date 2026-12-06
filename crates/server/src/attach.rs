@@ -97,6 +97,7 @@ impl Handler for Attach {
             places: Vec::new(),
             guidance: Default::default(),
             no_game: false,
+            folder: None,
         })
     }
 
