@@ -227,8 +227,8 @@ pub struct PlaceForm {
     /// The picked sync mode; a Custom one takes its command from `command` on submit.
     mode: SyncMode,
     command: Entity<InputState>,
-    /// The toolchain file the mode was suggested from, when the picked folder had one.
-    suggested: Option<&'static str>,
+    /// The tool the picked folder's toolchain file lists, and that file's name, when it has one.
+    suggested: Option<(SyncMode, &'static str)>,
 }
 
 /// The sync modes a place can pick, in the order the form shows them.
@@ -1837,16 +1837,20 @@ impl Hangar {
             )
         });
         let modes = div().flex().child(segmented("place-mode", items, current, self.slid("place-mode")));
-        let sync_hint = match (&form.mode, form.suggested) {
-            (_, Some(file)) => format!("Suggested by {file}"),
-            (SyncMode::Hangar, None) => "Hangar's own two-way sync. No tool to install.".into(),
-            (SyncMode::None, None) => "Studio opens the place without syncing files.".into(),
-            (SyncMode::Custom { .. }, None) => "A command that serves the project.".into(),
-            (SyncMode::Rojo, None) => {
-                "Runs Rojo's server for this project. Settings > Agents has a Rojo plugin that connects by itself."
-                    .into()
+        // A suggested Rojo says what it gives up, and Hangar, picked over it, that it reads the same project.
+        let sync_hint = match (&form.mode, &form.suggested) {
+            (SyncMode::Rojo, Some((SyncMode::Rojo, file))) => {
+                format!("{file} suggests it. No two-way sync, sync barrier or journal.")
             }
-            (mode, None) => format!("Runs {}'s server for this project.", mode.label()),
+            (SyncMode::Hangar, Some((SyncMode::Rojo, file))) => {
+                format!("{file} lists Rojo. Hangar sync reads the same project.")
+            }
+            (mode, Some((suggested, file))) if mode == suggested => format!("Suggested by {file}"),
+            (SyncMode::Hangar, _) => "Hangar's own two-way sync. No tool to install.".into(),
+            (SyncMode::None, _) => "Studio opens the place without syncing files.".into(),
+            (SyncMode::Custom { .. }, _) => "A command that serves the project.".into(),
+            (SyncMode::Rojo, _) => "Runs Rojo's server. No two-way sync, sync barrier or journal.".into(),
+            (mode, _) => format!("Runs {}'s server for this project.", mode.label()),
         };
         let ids = div()
             .flex()
@@ -2098,9 +2102,13 @@ impl Hangar {
                                 if let Some(name) = name.filter(|_| text(&form.name, cx).is_empty()) {
                                     form.name.update(cx, |state, cx| state.set_value(name, window, cx));
                                 }
-                                if let Some((mode, file)) = found.mode.filter(|_| form.mode == SyncMode::Hangar) {
-                                    (form.mode, form.suggested) = (mode, Some(file));
+                                // The listed tool replaces Hangar, and the hint says what each gives.
+                                if form.mode == SyncMode::Hangar
+                                    && let Some((mode, _)) = &found.mode
+                                {
+                                    form.mode = mode.clone();
                                 }
+                                form.suggested = found.mode;
                             }
                             // A folder with several projects picks one; discovery's is first.
                             form.projects = discover::project_files(&folder);

@@ -148,6 +148,16 @@ impl Hangar {
         self.sync_pending.get(&(game, name.to_string())).copied()
     }
 
+    /// Switches place `place` to Rojo, from its card's note that its toolchain lists Rojo. Edit
+    /// place switches it back.
+    fn use_rojo(&mut self, place: usize, cx: &mut Context<Self>) {
+        let workspace = self.workspace_id();
+        let Some(p) = self.workspace().places.get(place) else { return };
+        let (name, ids, folder, project) = (p.name.clone(), p.ids, p.folder.clone(), p.project.clone());
+        self.run(Command::EditPlace { workspace, place, ids, folder, project, mode: SyncMode::Rojo });
+        self.toast(format!("{name} syncs with Rojo"), cx);
+    }
+
     /// Keeps `keep`'s side where place `place`'s Studio (`lane` None) or its lane's and the files
     /// disagree, by key (none: all). The place's Keep buttons wait until the host answers.
     pub fn resolve(&mut self, place: String, lane: Option<u8>, keys: Vec<String>, keep: Keep) {
@@ -423,6 +433,21 @@ fn health(view: &Hangar, w: usize, index: usize, place: &Place, old_bridge: bool
             .on_click(cx.listener(move |this, _, window, cx| open(this, window, cx)))
             .child(problem)
     });
+    // Hangar sync reads a Rojo project as it is; where the toolchain lists Rojo, say so, with a
+    // switch for those who want Rojo itself.
+    let listed = view.disk.rojo_listed(&place.folder).filter(|_| place.mode == SyncMode::Hangar);
+    let rojo = listed.map(|file| {
+        let note = div().id(eid("place-rojo-listed", key)).text_color(rgb(c().faint));
+        let use_rojo = link(eid("place-use-rojo", key), "Use Rojo")
+            .tip(tip("Sync with Rojo instead, without two-way sync, the sync barrier or the journal"))
+            .on_click(cx.listener(move |this, _, _, cx| this.use_rojo(index, cx)));
+        div()
+            .flex()
+            .flex_shrink_0()
+            .gap(px(6.))
+            .child(note.tip(tip("Hangar sync reads the same project")).child(format!("{file} lists Rojo")))
+            .child(use_rojo)
+    });
     let agent = last_agent(workspace, &place.name).map(|(agent, at)| {
         let when = match ago(at, SystemTime::now()) {
             now if now == "now" => "agent active now".to_string(),
@@ -451,6 +476,7 @@ fn health(view: &Hangar, w: usize, index: usize, place: &Place, old_bridge: bool
             let local = div().id(eid("place-local", key)).flex_shrink_0().text_color(rgb(c().faint));
             local.tip(tip(why)).child("Local build")
         }))
+        .children(rojo)
         .child(path_text(eid("place-path", key), workspace.folder.as_deref(), &place.folder))
 }
 

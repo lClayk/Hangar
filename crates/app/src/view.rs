@@ -978,6 +978,10 @@ impl Hangar {
             }
         }
         self.refresh_sync_log();
+        // A place new since the Places page opened gets its toolchain note.
+        if matches!(self.page, Page::Places | Page::AllPlaces) {
+            self.read_toolchains();
+        }
         cx.notify();
     }
 

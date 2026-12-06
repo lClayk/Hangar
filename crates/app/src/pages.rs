@@ -1,5 +1,7 @@
 //! What the main panel shows for each page: a top bar, then the page body.
 
+use std::collections::hash_map::{Entry, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use gpui_kit::component::input::{Input, Textarea};
@@ -7,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
     Action, AgentId, Choice, Command, Coverage, Editor, Env, Key, RojoPluginState, Rule, Settings, Skill, SkillScope,
-    ago, coverage, pick_key, skills,
+    SyncMode, ago, coverage, discover, pick_key, skills,
 };
 
 use crate::agent::prop_row;
@@ -545,10 +547,33 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
                     this.open_menu(MenuKind::RulePresets, at, Anchor::TopRight, cx)
                 })),
         );
-    // Rules gate Open Cloud only; say so where users set them.
-    let reach = "Rules cover Open Cloud. In the place's own Studio, agents run Luau and playtests without them, with \
-                 whatever access Studio has. Protected moves agents to a lane of their own.";
-    page(top, body("rules").child(column().child(card(rows)).child(meta(reach).pt(px(10.)).px(px(4.)))))
+    // Rules gate Open Cloud only. In a live place's own Studio, Luau and playtests use Studio's API
+    // access instead, so while one is not Protected, say so with a way to its switch.
+    let open: Vec<_> = (workspace.places.iter().enumerate())
+        .filter(|(_, p)| !p.protected && workspace.published_env(p) == Some(Env::Live))
+        .collect();
+    let reach = match open.is_empty() {
+        true => None,
+        false => {
+            let names: Vec<&str> = open.iter().map(|(_, p)| p.name.as_str()).collect();
+            let text = format!(
+                "Rules cover Open Cloud. In the Studio of {}, agents' Luau and playtests use Studio's own API \
+                 access, such as live DataStore writes.",
+                names.join(", ")
+            );
+            // Protected is a switch in a Hangar place's menu, opened where its link is clicked.
+            let links = open.iter().filter(|(_, p)| p.mode == SyncMode::Hangar).map(|&(index, place)| {
+                let open_menu = move |this: &mut Hangar, e: &ClickEvent, _: &mut Window, cx: &mut Context<Hangar>| {
+                    this.open_menu(MenuKind::Place(index), e.position(), Anchor::TopLeft, cx)
+                };
+                link(eid("rules-protect", index), format!("Protect {}", place.name))
+                    .text_size(TEXT_SM)
+                    .on_click(cx.listener(open_menu))
+            });
+            Some(div().flex().flex_wrap().gap_x(px(12.)).pt(px(10.)).px(px(4.)).child(meta(text)).children(links))
+        }
+    };
+    page(top, body("rules").child(column().child(card(rows)).children(reach)))
 }
 
 /// The key Hangar uses for `action` in the universe, under its rule: its name, "+N" when other
@@ -1392,26 +1417,53 @@ pub fn rojo_plugin(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
 }
 
 /// What Settings pages show from disk and PATH: Rokit's global tools, whether the picked editor is
-/// installed, and whether telemetry.log exists. Read when Settings opens, a setting changes or the
-/// window comes back to the front (`read_disk`), never on each draw.
+/// installed, and whether telemetry.log exists; and for the Places pages, which toolchain files
+/// list Rojo. Read when the page opens, a setting changes or the window comes back to the front
+/// (`read_disk`), never on each draw.
 #[derive(Default)]
 pub struct DiskReads {
     tools: Vec<crate::tools::GlobalTool>,
     editor: Option<EditorStatus>,
-    log: Option<std::path::PathBuf>,
+    log: Option<PathBuf>,
+    /// The toolchain file listing Rojo for each Hangar place's folder, None when none does.
+    rojo_listed: HashMap<PathBuf, Option<&'static str>>,
+}
+
+impl DiskReads {
+    /// The toolchain file that lists Rojo for place folder `folder`, as last read.
+    pub fn rojo_listed(&self, folder: &Path) -> Option<&'static str> {
+        self.rojo_listed.get(folder).copied().flatten()
+    }
 }
 
 impl Hangar {
-    /// Reads what Settings shows from disk again (see `DiskReads`); nothing outside Settings.
+    /// Reads what the page shows from disk again (see `DiskReads`); nothing on other pages.
     pub fn read_disk(&mut self) {
-        if !matches!(self.page, Page::Settings(_)) {
-            return;
+        match self.page {
+            Page::Settings(_) => {
+                self.disk.tools = crate::tools::global_tools();
+                self.disk.editor = Some(crate::editor::status(self.settings.editor));
+                self.disk.log = crate::telemetry::log_file().filter(|log| log.is_file());
+            }
+            Page::Places | Page::AllPlaces => {
+                self.disk.rojo_listed.clear();
+                self.read_toolchains();
+            }
+            _ => {}
         }
-        self.disk = DiskReads {
-            tools: crate::tools::global_tools(),
-            editor: Some(crate::editor::status(self.settings.editor)),
-            log: crate::telemetry::log_file().filter(|log| log.is_file()),
-        };
+    }
+
+    /// Reads the toolchain files of the Hangar places the Places pages have not read yet, such as
+    /// one an agent just added. Every snapshot asks while they show; known folders cost nothing.
+    pub fn read_toolchains(&mut self) {
+        for w in &self.account.workspaces {
+            for place in w.places.iter().filter(|p| p.mode == SyncMode::Hangar) {
+                if let Entry::Vacant(entry) = self.disk.rojo_listed.entry(place.folder.clone()) {
+                    let found = discover::project(&place.folder, w.folder.as_deref()).mode;
+                    entry.insert(found.filter(|(mode, _)| *mode == SyncMode::Rojo).map(|(_, file)| file));
+                }
+            }
+        }
     }
 }
 
@@ -1696,7 +1748,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
             page = page.child(h2("New places").mt_0()).child(card([
                 setting(
                     "Sync with",
-                    Some("A folder with a Rojo or Argon toolchain file picks its own tool."),
+                    Some("Add place suggests the tool a folder's toolchain file lists."),
                     choice(view, "new-sync", new.sync, |s, v| s.new_places.sync = v, cx),
                 )
                 .into_any_element(),

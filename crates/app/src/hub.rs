@@ -1695,8 +1695,8 @@ impl Hub {
         };
         for folder in folders {
             let found = discover::project(&folder, Some(&root));
+            let mode = found.adopt_mode();
             let name = named(&folder, found.name);
-            let mode = found.mode.map(|(mode, _)| mode);
             self.command(new_places.add(workspace, name, PlaceIds::default(), folder, None, mode));
         }
     }
@@ -3137,7 +3137,7 @@ impl Hub {
             }
             match edit {
                 PlaceEdit::Add { name, folder, ids, .. } => {
-                    let mode = discover::project(folder, w.folder.as_deref()).mode.map(|(mode, _)| mode);
+                    let mode = discover::project(folder, w.folder.as_deref()).adopt_mode();
                     let new = state.settings.new_places;
                     commands.push(new.add(workspace, name.clone(), *ids, folder.clone(), None, mode));
                 }
