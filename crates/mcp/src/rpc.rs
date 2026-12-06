@@ -406,10 +406,13 @@ mod tests {
                 call(7, "run_luau", json!({})),
                 call(8, "places", json!({"action": "open", "place": "Lobby"})),
                 call(9, "lane", json!({"action": "open", "place": "Lobby"})),
+                call(10, "lane", json!({"action": "open", "place": "Lobby", "separate": true, "owner": "Scout"})),
+                call(11, "lane", json!({"action": "open", "place": "Lobby", "owner": "two words"})),
+                call(12, "skill", json!({"name": "style", "owner": "Scout"})),
             ],
         );
         // The client's notification and the blank line get no reply.
-        assert_eq!(replies.len(), 10);
+        assert_eq!(replies.len(), 13);
 
         let initialized = &replies["1"]["result"];
         assert_eq!(initialized["protocolVersion"], "2025-03-26");
@@ -433,7 +436,7 @@ mod tests {
         assert!(listed.ends_with(&["cloud", "wait", "skill"]));
 
         assert_eq!(text(&replies["3"]), "Task: Fix the shop");
-        assert_eq!(text(&replies["4"]), r#"On live: "saved""#); // asked, then waited on within the same call
+        assert_eq!(text(&replies["4"]), "saved"); // asked, then waited on within the same call
         assert_eq!(text(&replies["5"]), "Use tabs.");
         assert_eq!(replies["6"]["result"]["isError"], true);
         assert_eq!(text(&replies["6"]), "Unknown tool delete_everything");
@@ -444,6 +447,10 @@ mod tests {
             "Lane 1 of Lobby: edit files in C:/MyGame-lane-1. Each save syncs into its hidden Studio, where the Studio \
              tools work."
         );
+        // An owner's calls run as that owner in the host, which gives it a lane of its own.
+        assert!(text(&replies["10"]).starts_with("Lane 2 of Lobby"), "{}", text(&replies["10"]));
+        assert_eq!(text(&replies["11"]), "owner takes 1 to 32 letters, digits, - and _.");
+        assert_eq!(text(&replies["12"]), "skill takes no owner");
         assert_eq!(replies["null"]["error"]["code"], -32700);
 
         let calls = fake.calls.lock().unwrap().clone();
@@ -455,7 +462,24 @@ mod tests {
         assert_eq!(calls.last().unwrap(), &json!(["end", 1, null]));
         let mut ops = fake.ops();
         ops.sort();
-        assert_eq!(ops, ["approval", "end", "lane", "open_place", "register", "request", "skill", "task"]);
+        assert_eq!(ops, ["approval", "end", "lane", "lane", "open_place", "register", "request", "skill", "task"]);
+    }
+
+    #[test]
+    fn wait_without_approval_waits_for_hangar_and_a_cancelled_call_gets_no_reply() {
+        let replies = exchange(
+            Arc::new(Fake::default()),
+            Path::new("C:/MyGame"),
+            &[
+                initialize(),
+                call(2, "wait", json!({"seconds": 1})),
+                // Still waiting on the user, so the host holds the call while the client cancels it.
+                call(3, "wait", json!({"approval": 7})),
+                json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3}}),
+            ],
+        );
+        assert_eq!(text(&replies["2"]), "Hangar is running; its tools work.");
+        assert!(!replies.contains_key("3"), "{replies:?}");
     }
 
     #[test]

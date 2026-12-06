@@ -110,7 +110,9 @@ fn wrote(out: &mut String, wrote: Option<&StudioWrite>, only_studio: bool) {
                 let _ = write!(out, "\nNot written: {skipped}");
             }
         }
-        None if only_studio => out.push_str("\nIt lives only in Studio, not in the files."),
+        None if only_studio => {
+            out.push_str("\nIt lives only in Studio, not in the files; closing a lane saves it to .hangar/unsaved.")
+        }
         None => {}
     }
 }

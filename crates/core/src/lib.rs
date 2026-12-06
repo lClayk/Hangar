@@ -1272,11 +1272,14 @@ pub enum EventKind {
         #[serde(default)]
         skipped: Vec<String>,
     },
-    /// The agent opened (`open`) or closed its lane `lane` of `place`.
+    /// The agent opened (`open`) or closed its lane `lane` of `place`; `saved` says where closing it
+    /// saved what was changed only in its Studio.
     Lane {
         place: String,
         lane: u8,
         open: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved: Option<String>,
     },
     /// The user ended the session.
     Ended,
