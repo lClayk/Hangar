@@ -256,6 +256,11 @@ pub struct Tree {
     roots: Vec<PathBuf>,
     /// The root project's `emitLegacyScripts`.
     legacy: bool,
+    /// The root project's `servePlaceIds` and `blockedPlaceIds`.
+    places: PlaceRules,
+    /// The folder roblox-ts compiles the project into, when it is a roblox-ts project: writeback
+    /// leaves it alone (see `project::roblox_ts_out`).
+    compiled: Option<PathBuf>,
     /// Each id's position (child indexes from the root) and its parent, built when first asked for.
     index: OnceLock<Index>,
     /// Big files writeback wrote last, by a hash of what it wrote: one rewritten again is not
@@ -278,6 +283,8 @@ impl Tree {
             build_errors: Vec::new(),
             roots: Vec::new(),
             legacy: true,
+            places: PlaceRules::default(),
+            compiled: None,
             index: OnceLock::new(),
             rewritten: HashMap::new(),
             formers: VecDeque::new(),
@@ -301,10 +308,11 @@ impl Tree {
         let mut builder = Builder::new(&mut self.vfs);
         let root = builder.build(&self.project_file);
         let (errors, roots) = (std::mem::take(&mut builder.errors), std::mem::take(&mut builder.roots));
-        let legacy = builder.legacy;
+        let (legacy, places) = (builder.legacy, std::mem::take(&mut builder.places));
         // A failed root project loads nothing, so pruning would drop its own error too.
         if root.is_some() {
-            self.legacy = legacy;
+            (self.legacy, self.places) = (legacy, places);
+            self.compiled = self.project_file.parent().and_then(project::roblox_ts_out);
             self.vfs.prune();
             self.build_errors = errors.into_iter().map(|(path, message)| FileError { path, message }).collect();
             self.roots = roots;
@@ -591,6 +599,17 @@ impl Tree {
     /// and those into and out of what it added, each as a build resolves it.
     pub fn use_files_refs(&self, updated: &[Id], added: &[Id]) -> Vec<SetRef> {
         diff::use_files_refs(&self.root, updated, added)
+    }
+
+    /// The root project's place rules: which Studios may sync it.
+    pub fn places(&self) -> &PlaceRules {
+        &self.places
+    }
+
+    /// Whether `path` is roblox-ts output, which rbxtsc overwrites: writeback leaves it alone, and
+    /// agents are not pointed at it.
+    pub fn is_compiled(&self, path: &Path) -> bool {
+        self.compiled.as_deref().is_some_and(|out| path.starts_with(out))
     }
 
     /// Whether Studio-only children of the node are left alone (`$ignoreUnknownInstances`).

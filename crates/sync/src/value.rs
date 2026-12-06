@@ -69,7 +69,8 @@ fn serialization<'a>(prop: &'a PropertyDescriptor<'static>) -> Option<&'a Proper
 /// database migrates.
 pub(crate) fn saved(class: &str, property: &str) -> bool {
     use PropertySerialization::{Serializes, SerializesAs};
-    descriptor(class, property).is_some_and(|(_, prop)| matches!(serialization(prop), Some(Serializes | SerializesAs(_))))
+    let saved_as = descriptor(class, property).and_then(|(_, prop)| serialization(prop));
+    matches!(saved_as, Some(Serializes | SerializesAs(_)))
 }
 
 /// Whether place files save `class.property` but Luau cannot write it (a union's geometry,

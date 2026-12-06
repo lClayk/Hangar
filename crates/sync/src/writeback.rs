@@ -194,9 +194,9 @@ pub struct WriteBack {
     pub adopted: Adopted,
     pub files: Vec<FileChange>,
     pub skipped: Vec<Skipped>,
-    /// Changes refused because a project file declares the instance or the property, which come
-    /// back with every edit there (a lighting plugin, a script's loop): the host shows each once per
-    /// Studio session and moves the rest into `skipped`.
+    /// Changes refused because a project file declares the instance or the property, or it is
+    /// roblox-ts output, which come back with every edit there (a lighting plugin, a script's
+    /// loop): the host logs each once per Studio session, but tells an agent's call every time.
     pub declared: Vec<Skipped>,
 }
 
@@ -500,6 +500,10 @@ enum Follow {
     Added { change: usize, parent: Id, shape: Shape, before: HashSet<Id> },
 }
 
+/// Why nothing is written to roblox-ts output (`Tree::is_compiled`), shown beside its folder.
+const COMPILED: &str = "roblox-ts compiles this folder from the .ts sources, and rbxtsc overwrites what is written \
+                        there; edit the .ts sources instead";
+
 /// Why a `Left` change is not written.
 const LEFT: &str = "it moved where the files do not own new instances (under $ignoreUnknownInstances, or under an \
                     instance that is not synced), so it stays in Studio only, as in Rojo, and its files stay";
@@ -628,7 +632,7 @@ impl<'a> Plan<'a> {
                 _ => at,
             };
             // roblox-ts output is named once, as its folder, however many instances an edit touches.
-            let compiled = self.tree.compiled.as_deref().filter(|out| reason == self.compiled(out));
+            let compiled = self.tree.compiled.as_deref().filter(|_| reason == COMPILED);
             let instance = compiled.map_or(instance, |out| self.shown(out));
             match compiled.is_some() || reason == self.declared() || reason.ends_with(&self.set_there()) {
                 true => self.in_project.push(Skipped { instance, reason }),
@@ -642,8 +646,8 @@ impl<'a> Plan<'a> {
         let tree = self.tree;
         let node = tree.node(id).ok_or("Hangar no longer has this instance")?;
         let owner = node.owner.clone().ok_or("it comes from no file")?;
-        if let Some(out) = tree.compiled.as_deref().filter(|out| owner.starts_with(out)) {
-            return Err(self.compiled(out));
+        if tree.is_compiled(&owner) {
+            return Err(COMPILED.into());
         }
         let name = file_name(&owner);
         let place = if crate::is_project_file(&name) {
@@ -689,11 +693,6 @@ impl<'a> Plan<'a> {
     /// How a refusal for a property the project file sets ends.
     fn set_there(&self) -> String {
         format!(" is set in {}; change it there", self.shown(&self.tree.project_file))
-    }
-
-    /// Why nothing is written to `out`, the folder roblox-ts compiles the project into.
-    fn compiled(&self, out: &Path) -> String {
-        format!("{} is roblox-ts output, which rbxtsc overwrites; edit the .ts sources instead", self.shown(out))
     }
 
     fn source(&mut self, id: &str, source: &str) -> Result<(), String> {

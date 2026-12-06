@@ -138,7 +138,8 @@ fn data_dir() -> Result<PathBuf, String> {
 }
 
 /// Every Studio that connects syncs the one project served, unless its `servePlaceIds` leaves the
-/// Studio's place out or its `blockedPlaceIds` lists it; such Studios still connect (for import).
+/// Studio's published place out or its `blockedPlaceIds` lists it; such Studios still connect (for
+/// import).
 struct Cli {
     target: Option<TargetId>,
     name: String,

@@ -211,7 +211,8 @@ fn all() -> Vec<(Offered, Value)> {
                     directory. load: file's instances under parent. ops: several of these, each {action, ...}, in \
                     order, all or nothing; a save among them runs on its own, between the ops around it. Where \
                     Hangar syncs the place with two-way sync on, changes to synced instances are written to their \
-                    files; one made under $ignoreUnknownInstances stays in Studio only, as in Rojo; under Rojo or Argon \
+                    files (never roblox-ts output: edit its .ts sources); one made under $ignoreUnknownInstances \
+                    stays in Studio only, as in Rojo; under Rojo or Argon \
                     they stay in Studio until the next sync of their file. Siblings \
                     sharing a name are Door[1], Door[2] in Studio's order; a change refuses a name siblings share \
                     without one. In a path, a / or \\ in a name is escaped with \\, as in StarterGui/Hud/HP\\/MP.",

@@ -647,6 +647,37 @@ fn in_team_create_a_studio_locked_out_does_not_sync() {
 }
 
 #[test]
+fn a_studio_on_a_place_the_project_refuses_takes_tools_but_does_not_sync() {
+    let (dir, server, host, lane) = hangar_lane();
+    let folder = dir.path().join("game");
+    let project = r#"{"name": "Game", "servePlaceIds": [111], "blockedPlaceIds": [123456],
+        "tree": {"$className": "DataModel", "ServerScriptService": {"$className": "ServerScriptService",
+        "Main": {"$path": "src/main.server.luau"}}}}"#;
+    std::fs::write(folder.join("default.project.json"), project).unwrap();
+    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+    server.on_files(&lane, &sync, vec![std::path::absolute(folder.join("default.project.json")).unwrap()]);
+    // The lane's Studio opened a place file Hangar built (PlaceId 0): it still syncs.
+    server.report_bridge(1, writer(None, WRITEBACK_BRIDGE), None);
+    assert_eq!(server.writeback_for(1), Some(true));
+
+    let place = TargetId::place("Lobby");
+    host.places.lock().unwrap().push((123456, None, place.clone()));
+    server.add_target(&place, &folder, Some("default.project.json".into()));
+    server.start(&place).unwrap();
+    let published = || Poll { place_id: 123456, place_name: None, ..writer(None, WRITEBACK_BRIDGE) };
+    server.report_bridge(2, published(), None);
+    server.report_bridge(2, published(), None);
+    assert!(server.sync_answer(2).is_empty(), "it is never matched");
+    assert_eq!(server.writeback_for(2), Some(false), "nor sends edits");
+    let status = server.status(&place).unwrap();
+    assert!(status.sync.studios.is_empty(), "it is not one of the place's syncing Studios");
+    assert_eq!(status.edit_bridge, Some(2), "tools still reach it");
+    assert_eq!(server.synced(&place), Ok(true), "and wait on nothing");
+    let refused = "Not syncing this Studio: the project's blockedPlaceIds lists place 123456";
+    assert_eq!(server.logs(&place).iter().filter(|l| l.text == refused).count(), 1, "said once");
+}
+
+#[test]
 fn rojo_is_offered_to_edit_studios_but_never_a_protected_one() {
     let (_dir, server, host, lane) = hangar_lane();
     *host.rojo.lock().unwrap() = Some(RojoOffer { id: "1-1".into(), port: 34900, accept: true });
@@ -816,6 +847,46 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
     server.link.poll(1, Some((second.id, Ok(answer))), Duration::ZERO);
     let (_, wrote) = next.join().unwrap().unwrap();
     assert_eq!(wrote.expect("the second call's writes").files, ["wrote src/main.server.luau"]);
+}
+
+#[test]
+fn roblox_ts_output_is_refused_to_every_call_and_never_named_as_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("game");
+    std::fs::create_dir_all(folder.join("out/server")).unwrap();
+    let project = r#"{"name": "Game", "tree": {"$className": "DataModel",
+        "ServerScriptService": {"$path": "out/server"}}}"#;
+    std::fs::write(folder.join("default.project.json"), project).unwrap();
+    std::fs::write(folder.join("tsconfig.json"), r#"{"compilerOptions": {"outDir": "out"}}"#).unwrap();
+    std::fs::write(folder.join("package.json"), r#"{"devDependencies": {"roblox-ts": "^3.0.0"}}"#).unwrap();
+    std::fs::write(folder.join("out/server/main.server.luau"), "print(1)").unwrap();
+    let host = Arc::new(TestHost::default());
+    let server = Server::new(dir.path().join("data"), Arc::clone(&host));
+    let lane = TargetId::lane("Lobby", "a1");
+    host.places.lock().unwrap().push((0, Some(FILE.into()), lane.clone()));
+    server.add_target(&lane, &folder, Some("default.project.json".into()));
+    server.start(&lane).unwrap();
+    server.build_for_studio(&lane, &[]).unwrap();
+    let main = main_id(&server, &lane);
+    // Its instances name no file, so an agent edits the .ts sources instead.
+    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+    let mut result = json!({ "path": "ServerScriptService/main", "hangarId": main });
+    files_for_ids(&mut result, Some(&*sync.tree()));
+    assert_eq!(result, json!({ "path": "ServerScriptService/main" }));
+
+    server.report_bridge(1, writer(None, WRITEBACK_BRIDGE), None);
+    server.sync_answer(1); // owned
+    server.lock().writes.insert(1, (1, StudioWrite::default()));
+    let refused = "out: roblox-ts compiles this folder";
+    let first = server.studio_changes(1, source_change(&main, "print(2)", None));
+    assert!(first["skipped"][0].as_str().unwrap().starts_with(refused), "{first}");
+    let second = server.studio_changes(1, source_change(&main, "print(3)", None));
+    assert_eq!(second["skipped"], json!([]), "the Studio hears it once a session");
+    // A call collecting what its edits wrote hears it every time, so it never takes the edit for written.
+    let collected = server.lock().writes[&1].1.skipped.clone();
+    assert_eq!(collected.len(), 2, "{collected:?}");
+    assert!(collected.iter().all(|line| line.starts_with(refused)), "{collected:?}");
+    assert_eq!(std::fs::read_to_string(folder.join("out/server/main.server.luau")).unwrap(), "print(1)");
 }
 
 /// Waits up to 5 s for the target's file errors to satisfy `done`.

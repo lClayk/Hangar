@@ -79,10 +79,12 @@ addition. Studio maps ids to instances:
   a Studio that outlived a restart of Hangar, a Studio of a target whose sync restarted, one too
   far behind for the patches Hangar keeps (256, holding 64 MB of models and sources at most), and
   one whose patch failed. The bridge matches children by name and class in order (bridge 20: siblings
-  alike by `state` first, so reordered duplicates pair right), reports the counts
+  alike by `state` first, every exact match before any by order, so reordered duplicates pair
+  right), reports the counts
   (`hydrated`), and changes nothing in the place: matched instances keep their Studio content until
   their file changes, and missing ones are not added. A hydrate resets the bridge's `synced`. Bridge 5
-  also reports where they differ (`diverged`, see Divergence).
+  also reports where they differ (`diverged`, see Divergence). Instances that stay in the map keep
+  their writeback connections, so a hydrate of a big place does not watch it all again.
 
 Beside `HangarId`, a place file Hangar builds and the models of `added` and `updated` carry saved
 pivots as the CFrame attribute `__HangarPivot`: a Model's `WorldPivotData`, a part's `PivotOffset`
@@ -254,17 +256,26 @@ Who owns what, and so where an edit goes:
   such forms per target while it runs.
 - Removals delete what owned the instance; renames and moves rename or move its files (renaming
   changes ids, given back in `remap`, with the same-named siblings that shift).
+- References (`PrimaryPart`, `ObjectValue.Value`, a weld's parts) go as Rojo keeps them: between
+  instances of one binary model file, the file's own; any other as a `Rojo_Target_<Property>`
+  attribute in the referring instance's model or meta file, naming the target's id (`$id`, a meta
+  `id` or a `Rojo_Id` attribute). A target without one gets a new `Rojo_Id` in its files, made as
+  Rojo's syncback makes one; a reference set to nil loses its attribute. Studio's copies never hold
+  these attributes, so writeback keeps them as the files have them and a hydrate leaves them out.
 - Not written, and listed with why: anything declared in the project file (names, and properties of
-  nodes without `$path`; listed once per Studio session, as it holds until the project file
-  changes), anything under `$ignoreUnknownInstances` (Studio owns it, as in Rojo: an instance added
+  nodes without `$path`), roblox-ts output (the `outDir` of the tsconfig.json beside the project
+  file, when its package.json names roblox-ts or `@rbxts/` packages: rbxtsc overwrites it, so the
+  reason points at the .ts sources, and Studio tools give its instances no `file`), anything under
+  `$ignoreUnknownInstances` (Studio owns it, as in Rojo: an instance added
   or moved there stays in Studio only, and the files of one moved there stay), instances made
   from non-script files (`.json`, `.csv`, ...) except a `.txt` StringValue's `Value`, and values JSON
-  cannot hold in a `.meta.json`. A service's own properties are among them: Studio cannot copy a
+  cannot hold in a `.meta.json`. The first two hold until the project changes, so the log and the
+  Studio hear each once per Studio session, but the agent call whose edit it was hears it every
+  time. A service's own properties are among them: Studio cannot copy a
   service, so the reason names the `init.meta.json` to set them in (its attributes and tags are
-  written there). So are reference properties outside a binary model (`PrimaryPart`,
-  `ObjectValue.Value`): other files hold them only as Rojo's `Rojo_Target_<Property>` attributes,
-  which writeback does not make. Terrain voxels and a LocalizationTable's entries are not written
-  either; save them into a model file by hand.
+  written there). So is a reference to an instance outside sync, or to one that cannot take a
+  `Rojo_Id` (declared in the project file without `$id`, or sharing its id with another). Terrain voxels and a
+  LocalizationTable's entries are not written either; save them into a model file by hand.
 
 Values go in the implicit form where Rojo 7 reads one (`[1, 2, 3]` for a Vector3, none for a UDim,
 UDim2 or NumberRange), else fully qualified; each is read back with the same rules the loader uses,
@@ -290,12 +301,18 @@ After a hydrate, a bridge 5 reports scripts whose Source hash differs from their
 instances Studio lacks, and Studio-only instances where the files own the children. A bridge 20 also
 reports, as `differs`, instances whose `state` differs: a djb2 hash per property the files set
 (`p<name>=<value>`), and one for attributes and tags, the sum (mod 2^32) of one per attribute but
-markers (`a<name>=<value>`) and per tag (`t<tag>`), values written alike on both sides
-(`dom::canonical`, Sync.luau's `canonical`). The bridge compares only the properties it can read in
-that Studio. Of an instance from a model file (.rbxm, .rbxmx) only `CFrame`, `Color`, `Material`,
-`Position`, `Size` and `Transparency` count, plus a Model's pivot (`WorldPivot`, from
-`WorldPivotData`) when it has no PrimaryPart. Properties Luau cannot read and types neither side
-writes are left out, and a service's attributes and tags count only where the files set them.
+markers and Rojo's reference attributes (`a<name>=<value>`) and per tag (`t<tag>`), values written
+alike on both sides (`dom::canonical`, Sync.luau's `canonical`). The bridge compares only the
+properties it can read in that Studio. An instance from a model file (.rbxm, .rbxmx) holds every
+property: those place files save count (not aliases or migrated ones), but those Studio sets on
+its own (`Velocity`, `RotVelocity`, `CollisionGroupId`, a sound's `TimePosition`, a scrolling
+frame's `CanvasPosition`), ids writeback never writes (`UniqueId`, ...) and a PackageLink's,
+plus a Model's pivot (`WorldPivot`, from `WorldPivotData`) when it has no PrimaryPart. Properties
+Luau cannot read and types neither side writes are left out, and a service's attributes and tags
+count only where the files set them. `hydrateKeys` lists each key set, per class: each key as
+`[key, hash]` with the hash it has at the class default, or alone when it has none. A `state` holds
+a hash per key, a run of keys at their default as minus the run's length, and leaves out a run at
+the end, since most of a model file's properties sit at their defaults.
 Each list holds 1000 at most, so the poll stays small; the rest are only counted, and the poll says
 `capped`. Once a capped Studio's listed divergences are resolved (files-only ones aside), Hangar
 matches it again, which lists the rest. A poll Hangar refuses as too large (413) is sent again with
@@ -305,8 +322,10 @@ them in `Status::diverged` (`Divergence { key, kind, instance, file }`, kind `Di
 or `StudioOnly`, key `<bridge>:<id or extra key>`), and holds back Studio's edits to those
 instances until they are resolved. `Server::resolve(target, keys, Keep::Files | Keep::Studio)`
 sends Studio the files' version (each differing instance whole, as a patch's update with its
-Source, properties, attributes and tags; missing instances; removing Studio-only ones), or sends
-Studio's version as edits and then deletes files-only instances' files. Keeping Studio for every
+Source, properties, attributes and tags; missing instances; references of and into what it
+updated, and into and out of what it added, as a patch's `refs`; removing Studio-only ones), or
+sends Studio's version as edits and then deletes files-only instances' files (none when Hangar
+does not answer Studio's edits: the resolve fails). Keeping Studio for every
 item leaves files-only items listed, so their files are deleted only when resolved by key. Keeping
 the files first saves Studio's differing scripts (bridge 15 or newer) as `studio-scripts.rbxm` in
 the journal, and changes nothing if it cannot. Keeping Studio is refused
@@ -362,6 +381,15 @@ Only one Studio syncs a place in Team Create: the first to take the lock, an uns
 `__Hangar_SyncLock` in ServerStorage naming its user (as Rojo does with `__Rojo_SessionLock`).
 Others report `lockedBy` and get no patches and no writeback; `SyncStatus::locked_by` shows who
 syncs. The lock goes when its Studio closes.
+
+### Place rules
+
+A project's `servePlaceIds` and `blockedPlaceIds` hold as in Rojo: a Studio on a published place
+the first leaves out or the second lists stays connected, so Studio tools, run_luau and playtests
+reach it, but it gets no hydrate, no patches and no writeback, and is not one of the target's
+Studios (`SyncStatus::studios`, the barrier). The target's log says why once. An unpublished place
+(PlaceId 0, such as a place file Hangar built) always syncs. An edit to the rules takes effect on
+each Studio's next poll.
 
 ### Import place
 
@@ -685,7 +713,7 @@ with no `windows` crate in its tree.
   on the bridge port, 34881 by default, so pick another while the app runs. Two-way sync, the
   journal, the live `sourcemap.json`, the barrier, playtest sync off, Team Create lock, first-connect
   choice, all as in the app; every Studio that connects syncs this project, unless the project's
-  `servePlaceIds` leaves its place out (that Studio stays connected for import). It prints what it
+  place rules refuse its place (see Place rules; that Studio stays connected for import). It prints what it
   serves, the port, the journal folder, Studios connecting and leaving, sync errors and Studio edits
   written back; nothing else. It serves the control API (Attach) and sleeps between changes.
 - `build [project] -o FILE`: `.rbxl` or `.rbxlx` for a project rooted at a DataModel, `.rbxm` or

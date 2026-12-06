@@ -389,6 +389,8 @@ struct Target {
     revision: u64,
     patches: VecDeque<Queued>,
     file_errors: Vec<String>,
+    /// The tree's place rules, as of its last refresh: which Studios may sync it.
+    places: hangar_sync::PlaceRules,
     /// Two-way sync: write edits made in its Studios to its files.
     writeback: bool,
     /// Never send file changes to its Studios (see `Status::protected`).
@@ -414,6 +416,7 @@ impl Target {
             revision: 0,
             patches: VecDeque::new(),
             file_errors: Vec::new(),
+            places: hangar_sync::PlaceRules::default(),
             writeback: true,
             protected: false,
             playtest_sync: false,
@@ -486,25 +489,30 @@ struct Bridge {
     place: (u64, u64, String),
     /// Team Create: the user whose Studio holds the sync lock, when it is not this one.
     locked_by: Option<String>,
+    /// Why its target's place rules keep it from syncing (`servePlaceIds`, `blockedPlaceIds`): it
+    /// still takes tools, but is not one of the target's Studios.
+    place_refused: Option<String>,
     /// What is selected in its Studio, as last reported.
     selection: Vec<Selected>,
 }
 
 impl Bridge {
     /// Whether it applies Hangar sync: an Edit-mode bridge new enough, not locked out by another
-    /// Studio in Team Create.
+    /// Studio in Team Create nor by the project's place rules.
     fn syncs(&self) -> bool {
         self.context == Context::Edit
             && self.status.bridge.is_some_and(|v| v >= SYNC_BRIDGE)
             && self.locked_by.is_none()
+            && self.place_refused.is_none()
     }
 
     /// Whether it takes file changes for `target`: an Edit-mode bridge that syncs, or a playtest
-    /// server's new enough bridge when the target has playtest sync on.
+    /// server's new enough bridge when the target has playtest sync on and its place rules allow.
     fn takes_sync(&self, target: &Target) -> bool {
         self.syncs()
             || (self.context == Context::Server
                 && target.playtest_sync
+                && self.place_refused.is_none()
                 && self.status.bridge.is_some_and(|v| v >= PLAYTEST_BRIDGE))
     }
 
@@ -515,8 +523,8 @@ impl Bridge {
 
     /// What the host shows of it.
     #[allow(clippy::type_complexity)]
-    fn shown(&self) -> (&Reported, Option<&TargetId>, &Applied, &[Divergence], &Option<String>) {
-        (&self.status, self.target.as_ref(), &self.sync, &self.diverged, &self.locked_by)
+    fn shown(&self) -> (&Reported, Option<&TargetId>, &Applied, &[Divergence], &Option<String>, &Option<String>) {
+        (&self.status, self.target.as_ref(), &self.sync, &self.diverged, &self.locked_by, &self.place_refused)
     }
 
     /// The `Event::Studio` this bridge connecting or leaving makes: Edit-mode bridges of a target.
@@ -600,10 +608,12 @@ impl State {
         let all = self.bridges_of(id, Context::Edit, link);
         let locked_by = all.iter().find_map(|(_, b)| b.locked_by.clone());
         let selection = all.first().map(|(_, b)| b.selection.clone()).unwrap_or_default();
-        // A Studio locked out in Team Create does not sync, so it is not one of the target's.
+        // A Studio locked out in Team Create does not sync, so it is not one of the target's; nor is
+        // one its place rules refuse, though tools still reach it.
         let edits: Vec<(u64, &Bridge)> = all.iter().copied().filter(|(_, b)| b.locked_by.is_none()).collect();
+        let syncing = edits.iter().filter(|(_, b)| b.place_refused.is_none());
         let studios: Vec<StudioSync> = match target.hangar {
-            Some(_) => edits.iter().map(|(_, b)| studio_sync(b, target.revision)).collect(),
+            Some(_) => syncing.map(|(_, b)| studio_sync(b, target.revision)).collect(),
             None => Vec::new(),
         };
         let problem = studios.iter().find_map(|s| s.problem.clone());
@@ -1039,6 +1049,7 @@ impl Server {
             .map_err(|error| format!("Sync could not start: {error}"))
             .inspect_err(|error| self.log(id, error))?;
         let (roots, errors, map) = (tree.watched_roots(), tree.errors(), tree.sourcemap(true));
+        let places = tree.places().clone();
         let sourcemap = folder.join("sourcemap.json");
         let written = std::fs::read_to_string(&sourcemap).unwrap_or_default();
         let sync = Arc::new(HangarSync {
@@ -1057,7 +1068,7 @@ impl Server {
             target.hangar = Some(Arc::clone(&sync));
             (target.revision, target.fresh) = (0, None);
             target.patches.clear();
-            target.file_errors = errors.clone();
+            (target.file_errors, target.places) = (errors.clone(), places);
             // Studios that synced an earlier tree match this one first.
             for bridge in state.bridges.values_mut().filter(|b| b.target.as_ref() == Some(id)) {
                 bridge.sync = Applied::default();
@@ -1166,6 +1177,8 @@ impl Server {
     ) {
         let mut lines = Vec::new();
         let (roots, map) = rebuilt;
+        // An edit to the project file may change them; each bridge's next poll goes by them.
+        let places = sync.tree().places().clone();
         let watching = sync.watcher.get().map_or(Ok(()), |watcher| watcher.set_roots(roots));
         lines.extend(watching.err());
         if let Some(map) = map {
@@ -1183,7 +1196,7 @@ impl Server {
             let fresh: Vec<String> = errors.iter().filter(|e| !target.file_errors.contains(e)).cloned().collect();
             let cleared = errors.is_empty() && !target.file_errors.is_empty();
             let changed = patch.is_some() || errors != target.file_errors;
-            target.file_errors = errors;
+            (target.file_errors, target.places) = (errors, places);
             if let Some(patch) = &patch {
                 lines.push(format!(
                     "Revision {}: {} removed, {} added, {} updated",
@@ -1293,9 +1306,10 @@ impl Server {
             |b: &&Bridge| b.context == Context::Edit && b.status.bridge.is_some_and(|v| v >= WRITEBACK_BRIDGE);
         let b = state.bridges.get(&bridge).filter(watches)?;
         let Some(target) = b.target.as_ref().and_then(|id| state.targets.get(id)) else { return Some(false) };
-        // A Studio locked out in Team Create stops watching too.
+        // A Studio locked out in Team Create, or by the place rules, stops watching too.
         let settled = !b.sync.hydrating && !b.sync.choosing;
-        Some(target.writeback && target.hangar.is_some() && b.locked_by.is_none() && settled)
+        let refused = b.locked_by.is_some() || b.place_refused.is_some();
+        Some(target.writeback && target.hangar.is_some() && !refused && settled)
     }
 
     /// What every poll answer carries: the Rojo server to connect Rojo to, and what the widget shows
@@ -1445,7 +1459,15 @@ impl Server {
             let map = done.patch.is_some().then(|| tree.sourcemap(true));
             (done, tree.errors(), (tree.watched_roots(), map))
         };
-        // What a project file declares is refused on every edit there: once per Studio session.
+        // What a project file declares, or roblox-ts output, is refused on every edit there: the log
+        // and the Studio hear it once per Studio session, a call collecting its edits' writes every
+        // time, so an agent never takes a refused edit for written.
+        let mut every: Vec<String> = Vec::new();
+        for line in done.declared.iter().map(|s| format!("{}: {}", s.instance, s.reason)) {
+            if !every.contains(&line) {
+                every.push(line);
+            }
+        }
         let mut declared = std::mem::take(&mut done.declared);
         if let Some(bridge) = origin {
             let mut state = self.lock();
@@ -1482,6 +1504,7 @@ impl Server {
         {
             collected.files.extend(write.files.iter().cloned());
             collected.skipped.extend(write.skipped.iter().cloned());
+            collected.skipped.extend(every.into_iter().filter(|line| !write.skipped.contains(line)));
         }
         let mut write = Some(write);
         for line in &lines {
@@ -1574,9 +1597,7 @@ impl Server {
                         let refs: Vec<Value> =
                             tree.use_files_refs(&differs, &missing).iter().map(SetRef::to_json).collect();
                         let discard: Vec<String> = of(DivergenceKind::StudioOnly).collect();
-                        json!({
-                            "keep": "files", "updated": updated, "added": added, "refs": refs, "discard": discard
-                        })
+                        json!({ "keep": "files", "updated": updated, "added": added, "refs": refs, "discard": discard })
                     };
                     // Studio takes in every model at once: a missing map can take a while.
                     let megabytes = args.to_string().len() / (1024 * 1024);
@@ -2306,6 +2327,19 @@ impl Server {
                 (None, None) => same.map(|b| b.diverged.clone()).unwrap_or_default(),
             };
             let protected = target.as_ref().and_then(|t| state.targets.get(t)).is_some_and(|t| t.protected);
+            // A Studio on a place the project's place rules refuse stays connected but does not sync,
+            // as Rojo refuses to serve it.
+            let place_refused = target
+                .as_ref()
+                .and_then(|t| state.targets.get(t))
+                .filter(|t| t.hangar.is_some())
+                .and_then(|t| t.places.refusal(poll.place_id));
+            if poll.context == Context::Edit
+                && let Some(why) = &place_refused
+                && before.is_none_or(|b| b.place_refused.as_ref() != Some(why))
+            {
+                logs.push(format!("Not syncing this Studio: {why}"));
+            }
             if poll.hydrated.is_some() {
                 // A bridge with the widget waits for the user to pick a side; older ones list them.
                 let widget = poll.status.bridge.is_some_and(|v| v >= CHOOSE_BRIDGE);
@@ -2344,6 +2378,7 @@ impl Server {
                 diverged,
                 place: (poll.place_id, poll.game_id.unwrap_or(0), place_name.unwrap_or_default()),
                 locked_by,
+                place_refused,
                 selection,
             };
             let before = state.bridges.get(&id);
@@ -2604,12 +2639,13 @@ fn client(player: Option<&str>) -> Value {
 }
 
 /// Swap each `hangarId` in a Studio tool's result for `file`, the file that synced instance comes
-/// from (nothing while the target does not sync).
+/// from (nothing while the target does not sync, nor for roblox-ts output, which rbxtsc overwrites).
 fn files_for_ids(value: &mut Value, tree: Option<&Tree>) {
     match value {
         Value::Object(object) => {
             if let Some(Value::String(id)) = object.remove("hangarId")
-                && let Some(file) = tree.and_then(|tree| tree.owner(&id))
+                && let Some(tree) = tree
+                && let Some(file) = tree.owner(&id).filter(|file| !tree.is_compiled(file))
             {
                 object.insert("file".into(), Value::String(file.to_string_lossy().into_owned()));
             }

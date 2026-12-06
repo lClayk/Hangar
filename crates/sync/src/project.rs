@@ -42,8 +42,12 @@ pub struct PlaceRules {
 }
 
 impl PlaceRules {
-    /// Why a Studio open on `place_id` does not sync; None when it may.
+    /// Why a Studio open on `place_id` does not sync; None when it may. An unpublished place
+    /// (PlaceId 0) always may: it is a place file, most often one built from the project itself.
     pub fn refusal(&self, place_id: u64) -> Option<String> {
+        if place_id == 0 {
+            return None;
+        }
         if self.blocked.contains(&place_id) {
             return Some(format!("the project's blockedPlaceIds lists place {place_id}"));
         }
@@ -138,8 +142,10 @@ impl Project {
             Some(Value::Null) | None => Ok(None),
             Some(_) => Err(format!("{key} must be an array")),
         };
-        let places =
-            PlaceRules { serve: place_ids("servePlaceIds")?, blocked: place_ids("blockedPlaceIds")?.unwrap_or_default() };
+        let places = PlaceRules {
+            serve: place_ids("servePlaceIds")?,
+            blocked: place_ids("blockedPlaceIds")?.unwrap_or_default(),
+        };
         let tree = ProjectNode::parse(map.get("tree").ok_or("the project has no \"tree\"")?, "tree")?;
         let glob_ignore_paths = match map.get("globIgnorePaths") {
             Some(Value::Array(items)) => {
