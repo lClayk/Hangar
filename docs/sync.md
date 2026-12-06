@@ -72,6 +72,16 @@ addition. Studio maps ids to instances:
 - A place file Hangar builds stamps each synced instance with the attribute `HangarId`. On load the
   bridge records and removes them.
 - Instances in an `added` model carry `HangarId` the same way.
+- A lane of a place with Lanes start from the published place (`Place::published_lanes`) builds
+  its place file over the published place (`Tree::place_file_over`), which the host downloads
+  with Open Cloud's asset-delivery-api (`Engine::on_lane_base`), as Rojo serves into an open place:
+  each node replaces the instance of its name and class there, except services and Terrain, which
+  keep their instance and take the node's properties over their own. An instance's other children
+  stay where the files do not own them (`$ignoreUnknownInstances`, the default for a node without
+  `$path`, and the DataModel's services) and go elsewhere, apart from Workspace's Terrain and
+  Camera. Old `HangarId`, `HangarToken` and `HangarPort` attributes in the download go first. The
+  build matches the tree, so its Studio starts at the tree's revision with no hydrate, and a later
+  hydrate finds Studio-only instances only where the files do not own them.
 - A Studio that did not open Hangar's build gets a `hydrate` message on its first poll: the synced
   services as `{ id, name, className, children }`, scripts with `hash` (djb2 of their Source, mod
   2^32), and `state` with `keys` where the files set properties, attributes or tags (see Divergence;

@@ -556,6 +556,10 @@ pub struct Place {
     /// File edits also reach the server of a playtest running in its Studio, and its lanes'.
     #[serde(default)]
     pub playtest_sync: bool,
+    /// Its lanes start from its published place, downloaded with Open Cloud, with the files served
+    /// into it as Rojo does, rather than from the files alone. Off by default.
+    #[serde(default)]
+    pub published_lanes: bool,
     /// Runtime state from the places engine, never saved: every place starts off.
     #[serde(skip)]
     pub sync: SyncStatus,
@@ -573,6 +577,7 @@ impl Place {
             two_way: true,
             protected: false,
             playtest_sync: false,
+            published_lanes: false,
             sync: SyncStatus::default(),
         }
     }
@@ -582,6 +587,7 @@ impl Place {
             PlaceFlag::TwoWay => self.two_way,
             PlaceFlag::Protected => self.protected,
             PlaceFlag::PlaytestSync => self.playtest_sync,
+            PlaceFlag::PublishedLanes => self.published_lanes,
         }
     }
 
@@ -590,6 +596,7 @@ impl Place {
             PlaceFlag::TwoWay => self.two_way = on,
             PlaceFlag::Protected => self.protected = on,
             PlaceFlag::PlaytestSync => self.playtest_sync = on,
+            PlaceFlag::PublishedLanes => self.published_lanes = on,
         }
     }
 }
@@ -605,6 +612,7 @@ pub enum PlaceFlag {
     TwoWay,
     Protected,
     PlaytestSync,
+    PublishedLanes,
 }
 
 /// A place's ID in the game's live and test experience; either may be unset.

@@ -27,6 +27,26 @@ pub fn read_binary(bytes: &[u8]) -> Result<WeakDom, String> {
     }
 }
 
+/// A place file to build on with [`DomBuilder::overlay`], binary or XML, without the markers a
+/// place built by Hangar and then published may still carry: ids that name nothing now, and an old
+/// Studio's token. A damaged file is an error, as in `read_binary`.
+pub fn read_base(bytes: &[u8]) -> Result<WeakDom, String> {
+    let mut dom = match bytes.starts_with(b"<roblox!") {
+        true => read_binary(bytes)?,
+        false => crate::snapshot::read_xml(bytes)?,
+    };
+    let all: Vec<Ref> = dom.descendants().map(|i| i.referent()).collect();
+    for referent in all {
+        let Some(instance) = dom.get_by_ref_mut(referent) else { continue };
+        if let Some(Variant::Attributes(attributes)) = instance.properties.get_mut(&"Attributes".into()) {
+            for marker in [ID_ATTRIBUTE, "HangarToken", "HangarPort"] {
+                attributes.remove(marker);
+            }
+        }
+    }
+    Ok(dom)
+}
+
 /// A pivot a model file saved: a Model's `WorldPivotData`, or a part's `PivotOffset` when it is
 /// not the identity. What Hangar sends to Studio carries each as [`PIVOT_ATTRIBUTE`] too:
 /// `WorldPivotData` is a property no plugin can set, so an update copied onto a live Model could not
@@ -66,6 +86,17 @@ impl<'a> DomBuilder<'a> {
     /// A builder for what Hangar sends to Studio, saved pivots stamped.
     pub fn for_studio(root: InstanceBuilder) -> Self {
         DomBuilder { pivots: true, ..DomBuilder::new(root) }
+    }
+
+    /// `for_studio`, building into `dom`, a place read with `read_base`, by `overlay`.
+    pub fn for_studio_on(dom: WeakDom) -> Self {
+        DomBuilder {
+            dom,
+            inserted: Vec::new(),
+            by_file_index: HashMap::new(),
+            by_rojo_id: HashMap::new(),
+            pivots: true,
+        }
     }
 
     /// Inserts `node` under `parent`, with its descendants when `children` is set. With the node's
@@ -120,6 +151,68 @@ impl<'a> DomBuilder<'a> {
         }
     }
 
+    /// Builds `node`'s children (ids from `id`) under `parent`, an instance of the dom the builder
+    /// holds, the way Rojo serves files into an open place: each child replaces the instance of
+    /// its name and class there, and the instance's other children stay only where the files do
+    /// not own them (`$ignoreUnknownInstances`, and the DataModel's services). Services and
+    /// Terrain, which Studio never makes twice, keep their instance with the files' properties over
+    /// its own. With an empty `parent` this is `insert` of every child.
+    pub fn overlay(&mut self, parent: Ref, node: &'a Node, id: &str) {
+        let at_root = parent == self.dom.root_ref();
+        let mut existing = children_of(&self.dom, parent);
+        for (child, child_id) in node.children.iter().zip(child_ids(id, &node.children)) {
+            let found = existing.iter().position(|r| is_like(&self.dom, *r, child)).map(|at| existing.remove(at));
+            let singleton = (at_root && crate::value::is_service(&child.class)) || child.class == "Terrain";
+            match found {
+                Some(base) if singleton => {
+                    self.adopt(base, child, &child_id);
+                    self.overlay(base, child, &child_id);
+                }
+                Some(base) if child.ignore_unknown => {
+                    let instance = self.insert(parent, child, Some(&child_id), false);
+                    for kept in children_of(&self.dom, base) {
+                        self.dom.transfer_within(kept, instance);
+                    }
+                    self.dom.destroy(base);
+                    self.overlay(instance, child, &child_id);
+                }
+                found => {
+                    if let Some(base) = found {
+                        self.dom.destroy(base);
+                    }
+                    self.insert(parent, child, Some(&child_id), true);
+                }
+            }
+        }
+        if at_root || node.ignore_unknown {
+            return;
+        }
+        for left in existing {
+            // Terrain and the Camera are Workspace's own in Studio, which never removes them.
+            let class = self.dom.get_by_ref(left).map(|i| i.class.as_str()).unwrap_or_default();
+            if !(node.class == "Workspace" && matches!(class, "Terrain" | "Camera")) {
+                self.dom.destroy(left);
+            }
+        }
+    }
+
+    /// Takes `referent`, an instance already in the dom, as `node`'s (see `overlay`): the node's
+    /// properties over its own, and its `id`.
+    fn adopt(&mut self, referent: Ref, node: &'a Node, id: &str) {
+        if let Some(instance) = self.dom.get_by_ref_mut(referent) {
+            for (key, value) in &node.props {
+                instance.properties.insert(key.as_str().into(), value.clone());
+            }
+            let mut attributes = match instance.properties.get(&"Attributes".into()) {
+                Some(Variant::Attributes(a)) => a.clone(),
+                _ => Default::default(),
+            };
+            attributes.insert(ID_ATTRIBUTE.to_string(), Variant::String(id.to_string()));
+            instance.properties.insert("Attributes".into(), Variant::Attributes(attributes));
+        }
+        self.record(referent, node);
+    }
+
     /// Sets Ref properties: a model file's own refs, then `Rojo_Target_<Property>` attributes, which
     /// name a `Rojo_Id`/`$id`. Rojo keeps those attributes, so they stay too.
     pub fn resolve_refs(mut self) -> WeakDom {
@@ -148,6 +241,16 @@ impl<'a> DomBuilder<'a> {
         }
         self.dom
     }
+}
+
+/// Whether `referent` is an instance of `node`'s name and class.
+fn is_like(dom: &WeakDom, referent: Ref, node: &Node) -> bool {
+    dom.get_by_ref(referent).is_some_and(|i| i.name == node.name && i.class == node.class)
+}
+
+/// The children of `of`, as they are now.
+fn children_of(dom: &WeakDom, of: Ref) -> Vec<Ref> {
+    dom.get_by_ref(of).map(|i| i.children().to_vec()).unwrap_or_default()
 }
 
 pub(crate) fn write(dom: &WeakDom, roots: &[Ref]) -> Result<Vec<u8>, String> {

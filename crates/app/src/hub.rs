@@ -406,6 +406,8 @@ impl Hub {
                     hub.on_engine(event);
                 }
             });
+            let seeding = me.clone();
+            engine.on_lane_base(move |target| seeding.upgrade().map_or(Ok(None), |hub| hub.lane_base(target)));
             engine.set_keep_cursor(settings.keep_cursor);
             engine.set_mute_hidden(!settings.hidden_sound);
             engine.set_open_scripts(settings.open_scripts);
@@ -1396,6 +1398,38 @@ impl Hub {
         let state = self.lock();
         let w = state.account.workspaces.iter().find(|w| w.id == workspace)?;
         w.places.get(place).map(|p| p.name.clone())
+    }
+
+    /// The place file a lane of `target`'s place is built on (see `Engine::on_lane_base`): its
+    /// published place as Roblox keeps it, downloaded with Open Cloud, when the place's "Lanes start
+    /// from the published place" is on. The lane's Studio opens a local copy, so nothing it does
+    /// reaches the published place unless the user publishes it there. Blocks on the download.
+    fn lane_base(&self, target: &TargetId) -> Result<Option<Vec<u8>>, String> {
+        let found = {
+            let state = self.lock();
+            let mut places = state.account.workspaces.iter().flat_map(|w| w.places.iter().map(move |p| (w, p)));
+            let found = places.find(|(w, p)| p.published_lanes && place_key(w.id, &p.name) == target.place);
+            let Some((w, place)) = found else { return Ok(None) };
+            let name = place.name.clone();
+            let Some((place_id, universe)) = w.published(place) else {
+                return Err(format!(
+                    "{name} has no place ID, so its lanes cannot start from the published place. Link one, or turn \
+                     off Lanes start from the published place in its menu."
+                ));
+            };
+            let now = SystemTime::now();
+            let key = pick_key_for(&state.account.keys, universe, hangar_core::Action::Assets, LANE_BASE_SCOPE, now);
+            (name, place_id, key.map(|key| key.id.clone()))
+        };
+        let (name, place_id, key) = found;
+        let need = "a key with the legacy-asset:manage scope under Keys";
+        let key = key.ok_or_else(|| format!("{name}'s lanes start from the published place, which needs {need}."))?;
+        let secret = secrets::load(&key).map_err(|error| format!("Could not read the key: {error}"))?;
+        let secret = secret.ok_or_else(|| format!("The key's secret is missing from {}.", secrets::STORE))?;
+        let place = self.cloud.download_place(&secret, place_id, None).map_err(|error| {
+            format!("Could not download {name} from Roblox for the lane: {error}. Downloading needs {need}.")
+        })?;
+        Ok(Some(place))
     }
 
     /// The engine target of a place, added in its mode with its switches the first time it is needed.
@@ -4172,6 +4206,9 @@ fn place_key(workspace: WorkspaceId, place: &str) -> String {
     format!("{}:{place}", workspace.0)
 }
 
+/// The Open Cloud scope a place download takes (asset-delivery-api); it reaches no experience.
+const LANE_BASE_SCOPE: &[(&str, &str)] = &[("legacy-asset", "manage")];
+
 /// A lane's name: the same for the same working copy every time.
 fn lane_key(cwd: &Path) -> String {
     let text = normalize(cwd).to_string_lossy().to_lowercase();
@@ -4245,6 +4282,7 @@ impl Hub {
                     mode: place.mode.clone(),
                     sync: sync_status(self.engine.status(&TargetId::place(&place_key(w.id, &place.name)))).state,
                     lanes: lanes.len() as u8,
+                    published_lanes: place.published_lanes,
                 }
             })
             .collect()

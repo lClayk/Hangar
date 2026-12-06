@@ -398,6 +398,85 @@ fn place_files_carry_ids_and_server_storage_attributes() {
 }
 
 #[test]
+fn place_files_build_over_a_base_place_as_rojo_serves() {
+    use rbx_dom_weak::InstanceBuilder;
+    use rbx_dom_weak::types::{Attributes, Ref};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src/shared")).unwrap();
+    std::fs::create_dir_all(dir.path().join("src/server")).unwrap();
+    write(&dir.path().join("src/shared/Util.luau"), "return 1");
+    write(&dir.path().join("src/server/Main.server.luau"), "print(1)");
+    let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel",
+        "ReplicatedStorage": {"$className": "ReplicatedStorage", "Shared": {"$path": "src/shared"}},
+        "ServerScriptService": {"$className": "ServerScriptService", "$path": "src/server"},
+        "Workspace": {"$className": "Workspace", "$properties": {"Gravity": 100}}}}"#;
+    write(&dir.path().join("default.project.json"), project);
+    let tree = open(dir.path());
+
+    // The published place: a map, Studio-made UI, an old copy of the files, a stale id and token.
+    let marked = |key: &str, value: &str| {
+        let mut attributes = Attributes::new();
+        attributes.insert(key.into(), Variant::String(value.into()));
+        attributes
+    };
+    let mut base = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = base.root_ref();
+    let folder = |name: &str| InstanceBuilder::new("Folder").with_name(name);
+    let workspace = InstanceBuilder::new("Workspace").with_name("Workspace").with_property("Gravity", 196.2f32);
+    let workspace = base.insert(root, workspace.with_property("Attributes", marked(ID_ATTRIBUTE, "stale")));
+    let map = base.insert(workspace, InstanceBuilder::new("Model").with_name("Map"));
+    base.insert(workspace, InstanceBuilder::new("Terrain").with_name("Terrain"));
+    base.insert(workspace, InstanceBuilder::new("ObjectValue").with_name("Spawn").with_property("Value", map));
+    let storage = base.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
+    base.insert(storage, folder("Shared").with_child(folder("Old")));
+    base.insert(storage, folder("StudioUI"));
+    let scripts = base.insert(root, InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"));
+    base.insert(scripts, InstanceBuilder::new("Script").with_name("Old"));
+    base.insert(root, InstanceBuilder::new("Lighting").with_name("Lighting").with_property("Brightness", 3f32));
+    let server = InstanceBuilder::new("ServerStorage").with_name("ServerStorage");
+    base.insert(root, server.with_property("Attributes", marked("HangarToken", "old")));
+    let mut bytes = Vec::new();
+    rbx_binary::to_writer(&mut bytes, &base, base.root().children()).unwrap();
+
+    let dom = common::read(&tree.place_file_over(Some(&bytes), &[("HangarToken", "abc")]).unwrap());
+    let child = |parent: Ref, name: &str| -> Option<Ref> {
+        let children = dom.get_by_ref(parent).unwrap().children();
+        children.iter().copied().find(|r| dom.get_by_ref(*r).unwrap().name == name)
+    };
+    let names = |parent: Ref| -> Vec<String> {
+        let children = dom.get_by_ref(parent).unwrap().children();
+        let mut names: Vec<String> = children.iter().map(|r| dom.get_by_ref(*r).unwrap().name.clone()).collect();
+        names.sort();
+        names
+    };
+    let property = |r: Ref, key: &str| dom.get_by_ref(r).unwrap().properties.get(&key.into()).cloned();
+    let root = dom.root_ref();
+    assert_eq!(names(root), ["Lighting", "ReplicatedStorage", "ServerScriptService", "ServerStorage", "Workspace"]);
+
+    // Workspace keeps its map and Terrain, takes the files' properties and its id.
+    let workspace = child(root, "Workspace").unwrap();
+    assert_eq!(names(workspace), ["Map", "Spawn", "Terrain"]);
+    assert_eq!(property(workspace, "Gravity"), Some(Variant::Float32(100.0)));
+    assert_eq!(attribute(&dom, workspace, ID_ATTRIBUTE), Some(Variant::String(id(&tree, "Workspace"))));
+    let map = child(workspace, "Map").unwrap();
+    assert_eq!(property(child(workspace, "Spawn").unwrap(), "Value"), Some(Variant::Ref(map)));
+    assert_eq!(attribute(&dom, map, ID_ATTRIBUTE), None);
+
+    // What the files own is the files': Shared and ServerScriptService hold only theirs.
+    let storage = child(root, "ReplicatedStorage").unwrap();
+    assert_eq!(names(storage), ["Shared", "StudioUI"]);
+    let shared = child(storage, "Shared").unwrap();
+    assert_eq!(names(shared), ["Util"]);
+    assert_eq!(attribute(&dom, child(shared, "Util").unwrap(), ID_ATTRIBUTE), Some(Variant::String(id(&tree, UTIL))));
+    assert_eq!(names(child(root, "ServerScriptService").unwrap()), ["Main"]);
+
+    // The rest of the place is as it was, with this Studio's token.
+    assert_eq!(property(child(root, "Lighting").unwrap(), "Brightness"), Some(Variant::Float32(3.0)));
+    let server = child(root, "ServerStorage").unwrap();
+    assert_eq!(attribute(&dom, server, "HangarToken"), Some(Variant::String("abc".into())));
+}
+
+#[test]
 fn script_models_hold_a_script_and_its_children() {
     let model =
         hangar_sync::script_model(("Script", "HangarBridge", "print(1)"), &[("ModuleScript", "Sync", "return {}")]);

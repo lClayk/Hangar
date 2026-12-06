@@ -753,7 +753,7 @@ fn json_model(model: &JsonModel, root: bool) -> Result<Node, String> {
 
 /// Reads an XML model, keeping properties the reflection database does not know yet (a newer
 /// Studio's), as Rojo does: dropped, they would be lost from builds and from the file on writeback.
-fn read_xml(bytes: &[u8]) -> Result<WeakDom, String> {
+pub(crate) fn read_xml(bytes: &[u8]) -> Result<WeakDom, String> {
     let options = rbx_xml::DecodeOptions::new().property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown);
     rbx_xml::from_reader(bytes, options).map_err(|e| e.to_string())
 }

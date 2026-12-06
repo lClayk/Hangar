@@ -112,8 +112,9 @@ each passes its own owner (a short key) on every lane and Studio call; with sepa
 Closing a lane saves what you changed only in its Studio as models in .hangar/unsaved. sync status shows what \
 synced and which files failed to load; check, listed when luau-lsp is installed, type checks them. \
 A lane's Studio opens a place built from the files alone: it holds only what the files hold, so a map, UI or assets \
-kept only in the published place are missing, and DataStores and other services that need a published place fail in \
-its playtests.
+kept only in the published place are missing. Where places says a place's lanes start from the published place, its \
+lanes open a local copy of that place instead, the files served in as Rojo does, so the rest of the place is there. \
+Either way DataStores and other services that need a published place fail in a lane's playtests.
 - places open opens a place in a Studio the user sees, when they ask to see it, or a temporary baseplate or a place \
 file to try something in. places add adds a place to the game, and places link gives a place or the game an ID it \
 lacks; the user may have to approve either. setup says what is installed when Studio cannot reach Hangar, and \
@@ -121,8 +122,8 @@ installs its plugin.
 - cloud runs Open Cloud actions on the game's experiences, listed below with their rules. Without env it uses test, \
 or the game's only experience; changing a live-only game needs env live. While it says waiting or running, call \
 wait with its approval; asking again would run it twice. publish replaces the whole place with what the files hold, \
-as in a lane's Studio, so it takes replace true only when the files hold everything. Hangar holds the keys; never ask \
-for one.
+as a lane built from the files holds it, so it takes replace true only when the files hold everything. \
+Hangar holds the keys; never ask for one.
 - skill reads a skill by name; read the ones that fit your work. Only the user updates skills, in Hangar.";
 
 const NO_GAME: &str = "Your folder is in no game in Hangar, so there are no files, places, sync, tasks or Open \

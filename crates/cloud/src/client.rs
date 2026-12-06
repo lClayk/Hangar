@@ -136,7 +136,13 @@ impl Client {
             None => format!("https://{host}.roblox.com{path}"),
             Some(base) => format!("{base}/{host}{path}"),
         };
-        parse(&self.send_to(&ApiKey::new(String::new()), Auth::Public, Method::GET, &url, None)?)
+        parse(&self.send_to(&ApiKey::new(String::new()), Auth::Public, Method::GET, &url, None, MAX_BODY)?)
+    }
+
+    /// GET a whole URL Roblox handed out, such as an asset's CDN location, with no key and a body
+    /// of at most `limit` bytes.
+    pub(crate) fn download(&self, url: &str, limit: u64) -> Result<Vec<u8>, Error> {
+        self.send_to(&ApiKey::new(String::new()), Auth::Public, Method::GET, url, None, limit)
     }
 
     /// GET `path` (already encoded, with any query) and parse the JSON answer.
@@ -165,10 +171,10 @@ impl Client {
         path: &str,
         body: Option<(&str, &[u8])>,
     ) -> Result<Vec<u8>, Error> {
-        self.send_to(key, auth, method, &format!("{}{path}", self.base_url), body)
+        self.send_to(key, auth, method, &format!("{}{path}", self.base_url), body, MAX_BODY)
     }
 
-    /// `send` to a whole URL.
+    /// `send` to a whole URL, refusing an answer larger than `limit`.
     fn send_to(
         &self,
         key: &ApiKey,
@@ -176,6 +182,7 @@ impl Client {
         method: Method,
         url: &str,
         body: Option<(&str, &[u8])>,
+        limit: u64,
     ) -> Result<Vec<u8>, Error> {
         let mut attempt = 0;
         loop {
@@ -204,7 +211,7 @@ impl Client {
             let bytes = response
                 .body_mut()
                 .with_config()
-                .limit(MAX_BODY)
+                .limit(limit)
                 .read_to_vec()
                 .map_err(|error| Error::Network(scrub(&error.to_string(), key)))?;
             if (200..300).contains(&status) {

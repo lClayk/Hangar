@@ -821,6 +821,10 @@ pub struct PlaceInfo {
     pub sync: SyncState,
     /// Lanes in use.
     pub lanes: u8,
+    /// Its lanes start from its published place, with the files served into it, rather than from
+    /// the files alone. The user's switch, in the place's menu.
+    #[serde(default)]
+    pub published_lanes: bool,
 }
 
 /// Opens a place in a shown Studio, replying with what happens next, in a sentence. One of the
@@ -1533,6 +1537,7 @@ mod tests {
             mode: SyncMode::Custom { command: "tool serve {project}".into() },
             sync: SyncState::Serving,
             lanes: 0,
+            published_lanes: false,
         };
         let place = serde_json::to_value(place).unwrap();
         assert_eq!(

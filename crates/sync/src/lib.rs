@@ -404,15 +404,26 @@ impl Tree {
     /// stamped, and the given string attributes on ServerStorage (added if the project has none and
     /// there are attributes).
     pub fn place_file(&self, server_storage_attributes: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+        self.place_file_over(None, server_storage_attributes)
+    }
+
+    /// `place_file`, built over `base`, a place file (a lane's published place), as Rojo serves into
+    /// an open place: the files replace what they own, and the rest of the place stays as it is
+    /// (see `DomBuilder::overlay`). So what Studio loads matches the tree, and needs no hydrate.
+    pub fn place_file_over(
+        &self,
+        base: Option<&[u8]>,
+        server_storage_attributes: &[(&str, &str)],
+    ) -> Result<Vec<u8>, String> {
         if self.root.class != "DataModel" {
             return Err(format!("{} is not a place: its root is a {}", self.root.name, self.root.class));
         }
-        let mut builder = dom::DomBuilder::for_studio(InstanceBuilder::new("DataModel"));
+        let mut builder = match base {
+            Some(bytes) => dom::DomBuilder::for_studio_on(dom::read_base(bytes)?),
+            None => dom::DomBuilder::for_studio(InstanceBuilder::new("DataModel")),
+        };
         let root = builder.dom.root_ref();
-        let ids = diff::child_ids(diff::ROOT_ID, &self.root.children);
-        for (child, id) in self.root.children.iter().zip(&ids) {
-            builder.insert(root, child, Some(id), true);
-        }
+        builder.overlay(root, &self.root, diff::ROOT_ID);
         let mut dom = builder.resolve_refs();
         if server_storage_attributes.is_empty() {
             return dom::write(&dom, dom.root().children());

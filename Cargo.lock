@@ -3077,6 +3077,7 @@ dependencies = [
 name = "hangar-cloud"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "security-framework",
  "serde",
  "serde_json",

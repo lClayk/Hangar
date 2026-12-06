@@ -66,6 +66,7 @@ A place is a Rojo project folder, used as it is. A folder with several project f
 - **Two-way sync**: Studio edits come back as files. On by default.
 - **Protected**: keeps files and agents out of the live place's Studio; agents get a lane. Off by default.
 - **Playtest sync**: sends file edits into a running playtest. Running scripts keep their old code until restart. Turn it on first in Settings > Places > Advanced.
+- **Lanes start from the published place**: lanes open a copy of the place as it is on Roblox, with their files served in (see Lanes). Shown for a place with a place ID. Off by default.
 
 A place that syncs when Hangar quits or updates syncs again when it next starts, on the same port when it runs a server; one you stopped stays off. Its journal and Rojo's Backups stay in its menu while it does not sync.
 
@@ -82,7 +83,7 @@ Defaults for new places are in Settings > Places. Click a place's sync status fo
 
 Lanes show under their place on the Places page, with their changed files. While any Studio is open, the Studios button in the title bar counts them and how many are hidden. It lists every lane Studio to show, hide or close, then your own Studios with their place and whether it syncs, which it shows, hides or closes only when Hangar opened them. The tray lists the hidden lanes too. An agent that comes back after Hangar restarts gets its lanes back while their Studios are still open, lanes of its own and its owners' included, and your Studio back; lane Studios no agent claims within two minutes close. Quitting Hangar closes the lane Studios it opened and shows any Studio it hid.
 
-A lane's Studio is built from the files alone, so anything kept only in the published place, such as a map, is missing there.
+A lane's Studio is built from the files alone, so anything kept only in the published place, such as a map, is missing there. For a place that keeps much of its content only on Roblox, turn on **Lanes start from the published place** in its menu. Each lane Studio then opens a copy of the published place, its latest version downloaded with Open Cloud, with the lane's files served in the way Rojo serves into an open place: what the files own becomes what the files hold, and the rest (the map, terrain, lighting, UI built in Studio, children of project nodes with `$ignoreUnknownInstances`) stays as it is on Roblox. The lane connects with nothing to resolve. The copy is a local file, so saving in that Studio saves the copy, Hangar never publishes a lane, and a lane's playtests still have no DataStores. The download takes a key with the `legacy-asset:manage` scope; without one, or when Roblox refuses, the lane does not open and says why.
 
 Playtests in a hidden Studio never grab your cursor. Keep your cursor in Settings > Agents sets whether agents may ask for the same in a shown Studio. On Windows, hidden Studios are muted until shown; Mute hidden Studios in Settings > Agents turns that off.
 

@@ -54,6 +54,7 @@ fn lobby() -> PlaceInfo {
         mode: SyncMode::Hangar,
         sync: SyncState::Off,
         lanes: 0,
+        published_lanes: false,
     }
 }
 
