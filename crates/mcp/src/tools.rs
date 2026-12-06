@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use hangar_control::{
     Action, ActionReply, ActionRequest, DivergenceKind, GetSkill, HostKind, Lane, LaneCall, Level, ListPlaces,
-    ListSkills, LuauContext, OpenPlace, OpenStudio, PlaceInfo, PlaceSync, Render, RojoPluginState, RunLuau, SetTask,
-    Setup, SetupInfo, Studio, StudioTool, SyncCall, SyncLog, SyncMode, SyncReply, SyncState, TargetSync, WaitApproval,
+    ListSkills, ListStudios, LuauContext, OpenPlace, OpenStudio, PlaceChange, PlaceInfo, PlaceSync, Render,
+    RojoPluginState, RunLuau, SetTask, Setup, SetupInfo, Studio, StudioTool, SyncCall, SyncLog, SyncMode, SyncReply,
+    SyncState, TargetSync, WaitApproval, studio_lines,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -74,15 +75,28 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "places",
                 "description": "The game's places: live and test place IDs, project folder, sync mode and state, \
-                    lanes in use. open opens a place in a Studio the user sees: one of the game's by name, as Open \
-                    in Studio in Hangar does (it answers once that Studio is connected, synced or not), or any \
-                    published place by place_id, and with version a saved version of either; or a new temporary \
-                    baseplate, or a place file in your working directory. Nothing syncs the last four. For your own \
-                    work, use lane open.",
+                    lanes in use; outside every game, the Studios connected to Hangar, which lane open picks from. \
+                    open opens a place in a Studio the user sees: one of the game's by name, as Open in Studio in \
+                    Hangar does (it answers once that Studio is connected, synced or not), or any published place \
+                    by place_id, and with version a saved version of either; or a new temporary baseplate, or a \
+                    place file in your working directory. Nothing syncs the last four. For your own work, use lane \
+                    open. add adds a place to the game by name, with its place_id in env's experience, and \
+                    live_universe or test_universe for an experience the game lacks; link gives an existing place \
+                    those IDs where it lacks them. Both may wait for the user to approve them in Hangar.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["list", "open"], "description": "Omit to list"},
-                    "place": {"type": "string", "description": "For open: one of the game's places"},
-                    "place_id": {"type": "integer", "minimum": 1, "description": "For open: any published place"},
+                    "action": {"type": "string", "enum": ["list", "open", "add", "link"], "description": "Omit to list"},
+                    "place": {"type": "string", "description": "For open and link: one of the game's places"},
+                    "place_id": {"type": "integer", "minimum": 1, "description": "For open: any published place. \
+                        For add and link: the place's ID in env's experience"},
+                    "env": {"type": "string", "enum": ["live", "test"], "description": "For add and link, with \
+                        place_id"},
+                    "name": {"type": "string", "description": "For add: unique in the game"},
+                    "folder": {"type": "string", "description": "For add: its project folder, relative to your \
+                        working directory; default the game folder"},
+                    "live_universe": {"type": "integer", "minimum": 1, "description": "For add and link: the \
+                        game's live experience, when it has none"},
+                    "test_universe": {"type": "integer", "minimum": 1, "description": "For add and link: the \
+                        game's test experience, when it has none"},
                     "version": {"type": "integer", "minimum": 1,
                         "description": "For open: a saved version, as numbered in the place's version history"},
                     "baseplate": {"type": "boolean", "description": "For open: a new baseplate"},
@@ -98,13 +112,15 @@ fn all() -> Vec<(Offered, Value)> {
                     Studio, the user's, opening it if needed; otherwise your lane: the place's folder in your working \
                     copy, synced into a Studio of its own. Sessions in one working copy share it; separate true gives \
                     you a Studio of your own. open gives the folder; edit files there; open again to change hidden or \
-                    keep_cursor. studio puts you in another open Studio instead, such as a baseplate. close closes a \
-                    lane's Studio, ending its playtest first; the place's own stays open. Playtests leave the user's \
-                    cursor alone while its Studio is hidden; keep_cursor true does so in a shown one too, so mouse \
-                    lock never grabs the user's mouse.",
+                    keep_cursor. studio puts you in another open Studio instead, such as a baseplate. Outside every \
+                    game, open puts you in a Studio connected to Hangar, by studio or place (its name or place ID). \
+                    close closes a lane's Studio, ending its playtest first; the place's own stays open. Playtests \
+                    leave the user's cursor alone while its Studio is hidden; keep_cursor true does so in a shown \
+                    one too, so mouse lock never grabs the user's mouse.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["open", "close"]},
-                    "place": {"type": "string", "description": "For open: one of the game's places"},
+                    "place": {"type": "string", "description": "For open: one of the game's places; outside every \
+                        game, a connected Studio's place name or ID"},
                     "separate": {"type": "boolean", "description": "For open: a lane only you use, a Studio of your \
                         own built from your files, even in the game folder"},
                     "studio": {"type": "integer", "minimum": 1, "description": "For open, instead of place: an open \
@@ -683,6 +699,8 @@ pub fn specs(host: HostKind, check: bool) -> Vec<Value> {
 enum PlacesAction {
     List,
     Open,
+    Add,
+    Link,
 }
 
 #[derive(Deserialize)]
@@ -797,6 +815,20 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                     _ => Err("open takes one of place, place_id, baseplate and file".into()),
                 }
             }
+            PlacesArgs { action: Some(PlacesAction::Add | PlacesAction::Link), .. } => {
+                // Wait right away, as cloud does: most approvals settle within this one call.
+                let reply = match session.call(&parse::<PlaceChange>(args)?)? {
+                    ActionReply::Pending { approval } | ActionReply::Running { approval } => {
+                        session.call(&WaitApproval { approval })?
+                    }
+                    reply => reply,
+                };
+                match reply {
+                    ActionReply::Done { result: Value::String(done), .. } => Ok(done),
+                    reply => settled(reply),
+                }
+            }
+            _ if session.registered().is_some_and(|r| r.no_game) => Ok(studios(&session.call(&ListStudios)?)),
             _ => Ok(places(cwd, &session.call(&ListPlaces)?, true)),
         },
         "lane" => Ok(lane(cwd, session.call(&parse::<LaneCall>(args)?)?)),
@@ -864,7 +896,14 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             reply => settled(reply),
         },
         "wait" => settled(session.call(&parse::<WaitApproval>(args)?)?),
-        "setup" => Ok(setup(&session.call(&parse::<Setup>(args)?)?)),
+        "setup" => {
+            let mut text = setup(&session.call(&parse::<Setup>(args)?)?);
+            // Outside every game, which Studios the tools can reach.
+            if session.registered().is_some_and(|r| r.no_game) {
+                let _ = write!(text, "\n{}", studios(&session.call(&ListStudios)?));
+            }
+            Ok(text)
+        }
         "skill" => match args.contains_key("name") {
             true => {
                 let call = parse::<GetSkill>(args)?;
@@ -985,12 +1024,26 @@ fn setup(info: &SetupInfo) -> String {
     text
 }
 
+/// The Studios a session outside every game can work in, as `places` lists them.
+fn studios(studios: &[hangar_control::StudioChoice]) -> String {
+    let head = "Your folder is in no game in Hangar, so it has no places.";
+    let lines = studio_lines(studios);
+    match studios {
+        [] => format!("{head} No Studio is connected to Hangar; the user opens one, or places open does."),
+        [_] => format!("{head} The Studio tools work in the one Studio connected to Hangar:\n{lines}"),
+        _ => format!(
+            "{head} Studios connected to Hangar; lane open picks one by studio (its number) or place (its name or \
+             place ID), and you stay in it until it closes:\n{lines}"
+        ),
+    }
+}
+
 /// The game's places as an agent reads them, a line each: folder (from `cwd` where it can be), how
 /// it syncs and its place IDs, then where to start. `now` adds what changes: whether the user's
 /// Studio syncs it, and lanes open.
 pub fn places(cwd: &Path, places: &[PlaceInfo], now: bool) -> String {
     let Some(first) = places.first() else {
-        return "No places yet; the user adds them on the game's page in Hangar.".into();
+        return "No places yet; places add adds one.".into();
     };
     let mut text = String::from("Places (folder, sync, place IDs):");
     for place in places {

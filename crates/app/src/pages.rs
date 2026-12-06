@@ -1658,12 +1658,26 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                     })),
                 ))
                 .child(h2("Approvals"))
-                .child(card([setting(
-                    "When nobody answers",
-                    Some("An agent still waiting is denied after this long. One no agent waits on stays open."),
-                    choice(view, "unanswered", s.unanswered, |s, v| s.unanswered = v, cx),
-                )
-                .into_any_element()]))
+                .child(card([
+                    setting(
+                        "When nobody answers",
+                        Some("An agent still waiting is denied after this long. One no agent waits on stays open."),
+                        choice(view, "unanswered", s.unanswered, |s, v| s.unanswered = v, cx),
+                    )
+                    .into_any_element(),
+                    setting(
+                        "Approve place changes",
+                        Some("An agent adding a place or linking its IDs waits in the Inbox. Off: it applies at once."),
+                        toggle(
+                            view,
+                            "approve-places",
+                            !s.place_changes_direct,
+                            |s, on| s.place_changes_direct = !on,
+                            cx,
+                        ),
+                    )
+                    .into_any_element(),
+                ]))
                 .child(h2("Skills"))
                 .child(card([setting(
                     "GitHub",

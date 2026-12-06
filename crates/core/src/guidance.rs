@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 pub enum Block {
     /// What Hangar does and its tools, for agents connected to the app.
     Hangar,
+    /// Working in a connected Studio, for agents of the app whose folder is in no game.
+    NoGame,
     /// How the Studio tools work, for every agent.
     Studio,
     /// Two-way Hangar Sync, for games with a place it syncs.
@@ -24,11 +26,13 @@ pub enum Block {
 }
 
 impl Block {
-    pub const ALL: [Block; 5] = [Block::Hangar, Block::Studio, Block::Sync, Block::Rojo, Block::TestFirst];
+    pub const ALL: [Block; 6] =
+        [Block::Hangar, Block::NoGame, Block::Studio, Block::Sync, Block::Rojo, Block::TestFirst];
 
     pub fn label(self) -> &'static str {
         match self {
             Block::Hangar => "Hangar and its tools",
+            Block::NoGame => "Outside a game",
             Block::Studio => "Studio tools",
             Block::Sync => "Hangar Sync",
             Block::Rojo => "Rojo places",
@@ -39,7 +43,8 @@ impl Block {
     /// Which agents read it.
     pub fn when(self) -> &'static str {
         match self {
-            Block::Hangar => "Every agent connected to Hangar.",
+            Block::Hangar => "Every agent connected to Hangar in a game's folder.",
+            Block::NoGame => "Agents connected to Hangar in a folder of no game.",
             Block::Studio => "Every agent, wherever it connects.",
             Block::Sync => "Agents on a game with a place Hangar syncs.",
             Block::Rojo => "Agents on a game with a Rojo place.",
@@ -51,6 +56,7 @@ impl Block {
     pub fn default_text(self) -> &'static str {
         match self {
             Block::Hangar => HANGAR,
+            Block::NoGame => NO_GAME,
             Block::Studio => STUDIO,
             Block::Sync => SYNC,
             Block::Rojo => ROJO,
@@ -107,13 +113,23 @@ A lane's Studio opens a place built from the files alone: it holds only what the
 kept only in the published place are missing, and DataStores and other services that need a published place fail in \
 its playtests.
 - places open opens a place in a Studio the user sees, when they ask to see it, or a temporary baseplate or a place \
-file to try something in. setup says what is installed when Studio cannot reach Hangar, and installs its plugin.
+file to try something in. places add adds a place to the game, and places link gives a place or the game an ID it \
+lacks; the user may have to approve either. setup says what is installed when Studio cannot reach Hangar, and \
+installs its plugin.
 - cloud runs Open Cloud actions on the game's experiences, listed below with their rules. Without env it uses test, \
 or the game's only experience; changing a live-only game needs env live. While it says waiting or running, call \
 wait with its approval; asking again would run it twice. publish replaces the whole place with what the files hold, \
 as in a lane's Studio, so it takes replace true only when the files hold everything. Hangar holds the keys; never ask \
 for one.
 - skill reads a skill by name; read the ones that fit your work. Only the user updates skills, in Hangar.";
+
+const NO_GAME: &str = "Your folder is in no game in Hangar, so there are no files, places, sync, tasks or Open \
+Cloud here: you work in Studio itself with the Studio tools, in a Studio connected to Hangar. With one connected, the \
+tools use it; with several, they list them and you pick one with lane open (studio takes its number, place its name \
+or place ID). places lists them too. You stay in the Studio you work in until it closes. What you change lives in its \
+place, so the user saves it in Studio. places open opens a published place, a temporary baseplate or a place file in \
+your folder. Tools that need a game say so: a folder with a Rojo project file, or one the user sets as a game's \
+folder in Hangar, brings files, sync, lanes, tasks and Open Cloud.";
 
 const STUDIO: &str = "Studio tools work on the connected Studio's place. Instances are named by their path from the \
 DataModel, Workspace/Map/Door, as tree and search show them (Studio's dotted Workspace.Map.Door works too; a / or \\ \

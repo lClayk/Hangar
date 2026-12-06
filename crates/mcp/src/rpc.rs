@@ -116,7 +116,8 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
 }
 
 /// The guide for the session's host, then what it gave at registration: the game and the skills
-/// index; or only why no host could be reached, since no tool works yet.
+/// index, or for a folder in no game how the Studio tools work there; or only why no host could be
+/// reached, since no tool works yet.
 fn instructions(session: &Session) -> String {
     let Some(registered) = session.registered() else {
         let error = session.error().unwrap_or_default();
@@ -124,6 +125,7 @@ fn instructions(session: &Session) -> String {
     };
     let say = |block: Block| registered.guidance.get(&block).map_or(block.default_text(), String::as_str);
     let mut text = match registered.host {
+        HostKind::App if registered.no_game => format!("{}\n\n{}", say(Block::NoGame), say(Block::Studio)),
         HostKind::App => format!("{}\n\n{}{}", say(Block::Hangar), say(Block::Studio), synced(&registered.places, say)),
         HostKind::Sync => format!(
             "hangar-sync serves {} to Studio. Studios connect from the Hangar button in Studio's Plugins tab, with port \
@@ -141,7 +143,7 @@ fn instructions(session: &Session) -> String {
             say(Block::Studio)
         ),
     };
-    if registered.host != HostKind::App {
+    if registered.host != HostKind::App || registered.no_game {
         return text;
     }
     let places = tools::places(session.cwd(), &registered.places, false);
@@ -405,6 +407,22 @@ mod tests {
         let mut ops = fake.ops();
         ops.sort();
         assert_eq!(ops, ["approval", "end", "lane", "open_place", "register", "request", "skill", "task"]);
+    }
+
+    #[test]
+    fn a_session_outside_every_game_learns_how_and_lists_the_connected_studios() {
+        let fake = Arc::new(Fake { no_game: true, ..Fake::default() });
+        let replies = exchange(fake, Path::new("C:/Notes"), &[initialize(), call(2, "places", json!({}))]);
+        let instructions = replies["1"]["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.starts_with("Your folder is in no game in Hangar"), "{instructions}");
+        assert!(!instructions.contains("Game:"), "{instructions}");
+        assert_eq!(
+            text(&replies["2"]),
+            "Your folder is in no game in Hangar, so it has no places. Studios connected to Hangar; lane open picks \
+             one by studio (its number) or place (its name or place ID), and you stay in it until it closes:\n\
+             - 3: Lobby, place 123456, the user's Studio\n\
+             - 7: Arena, place 234567, Arena lane 1's Studio"
+        );
     }
 
     #[test]

@@ -19,6 +19,8 @@ pub struct Fake {
     pub request: ActionReply,
     /// What `approval` answers; None is still pending.
     pub decided: Mutex<Option<ActionReply>>,
+    /// `register` says the session's folder is in no game; `studios` then lists two Studios.
+    pub no_game: bool,
 }
 
 impl Default for Fake {
@@ -29,6 +31,7 @@ impl Default for Fake {
             script_file: "C:/MyGame/src/Main.server.luau".into(),
             request: ActionReply::Done { env: Env::Test, result: json!({"value": 1}) },
             decided: Mutex::default(),
+            no_game: false,
         }
     }
 }
@@ -66,6 +69,18 @@ impl Handler for Fake {
             Side { env: Env::Test, rules: rules(Rule::Allow), key: true, missing: vec![Action::Assets] },
             Side { env: Env::Live, rules: rules(Rule::Ask), key: false, missing: Action::ALL.to_vec() },
         ];
+        if self.no_game {
+            return Ok(Registered {
+                session: SessionId(1),
+                workspace: String::new(),
+                skills: Vec::new(),
+                host: self.host,
+                sides: Vec::new(),
+                places: Vec::new(),
+                guidance: Default::default(),
+                no_game: true,
+            });
+        }
         Ok(Registered {
             session: SessionId(1),
             workspace: "MyGame".into(),
@@ -74,6 +89,7 @@ impl Handler for Fake {
             sides,
             places: vec![lobby()],
             guidance: Default::default(),
+            no_game: false,
         })
     }
 
@@ -201,5 +217,13 @@ impl Handler for Fake {
     fn end(&self, session: SessionId, call: EndSession) -> Result<(), ControlError> {
         self.record("end", Some(session), &call);
         Ok(())
+    }
+
+    fn studios(&self, session: SessionId, call: ListStudios) -> Result<Vec<StudioChoice>, ControlError> {
+        self.record("studios", Some(session), call);
+        let lobby = StudioChoice { studio: 3, place_id: 123456, name: "Lobby".into(), lane: None };
+        let lane = Some("Arena lane 1".into());
+        let arena = StudioChoice { studio: 7, place_id: 234567, name: "Arena".into(), lane };
+        Ok(vec![lobby, arena])
     }
 }

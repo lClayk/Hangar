@@ -470,6 +470,8 @@ struct Bridge {
     context: Context,
     status: Reported,
     seen: Instant,
+    /// When it first reported for its current target.
+    since: Instant,
     /// Its Studio process, as the host found it.
     pid: Option<u32>,
     target: Option<TargetId>,
@@ -560,7 +562,9 @@ struct State {
 }
 
 impl State {
-    /// The live bridges of a target in `context`, the most recent first.
+    /// The live bridges of a target in `context`. Edit Studios come in the order they arrived, so
+    /// tools keep to one while several share the target (each poll renews `seen`), and one that
+    /// stopped polling (closed, not yet forgotten) comes last; playtest bridges the most recent first.
     fn bridges_of(&self, id: &TargetId, context: Context, link: &Link) -> Vec<(u64, &Bridge)> {
         let mut found: Vec<(u64, &Bridge)> = self
             .bridges
@@ -568,7 +572,11 @@ impl State {
             .filter(|(bridge, b)| live(**bridge, b, link) && b.context == context && b.target.as_ref() == Some(id))
             .map(|(bridge, b)| (*bridge, b))
             .collect();
-        found.sort_by_key(|(_, b)| std::cmp::Reverse(b.seen));
+        let quiet = |bridge: u64, b: &Bridge| !link.busy(bridge) && b.seen.elapsed() > BRIDGE_HOLD * 2;
+        match context {
+            Context::Edit => found.sort_by_key(|(bridge, b)| (quiet(*bridge, b), b.since)),
+            _ => found.sort_by_key(|(_, b)| std::cmp::Reverse(b.seen)),
+        }
         found
     }
 
@@ -2289,6 +2297,7 @@ impl Server {
                 context: poll.context,
                 status: poll.status,
                 seen: now,
+                since: before.filter(|b| b.target == target).map_or(now, |b| b.since),
                 pid: route.pid.or(before.and_then(|b| b.pid)),
                 target: target.clone(),
                 sync,

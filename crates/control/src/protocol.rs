@@ -98,6 +98,10 @@ pub struct Registered {
     /// The guidance blocks the user rewrote; the rest read Hangar's text (`Block::default_text`).
     #[serde(default)]
     pub guidance: BTreeMap<Block, String>,
+    /// The session's folder is in no game: no files, places or Open Cloud, only the Studio tools on
+    /// the Studios connected to the app (`ListStudios`). `workspace` is empty then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_game: bool,
 }
 
 /// One of the game's experiences, as an agent learns of it at registration.
@@ -886,6 +890,111 @@ pub struct Lane {
     pub errors: Vec<String>,
 }
 
+/// The Studios connected to the app that a session outside every game can work in, by
+/// `lane open` with their number or place (see `pick_studio`).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ListStudios;
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct StudioChoice {
+    /// Its number, as `lane open studio` and sync status take it.
+    pub studio: u64,
+    /// Its PlaceId; 0 for a place file or a new baseplate.
+    pub place_id: u64,
+    /// The place's name in Studio.
+    pub name: String,
+    /// The lane it is, as "Lobby lane 2"; None for one of the user's own Studios.
+    #[serde(default)]
+    pub lane: Option<String>,
+}
+
+/// The connected Studios as an agent reads them, a line each: "- 3: Lobby, place 123456, the
+/// user's Studio".
+pub fn studio_lines(studios: &[StudioChoice]) -> String {
+    let line = |s: &StudioChoice| {
+        let place = match s.place_id {
+            0 => "a place file".to_string(),
+            id => format!("place {id}"),
+        };
+        let whose = match &s.lane {
+            Some(lane) => format!("{lane}'s Studio"),
+            None => "the user's Studio".to_string(),
+        };
+        format!("- {}: {}, {place}, {whose}", s.studio, s.name)
+    };
+    studios.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// How a session outside every game picks a Studio, for `pick_studio`'s errors.
+const PICK_STUDIO: &str =
+    "Pick one with lane open: studio takes its number, place its name or place ID. You stay in it until it closes.";
+
+/// `pick_studio`'s error when no Studio is connected.
+const NO_STUDIO: &str = "No Studio is connected to Hangar for you to work in. Ask the user to open one, or open a \
+                         published place, a baseplate or a place file with places open.";
+
+/// The Studio a session outside every game works in: the one whose place name or ID is `place`,
+/// else the only one connected. Never a guess between several, which the error lists.
+pub fn pick_studio(studios: &[StudioChoice], place: Option<&str>) -> Result<u64, String> {
+    let lines = studio_lines(studios);
+    let Some(place) = place.map(str::trim) else {
+        return match studios {
+            [] => Err(NO_STUDIO.to_string()),
+            [only] => Ok(only.studio),
+            several => Err(format!("{} Studios are connected to Hangar. {PICK_STUDIO}\n{lines}", several.len())),
+        };
+    };
+    let named = |s: &&StudioChoice| s.name.eq_ignore_ascii_case(place) || s.place_id.to_string() == place;
+    let found: Vec<&StudioChoice> = studios.iter().filter(named).collect();
+    match found.as_slice() {
+        [only] => Ok(only.studio),
+        [] => Err(format!("No connected Studio has the place {place}. {PICK_STUDIO}\n{lines}")),
+        several => Err(format!(
+            "{} connected Studios have the place {place}; pick one by its number with lane open studio.\n{lines}",
+            several.len()
+        )),
+    }
+}
+
+/// Adds a place to the session's game (`Add`), or links IDs to one it has (`Link`). Replies as a
+/// cloud call does: `Pending` while it waits in the user's Inbox (Settings > Agents > Approve
+/// place changes), `Running` once allowed, and `Done` with what changed in a sentence. It touches
+/// only place entries and their IDs, never a place's sync or Protected switch.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PlaceChange {
+    Add {
+        /// Unique within the game.
+        name: String,
+        /// Its project folder, inside the agent's working directory; the game folder when absent.
+        #[serde(default)]
+        folder: Option<PathBuf>,
+        #[serde(flatten)]
+        link: PlaceLink,
+    },
+    Link {
+        /// One of the game's places.
+        place: String,
+        #[serde(flatten)]
+        link: PlaceLink,
+    },
+}
+
+/// The IDs a place change sets: the place's ID in the `env` experience, and the game's
+/// experiences (universe IDs), each only where the game has none yet.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct PlaceLink {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place_id: Option<u64>,
+    /// The experience `place_id` belongs to; needed with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<Env>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_universe: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_universe: Option<u64>,
+}
+
 /// Hangar sync for the session. `status`: its lane and the game's syncing places, and the Studios
 /// `import` can read. `build`: a place file of `place` (default: the lane's place) from the
 /// session's working copy, written to `path` inside it. `resolve`: settle the lane's divergences
@@ -1265,6 +1374,9 @@ calls! {
     Setup => setup -> SetupInfo, 30;
     /// Anything still waiting is denied. Ending an ended session is fine.
     EndSession => end -> (), 15;
+    ListStudios => studios -> Vec<StudioChoice>, 15;
+    /// Waits like a cloud call: `wait` takes a pending one.
+    PlaceChange => place_change -> ActionReply, CLOUD_TIMEOUT;
 }
 
 /// The error for a call this host does not offer.
@@ -1411,5 +1523,24 @@ mod tests {
         assert_eq!(import(Some("5")).pick(&studios), Ok(5));
         assert!(import(Some("Shop")).pick(&studios).unwrap_err().contains("bridge id"));
         assert!(import(Some("Arena")).pick(&studios).unwrap_err().contains("Lobby (bridge 3)"));
+    }
+
+    #[test]
+    fn a_session_outside_every_game_takes_the_only_studio_or_picks_by_number_or_place() {
+        let studio = |studio, place_id, name: &str| StudioChoice { studio, place_id, name: name.into(), lane: None };
+        let arena = StudioChoice { lane: Some("Arena lane 1".into()), ..studio(7, 0, "Arena") };
+        let studios = [studio(3, 123456, "Lobby"), arena];
+        assert_eq!(pick_studio(&studios[..1], None), Ok(3));
+        assert_eq!(
+            pick_studio(&studios, None).unwrap_err(),
+            "2 Studios are connected to Hangar. Pick one with lane open: studio takes its number, place its name or \
+             place ID. You stay in it until it closes.\n\
+             - 3: Lobby, place 123456, the user's Studio\n\
+             - 7: Arena, a place file, Arena lane 1's Studio"
+        );
+        assert_eq!(pick_studio(&studios, Some("arena")), Ok(7));
+        assert_eq!(pick_studio(&studios, Some("123456")), Ok(3));
+        assert!(pick_studio(&studios, Some("Shop")).unwrap_err().starts_with("No connected Studio has the place Shop"));
+        assert!(pick_studio(&[], None).unwrap_err().starts_with("No Studio is connected"));
     }
 }

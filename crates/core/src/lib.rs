@@ -223,9 +223,10 @@ impl Workspace {
         let place = self.places.iter().find(|p| p.name == name);
         let place = place.ok_or_else(|| format!("No place named {name}. See places."))?;
         let env_name = env.label().to_lowercase();
-        let id = place.ids.get(env).ok_or_else(|| {
-            format!("{name} has no {env_name} place ID in Hangar. Ask the user to set it under Places.")
-        })?;
+        let id = place
+            .ids
+            .get(env)
+            .ok_or_else(|| format!("{name} has no {env_name} place ID in Hangar. places link sets it."))?;
         Ok((place, id))
     }
 
@@ -288,6 +289,32 @@ impl Workspace {
             (agent.settled, agent.started) = (false, true);
         }
         let approval = Approval { action, env, target, detail, key: key.unwrap_or_default(), state };
+        agent.events.push(Event { at: now, kind: EventKind::Approval(approval) });
+        outcome
+    }
+
+    /// Agent `agent` asks to change the game's places (`Action::Places`) as `target` and `detail`
+    /// say, touching IDs of the `env` experience. It waits for `Agent::decide` while `approve` (the
+    /// user's Approve place changes) and no "Allow for session" covers it; else it passes. No key
+    /// is needed.
+    pub fn request_places(
+        &mut self,
+        agent: usize,
+        env: Env,
+        target: String,
+        detail: Option<String>,
+        approve: bool,
+        now: SystemTime,
+    ) -> Outcome {
+        let agent = &mut self.agents[agent];
+        let (state, outcome) = match approve && !agent.session_allows.contains(&(Action::Places, env)) {
+            false => (ApprovalState::ByRule(Rule::Allow), Outcome::Allowed),
+            true => {
+                (agent.settled, agent.started) = (false, true);
+                (ApprovalState::Pending, Outcome::Asked(agent.events.len()))
+            }
+        };
+        let approval = Approval { action: Action::Places, env, target, detail, key: String::new(), state };
         agent.events.push(Event { at: now, kind: EventKind::Approval(approval) });
         outcome
     }
@@ -410,17 +437,23 @@ impl Default for Rules {
 }
 
 impl Rules {
+    /// The rule for `action` on `env`; Ask for an action no rule covers (`Action::Places`).
     pub fn get(&self, env: Env, action: Action) -> Rule {
-        match env {
-            Env::Live => self.live[action as usize],
-            Env::Test => self.test[action as usize],
-        }
+        let rules = match env {
+            Env::Live => &self.live,
+            Env::Test => &self.test,
+        };
+        rules.get(action as usize).copied().unwrap_or(Rule::Ask)
     }
 
+    /// Sets the rule for `action` on `env`; an action no rule covers keeps none.
     pub fn set(&mut self, env: Env, action: Action, rule: Rule) {
-        match env {
-            Env::Live => self.live[action as usize] = rule,
-            Env::Test => self.test[action as usize] = rule,
+        let rules = match env {
+            Env::Live => &mut self.live,
+            Env::Test => &mut self.test,
+        };
+        if let Some(slot) = rules.get_mut(action as usize) {
+            *slot = rule;
         }
     }
 
@@ -806,6 +839,11 @@ pub enum Action {
     Settings,
     #[serde(rename = "publish_message")]
     Message,
+    /// Adding places to a game and linking their IDs and experiences (`places add` and `link`). No
+    /// Open Cloud call and no rule: the user's Approve place changes setting asks, so it is in no
+    /// rule table (`Action::ALL`).
+    #[serde(rename = "edit_places")]
+    Places,
 }
 
 impl Action {
@@ -833,6 +871,7 @@ impl Action {
             Action::Products => &["create_product", "edit_product", "create_pass", "edit_pass"],
             Action::Settings => &["edit_settings"],
             Action::Message => &["publish_message"],
+            Action::Places => &[],
         }
     }
 
@@ -859,6 +898,7 @@ impl Action {
             Action::Products => &[("developer-product", "write"), ("game-pass", "write")],
             Action::Settings => &[("universe", "write"), ("universe.place", "write")],
             Action::Message => &[("universe-messaging-service", "publish")],
+            Action::Places => &[],
         }
     }
 
@@ -884,6 +924,7 @@ impl Action {
             Action::Products => "Edit products and passes",
             Action::Settings => "Edit experience settings",
             Action::Message => "Message live servers",
+            Action::Places => "Edit places",
         }
     }
 }

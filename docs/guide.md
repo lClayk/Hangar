@@ -22,7 +22,7 @@ Start with Windows (Open at login on macOS) is only on if you leave it on in set
 
 ## Agents
 
-**Connect.** Settings > Agents adds Hangar to Claude Code or Codex, or copies the server as JSON for any other MCP client. Sessions already open load it once restarted. Claude Code gets it at user scope, so every Claude Code session, in any folder, carries Hangar's tools. Codex servers are always global. An agent belongs to the game whose folder it works in, or whose repo it is a worktree of, so set each game's folder on its Game page. An agent that starts in a Rojo project no game has yet adds it as a new game (its git repo, or else the folder), with the place folders New game would offer. When Hangar isn't running, an agent's Hangar MCP starts it in the tray, unless you quit it from the tray: then agents ask you to open it.
+**Connect.** Settings > Agents adds Hangar to Claude Code or Codex, or copies the server as JSON for any other MCP client. Sessions already open load it once restarted. Claude Code gets it at user scope, so every Claude Code session, in any folder, carries Hangar's tools. Codex servers are always global. An agent belongs to the game whose folder it works in, or whose repo it is a worktree of, so set each game's folder on its Game page. An agent that starts in a Rojo project no game has yet adds it as a new game (its git repo, or else the folder), with the place folders New game would offer. An agent in any other folder still gets the Studio tools, in a Studio connected to Hangar (see Lanes), but no files, sync, tasks or Open Cloud; once you set a game's folder there, its next call that needs the game moves it into that game. When Hangar isn't running, an agent's Hangar MCP starts it in the tray, unless you quit it from the tray: then agents ask you to open it.
 
 **Watch.** Each session appears when it connects, named after its tool and folder ("Claude Code in MyGame"). Its page shows:
 
@@ -35,7 +35,7 @@ To copy Output, select lines: drag or Shift+click for a range, Ctrl+click to add
 
 An agent shows up once it names its work with the `task` tool, or asks you to approve something; a session that only connects never lists. **End session** revokes its tools, closes its lane's Studio (your own Studio stays open) and tells the agent you ended it. A session goes on after its task finishes, so its Studio changes can still be reverted and the session ended from that task's page. **Settle**, beside End session or Remove on an agent's page or in its menu, takes any agent out of the sidebar and Overview. An agent that disconnects settles by itself. Settled agents sit folded under **Settled N** at the end of the sidebar's agents, unfolded while one of them is open. One comes back when you unsettle it, when it asks for an approval or names a new task, or when it reconnects after Hangar restarts. Their events stay in Activity.
 
-**Guidance.** Agents start knowing the game's places, experiences, keys and rules. Settings > Advanced holds the instructions they get on connect; edit any block, or Reset it. An agent outside every game's folder learns only that, and how to fix it, never your other games.
+**Guidance.** Agents start knowing the game's places, experiences, keys and rules. Settings > Advanced holds the instructions they get on connect; edit any block, or Reset it. An agent outside every game's folder learns how to work in a connected Studio, never your other games.
 
 **Beyond Studio.** Agents can also:
 
@@ -44,6 +44,7 @@ An agent shows up once it names its work with the `task` tool, or asks you to ap
 - read a sync's whole log, Rojo's or Argon's output included (`sync log`)
 - check whether the Studio plugin and Studio are installed, and install or update the plugin (`setup`)
 - read the skills built into your Studio's Assistant beside the game's (`skill`)
+- add a place to the game, or give a place a place ID or the game an experience it lacks (`places add`, `places link`). Each waits in your Inbox as an approval naming the game, place, IDs and live or test, unless you turn off Settings > Agents > Approve place changes; then it applies at once and shows in Activity. Agents never change an ID already set, a place's sync tool or its Protected switch.
 
 ## Places and sync
 
@@ -77,6 +78,7 @@ Defaults for new places are in Settings > Places. Click a place's sync status fo
 - **One agent:** an agent in the game folder uses your Studio of the place, like you would, whether or not its sync runs; file edits reach it only while it does. It opens the place in Studio when you have not, and when you have exactly one of the game's places open, its Studio tools go there without asking first. Agents there share it, and it stays open when they leave. A Protected place gives them a lane instead, and says so.
 - **Several agents:** an agent in its own working copy, like a git worktree, gets a **lane**: its own Studio, synced from its copy. It opens shown unless the agent hides it; Settings > Agents > New Studio windows can force shown or hidden. Agents in the same folder share a lane and are told so; an agent can ask for a lane of its own instead, even in the game folder.
 - **Any open Studio:** an agent can also work in a Studio you opened yourself, such as a baseplate or a place file, by its number in `sync status`. Nothing syncs into it.
+- **Outside a game:** an agent whose folder is in no game works in a Studio connected to Hangar: every Studio with the plugin connects while Hangar runs, synced or not. With one connected, its tools use it; with several, they list each by number, place name, place ID and whether it is yours or a lane, and the agent picks one with `lane open`. It stays there until that Studio closes. A Protected place's Studio stays off limits.
 
 Lanes show under their place on the Places page, with their changed files. While any Studio is open, the Studios button in the title bar counts them and how many are hidden. It lists every lane Studio to show, hide or close, then your own Studios with their place and whether it syncs, which it shows, hides or closes only when Hangar opened them. The tray lists the hidden lanes too. An agent that comes back after Hangar restarts gets its lane back while that lane's Studio is still open, and your Studio back; lane Studios no agent claims within two minutes close. Quitting Hangar closes the lane Studios it opened and shows any Studio it hid.
 

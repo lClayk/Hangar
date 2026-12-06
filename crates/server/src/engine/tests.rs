@@ -696,6 +696,11 @@ fn a_studio_only_target_takes_studios_without_syncing() {
     assert!(started.elapsed() < Duration::from_secs(1), "a first poll is answered at once");
     assert_eq!(answer["host"], "test");
     assert_eq!(server.edit_bridge(&studio), Ok(1), "its Studio can run Luau");
+    // A second Studio there leaves the tools in the first, however the two take turns polling.
+    for bridge in [2, 1, 2] {
+        server.report_bridge(bridge, writer(None, CHOOSE_BRIDGE), None);
+    }
+    assert_eq!(server.edit_bridge(&studio), Ok(1), "tools keep to the Studio there first");
     assert!(server.sync_answer(1).is_empty());
     assert_eq!(server.writeback_for(1), Some(false), "it never watches Studio");
     assert_eq!(server.sync_barrier(&studio, Duration::from_secs(5)), Ok(0), "the barrier passes at once");
