@@ -253,6 +253,9 @@ pub struct Settings {
     /// Hidden Studios make sound. Off by default: Hangar mutes them (Windows only).
     pub hidden_sound: bool,
     pub editor: Editor,
+    /// A synced script opened in Studio opens in `editor` instead, as Rojo's "Open Scripts
+    /// Externally" does. Off by default.
+    pub open_scripts: bool,
     pub unanswered: Unanswered,
     /// Agents' place changes (`places add` and `link`) apply at once, shown in Activity. Off by
     /// default: each waits for the user's approval in the Inbox (Approve place changes).

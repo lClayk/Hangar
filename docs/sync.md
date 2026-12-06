@@ -625,6 +625,17 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   need bridge 20 (`LOAD_OPS_BRIDGE`). `render` takes `instance`, a path as the tools take it, and
   frames a folder by its parts; a capture that repeats the last one after the camera moved is refused
   as stale. Polls carry up to 32 MB.
+- **Strict changes.** Every change refuses a path whose name several siblings share (`Door[2]` picks
+  one), and the strict `source` read an edit starts from does too; `write` takes `expect`, the source
+  the edit started from, and refuses when the script holds anything else. So every change tool but
+  `revert` needs bridge 20; an older bridge would change an arbitrary sibling. `save` refuses a model
+  over 22 MB, which base64 would push past the 30 MB upload.
+- **Open scripts.** In Edit mode, a synced script the user opens in Studio's editor posts
+  `POST /open/<bridgeId>` with `{ "id" }`. A host that opens it in the user's editor
+  (`Host::open_script`; the app, with Settings > Agents > Open synced scripts in your editor on)
+  answers 200 and the bridge closes Studio's editor for it; otherwise 404. Only a Luau file the
+  bridge's tree maps that id to opens (a folder's init file for a folder), never a path from the
+  request.
 - **Services.** A service the project file gains while Studio is open is added at the root as
   `{ parent, service: "<class>", id, owned, properties?, attributes? }` (the bridge's `GetService`),
   its children as additions of their own. A service property a plugin cannot set

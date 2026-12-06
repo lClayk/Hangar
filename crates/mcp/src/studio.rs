@@ -8,12 +8,12 @@
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hangar_control::{
-    HostKind, Level, LuauContext, LuauResult, OutputLine, Playtest, ReadOutput, RunLuau, StudioCall, StudioReply,
-    StudioTool, StudioWrite, SyncCall, SyncReply,
+    FilesSynced, HostKind, Level, LuauContext, LuauResult, OutputLine, Playtest, ReadOutput, Render, Rendered, RunLuau,
+    StudioCall, StudioReply, StudioTool, StudioWrite, SyncCall, SyncReply,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +23,9 @@ use crate::tools::Reply;
 
 /// Lines `script read` shows at most.
 const MAX_READ_LINES: usize = 400;
+/// A render's width when none is asked for, and the most asked for (as the bridge has them).
+const RENDER_WIDTH: u32 = 768;
+const MAX_RENDER_WIDTH: u32 = 1600;
 /// Output lines a read shows at most, the newest.
 pub const OUTPUT_LINES: u32 = 200;
 /// The first warnings and errors a playtest run shows when its newest lines leave them out.
@@ -1339,7 +1342,10 @@ impl ScriptCall {
 struct Script {
     head: String,
     source: String,
-    file: Option<std::path::PathBuf>,
+    file: Option<PathBuf>,
+    /// A Luau file it syncs from outside the session's folders (another game's, say), which
+    /// `script` never reads or writes: it reads Studio's source and refuses edits.
+    outside: Option<PathBuf>,
     /// Whether it comes from some file, a Luau one or not.
     synced: bool,
 }
@@ -1349,17 +1355,25 @@ impl Script {
     /// as for an edit.
     fn read(session: &Session, path: &str, strict: bool) -> Result<Script, String> {
         let reply = call(session, StudioTool::Source, json!({ "path": path, "strict": strict }), LuauContext::Edit)?;
-        Ok(Script::from(session.cwd(), &reply.result))
+        Ok(Script::from(session.cwd(), &folders(session), &reply.result))
     }
 
-    fn from(cwd: &Path, result: &Value) -> Script {
+    /// `result` from the bridge's source tool; `folders` are where its file may be read and written.
+    fn from(cwd: &Path, folders: &[PathBuf], result: &Value) -> Script {
         let file = result["file"].as_str().map(Path::new).filter(|file| {
             file.is_file() && file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("luau") || ext == "lua")
         });
+        let (file, outside) = match file {
+            Some(file) if folders.iter().any(|folder| hangar_sync::inside(folder, file).is_some()) => {
+                (Some(file.to_path_buf()), None)
+            }
+            file => (None, file.map(Path::to_path_buf)),
+        };
         Script {
             head: line(cwd, text(&result["path"]), result),
             source: text(&result["source"]).to_string(),
-            file: file.map(Path::to_path_buf),
+            file,
+            outside,
             synced: result["file"].is_string(),
         }
     }
@@ -1371,6 +1385,54 @@ impl Script {
             None => Ok(self.source.clone()),
         }
     }
+
+    /// Fails for a script whose file is outside the session's folders: an edit in Studio would only
+    /// reach that file through two-way sync.
+    fn editable(&self) -> Result<(), String> {
+        match &self.outside {
+            Some(file) => Err(format!(
+                "{} syncs from {}, outside your working folder, so script does not change it. Work on it from \
+                 that game's folder.",
+                self.head,
+                file.display()
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Where `script` may read and write files directly: the session's working directory and its
+/// game's place folders in its working copy.
+fn folders(session: &Session) -> Vec<PathBuf> {
+    let places = session.registered().map(|registered| registered.places).unwrap_or_default();
+    std::iter::once(session.cwd().to_path_buf()).chain(places.into_iter().map(|place| place.folder)).collect()
+}
+
+/// Writes each `(file, before, after)` only if every file still holds its `before`, so an edit made
+/// meanwhile (another session's, an editor's) is never overwritten. Hangar's own script edits take
+/// turns through one lock file, as each session runs a HangarMCP of its own, so two never pass the
+/// check before either writes.
+fn swap(cwd: &Path, edits: &[(&Path, &str, &str)]) -> Result<(), String> {
+    let lock = hangar_core::data_dir().and_then(|dir| {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("script.lock"));
+        file.ok()
+    });
+    if let Some(lock) = &lock {
+        lock.lock().map_err(|e| format!("Could not take the script edit lock: {e}"))?;
+    }
+    for (file, before, _) in edits {
+        let now = std::fs::read_to_string(file).map_err(|e| format!("Could not read {}: {e}", file.display()))?;
+        if now != *before {
+            return Err(format!(
+                "{} changed while this edit was made, so nothing was written. Read it again, then edit.",
+                shown(cwd, &file.to_string_lossy())
+            ));
+        }
+    }
+    for (file, _, after) in edits {
+        std::fs::write(file, after).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
+    }
+    Ok(())
 }
 
 /// The `script` tool. A read shows the text edits apply to (a synced script's file) and its version;
@@ -1394,16 +1456,18 @@ pub fn script(session: &Session, call: ScriptCall, version: Option<&str>) -> Res
             script.head
         ));
     }
+    script.editable()?;
     let after = edited(&before, &call)?;
     let Some(file) = &script.file else {
-        let reply =
-            self::call(session, StudioTool::Write, json!({ "path": call.path(), "source": after }), LuauContext::Edit)?;
+        // The bridge refuses it when the source is no longer what the edit started from.
+        let write = json!({ "path": call.path(), "source": after, "expect": before });
+        let reply = self::call(session, StudioTool::Write, write, LuauContext::Edit)?;
         let mut out = format!("Edited {} in Studio.", script.head);
         wrote(&mut out, reply.wrote.as_ref(), syncs(session) && !script.synced);
         return Ok(out);
     };
     // A script file is the truth: edit it there, and Hangar Sync brings Studio up to date.
-    std::fs::write(file, &after).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
+    swap(cwd, &[(file.as_path(), before.as_str(), after.as_str())])?;
     let name = shown(cwd, &file.to_string_lossy());
     Ok(match session.call(&SyncCall::Barrier) {
         Ok(SyncReply::Synced { synced }) => format!("Edited {name}; Studio has it (revision {synced})."),
@@ -1411,6 +1475,48 @@ pub fn script(session: &Session, call: ScriptCall, version: Option<&str>) -> Res
         Ok(_) => format!("Edited {name}."),
         Err(error) => format!("Edited {name}, but Studio has not applied it yet: {error}"),
     })
+}
+
+/// The `render` tool: the images and where they went, said in text too.
+pub fn render(session: &Session, call: Render) -> Result<Reply, String> {
+    // The width as the bridge reads it. With devices each image takes its device's shape instead.
+    let asked = call.width.unwrap_or(RENDER_WIDTH).clamp(16, MAX_RENDER_WIDTH);
+    let asked = call.devices.as_ref().is_none_or(Vec::is_empty).then_some(asked);
+    let rendered = session.call(&call).map_err(|error| hint(session, error))?;
+    let text = rendered_text(&rendered, asked);
+    Ok(Reply { text, images: rendered.images.into_iter().map(|image| image.path).collect() })
+}
+
+/// What a render saved, one line per image; when it is narrower than `asked` (a render without
+/// devices), why; and whether Studio had the latest file edits.
+fn rendered_text(rendered: &Rendered, asked: Option<u32>) -> String {
+    let mut lines: Vec<String> = rendered
+        .images
+        .iter()
+        .map(|image| {
+            let label = image.label.as_ref().map(|label| format!("{label}: ")).unwrap_or_default();
+            format!("{label}saved {} ({}x{}).", image.path.display(), image.width, image.height)
+        })
+        .collect();
+    // The bridge only shrinks a capture, rounding down, so a pixel short is not a cap.
+    if let (Some(asked), [image]) = (asked, rendered.images.as_slice())
+        && image.width + 1 < asked
+    {
+        lines.push(format!(
+            "Capped at {} wide, not the {asked} asked: a render is no wider than Studio's viewport, which a larger \
+             Studio window makes wider.",
+            image.width
+        ));
+    }
+    match &rendered.files {
+        Some(FilesSynced::Synced) => lines.push("Studio had your latest file edits.".into()),
+        Some(FilesSynced::Unverified(why)) => lines.push(why.clone()),
+        Some(FilesSynced::Failed(why)) => {
+            lines.push(format!("Studio may lack your latest file edits, so this can show older files: {why}"))
+        }
+        None => {}
+    }
+    lines.join("\n")
 }
 
 /// The most scripts one find_replace changes.
@@ -1437,7 +1543,11 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
     let mut scripts = Vec::new();
     let mut paths = Vec::new();
     for hit in found["results"].as_array().into_iter().flatten() {
-        scripts.push(Script::read(session, text(&hit["path"]), true)?);
+        let script = Script::read(session, text(&hit["path"]), true)?;
+        if !args.preview {
+            script.editable()?;
+        }
+        scripts.push(script);
         paths.push(text(&hit["path"]).to_string());
     }
     let befores = scripts.iter().map(Script::before).collect::<Result<Vec<_>, _>>()?;
@@ -1447,7 +1557,10 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
     let replaced = call(session, StudioTool::Gsub, gsub, LuauContext::Edit)?.result;
     let results = replaced["results"].as_array().cloned().unwrap_or_default();
     let mut lines = Vec::new();
-    let (mut files, mut count) = (0, 0);
+    let mut count = 0;
+    // Files first, all at once and only if none changed meanwhile; then Studio's scripts, each
+    // refused by the bridge when its source changed.
+    let (mut in_files, mut in_studio) = (Vec::new(), Vec::new());
     for (((script, path), before), result) in scripts.iter().zip(&paths).zip(&befores).zip(&results) {
         let hits = result["count"].as_u64().unwrap_or(0);
         if hits == 0 {
@@ -1459,17 +1572,19 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
         let after = if crlf { after.replace('\n', "\r\n") } else { after.to_string() };
         let name = script.file.as_ref().map_or_else(|| script.head.clone(), |f| shown(cwd, &f.to_string_lossy()));
         lines.push(format!("{name}: {hits}"));
-        if args.preview {
-            continue;
-        }
         match &script.file {
-            Some(file) => {
-                std::fs::write(file, &after).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
-                files += 1;
-            }
-            None => {
-                call(session, StudioTool::Write, json!({ "path": path, "source": after }), LuauContext::Edit)?;
-            }
+            Some(file) => in_files.push((file.as_path(), before.as_str(), after)),
+            None => in_studio.push((path, before, after)),
+        }
+    }
+    let files = if args.preview { 0 } else { in_files.len() };
+    if !args.preview {
+        let edits: Vec<(&Path, &str, &str)> =
+            in_files.iter().map(|(file, before, after)| (*file, *before, after.as_str())).collect();
+        swap(cwd, &edits)?;
+        for (path, before, after) in in_studio {
+            let write = json!({ "path": path, "source": after, "expect": before });
+            call(session, StudioTool::Write, write, LuauContext::Edit)?;
         }
     }
     let verb = if args.preview { "Would replace" } else { "Replaced" };
@@ -1624,6 +1739,21 @@ mod tests {
         let windows = source.replace('\n', "\r\n");
         let after = edited(&windows, &replace("local b = 2\nreturn a", "return 2", false)).unwrap();
         assert_eq!(after, "local a = 1\r\nreturn 2\r\n");
+    }
+
+    #[test]
+    fn a_render_says_when_the_viewport_capped_it_and_whether_studio_had_the_files() {
+        let image = |width| hangar_control::RenderedImage { path: "a.png".into(), width, height: 473, label: None };
+        let failed = Some(FilesSynced::Failed("Lobby's Studio has not applied revision 3".into()));
+        let rendered = Rendered { images: vec![image(841)], files: failed };
+        assert_eq!(
+            rendered_text(&rendered, Some(1280)),
+            "saved a.png (841x473).\nCapped at 841 wide, not the 1280 asked: a render is no wider than Studio's \
+             viewport, which a larger Studio window makes wider.\nStudio may lack your latest file edits, so this can \
+             show older files: Lobby's Studio has not applied revision 3"
+        );
+        let rendered = Rendered { images: vec![image(1279)], files: Some(FilesSynced::Synced) };
+        assert_eq!(rendered_text(&rendered, Some(1280)), "saved a.png (1279x473).\nStudio had your latest file edits.");
     }
 
     #[test]

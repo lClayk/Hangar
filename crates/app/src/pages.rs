@@ -1650,6 +1650,12 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                         )
                         .into_any_element(),
                         editor_row(view, cx).into_any_element(),
+                        setting(
+                            "Open synced scripts in your editor",
+                            Some("A script Hangar syncs from a file opens there when you open it in Studio."),
+                            toggle(view, "open-scripts", s.open_scripts, |s, on| s.open_scripts = on, cx),
+                        )
+                        .into_any_element(),
                     ]
                     .into_iter()
                     // Muting is Windows only.

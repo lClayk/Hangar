@@ -300,6 +300,7 @@ impl Hub {
             });
             engine.set_keep_cursor(settings.keep_cursor);
             engine.set_mute_hidden(!settings.hidden_sound);
+            engine.set_open_scripts(settings.open_scripts);
             let state = State {
                 account,
                 settings,
@@ -1209,6 +1210,7 @@ impl Hub {
         let minutes = idle_minutes(settings.idle_close);
         self.engine.set_keep_cursor(settings.keep_cursor);
         self.engine.set_mute_hidden(!settings.hidden_sound);
+        self.engine.set_open_scripts(settings.open_scripts);
         let (lanes, places) = {
             let mut state = self.lock();
             crate::telemetry::set(&settings);
@@ -1631,6 +1633,10 @@ impl Hub {
                 }
             }
             EngineEvent::Notice(message) => self.notice(message),
+            EngineEvent::OpenScript(file) => {
+                let editor = self.lock().settings.editor;
+                crate::editor::open(editor, &file, 1);
+            }
             EngineEvent::Studio { .. } => {}
             // Studio edits two-way sync wrote show in the lane's agents' activity; a place's stay in
             // its sync log.

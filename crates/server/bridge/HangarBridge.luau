@@ -90,6 +90,7 @@ local HttpService = game:GetService("HttpService")
 local LogService = game:GetService("LogService")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local ScriptEditorService = game:GetService("ScriptEditorService")
 local Selection = game:GetService("Selection")
 local SerializationService = game:GetService("SerializationService")
 local ServerStorage = game:GetService("ServerStorage")
@@ -1246,6 +1247,19 @@ local function selectionChanged()
 	end
 end
 
+-- A synced script the user opened in Studio's editor opens in theirs instead, when Hangar's setting
+-- says so (as Rojo's Open Scripts Externally): Hangar opens the file its tree maps the id to and
+-- answers 200, and Studio's editor for it closes. With the setting off it answers 404.
+local function scriptOpened(document: ScriptDocument)
+	if document:IsCommandBar() then
+		return
+	end
+	local id = Sync.idOf(document:GetScript())
+	if id and post(`open/{bridgeId}`, { id = id }) then
+		pcall(document.CloseAsync, document)
+	end
+end
+
 -- Team Create: take or keep the sync lock. Returns the name of the user whose Studio holds it,
 -- when that is another Studio; nil when this one syncs (alone, or holding the lock).
 local function syncLock(): string?
@@ -2122,6 +2136,7 @@ local function startEdit()
 	table.insert(connections, forwardOutput("edit"))
 	table.insert(connections, Selection.SelectionChanged:Connect(markActive))
 	table.insert(connections, Selection.SelectionChanged:Connect(selectionChanged))
+	table.insert(connections, ScriptEditorService.TextDocumentDidOpen:Connect(scriptOpened))
 	table.insert(connections, history.OnRecordingFinished:Connect(markActive))
 	table.insert(connections, history.OnRecordingFinished:Connect(noteStep))
 	table.insert(connections, history.OnUndo:Connect(markActive))

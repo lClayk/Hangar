@@ -1479,13 +1479,17 @@ local function writeSource(instance: Instance, text: string)
 	end
 end
 
--- Replace a script's whole source.
+-- Replace a script's whole source. With `expect`, only while the source is still that text (what
+-- the edit started from), so a change made meanwhile is never overwritten.
 function handlers.write(args)
 	local instance = resolve(args.path)
 	local before = sourceOf(instance) -- fails for what is not a script
 	changeable(instance)
 	if type(args.source) ~= "string" then
 		error("write needs source", 0)
+	end
+	if args.expect ~= nil and args.expect ~= before then
+		error(`{pathOf(instance)} changed while this edit was made, so nothing was written. Read it again, then edit.`, 0)
 	end
 	writeSource(instance, args.source)
 	note({ kind = "source", instance = instance, before = before, after = sourceOf(instance) })
@@ -1529,6 +1533,10 @@ end
 local EncodingService = game:GetService("EncodingService")
 local SerializationService = game:GetService("SerializationService")
 
+-- The largest model save sends: base64 makes it a third larger, within the bridge's 30 MB upload.
+-- Load takes 32 MB, which arrives in a poll answer instead.
+local MAX_SAVE_BYTES = 22 * 1024 * 1024
+
 -- Save the instances at `paths` (each with all it holds) as one binary model, posted to /upload as
 -- base64 for the host to write to a file. Edit mode or a playtest's server, where the bridge posts.
 function handlers.save(args)
@@ -1545,6 +1553,10 @@ function handlers.save(args)
 		table.insert(instances, instance)
 	end
 	local data = SerializationService:SerializeInstancesAsync(instances)
+	if buffer.len(data) > MAX_SAVE_BYTES then
+		local size = math.ceil(buffer.len(data) / (1024 * 1024))
+		error(`These come to {size} MB as a model; save takes up to 22 MB (load takes 32). Save them in parts.`, 0)
+	end
 	local ok, problem = upload({ data = buffer.tostring(EncodingService:Base64Encode(data)), count = #instances })
 	if not ok then
 		error(`Hangar did not take the model: {problem}`, 0)
