@@ -16,8 +16,9 @@
 -- Two-way sync (Sync.watch): edits the user makes to synced instances go back to Hangar, which
 -- writes them to files. Watched are the instances in the map, and what is added under those whose
 -- children the files own; subtrees Studio owns (ignoreUnknownInstances) are never watched. Each
--- watched instance has a Changed, an AttributeChanged and (where files own its children) a
--- ChildAdded connection, plus one pair of connections per tag; nothing runs per frame. Edits are
+-- watched instance has a Changed and an AttributeChanged connection, each watched service one
+-- DescendantAdded for new children, plus one pair of connections per tag; nothing runs per frame,
+-- and a hydrate keeps the connections of instances that stay in the map. Edits are
 -- sent once they settle (BATCH seconds without one, MAX_WAIT at most), one batch at a time: Source
 -- and Name as text, properties, attributes and tags as a copy of the instance alone, references by
 -- the ids they point at, additions and moves as models, removals by id. Hangar answers the new ids
@@ -264,7 +265,7 @@ local firstEdit, lastEdit = 0, 0
 local historyConnections: { RBXScriptConnection } = {}
 -- Why this Studio's map can no longer be trusted, for the bridge's next poll (Sync.takeRematch).
 local rematchWhy: string? = nil
-local flush: () -> ()
+local flush: () -> boolean
 
 local function isOwned(instance: Instance): boolean
 	local id = idOf[instance]
@@ -534,10 +535,13 @@ local function encode(instances: { Instance }): string?
 	return if ok then result else nil
 end
 
+local function index(instance: any, name: string): any
+	return instance[name]
+end
+
+-- Read a property, false where Luau cannot (no closure per read: a hydrate reads many).
 local function read(instance: Instance, name: string): (boolean, any)
-	return pcall(function()
-		return (instance :: any)[name]
-	end)
+	return pcall(index, instance, name)
 end
 
 -- Copy `from`'s attributes and tags onto `to`, leaving out markers, which files never hold.
@@ -815,11 +819,12 @@ local function waiting(): boolean
 end
 
 -- Send what changed since the last batch, unless one is on its way: then this goes after it.
-flush = function()
+-- Answers false when Hangar did not answer the batch it sent (this Studio then matches again).
+flush = function(): boolean
 	scheduled = false
 	local sender = send
 	if not watching or not sender or sending then
-		return
+		return true
 	end
 	local changes = {}
 	local instancesOf: { [number]: { Instance } } = {}
@@ -929,7 +934,7 @@ flush = function()
 		end
 	end
 	if #changes == 0 then
-		return
+		return true
 	end
 	sending = true
 	local sent, reply = pcall(sender, changes)
@@ -937,13 +942,14 @@ flush = function()
 	if not sent or type(reply) ~= "table" then
 		-- Hangar may have written them and given ids this Studio never heard.
 		rematch("Hangar did not answer this Studio's last edits")
-		return
+		return false
 	end
 	adopt(reply, instancesOf, additions)
 	-- What waited on an id it now has, or on this batch, goes in the next one.
 	if waiting() then
 		schedule()
 	end
+	return true
 end
 
 local function onTag(instance: Instance)
@@ -1083,33 +1089,69 @@ local function canonical(value: any): string
 		return "k" .. table.concat(points, "/")
 	elseif kind == "Font" then
 		return `F{#value.Family}:` .. value.Family .. string.format("%d,%d", value.Weight.Value, value.Style.Value)
+	elseif kind == "Content" then
+		-- As its URI's text, "" for none; an object is not compared.
+		local ok, written = pcall(function(): string
+			if value.SourceType == Enum.ContentSourceType.Uri then
+				return `s{#value.Uri}:` .. value.Uri
+			end
+			return if value.SourceType == Enum.ContentSourceType.None then "s0:" else "?"
+		end)
+		return if ok then written else "?"
 	end
 	return "?"
 end
 
+-- Rojo's reference attributes (Rojo_Id, Rojo_Target_<Property>), which stand for references and
+-- are not compared (dom.rs `is_reference_attribute`).
+local function isReference(name: string): boolean
+	return name == "Rojo_Id" or string.sub(name, 1, 12) == "Rojo_Target_"
+end
+
+-- Hashes of the short texts a hydrate hashed: instances alike repeat them (most properties of a
+-- model file are at their defaults). Emptied when the hydrate is done.
+local hashedTexts: { [string]: number } = {}
+
+local function hashed(text: string): number
+	local known = hashedTexts[text]
+	if known then
+		return known
+	end
+	local hash = sourceHash(text)
+	if #text <= 40 then
+		hashedTexts[text] = hash
+	end
+	return hash
+end
+
 -- An instance's hash of each of `keys`, as Hangar hashes the files' (dom.rs `state`): for a
 -- property the sourceHash of "p<name>=<value>", for "@" the sum mod 2^32 of one per attribute
--- (markers aside) and per tag, by the key's index. None where Studio cannot read the property or
--- its type is one the state does not write, so comparisons skip that key.
+-- (markers and reference attributes aside) and per tag, by the key's index. None where Studio
+-- cannot read the property, or the instance's attributes and tags for "@", or the property's type
+-- is one the state does not write, so comparisons skip that key.
 local function hashesOf(instance: Instance, keys: { string }): { [number]: number }
 	local hashes: { [number]: number } = {}
 	for index, key in keys do
 		if key == "@" then
-			local sum = 0
-			for name, value in instance:GetAttributes() do
-				if not isMarker(name) then
-					sum += sourceHash(`a{name}=` .. canonical(value))
+			local okAttributes, attributes = pcall(instance.GetAttributes, instance)
+			local okTags, tags = pcall(CollectionService.GetTags, CollectionService, instance)
+			if okAttributes and okTags then
+				local sum = 0
+				for name, value in attributes do
+					if not isMarker(name) and not isReference(name) then
+						sum += hashed(`a{name}=` .. canonical(value))
+					end
 				end
+				for _, tag in tags do
+					sum += hashed("t" .. tag)
+				end
+				hashes[index] = sum % 4294967296
 			end
-			for _, tag in CollectionService:GetTags(instance) do
-				sum += sourceHash("t" .. tag)
-			end
-			hashes[index] = sum % 4294967296
 		else
 			local ok, value = read(instance, key)
 			local written = if ok then canonical(value) else "?"
 			if written ~= "?" then
-				hashes[index] = sourceHash(`p{key}=` .. written)
+				hashes[index] = hashed(`p{key}=` .. written)
 			end
 		end
 	end
@@ -1117,7 +1159,7 @@ local function hashesOf(instance: Instance, keys: { string }): { [number]: numbe
 end
 
 -- The keys both sides compare: Studio's `hashes` where the files' `state` has one too.
-local function comparable(hashes: { [number]: number }, state: { any }): { [number]: number }
+local function comparable(hashes: { [number]: number }, state: { [number]: number }): { [number]: number }
 	local mask: { [number]: number } = {}
 	for index, hash in hashes do
 		if type(state[index]) == "number" then
@@ -1129,7 +1171,7 @@ end
 
 -- The sum mod 2^32 of `hashes` over the keys `mask` compares, so Studio's state and the files'
 -- cover the same keys.
-local function sumOver(hashes: { any }, mask: { [number]: number }): number
+local function sumOver(hashes: { [number]: number }, mask: { [number]: number }): number
 	local sum = 0
 	for index in mask do
 		local value = hashes[index]
@@ -1142,15 +1184,27 @@ end
 
 -- Children alike (same class and name) in order, and the first that may not be claimed yet.
 type Cursor = { list: { Instance }, at: number }
--- Siblings alike by state: the keys compared (see comparable) and the cursor for each state.
-type States = { mask: { [number]: number }, states: { [number]: Cursor } }
+-- Siblings alike by state, for one key set: the keys every one of them reads, the cursor for each
+-- state over those keys, and each one's hashes.
+type States = {
+	mask: { [number]: number },
+	states: { [number]: Cursor },
+	hashes: { [Instance]: { [number]: number } },
+}
+-- A key set: the keys a node's state covers, and the hash each has at its class default.
+type KeySet = { keys: { string }, defaults: { [number]: number } }
+-- A node of one level, before it is matched: its kind, its state, and its exact match.
+type Planned = { kind: string?, state: { [number]: number }?, hit: Instance? }
 
 -- Match Hangar's tree to this Studio, children by name and class in order, and make it the map.
 -- `roots` are services as { id, name, className, children, ignoreUnknownInstances?, hash?, state?,
 -- keys? }; `keySets` (bridge 20) lists, for each node's `keys` (from 0), the properties its `state`
--- holds a hash of in order, "@" for attributes and tags (see hashesOf). Only keys Studio can read
--- are compared. Siblings alike are matched by state first, so reordered duplicates pair with the
--- instance that holds their files' state; the rest by order.
+-- holds a hash of in order, "@" for attributes and tags (see hashesOf), each as [key, hash] with
+-- the hash it has at its class default, or alone. A state holds a hash per key, a run of keys at
+-- their default as minus its length, and leaves out a run at the end (dom.rs `runs`). Only keys
+-- Studio can read are compared. Siblings alike are matched by state first, every exact match before
+-- any by order, so reordered duplicates pair with the instance that holds their files' state; the
+-- rest by order.
 -- Counts subtrees, not instances: missing are Hangar's nodes this Studio lacks, extra are
 -- Studio-only children of matched instances. Also lists where Studio and the files disagree:
 -- scripts whose Source hash differs and instances whose state differs (`differs`), missing nodes,
@@ -1161,21 +1215,56 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 	if type(roots) ~= "table" then
 		error("hydrate must be a list of services", 0)
 	end
-	local sets: { [number]: { string } } = {}
+	table.clear(hashedTexts)
+	local sets: { [number]: KeySet } = {}
 	if type(keySets) == "table" then
 		for index, set in ipairs(keySets) do
-			local names = {}
-			for _, name in if type(set) == "table" then set else {} do
+			local made: KeySet = { keys = {}, defaults = {} }
+			for _, entry in ipairs(if type(set) == "table" then set else {}) do
+				local name = if type(entry) == "table" then entry[1] else entry
 				if type(name) == "string" then
-					table.insert(names, name)
+					table.insert(made.keys, name)
+					if type(entry) == "table" and type(entry[2]) == "number" then
+						made.defaults[#made.keys] = entry[2]
+					end
 				end
 			end
-			sets[index - 1] = names
+			sets[index - 1] = made
 		end
 	end
 	-- What a node compares of its instance; nil when it compares nothing.
 	local function keysOf(node: any): { string }?
-		return if type(node.state) == "table" and type(node.keys) == "number" then sets[node.keys] else nil
+		local set = if type(node.state) == "table" and type(node.keys) == "number" then sets[node.keys] else nil
+		return if set then set.keys else nil
+	end
+	-- A node's state as a hash by key index, its runs of keys at their default filled in; nil when
+	-- it compares nothing.
+	local function stateOf(node: any): { [number]: number }?
+		local set = if type(node.state) == "table" and type(node.keys) == "number" then sets[node.keys] else nil
+		if not set then
+			return nil
+		end
+		local count = #set.keys
+		local state: { [number]: number } = {}
+		local at = 1
+		for _, value in ipairs(node.state) do
+			if type(value) ~= "number" or at > count then
+				break
+			elseif value < 0 then
+				local stop = math.min(at + math.floor(-value) - 1, count)
+				for index = at, stop do
+					state[index] = set.defaults[index]
+				end
+				at = stop + 1
+			else
+				state[at] = value
+				at += 1
+			end
+		end
+		for index = at, count do
+			state[index] = set.defaults[index]
+		end
+		return state
 	end
 	local found: { [string]: Instance } = {}
 	local ownedFound: { [string]: boolean } = {}
@@ -1215,54 +1304,88 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 				byKind[kind] = { list = { child }, at = 1 }
 			end
 		end
-		-- Among siblings alike, those holding each state, by kind; worked out once per kind, with
-		-- the keys of its first node that compares any, over those its first child can read.
+		-- Among siblings alike, those holding each state, by kind and key set; worked out once,
+		-- over the keys every one of them can read.
 		local byState: { [string]: States } = {}
-		local function take(kind: string, node: any): Instance?
-			local cursor = byKind[kind]
-			if not cursor then
-				return nil
+		local function statesOf(kind: string, cursor: Cursor, node: any, keys: { string }): States
+			local at = kind .. "\0" .. tostring(node.keys)
+			local known = byState[at]
+			if known then
+				return known
 			end
-			local keys = keysOf(node)
-			if keys and #cursor.list > 1 then
-				local states = byState[kind]
-				if not states then
-					local ok, first = pcall(hashesOf, cursor.list[1], keys)
-					local made: States = { mask = comparable(if ok then first else {}, node.state), states = {} }
-					for _, child in cursor.list do
-						local fine, hashes = pcall(hashesOf, child, keys)
-						if fine then
-							local state = sumOver(hashes, made.mask)
-							local same = made.states[state]
-							if same then
-								table.insert(same.list, child)
-							else
-								made.states[state] = { list = { child }, at = 1 }
-							end
+			local made: States = { mask = {}, states = {}, hashes = {} }
+			for index in keys do
+				made.mask[index] = 0
+			end
+			for _, child in cursor.list do
+				local ok, hashes = pcall(hashesOf, child, keys)
+				if ok then
+					made.hashes[child] = hashes
+					for index in made.mask do
+						if hashes[index] == nil then
+							made.mask[index] = nil
 						end
 					end
-					byState[kind] = made
-					states = made
-				end
-				local known = states :: States
-				local same = known.states[sumOver(node.state, known.mask)]
-				local hit = if same then nextFree(same) else nil
-				if hit then
-					return hit
 				end
 			end
-			return nextFree(cursor)
+			for _, child in cursor.list do
+				local hashes = made.hashes[child]
+				if hashes then
+					local state = sumOver(hashes, made.mask)
+					local same = made.states[state]
+					if same then
+						table.insert(same.list, child)
+					else
+						made.states[state] = { list = { child }, at = 1 }
+					end
+				end
+			end
+			byState[at] = made
+			return made
 		end
-		for _, node in ipairs(nodes) do
+		-- The sibling alike not claimed yet that holds exactly the files' state of `node`.
+		local function exact(kind: string, node: any, state: { [number]: number }?): Instance?
+			local cursor = byKind[kind]
+			local keys = keysOf(node)
+			if not cursor or not keys or not state or #cursor.list < 2 then
+				return nil
+			end
+			local known = statesOf(kind, cursor, node, keys)
+			for index in known.mask do
+				if state[index] == nil then
+					return nil
+				end
+			end
+			local same = known.states[sumOver(state, known.mask)]
+			return if same then nextFree(same) else nil
+		end
+		-- Exact matches first, so taking by order never claims an instance a later node holds the
+		-- state of.
+		local planned: { Planned } = table.create(#nodes)
+		for index, node in ipairs(nodes) do
 			if type(node) ~= "table" or type(node.id) ~= "string" then
 				error("each node needs an id", 0)
 			end
-			local hit: Instance? = nil
-			if type(node.name) == "string" and type(node.className) == "string" then
-				hit = take(node.className .. "\0" .. node.name, node)
-			end
+			local named = type(node.name) == "string" and type(node.className) == "string"
+			local kind = if named then node.className .. "\0" .. node.name else nil
+			local state = stateOf(node)
+			local hit = if kind then exact(kind, node, state) else nil
 			if hit then
 				claimed[hit] = true
+			end
+			planned[index] = { kind = kind, state = state, hit = hit }
+		end
+		for index, node in ipairs(nodes) do
+			local plan = planned[index]
+			local hit = plan.hit
+			local cursor = if plan.kind then byKind[plan.kind] else nil
+			if not hit and cursor then
+				hit = nextFree(cursor)
+				if hit then
+					claimed[hit] = true
+				end
+			end
+			if hit then
 				found[node.id] = hit
 				counts.matched += 1
 				if node.ignoreUnknownInstances == true then
@@ -1270,16 +1393,19 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 				end
 				local differs = false
 				if type(node.hash) == "number" and hit:IsA("LuaSourceContainer") then
-					local ok, source = pcall(function()
-						return (hit :: any).Source
-					end)
+					local ok, source = read(hit, "Source")
 					differs = ok and type(source) == "string" and sourceHash(source) ~= node.hash
 				end
-				local keys = keysOf(node)
-				if keys then
-					local ok, hashes = pcall(hashesOf, hit, keys)
-					local mask = if ok then comparable(hashes, node.state) else {}
-					if ok and sumOver(mask, mask) ~= sumOver(node.state, mask) then
+				local keys, state = keysOf(node), plan.state
+				if keys and state then
+					local known = if plan.kind then byState[plan.kind .. "\0" .. tostring(node.keys)] else nil
+					local hashes = if known then known.hashes[hit] else nil
+					if not hashes then
+						local ok, got = pcall(hashesOf, hit, keys)
+						hashes = if ok then got else nil
+					end
+					local mask = if hashes then comparable(hashes, state) else {}
+					if sumOver(mask, mask) ~= sumOver(state, mask) then
 						differs = true
 						statesFound[node.id] = true
 					end
@@ -1311,14 +1437,24 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 		end
 	end
 	match(roots, game:GetChildren(), nil)
-	local wasWatching, sender = watching, send
-	Sync.unwatch()
+	table.clear(hashedTexts)
+	-- The map changes, so edits waiting to be sent go. Instances that stay in it keep their
+	-- connections: a big place is not unwatched and watched again whole on every hydrate.
+	dirty, relocated, added, refused = {}, {}, {}, {}
 	ids, idOf, owned, extras, statesDiffer = {}, {}, ownedFound, foundExtras, statesFound
 	for id, instance in found do
 		setId(id, instance)
 	end
-	if wasWatching and sender then
-		Sync.watch(sender)
+	if watching then
+		for instance in connections do
+			if not idOf[instance] then
+				unwatchOne(instance)
+			end
+		end
+		for _, instance in ids do
+			watchOne(instance)
+			parentAt[instance] = instance.Parent
+		end
 	end
 	return counts, diverged
 end
@@ -1669,10 +1805,11 @@ function Sync.apply(patch: any): number
 end
 
 -- Resolve divergences in favor of the files (`args.keep` "files"): give instances the files'
--- version (`updated`, as a patch's), add what Studio lacks (`added`), and remove Studio-only
--- instances by key (`discard`), as one undo step. Or of Studio ("studio"): send instances that
--- differ (`send`, ids: Source, and properties, attributes and tags where those differ) and
--- Studio-only instances (`extra`, keys) to Hangar as edits, now.
+-- version (`updated`, as a patch's), add what Studio lacks (`added`), point references where the
+-- files say (`refs`, as a patch's), and remove Studio-only instances by key (`discard`), as one
+-- undo step. Or of Studio ("studio"): send instances that differ (`send`, ids: Source, and
+-- properties, attributes and tags where those differ) and Studio-only instances (`extra`, keys) to
+-- Hangar as edits, now; an error when Hangar does not answer them.
 function Sync.resolve(args: any): any
 	if type(args) ~= "table" then
 		error("resolve needs arguments", 0)
@@ -1686,6 +1823,7 @@ function Sync.resolve(args: any): any
 			for _, addition in ipairs(if type(args.added) == "table" then args.added else {}) do
 				add(addition)
 			end
+			setRefs(args.refs)
 			for _, key in ipairs(if type(args.discard) == "table" then args.discard else {}) do
 				local instance = if type(key) == "string" then extras[key] else nil
 				if instance then
@@ -1725,7 +1863,9 @@ function Sync.resolve(args: any): any
 		while sending do
 			task.wait()
 		end
-		flush()
+		if not flush() then
+			error("Hangar did not answer this Studio's edits, so Studio's side was not written", 0)
+		end
 		return { kept = "studio" }
 	end
 	error("keep must be files or studio", 0)

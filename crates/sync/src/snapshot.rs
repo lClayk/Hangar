@@ -10,7 +10,7 @@ use rbx_dom_weak::types::{Attributes, Enum, Variant};
 use rbx_dom_weak::{WeakDom, types::Ref};
 
 use crate::lua;
-use crate::project::{DEFAULT_PROJECTS, JsonModel, Meta, Project, ProjectNode, parse_json};
+use crate::project::{DEFAULT_PROJECTS, JsonModel, Meta, PlaceRules, Project, ProjectNode, parse_json};
 use crate::value;
 use crate::vfs::{Kind, Parsed, Vfs, normalize};
 
@@ -321,6 +321,8 @@ pub(crate) struct Builder<'a> {
     pub roots: Vec<PathBuf>,
     /// The root project's `emitLegacyScripts`, for naming script files Studio adds.
     pub legacy: bool,
+    /// The root project's place rules.
+    pub places: PlaceRules,
     loading: Vec<PathBuf>,
     /// The class a project node gives the `$path` directory being read, so an init.meta.json
     /// that sets its properties without "className" can be told what to add.
@@ -329,7 +331,15 @@ pub(crate) struct Builder<'a> {
 
 impl<'a> Builder<'a> {
     pub fn new(vfs: &'a mut Vfs) -> Self {
-        Builder { vfs, errors: Vec::new(), roots: Vec::new(), legacy: true, loading: Vec::new(), class_hint: None }
+        Builder {
+            vfs,
+            errors: Vec::new(),
+            roots: Vec::new(),
+            legacy: true,
+            places: PlaceRules::default(),
+            loading: Vec::new(),
+            class_hint: None,
+        }
     }
 
     fn error(&mut self, path: &Path, message: impl Into<String>) {
@@ -360,6 +370,7 @@ impl<'a> Builder<'a> {
         };
         if self.loading.is_empty() {
             self.legacy = ctx.legacy;
+            self.places = project.places.clone();
         }
         self.loading.push(file.to_path_buf());
         let node = self.project_node(&ctx, file, &dir, &project.name, &project.tree, None);

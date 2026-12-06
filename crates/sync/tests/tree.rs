@@ -500,6 +500,17 @@ fn rojo_references_travel_beside_the_models() {
     assert!(set.contains(&(at("Workspace/Value"), "Value".into(), Some(at("Workspace/B")))), "{set:?}");
     assert!(set.contains(&(at("Workspace/C"), "Value".into(), Some(at("Workspace/A")))), "{set:?}");
     assert_eq!(set.len(), 2, "{set:?}");
+
+    // Use files sets those of what it updates, and those into what it adds from outside.
+    let use_files = |updated: &[&str], added: &[&str]| {
+        let ids = |paths: &[&str]| paths.iter().map(|path| at(path)).collect::<Vec<_>>();
+        let set = tree.use_files_refs(&ids(updated), &ids(added));
+        set.iter().map(|r| (r.id.clone(), r.property.clone(), r.target.clone())).collect::<Vec<_>>()
+    };
+    let value = |from: &str, to: &str| (at(from), "Value".to_string(), Some(at(to)));
+    assert_eq!(use_files(&["Workspace/Value"], &[]), [value("Workspace/Value", "Workspace/B")]);
+    assert_eq!(use_files(&[], &["Workspace/A"]), [value("Workspace/C", "Workspace/A")]);
+    assert_eq!(use_files(&[], &["Workspace/C"]), [value("Workspace/C", "Workspace/A")]);
 }
 
 /// A Car model file: a Chassis (red with `red`) holding a Joint welded to it, the Car's

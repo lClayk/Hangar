@@ -393,7 +393,92 @@ fn declared_and_generated_instances_are_not_written() {
 }
 
 #[test]
-fn refs_outside_a_binary_model_and_instances_leaving_sync_are_reported_as_not_written() {
+fn refs_outside_a_binary_model_go_as_rojo_attributes_naming_a_rojo_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel", "ReplicatedStorage": {"$path": "src"}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    std::fs::create_dir_all(dir.path().join("src/Gate")).unwrap();
+    std::fs::write(dir.path().join("src/Gate/Lock.luau"), "return true\n").unwrap();
+    let door = json!({
+        "className": "Model",
+        "attributes": { "Rojo_Target_PrimaryPart": "door-frame" },
+        "children": [{ "name": "Frame", "className": "Part", "attributes": { "Rojo_Id": "door-frame" } }]
+    });
+    std::fs::write(dir.path().join("src/Door.model.json"), door.to_string()).unwrap();
+    let value = |name: &str| json!({ "name": name, "className": "ObjectValue" });
+    let keys = json!({ "className": "Folder", "children": [value("Key"), value("Spare")] });
+    std::fs::write(dir.path().join("src/Keys.model.json"), keys.to_string()).unwrap();
+    let mut tree = open(dir.path());
+    let at = |path: &str| id(&tree, &format!("ReplicatedStorage/{path}"));
+    let (gate, frame, door, key, spare) = (at("Gate"), at("Door/Frame"), at("Door"), at("Keys/Key"), at("Keys/Spare"));
+    let opened = InstanceBuilder::new("Folder")
+        .with_name("Gate")
+        .with_property("Attributes", attributes(&[("Open", true.into())]));
+
+    // The Gate gets a new Rojo_Id, in the meta file this batch also writes its own edit to, and
+    // both references name it.
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![
+            Change::Properties { id: gate.clone(), model: Some(model(opened)) },
+            Change::Refs { id: key.clone(), refs: vec![("Value".into(), RefTarget::Synced(gate.clone()))] },
+            Change::Refs { id: spare.clone(), refs: vec![("Value".into(), RefTarget::Synced(gate.clone()))] },
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let meta = json(dir.path(), "src/Gate/init.meta.json");
+    let rojo_id = meta["attributes"]["Rojo_Id"].as_str().unwrap().to_string();
+    assert_eq!(meta["attributes"], json!({ "Open": true, "Rojo_Id": rojo_id }));
+    let keys = json(dir.path(), "src/Keys.model.json");
+    let named = json!({ "Rojo_Target_Value": rojo_id });
+    assert_eq!((&keys["children"][0]["attributes"], &keys["children"][1]["attributes"]), (&named, &named));
+    // The files now resolve them as Studio has them.
+    let refs = tree.use_files_refs(&[key.clone(), spare.clone()], &[]);
+    let refs: Vec<_> = refs.into_iter().map(|r| (r.id, r.property, r.target)).collect();
+    assert_eq!(refs.len(), 2, "{refs:?}");
+    assert!(refs.contains(&(key.clone(), "Value".into(), Some(gate.clone()))), "{refs:?}");
+    assert!(refs.contains(&(spare.clone(), "Value".into(), Some(gate))), "{refs:?}");
+
+    // An instance's own id is named as it is, and a reference set to nil takes its attribute away.
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![
+            Change::Refs { id: key, refs: vec![("Value".into(), RefTarget::Nil)] },
+            Change::Refs { id: spare, refs: vec![("Value".into(), RefTarget::Synced(frame))] },
+            Change::Refs { id: door, refs: vec![("PrimaryPart".into(), RefTarget::Nil)] },
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let keys = json(dir.path(), "src/Keys.model.json");
+    assert_eq!(keys["children"][0].get("attributes"), None);
+    assert_eq!(keys["children"][1]["attributes"], json!({ "Rojo_Target_Value": "door-frame" }));
+    assert_eq!(json(dir.path(), "src/Door.model.json").get("attributes"), None);
+}
+
+#[test]
+fn roblox_ts_output_is_never_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel",
+        "ReplicatedStorage": {"TS": {"$path": "out/shared"}}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    let tsconfig = r#"{"compilerOptions": {"outDir": "out", "rootDir": "src"}}"#;
+    std::fs::write(dir.path().join("tsconfig.json"), tsconfig).unwrap();
+    std::fs::write(dir.path().join("package.json"), r#"{"devDependencies": {"roblox-ts": "^3.0.0"}}"#).unwrap();
+    std::fs::create_dir_all(dir.path().join("out/shared")).unwrap();
+    std::fs::write(dir.path().join("out/shared/util.luau"), "return nil\n").unwrap();
+    let mut tree = open(dir.path());
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let util = id(t, "ReplicatedStorage/TS/util");
+        vec![Change::Source { id: util.clone(), source: "return 1".into() }, Change::Removed { id: util }]
+    });
+    assert_eq!(text(dir.path(), "out/shared/util.luau"), "return nil\n");
+    assert!(done.files.is_empty() && done.skipped.is_empty(), "{:?}", done.skipped);
+    // Refused with every edit there, so the host tells an agent each time: named as the folder.
+    let lines: Vec<String> = done.declared.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().all(|line| line.starts_with("out: roblox-ts compiles this folder")), "{lines:?}");
+}
+
+#[test]
+fn unsynced_refs_and_instances_leaving_sync_are_reported_as_not_written() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());
     let done = write_back(dir.path(), &mut tree, |t| {
@@ -404,7 +489,7 @@ fn refs_outside_a_binary_model_and_instances_leaving_sync_are_reported_as_not_wr
     assert!(done.files.is_empty() && done.patch.is_none());
     let skipped: Vec<String> = done.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
     assert_eq!(skipped.len(), 2, "{skipped:?}");
-    assert!(skipped[0].starts_with(&format!("{UTIL}: Value is a reference")), "{skipped:?}");
+    assert!(skipped[0].starts_with(&format!("{UTIL}: Value points at an instance that is not synced")), "{skipped:?}");
     assert!(skipped[1].contains("stays in Studio only, as in Rojo, and its files stay"), "{skipped:?}");
     assert!(dir.path().join("src/shared/Module").is_dir());
 }

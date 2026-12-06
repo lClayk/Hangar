@@ -363,6 +363,73 @@ pub(crate) fn diff(old: &Node, new: &Node, id: &str, patch: &mut Patch, errors: 
     patch.refs.extend(refs.set.into_iter().map(|((id, property), target)| SetRef { id, property, target }));
 }
 
+/// What a reference names before it is resolved: an instance of its own model file by index, or a
+/// `Rojo_Id`.
+enum Pointer<'a> {
+    File(&'a Path, u32),
+    Rojo(&'a str),
+}
+
+/// A node's id, and which of the added subtrees it is in (see [`use_files_refs`]).
+type Placed = (Id, Option<usize>);
+
+/// Every reference of the tree under `root` (the node `ROOT_ID`), as a build resolves them.
+#[derive(Default)]
+struct AllRefs<'a> {
+    files: HashMap<FileKey<'a>, Placed>,
+    rojo: HashMap<&'a str, Option<Placed>>,
+    /// Each reference: its node, the property, and what it names.
+    refs: Vec<(Placed, &'a str, Pointer<'a>)>,
+}
+
+impl<'a> AllRefs<'a> {
+    fn walk(&mut self, node: &'a Node, id: &str, mut region: Option<usize>, added: &HashMap<&str, usize>) {
+        region = added.get(id).copied().or(region);
+        let placed = (id.to_string(), region);
+        if let (Some(owner), Some(index)) = (node.owner.as_deref(), node.file_index) {
+            self.files.insert((owner, index), placed.clone());
+            for (property, target) in &node.refs {
+                self.refs.push((placed.clone(), property.as_str(), Pointer::File(owner, *target)));
+            }
+        }
+        if let Some(reference) = node.reference_id() {
+            self.rojo.entry(reference).and_modify(|slot| *slot = None).or_insert_with(|| Some(placed.clone()));
+        }
+        // After the file's own refs, so an attribute wins, as in a build.
+        for (property, target) in targets(node) {
+            self.refs.push((placed.clone(), property, Pointer::Rojo(target)));
+        }
+        for (child, child_id) in node.children.iter().zip(child_ids(id, &node.children)) {
+            self.walk(child, &child_id, region, added);
+        }
+    }
+}
+
+/// The references Use files sets in Studio once it has given the instances `updated` the files'
+/// version and added the subtrees `added`: those of each updated instance and those into it (its
+/// copy has none, and Studio may replace it), and those into or out of an added subtree (one
+/// between its own instances travels in its model). Each as a build resolves it; an updated
+/// instance's reference the files leave unresolved is set to nil.
+pub(crate) fn use_files_refs(root: &Node, updated: &[Id], added: &[Id]) -> Vec<SetRef> {
+    let regions: HashMap<&str, usize> = added.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+    let mut all = AllRefs::default();
+    all.walk(root, ROOT_ID, None, &regions);
+    let updated: HashSet<&str> = updated.iter().map(String::as_str).collect();
+    let mut set: BTreeMap<(Id, String), Option<Id>> = BTreeMap::new();
+    for ((referrer, region), property, pointer) in &all.refs {
+        let target = match pointer {
+            Pointer::File(owner, index) => all.files.get(&(*owner, *index)),
+            Pointer::Rojo(reference) => all.rojo.get(reference).and_then(Option::as_ref),
+        };
+        let touches = updated.contains(referrer.as_str()) || target.is_some_and(|(t, _)| updated.contains(t.as_str()));
+        let crosses = target.is_some_and(|(_, other)| other != region && (region.is_some() || other.is_some()));
+        if touches || crosses {
+            set.insert((referrer.clone(), property.to_string()), target.map(|(t, _)| t.clone()));
+        }
+    }
+    set.into_iter().map(|((id, property), target)| SetRef { id, property, target }).collect()
+}
+
 fn diff_node<'a>(
     old: &'a Node,
     new: &'a Node,

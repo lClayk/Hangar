@@ -11,7 +11,7 @@ use std::time::Duration;
 use hangar_control::{Client, ClientError, ClientInfo, ControlServer, ImportFolder, Register, SyncCall, SyncReply};
 use hangar_core::discover::project_file;
 use hangar_server::{Attach, BRIDGE_PORT, Connection, Event, Host, OutputBatch, Poll, Route, Server, TargetId, plugin};
-use hangar_sync::{Format, ProjectInfo, Tree, Watcher, is_project_file, project_info};
+use hangar_sync::{Format, PlaceRules, ProjectInfo, Tree, Watcher, is_project_file, project_info};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -138,12 +138,13 @@ fn data_dir() -> Result<PathBuf, String> {
 }
 
 /// Every Studio that connects syncs the one project served, unless its `servePlaceIds` leaves the
-/// Studio's place out; without one, Studios still connect (for import).
+/// Studio's published place out or its `blockedPlaceIds` lists it; such Studios still connect (for
+/// import).
 struct Cli {
     target: Option<TargetId>,
     name: String,
-    /// The project's `servePlaceIds`.
-    place_ids: Option<Vec<u64>>,
+    /// The project's `servePlaceIds` and `blockedPlaceIds`.
+    places: PlaceRules,
     /// Places refused so far, each said once.
     refused: Mutex<HashSet<u64>>,
 }
@@ -176,11 +177,13 @@ impl Host for Cli {
     }
 
     fn route(&self, _: u64, poll: &Poll, _: Option<Connection>) -> Route {
-        let listed = self.place_ids.as_ref().is_none_or(|ids| ids.contains(&poll.place_id));
-        if !listed && self.refused.lock().unwrap_or_else(|p| p.into_inner()).insert(poll.place_id) {
-            println!("Not syncing place {}: the project's servePlaceIds leaves it out", poll.place_id);
+        let refusal = self.places.refusal(poll.place_id);
+        if let Some(why) = &refusal
+            && self.refused.lock().unwrap_or_else(|p| p.into_inner()).insert(poll.place_id)
+        {
+            println!("Not syncing place {}: {why}", poll.place_id);
         }
-        Route { target: self.target.clone().filter(|_| listed), ..Route::default() }
+        Route { target: self.target.clone().filter(|_| refusal.is_none()), ..Route::default() }
     }
 
     fn route_output(&self, _: &OutputBatch, _: Option<Connection>) -> Option<TargetId> {
@@ -197,10 +200,9 @@ fn in_use(port: u16, error: std::io::Error) -> String {
 fn serve(args: Args) -> Result<(), String> {
     let (folder, file) = args.project()?;
     let port = args.port()?;
-    let ProjectInfo { name, serve_place_ids } = project_info(&folder.join(&file))?;
+    let ProjectInfo { name, places } = project_info(&folder.join(&file))?;
     let id = TargetId::place(&name);
-    let cli =
-        Cli { target: Some(id.clone()), name: name.clone(), place_ids: serve_place_ids, refused: Mutex::default() };
+    let cli = Cli { target: Some(id.clone()), name: name.clone(), places, refused: Mutex::default() };
     let server = Server::new(data_dir()?, cli);
     server.listen(port).map_err(|e| in_use(port, e))?;
     server.add_target(&id, &folder, Some(file.clone()));
@@ -354,7 +356,7 @@ fn import(args: Args) -> Result<(), String> {
             Err(error) => return Err(error.to_string()),
         }
     }
-    let cli = Cli { target: None, name: name.clone(), place_ids: None, refused: Mutex::default() };
+    let cli = Cli { target: None, name: name.clone(), places: PlaceRules::default(), refused: Mutex::default() };
     let server = Server::new(data_dir()?, cli);
     server.listen(port).map_err(|e| in_use(port, e))?;
     println!("Waiting for Studio: click Hangar in its toolbar, then Connect on port {port}.");

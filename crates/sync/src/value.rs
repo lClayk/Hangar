@@ -65,6 +65,14 @@ fn serialization<'a>(prop: &'a PropertyDescriptor<'static>) -> Option<&'a Proper
     }
 }
 
+/// Whether place files save `class.property` as itself: not an alias, nor a legacy property the
+/// database migrates.
+pub(crate) fn saved(class: &str, property: &str) -> bool {
+    use PropertySerialization::{Serializes, SerializesAs};
+    let saved_as = descriptor(class, property).and_then(|(_, prop)| serialization(prop));
+    matches!(saved_as, Some(Serializes | SerializesAs(_)))
+}
+
 /// Whether place files save `class.property` but Luau cannot write it (a union's geometry,
 /// `Model.Scale`), so only a new instance takes a new value.
 pub(crate) fn saved_unwritable(class: &str, property: &str) -> bool {
