@@ -8,6 +8,7 @@
 //! files (`studio_changes`), journaled in the data folder. A target without a project file never
 //! syncs: its Studios still run Luau, playtests and Output.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -556,6 +557,21 @@ struct Applied {
     /// The refusals of its edits a project file causes that it was told of, each once a session
     /// (see `WriteBack::declared`).
     refused: HashSet<String>,
+}
+
+thread_local! {
+    static AIMED: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Runs `call` with this thread's Edit-mode commands going to the Studio of `bridge` instead of
+/// its target's first Edit Studio, failing once that Studio is gone: a session that picked one
+/// Studio by its number keeps to it while another Studio shares its target. None leaves the
+/// choice to the server.
+pub fn aimed<R>(bridge: Option<u64>, call: impl FnOnce() -> R) -> R {
+    let before = AIMED.with(|cell| cell.replace(bridge));
+    let result = call();
+    AIMED.with(|cell| cell.set(before));
+    result
 }
 
 #[derive(Default)]
@@ -1754,11 +1770,17 @@ impl Server {
 
     // ------------------------------------------------------------- Studio tools
 
-    /// The target's Edit-mode bridge, if one reports.
+    /// The target's Edit-mode bridge, if one reports: the one this thread aims at (see `aimed`),
+    /// else its first.
     pub fn edit_bridge(&self, id: &TargetId) -> Result<u64, String> {
         let state = self.lock();
-        let found = state.bridge(id, Context::Edit, &self.link).map(|(bridge, _)| bridge);
-        found.ok_or_else(|| format!("No Studio with Hangar's bridge is connected for {id}"))
+        let mut bridges = state.bridges_of(id, Context::Edit, &self.link).into_iter().map(|(bridge, _)| bridge);
+        match AIMED.with(Cell::get) {
+            Some(aimed) => bridges.find(|bridge| *bridge == aimed).ok_or_else(|| {
+                format!("The Studio you picked (number {aimed}) is no longer connected for {id}. Pick one again.")
+            }),
+            None => bridges.next().ok_or_else(|| format!("No Studio with Hangar's bridge is connected for {id}")),
+        }
     }
 
     /// Whether a command for `bridge` is still running.

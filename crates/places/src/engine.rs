@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use hangar_control::{ReadOutput, Render, Rendered, RunLuau};
@@ -436,7 +436,12 @@ pub struct Engine {
     /// Held while studios.json or syncing.json is written, so an older snapshot never lands last.
     saving: Mutex<()>,
     emit: Box<dyn Fn(Event) + Send + Sync>,
+    /// Runs before an idle lane Studio closes (see `on_idle_close`).
+    idle_closing: OnceLock<IdleHook>,
 }
+
+/// What runs before an idle lane Studio closes, with its target.
+type IdleHook = Box<dyn Fn(&TargetId) + Send + Sync>;
 
 /// The server's host: the app's engine, which it must not keep alive.
 struct AppHost(Weak<Engine>);
@@ -532,7 +537,20 @@ impl Engine {
             state: Mutex::new(State { restored, syncing, ports, ..State::default() }),
             saving: Mutex::new(()),
             emit: Box::new(emit),
+            idle_closing: OnceLock::new(),
         })
+    }
+
+    /// Sets what runs before an idle lane Studio closes, while it is still connected, such as saving
+    /// what lives only there. Set once; later calls are ignored.
+    pub fn on_idle_close(&self, hook: impl Fn(&TargetId) + Send + Sync + 'static) {
+        let _ = self.idle_closing.set(Box::new(hook));
+    }
+
+    /// The lane Studios Hangar opened before it restarted that no session has claimed yet (see
+    /// `add_lane`), by target.
+    pub fn restored_lanes(&self) -> Vec<TargetId> {
+        self.lock().restored.keys().filter(|id| id.lane.is_some()).cloned().collect()
     }
 
     /// Serve the bridges on BRIDGE_PORT, or HANGAR_BRIDGE_PORT. Answers the port; fails when another
@@ -1791,6 +1809,15 @@ impl Engine {
         self.server.import(bridge, folder, name)
     }
 
+    /// The instance at `path` in the target's Studio, with all it holds, as a binary model (the Studio
+    /// tools' save, bridge 18), as `instance save` writes it to a .rbxm.
+    pub fn save_model(&self, id: &TargetId, path: &str) -> Result<Vec<u8>, String> {
+        use base64::Engine as _;
+        let (saved, _) = self.studio_tool(id, "save", serde_json::json!({ "paths": [path] }), Context::Edit)?;
+        let data = saved.get("data").and_then(Value::as_str).ok_or("Studio sent no model")?;
+        base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| format!("Studio sent a damaged model: {e}"))
+    }
+
     /// Select in the target's Studio the instances `file` makes. Answers their paths in the place.
     pub fn select(&self, id: &TargetId, file: &Path) -> Result<Vec<String>, String> {
         self.touch(id);
@@ -1883,6 +1910,9 @@ impl Engine {
 
     /// Close an idle Studio. One Hangar did not open stays, and stays marked so this runs once.
     fn close_idle(&self, id: &TargetId, bridge: u64, minutes: u32) {
+        if let Some(hook) = self.idle_closing.get().filter(|_| id.lane.is_some()) {
+            hook(id);
+        }
         match self.close_studio(id) {
             Ok(()) => self.notice(format!("{}: closed its Studio after {minutes} min idle", label(id))),
             Err(error) => {

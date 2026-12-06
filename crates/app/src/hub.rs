@@ -9,7 +9,7 @@
 //! block (adding targets, serving, Studio) runs with the hub lock released.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -90,6 +90,18 @@ pub struct Hub {
 /// A window command for a place, run off the window's thread (see `Hub::in_order`).
 type PlaceJob = Box<dyn FnOnce(&Hub) + Send>;
 
+impl State {
+    /// Every session's lanes, with their session.
+    fn lanes(&self) -> impl Iterator<Item = (&Session, &SessionLane)> {
+        self.sessions.values().flat_map(|s| s.lanes.values().map(move |lane| (s, lane)))
+    }
+
+    /// The lanes of the sessions working on `workspace`.
+    fn game_lanes(&self, workspace: WorkspaceId) -> impl Iterator<Item = &SessionLane> {
+        self.lanes().filter(move |(s, _)| s.game() == Some(workspace)).map(|(_, lane)| lane)
+    }
+}
+
 struct State {
     account: Account,
     settings: Settings,
@@ -102,6 +114,20 @@ struct State {
     approvals: HashMap<ApprovalId, Asked>,
     next_approval: u64,
     bridge: BridgeStatus,
+    /// What sessions changed only in a lane's Studio, by lane, saved before its Studio closes (see
+    /// `Hub::save_unsaved`).
+    unsaved: HashMap<TargetId, Unsaved>,
+}
+
+/// The roots of what sessions changed in a lane's Studio that no file holds (an edit two-way sync
+/// wrote nowhere), which closing the Studio would lose.
+struct Unsaved {
+    /// The game folder in the lane's working copy, where they are saved.
+    copy: PathBuf,
+    /// Instance paths, as the Studio tools name them.
+    roots: BTreeSet<String>,
+    /// The entries that made them, whose activity says where they went.
+    by: Vec<(WorkspaceId, AgentId)>,
 }
 
 /// One HangarMCP process: an agent's MCP client working in `cwd`. From registration it has an
@@ -109,21 +135,29 @@ struct State {
 /// it once the agent starts a task (`Agent::started`). Naming a task renames that entry; a task
 /// named after the last one finished starts a new entry. Its id is its first entry's.
 ///
-/// A session whose folder is in no game has no game and no entries: it works only with the Studio
-/// tools, in a Studio connected to Hangar, which its `lane` keeps (see `Hub::studio_of`).
+/// A session whose folder is in no game has no game of its own: it works only with the Studio tools,
+/// in a Studio connected to Hangar, which its lanes keep (see `Hub::studio_of`). While that Studio
+/// is a game's, it joins that game, with an entry there (see `Hub::settle_game`).
 struct Session {
     id: SessionId,
     /// None outside every game folder.
     workspace: Option<WorkspaceId>,
+    /// The game whose Studio a session outside every game folder works in, which records what it
+    /// does there. Always None in a game folder.
+    joined: Option<WorkspaceId>,
+    /// `joined` as HangarMCP last heard it, when the session registered: a Studio call that finds
+    /// them apart has it register again (see `Hub::told`), for that game's guidance.
+    told: Option<WorkspaceId>,
     cwd: PathBuf,
     /// The game folder in the agent's working copy (`game_for`): lanes sync its places from here
     /// and publish builds them from here.
     copy: PathBuf,
     client: ClientInfo,
     /// Its entries, oldest first; the last is the current one, where what it does is recorded.
-    /// Empty outside every game.
+    /// Empty outside every game, unless it joined one.
     agents: Vec<AgentId>,
-    lane: Option<SessionLane>,
+    /// Its lanes: the session's own, and one for each owner that opened one (see `Owner`).
+    lanes: BTreeMap<Owner, SessionLane>,
     /// The experience a cloud call that names none reaches, fixed when the session registered
     /// (`Workspace::default_env`), so a game changed in Hangar never sends such a call elsewhere.
     default_env: Option<Env>,
@@ -147,7 +181,35 @@ impl Session {
     fn agent(&self) -> Option<AgentId> {
         self.agents.last().copied()
     }
+
+    /// The game it works on: its folder's, or the one whose Studio it joined.
+    fn game(&self) -> Option<WorkspaceId> {
+        self.workspace.or(self.joined)
+    }
+
+    /// The lane `owner`'s calls work in: its own, else the session's.
+    fn lane(&self, owner: &Owner) -> Option<&SessionLane> {
+        self.lanes.get(owner).or_else(|| self.lanes.get(&None))
+    }
+
+    /// Makes `lane` `owner`'s, or ends `owner`'s with None; answers the one it had.
+    fn set_lane(&mut self, owner: &Owner, lane: Option<SessionLane>) -> Option<SessionLane> {
+        match lane {
+            Some(lane) => self.lanes.insert(owner.clone(), lane),
+            None => self.lanes.remove(owner),
+        }
+    }
+
+    /// Whether `owner`'s own lane is `lane`.
+    fn has_lane(&self, owner: &Owner, lane: &SessionLane) -> bool {
+        self.lanes.get(owner) == Some(lane)
+    }
 }
+
+/// Who in a session a lane is for: None for the session itself, else the owner its calls name (see
+/// `hangar_control::owner`), so agents sharing one MCP connection, such as subagents, can each have
+/// a lane of their own.
+type Owner = Option<String>;
 
 /// The lane a session opened: the place's folder inside its working copy, as an engine target.
 /// Sessions with the same working copy share it.
@@ -157,10 +219,15 @@ struct SessionLane {
     number: u8,
     folder: PathBuf,
     target: TargetId,
+    /// The Studio picked by its number, which calls go to (see `hangar_server::aimed`): the lane
+    /// ends with that Studio even while another Studio shares its target. None for a lane's or a
+    /// place's own Studio.
+    bridge: Option<u64>,
 }
 
 /// A resumed session's lane from before Hangar restarted, with its place's switches.
 struct Relane {
+    owner: Owner,
     lane: SessionLane,
     mode: SyncMode,
     /// Its place's chosen project file (see `Place::project`).
@@ -300,6 +367,12 @@ impl Hub {
             });
             engine.set_keep_cursor(settings.keep_cursor);
             engine.set_mute_hidden(!settings.hidden_sound);
+            let closing = me.clone();
+            engine.on_idle_close(move |target| {
+                if let Some(hub) = closing.upgrade() {
+                    hub.save_unsaved(target);
+                }
+            });
             let state = State {
                 account,
                 settings,
@@ -308,6 +381,7 @@ impl Hub {
                 approvals: HashMap::new(),
                 next_approval: 0,
                 bridge,
+                unsaved: HashMap::new(),
             };
             Hub {
                 state: Mutex::new(state),
@@ -433,10 +507,8 @@ impl Hub {
             }
         }
         let mut studios: Vec<LaneStudio> = Vec::new();
-        for session in state.sessions.values() {
-            let Some(lane) = session.lane.as_ref().filter(|l| l.target.lane.is_some()) else { continue };
-            // A session outside every game is in another session's lane, which that one lists.
-            let Some(workspace) = session.workspace else { continue };
+        for (session, lane) in state.lanes().filter(|(_, lane)| lane.target.lane.is_some()) {
+            let Some(workspace) = session.game() else { continue };
             let status = self.engine.status(&lane.target);
             let open = status.as_ref().map(|s| studio(s.studio)).filter(|s| *s != Studio::Closed);
             let known =
@@ -487,9 +559,8 @@ impl Hub {
     fn lane_studios(&self) -> Vec<(WorkspaceId, String, u8, TargetId, bool)> {
         let state = self.lock();
         let mut lanes: Vec<(WorkspaceId, String, u8, TargetId, bool)> = Vec::new();
-        for session in state.sessions.values() {
-            let Some(lane) = session.lane.as_ref().filter(|l| l.target.lane.is_some()) else { continue };
-            let Some(workspace) = session.workspace else { continue };
+        for (session, lane) in state.lanes().filter(|(_, lane)| lane.target.lane.is_some()) {
+            let Some(workspace) = session.game() else { continue };
             let Some(status) = self.engine.status(&lane.target) else { continue };
             let open = studio(status.studio);
             if open != Studio::Closed && !lanes.iter().any(|(.., target, _)| *target == lane.target) {
@@ -776,14 +847,24 @@ impl Hub {
     pub fn revert(&self, workspace: WorkspaceId, agent: AgentId, ids: Vec<String>) -> Result<String, String> {
         let found = {
             let state = self.lock();
-            let session = state.sessions.values().find(|s| s.workspace == Some(workspace) && s.agents.contains(&agent));
-            session.and_then(|s| Some((s.id, s.lane.as_ref()?.target.clone())))
+            let session = state.sessions.values().find(|s| s.game() == Some(workspace) && s.agents.contains(&agent));
+            session.map(|s| (s.id, s.lanes.values().cloned().collect::<Vec<_>>()))
         };
-        let (session, target) =
-            found.ok_or("Its Studio closed with its session, so Hangar can no longer revert these changes.")?;
+        let (session, lanes) = found
+            .filter(|(_, lanes)| !lanes.is_empty())
+            .ok_or("Its Studio closed with its session, so Hangar can no longer revert these changes.")?;
         let args = json!({ "ids": ids });
         let context = hangar_server::context(LuauContext::Edit);
-        self.engine.studio_tool(&target, "revert", args, context).map_err(|e| format!("Nothing reverted: {e}."))?;
+        // The Studio that made them takes them; any other refuses them, as one started since does.
+        let mut reverted = Err(String::new());
+        for lane in &lanes {
+            let run = || self.engine.studio_tool(&lane.target, "revert", args.clone(), context);
+            reverted = hangar_server::aimed(lane.bridge, run);
+            if reverted.is_ok() {
+                break;
+            }
+        }
+        reverted.map_err(|e| format!("Nothing reverted: {e}."))?;
         // Studio's undo does not track an instance put back or a script's source.
         let mut untracked = false;
         {
@@ -1022,12 +1103,8 @@ impl Hub {
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);
             w.and_then(|w| {
                 let place = w.places.iter().find(|p| p.name == name)?;
-                let lanes: Vec<TargetId> = state
-                    .sessions
-                    .values()
-                    .filter(|s| s.workspace == Some(workspace))
-                    .filter_map(|s| s.lane.as_ref().filter(|l| l.place == name).map(|l| l.target.clone()))
-                    .collect();
+                let lanes: Vec<TargetId> =
+                    state.game_lanes(workspace).filter(|l| l.place == name).map(|l| l.target.clone()).collect();
                 let playtest_sync = place.playtest_sync && state.settings.playtest_sync;
                 // Its test place's Studios are the place's too while it opens the live one, unless it
                 // is protected, which keeps files out of every Studio of the place.
@@ -1083,9 +1160,8 @@ impl Hub {
             None => Some(TargetId::place(&place_key(workspace, place))),
             Some(number) => {
                 let state = self.lock();
-                state.sessions.values().filter(|s| s.workspace == Some(workspace)).find_map(|s| {
-                    s.lane.as_ref().filter(|l| l.place == place && l.number == number).map(|l| l.target.clone())
-                })
+                let found = state.game_lanes(workspace).find(|l| l.place == place && l.number == number);
+                found.map(|l| l.target.clone())
             }
         };
         let target = target.ok_or_else(|| format!("{place}'s lane {} closed.", lane.unwrap_or_default()))?;
@@ -1098,9 +1174,8 @@ impl Hub {
             0 => self.place_target(workspace, place)?,
             number => {
                 let state = self.lock();
-                let lanes = state.sessions.values().filter(|s| s.workspace == Some(workspace));
-                let mut lanes = lanes.filter_map(|s| s.lane.as_ref());
-                let found = lanes.find(|l| l.place == place && l.number == number).map(|l| l.target.clone());
+                let found = state.game_lanes(workspace).find(|l| l.place == place && l.number == number);
+                let found = found.map(|l| l.target.clone());
                 found.ok_or_else(|| format!("{place} has no lane {number}"))?
             }
         };
@@ -1223,7 +1298,7 @@ impl Hub {
                 false => Vec::new(),
             };
             state.settings = settings;
-            (state.sessions.values().filter_map(|s| Some(s.lane.as_ref()?.target.clone())).collect::<Vec<_>>(), places)
+            (state.lanes().map(|(_, lane)| lane.target.clone()).collect::<Vec<_>>(), places)
         };
         // Not a place's own Studio: that one is the user's.
         for lane in lanes.iter().filter(|lane| lane.lane.is_some()) {
@@ -1366,12 +1441,8 @@ impl Hub {
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);
             w.and_then(|w| {
                 let place = w.places.iter().find(|p| p.name == name)?;
-                let lanes: Vec<TargetId> = state
-                    .sessions
-                    .values()
-                    .filter(|s| s.workspace == Some(workspace))
-                    .filter_map(|s| s.lane.as_ref().filter(|l| l.place == name).map(|l| l.target.clone()))
-                    .collect();
+                let lanes: Vec<TargetId> =
+                    state.game_lanes(workspace).filter(|l| l.place == name).map(|l| l.target.clone()).collect();
                 Some((target_of(w, place), place.mode.clone(), lanes))
             })
         };
@@ -1414,11 +1485,10 @@ impl Hub {
     pub fn sync_log(&self, workspace: WorkspaceId, place: &str, lane: u8) -> Vec<String> {
         let target = {
             let state = self.lock();
+            let mut lanes = state.game_lanes(workspace);
             match lane {
                 0 => Some(TargetId::place(&place_key(workspace, place))),
-                _ => state.sessions.values().filter(|s| s.workspace == Some(workspace)).find_map(|s| {
-                    s.lane.as_ref().filter(|l| l.place == place && l.number == lane).map(|l| l.target.clone())
-                }),
+                _ => lanes.find(|l| l.place == place && l.number == lane).map(|l| l.target.clone()),
             }
         };
         target.map(|t| self.engine.logs(&t).into_iter().map(|line| line.text).collect()).unwrap_or_default()
@@ -1443,9 +1513,7 @@ impl Hub {
         }
         let target = {
             let state = self.lock();
-            state.sessions.values().filter(|s| s.workspace == Some(workspace)).find_map(|s| {
-                s.lane.as_ref().filter(|l| l.place == place && l.number == lane).map(|l| l.target.clone())
-            })
+            state.game_lanes(workspace).find(|l| l.place == place && l.number == lane).map(|l| l.target.clone())
         };
         let Some(target) = target else { return };
         let open = self.engine.status(&target).is_some_and(|s| s.studio != StudioState::Closed);
@@ -1468,7 +1536,7 @@ impl Hub {
     /// which the engine tracks across restarts, is still open, and starts the lane's sync again.
     /// Without that Studio the lane stays closed: the agent opens one as usual.
     fn resume_lane(&self, session: SessionId, relane: Relane) {
-        let Relane { lane, mode, project, flags: (two_way, playtest_sync), minutes } = relane;
+        let Relane { owner, lane, mode, project, flags: (two_way, playtest_sync), minutes } = relane;
         let target = lane.target.clone();
         let name = target.lane.clone().unwrap_or_default();
         if self.engine.add_lane(&target.place, &name, &lane.folder, project.as_deref(), mode).is_err() {
@@ -1485,7 +1553,7 @@ impl Hub {
         let _ = self.engine.set_idle_close(&target, minutes);
         let label = format!("{} lane {}", lane.place, lane.number);
         if let Some(s) = self.lock().sessions.get_mut(&session) {
-            s.lane.get_or_insert(lane);
+            s.lanes.entry(owner).or_insert(lane);
         }
         // Serving can wait 30 s on a tool's server; registering answers before that.
         let hub = self.me.upgrade();
@@ -1514,17 +1582,17 @@ impl Hub {
         let target = TargetId::place(&place_key(w.id, &place.name));
         let may = closed != Some(true) && lane_key(copy) == lane_key(game) && !w.protects(place);
         let folder = lane_folder(game, &place.folder, copy).filter(|_| may)?;
-        Some(SessionLane { place: place.name.clone(), number: 0, folder, target })
+        Some(SessionLane { place: place.name.clone(), number: 0, folder, target, bridge: None })
     }
 
-    /// Removes the lanes no live session uses any more, off this thread: closes their Studios and
-    /// stops their servers. Their files stay, and a place's own Studio (lane 0) stays open, as does
-    /// an open Studio a session picked (whose target goes).
+    /// Removes the lanes no live session uses any more, off this thread: saves what lives only in
+    /// their Studios (`save_unsaved`), closes them and stops their servers. Their files stay, and a
+    /// place's own Studio (lane 0) stays open, as does an open Studio a session picked (whose target
+    /// goes).
     fn close_lanes(&self, lanes: Vec<TargetId>) {
         let unused: Vec<TargetId> = {
             let state = self.lock();
-            let used =
-                |lane: &TargetId| state.sessions.values().any(|s| s.lane.as_ref().is_some_and(|l| &l.target == lane));
+            let used = |lane: &TargetId| state.lanes().any(|(_, l)| &l.target == lane);
             lanes.into_iter().filter(|lane| !used(lane)).collect()
         };
         if unused.is_empty() {
@@ -1536,6 +1604,7 @@ impl Hub {
             for lane in unused {
                 match &lane.lane {
                     Some(name) => {
+                        hub.save_unsaved(&lane);
                         if let Err(error) = hub.engine.remove_lane(&lane.place, name) {
                             hub.notice(error);
                         }
@@ -1584,6 +1653,13 @@ impl Hub {
     /// Stops every server. On quit, lane Studios close and hidden ones show (see `Engine::shutdown`);
     /// for a restart Studios stay, for their sessions to come back to (see `start_places`).
     pub fn shutdown(&self, quit: bool) {
+        // Lane Studios close on quit: what lives only there is saved first.
+        if quit {
+            let lanes: Vec<TargetId> = self.lock().unsaved.keys().cloned().collect();
+            for lane in lanes {
+                self.save_unsaved(&lane);
+            }
+        }
         self.engine.shutdown(quit);
     }
 
@@ -1716,32 +1792,123 @@ impl Hub {
     }
 
     /// The session's game, for a call that needs one. A session outside every game is refused with
-    /// how it gets one; once a game holds its folder (the user set it since), the session goes as
-    /// unknown, so HangarMCP registers it again, into that game, and repeats the call.
-    fn in_game(state: &mut State, session: SessionId) -> Result<WorkspaceId, ControlError> {
+    /// how it gets one, or sent to register again once a game holds its folder (see `moved`).
+    fn in_game(&self, state: &mut State, session: SessionId) -> Result<WorkspaceId, ControlError> {
+        self.moved(state, session)?;
         let s = Self::session(state, session)?;
-        if let Some(workspace) = s.workspace {
-            return Ok(workspace);
+        s.workspace.ok_or_else(|| ControlError::bad(format!("This needs a game folder. {}", unlinked(&s.cwd))))
+    }
+
+    /// Refuses a call of a session outside every game folder once a game holds its folder (the user
+    /// set it since): the session goes as unknown, so HangarMCP registers it again, into that game,
+    /// and repeats the call. Its entries in a game it joined leave, as at the end of a session.
+    fn moved(&self, state: &mut State, session: SessionId) -> Result<(), ControlError> {
+        let s = Self::session(state, session)?;
+        if s.workspace.is_some() || game_for(&state.account, &s.cwd).is_none() {
+            return Ok(());
         }
-        if game_for(&state.account, &s.cwd).is_none() {
-            return Err(ControlError::bad(format!("This needs a game folder. {}", unlinked(&s.cwd))));
+        if let Some(s) = state.sessions.remove(&session)
+            && let Some(joined) = s.joined
+        {
+            self.leave_entries(state, joined, &s.agents);
         }
-        state.sessions.remove(&session);
         Err(ControlError::new("A game holds this folder now.", ControlError::UNKNOWN_SESSION))
+    }
+
+    /// Refuses a Studio call of a session whose game changed since HangarMCP last heard (see
+    /// `Session::told`): the session goes as unknown, so HangarMCP registers again, which tells it
+    /// the game it joined or left and brings that game's guidance, and repeats the call, which then
+    /// finds the lane it has.
+    fn told(&self, session: SessionId) -> Result<(), ControlError> {
+        let state = self.lock();
+        let s = Self::session(&state, session)?;
+        match s.joined == s.told {
+            true => Ok(()),
+            false => Err(ControlError::new("This session's game changed.", ControlError::UNKNOWN_SESSION)),
+        }
+    }
+
+    /// The entries `agents` of a session in `workspace` leave, as when the session ends
+    /// (`Agent::leave`); one that never started or recorded anything goes.
+    fn leave_entries(&self, state: &mut State, workspace: WorkspaceId, agents: &[AgentId]) {
+        let now = SystemTime::now();
+        for &agent in agents {
+            let Some((w, a)) = find(&state.account, workspace, agent) else { continue };
+            let entry = &mut state.account.workspaces[w].agents[a];
+            if !entry.started && entry.idle() {
+                state.account.workspaces[w].agents.remove(a);
+                if let Err(error) = self.store.remove_agent(agent) {
+                    self.set_notice(format!("Could not remove an agent's file: {error}"));
+                }
+            } else {
+                entry.leave(now);
+                self.save_agent(state, workspace, agent);
+            }
+        }
+    }
+
+    /// Joins a session outside every game folder to the game whose Studio it works in, or leaves the
+    /// game it joined once it works in none of that game's Studios. Its entries there leave as at
+    /// the end of a session, and it starts a new one in the game it joins, listed at once since it
+    /// names no task. The session's own lane decides, else an owner's.
+    fn settle_game(&self, session: SessionId) {
+        let mut state = self.lock();
+        let Some(s) = state.sessions.get(&session).filter(|s| s.workspace.is_none()) else { return };
+        let lane = s.lanes.get(&None).or_else(|| s.lanes.values().next()).cloned();
+        let game = lane.as_ref().and_then(|lane| game_of(&state.account, &lane.target));
+        if game == s.joined {
+            return;
+        }
+        let (joined, agents) = (s.joined, s.agents.clone());
+        let (client, title, cwd) = (client_label(&s.client), untitled(&s.client, &s.cwd), s.cwd.clone());
+        if let Some(joined) = joined {
+            self.leave_entries(&mut state, joined, &agents);
+        }
+        let next = AgentId(state.account.next_id());
+        let s = state.sessions.get_mut(&session).expect("checked above");
+        (s.joined, s.agents) = (game, Vec::new());
+        if let Some((game, lane)) = game.zip(lane)
+            && let Some(w) = state.account.workspaces.iter_mut().find(|w| w.id == game)
+        {
+            let mut entry = Agent::start(next, client, title, cwd, w.skill_names(), SystemTime::now());
+            entry.session = Some(AgentId(session.0));
+            entry.started = true;
+            (entry.place, entry.lane) = (lane.place, lane.number);
+            entry.studio = self.engine.status(&lane.target).map_or(Studio::Closed, |s| studio(s.studio));
+            w.agents.push(entry);
+            if let Some(s) = state.sessions.get_mut(&session) {
+                s.agents.push(next);
+            }
+            self.save_agent(&state, game, next);
+        }
+        // Saved at once, so a host that restarts never hands the id out again.
+        self.save(&state);
+        drop(state);
+        (self.changed)();
     }
 
     /// The session's workspace and current entry. If the user removed that entry while the session
     /// went on, a fresh one under the client's name takes its place, so its work is still recorded.
     /// A session outside every game has none (see `in_game`).
     fn working(&self, state: &mut State, session: SessionId) -> Result<(WorkspaceId, AgentId), ControlError> {
-        let workspace = Self::in_game(state, session)?;
+        let workspace = self.in_game(state, session)?;
+        self.entry(state, session, workspace)
+    }
+
+    /// `working` in `workspace`: the session's game, or the one it joined.
+    fn entry(
+        &self,
+        state: &mut State,
+        session: SessionId,
+        workspace: WorkspaceId,
+    ) -> Result<(WorkspaceId, AgentId), ControlError> {
         let s = Self::session(state, session)?;
         let agent = s.agent().ok_or_else(|| ControlError::bad("The session has no entry"))?;
         if find(&state.account, workspace, agent).is_some() {
             return Ok((workspace, agent));
         }
         let (client, title, cwd) = (client_label(&s.client), untitled(&s.client, &s.cwd), s.cwd.clone());
-        let lane = s.lane.as_ref().map(|l| (l.place.clone(), l.number, self.engine.status(&l.target)));
+        let lane = s.lane(&hangar_control::owner()).map(|l| (l.place.clone(), l.number, self.engine.status(&l.target)));
         let next = AgentId(state.account.next_id());
         let w = state.account.workspaces.iter_mut().find(|w| w.id == workspace);
         let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
@@ -1759,50 +1926,90 @@ impl Hub {
         Ok((workspace, next))
     }
 
-    /// The session's lane target, once it opened one. A session in the game folder that opened none
-    /// gets the place the user has open in Studio, as `lane open` would give it (see `user_place`);
-    /// one outside every game, a connected Studio (see `studio_of`).
+    /// The session's lane target (see `lane_of`).
     fn lane_target(&self, session: SessionId) -> Result<TargetId, ControlError> {
+        self.lane_of(session).map(|lane| lane.target)
+    }
+
+    /// The lane the call works in, for its owner (see `Owner`), once the session opened one. A
+    /// session in the game folder that opened none gets the place the user has open in Studio, as
+    /// `lane open` would give it (see `user_place`); one outside every game, a connected Studio (see
+    /// `studio_of`). A place's own Studio or a picked one that went away is looked for again the
+    /// same way.
+    fn lane_of(&self, session: SessionId) -> Result<SessionLane, ControlError> {
+        let owner = hangar_control::owner();
+        let (outside, kept) = {
+            let mut state = self.lock();
+            self.moved(&mut state, session)?;
+            let s = Self::session(&state, session)?;
+            (s.workspace.is_none(), s.lane(&owner).cloned())
+        };
+        if outside {
+            return self.studio_of(session, &owner);
+        }
+        if let Some(lane) = kept {
+            if self.live(&lane) {
+                return Ok(lane);
+            }
+            self.drop_lane(session, &lane);
+        }
         let first = || ControlError::bad("Open a lane first: lane action=open.");
         let place = {
             let state = self.lock();
             let s = Self::session(&state, session)?;
-            if s.workspace.is_none() {
-                drop(state);
-                return self.studio_of(session);
-            }
-            if let Some(lane) = &s.lane {
-                return Ok(lane.target.clone());
-            }
             self.user_place(&state, s).map_err(ControlError::bad)?.ok_or_else(first)?
         };
         let open =
             LaneCall::Open { place: Some(place), hidden: None, keep_cursor: None, separate: false, studio: None };
         self.lane(session, open)?;
         let state = self.lock();
-        Self::session(&state, session)?.lane.as_ref().map(|l| l.target.clone()).ok_or_else(first)
+        Self::session(&state, session)?.lane(&owner).cloned().ok_or_else(first)
     }
 
-    /// The Studio a session outside every game works in: the one it picked or was given, while
-    /// that Studio stays connected, else the only one connected, which it then keeps until it goes.
-    /// Several and none picked is an error listing them (`pick_studio`).
-    fn studio_of(&self, session: SessionId) -> Result<TargetId, ControlError> {
-        let kept = Self::session(&self.lock(), session)?.lane.clone();
-        if let Some(lane) = kept {
-            let id = lane.target.to_string();
-            if self.engine.studios().iter().any(|s| s.syncs.as_deref() == Some(id.as_str())) {
-                return Ok(lane.target);
-            }
-            // Its Studio went away: the session picks again.
-            if let Some(s) = self.lock().sessions.get_mut(&session).filter(|s| s.lane.as_ref() == Some(&lane)) {
-                s.lane = None;
-            }
-            self.close_lanes(vec![lane.target]);
+    /// Whether `lane` takes calls: a lane's own Studio does (one that closed answers why, and lane
+    /// open opens it again), a place's own or a picked one while it is connected, the picked one by
+    /// its number.
+    fn live(&self, lane: &SessionLane) -> bool {
+        if lane.target.lane.is_some() {
+            return true;
         }
-        let bridge = pick_studio(&self.studio_choices(), None).map_err(ControlError::bad)?;
-        self.studio_lane(session, bridge, None)?;
-        let lane = Self::session(&self.lock(), session)?.lane.as_ref().map(|l| l.target.clone());
-        lane.ok_or_else(|| ControlError::bad("That Studio went away. Try again."))
+        let id = lane.target.to_string();
+        let open = |s: &OpenStudio| s.syncs.as_deref() == Some(id.as_str()) && lane.bridge.is_none_or(|b| b == s.bridge);
+        self.engine.studios().iter().any(open)
+    }
+
+    /// Ends `lane`, whose Studio went away, wherever the session holds it, and lets go of what no
+    /// session uses any more.
+    fn drop_lane(&self, session: SessionId, lane: &SessionLane) {
+        if let Some(s) = self.lock().sessions.get_mut(&session) {
+            s.lanes.retain(|_, held| held != lane);
+        }
+        self.close_lanes(vec![lane.target.clone()]);
+    }
+
+    /// The Studio a session outside every game works in, for `owner`: the one it picked or was
+    /// given, while that Studio stays connected, else the only one connected, which it then keeps
+    /// until it goes. Several and none picked is an error listing them (`pick_studio`). A session
+    /// whose game changed with it registers again first (see `told`).
+    fn studio_of(&self, session: SessionId, owner: &Owner) -> Result<SessionLane, ControlError> {
+        let kept = Self::session(&self.lock(), session)?.lane(owner).cloned();
+        let lane = match kept {
+            Some(lane) if self.live(&lane) => Ok(lane),
+            kept => {
+                // Its Studio went away: the session picks again.
+                if let Some(lane) = kept {
+                    self.drop_lane(session, &lane);
+                    self.settle_game(session);
+                }
+                pick_studio(&self.studio_choices(), None).map_err(ControlError::bad).and_then(|bridge| {
+                    self.studio_lane(session, bridge, None)?;
+                    let lane = Self::session(&self.lock(), session)?.lane(owner).cloned();
+                    lane.ok_or_else(|| ControlError::bad("That Studio went away. Try again."))
+                })
+            }
+        };
+        self.told(session)?;
+        lane
     }
 
     /// The Studios connected to Hangar a session outside every game may work in: every Edit

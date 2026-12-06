@@ -1,10 +1,13 @@
 //! MCP over stdio: newline-delimited JSON-RPC 2.0.
 
 use std::any::Any;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use hangar_control::{Action, ClientInfo, Env, HostKind, PlaceInfo, Rule, Side, SyncMode};
@@ -17,11 +20,23 @@ use crate::tools;
 /// Supported MCP versions, newest first; the newest is offered when a client asks for another.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
+thread_local! {
+    /// Set once the client cancels the tool call this thread runs (see `cancelled`).
+    static CANCELLED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Whether the client cancelled the tool call this thread runs (`notifications/cancelled`), for a
+/// call that waits long to stop early. Its reply is dropped either way.
+pub fn cancelled() -> bool {
+    CANCELLED.with(|cell| cell.borrow().as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)))
+}
+
 /// Reads requests until `input` closes, then calls `closed` and ends the session. Tool calls run on
 /// their own threads so pings and quick calls stay responsive while one waits on the user or
 /// Studio; those still running when `closed` returns are waited for. HangarMCP ends its session and
 /// exits in `closed`, as no one is left to answer: a call can wait on Studio for minutes. When a
-/// call finds a different kind of host than before, the client hears `tools/list_changed`.
+/// call finds a different kind of host than before, the client hears `tools/list_changed`. A tool
+/// call the client cancels gets no reply, as MCP asks.
 pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, closed: impl FnOnce()) {
     let output = Mutex::new(output);
     let write = |response: &Value| {
@@ -36,7 +51,7 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, 
             let id = message.get("id")?.clone();
             Some(error(id, -32603, &panic_message(&*panic)))
         });
-        if let Some(response) = response {
+        if let Some(response) = response.filter(|_| !cancelled()) {
             write(&response);
         }
         if session.take_changed() {
@@ -44,6 +59,10 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, 
         }
     };
     let reply = &reply;
+    // Tool calls still running, by request id, with whether the client cancelled them.
+    let running: Mutex<HashMap<String, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
+    let calls = || running.lock().unwrap_or_else(PoisonError::into_inner);
+    let calls = &calls;
     thread::scope(|scope| {
         for line in input.split(b'\n') {
             let Ok(line) = line else { break };
@@ -52,7 +71,22 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, 
             }
             match serde_json::from_slice(&line) {
                 Ok(Value::Object(message)) if message.get("method").and_then(Value::as_str) == Some("tools/call") => {
-                    scope.spawn(move || reply(message));
+                    let id = message.get("id").map(Value::to_string).unwrap_or_default();
+                    let flag = Arc::new(AtomicBool::new(false));
+                    calls().insert(id.clone(), Arc::clone(&flag));
+                    scope.spawn(move || {
+                        CANCELLED.with(|cell| *cell.borrow_mut() = Some(flag));
+                        reply(message);
+                        calls().remove(&id);
+                    });
+                }
+                Ok(Value::Object(message))
+                    if message.get("method").and_then(Value::as_str) == Some("notifications/cancelled") =>
+                {
+                    let id = message.get("params").and_then(|params| params.get("requestId")).map(Value::to_string);
+                    if let Some(flag) = id.and_then(|id| calls().get(&id).cloned()) {
+                        flag.store(true, Ordering::Relaxed);
+                    }
                 }
                 Ok(Value::Object(message)) => reply(message),
                 Ok(_) => write(&error(Value::Null, -32600, "Invalid Request")),
@@ -116,8 +150,8 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
 }
 
 /// The guide for the session's host, then what it gave at registration: the game and the skills
-/// index, or for a folder in no game how the Studio tools work there; or only why no host could be
-/// reached, since no tool works yet.
+/// index, or for a folder in no game how the Studio tools work there, and the game whose Studio it
+/// works in when it does; or only why no host could be reached, since no tool works yet.
 fn instructions(session: &Session) -> String {
     let Some(registered) = session.registered() else {
         let error = session.error().unwrap_or_default();
@@ -125,6 +159,15 @@ fn instructions(session: &Session) -> String {
     };
     let say = |block: Block| registered.guidance.get(&block).map_or(block.default_text(), String::as_str);
     let mut text = match registered.host {
+        HostKind::App if registered.no_game && !registered.workspace.is_empty() => format!(
+            "{}\n\nYou work in a Studio of the game {}, so Hangar shows what you do there under {} and the user can \
+             revert your Studio changes.\n\n{}{}",
+            say(Block::NoGame),
+            registered.workspace,
+            registered.workspace,
+            say(Block::Studio),
+            synced(&registered.places, say)
+        ),
         HostKind::App if registered.no_game => format!("{}\n\n{}", say(Block::NoGame), say(Block::Studio)),
         HostKind::App => format!("{}\n\n{}{}", say(Block::Hangar), say(Block::Studio), synced(&registered.places, say)),
         HostKind::Sync => format!(
@@ -144,6 +187,12 @@ fn instructions(session: &Session) -> String {
         ),
     };
     if registered.host != HostKind::App || registered.no_game {
+        if registered.no_game && !registered.skills.is_empty() {
+            text.push_str("\nThe game's skills:");
+            for skill in &registered.skills {
+                let _ = write!(text, "\n- {}: {}", skill.name, skill.summary);
+            }
+        }
         return text;
     }
     let places = tools::places(session.cwd(), &registered.places, false);
