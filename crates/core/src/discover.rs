@@ -17,6 +17,17 @@ pub struct Found {
     pub mode: Option<(SyncMode, &'static str)>,
 }
 
+impl Found {
+    /// The tool a place added without the user picking one (an agent's `places add`, a game adopted
+    /// when an agent starts in its folder) syncs with: Argon when the toolchain lists it, since its
+    /// projects can use a file layout of its own, else None for the default tool. A listed Rojo
+    /// stays a suggestion: Hangar sync reads Rojo projects unchanged and keeps two-way sync, the
+    /// sync barrier and the journal.
+    pub fn adopt_mode(&self) -> Option<SyncMode> {
+        self.mode.as_ref().map(|(mode, _)| mode.clone()).filter(|mode| *mode == SyncMode::Argon)
+    }
+}
+
 const TOOLCHAINS: [&str; 3] = ["rokit.toml", "aftman.toml", "foreman.toml"];
 /// The files that make a folder a Rojo project, in Rojo's order of preference.
 const DEFAULT_PROJECTS: [&str; 2] = ["default.project.json", "default.project.jsonc"];
@@ -157,10 +168,14 @@ mod tests {
         write(&game.join("rokit.toml"), "[tools]\nrojo = \"rojo-rbx/rojo@7.4.4\"\n");
         let found = project(&lobby, Some(game));
         assert_eq!(found, Found { name: Some("Lobby".into()), mode: Some((SyncMode::Rojo, "rokit.toml")) });
+        // A listed Rojo is only suggested: a place added without asking takes the default tool.
+        assert_eq!(found.adopt_mode(), None);
 
         // Argon wins over Rojo, and the nearest toolchain file wins.
         write(&lobby.join("aftman.toml"), "[tools]\nargon = \"argon-rbx/argon@2.0.0\"\n");
-        assert_eq!(project(&lobby, Some(game)).mode, Some((SyncMode::Argon, "aftman.toml")));
+        let found = project(&lobby, Some(game));
+        assert_eq!(found.mode, Some((SyncMode::Argon, "aftman.toml")));
+        assert_eq!(found.adopt_mode(), Some(SyncMode::Argon));
 
         // Nothing above the game folder counts.
         let inner = game.join("Shop");

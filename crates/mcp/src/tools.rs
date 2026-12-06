@@ -82,7 +82,9 @@ fn all() -> Vec<(Offered, Value)> {
                     place file in your working directory. Nothing syncs the last four. For your own work, use lane \
                     open. add adds a place to the game by name, with its place_id in env's experience, and \
                     live_universe or test_universe for an experience the game lacks; link gives an existing place \
-                    those IDs where it lacks them. Both may wait for the user to approve them in Hangar.",
+                    those IDs where it lacks them. Both may wait for the user to approve them in Hangar. An added \
+                    place syncs with the user's default tool (Hangar sync, which reads Rojo projects, unless they \
+                    changed it), or Argon when its toolchain file lists Argon.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["list", "open", "add", "link"], "description": "Omit to list"},
                     "place": {"type": "string", "description": "For open and link: one of the game's places"},
