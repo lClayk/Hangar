@@ -329,8 +329,10 @@ attribute but markers and Rojo's reference attributes (`a<name>=<value>`) and on
 (`dom::canonical`, Sync.luau's `canonical`). It also reports instances whose references point
 elsewhere than the files say: `refs` names, for each reference property Luau can read, the id of
 the node the files point it at (a model file's own refs and `Rojo_Target_<Property>` attributes, as
-a build resolves them), "" for none, compared once every id is matched. The bridge compares only the
-properties it can read in that Studio. An instance from a model file (.rbxm, .rbxmx) holds every
+a build resolves them), "" for none (a model file's nil ref, or one left unresolved), compared once
+every id is matched. A reference whose `Rojo_Target_<Property>` attribute Studio still has from the
+files, though they no longer name one, compares as nil: the files cleared it, and Use files sets it
+to nil. The bridge compares only the properties it can read in that Studio. An instance from a model file (.rbxm, .rbxmx) holds every
 property: those place files save count (not aliases or migrated ones), but those Studio sets on
 its own (`Velocity`, `RotVelocity`, `CollisionGroupId`, a sound's `TimePosition`, a scrolling
 frame's `CanvasPosition`), ids writeback never writes (`UniqueId`, ...) and a PackageLink's,
@@ -467,7 +469,8 @@ any, and posts each with `at`, its time after the first. Each is as wide as one 
 The `microprofiler` Studio tool (bridge 21, `PROFILER_BRIDGE`; MicroProfiler.luau) records Studio's
 MicroProfiler through Roblox's LibMP, the only thing `MicroProfilerService` answers. Hangar does not
 ship LibMP: the bridge loads it with `GetObjects` from the Creator Store asset Roblox publishes, on
-the first capture, and keeps it while that Studio runs. A capture streams into user slot 4 for
+the first capture, and keeps it while that Studio runs. It first checks with `GetProductInfo` that
+the asset still belongs to the Roblox Resources group (`LIBMP_GROUP`), and refuses otherwise. A capture streams into user slot 4 for
 `seconds` (10 at most) and keeps the frames between the stream's first and its stop, or without a
 stream reads the frames Studio's history kept. Capture is paused again after. The bridge then reads
 the capture with a log iterator, at most 25 s and a frame's slice at a time, and answers frame times

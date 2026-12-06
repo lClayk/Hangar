@@ -840,6 +840,10 @@ fn running(edit: Option<&str>, players: Option<u64>, server: Option<u64>) -> Opt
     }
 }
 
+fn no_playtest(id: &TargetId) -> String {
+    format!("No playtest is running in {id}'s Studio. Start one with playtest, then use its server.")
+}
+
 /// A bridge polled recently, or is running a command it was handed.
 fn live(id: u64, bridge: &Bridge, link: &Link) -> bool {
     bridge.seen.elapsed() < BRIDGE_TTL || link.busy(id)
@@ -1969,9 +1973,7 @@ impl Server {
         let edit = self.call_bridge(id)?;
         let state = self.lock();
         let found = state.server_of(id, edit, &self.link).map(|(bridge, _)| bridge);
-        found.ok_or_else(|| {
-            format!("No playtest is running in {id}'s Studio. Start one with playtest, then use its server.")
-        })
+        found.ok_or_else(|| no_playtest(id))
     }
 
     /// The playtest running in the Studio a call uses (see `edit_bridge`).
@@ -2437,9 +2439,16 @@ impl Server {
         }
         let upload = match context {
             Context::Client => {
-                let server = self.server_bridge(id)?;
+                // The server and the kind of playtest both come from the Studio this render uses,
+                // never from another Studio sharing the target.
+                let (server, playtest) = {
+                    let state = self.lock();
+                    let server = state.server_of(id, Some(edit), &self.link).map(|(bridge, _)| bridge);
+                    (server, state.playtest(id, Some(edit), &self.link))
+                };
+                let server = server.ok_or_else(|| no_playtest(id))?;
                 args["client"] = client(call.player.as_deref());
-                match self.status(id).and_then(|s| s.playtest) {
+                match playtest {
                     // A multiplayer client's Studio has no Edit mode to read its captures, so it reads
                     // its own with StudioCaptureService, which needs the user's permission, asked in
                     // Edit mode since a playtest cannot ask.

@@ -163,9 +163,14 @@ fn a_picked_studio_reaches_its_own_playtest_and_output() {
     // Two Studios on the lane run a multiplayer playtest each, whose servers are processes of their own.
     host.processes.lock().unwrap().extend([(1, (100, 100)), (2, (200, 200)), (3, (300, 100)), (4, (400, 200))]);
     let edit = |playtest: Option<&str>| Poll {
-        status: Reported { bridge: Some(CLIENT_BRIDGE), playtest: playtest.map(str::to_string), ..Reported::default() },
+        status: Reported {
+            bridge: Some(CAPTURE_BRIDGE),
+            playtest: playtest.map(str::to_string),
+            ..Reported::default()
+        },
         ..poll(0, Some(FILE), Context::Edit)
     };
+    // Servers run a bridge too old to render, so a render shows which path it took by what it refuses.
     let playing = |players: u64| Poll {
         status: Reported { bridge: Some(CLIENT_BRIDGE), players: Some(players), ..Reported::default() },
         ..poll(0, Some(FILE), Context::Server)
@@ -200,6 +205,16 @@ fn a_picked_studio_reaches_its_own_playtest_and_output() {
     let ended = server.server_bridge(&lane).unwrap_err();
     assert!(ended.starts_with("No playtest is running"), "{ended}");
     assert_eq!(aimed(Some(2), || server.server_bridge(&lane)), Ok(4));
+
+    // The first Studio plays solo while the second plays multiplayer: each renders its client the
+    // way its own playtest needs, a solo client read back through Edit mode, a multiplayer one never.
+    server.report_bridge(1, edit(Some("play")), None);
+    server.report_bridge(3, playing(1), None);
+    let storyboard = Render { context: LuauContext::Client, seconds: Some(1.0), ..Render::default() };
+    let solo = server.render(&lane, &storyboard).unwrap_err();
+    assert!(solo.starts_with("A storyboard needs Hangar bridge 21"), "{solo}");
+    let multi = aimed(Some(2), || server.render(&lane, &storyboard)).unwrap_err();
+    assert!(multi.starts_with("A storyboard needs a solo playtest's client"), "{multi}");
 }
 
 #[test]

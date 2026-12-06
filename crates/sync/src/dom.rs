@@ -327,8 +327,8 @@ pub fn source_hash(source: &str) -> u32 {
 /// `{ id, name, className, children }`, with `ignoreUnknownInstances` where it is set, `hash` (see
 /// [`source_hash`]) on scripts, `state` with `keys` where the node has file-owned properties,
 /// attributes or tags to compare (see [`state`]), and `refs` where its files set references Luau
-/// can read: each property with the id of the node it points at, "" for none (a reference the
-/// files leave unresolved). `keys` indexes `keySets` on the root: each set lists the properties
+/// can read: each property with the id of the node it points at, "" for none (a model file's nil
+/// ref, or a reference the files leave unresolved). `keys` indexes `keySets` on the root: each set lists the properties
 /// compared, "@" for attributes and tags, so nodes of a class alike share one, each key as
 /// `[key, hash]` with the hash its class default has, or alone when it has none. `state` holds a
 /// hash for each key in that order, a run of keys at their default as one negative number (minus
@@ -426,7 +426,9 @@ fn hydrate_node(node: &Node, id: &str, sets: &mut KeySets, refs: &Refs) -> Value
         .get(id)
         .into_iter()
         .flatten()
-        .filter(|(property, _)| readable(&node.class, property))
+        // One the database does not know (a newer Studio's) goes too, for the bridge to read: it
+        // takes a Rojo_Target_ attribute with no reference here for one the files cleared.
+        .filter(|(property, _)| readable(&node.class, property, true))
         .map(|(property, target)| (property.clone(), json!(target.as_deref().unwrap_or(""))))
         .collect();
     if !readable_refs.is_empty() {
@@ -479,7 +481,7 @@ fn compared(node: &Node) -> Vec<String> {
         .filter(|(key, value)| {
             let key = key.as_str();
             !UNCOMPARED.contains(&key)
-                && readable(class, key)
+                && readable(class, key, false)
                 && (!model || (crate::value::saved(class, key) && !studio_set(key)))
                 && canonical(value).is_some()
         })
@@ -508,8 +510,9 @@ fn pivot(node: &Node) -> Option<CFrame> {
     (!primary).then_some(*pivot)
 }
 
-/// Whether Luau can read `class.property`, looked up through its superclasses.
-fn readable(class: &str, property: &str) -> bool {
+/// Whether Luau can read `class.property`, looked up through its superclasses; `unknown` when the
+/// reflection database does not know it.
+fn readable(class: &str, property: &str, unknown: bool) -> bool {
     let db = crate::value::database();
     let mut current = db.classes.get(class);
     while let Some(descriptor) = current {
@@ -518,7 +521,7 @@ fn readable(class: &str, property: &str) -> bool {
         }
         current = descriptor.superclass.and_then(|s| db.classes.get(s));
     }
-    false
+    unknown
 }
 
 /// A node's file-owned state for the hydrate to compare: a hash per key of `keys`, so the bridge
@@ -785,19 +788,31 @@ mod tests {
         let mut seat = Node::new("Seat", "Part");
         (seat.owner, seat.file_index) = (cart.owner.clone(), Some(1));
         cart.children.push(Arc::new(seat));
-        let build = |link: &Node| {
+        // A model file holds every reference, so one it leaves nil is the files' too.
+        let mut wagon = Node::new("Wagon", "Model");
+        (wagon.owner, wagon.file_index) = (Some(PathBuf::from("src/Wagon.rbxm")), Some(0));
+        wagon.props.insert("PrimaryPart".into(), Variant::Ref(Ref::none()));
+        let tree = |link: &Node| {
             let mut workspace = Node::new("Workspace", "Workspace");
-            workspace.children = [&door, &gate, link, &lost, &cart].into_iter().map(|n| Arc::new(n.clone())).collect();
+            let children = [&door, &gate, link, &lost, &cart, &wagon];
+            workspace.children = children.into_iter().map(|n| Arc::new(n.clone())).collect();
             let mut root = Node::new("Game", "DataModel");
             root.children.push(Arc::new(workspace));
-            hydrate(&root, "0")["children"][0]["children"].clone()
+            root
         };
+        let build = |link: &Node| hydrate(&tree(link), crate::diff::ROOT_ID)["children"][0]["children"].clone();
 
-        let nodes = build(&named("Link", "ObjectValue", "Rojo_Target_Value", "door"));
+        let link = named("Link", "ObjectValue", "Rojo_Target_Value", "door");
+        let nodes = build(&link);
         assert_eq!(nodes[2]["refs"], json!({ "Value": nodes[0]["id"] }));
         assert_eq!(nodes[3]["refs"], json!({ "Value": "" }), "one the files leave unresolved points at nothing");
         assert_eq!(nodes[4]["refs"], json!({ "PrimaryPart": nodes[4]["children"][0]["id"] }));
+        assert_eq!(nodes[5]["refs"], json!({ "PrimaryPart": "" }), "cleared in the file, so Studio's must be too");
         assert!(nodes[0].get("refs").is_none());
+        // Use files clears it in Studio.
+        let wagon = nodes[5]["id"].as_str().unwrap().to_string();
+        let set = crate::diff::use_files_refs(&tree(&link), std::slice::from_ref(&wagon), &[]);
+        assert_eq!(set, [crate::SetRef { id: wagon, property: "PrimaryPart".into(), target: None }]);
         // Only the file changed where it points: the hydrate says so, and the bridge finds Studio apart.
         let nodes = build(&named("Link", "ObjectValue", "Rojo_Target_Value", "gate"));
         assert_eq!(nodes[2]["refs"], json!({ "Value": nodes[1]["id"] }));
