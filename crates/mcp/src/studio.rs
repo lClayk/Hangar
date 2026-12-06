@@ -621,6 +621,7 @@ pub enum ProfileAction {
     Script,
     Memory,
     Scene,
+    Microprofiler,
 }
 
 #[derive(Deserialize)]
@@ -630,11 +631,14 @@ pub struct ProfileArgs {
     context: LuauContext,
     #[serde(default)]
     file: Option<String>,
+    #[serde(default)]
+    dump: Option<String>,
 }
 
-/// The `profile` tool: the script profiler, memory by tag, or the scene's cost.
+/// The `profile` tool: the script profiler, memory by tag, the scene's cost, or MicroProfiler.
 pub fn profile(session: &Session, args: ProfileArgs, mut raw: Value) -> Result<String, String> {
     match args.action {
+        ProfileAction::Microprofiler => microprofiler(session, &args, raw),
         ProfileAction::Script => {
             if args.file.is_some() {
                 raw["raw"] = json!(true);
@@ -681,6 +685,152 @@ pub fn profile(session: &Session, args: ProfileArgs, mut raw: Value) -> Result<S
             Ok(scene_text(&result))
         }
     }
+}
+
+/// MicroProfiler captures kept in the data folder's `microprofiler`; older ones are deleted as new
+/// ones are saved.
+const KEPT_CAPTURES: usize = 10;
+
+/// `profile action microprofiler`: record the engine's frame timings (Edit mode, or a playtest's
+/// server or client) or read a dump (`dump`, a file in the working directory or a capture saved
+/// before, read in Edit mode), and sum them up. A recording from Edit mode or a server is saved as a
+/// .gprx in the data folder's `microprofiler`, the newest KEPT_CAPTURES kept.
+fn microprofiler(session: &Session, args: &ProfileArgs, mut raw: Value) -> Result<String, String> {
+    use base64::Engine as _;
+    let captures = hangar_core::data_dir().map(|dir| dir.join("microprofiler"));
+    let mut context = args.context;
+    let mut source = None;
+    if let Some(dump) = &args.dump {
+        let named = [Some(session.cwd()), captures.as_deref()].into_iter().flatten();
+        let path = named
+            .filter_map(|base| hangar_sync::inside(base, Path::new(dump)))
+            .find(|path| path.is_file())
+            .ok_or("dump names no file in your working directory or among Hangar's saved captures")?;
+        let bytes = std::fs::read(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        if bytes.len() > hangar_control::MAX_MODEL {
+            return Err(format!("dump takes files up to {} MB", hangar_control::MAX_MODEL / (1024 * 1024)));
+        }
+        raw["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
+        // Read in Edit mode, whatever runs: the dump holds what it measured.
+        context = LuauContext::Edit;
+        source = Some(shown(session.cwd(), &path.to_string_lossy()));
+    }
+    if let Some(object) = raw.as_object_mut() {
+        object.remove("dump");
+    }
+    let result = call(session, StudioTool::Microprofiler, raw, context)?.result;
+    let mut out = microprofiler_text(&result, source.as_deref(), context);
+    if let Some(data) = result["data"].as_str() {
+        let captures = captures.ok_or("No data folder found; set HANGAR_DATA_DIR")?;
+        let capture = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| format!("Studio sent a damaged capture: {e}"))?;
+        let path = save_capture(&captures, &capture, context)?;
+        let _ = write!(
+            out,
+            "\nCapture: {} (the newest {KEPT_CAPTURES} are kept; dump reads it again).",
+            shown(session.cwd(), &path.to_string_lossy())
+        );
+    } else if let Some(unsaved) = result["unsaved"].as_str() {
+        let _ = write!(out, "\nNot saved: {unsaved}.");
+    } else if source.is_none() && context == LuauContext::Client {
+        out.push_str("\nA client cannot send its capture, so only this summary is kept.");
+    }
+    Ok(out)
+}
+
+/// Save a capture as `<folder>/<milliseconds>-<context>.gprx`, then delete all but the newest
+/// KEPT_CAPTURES there.
+fn save_capture(folder: &Path, capture: &[u8], context: LuauContext) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+    let peer = match context {
+        LuauContext::Edit => "edit",
+        LuauContext::Server => "server",
+        LuauContext::Client => "client",
+    };
+    let path = folder.join(format!("{at}-{peer}.gprx"));
+    std::fs::write(&path, capture).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    let mut kept: Vec<PathBuf> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "gprx"))
+        .collect();
+    // Named by the time they were saved, so the newest sort last.
+    kept.sort_by_key(|path| {
+        let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+        stem.split('-').next().and_then(|at| at.parse::<u128>().ok()).unwrap_or(0)
+    });
+    for old in kept.iter().rev().skip(KEPT_CAPTURES) {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(path)
+}
+
+/// A MicroProfiler summary (see MicroProfiler.luau) as text: what was read, frame times, then the
+/// scopes by self time, one per line.
+fn microprofiler_text(result: &Value, dump: Option<&str>, context: LuauContext) -> String {
+    let number = |key: &str| result[key].as_f64().unwrap_or(0.0);
+    let frames = result["frames"].as_u64().unwrap_or(0);
+    let peer = match context {
+        LuauContext::Edit => "Studio",
+        LuauContext::Server => "the playtest's server",
+        LuauContext::Client => "a client",
+    };
+    let mut out = match dump {
+        Some(dump) => format!("Read {dump}: {frames} frames ({} s).", number("seconds")),
+        None => format!("Recorded {} s in {peer}: {frames} frames ({} s).", number("recorded"), number("seconds")),
+    };
+    let _ = write!(
+        out,
+        " Frame time: {} ms mean, {} median, {} p95, {} max (absolute frame {}).",
+        number("mean"),
+        number("median"),
+        number("p95"),
+        number("max"),
+        result["worst"]
+    );
+    // Studio draws about 15 frames a second while its window is not in front.
+    if frames >= 5 && (63.0..=70.0).contains(&number("median")) {
+        out.push_str(
+            " About 15 frames a second is how fast Studio draws while its window is not in front (a hidden lane's \
+             never is), so the frame time says little here; the scopes still count.",
+        );
+    }
+    let read = result["read"].as_u64().unwrap_or(frames);
+    if read < frames {
+        let _ = write!(out, "\nReading stopped after {read} of the {frames} frames, so the scopes cover those.");
+    }
+    if let Some(note) = result["note"].as_str() {
+        let _ = write!(out, "\n{note}");
+    }
+    let scopes = result["scopes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if scopes.is_empty() {
+        out.push_str("\nNo scopes matched.");
+        return out;
+    }
+    let per = read.max(1) as f64;
+    out.push_str(
+        "\nScopes by self time (without the scopes they entered), over every CPU thread: ms in all, ms a frame, \
+         calls:",
+    );
+    for scope in scopes {
+        let own = scope["self"].as_f64().unwrap_or(0.0);
+        let name = match text(&scope["group"]) {
+            "" => text(&scope["name"]).to_string(),
+            group => format!("{group}/{}", text(&scope["name"])),
+        };
+        let calls = scope["count"].as_u64().unwrap_or(0);
+        let _ = write!(out, "\n{own:>9.2} {:>7.2} {calls:>7}  {name}", own / per);
+    }
+    let left = result["listed"].as_u64().unwrap_or(0).saturating_sub(scopes.len() as u64);
+    let skipped = result["skipped"].as_u64().unwrap_or(0);
+    if left + skipped > 0 {
+        let _ = write!(out, "\n{left} more, and {skipped} idle or filtered out.");
+    }
+    out
 }
 
 /// SceneAnalysisService's reports as indented lines: each node's name and size (or sizes).
@@ -1481,16 +1631,18 @@ pub fn script(session: &Session, call: ScriptCall, version: Option<&str>) -> Res
 
 /// The `render` tool: the images and where they went, said in text too.
 pub fn render(session: &Session, call: Render) -> Result<Reply, String> {
-    // The width as the bridge reads it. With devices each image takes its device's shape instead.
+    // The width as the bridge reads it. With devices each image takes its device's shape instead,
+    // and a storyboard's frames share it.
     let asked = call.width.unwrap_or(RENDER_WIDTH).clamp(16, MAX_RENDER_WIDTH);
-    let asked = call.devices.as_ref().is_none_or(Vec::is_empty).then_some(asked);
+    let asked = (call.devices.as_ref().is_none_or(Vec::is_empty) && call.seconds.is_none()).then_some(asked);
     let rendered = session.call(&call).map_err(|error| hint(session, error))?;
     let text = rendered_text(&rendered, asked);
     Ok(Reply { text, images: rendered.images.into_iter().map(|image| image.path).collect() })
 }
 
-/// What a render saved, one line per image; when it is narrower than `asked` (a render without
-/// devices), why; and whether Studio had the latest file edits.
+/// What a render saved, one line per image; how a storyboard's frames sit in its image; when it is
+/// narrower than `asked` (a render without devices), why; and whether Studio had the latest file
+/// edits.
 fn rendered_text(rendered: &Rendered, asked: Option<u32>) -> String {
     let mut lines: Vec<String> = rendered
         .images
@@ -1500,6 +1652,22 @@ fn rendered_text(rendered: &Rendered, asked: Option<u32>) -> String {
             format!("{label}saved {} ({}x{}).", image.path.display(), image.width, image.height)
         })
         .collect();
+    if let Some(board) = &rendered.storyboard {
+        let at: Vec<String> = board.at.iter().map(|ms| format!("{:.2}", f64::from(*ms) / 1000.0)).collect();
+        lines.push(format!(
+            "A storyboard of {} frames, {} across, left to right then top to bottom, taken at {} s.",
+            board.at.len(),
+            board.columns,
+            at.join(", ")
+        ));
+        if board.same {
+            lines.push(
+                "Every frame came out the same: nothing moved, or Studio is not redrawing (a hidden Studio can stop \
+                 after a playtest; lane open with hidden false shows it)."
+                    .into(),
+            );
+        }
+    }
     // The bridge only shrinks a capture, rounding down, so a pixel short is not a cap.
     if let (Some(asked), [image]) = (asked, rendered.images.as_slice())
         && image.width + 1 < asked
@@ -1747,15 +1915,49 @@ mod tests {
     fn a_render_says_when_the_viewport_capped_it_and_whether_studio_had_the_files() {
         let image = |width| hangar_control::RenderedImage { path: "a.png".into(), width, height: 473, label: None };
         let failed = Some(FilesSynced::Failed("Lobby's Studio has not applied revision 3".into()));
-        let rendered = Rendered { images: vec![image(841)], files: failed };
+        let rendered = Rendered { images: vec![image(841)], files: failed, storyboard: None };
         assert_eq!(
             rendered_text(&rendered, Some(1280)),
             "saved a.png (841x473).\nCapped at 841 wide, not the 1280 asked: a render is no wider than Studio's \
              viewport, which a larger Studio window makes wider.\nStudio may lack your latest file edits, so this can \
              show older files: Lobby's Studio has not applied revision 3"
         );
-        let rendered = Rendered { images: vec![image(1279)], files: Some(FilesSynced::Synced) };
+        let rendered = Rendered { images: vec![image(1279)], files: Some(FilesSynced::Synced), storyboard: None };
         assert_eq!(rendered_text(&rendered, Some(1280)), "saved a.png (1279x473).\nStudio had your latest file edits.");
+        let board = hangar_control::Storyboard { columns: 2, at: vec![0, 1500, 3020], same: true };
+        let rendered = Rendered { images: vec![image(1200)], files: None, storyboard: Some(board) };
+        assert_eq!(
+            rendered_text(&rendered, None),
+            "saved a.png (1200x473).\nA storyboard of 3 frames, 2 across, left to right then top to bottom, taken at \
+             0.00, 1.50, 3.02 s.\nEvery frame came out the same: nothing moved, or Studio is not redrawing (a hidden \
+             Studio can stop after a playtest; lane open with hidden false shows it)."
+        );
+    }
+
+    #[test]
+    fn a_microprofiler_summary_lists_scopes_per_frame_and_keeps_the_newest_captures() {
+        let result = json!({"recorded": 1, "frames": 6, "read": 2, "seconds": 0.27, "mean": 66.7, "median": 66.5,
+            "p95": 70.0, "max": 70.0, "worst": 812, "listed": 3, "skipped": 5,
+            "scopes": [{"name": "stepContacts", "group": "Physics", "self": 12.5, "count": 40},
+                {"name": "Render", "group": "", "self": 3.0, "count": 2}]});
+        let text = microprofiler_text(&result, None, LuauContext::Server);
+        assert!(text.starts_with("Recorded 1 s in the playtest's server: 6 frames (0.27 s). Frame time: 66.7 ms mean"));
+        assert!(text.contains("(absolute frame 812). About 15 frames a second"), "{text}");
+        assert!(text.contains("\nReading stopped after 2 of the 6 frames"), "{text}");
+        assert!(
+            text.contains("\n    12.50    6.25      40  Physics/stepContacts\n     3.00    1.50       2  Render\n")
+        );
+        assert!(text.ends_with("\n1 more, and 5 idle or filtered out."), "{text}");
+
+        let dir = tempfile::tempdir().unwrap();
+        for _ in 0..KEPT_CAPTURES + 2 {
+            save_capture(dir.path(), b"capture", LuauContext::Edit).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let newest = save_capture(dir.path(), b"newest", LuauContext::Client).unwrap();
+        assert!(newest.to_string_lossy().ends_with("-client.gprx"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), KEPT_CAPTURES);
+        assert!(newest.is_file(), "the newest stays");
     }
 
     #[test]

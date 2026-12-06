@@ -451,6 +451,26 @@ which a playtest cannot ask), then the client captures RGBA pixels with
 parts through the client remote and posts them to `/upload` as Edit mode's render does. A flat
 one-colour capture (a client window that draws nothing) is an error.
 
+With `seconds` (bridge 21, `PROFILER_BRIDGE`) a render is a storyboard: the bridge takes `frames`
+captures (9 by default, 16 at most) spread evenly over that long (30 s at most), all before reading
+any, and posts each with `at`, its time after the first. Each is as wide as one column of `width`
+(1200 by default), and Hangar tiles them into one image, left to right then top to bottom, answering
+`storyboard: { columns, at, same }` (`at` in milliseconds, `same` when every frame came out alike).
+
+### MicroProfiler
+
+The `microprofiler` Studio tool (bridge 21, `PROFILER_BRIDGE`; MicroProfiler.luau) records Studio's
+MicroProfiler through Roblox's LibMP, the only thing `MicroProfilerService` answers. Hangar does not
+ship LibMP: the bridge loads it with `GetObjects` from the Creator Store asset Roblox publishes, on
+the first capture, and keeps it while that Studio runs. A capture streams into user slot 4 for
+`seconds` (10 at most) and keeps the frames between the stream's first and its stop, or without a
+stream reads the frames Studio's history kept. Capture is paused again after. The bridge then reads
+the capture with a log iterator, at most 25 s and a frame's slice at a time, and answers frame times
+and each scope's self time over every CPU thread, without idle scopes. In Edit mode and a server it
+posts that with the capture (`data`, base64, up to 22 MB) to `/upload`, and Hangar MCP saves it as
+`<data>/microprofiler/<ms>-<context>.gprx`, keeping the newest 10; a client answers the summary
+alone. With `data` (a dump the agent names) it reads that instead, in Edit mode.
+
 ## Bridge 7: the widget
 
 The Hangar button in the Plugins tab opens the Hangar Sync widget. Not connected, it shows a port
@@ -754,7 +774,7 @@ base64; Hangar MCP refuses a larger model file before sending it. Start with
 | `studio` | `{ "tool": "tree" \| "set" \| ..., "args", "context" }` | `{ result, wrote }`, see Bridge 8 |
 | `playtest` | `{ "action": "start", "players": 1 }` or `{ "action": "stop" }` | `{ running, players }` |
 | `output` | `{ "after", "limit", "level", "oldest" }` | `{ lines: [{ seq, level, context, text }] }`, the newest `limit` unless `oldest`; warnings and errors outlast other lines (500 beyond the 2000 kept); Hangar MCP's `studio_output` keeps `after` per session |
-| `render` | `{ "instance", "width", "context", "player", "format", "quality", "devices" }` | `{ images: [{ path, width, height, label }] }` |
+| `render` | `{ "instance", "width", "context", "player", "format", "quality", "devices", "seconds", "frames" }` | `{ images: [{ path, width, height, label }], storyboard }` |
 
 The app answers these for the session's lane and everything else it offers; `hangar-sync serve`
 answers them for its one project (`Attach`) and refuses the app's other calls (the task, Open Cloud,

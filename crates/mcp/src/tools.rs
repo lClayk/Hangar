@@ -307,17 +307,24 @@ fn all() -> Vec<(Offered, Value)> {
                     image is no wider than Studio's viewport; the reply says so, and whether Studio had your latest \
                     file edits. \
                     devices: one image per simulated device (at most 6), then the device goes back; in Edit mode \
-                    each takes its device's shape, in a client the window's.",
+                    each takes its device's shape, in a client the window's. seconds: motion (an animation, a \
+                    cutscene) as one storyboard image, frames captures spread evenly over that long, left to right \
+                    then top to bottom, with each frame's time in the reply.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "instance": {"type": "string"},
-                    "width": {"type": "integer", "minimum": 16, "maximum": 1600, "description": "Default 768"},
+                    "width": {"type": "integer", "minimum": 16, "maximum": 1600, "description": "Default 768; a \
+                        storyboard's whole width, default 1200"},
                     "context": {"type": "string", "enum": ["edit", "client"], "description": "Default edit"},
                     "player": player,
                     "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Default png"},
                     "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG; default 90"},
                     "devices": {"type": "array", "maxItems": 6, "items": {}, "description": "Each a device id \
                         (playtest simulate lists them) or {id, orientation, resolution: [w, h], density, scaling, \
-                        label}"}}},
+                        label}"},
+                    "seconds": {"type": "number", "minimum": 0.1, "maximum": 30, "description": "A storyboard over \
+                        this long"},
+                    "frames": {"type": "integer", "minimum": 2, "maximum": 16, "description": "For seconds; default \
+                        9"}}},
             }),
         ),
         (
@@ -389,21 +396,28 @@ fn all() -> Vec<(Offered, Value)> {
                 "description": "Measure a playtest or Studio. script: sample Luau for seconds in the server or a \
                     client and list the functions taking the most time (file also saves the raw profile JSON). \
                     memory: MB by memory tag. scene: what the scene costs (SceneAnalysisService, a Studio beta), mode \
-                    one part or all.",
+                    one part or all. microprofiler: record the engine's CPU timings with Studio's MicroProfiler for \
+                    seconds (at most 10) and list frame times and the scopes taking the most time; Studio and a solo \
+                    playtest are one capture, while a multiplayer test's server and each client are their own. From \
+                    Edit mode or the server the capture is saved, and dump reads it again, as it reads a .gprx \
+                    Studio's MicroProfiler dumped.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["script", "memory", "scene"]},
+                    "action": {"type": "string", "enum": ["script", "memory", "scene", "microprofiler"]},
                     "context": context,
                     "player": player,
                     "seconds": {"type": "number", "minimum": 0.1, "maximum": 15, "description": "Default 1"},
                     "frequency": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Samples per \
                         second; default 1000"},
-                    "filter": {"type": "string", "description": "Only functions whose name or source holds it"},
-                    "top": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20 (script), 10 \
-                        (scene)"},
+                    "filter": {"type": "string", "description": "Only functions whose name or source holds it \
+                        (microprofiler: scopes whose name or group does)"},
+                    "top": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20 (script, \
+                        microprofiler), 10 (scene)"},
                     "native": {"type": "boolean", "description": "Include native frames"},
                     "plugin": {"type": "boolean", "description": "Include frames of plugins and Roblox's core scripts"},
                     "file": {"type": "string", "description": "For script: save the raw profile here, in your \
                         working directory"},
+                    "dump": {"type": "string", "description": "For microprofiler: read this capture instead, a .gprx \
+                        in your working directory or one Hangar saved"},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "For memory"},
                     "mode": {"type": "string", "enum":
                         ["all", "instances", "scripts", "unparented", "triangles", "animations", "audio"]}}},

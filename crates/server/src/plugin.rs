@@ -1,6 +1,6 @@
 //! Installing Hangar's bridge, HangarBridge.rbxm: built in process from the Luau sources in
-//! bridge/ (MPL-2.0, see bridge/LICENSE), a Script with its Sync, Tools and Widget modules. The Hangar app,
-//! hangar-sync and Hangar MCP install the same plugin.
+//! bridge/ (MPL-2.0, see bridge/LICENSE), a Script with its Sync, Tools, Widget and MicroProfiler
+//! modules. The Hangar app, hangar-sync and Hangar MCP install the same plugin.
 
 use std::path::{Path, PathBuf};
 
@@ -14,6 +14,7 @@ const BRIDGE_SCRIPT: &str = include_str!("../bridge/HangarBridge.luau");
 const SYNC_MODULE: &str = include_str!("../bridge/Sync.luau");
 const TOOLS_MODULE: &str = include_str!("../bridge/Tools.luau");
 const WIDGET_MODULE: &str = include_str!("../bridge/Widget.luau");
+const MICROPROFILER_MODULE: &str = include_str!("../bridge/MicroProfiler.luau");
 
 /// What an installed bridge was built from, recorded as bridge.json in Hangar's data folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,12 +45,13 @@ pub fn plugins_dir() -> Option<PathBuf> {
     Some(local.join("Roblox").join("Plugins"))
 }
 
-/// The bridge plugin: the HangarBridge Script with its Sync, Tools and Widget ModuleScripts.
+/// The bridge plugin: the HangarBridge Script with its Sync, Tools, Widget and MicroProfiler ModuleScripts.
 pub fn bridge_plugin() -> Vec<u8> {
     let modules = [
         ("ModuleScript", "Sync", SYNC_MODULE),
         ("ModuleScript", "Tools", TOOLS_MODULE),
         ("ModuleScript", "Widget", WIDGET_MODULE),
+        ("ModuleScript", "MicroProfiler", MICROPROFILER_MODULE),
     ];
     hangar_sync::script_model(("Script", "HangarBridge", BRIDGE_SCRIPT), &modules)
 }
@@ -109,7 +111,8 @@ mod tests {
             [
                 ("Sync", "ModuleScript", SYNC_MODULE.into()),
                 ("Tools", "ModuleScript", TOOLS_MODULE.into()),
-                ("Widget", "ModuleScript", WIDGET_MODULE.into())
+                ("Widget", "ModuleScript", WIDGET_MODULE.into()),
+                ("MicroProfiler", "ModuleScript", MICROPROFILER_MODULE.into())
             ]
         );
         let built = BridgeBuild { bridge: BRIDGE_VERSION, size: file.len() as u64 };

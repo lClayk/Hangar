@@ -6,7 +6,8 @@
 -- move, insert, write, and since bridge 9 batch: several of those in one undo step). Bridge 18
 -- adds models (save, load, preview), script find and replace (gsub), playtests (players,
 -- add_players, leave, test), input, device and network simulation, profiling (profile, memory,
--- scene), breakpoints and generate. Args come from Hangar's port and are validated here.
+-- scene), breakpoints and generate; bridge 21 MicroProfiler captures (microprofiler). Args come
+-- from Hangar's port and are validated here.
 --
 -- Since bridge 12 each change in Edit mode is recorded: its result carries `change` (see
 -- hangar_core::changes), what it did with values before and after, and the bridge keeps live
@@ -2094,6 +2095,11 @@ function handlers.profile(args)
 		table.insert(top, rows[index])
 	end
 	return { seconds = seconds, functions = top, total = #rows, skipped = skipped, raw = if args.raw then json else nil }
+end
+
+-- Bridge 21: a MicroProfiler capture or dump, summed up (MicroProfiler.luau, loaded on first use).
+function handlers.microprofiler(args)
+	return require(script.Parent.MicroProfiler).run(args, Tools.state.upload)
 end
 
 -- Memory by DeveloperMemoryTag in MB, as the Developer Console shows it, `tags` only when given.

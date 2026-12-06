@@ -698,6 +698,10 @@ pub enum StudioTool {
     Breakpoint,
     /// A model from a prompt, through GenerationService.
     Generate,
+    // Bridge 21:
+    /// A MicroProfiler capture (or a dump, `data`) summed up; Edit mode and a server also post the
+    /// capture to /upload.
+    Microprofiler,
 }
 
 impl StudioTool {
@@ -732,6 +736,7 @@ impl StudioTool {
             StudioTool::Scene => "scene",
             StudioTool::Breakpoint => "breakpoint",
             StudioTool::Generate => "generate",
+            StudioTool::Microprofiler => "microprofiler",
         }
     }
 }
@@ -1188,7 +1193,8 @@ pub struct SyncLog {
 /// playtest's player sees (bridge 18 in a solo playtest, where Edit mode reads the client's capture;
 /// bridge 21 in multiplayer, where the client reads its own). `width` in pixels. `devices` (bridge 18, at most 6,
 /// each a device id or `{id, orientation, resolution, density, scaling, label}`) takes one image
-/// per simulated device and puts the device back after.
+/// per simulated device and puts the device back after. `seconds` (bridge 21) makes it a storyboard:
+/// `frames` captures (9 by default) spread evenly over that long, tiled into one image `width` wide.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Render {
     #[serde(default)]
@@ -1206,6 +1212,10 @@ pub struct Render {
     pub quality: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devices: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -1224,6 +1234,19 @@ pub struct Rendered {
     /// a client, or where nothing syncs the place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<FilesSynced>,
+    /// A storyboard's layout (its one image holds every frame).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storyboard: Option<Storyboard>,
+}
+
+/// How a storyboard's frames sit in its image: `columns` across, left to right then top to bottom,
+/// each taken `at` milliseconds after the first. `same` when every frame came out identical.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Storyboard {
+    pub columns: u32,
+    pub at: Vec<u32>,
+    #[serde(default)]
+    pub same: bool,
 }
 
 /// Whether Studio had the latest file edits, as the sync barrier before a render found.
