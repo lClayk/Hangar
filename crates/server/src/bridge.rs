@@ -156,6 +156,9 @@ pub struct Reported {
     /// Its build id (bridge 21; see BRIDGE_BUILD).
     #[serde(default)]
     pub build: Option<String>,
+    /// It said BRIDGE_VERSION but is another build of it, so `bridge` counts it as one older.
+    #[serde(skip)]
+    pub older_build: bool,
     /// The playtest an Edit bridge started, "play", "run" or "multi", or "studio" for one the user
     /// started in Studio (bridge 20).
     #[serde(default)]
@@ -179,9 +182,25 @@ impl Reported {
     /// BRIDGE_VERSION than this Hangar's takes only what the version before it takes.
     fn effective<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
         let mut reported = Self::deserialize(from)?;
-        let build = reported.build.as_deref();
-        reported.bridge = reported.bridge.map(|version| crate::plugin::effective_version(version, build));
+        let (said, build) = (reported.bridge, reported.build.as_deref());
+        reported.bridge = said.map(|version| crate::plugin::effective_version(version, build));
+        reported.older_build = reported.bridge != said;
         Ok(reported)
+    }
+
+    /// The version it said, for what every build of a version does (see `Server::studio_only`).
+    pub fn said(&self) -> Option<u32> {
+        self.bridge.map(|version| version + u32::from(self.older_build))
+    }
+
+    /// The bridge it runs, as a message names it: "bridge 20", or "an older build of bridge 21",
+    /// never the version it counts as while its plugin says another.
+    pub fn runs(&self) -> String {
+        match (self.bridge.unwrap_or(0), self.said()) {
+            (_, Some(said)) if self.older_build => format!("an older build of bridge {said}"),
+            (0, _) => "bridge 0 (too old to report one)".into(),
+            (version, _) => format!("bridge {version}"),
+        }
     }
 }
 

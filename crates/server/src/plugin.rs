@@ -130,6 +130,14 @@ pub fn install_bridge(plugins: &Path, data_dir: &Path) -> Result<String, String>
     Ok(format!("Installed bridge {BRIDGE_VERSION}. Open Studios load it on their next start."))
 }
 
+/// Install this build of the bridge over an older one Hangar wrote (its record in bridge.json
+/// matches the file), so Studios load it on their next start. Hosts call it as they start. None,
+/// and nothing touched, for a plugin Hangar did not write, this build, or a newer bridge.
+pub fn update_bridge(plugins: &Path, data_dir: &Path) -> Option<Result<String, String>> {
+    let installed = installed_bridge(plugins, data_dir)?;
+    (installed.version() < BRIDGE_VERSION).then(|| install_bridge(plugins, data_dir))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,12 +198,21 @@ mod tests {
         assert_eq!(modules, expected);
         let built = BridgeBuild { bridge: BRIDGE_VERSION, size: file.len() as u64, build: Some(build) };
         assert_eq!(installed_bridge(&plugins, &data).map(|b| (b.version(), b)), Some((BRIDGE_VERSION, built)));
-        // A record from before builds were recorded counts as one older.
+        assert_eq!(update_bridge(&plugins, &data), None, "this build stays");
+        // A record from before builds were recorded counts as one older, and is updated.
         let old = serde_json::json!({ "bridge": BRIDGE_VERSION, "size": file.len() });
         std::fs::write(data.join("bridge.json"), old.to_string()).unwrap();
         assert_eq!(installed_bridge(&plugins, &data).map(|b| b.version()), Some(BRIDGE_VERSION - 1));
-        // A record left from another plugin file does not count.
+        assert!(update_bridge(&plugins, &data).is_some_and(|updated| updated.is_ok()));
+        assert_eq!(installed_bridge(&plugins, &data).map(|b| b.version()), Some(BRIDGE_VERSION));
+        // A newer bridge is left as it is.
+        let newer = serde_json::json!({ "bridge": BRIDGE_VERSION + 1, "size": file.len() });
+        std::fs::write(data.join("bridge.json"), newer.to_string()).unwrap();
+        assert_eq!(update_bridge(&plugins, &data), None);
+        // A record left from another plugin file does not count, and that plugin is never touched.
         std::fs::write(plugins.join(BRIDGE_PLUGIN), b"another plugin").unwrap();
         assert_eq!(installed_bridge(&plugins, &data), None);
+        assert_eq!(update_bridge(&plugins, &data), None);
+        assert_eq!(std::fs::read(plugins.join(BRIDGE_PLUGIN)).unwrap(), b"another plugin");
     }
 }

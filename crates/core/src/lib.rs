@@ -716,6 +716,10 @@ pub struct SyncStatus {
     /// bridge too old to report one.
     #[serde(default)]
     pub bridge: Option<u32>,
+    /// That bridge said this Hangar's version but is another build of it, so `bridge` counts it as
+    /// one older, and the window names it as an older build of this version.
+    #[serde(default)]
+    pub older_build: bool,
     /// What the user should know or do, in a sentence: Rojo waits for an answer in Studio, or a
     /// second tool writes to it.
     #[serde(default)]

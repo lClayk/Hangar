@@ -96,7 +96,8 @@ pub const NEW_SERVICE_BRIDGE: u32 = 20;
 /// place (`keys` in a patch); an older one would copy the whole model over it, so it never gets
 /// those updates.
 const SHARED_BRIDGE: u32 = 21;
-/// The first bridge that says what lives only in its Studio (see `Server::studio_only`).
+/// The first bridge that says what lives only in its Studio (see `Server::studio_only`). Every
+/// build of it answers, so a lane open across a Hangar update still saves and closes.
 const UNSAVED_BRIDGE: u32 = 21;
 /// How long an export or a render may take in Studio.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -754,7 +755,8 @@ impl State {
         let reported = first.map(|(_, b)| &b.status);
         let diverged = edits.iter().flat_map(|(_, b)| b.diverged.iter().cloned()).collect();
         let other_sync = edits.iter().find_map(|(_, b)| b.status.other_sync);
-        let outdated = edits.iter().filter(|(_, b)| b.sync.outdated).filter_map(|(_, b)| b.status.bridge).min();
+        let outdated = edits.iter().filter(|(_, b)| b.sync.outdated).map(|(_, b)| &b.status);
+        let outdated = outdated.min_by_key(|status| status.bridge).map(Reported::runs);
         let one_way = hangar && target.writeback && edits.iter().any(|(_, b)| b.syncs() && !b.writes());
         Some(Status {
             folder: target.folder.clone(),
@@ -772,11 +774,12 @@ impl State {
                 selection,
                 studios,
                 bridge: edits.first().map(|(_, b)| b.status.bridge.unwrap_or(0)),
+                older_build: edits.first().is_some_and(|(_, b)| b.status.older_build),
                 warning: other_sync
                     .map(|tool| two_syncs(tool, "Hangar"))
-                    .or(outdated.map(|version| {
+                    .or(outdated.map(|runs| {
                         format!(
-                            "A Studio runs Hangar bridge {version}, which misses some of what the files set, or of \
+                            "A Studio runs Hangar {runs}, which misses some of what the files set, or of \
                              where Studio and the files differ when it connects. Update the Hangar plugin, then \
                              restart that Studio."
                         )
@@ -871,14 +874,6 @@ fn stateless(node: &mut Value) {
     }
     if let Some(Value::Array(children)) = map.get_mut("children") {
         children.iter_mut().for_each(stateless);
-    }
-}
-
-/// A loaded bridge's version as an error says it: 0 is a bridge too old to report one.
-fn runs(loaded: u32) -> String {
-    match loaded {
-        0 => "0 (too old to report one)".into(),
-        version => version.to_string(),
     }
 }
 
@@ -2253,28 +2248,40 @@ impl Server {
         found.into_iter().map(open).collect()
     }
 
-    /// Fails with what to do when a bridge is older than `version`, which `what` needs.
+    /// Fails with what to do when a bridge counts as older than `version` (see `effective_version`),
+    /// which `what` needs.
     fn require(&self, bridge: u64, version: u32, what: &str) -> Result<(), String> {
+        self.require_by(bridge, version, what, |status| status.bridge)
+    }
+
+    /// `require`, with the version a bridge counts as read from what it reports by `loaded`.
+    fn require_by(
+        &self,
+        bridge: u64,
+        version: u32,
+        what: &str,
+        loaded: fn(&Reported) -> Option<u32>,
+    ) -> Result<(), String> {
         let state = self.lock();
         let b = state.bridges.get(&bridge).ok_or("That Studio's Hangar bridge is gone")?;
-        match b.status.bridge.unwrap_or(0) {
-            loaded if loaded < version => {
-                Err(format!("{what} needs Hangar bridge {version}; this Studio runs {}. {UPDATE_BRIDGE}", runs(loaded)))
-            }
-            _ => Ok(()),
+        match loaded(&b.status).unwrap_or(0) < version {
+            true => Err(format!(
+                "{what} needs Hangar bridge {version}; this Studio runs {}. {UPDATE_BRIDGE}",
+                b.status.runs()
+            )),
+            false => Ok(()),
         }
     }
 
     /// A command's error, said as the old bridge it is when an older bridge did not know the
     /// command (a tool added after it).
     fn unknown_to_old(&self, bridge: u64, error: String) -> String {
-        let loaded = self.lock().bridges.get(&bridge).map(|b| b.status.bridge.unwrap_or(0));
+        let loaded = self.lock().bridges.get(&bridge).map(|b| b.status.clone());
         let unknown = error.starts_with("Unknown Studio tool") || error.starts_with("Unknown Hangar bridge action");
         match loaded {
-            Some(loaded) if unknown && loaded < crate::plugin::BRIDGE_VERSION => format!(
-                "This Studio runs Hangar bridge {}, older than {} ({error}). {UPDATE_BRIDGE}",
-                runs(loaded),
-                crate::plugin::BRIDGE_VERSION
+            Some(loaded) if unknown && loaded.bridge.unwrap_or(0) < crate::plugin::BRIDGE_VERSION => format!(
+                "This Studio runs Hangar {}, older than this Hangar's ({error}). {UPDATE_BRIDGE}",
+                loaded.runs()
             ),
             _ => error,
         }
@@ -2355,11 +2362,12 @@ impl Server {
     }
 
     /// What lives only in the Studio of `bridge`, an Edit-mode one, which no file holds: asked as
-    /// Hangar closes a lane's Studio (see `unsaved` in HangarBridge.luau). Fails on an older bridge,
-    /// which cannot say.
+    /// Hangar closes a lane's Studio (see `unsaved` in HangarBridge.luau). Fails on a bridge before
+    /// UNSAVED_BRIDGE, which cannot say. Any build of it can, so an older one is asked too: what its
+    /// reply leaves out reads as not knowing.
     pub fn studio_only(&self, bridge: u64) -> Result<StudioOnly, String> {
         use base64::Engine as _;
-        self.require(bridge, UNSAVED_BRIDGE, "Saving it")?;
+        self.require_by(bridge, UNSAVED_BRIDGE, "Saving it", Reported::said)?;
         let (reply, upload) = self.link.run_uploading(bridge, "unsaved", json!({}), EXPORT_TIMEOUT)?;
         if reply.get("known") != Some(&Value::Bool(true)) {
             return Ok(StudioOnly::Unknown);

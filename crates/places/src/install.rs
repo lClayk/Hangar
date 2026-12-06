@@ -3,5 +3,6 @@
 
 pub use hangar_server::plugin::{
     BRIDGE_PLUGIN, BRIDGE_VERSION, BridgeBuild, bridge_plugin, install_bridge, installed_bridge, plugins_dir,
+    update_bridge,
 };
 pub use hangar_server::rojo::{ROJO_MODULE_VERSION, RojoBuild, has_rojo_manager, install_rojo, installed_rojo};

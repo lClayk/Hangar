@@ -540,12 +540,14 @@ fn last_agent<'a>(workspace: &'a hangar_core::Workspace, place: &str) -> Option<
 fn old_bridge(view: &Hangar, sync: &SyncStatus, id: ElementId, cx: &mut Context<Hangar>) -> Option<Div> {
     let loaded = sync.bridge.filter(|loaded| *loaded < view.bridge.bundled)?;
     let bundled = view.bridge.bundled;
-    let runs = match loaded {
-        0 => "an old bridge".to_string(),
-        loaded => format!("bridge {loaded}"),
+    // Never "bridge 20" for a build of 21 that only counts as 20.
+    let (runs, ships) = match loaded {
+        _ if sync.older_build => (format!("an older build of bridge {bundled}"), "a newer one".to_string()),
+        0 => ("an old bridge".to_string(), format!("bridge {bundled}")),
+        loaded => (format!("bridge {loaded}"), format!("bridge {bundled}")),
     };
     if view.bridge.current() {
-        let text = format!("Studio still runs {runs}. Restart it to load bridge {bundled}.");
+        let text = format!("Studio still runs {runs}. Restart it to load {ships}.");
         return Some(note("status-alert", c().orange, text));
     }
     let failed = match &view.bridge.last {
@@ -555,7 +557,7 @@ fn old_bridge(view: &Hangar, sync: &SyncStatus, id: ElementId, cx: &mut Context<
     let (text, color) = match failed {
         Some(error) => (format!("Could not update the bridge: {error}"), c().red),
         None => (
-            format!("Studio runs {runs}; Hangar ships {bundled}. Update it, then restart Studio to load it."),
+            format!("Studio runs {runs}; Hangar ships {ships}. Update it, then restart Studio to load it."),
             c().orange,
         ),
     };
