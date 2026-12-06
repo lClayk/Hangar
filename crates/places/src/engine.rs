@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::procs::{self, Job};
-use crate::{backups, pull, studio_process, unsaved};
+use crate::{backups, pull, studio_mcp, studio_process, unsaved};
 
 /// Tool servers take the first free port from here. Rojo Manager numbers its projects up from 34872.
 pub const FIRST_PORT: u16 = 34900;
@@ -1998,6 +1998,26 @@ impl Engine {
     /// Studios whose bridge is active, in Edit mode, the most recent first: what `import` reads.
     pub fn studios(&self) -> Vec<OpenStudio> {
         self.server.studios()
+    }
+
+    /// Save the place open in the target's Studio (the one a call aims at, see `aimed`) through
+    /// Roblox's Studio MCP, as File > Save does: a new version of a published place, never published,
+    /// or the place file it came from. Refused for a place file Hangar builds (a lane's, or a place's
+    /// that has no published place): the next open builds it again from the files.
+    pub fn save_studio(&self, id: &TargetId, notes: Option<&str>) -> Result<String, String> {
+        const BUILT: &str = "This Studio runs a place file Hangar builds from the files, which the next open builds \
+            again, so saving it would keep nothing. Keep work in files: instance save writes instances to model files.";
+        let bridge = self.server.edit_bridge(id)?;
+        let studio = self.studios().into_iter().find(|s| s.bridge == bridge);
+        let studio = studio.ok_or("That Studio's Hangar bridge is no longer connected.")?;
+        // The bridge names a place file by its file name, so a path in it is no file of Hangar's.
+        let built = !studio.name.contains(['/', '\\']) && self.data_dir.join("places").join(&studio.name).is_file();
+        let place = match studio.place_id {
+            0 if built => return Err(BUILT.into()),
+            0 => studio_mcp::Place::File(studio.name.clone()),
+            place_id => studio_mcp::Place::Published(place_id),
+        };
+        studio_mcp::save(&place, &studio.name, notes)
     }
 
     /// Make a Rojo project named `name` in `folder` (missing or empty) from the place open in the
