@@ -402,7 +402,7 @@ fn refs_outside_a_binary_model_go_as_rojo_attributes_naming_a_rojo_id() {
     let door = json!({
         "className": "Model",
         "attributes": { "Rojo_Target_PrimaryPart": "door-frame" },
-        "children": [{ "name": "Frame", "className": "Part", "id": "door-frame" }]
+        "children": [{ "name": "Frame", "className": "Part", "attributes": { "Rojo_Id": "door-frame" } }]
     });
     std::fs::write(dir.path().join("src/Door.model.json"), door.to_string()).unwrap();
     let value = |name: &str| json!({ "name": name, "className": "ObjectValue" });
