@@ -1,10 +1,10 @@
 //! Turns nodes into rbx-dom instances and binary files, resolving references the way Rojo does.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use rbx_dom_weak::types::{
-    CFrame, Color3, Color3uint8, ContentType, FontStyle, Matrix3, Ref, Variant, VariantType, Vector3,
+    Attributes, CFrame, Color3, Color3uint8, ContentType, FontStyle, Matrix3, Ref, Variant, VariantType, Vector3,
 };
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use rbx_reflection::{DataType, Scriptability};
@@ -105,32 +105,10 @@ impl<'a> DomBuilder<'a> {
     /// Inserts `node` under `parent`, with its descendants when `children` is set. With the node's
     /// `id`, every instance gets its id as the `HangarId` attribute.
     pub fn insert(&mut self, parent: Ref, node: &'a Node, id: Option<&str>, children: bool) -> Ref {
-        let mut builder = InstanceBuilder::with_property_capacity(node.class.as_str(), node.props.len() + 1)
+        let builder = InstanceBuilder::with_property_capacity(node.class.as_str(), node.props.len() + 2)
             .with_name(node.name.as_str());
-        for (key, value) in &node.props {
-            builder.add_property(key.as_str(), value.clone());
-        }
-        // Studio does not apply the saved pivot of a Model loaded without NeedsPivotMigration
-        // (rojo-rbx/rojo#628), and rbx_binary writes it only where some instance of the class has
-        // it. So every Model Hangar writes carries it: false, as Studio saves it.
-        if !node.props.contains_key("NeedsPivotMigration") && crate::value::is_a(&node.class, "Model") {
-            builder.add_property("NeedsPivotMigration", Variant::Bool(false));
-        }
-        let pivot = if self.pivots { saved_pivot(node) } else { None };
-        if id.is_some() || pivot.is_some() {
-            let mut attributes = match node.props.get("Attributes") {
-                Some(Variant::Attributes(a)) => a.clone(),
-                _ => Default::default(),
-            };
-            if let Some(id) = id {
-                attributes.insert(ID_ATTRIBUTE.to_string(), Variant::String(id.to_string()));
-            }
-            if let Some(pivot) = pivot {
-                attributes.insert(PIVOT_ATTRIBUTE.to_string(), Variant::CFrame(pivot));
-            }
-            builder.add_property("Attributes", attributes);
-        }
         let referent = self.dom.insert(parent, builder);
+        self.fill(referent, node, id, false);
         self.record(referent, node);
         if children {
             let ids = id.map(|id| child_ids(id, &node.children));
@@ -139,6 +117,41 @@ impl<'a> DomBuilder<'a> {
             }
         }
         referent
+    }
+
+    /// Gives the instance `referent` `node`'s properties: over its own with `keep` (an instance the
+    /// files share with a place, see `overlay`), else in their place. With the node's `id`, it gets
+    /// the id as the `HangarId` attribute.
+    fn fill(&mut self, referent: Ref, node: &Node, id: Option<&str>, keep: bool) {
+        let pivot = if self.pivots { saved_pivot(node) } else { None };
+        let Some(instance) = self.dom.get_by_ref_mut(referent) else { return };
+        let properties = &mut instance.properties;
+        if !keep {
+            properties.clear();
+        }
+        for (key, value) in &node.props {
+            properties.insert(key.as_str().into(), value.clone());
+        }
+        // Studio does not apply the saved pivot of a Model loaded without NeedsPivotMigration
+        // (rojo-rbx/rojo#628), and rbx_binary writes it only where some instance of the class has
+        // it. So every Model Hangar writes carries it: false, as Studio saves it.
+        if crate::value::is_a(&node.class, "Model") {
+            properties.entry("NeedsPivotMigration".into()).or_insert(Variant::Bool(false));
+        }
+        if id.is_none() && pivot.is_none() {
+            return;
+        }
+        let mut attributes = match properties.remove(&"Attributes".into()) {
+            Some(Variant::Attributes(attributes)) => attributes,
+            _ => Attributes::new(),
+        };
+        if let Some(id) = id {
+            attributes.insert(ID_ATTRIBUTE.to_string(), Variant::String(id.to_string()));
+        }
+        if let Some(pivot) = pivot {
+            attributes.insert(PIVOT_ATTRIBUTE.to_string(), Variant::CFrame(pivot));
+        }
+        properties.insert("Attributes".into(), Variant::Attributes(attributes));
     }
 
     fn record(&mut self, referent: Ref, node: &'a Node) {
@@ -155,34 +168,34 @@ impl<'a> DomBuilder<'a> {
     }
 
     /// Builds `node`'s children (ids from `id`) under `parent`, an instance of the dom the builder
-    /// holds, the way Rojo serves files into an open place: each child replaces the instance of
-    /// its name and class there, and the instance's other children stay only where the files do
-    /// not own them (`$ignoreUnknownInstances`, and the DataModel's services). Services and
-    /// Terrain, which Studio never makes twice, keep their instance with the files' properties over
-    /// its own. With an empty `parent` this is `insert` of every child.
+    /// holds, the way Rojo serves files into an open place: each child takes the instance of its
+    /// name and class there (in order, for siblings alike), its children the same way, so a
+    /// reference into what the files hold still points at it. An instance the files own gets
+    /// exactly the files' properties, and its other children go. One they share with the place
+    /// keeps its own properties, attributes and tags where the files set none, and its other
+    /// children: a service or Terrain, which Studio never makes twice, and a node with
+    /// `$ignoreUnknownInstances`. The DataModel keeps its other services. With an empty `parent`
+    /// this is `insert` of every child.
     pub fn overlay(&mut self, parent: Ref, node: &'a Node, id: &str) {
         let at_root = parent == self.dom.root_ref();
-        let mut existing = children_of(&self.dom, parent);
+        let mut existing: HashMap<(String, String), VecDeque<Ref>> = HashMap::new();
+        for referent in children_of(&self.dom, parent) {
+            if let Some(instance) = self.dom.get_by_ref(referent) {
+                let key = (instance.name.clone(), instance.class.to_string());
+                existing.entry(key).or_default().push_back(referent);
+            }
+        }
         for (child, child_id) in node.children.iter().zip(child_ids(id, &node.children)) {
-            let found = existing.iter().position(|r| is_like(&self.dom, *r, child)).map(|at| existing.remove(at));
-            let singleton = (at_root && crate::value::is_service(&child.class)) || child.class == "Terrain";
-            match found {
-                Some(base) if singleton => {
-                    self.adopt(base, child, &child_id);
+            let alike = existing.get_mut(&(child.name.clone(), child.class.clone()));
+            match alike.and_then(VecDeque::pop_front) {
+                Some(base) => {
+                    let services = at_root && crate::value::is_service(&child.class);
+                    let shared = services || child.class == "Terrain" || child.ignore_unknown;
+                    self.fill(base, child, Some(&child_id), shared);
+                    self.record(base, child);
                     self.overlay(base, child, &child_id);
                 }
-                Some(base) if child.ignore_unknown => {
-                    let instance = self.insert(parent, child, Some(&child_id), false);
-                    for kept in children_of(&self.dom, base) {
-                        self.dom.transfer_within(kept, instance);
-                    }
-                    self.dom.destroy(base);
-                    self.overlay(instance, child, &child_id);
-                }
-                found => {
-                    if let Some(base) = found {
-                        self.dom.destroy(base);
-                    }
+                None => {
                     self.insert(parent, child, Some(&child_id), true);
                 }
             }
@@ -190,30 +203,13 @@ impl<'a> DomBuilder<'a> {
         if at_root || node.ignore_unknown {
             return;
         }
-        for left in existing {
+        for left in existing.into_values().flatten() {
             // Terrain and the Camera are Workspace's own in Studio, which never removes them.
             let class = self.dom.get_by_ref(left).map(|i| i.class.as_str()).unwrap_or_default();
             if !(node.class == "Workspace" && matches!(class, "Terrain" | "Camera")) {
                 self.dom.destroy(left);
             }
         }
-    }
-
-    /// Takes `referent`, an instance already in the dom, as `node`'s (see `overlay`): the node's
-    /// properties over its own, and its `id`.
-    fn adopt(&mut self, referent: Ref, node: &'a Node, id: &str) {
-        if let Some(instance) = self.dom.get_by_ref_mut(referent) {
-            for (key, value) in &node.props {
-                instance.properties.insert(key.as_str().into(), value.clone());
-            }
-            let mut attributes = match instance.properties.get(&"Attributes".into()) {
-                Some(Variant::Attributes(a)) => a.clone(),
-                _ => Default::default(),
-            };
-            attributes.insert(ID_ATTRIBUTE.to_string(), Variant::String(id.to_string()));
-            instance.properties.insert("Attributes".into(), Variant::Attributes(attributes));
-        }
-        self.record(referent, node);
     }
 
     /// Sets Ref properties: a model file's own refs, then `Rojo_Target_<Property>` attributes, which
@@ -244,11 +240,6 @@ impl<'a> DomBuilder<'a> {
         }
         self.dom
     }
-}
-
-/// Whether `referent` is an instance of `node`'s name and class.
-fn is_like(dom: &WeakDom, referent: Ref, node: &Node) -> bool {
-    dom.get_by_ref(referent).is_some_and(|i| i.name == node.name && i.class == node.class)
 }
 
 /// The children of `of`, as they are now.

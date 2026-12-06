@@ -400,20 +400,24 @@ fn place_files_carry_ids_and_server_storage_attributes() {
 #[test]
 fn place_files_build_over_a_base_place_as_rojo_serves() {
     use rbx_dom_weak::InstanceBuilder;
-    use rbx_dom_weak::types::{Attributes, Ref};
+    use rbx_dom_weak::types::{Attributes, Ref, Tags};
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("src/shared")).unwrap();
     std::fs::create_dir_all(dir.path().join("src/server")).unwrap();
     write(&dir.path().join("src/shared/Util.luau"), "return 1");
     write(&dir.path().join("src/server/Main.server.luau"), "print(1)");
+    write(&dir.path().join("src/Hud.luau"), "return 2");
     let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel",
         "ReplicatedStorage": {"$className": "ReplicatedStorage", "Shared": {"$path": "src/shared"}},
         "ServerScriptService": {"$className": "ServerScriptService", "$path": "src/server"},
+        "StarterGui": {"$className": "StarterGui", "HUD": {"$className": "ScreenGui",
+            "$ignoreUnknownInstances": true, "$properties": {"DisplayOrder": 5}, "Main": {"$path": "src/Hud.luau"}}},
         "Workspace": {"$className": "Workspace", "$properties": {"Gravity": 100}}}}"#;
     write(&dir.path().join("default.project.json"), project);
     let tree = open(dir.path());
 
-    // The published place: a map, Studio-made UI, an old copy of the files, a stale id and token.
+    // The published place: a map, Studio-made UI, an old copy of the files with references into
+    // it, a stale id and token.
     let marked = |key: &str, value: &str| {
         let mut attributes = Attributes::new();
         attributes.insert(key.into(), Variant::String(value.into()));
@@ -428,8 +432,17 @@ fn place_files_build_over_a_base_place_as_rojo_serves() {
     base.insert(workspace, InstanceBuilder::new("Terrain").with_name("Terrain"));
     base.insert(workspace, InstanceBuilder::new("ObjectValue").with_name("Spawn").with_property("Value", map));
     let storage = base.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
-    base.insert(storage, folder("Shared").with_child(folder("Old")));
-    base.insert(storage, folder("StudioUI"));
+    let shared = base.insert(storage, folder("Shared").with_child(folder("Old")));
+    let util = InstanceBuilder::new("ModuleScript").with_name("Util");
+    let util = util.with_property("Source", Variant::String("return 0".into()));
+    let util = base.insert(shared, util.with_property("Attributes", marked("Stale", "yes")));
+    let gui = base.insert(root, InstanceBuilder::new("StarterGui").with_name("StarterGui"));
+    let hud = InstanceBuilder::new("ScreenGui").with_name("HUD").with_property("ResetOnSpawn", false);
+    let hud = hud.with_property("DisplayOrder", 1i32).with_property("Attributes", marked("Theme", "dark"));
+    let hud = base.insert(gui, hud.with_property("Tags", Tags::from(vec!["UI".to_string()])));
+    base.insert(hud, InstanceBuilder::new("Frame").with_name("Panel"));
+    let link = |name: &str, to: Ref| InstanceBuilder::new("ObjectValue").with_name(name).with_property("Value", to);
+    base.insert(storage, folder("StudioUI").with_child(link("ToUtil", util)).with_child(link("ToHud", hud)));
     let scripts = base.insert(root, InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"));
     base.insert(scripts, InstanceBuilder::new("Script").with_name("Old"));
     base.insert(root, InstanceBuilder::new("Lighting").with_name("Lighting").with_property("Brightness", 3f32));
@@ -451,7 +464,8 @@ fn place_files_build_over_a_base_place_as_rojo_serves() {
     };
     let property = |r: Ref, key: &str| dom.get_by_ref(r).unwrap().properties.get(&key.into()).cloned();
     let root = dom.root_ref();
-    assert_eq!(names(root), ["Lighting", "ReplicatedStorage", "ServerScriptService", "ServerStorage", "Workspace"]);
+    let kinds = ["Lighting", "ReplicatedStorage", "ServerScriptService", "ServerStorage", "StarterGui", "Workspace"];
+    assert_eq!(names(root), kinds);
 
     // Workspace keeps its map and Terrain, takes the files' properties and its id.
     let workspace = child(root, "Workspace").unwrap();
@@ -467,8 +481,26 @@ fn place_files_build_over_a_base_place_as_rojo_serves() {
     assert_eq!(names(storage), ["Shared", "StudioUI"]);
     let shared = child(storage, "Shared").unwrap();
     assert_eq!(names(shared), ["Util"]);
-    assert_eq!(attribute(&dom, child(shared, "Util").unwrap(), ID_ATTRIBUTE), Some(Variant::String(id(&tree, UTIL))));
+    let util = child(shared, "Util").unwrap();
+    assert_eq!(attribute(&dom, util, ID_ATTRIBUTE), Some(Variant::String(id(&tree, UTIL))));
     assert_eq!(names(child(root, "ServerScriptService").unwrap()), ["Main"]);
+    // An instance the files own is exactly theirs, but stays the same instance, so a reference into
+    // it from the rest of the place still points at it.
+    assert_eq!(property(util, "Source"), Some(Variant::String("return 1".into())));
+    assert_eq!(attribute(&dom, util, "Stale"), None);
+    let studio_ui = child(storage, "StudioUI").unwrap();
+    assert_eq!(property(child(studio_ui, "ToUtil").unwrap(), "Value"), Some(Variant::Ref(util)));
+
+    // One with $ignoreUnknownInstances is shared: it keeps its own properties, attributes, tags and
+    // children beside the files', and references to it.
+    let hud = child(child(root, "StarterGui").unwrap(), "HUD").unwrap();
+    assert_eq!(property(child(studio_ui, "ToHud").unwrap(), "Value"), Some(Variant::Ref(hud)));
+    assert_eq!(names(hud), ["Main", "Panel"]);
+    assert_eq!(property(hud, "DisplayOrder"), Some(Variant::Int32(5)));
+    assert_eq!(property(hud, "ResetOnSpawn"), Some(Variant::Bool(false)));
+    assert_eq!(property(hud, "Tags"), Some(Variant::Tags(Tags::from(vec!["UI".to_string()]))));
+    assert_eq!(attribute(&dom, hud, "Theme"), Some(Variant::String("dark".into())));
+    assert_eq!(attribute(&dom, hud, ID_ATTRIBUTE), Some(Variant::String(id(&tree, "StarterGui/HUD"))));
 
     // The rest of the place is as it was, with this Studio's token.
     assert_eq!(property(child(root, "Lighting").unwrap(), "Brightness"), Some(Variant::Float32(3.0)));

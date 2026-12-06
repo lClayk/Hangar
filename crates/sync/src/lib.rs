@@ -408,8 +408,8 @@ impl Tree {
     }
 
     /// `place_file`, built over `base`, a place file (a lane's published place), as Rojo serves into
-    /// an open place: the files replace what they own, and the rest of the place stays as it is
-    /// (see `DomBuilder::overlay`). So what Studio loads matches the tree, and needs no hydrate.
+    /// an open place: the files go into the instances they name, and the rest of the place stays as
+    /// it is (see `DomBuilder::overlay`). So what Studio loads matches the tree, and needs no hydrate.
     pub fn place_file_over(
         &self,
         base: Option<&[u8]>,
