@@ -13,6 +13,10 @@ struct TestHost {
     keep_cursor: std::sync::atomic::AtomicBool,
     /// The files `open_script` was asked to open.
     opened: Mutex<Vec<PathBuf>>,
+    /// Each bridge's Studio process and the Edit Studio's it belongs to (see `Route::studio`), and
+    /// the Edit Studio's process Output comes from.
+    processes: Mutex<HashMap<u64, (u32, u32)>>,
+    output_studio: Mutex<Option<u32>>,
 }
 
 impl TestHost {
@@ -30,15 +34,17 @@ impl Host for Arc<TestHost> {
     fn emit(&self, event: Event) {
         self.events.lock().unwrap().push(event);
     }
-    fn route(&self, _: u64, poll: &Poll, _: Option<Connection>) -> Route {
+    fn route(&self, bridge: u64, poll: &Poll, _: Option<Connection>) -> Route {
         let target = self.find(poll.place_id, poll.place_name.as_deref());
-        Route { target, pid: None, opened: poll.place_id == 0 }
+        let (pid, studio) = self.processes.lock().unwrap().get(&bridge).copied().unzip();
+        Route { target, pid, studio, opened: poll.place_id == 0 }
     }
     fn rojo_offer(&self, _: u64) -> Option<RojoOffer> {
         self.rojo.lock().unwrap().clone()
     }
-    fn route_output(&self, batch: &OutputBatch, _: Option<Connection>) -> Option<TargetId> {
-        self.find(batch.place_id, batch.place_name.as_deref())
+    fn route_output(&self, batch: &OutputBatch, _: Option<Connection>) -> Route {
+        let target = self.find(batch.place_id, batch.place_name.as_deref());
+        Route { target, studio: *self.output_studio.lock().unwrap(), ..Route::default() }
     }
     fn bridge_keeps_cursor(&self, _: u64) -> bool {
         self.keep_cursor.load(std::sync::atomic::Ordering::SeqCst)
@@ -149,6 +155,51 @@ fn output_and_playtests_reach_the_target_of_their_studio() {
 }
 
 #[test]
+fn a_picked_studio_reaches_its_own_playtest_and_output() {
+    let (_dir, server, host, lane) = hangar_lane();
+    // Two Studios on the lane run a multiplayer playtest each, whose servers are processes of their own.
+    host.processes.lock().unwrap().extend([(1, (100, 100)), (2, (200, 200)), (3, (300, 100)), (4, (400, 200))]);
+    let edit = |playtest: Option<&str>| Poll {
+        status: Reported { bridge: Some(CLIENT_BRIDGE), playtest: playtest.map(str::to_string), ..Reported::default() },
+        ..poll(0, Some(FILE), Context::Edit)
+    };
+    let playing = |players: u64| Poll {
+        status: Reported { bridge: Some(CLIENT_BRIDGE), players: Some(players), ..Reported::default() },
+        ..poll(0, Some(FILE), Context::Server)
+    };
+    server.report_bridge(1, edit(Some("multi")), None);
+    server.report_bridge(2, edit(Some("multi")), None);
+    server.report_bridge(3, playing(2), None);
+    server.report_bridge(4, playing(3), None);
+    assert_eq!(server.server_bridge(&lane), Ok(3), "the first Studio's, though the other's reported last");
+    assert_eq!(aimed(Some(2), || server.server_bridge(&lane)), Ok(4));
+    assert_eq!(server.status(&lane).unwrap().playtest, Some(Playtest::Multiplayer(2)));
+    assert_eq!(aimed(Some(2), || server.playtest(&lane)), Ok(Some(Playtest::Multiplayer(3))));
+
+    // Each reads its own Studio's Output and its playtest's.
+    let batch = |text: &str| OutputBatch {
+        place_id: 0,
+        place_name: Some(FILE.into()),
+        context: Context::Server,
+        lines: vec![ReportedLine { text: text.into(), kind: Level::Output }],
+    };
+    for (studio, text) in [(100, "first"), (200, "second")] {
+        *host.output_studio.lock().unwrap() = Some(studio);
+        server.report_output(batch(text), None);
+    }
+    let read = ReadOutput { after: None, limit: None, level: None, oldest: false };
+    let texts = |page: Result<OutputPage, String>| page.unwrap().lines.into_iter().map(|l| l.text).collect::<Vec<_>>();
+    assert_eq!(texts(server.output(&lane, &read)), ["first"]);
+    assert_eq!(texts(aimed(Some(2), || server.output(&lane, &read))), ["second"]);
+
+    // The first Studio's playtest ends: its server goes, and the second's plays on.
+    server.report_bridge(1, edit(None), None);
+    let ended = server.server_bridge(&lane).unwrap_err();
+    assert!(ended.starts_with("No playtest is running"), "{ended}");
+    assert_eq!(aimed(Some(2), || server.server_bridge(&lane)), Ok(4));
+}
+
+#[test]
 fn patches_queue_for_every_studio_until_each_applies_them() {
     let (dir, server, host, lane) = hangar_lane();
     assert!(dir.path().join("game/sourcemap.json").is_file(), "the sourcemap is written");
@@ -175,11 +226,13 @@ fn patches_queue_for_every_studio_until_each_applies_them() {
 
     server.report_bridge(1, synced(Some(1)), None);
     assert_eq!(next(&server, 1), None);
-    // The barrier waits for the poll that says how the hydrate went: it may have to choose a side.
-    assert_eq!(server.synced(&lane), Ok(false));
+    // A call in that Studio waits for the poll that says how the hydrate went: it may have to choose
+    // a side. The first Studio's calls do not wait on it.
+    assert_eq!(server.synced(&lane), Ok(true));
+    assert_eq!(aimed(Some(2), || server.synced(&lane)), Ok(false));
     let hydrated = Poll { hydrated: Some(Hydrated { matched: 2, missing: 0, extra: 0 }), ..synced(None) };
     server.report_bridge(2, hydrated, None);
-    assert_eq!(server.synced(&lane), Ok(true));
+    assert_eq!(aimed(Some(2), || server.synced(&lane)), Ok(true));
     assert_eq!(server.status(&lane).unwrap().sync.state, SyncState::Connected);
 
     // A patch the Studio failed to apply is reported, and the Studio matches the tree again.
@@ -239,7 +292,7 @@ fn a_studio_whose_bridge_skips_service_properties_is_told_to_update() {
 }
 
 #[test]
-fn the_barrier_waits_for_every_studio_and_names_why_one_cannot_sync() {
+fn the_barrier_waits_for_the_studio_a_call_uses_and_names_why_it_cannot_sync() {
     let (_dir, server, _host, lane) = hangar_lane();
     server.report_bridge(1, synced(None), None);
     assert_eq!(server.sync_barrier(&lane, Duration::ZERO), Ok(0));
@@ -259,11 +312,13 @@ fn the_barrier_waits_for_every_studio_and_names_why_one_cannot_sync() {
     assert_eq!(server.sync_barrier(&lane, Duration::from_secs(5)), Ok(1));
     studio.join().unwrap();
 
-    // A Studio whose bridge cannot sync fails at once, not after the timeout.
+    // A Studio whose bridge cannot sync fails at once, not after the timeout; another Studio's
+    // calls do not wait on it.
     let old = Poll { status: Reported { bridge: Some(3), ..Reported::default() }, ..synced(None) };
     server.report_bridge(2, old, None);
+    assert_eq!(server.sync_barrier(&lane, Duration::ZERO), Ok(1));
     let started = Instant::now();
-    let error = server.sync_barrier(&lane, Duration::from_secs(5)).unwrap_err();
+    let error = aimed(Some(2), || server.sync_barrier(&lane, Duration::from_secs(5))).unwrap_err();
     assert!(error.contains("runs Hangar bridge 3"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(2));
 }
@@ -645,7 +700,8 @@ fn in_team_create_a_studio_locked_out_does_not_sync() {
     let status = server.status(&lane).unwrap();
     assert_eq!(status.sync.locked_by.as_deref(), Some("Alex Rivera"));
     assert!(status.sync.studios.is_empty(), "it is not one of the lane's syncing Studios");
-    assert_eq!(server.synced(&lane), Ok(true));
+    let synced = server.synced(&lane).unwrap_err();
+    assert!(synced.ends_with("does not sync: in Team Create, Alex Rivera's Studio holds the sync lock"), "{synced}");
     // Once it holds the lock, it syncs.
     server.report_bridge(1, bridge6(0, Some(FILE), Context::Edit), None);
     assert_eq!(server.status(&lane).unwrap().sync.locked_by, None);
@@ -678,7 +734,9 @@ fn a_studio_on_a_place_the_project_refuses_takes_tools_but_does_not_sync() {
     let status = server.status(&place).unwrap();
     assert!(status.sync.studios.is_empty(), "it is not one of the place's syncing Studios");
     assert_eq!(status.edit_bridge, Some(2), "tools still reach it");
-    assert_eq!(server.synced(&place), Ok(true), "and wait on nothing");
+    // A call there, such as a render, hears that it does not sync instead of that it synced.
+    let synced = server.synced(&place).unwrap_err();
+    assert!(synced.contains("does not sync: the project's blockedPlaceIds lists place 123456"), "{synced}");
     let refused = "Not syncing this Studio: the project's blockedPlaceIds lists place 123456";
     assert_eq!(server.logs(&place).iter().filter(|l| l.text == refused).count(), 1, "said once");
 }

@@ -818,7 +818,27 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<Reply, String> 
         Some(Value::String(owner)) if hangar_control::valid_owner(&owner) => Some(owner),
         Some(_) => return Err(format!("owner takes 1 to {} letters, digits, - and _.", hangar_control::MAX_OWNER)),
     };
-    hangar_control::with_owner(owner, || run_owned(session, name, &args))
+    let mut reply = hangar_control::with_owner(owner.clone(), || run_owned(session, name, &args))?;
+    let mut owners = session.owners();
+    match owner {
+        // An owner's lane open gives it a lane of its own, and its close ends it.
+        Some(owner) if name == "lane" => match args.get("action").and_then(Value::as_str) {
+            Some("open") => _ = owners.insert(owner),
+            Some("close") => _ = owners.remove(&owner),
+            _ => {}
+        },
+        // A call that forgets its owner works in the connection's own lane, maybe another Studio.
+        None if name != "lane" && OWNED.contains(&name) && !owners.is_empty() => {
+            let held = owners.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+            let _ = write!(
+                reply.text,
+                "\nThis call named no owner, so it worked in this connection's own lane, not in the lane of {held}. \
+                 A subagent passes its owner on every call."
+            );
+        }
+        _ => {}
+    }
+    Ok(reply)
 }
 
 /// `run`, as the owner the tool call has.

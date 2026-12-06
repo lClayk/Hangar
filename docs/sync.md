@@ -115,7 +115,11 @@ opened it.
 A playtest's server posts `/serves` with `"context": "server"` and starts its bridge when an Edit
 bridge of the same place ID (any unpublished one, for an unpublished place) is connected to that
 host. Nothing about it goes into the place, so a save or publish keeps no marker; older bridges
-marked ServerStorage with `HangarActive`, which the bridge removes as it loads.
+marked ServerStorage with `HangarActive`, which the bridge removes as it loads. The app routes each
+playtest bridge and Output batch to the Edit Studio process that runs the playtest
+(`Route::studio`: its own for a solo playtest, the parent for a multiplayer one's processes), so a
+call aimed at one of two Studios sharing a target reaches that Studio's playtest server and reads
+that Studio's Output, and two playtests on one target never cross.
 
 `places open` of one of the game's places, and `lane open`, answer once that Studio's bridge
 reports, never waiting for sync: the Studio tools pass the sync barrier themselves (Hangar sync's;
@@ -211,14 +215,18 @@ Bridge 5 adds:
 ## Sync barrier
 
 `run_luau` (Edit mode) and starting a playtest first flush the watcher, then wait (10 s at most)
-until every Studio of the target reports `synced >= revision`. An agent that edits a file and then
-runs Luau always runs against its edit. A Studio handed a hydrate counts once its next poll says how
+until the Studio the call uses (the one picked by its number, else the target's first) reports
+`synced >= revision`; the target's other Studios show in sync status. An agent that edits a file
+and then runs Luau always runs against its edit. A Studio handed a hydrate counts once its next poll says how
 the hydrate went, so nothing runs before it matched or before it has to choose a side (Bridge 7). A
 Studio with an old bridge or a failed patch fails the barrier at once with that reason; a timeout
 names the revision the Studio is at. A barrier that fails stops a Studio tool that changes the place
 and a playtest; `run_luau` and the tools that only read run anyway, their reply carrying why
-(`unsynced`), so an agent can look into a sync that is stuck. A render waits for the barrier but
-never fails on it. With Rojo, Argon or a custom command syncing the place, Hangar
+(`unsynced`), so an agent can look into a sync that is stuck. A Studio that takes no file changes
+(Team Create's lock is another Studio's, or the place rules refuse it) fails the barrier at once
+with that reason, while tools and playtests still run there, saying it does not sync. A render
+waits for the barrier but never fails on it: it reports synced only when its Studio applied the
+latest revision, else why not. With Rojo, Argon or a custom command syncing the place, Hangar
 hears nothing back, so `sync barrier` answers `{ unverified }` with why, and Edit-mode Studio tools,
 run_luau and a playtest an agent starts say so too.
 
@@ -387,7 +395,8 @@ syncs. The lock goes when its Studio closes.
 A project's `servePlaceIds` and `blockedPlaceIds` hold as in Rojo: a Studio on a published place
 the first leaves out or the second lists stays connected, so Studio tools, run_luau and playtests
 reach it, but it gets no hydrate, no patches and no writeback, and is not one of the target's
-Studios (`SyncStatus::studios`, the barrier). The target's log says why once. An unpublished place
+Studios (`SyncStatus::studios`); a barrier for a call there fails with the refusal. The target's
+log says why once. An unpublished place
 (PlaceId 0, such as a place file Hangar built) always syncs. An edit to the rules takes effect on
 each Studio's next poll.
 
@@ -643,7 +652,7 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   user started (`StudioTestService.EditModeActive` is false), and `playtestError` when one Hangar
   asked for did not start; a playtest's server reports its live `players`. The host's playtest is the
   Edit bridge's, else, while a playtest server reports, one with that server's players. When the
-  Edit bridge reports its playtest over, the host drops the target's server bridges, and a server
+  Edit bridge reports its playtest over, the host drops its playtest's server bridges, and a server
   bridge posts `/disconnect` as it unloads. A start refuses while a playtest runs, ignores server
   bridges from before it, and ends early on `playtestError`.
 - **Values.** Luau's return values are walked (8 deep, 5000 values), Roblox values written as `set`

@@ -130,9 +130,10 @@ Cloud here: you work in Studio itself with the Studio tools, in a Studio connect
 tools use it; with several, they list them and you pick one with lane open (studio takes its number, place its name \
 or place ID). places lists them too. You stay in the Studio you work in until it closes. What you change lives in its \
 place, so the user saves it in Studio. In a Studio of a game in Hangar you join that game while you work there: the \
-user sees what you do under it and can revert your Studio changes. places open opens a published place, a temporary \
-baseplate or a place file in your folder. Tools that need a game say so: a folder with a Rojo project file, or one \
-the user sets as a game's folder in Hangar, brings files, sync, lanes, tasks and Open Cloud.";
+user sees what you do under it and can revert your Studio changes, and subagents sharing your connection stay in that \
+game. places open opens a published place, a temporary baseplate or a place file in your folder. Tools that need a \
+game say so: a folder with a Rojo project file, or one the user sets as a game's folder in Hangar, brings files, sync, \
+lanes, tasks and Open Cloud.";
 
 const STUDIO: &str = "Studio tools work on the connected Studio's place. Instances are named by their path from the \
 DataModel, Workspace/Map/Door, as tree and search show them (Studio's dotted Workspace.Map.Door works too; a / or \\ \

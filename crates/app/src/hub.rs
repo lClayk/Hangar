@@ -1910,12 +1910,14 @@ impl Hub {
     /// Joins a session outside every game folder to the game whose Studio it works in, or leaves the
     /// game it joined once it works in none of that game's Studios. Its entries there leave as at
     /// the end of a session, and it starts a new one in the game it joins, listed at once since it
-    /// names no task. The session's own lane decides, else an owner's.
+    /// names no task. Its lanes are in one game at most (see `enter_studio`): the first in a game
+    /// decides, the session's own before an owner's.
     fn settle_game(&self, session: SessionId) {
         let mut state = self.lock();
         let Some(s) = state.sessions.get(&session).filter(|s| s.workspace.is_none()) else { return };
-        let lane = s.lanes.get(&None).or_else(|| s.lanes.values().next()).cloned();
-        let game = lane.as_ref().and_then(|lane| game_of(&state.account, &lane.target));
+        let mut lanes = s.lanes.get(&None).into_iter().chain(s.lanes.values());
+        let found = lanes.find_map(|lane| Some((game_of(&state.account, &lane.target)?, lane.clone())));
+        let (game, lane) = found.unzip();
         if game == s.joined {
             return;
         }
@@ -2110,11 +2112,11 @@ impl Hub {
     }
 
     /// The call's lane (see `lane_of`) for Luau or a Studio tool in `context`; a playtest's server
-    /// needs one running.
+    /// needs one running in the lane's Studio (the picked one, while several share its place).
     fn playing_lane(&self, session: SessionId, context: LuauContext) -> Result<SessionLane, ControlError> {
         let lane = self.lane_of(session)?;
-        let playing = self.engine.status(&lane.target).is_some_and(|s| s.playtest.is_some());
-        if context == LuauContext::Server && !playing {
+        let idle = matches!(lane.run(|target| self.engine.playtest(target)), Ok(None));
+        if context == LuauContext::Server && idle {
             return Err(ControlError::bad(
                 "No playtest is running. Start one with playtest, then use its server (context server).",
             ));
@@ -2339,7 +2341,7 @@ impl Hub {
     fn session_skills(&self, session: SessionId) -> Result<Vec<hangar_core::Skill>, ControlError> {
         let state = self.lock();
         let s = Self::session(&state, session)?;
-        let Some(workspace) = s.workspace else { return Ok(Vec::new()) };
+        let Some(workspace) = s.game() else { return Ok(Vec::new()) };
         let w = state.account.workspaces.iter().find(|w| w.id == workspace);
         let w = w.ok_or_else(|| ControlError::bad("The game is gone"))?;
         Ok(w.folder.as_deref().map(skills::load_game).unwrap_or_default())
@@ -2855,7 +2857,7 @@ impl Handler for Hub {
                 (true, players, lane.run(|target| self.engine.start_playtest(target, mode)))
             }
             Playtest::Stop => {
-                let playtest = self.engine.status(target).and_then(|s| s.playtest);
+                let playtest = lane.run(|target| self.engine.playtest(target)).ok().flatten();
                 let stopped = lane.run(|target| self.engine.stop_playtest(target));
                 (false, playtest.map_or(1, hangar_places::Playtest::players), stopped)
             }
@@ -3121,7 +3123,8 @@ impl Handler for Hub {
         match call {
             SyncCall::Status => {
                 let (lane, places) = {
-                    let state = self.lock();
+                    let mut state = self.lock();
+                    self.moved(&mut state, session)?;
                     let s = Self::session(&state, session)?;
                     let w = state.account.workspaces.iter().find(|w| Some(w.id) == s.workspace);
                     let places: Vec<(String, TargetId)> = w.map_or_else(Vec::new, |w| {
@@ -3681,11 +3684,34 @@ impl Hub {
         keep_cursor: Option<bool>,
     ) -> Result<Option<Lane>, ControlError> {
         let owner = caller();
+        // A session outside every game records in the one game it joined, so its lanes stay in one
+        // game (see `settle_game`). A Studio target made for this one goes again.
+        let other = {
+            let state = self.lock();
+            let s = Self::session(&state, session)?;
+            let game = game_of(&state.account, &lane.target).filter(|_| s.workspace.is_none());
+            let others = s.lanes.iter().filter(|(held, _)| **held != owner);
+            let mut games = others.filter_map(|(_, held)| game_of(&state.account, &held.target));
+            let other = games.find(|other| game.is_some_and(|game| game != *other));
+            other.and_then(|other| state.account.workspaces.iter().find(|w| w.id == other)).map(|w| w.name.clone())
+        };
+        if let Some(other) = other {
+            if lane.target.place.starts_with(STUDIO_KEY) {
+                self.close_lanes(vec![lane.target]);
+            }
+            return Err(ControlError::bad(format!(
+                "Another agent on this connection works in {other}'s Studio. Agents sharing one connection work in \
+                 one game at a time, so its activity stays with that game: close that lane first, or work in this \
+                 Studio from a connection of your own."
+            )));
+        }
         let (before, held) = {
             let mut state = self.lock();
             Self::session(&state, session)?;
             let s = state.sessions.get_mut(&session).expect("checked above");
-            let held = s.works_in(&lane.target);
+            // Its own lane on the same target is not shared, as when lane open runs again after the
+            // session registered anew (see `told`).
+            let held = s.lanes.iter().any(|(held, l)| *held != owner && l.target == lane.target);
             let before = s.set_lane(&owner, Some(lane.clone()));
             if let Some((workspace, agent)) = s.game().zip(s.agent())
                 && let Some((w, a)) = find(&state.account, workspace, agent)
@@ -3763,10 +3789,18 @@ impl Hub {
     }
 
     /// Adds `kind` to the session's current entry's activity, and tells the window.
-    /// Outside every game it goes to the game the session joined, if any (see `settle_game`).
+    /// Outside every game it goes to the game of the lane the call used, which is the game the
+    /// session joined (see `settle_game`), and nowhere for a Studio of no game; a call with no lane
+    /// left (one that closed it) goes to the joined game.
     fn record(&self, session: SessionId, kind: EventKind) {
         let mut state = self.lock();
-        let Some(game) = state.sessions.get(&session).and_then(Session::game) else { return };
+        let Some(s) = state.sessions.get(&session) else { return };
+        let used = s.lane(&caller()).map(|lane| game_of(&state.account, &lane.target));
+        let game = match s.workspace {
+            Some(game) => Some(game),
+            None => used.map_or(s.joined, |used| used.filter(|game| s.joined == Some(*game))),
+        };
+        let Some(game) = game else { return };
         if let Ok((workspace, agent)) = self.entry(&mut state, session, game) {
             self.push_event(&mut state, workspace, agent, kind);
         }
@@ -5686,6 +5720,43 @@ mod tests {
         assert_eq!(lane_folder(&game, &root.join("Elsewhere").join("Lobby"), &copy), None);
         let shouted = root.join("work").join("mygame-fix");
         assert_eq!(lane_key(&copy), lane_key(&shouted), "one lane per working copy");
+    }
+
+    #[test]
+    fn a_session_outside_every_game_records_under_the_game_of_the_lane_used() {
+        let (dir, hub) = hub();
+        let outside = register(&hub, dir.path()).unwrap().session;
+        let (game, lobby) = {
+            let state = hub.lock();
+            let w = &state.account.workspaces[0];
+            (w.id, TargetId::place(&place_key(w.id, &w.places[0].name)))
+        };
+        let lane = |place: &str, target: TargetId| SessionLane {
+            place: place.into(),
+            number: 0,
+            folder: dir.path().into(),
+            target,
+            bridge: Some(1),
+        };
+        // Its own lane is a baseplate's, of no game; an owner's is in the game, which it joins.
+        if let Some(s) = hub.lock().sessions.get_mut(&outside) {
+            s.lanes.insert(None, lane("Baseplate", TargetId::place(&format!("{STUDIO_KEY}Baseplate.rbxlx"))));
+            s.lanes.insert(Some("scout".into()), lane("Lobby", lobby));
+        }
+        hub.settle_game(outside);
+        assert_eq!(hub.lock().sessions[&outside].joined, Some(game));
+        let recorded = || {
+            let state = hub.lock();
+            let agent = state.sessions[&outside].agent().unwrap();
+            let (w, a) = find(&state.account, game, agent).unwrap();
+            state.account.workspaces[w].agents[a].events.len()
+        };
+        let ran = |code: &str| EventKind::RanLuau { code: code.into(), error: None };
+        let before = recorded();
+        hub.record(outside, ran("print(1)"));
+        assert_eq!(recorded(), before, "the baseplate is in no game");
+        hangar_control::with_owner(Some("Scout".into()), || hub.record(outside, ran("print(2)")));
+        assert_eq!(recorded(), before + 1, "the owner's Studio is the game's");
     }
 
     #[test]
