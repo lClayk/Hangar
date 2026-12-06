@@ -122,9 +122,11 @@ fn all() -> Vec<(Offered, Value)> {
                     Hangar you get it unnamed); without it, open puts you in a Studio connected to Hangar, by studio \
                     or place (its name or place ID). \
                     close closes a lane's Studio, ending its playtest first and saving to .hangar/unsaved the \
-                    instances there that no file holds and a changed Terrain. When saving fails, a service's own \
-                    property or attribute that no file sets was changed (set it in the project so it syncs), or a \
-                    published lane's own instances were edited, it stays open, unless discard. The reply names the lane's journal when it keeps a file \
+                    instances there that no file holds and Terrain once it may have changed. It closes only when \
+                    every edit there is accounted for (written to a file by two-way sync, saved so, or overwritten \
+                    by the files): when saving fails, a service's property or attribute was changed (set it in the \
+                    project so it syncs), an edit was not written (make it in the files), or a published lane's own \
+                    instances were edited, it stays open naming the first, unless discard. The reply names the lane's journal when it keeps a file \
                     two-way sync deleted. The place's own stays open. Playtests \
                     leave the user's cursor alone while its Studio is hidden; keep_cursor true does so in a shown \
                     one too, so mouse lock never grabs the user's mouse. \

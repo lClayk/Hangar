@@ -715,8 +715,12 @@ local function luau(args)
 	end
 	setfenv(chunk, env :: any)
 	local results = table.pack(pcall(chunk))
-	-- Its Luau may have changed Terrain, which records no undo step of its own.
-	Sync.checkTerrain()
+	-- Its Luau may have changed Terrain, which records no undo step of its own: code that names
+	-- Terrain or its voxels, so a big map is not saved again after every unrelated run.
+	local code = tostring(args.code)
+	if string.find(code, "Terrain", 1, true) or string.find(code, "Voxel", 1, true) then
+		Sync.terrainTouched()
+	end
 	if not results[1] then
 		local printed = if #output > 0 then "\nOutput:\n" .. table.concat(output, "\n") else ""
 		error(codeLines(tostring(results[2])) .. printed, 0)
@@ -971,7 +975,7 @@ local MAX_UNSAVED_BYTES = 22 * 1024 * 1024
 -- of it, named SavedTerrain, with the cell it was copied from as its Corner attribute for PasteRegion
 -- (see unsaved.rs). Edits on their way to the files go first, so nothing two-way sync takes is saved
 -- twice. `known` false: this Studio cannot tell, and nothing is posted. `published`, `changed`,
--- `tracked`, `cleared` and `services`: see Sync.studioOnly.
+-- `accounted`, `unwritten`, `cleared` and `services`: see Sync.studioOnly.
 local function unsaved(_args)
 	Sync.flushNow()
 	local found = Sync.studioOnly(EXPORTED)
@@ -979,26 +983,24 @@ local function unsaved(_args)
 		return { known = false }
 	end
 	local total = 0
-	-- One model as base64, within MAX_UNSAVED_BYTES with the ones before it.
-	local function encode(instances: { Instance }, what: string): string
+	-- One model as base64, within MAX_UNSAVED_BYTES with the ones before it; `over` says why not.
+	local function encode(instances: { Instance }, what: string, over: string): string
 		local ok, data = pcall(SerializationService.SerializeInstancesAsync, SerializationService, instances)
 		if not ok then
 			error(`{what} could not be saved as a model: {data}`, 0)
 		end
 		total += buffer.len(data)
 		if total > MAX_UNSAVED_BYTES then
-			error(
-				"What lives only in this Studio comes to more than 22 MB as models, more than Hangar takes at once. "
-					.. "Save parts of it with instance save, or delete what is not needed, then close again.",
-				0
-			)
+			error(over, 0)
 		end
 		return buffer.tostring(EncodingService:Base64Encode(data))
 	end
+	local tooMuch = "What lives only in this Studio comes to more than 22 MB as models, more than Hangar takes at "
+		.. "once. Save parts of it with instance save, or delete what is not needed, then close again."
 	local groups = {}
 	for _, group in found.groups do
 		local parent = Tools.pathOf(group.parent)
-		local data = encode(group.children, `What lives only under {parent}`)
+		local data = encode(group.children, `What lives only under {parent}`, tooMuch)
 		table.insert(groups, { parent = parent, count = #group.children, data = data })
 	end
 	local terrain: string? = nil
@@ -1008,7 +1010,13 @@ local function unsaved(_args)
 		local region = land:CopyRegion(extents)
 		region.Name = "SavedTerrain"
 		region:SetAttribute("Corner", Vector3.new(extents.Min.X, extents.Min.Y, extents.Min.Z))
-		terrain = encode({ region }, "Terrain")
+		terrain = encode(
+			{ region },
+			"Terrain",
+			"Terrain may have changed here (agent Luau ran, or it was edited), and with what else lives only in "
+				.. "this Studio it comes to more than 22 MB as a TerrainRegion, more than Hangar takes at once, so "
+				.. "it was not saved. Keep it with File > Save to File As first."
+		)
 		region:Destroy()
 	end
 	if #groups > 0 or terrain then
@@ -1022,7 +1030,8 @@ local function unsaved(_args)
 		groups = #groups,
 		published = found.published,
 		changed = found.changed,
-		tracked = found.tracked,
+		accounted = found.accounted,
+		unwritten = found.unwritten,
 		cleared = found.cleared,
 		services = found.services,
 	}

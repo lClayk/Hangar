@@ -111,12 +111,14 @@ status puts you in another open Studio, such as a baseplate. Subagents sharing y
 each passes its own owner (a short key) on every lane and Studio call; with separate true each owner gets a Studio. \
 Before a lane's Studio closes (lane close, the user, idle close, quitting), Hangar saves each instance there that no \
 file holds, made with instance, run_luau or by hand, as models in .hangar/unsaved in the lane's folder, and Terrain \
-as a TerrainRegion when its cells changed. A changed service property or attribute that no file sets keeps the \
-Studio open on close, as nothing saves it: set it on the service in the project ($properties) so it syncs. In a \
-published lane, an edit to the published place's own instances keeps the Studio open on close, as nothing can save \
-it there: keep such edits with instance save or a copy (File > Save to File As), never by publishing a lane's \
-Studio; Ctrl+S saves only Hangar's copy, which the next lane open replaces. When Hangar cannot save, the Studio stays \
-open; lane close with discard true closes it anyway, losing that. A lane's journal outlives it; when it keeps a file \
+as a TerrainRegion when it may have changed (after Luau naming Terrain or a Terrain tool). Its Studio closes only when \
+every edit there is accounted for: written to a file by two-way sync, saved that way, or overwritten by the files. \
+Anything else keeps it open, naming the first such edit: a service property or attribute changed in Studio (set \
+that value on the service in the project, $properties or $attributes, so it syncs), an edit two-way sync did not \
+write (make it in the files), or in a published lane an edit to the published place's own instances (keep it with \
+instance save or a copy, File > Save to File As, never by publishing a lane's Studio; Ctrl+S saves only Hangar's \
+copy, which the next lane open replaces). When Hangar cannot save or tell, the Studio stays open; lane close with \
+discard true closes it anyway, losing that. A lane's journal outlives it; when it keeps a file \
 two-way sync deleted, the close reply says where. A Rojo or Argon lane cannot tell, so nothing is saved there. \
 sync status shows what synced and which files failed to load; check, listed when luau-lsp is installed, type checks them. \
 A lane's Studio opens a place built from the files alone: it holds only what the files hold, so a map, UI or assets \

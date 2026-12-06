@@ -425,7 +425,7 @@ fn studio_edits_are_written_and_reach_the_other_studios_without_echoing_back() {
 
     let main = main_id(&server, &lane);
     let reply = server.studio_changes(1, source_change(&main, "print('studio')", None));
-    assert_eq!(reply["skipped"], json!([]));
+    assert_eq!((&reply["skipped"], &reply["unwritten"]), (&json!([]), &json!([])));
     assert_eq!(std::fs::read_to_string(&script).unwrap(), "print('studio')");
     // The Studio that made the edit gets only its revision; the other gets the change.
     assert_eq!(
@@ -448,6 +448,7 @@ fn studio_edits_are_written_and_reach_the_other_studios_without_echoing_back() {
     edit(&server, &lane, "print('agent')");
     let reply = server.studio_changes(1, source_change(&main, "print('stale')", Some(1)));
     assert!(reply["skipped"][0].as_str().unwrap().contains("its file changed meanwhile"), "{reply}");
+    assert_eq!(reply["unwritten"], json!([1]), "Studio holds it as unwritten until the file's version arrives");
     assert_eq!(std::fs::read_to_string(&script).unwrap(), "print('agent')");
 }
 
@@ -710,7 +711,7 @@ fn use_files_keeps_the_scripts_it_replaces_in_the_journal() {
 
 #[test]
 fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
-    let (_dir, server, _host, lane) = hangar_lane();
+    let (_dir, server, _host, _lane) = hangar_lane();
     server.report_bridge(1, writer(None, UNSAVED_BRIDGE), None);
     let ask = || {
         let server = Arc::clone(&server);
@@ -729,7 +730,7 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
     let unsaved = command();
     server.upload(1, json!({ "groups": [{ "parent": "Workspace", "count": 2, "data": "AAEC" }], "terrain": "AwQ=" }));
     let changed = "Workspace.Map.Door (CFrame)";
-    let known = json!({ "known": true, "groups": 1, "published": true, "changed": changed, "tracked": true });
+    let known = json!({ "known": true, "groups": 1, "published": true, "changed": changed, "accounted": true });
     server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
     let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
     let models: Vec<_> = found.models.iter().map(|m| (m.parent.as_str(), m.count, m.model.as_slice())).collect();
@@ -747,36 +748,26 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
     assert!(found.cleared && found.terrain.is_none());
     assert!(matches!(found.edited, Some(Edited::First(changed)) if changed.len() < long.len()));
 
-    // A published lane's edits are known only where its bridge watched them from the start: not
-    // through an older bridge's record.
-    for (tracked, edited) in [(true, None), (false, Some(Edited::Untracked))] {
+    // In any lane, every edit is accounted for only where its bridge saw them all from the start:
+    // not through an older bridge's record. Nothing accounts for an edit two-way sync did not
+    // write, nor for a service's own edit (the bridge's state at open takes in Hangar's writes).
+    let services = json!([{ "service": 5 }, { "service": "Lighting", "attribute": "Mood" }]);
+    let door = "Workspace.Door (properties)";
+    for (accounted, unwritten, edited) in [
+        (true, None, None),
+        (false, None, Some(Edited::Untracked)),
+        (true, Some(door), Some(Edited::Unwritten(door.into()))),
+        (true, None, Some(Edited::Service("Lighting (attribute Mood)".into()))),
+    ] {
         let asking = ask();
         let unsaved = command();
-        let known = json!({ "known": true, "groups": 0, "published": true, "tracked": tracked });
+        let services = if edited.is_some() { services.clone() } else { json!([]) };
+        let known = json!({ "known": true, "groups": 0, "published": false, "accounted": accounted,
+            "unwritten": unwritten, "services": services });
         server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
         let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
-        assert_eq!(found.edited, edited, "tracked: {tracked}");
+        assert_eq!(found.edited, edited, "accounted: {accounted}, unwritten: {unwritten:?}");
     }
-
-    // In any lane, a service's own edit is lost unless the files set it, which the sync owns.
-    let project = server.status(&lane).unwrap().folder.join("default.project.json");
-    let text = r#"{"name": "Game", "tree": {"$className": "DataModel", "ServerScriptService": {
-        "$className": "ServerScriptService", "$properties": {"LoadStringEnabled": true},
-        "Main": {"$path": "src/main.server.luau"}}}}"#;
-    std::fs::write(&project, text).unwrap();
-    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
-    server.on_files(&lane, &sync, vec![std::path::absolute(project).unwrap()]);
-    let asking = ask();
-    let unsaved = command();
-    let services = json!([
-        { "service": 5 },
-        { "service": "ServerScriptService", "property": "LoadStringEnabled" },
-        { "service": "Lighting", "attribute": "Mood" },
-    ]);
-    let known = json!({ "known": true, "groups": 0, "published": false, "tracked": true, "services": services });
-    server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
-    let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
-    assert_eq!(found.edited, Some(Edited::Service("Lighting (attribute Mood)".into())));
 }
 
 /// A poll from a bridge 6 in `context`.
