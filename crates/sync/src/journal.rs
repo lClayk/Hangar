@@ -137,8 +137,8 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::copy(from, to).map(|_| ())
 }
 
-/// `YYYYMMDD-HHMMSS-mmm` in UTC, so entries sort by time.
-fn stamp(at: SystemTime) -> String {
+/// `YYYYMMDD-HHMMSS-mmm` in UTC, so entries and folders named by it sort by time.
+pub fn stamp(at: SystemTime) -> String {
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     let (secs, millis) = (since.as_secs(), since.subsec_millis());
     let (days, rest) = (secs / 86_400, secs % 86_400);

@@ -60,7 +60,8 @@
 -- returns cannot hold up the poll loop, and with it the Studio and its playtest.
 --
 -- In Edit mode it posts what is selected (synced instances by id) whenever the selection changes,
--- and large results (an export for Import place, a render of the viewport, a saved model) to
+-- and large results (an export for Import place, a render of the viewport, a saved model, and
+-- since bridge 21 what lives only in this Studio, asked as Hangar closes a lane's Studio) to
 -- /upload before answering their command.
 --
 -- In Edit mode and in a playtest's server it also sends Studio's Output to Hangar in small batches
@@ -948,6 +949,47 @@ local function captureRoots(args)
 	return { entries = #entries }
 end
 
+-- The most what lives only in this Studio may come to as models: base64 makes it a third larger,
+-- within MAX_UPLOAD_BYTES.
+local MAX_UNSAVED_BYTES = 22 * 1024 * 1024
+
+-- Bridge 21, before Hangar closes a lane's Studio: post what lives only here, which no file holds
+-- (Sync.studioOnly), to /upload as `groups`, each parent's Studio-only children as one base64
+-- binary model with the parent's path. Edits on their way to the files go first, so nothing two-way
+-- sync takes is saved twice. `known` false: this Studio cannot tell, and nothing is posted.
+local function unsaved(_args)
+	Sync.flushNow()
+	local found = Sync.studioOnly(EXPORTED)
+	if not found then
+		return { known = false }
+	end
+	local groups, total = {}, 0
+	for _, group in found do
+		local parent = Tools.pathOf(group.parent)
+		local ok, data = pcall(SerializationService.SerializeInstancesAsync, SerializationService, group.children)
+		if not ok then
+			error(`What lives only under {parent} could not be saved as a model: {data}`, 0)
+		end
+		total += buffer.len(data)
+		if total > MAX_UNSAVED_BYTES then
+			error(
+				"What lives only in this Studio comes to more than 22 MB as models, more than Hangar takes at once. "
+					.. "Save parts of it with instance save, or delete what is not needed, then close again.",
+				0
+			)
+		end
+		local encoded = buffer.tostring(EncodingService:Base64Encode(data))
+		table.insert(groups, { parent = parent, count = #group.children, data = encoded })
+	end
+	if #groups > 0 then
+		local ok, problem = post(`upload/{bridgeId}`, { groups = groups })
+		if not ok then
+			error(`Hangar did not take the models: {problem}`, 0)
+		end
+	end
+	return { known = true, groups = #groups }
+end
+
 -- Select the synced instances `args.ids` names, as far as this Studio has them.
 local function selectIds(args)
 	if type(args.ids) ~= "table" then
@@ -1618,6 +1660,7 @@ local actions = {
 		end
 		return { allowed = if ok then allowed == true else nil }
 	end,
+	unsaved = unsaved,
 	-- Settle where this Studio and the files disagree, for the files or for Studio (Sync.resolve).
 	resolve = Sync.resolve,
 	-- Start a playtest: args.mode "play" (solo, with a player), "run" (the server only) or "multi"

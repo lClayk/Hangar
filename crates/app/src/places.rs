@@ -732,7 +732,7 @@ fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &m
             }
         })
         .child(
-            // Closing asks first, as in the Studios sheet: unsaved work in that Studio is lost.
+            // Closing asks first, as in the Studios sheet.
             button_sm(eid("lane-close", key), "Close", Tone::Secondary).on_click(cx.listener(
                 move |this, _, window, cx| {
                     if let Some(lane) = close {

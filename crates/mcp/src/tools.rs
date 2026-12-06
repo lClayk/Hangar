@@ -116,7 +116,8 @@ fn all() -> Vec<(Offered, Value)> {
                     you a Studio of your own. open gives the folder; edit files there; open again to change hidden or \
                     keep_cursor. studio puts you in another open Studio instead, such as a baseplate. Outside every \
                     game, open puts you in a Studio connected to Hangar, by studio or place (its name or place ID). \
-                    close closes a lane's Studio, ending its playtest first; the place's own stays open. Playtests \
+                    close closes a lane's Studio, ending its playtest first and saving what no file holds there to \
+                    .hangar/unsaved, or keeping it open when that fails; the place's own stays open. Playtests \
                     leave the user's cursor alone while its Studio is hidden; keep_cursor true does so in a shown \
                     one too, so mouse lock never grabs the user's mouse.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {

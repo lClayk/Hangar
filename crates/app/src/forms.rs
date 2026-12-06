@@ -1937,7 +1937,7 @@ impl Hangar {
                 // Lane 0 works in the user's own Studio, which stays.
                 let studio = match agent.map_or(0, |a| a.lane) {
                     0 => "Your Studio stays open.",
-                    _ => "Its lane's Studio closes, losing anything unsaved there.",
+                    _ => "Its lane's Studio closes, first saving what no file holds there to .hangar/unsaved.",
                 };
                 let title = name(agent.map(|a| &a.title));
                 let text = format!("{title} loses its tools and anything it waits on is denied. {studio}");
@@ -1969,16 +1969,24 @@ impl Hangar {
             ),
             Confirm::CloseStudio(Some(lane)) => {
                 let game = self.account.workspaces.iter().find(|w| w.id == lane.workspace);
-                let place = name(game.and_then(|g| g.places.get(lane.place)).map(|p| &p.name));
-                let studio = match lane.lane {
-                    0 => format!("{place}'s Studio"),
-                    n => format!("{place} lane {n}'s Studio"),
+                let found = game.and_then(|g| g.places.get(lane.place));
+                let place = name(found.map(|p| &p.name));
+                // Only Hangar's own sync tells what no file holds (see `Engine::close_studio`).
+                let saves = found.is_some_and(|p| p.mode == SyncMode::Hangar);
+                let text = match lane.lane {
+                    0 => format!("{place}'s Studio closes. Anything unsaved in it is lost."),
+                    n if saves => format!(
+                        "{place} lane {n}'s Studio closes. Instances there that no file holds are saved first as \
+                         models in .hangar/unsaved in the lane's folder."
+                    ),
+                    n => format!("{place} lane {n}'s Studio closes. Anything unsaved in it is lost."),
                 };
-                ("Close Studio", format!("{studio} closes. Anything unsaved in it is lost."), "Close")
+                ("Close Studio", text, "Close")
             }
             Confirm::CloseStudio(None) => (
                 "Close hidden Studios",
-                "Every hidden lane Studio closes. Anything unsaved in them is lost.".into(),
+                "Every hidden lane Studio closes, each first saving what no file holds there to .hangar/unsaved."
+                    .into(),
                 "Close all",
             ),
         }

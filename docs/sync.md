@@ -684,6 +684,19 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   (`Lighting.Technology`, `ServerScriptService.LoadStringEnabled`) is a target error saying it
   applies when Hangar builds the place, instead of a patch the bridge fails.
 
+## Bridge 21: what lives only in a lane's Studio
+
+- **Unsaved.** Before Hangar closes a lane's Studio (`Engine::close_studio`, and on quit or after a
+  restart for lanes no session claimed), it sends `unsaved`. The bridge first sends edits waiting for
+  two-way sync, then posts `{ "groups": [{ "parent", "count", "data": "<base64 rbxm>" }] }` to
+  `/upload`: under Workspace and the other exported services, each Archivable instance that is neither
+  synced (in the id map) nor in the baseline, what was outside the map when the Studio opened
+  Hangar's build (a Camera, Terrain, chat settings), grouped under the nearest parent that is, 22 MB
+  at most. It answers `{ "known", "groups" }`; `known` is false where it opened no such build (Rojo,
+  Argon, a reloaded bridge). The app writes each group to `.hangar/unsaved/<time>/<parent>.rbxm` in
+  the lane's folder (`crates/places/src/unsaved.rs`). When the bridge is older, does not answer or
+  the write fails, the Studio stays open; a lane in another sync mode says it cannot tell.
+
 ## Attach
 
 Whichever process owns a bridge port, the Hangar app or `hangar-sync serve`, answers the control API

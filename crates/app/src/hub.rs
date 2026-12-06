@@ -9,7 +9,7 @@
 //! block (adding targets, serving, Studio) runs with the hub lock released.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -114,23 +114,6 @@ struct State {
     approvals: HashMap<ApprovalId, Asked>,
     next_approval: u64,
     bridge: BridgeStatus,
-    /// What sessions changed only in a lane's Studio, by lane, saved before its Studio closes (see
-    /// `Hub::save_unsaved`).
-    unsaved: HashMap<TargetId, Unsaved>,
-}
-
-/// The roots of what sessions changed in a lane's Studio that no file holds (an edit two-way sync
-/// wrote nowhere), which closing the Studio would lose.
-struct Unsaved {
-    /// The game folder in the lane's working copy, where they are saved.
-    copy: PathBuf,
-    /// The lane's place and number, for its activity.
-    place: String,
-    lane: u8,
-    /// Instance paths, as the Studio tools name them.
-    roots: BTreeSet<String>,
-    /// The entries that made them, whose activity says where they went.
-    by: Vec<(WorkspaceId, AgentId)>,
 }
 
 /// One HangarMCP process: an agent's MCP client working in `cwd`. From registration it has an
@@ -409,10 +392,10 @@ impl Hub {
             engine.set_keep_cursor(settings.keep_cursor);
             engine.set_mute_hidden(!settings.hidden_sound);
             engine.set_open_scripts(settings.open_scripts);
-            let closing = me.clone();
-            engine.on_idle_close(move |target| {
-                if let Some(hub) = closing.upgrade() {
-                    hub.save_unsaved(target, true);
+            let saved = me.clone();
+            engine.on_saved(move |target, said| {
+                if let Some(hub) = saved.upgrade() {
+                    hub.lane_saved(target, said);
                 }
             });
             let state = State {
@@ -423,7 +406,6 @@ impl Hub {
                 approvals: HashMap::new(),
                 next_approval: 0,
                 bridge,
-                unsaved: HashMap::new(),
             };
             Hub {
                 state: Mutex::new(state),
@@ -1550,7 +1532,9 @@ impl Hub {
             let result = match studio {
                 Studio::Shown => self.place_studio(workspace, place).map(drop),
                 Studio::Hidden => self.place_target(workspace, place).and_then(|id| self.engine.set_hidden(&id, true)),
-                Studio::Closed => self.place_target(workspace, place).and_then(|id| self.engine.close_studio(&id)),
+                Studio::Closed => {
+                    self.place_target(workspace, place).and_then(|id| self.engine.close_studio(&id)).map(drop)
+                }
             };
             match result {
                 Ok(()) => (self.changed)(),
@@ -1565,7 +1549,13 @@ impl Hub {
         let Some(target) = target else { return };
         let open = self.engine.status(&target).is_some_and(|s| s.studio != StudioState::Closed);
         let result = match studio {
-            Studio::Closed => self.engine.close_studio(&target),
+            // What lives only there is saved first; the user hears what it did.
+            Studio::Closed => self.engine.close_studio(&target).map(|said| {
+                if let Some(said) = said {
+                    self.notice(format!("{place} lane {lane}: {said}"));
+                    self.lane_saved(&target, &said);
+                }
+            }),
             Studio::Shown if !open => match Self::bridge_missing() {
                 Some(missing) => Err(missing.to_string()),
                 None => self.engine.open_studio(&target, false).map(|_| ()),
@@ -1632,10 +1622,10 @@ impl Hub {
         Some(SessionLane { place: place.name.clone(), number: 0, folder, target, bridge: None })
     }
 
-    /// Removes the lanes no live session uses any more, off this thread: saves what lives only in
-    /// their Studios (`save_unsaved`), closes them and stops their servers. Their files stay, and a
-    /// place's own Studio (lane 0) stays open, as does an open Studio a session picked (whose target
-    /// goes).
+    /// Removes the lanes no live session uses any more, off this thread: closes their Studios, each
+    /// once what lives only there is saved (see `Engine::close_studio`), which the user hears, and
+    /// stops their servers. Their files stay, and a place's own Studio (lane 0) stays open, as does
+    /// an open Studio a session picked (whose target goes).
     fn close_lanes(&self, lanes: Vec<TargetId>) {
         let unused: Vec<TargetId> = {
             let state = self.lock();
@@ -1650,12 +1640,11 @@ impl Hub {
             let Some(hub) = hub else { return };
             for lane in unused {
                 match &lane.lane {
-                    Some(name) => {
-                        hub.save_unsaved(&lane, true);
-                        if let Err(error) = hub.engine.remove_lane(&lane.place, name) {
-                            hub.notice(error);
-                        }
-                    }
+                    Some(name) => match hub.engine.remove_lane(&lane.place, name) {
+                        Ok(Some(said)) => hub.notice(format!("{}: {said}", lane_label(&lane))),
+                        Ok(None) => {}
+                        Err(error) => hub.notice(error),
+                    },
                     None if lane.place.starts_with(STUDIO_KEY) => _ = hub.engine.remove_place(&lane.place),
                     // A place's own Studio stays open; only its agents' cursor choice goes.
                     None => _ = hub.engine.set_agent_keep_cursor(&lane, None),
@@ -1697,16 +1686,10 @@ impl Hub {
         });
     }
 
-    /// Stops every server. On quit, lane Studios close and hidden ones show (see `Engine::shutdown`);
-    /// for a restart Studios stay, for their sessions to come back to (see `start_places`).
+    /// Stops every server. On quit, lane Studios close, each once what lives only there is saved,
+    /// and hidden ones show (see `Engine::shutdown`); for a restart Studios stay, for their sessions
+    /// to come back to (see `start_places`).
     pub fn shutdown(&self, quit: bool) {
-        // Lane Studios close on quit: what lives only there is saved first.
-        if quit {
-            let lanes: Vec<TargetId> = self.lock().unsaved.keys().cloned().collect();
-            for lane in lanes {
-                self.save_unsaved(&lane, true);
-            }
-        }
         self.engine.shutdown(quit);
     }
 
@@ -2824,12 +2807,6 @@ impl Handler for Hub {
         // What it changed is the window's to show and revert; the agent's reply already says it.
         let change = ran.as_mut().ok().and_then(|(result, _)| result.as_object_mut()?.remove("change"));
         let change: Option<StudioChange> = change.and_then(|change| serde_json::from_value(change).ok());
-        // What no file took lives only in Studio until the lane closes, which saves it first.
-        if let (Some(change), Ok((_, None))) = (&change, &ran)
-            && call.context == LuauContext::Edit
-        {
-            self.note_unsaved(session, &lane, change);
-        }
         self.record(session, EventKind::StudioTool { tool: tool.into(), change });
         let (result, wrote) = ran.map_err(ControlError::bad)?;
         Ok(StudioReply { result, wrote, unverified: self.unverified(&lane.target, call.context) })
@@ -3564,9 +3541,10 @@ impl Hub {
         state.sessions.values().filter(|s| s.id != session && s.works_in(target)).count()
     }
 
-    /// Closes the lane `owner` works in. The last to leave a lane's Studio saves what lives only
-    /// there first (see `save_unsaved`), which the reply says; a session from outside every game
-    /// leaves the game it joined with its last lane there (see `settle_game`).
+    /// Closes the lane `owner` works in. The last to leave a lane's Studio closes it, once what lives
+    /// only there is saved (see `Engine::close_studio`), which the reply says; when that fails the
+    /// lane stays, with its Studio. A session from outside every game leaves the game it joined
+    /// with its last lane there (see `settle_game`).
     fn close_lane(&self, session: SessionId, owner: &Caller) -> Result<Option<Lane>, ControlError> {
         let (lane, last) = {
             let mut state = self.lock();
@@ -3582,7 +3560,20 @@ impl Hub {
             (lane, last)
         };
         let Some(lane) = lane else { return Ok(None) };
-        let saved = if last { self.save_unsaved(&lane.target, false) } else { None };
+        // Only a lane's Studio closes; a place's own stays open.
+        let closes = last && lane.target.lane.is_some() && self.engine.opened_by_hangar(&lane.target);
+        let saved = match closes {
+            true => match self.engine.close_studio(&lane.target) {
+                Ok(saved) => saved,
+                Err(error) => {
+                    if let Some(s) = self.lock().sessions.get_mut(&session) {
+                        s.set_lane(owner, Some(lane));
+                    }
+                    return Err(ControlError::bad(error));
+                }
+            },
+            false => None,
+        };
         let (place, number) = (lane.place.clone(), lane.number);
         self.record(session, EventKind::Lane { place: place.clone(), lane: number, open: false, saved: saved.clone() });
         self.close_lanes(vec![lane.target]);
@@ -3808,72 +3799,18 @@ impl Hub {
         (self.changed)();
     }
 
-    /// Notes what `change` made, which the session made in `lane`'s Studio and no file took, so
-    /// closing that Studio saves it first (see `save_unsaved`). Only a lane's Studio, which Hangar
-    /// closes; a removed instance leaves nothing to save.
-    fn note_unsaved(&self, session: SessionId, lane: &SessionLane, change: &StudioChange) {
-        if lane.target.lane.is_none() {
-            return;
-        }
+    /// Notes in the activity of the agents in lane `target` what closing its Studio, which none of
+    /// them asked for, did with what lived only there (see `Engine::close_studio`).
+    fn lane_saved(&self, target: &TargetId, said: &str) {
         let mut state = self.lock();
-        let Some(s) = state.sessions.get(&session) else { return };
-        let (copy, by) = (s.copy.clone(), s.game().zip(s.agent()));
-        let (place, number) = (lane.place.clone(), lane.number);
-        let unsaved = state.unsaved.entry(lane.target.clone()).or_insert_with(|| Unsaved {
-            copy,
-            place,
-            lane: number,
-            roots: BTreeSet::new(),
-            by: Vec::new(),
-        });
-        let made = change.ops.iter().filter(|op| !matches!(op, ChangeOp::Removed { .. }));
-        unsaved.roots.extend(made.map(|op| op.path().to_string()));
-        if let Some(by) = by.filter(|by| !unsaved.by.contains(by)) {
-            unsaved.by.push(by);
+        let lane = state.sessions.values().flat_map(|s| s.lanes.values()).find(|l| l.target == *target);
+        let Some((place, number)) = lane.map(|l| (l.place.clone(), l.number)) else { return };
+        for (workspace, agent) in lane_agents(&state, target) {
+            let (place, saved) = (place.clone(), Some(said.to_string()));
+            self.push_event(&mut state, workspace, agent, EventKind::Lane { place, lane: number, open: false, saved });
         }
-    }
-
-    /// Saves what sessions changed only in lane `target`'s Studio (see `note_unsaved`) while it is
-    /// still connected, as models in `.hangar/unsaved/<time>` in the game folder of their working
-    /// copy: each changed instance once, with what it holds, and no service, which a model cannot
-    /// hold. Answers where, in a sentence; None when nothing waited or nothing saved. In the
-    /// `background`, with no agent call to answer, the user hears it and the agents' activity says it.
-    fn save_unsaved(&self, target: &TargetId, background: bool) -> Option<String> {
-        let unsaved = self.lock().unsaved.remove(target)?;
-        let folder = unsaved.copy.join(".hangar").join("unsaved").join(stamp(SystemTime::now()));
-        let mut saved: Vec<Vec<&str>> = Vec::new();
-        for root in &unsaved.roots {
-            let parts = hangar_core::path_parts(root);
-            if parts.len() < 2 || saved.iter().any(|done| parts.starts_with(done)) {
-                continue;
-            }
-            let Ok(model) = self.engine.save_model(target, root) else { continue };
-            let file = folder.join(format!("{}.rbxm", file_name(root)));
-            if std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, model)).is_ok() {
-                saved.push(parts);
-            }
-        }
-        if saved.is_empty() {
-            return None;
-        }
-        // Git leaves the saved models out of the working copy's changes.
-        let ignore = unsaved.copy.join(".hangar").join(".gitignore");
-        if !ignore.exists() {
-            let _ = std::fs::write(ignore, "*\n");
-        }
-        let (count, shown) = (saved.len(), folder.display());
-        let text = format!("Saved {count} instance(s) changed only in its Studio, as models in {shown}.");
-        if background {
-            self.notice(format!("{} lane {}: {text}", unsaved.place, unsaved.lane));
-            let mut state = self.lock();
-            for &(workspace, agent) in &unsaved.by {
-                let (place, lane, saved) = (unsaved.place.clone(), unsaved.lane, Some(text.clone()));
-                self.push_event(&mut state, workspace, agent, EventKind::Lane { place, lane, open: false, saved });
-            }
-            drop(state);
-            (self.changed)();
-        }
-        Some(text)
+        drop(state);
+        (self.changed)();
     }
 
     /// What a session outside every game folder hears when it registers: no game, or the game whose
@@ -3955,18 +3892,11 @@ impl Hub {
     }
 }
 
-/// `at` as "20261206-142501", in UTC, for a folder name.
-fn stamp(at: SystemTime) -> String {
-    let secs = at.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
-    let (year, month, day) = crate::telemetry::civil(secs / 86_400);
-    let time = secs % 86_400;
-    format!("{year:04}{month:02}{day:02}-{:02}{:02}{:02}", time / 3_600, time / 60 % 60, time % 60)
-}
-
-/// A file name for the instance at `path`: its names joined with dots, and `_` for what Windows
-/// refuses in a file name.
-fn file_name(path: &str) -> String {
-    hangar_core::path_parts(path).join(".").replace(|c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c), "_")
+/// "Lobby lane", for a notice about a lane no session holds any more: its place without the
+/// game's key.
+fn lane_label(target: &TargetId) -> String {
+    let place = target.place.split_once(':').map_or(target.place.as_str(), |(_, name)| name);
+    format!("{place} lane")
 }
 
 /// Where an agent is in the account: (workspace index, agent index).

@@ -24,14 +24,14 @@ use hangar_core::{
 };
 use hangar_server::{
     BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Event, Host, Keep, LogLine, MAX_PLACE_NAME, OutputBatch, OutputPage,
-    Playtest, Poll, Removed, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server, Sourcemap, SyncTool,
-    TargetId, file_stem, project_file, short_hash,
+    Playtest, Poll, Removed, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server, Sourcemap, StudioOnly,
+    SyncTool, TargetId, file_stem, project_file, short_hash,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::procs::{self, Job};
-use crate::{backups, pull, studio_process};
+use crate::{backups, pull, studio_process, unsaved};
 
 /// Tool servers take the first free port from here. Rojo Manager numbers its projects up from 34872.
 pub const FIRST_PORT: u16 = 34900;
@@ -210,8 +210,9 @@ struct State {
     bridges: HashMap<u64, Bridge>,
     /// Studio processes a thread waits on to exit.
     watched: HashSet<u32>,
-    /// Studios opened before Hangar last restarted, until their target is added again.
-    restored: HashMap<TargetId, Opened>,
+    /// Studios opened before Hangar last restarted, until their target is added again, and lane
+    /// Studios Hangar could not close as what lives only there could not be saved.
+    restored: HashMap<TargetId, Restored>,
     /// Places whose sync runs, kept in syncing.json: Hangar quitting leaves it as it was, so the
     /// next start can sync them again (see `syncing`).
     syncing: BTreeSet<TargetId>,
@@ -428,6 +429,18 @@ struct SavedStudio {
     target: TargetId,
     pid: u32,
     hidden: bool,
+    /// A lane's folder, where what lives only in its Studio is saved before it closes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<PathBuf>,
+}
+
+/// A Studio Hangar opened before it restarted, or one it could not close, until its target is added
+/// again (see `State::restored`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Restored {
+    opened: Opened,
+    /// A lane's folder (see `SavedStudio`).
+    folder: Option<PathBuf>,
 }
 
 pub struct Engine {
@@ -438,12 +451,13 @@ pub struct Engine {
     /// Held while studios.json or syncing.json is written, so an older snapshot never lands last.
     saving: Mutex<()>,
     emit: Box<dyn Fn(Event) + Send + Sync>,
-    /// Runs before an idle lane Studio closes (see `on_idle_close`).
-    idle_closing: OnceLock<IdleHook>,
+    /// Runs once Hangar closed a lane's Studio by itself (see `on_saved`).
+    saved: OnceLock<SavedHook>,
 }
 
-/// What runs before an idle lane Studio closes, with its target.
-type IdleHook = Box<dyn Fn(&TargetId) + Send + Sync>;
+/// What runs once Hangar closed a lane's Studio by itself, with its target and what closing it did
+/// with what lived only there.
+type SavedHook = Box<dyn Fn(&TargetId, &str) + Send + Sync>;
 
 /// The server's host: the app's engine, which it must not keep alive.
 struct AppHost(Weak<Engine>);
@@ -531,7 +545,10 @@ impl Engine {
         let restored = saved
             .into_iter()
             .filter(|studio| procs::is_studio(studio.pid))
-            .map(|studio| (studio.target, Opened { pid: Some(studio.pid), hidden: studio.hidden }))
+            .map(|studio| {
+                let opened = Opened { pid: Some(studio.pid), hidden: studio.hidden };
+                (studio.target, Restored { opened, folder: studio.folder })
+            })
             .collect();
         let syncing = std::fs::read(data_dir.join("syncing.json"))
             .ok()
@@ -548,14 +565,15 @@ impl Engine {
             state: Mutex::new(State { restored, syncing, ports, ..State::default() }),
             saving: Mutex::new(()),
             emit: Box::new(emit),
-            idle_closing: OnceLock::new(),
+            saved: OnceLock::new(),
         })
     }
 
-    /// Sets what runs before an idle lane Studio closes, while it is still connected, such as saving
-    /// what lives only there. Set once; later calls are ignored.
-    pub fn on_idle_close(&self, hook: impl Fn(&TargetId) + Send + Sync + 'static) {
-        let _ = self.idle_closing.set(Box::new(hook));
+    /// Sets what runs once Hangar closed a lane's Studio by itself (idle, unclaimed after a restart,
+    /// on quit) and said what that did with what lived only there (see `close_studio`), such as
+    /// noting it in the lane's activity. Set once; later calls are ignored.
+    pub fn on_saved(&self, hook: impl Fn(&TargetId, &str) + Send + Sync + 'static) {
+        let _ = self.saved.set(Box::new(hook));
     }
 
     /// The lane Studios Hangar opened before it restarted that no session has claimed yet (see
@@ -587,8 +605,25 @@ impl Engine {
     /// they are, in studios.json, for their sessions to come back to (see `close_unclaimed_lanes`).
     /// On quit none is left unseen: hidden Studios are unmuted first, so Windows does not start the
     /// user's next Studio muted; the place Studios Hangar hid are shown; and the lane Studios it
-    /// opened close, as their agents' work is in files.
+    /// opened close, each once what lives only there is saved (see `close_restored_lanes`).
     pub fn shutdown(&self, quit: bool) {
+        // Before the bridges stop: saving what lives only in a lane's Studio asks its bridge.
+        let closed = match quit {
+            true => {
+                {
+                    let mut state = self.lock();
+                    let state = &mut *state;
+                    for (id, target) in state.targets.iter_mut().filter(|(id, _)| id.lane.is_some()) {
+                        if let Some(opened) = target.opened.take() {
+                            let folder = Some(target.folder.clone());
+                            state.restored.insert(id.clone(), Restored { opened, folder });
+                        }
+                    }
+                }
+                self.close_restored_lanes()
+            }
+            false => Vec::new(),
+        };
         let servers: Vec<ToolServer> = {
             let mut state = self.lock();
             state.closing = true;
@@ -601,39 +636,69 @@ impl Engine {
         }
         #[cfg(windows)]
         crate::studio_sound::release();
-        let (lanes, hidden) = {
-            let mut state = self.lock();
-            let ours = state.targets.iter().filter_map(|(id, t)| Some((id.clone(), t.opened?)));
-            let restored = state.restored.iter().map(|(id, o)| (id.clone(), *o));
-            let opened: Vec<(TargetId, Opened)> = ours.chain(restored).collect();
-            let lanes: Vec<u32> =
-                opened.iter().filter(|(id, _)| id.lane.is_some()).filter_map(|(_, o)| o.pid).collect();
-            let hid = opened.iter().filter(|(id, o)| id.lane.is_none() && o.hidden).filter_map(|(_, o)| o.pid);
+        // A lane Studio left open, as what lives only there could not be saved, is shown too.
+        let hidden: Vec<u32> = {
+            let state = self.lock();
+            let ours = state.targets.values().filter_map(|t| t.opened);
+            let opened = ours.chain(state.restored.values().map(|r| r.opened));
             let bridges = state.bridges.values().filter(|b| b.hidden).filter_map(|b| b.pid);
-            let hidden: Vec<u32> = hid.chain(bridges).collect();
-            for target in state.targets.iter_mut().filter(|(id, _)| id.lane.is_some()).map(|(_, t)| t) {
-                target.opened = None;
-            }
-            state.restored.retain(|id, _| id.lane.is_none());
-            (lanes, hidden)
+            opened.filter(|o| o.hidden).filter_map(|o| o.pid).chain(bridges).collect()
         };
-        for pid in hidden.into_iter().filter(|pid| !lanes.contains(pid) && procs::is_studio(*pid)) {
+        for pid in hidden.into_iter().filter(|pid| !closed.contains(pid) && procs::is_studio(*pid)) {
             studio_process::set_hidden(pid, false);
-        }
-        for pid in lanes.into_iter().filter(|pid| procs::is_studio(*pid)) {
-            let _ = kill_studio(pid);
         }
         self.save_studios();
     }
 
+    /// Close the lane Studios in `restored`, each once what lives only there is saved (see
+    /// `save_studio_only`), telling the user and the `on_saved` hook what that did. One whose save
+    /// failed stays open and in `restored`, so the next start or quit tries again. Answers the
+    /// Studio processes it closed.
+    fn close_restored_lanes(&self) -> Vec<u32> {
+        let lanes: Vec<(TargetId, Restored)> = {
+            let state = self.lock();
+            let lanes = state.restored.iter().filter(|(id, _)| id.lane.is_some());
+            lanes.map(|(id, restored)| (id.clone(), restored.clone())).collect()
+        };
+        let mut closed = Vec::new();
+        for (id, restored) in lanes {
+            let pid = restored.opened.pid.filter(|pid| procs::is_studio(*pid));
+            let said = match pid {
+                Some(pid) => {
+                    let (bridge, reported) = self.bridge_of(&id, pid);
+                    let folder = restored.folder.as_deref().unwrap_or(&self.data_dir);
+                    match self.save_studio_only(&id, bridge, reported, folder) {
+                        Ok(said) => said,
+                        Err(error) => {
+                            self.notice(kept_open(&id, &error));
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
+            if let Some(pid) = pid {
+                let _ = kill_studio(pid);
+                closed.push(pid);
+            }
+            self.lock().restored.remove(&id);
+            if let Some(said) = said {
+                self.notice(format!("{}: closed its Studio. {said}", label(&id)));
+                self.tell_saved(&id, &said);
+            }
+        }
+        self.save_studios();
+        closed
+    }
+
     /// Close the lane Studios Hangar opened before it restarted whose sessions did not come back to
-    /// them (see `add_lane`), then delete the place files and the tool ports of targets that are
-    /// gone. Called once, `LANE_GRACE` after Hangar starts and has added every place.
+    /// them (see `add_lane`), each once what lives only there is saved (see `close_restored_lanes`),
+    /// then delete the place files and the tool ports of targets that are gone. Called once,
+    /// `LANE_GRACE` after Hangar starts and has added every place.
     pub fn close_unclaimed_lanes(&self) {
-        let (unclaimed, used, ports) = {
+        self.close_restored_lanes();
+        let (used, ports) = {
             let mut state = self.lock();
-            let lanes: Vec<TargetId> = state.restored.keys().filter(|id| id.lane.is_some()).cloned().collect();
-            let unclaimed: Vec<Opened> = lanes.iter().filter_map(|id| state.restored.remove(id)).collect();
             let used: HashSet<String> = state
                 .targets
                 .values()
@@ -645,14 +710,8 @@ impl Engine {
             let targets: HashSet<TargetId> = state.targets.keys().cloned().collect();
             let before = state.ports.len();
             state.ports.retain(|id, _| targets.contains(id));
-            (unclaimed, used, state.ports.len() != before)
+            (used, state.ports.len() != before)
         };
-        for pid in unclaimed.iter().filter_map(|o| o.pid).filter(|pid| procs::is_studio(*pid)) {
-            let _ = kill_studio(pid);
-        }
-        if !unclaimed.is_empty() {
-            self.save_studios();
-        }
         if ports {
             self.save_ports();
         }
@@ -714,7 +773,7 @@ impl Engine {
             if state.targets.contains_key(&id) {
                 return Err(format!("{place} is already added"));
             }
-            let opened = state.restored.remove(&id);
+            let opened = state.restored.remove(&id).map(|restored| restored.opened);
             let mut target = Target::new(folder.to_path_buf(), project_file.clone(), studio_place, mode, opened);
             target.backups = backups::list(&backups_folder(&self.data_dir, &id));
             state.targets.insert(id.clone(), target);
@@ -750,7 +809,7 @@ impl Engine {
 
     /// Stop the place's sync, close the Studio Hangar opened for it, and forget it. Its folder stays.
     pub fn remove_place(&self, place: &str) -> Result<(), String> {
-        self.forget(&TargetId::place(place))
+        self.forget(&TargetId::place(place)).map(drop)
     }
 
     /// Forget the place as `remove_place` does, but leave a Studio Hangar opened for it open: the
@@ -761,7 +820,7 @@ impl Engine {
         {
             let mut state = self.lock();
             if let Some(opened) = state.targets.get_mut(&id).and_then(|t| t.opened.take()) {
-                state.restored.insert(id.clone(), opened);
+                state.restored.insert(id.clone(), Restored { opened, folder: None });
             }
         }
         // Nothing to close, so forgetting cannot fail.
@@ -788,7 +847,7 @@ impl Engine {
         let studio_place = StudioPlace::Local { file: local_file(&format!("{place}-{lane}"), folder) };
         {
             let mut state = self.lock();
-            let opened = state.restored.remove(&id);
+            let opened = state.restored.remove(&id).map(|restored| restored.opened);
             let target = Target::new(folder.into(), project_file.clone(), studio_place, mode, opened);
             state.targets.entry(id.clone()).or_insert(target);
         }
@@ -797,21 +856,23 @@ impl Engine {
     }
 
     /// Stop the lane's sync, close the Studio Hangar opened for it, and forget it. Its folder stays.
-    pub fn remove_lane(&self, place: &str, lane: &str) -> Result<(), String> {
+    /// Answers what closing its Studio did with what lived only there (see `close_studio`).
+    pub fn remove_lane(&self, place: &str, lane: &str) -> Result<Option<String>, String> {
         self.forget(&TargetId::lane(place, lane))
     }
 
     /// Stop the target's sync and drop it with its place file, always. A Studio Hangar opened for it
-    /// closes; one the user opened stays open, no longer syncing. Fails only when Hangar's Studio
-    /// could not be closed: it is then kept in studios.json, so the next start can still close it.
-    /// A target the engine does not have is already forgotten.
-    fn forget(&self, id: &TargetId) -> Result<(), String> {
+    /// closes (see `close_studio`). Fails only when Hangar's Studio could not be closed: it is then
+    /// kept in studios.json, so the next start or quit can still close it. A target the engine does
+    /// not have is already forgotten.
+    fn forget(&self, id: &TargetId) -> Result<Option<String>, String> {
         let opened = self.lock().targets.get(id).is_some_and(|t| t.opened.is_some());
-        let closed = if opened { self.close_studio(id) } else { Ok(()) };
+        let closed = if opened { self.close_studio(id) } else { Ok(None) };
         self.stop(id);
         let Some(target) = self.lock().targets.remove(id) else { return closed };
         if let Some(opened) = target.opened.filter(|_| closed.is_err()) {
-            self.lock().restored.insert(id.clone(), opened);
+            let folder = id.lane.is_some().then(|| target.folder.clone());
+            self.lock().restored.insert(id.clone(), Restored { opened, folder });
             self.save_studios();
         }
         if let StudioPlace::Local { file } = &target.place {
@@ -1633,17 +1694,18 @@ impl Engine {
         })
     }
 
-    /// Close the target's Studio by force. Only a Studio Hangar opened is closed; unsaved changes
-    /// there are lost.
-    pub fn close_studio(&self, id: &TargetId) -> Result<(), String> {
-        let (_, pid) = self.studio(id)?;
+    /// Close the target's Studio by force. Only a Studio Hangar opened is closed. A lane's Studio
+    /// first saves what lives only there (see `save_studio_only`) and stays open when that fails;
+    /// answers what that did, in a sentence. Anything else unsaved there is lost.
+    pub fn close_studio(&self, id: &TargetId) -> Result<Option<String>, String> {
+        let (bridge, pid) = self.studio(id)?;
         let Some(pid) = pid else {
             // Opened without a known process, and its bridge never reported: nothing to close.
             if let Some(target) = self.lock().targets.get_mut(id) {
                 target.opened = None;
             }
             self.changed(id);
-            return Ok(());
+            return Ok(None);
         };
         if !self.opened_by_us(id, pid) {
             return Err(format!("{id}'s Studio was not opened by Hangar, so it stays open. Close it in Studio."));
@@ -1653,9 +1715,74 @@ impl Engine {
         if self.server.status(id).is_some_and(|s| s.playtest.is_some()) {
             let _ = self.server.stop_playtest(id);
         }
+        let said = match id.lane.is_some() {
+            true => {
+                let (bridge, reported) = match bridge {
+                    Some(bridge) => (Some(bridge), true),
+                    None => self.bridge_of(id, pid),
+                };
+                let folder = self.lock().targets.get(id).map(|t| t.folder.clone());
+                let folder = folder.unwrap_or_else(|| self.data_dir.clone());
+                self.save_studio_only(id, bridge, reported, &folder).map_err(|error| kept_open(id, &error))?
+            }
+            false => None,
+        };
         kill_studio(pid).map_err(|e| format!("Could not close Studio (process {pid}): {e}"))?;
         self.forget_studio(pid);
-        Ok(())
+        Ok(said)
+    }
+
+    /// Before Hangar closes the lane Studio of `id`, saves what lives only there, which no file
+    /// holds, in `folder` (see `crate::unsaved`), as its Edit-mode `bridge` says it (bridge 21).
+    /// Answers what it did, in a sentence: what it saved where, or why it could not tell. None when
+    /// nothing lived only there, or no bridge ever `reported` from that Studio, so nothing was made
+    /// there through Hangar. Fails, and the Studio must stay open, when Studio could not say (an
+    /// older bridge, no answer) or the models could not be written.
+    fn save_studio_only(
+        &self,
+        id: &TargetId,
+        bridge: Option<u64>,
+        reported: bool,
+        folder: &Path,
+    ) -> Result<Option<String>, String> {
+        let mode = self.lock().targets.get(id).map(|t| t.mode.clone());
+        if let Some(mode) = mode.filter(|mode| *mode != SyncMode::Hangar) {
+            return Ok(Some(format!(
+                "Hangar cannot tell what lived only in its Studio, which synced with {}, so nothing there was saved.",
+                mode.label()
+            )));
+        }
+        let Some(bridge) = bridge else {
+            let lost = "Its Hangar bridge stopped answering, so nothing that lived only in its Studio could be saved.";
+            return Ok(reported.then(|| lost.to_string()));
+        };
+        match self.server.studio_only(bridge)? {
+            StudioOnly::Unknown => Ok(Some(
+                "Its Studio did not open Hangar's build, so it could not tell what lived only there, and nothing was \
+                 saved."
+                    .into(),
+            )),
+            StudioOnly::Known(models) if models.is_empty() => Ok(None),
+            StudioOnly::Known(models) => unsaved::save(folder, &models, SystemTime::now()).map(Some),
+        }
+    }
+
+    /// The live Edit-mode bridge in Studio process `pid` of `id`, and whether a bridge ever reported
+    /// from that process (see `stalled`).
+    fn bridge_of(&self, id: &TargetId, pid: u32) -> (Option<u64>, bool) {
+        let live: Vec<u64> = self.server.studios().into_iter().map(|studio| studio.bridge).collect();
+        let state = self.lock();
+        let ours = state.bridges.iter().filter(|(_, b)| b.context == Context::Edit && b.pid == Some(pid));
+        let ours: Vec<u64> = ours.map(|(bridge, _)| *bridge).collect();
+        let reported = !ours.is_empty() || state.targets.get(id).is_some_and(|t| t.reported == Some(pid));
+        (ours.into_iter().find(|bridge| live.contains(bridge)), reported)
+    }
+
+    /// Tell the `on_saved` hook what closing the lane Studio of `id` did with what lived only there.
+    fn tell_saved(&self, id: &TargetId, said: &str) {
+        if let Some(hook) = self.saved.get() {
+            hook(id, said);
+        }
     }
 
     /// Drop what is known of a Studio process that closed, and say so.
@@ -1762,9 +1889,15 @@ impl Engine {
         let _one = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         let saved: Vec<SavedStudio> = {
             let state = self.lock();
-            let opened = state.targets.iter().filter_map(|(id, t)| Some((id, t.opened?)));
-            let all = opened.chain(state.restored.iter().map(|(id, opened)| (id, *opened)));
-            all.filter_map(|(id, o)| Some(SavedStudio { target: id.clone(), pid: o.pid?, hidden: o.hidden })).collect()
+            let ours = state.targets.iter().filter_map(|(id, t)| {
+                let folder = id.lane.is_some().then(|| t.folder.clone());
+                Some((id, Restored { opened: t.opened?, folder }))
+            });
+            let all = ours.chain(state.restored.iter().map(|(id, restored)| (id, restored.clone())));
+            let saved = |(id, r): (&TargetId, Restored)| {
+                Some(SavedStudio { target: id.clone(), pid: r.opened.pid?, hidden: r.opened.hidden, folder: r.folder })
+            };
+            all.filter_map(saved).collect()
         };
         let path = self.data_dir.join("studios.json");
         let _ = match saved.is_empty() {
@@ -1835,15 +1968,6 @@ impl Engine {
     /// Studio of `bridge` (see `studios`).
     pub fn import(&self, bridge: u64, folder: &Path, name: &str) -> Result<hangar_sync::Imported, String> {
         self.server.import(bridge, folder, name)
-    }
-
-    /// The instance at `path` in the target's Studio, with all it holds, as a binary model (the Studio
-    /// tools' save, bridge 18), as `instance save` writes it to a .rbxm.
-    pub fn save_model(&self, id: &TargetId, path: &str) -> Result<Vec<u8>, String> {
-        use base64::Engine as _;
-        let (saved, _) = self.studio_tool(id, "save", serde_json::json!({ "paths": [path] }), Context::Edit)?;
-        let data = saved.get("data").and_then(Value::as_str).ok_or("Studio sent no model")?;
-        base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| format!("Studio sent a damaged model: {e}"))
     }
 
     /// Select in the target's Studio the instances `file` makes. Answers their paths in the place.
@@ -1949,11 +2073,17 @@ impl Engine {
 
     /// Close an idle Studio. One Hangar did not open stays, and stays marked so this runs once.
     fn close_idle(&self, id: &TargetId, bridge: u64, minutes: u32) {
-        if let Some(hook) = self.idle_closing.get().filter(|_| id.lane.is_some()) {
-            hook(id);
-        }
         match self.close_studio(id) {
-            Ok(()) => self.notice(format!("{}: closed its Studio after {minutes} min idle", label(id))),
+            Ok(said) => {
+                let closed = format!("{}: closed its Studio after {minutes} min idle", label(id));
+                match said {
+                    Some(said) => {
+                        self.notice(format!("{closed}. {said}"));
+                        self.tell_saved(id, &said);
+                    }
+                    None => self.notice(closed),
+                }
+            }
             Err(error) => {
                 if let Some(bridge) = self.lock().bridges.get_mut(&bridge) {
                     bridge.active = Instant::now(); // try again after another idle period
@@ -2008,6 +2138,11 @@ impl Target {
             opening: Arc::default(),
         }
     }
+}
+
+/// Why Hangar left the lane Studio of `id` open: what lives only there could not be saved.
+fn kept_open(id: &TargetId, error: &str) -> String {
+    format!("{}'s Studio stays open, as Hangar could not save what lives only there: {error}", label(id))
 }
 
 /// Force-end a Studio Hangar opened, with the playtest Studios it started (a multiplayer playtest's
@@ -2170,7 +2305,8 @@ mod tests {
         engine.lock().targets.get_mut(&id).unwrap().opened = Some(opened);
         assert!(engine.remove_place("Lobby").is_err());
         assert!(engine.targets().is_empty());
-        assert_eq!(engine.lock().restored.get(&id), Some(&opened), "kept, so a later start can close it");
+        let restored = engine.lock().restored.get(&id).map(|restored| restored.opened);
+        assert_eq!(restored, Some(opened), "kept, so a later start can close it");
         engine.add_place("Lobby", dir.path(), None, Some((123456, 654321)), SyncMode::None).unwrap();
         assert!(engine.remove_place("Lobby").is_err(), "added again, it finds that Studio");
         assert!(engine.remove_place("Lobby").is_ok(), "one the engine does not have is already gone");

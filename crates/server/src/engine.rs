@@ -92,6 +92,8 @@ pub const PROPERTIES_BRIDGE: u32 = 11;
 pub const SERVICE_ATTRIBUTES_BRIDGE: u32 = 12;
 /// The first bridge that adds a service new to the project (`service` in a patch's `added`).
 pub const NEW_SERVICE_BRIDGE: u32 = 20;
+/// The first bridge that says what lives only in its Studio (see `Server::studio_only`).
+const UNSAVED_BRIDGE: u32 = 21;
 /// How long an export or a render may take in Studio.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The first bridge that runs Luau, Studio tools and renders in a playtest's client, Luau among the
@@ -287,6 +289,28 @@ pub struct CaptureEntry {
     pub count: usize,
     #[serde(default)]
     pub children: bool,
+}
+
+/// What lives only in a Studio, which no file holds (see `Server::studio_only`).
+#[derive(Debug)]
+pub enum StudioOnly {
+    /// The Studio did not open Hangar's build (Rojo, Argon, a reloaded bridge), so it cannot tell.
+    Unknown,
+    /// Each parent's Studio-only children; empty when nothing lives only there.
+    Known(Vec<UnsavedModel>),
+}
+
+/// The children that live only in a Studio under one parent, as one binary model.
+#[derive(Debug, Deserialize)]
+pub struct UnsavedModel {
+    /// The parent's path, as the Studio tools name it.
+    pub parent: String,
+    pub count: u64,
+    /// `model` as Studio sent it.
+    #[serde(default)]
+    data: String,
+    #[serde(skip)]
+    pub model: Vec<u8>,
 }
 
 /// A bridge port connection: the client's port and the server's.
@@ -2251,6 +2275,27 @@ impl Server {
         let result = self.link.run(bridge, "restore", json!({ "data": data }), EXPORT_TIMEOUT)?;
         let count = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
         Ok((count("restored"), count("missing")))
+    }
+
+    /// What lives only in the Studio of `bridge`, an Edit-mode one, which no file holds: asked as
+    /// Hangar closes a lane's Studio (see `unsaved` in HangarBridge.luau). Fails on an older bridge,
+    /// which cannot say.
+    pub fn studio_only(&self, bridge: u64) -> Result<StudioOnly, String> {
+        use base64::Engine as _;
+        self.require(bridge, UNSAVED_BRIDGE, "Saving it")?;
+        let (reply, upload) = self.link.run_uploading(bridge, "unsaved", json!({}), EXPORT_TIMEOUT)?;
+        if reply.get("known") != Some(&Value::Bool(true)) {
+            return Ok(StudioOnly::Unknown);
+        }
+        let Some(mut upload) = upload else { return Ok(StudioOnly::Known(Vec::new())) };
+        let groups = upload.get_mut("groups").map(Value::take).unwrap_or_default();
+        let mut groups: Vec<UnsavedModel> =
+            serde_json::from_value(groups).map_err(|e| format!("Studio sent unreadable models: {e}"))?;
+        for group in &mut groups {
+            let model = base64::engine::general_purpose::STANDARD.decode(std::mem::take(&mut group.data));
+            group.model = model.map_err(|e| format!("Studio sent a damaged model: {e}"))?;
+        }
+        Ok(StudioOnly::Known(groups))
     }
 
     /// Select in the target's Studio the instances `file` makes (a script, a model file or a
