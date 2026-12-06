@@ -128,8 +128,9 @@ fn all() -> Vec<(Offered, Value)> {
                     leave the user's cursor alone while its Studio is hidden; keep_cursor true does so in a shown \
                     one too, so mouse lock never grabs the user's mouse. \
                     save saves the place in your Studio as File > Save does, through Roblox's Studio MCP, and never \
-                    publishes: a place from Roblox as a new version, a place file to its file. A lane's place is \
-                    built again from the files on every open, so it has nothing to save.",
+                    publishes: a place from Roblox as a new version, a place file to its file, once that Studio \
+                    has your file edits. A lane's place is built again from the files on every open, so it has \
+                    nothing to save.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["open", "close", "save"]},
                     "place": {"type": "string", "description": "For open: one of the game's places; outside every \

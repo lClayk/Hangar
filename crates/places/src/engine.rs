@@ -2066,21 +2066,49 @@ impl Engine {
     /// Save the place open in the target's Studio (the one a call aims at, see `aimed`) through
     /// Roblox's Studio MCP, as File > Save does: a new version of a published place, never published,
     /// or the place file it came from. Refused for a place file Hangar builds (a lane's, or a place's
-    /// that has no published place): the next open builds it again from the files.
+    /// that has no published place): the next open builds it again from the files. With Hangar sync
+    /// it saves once that Studio has the latest file edits (see `barrier`), and refuses when it can't
+    /// get them; with a sync tool Hangar hears nothing from, the reply says they are unverified.
     pub fn save_studio(&self, id: &TargetId, notes: Option<&str>) -> Result<String, String> {
         const BUILT: &str = "This Studio runs a place file Hangar builds from the files, which the next open builds \
             again, so saving it would keep nothing. Keep work in files: instance save writes instances to model files.";
+        const PLAYING: &str = "A playtest runs in that Studio, and Studio saves only in Edit mode. Stop it (playtest \
+            action=stop), then save again.";
+        self.touch(id);
         let bridge = self.server.edit_bridge(id)?;
-        let studio = self.studios().into_iter().find(|s| s.bridge == bridge);
+        let studios = self.studios();
+        let studio = studios.iter().find(|s| s.bridge == bridge);
         let studio = studio.ok_or("That Studio's Hangar bridge is no longer connected.")?;
         // The bridge names a place file by its file name, so a path in it is no file of Hangar's.
         let built = !studio.name.contains(['/', '\\']) && self.data_dir.join("places").join(&studio.name).is_file();
         let place = match studio.place_id {
             0 if built => return Err(BUILT.into()),
             0 => studio_mcp::Place::File(studio.name.clone()),
-            place_id => studio_mcp::Place::Published(place_id),
+            place => studio_mcp::Place::Published { place, universe: studio.universe_id },
         };
-        studio_mcp::save(&place, &studio.name, notes)
+        // The bridge names a place from Roblox by its ID alone.
+        let label = if studio.name.is_empty() { id.to_string() } else { studio.name.clone() };
+        // Roblox's list holds nothing that tells apart Studios the bridges report alike, so while
+        // another is open, the one listed might be it.
+        let alike = studios.iter().filter(|s| (s.place_id, &s.name) == (studio.place_id, &studio.name)).count();
+        if alike > 1 {
+            return Err(format!(
+                "{alike} Studios have {label} open, so Hangar can't tell Roblox's Studio MCP which one to save. \
+                 Close the others, or save in Studio."
+            ));
+        }
+        if self.playtest(id)?.is_some() {
+            return Err(PLAYING.into());
+        }
+        let unverified = match self.barrier(id).map_err(|why| format!("Not saved: {why}"))? {
+            Barrier::Synced(_) => None,
+            Barrier::Unverified(why) => Some(why),
+        };
+        let saved = studio_mcp::save(&place, &label, notes)?;
+        Ok(match unverified {
+            Some(why) => format!("{saved} {why}"),
+            None => saved,
+        })
     }
 
     /// Make a Rojo project named `name` in `folder` (missing or empty) from the place open in the

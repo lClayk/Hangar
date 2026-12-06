@@ -123,8 +123,8 @@ kept only in the published place are missing. Where places says a place's lanes 
 lanes open a local copy of that place instead, the files served in as Rojo does, so the rest of the place is there. \
 Either way DataStores and other services that need a published place fail in a lane's playtests. \
 lane save saves the place in your Studio as File > Save does, through Roblox's Studio MCP, and never publishes: a \
-place from Roblox (the place's own Studio) as a new version, a place file to its file. A lane's place is built again \
-from the files on every open, so it has nothing to save.
+place from Roblox (the place's own Studio) as a new version, a place file to its file, once that Studio has your file \
+edits. A lane's place is built again from the files on every open, so it has nothing to save.
 - places open opens a place in a Studio the user sees, when they ask to see it, or a temporary baseplate or a place \
 file to try something in. places add adds a place to the game, and places link gives a place or the game an ID it \
 lacks; the user may have to approve either. setup says what is installed when Studio cannot reach Hangar, and \
