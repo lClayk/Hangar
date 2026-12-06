@@ -149,6 +149,9 @@ fn output_and_playtests_reach_the_target_of_their_studio() {
     let status = Reported { bridge: Some(20), players: Some(2), ..Reported::default() };
     server.report_bridge(2, Poll { status, ..poll(0, Some(FILE), Context::Server) }, None);
     assert_eq!(server.status(&lane).unwrap().playtest, Some(Playtest::Multiplayer(2)));
+    // Its clients render their own view only from bridge 21; a bridge 20 is never asked to.
+    let client = Render { context: LuauContext::Client, ..Render::default() };
+    assert!(server.render(&lane, &client).unwrap_err().contains("needs Hangar bridge 21"));
     server.report_bridge(1, studio(None), None);
     assert_eq!(server.status(&lane).unwrap().playtest, None);
     assert!(server.server_bridge(&lane).is_err(), "its server is gone");

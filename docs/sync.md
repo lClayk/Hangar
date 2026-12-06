@@ -429,8 +429,13 @@ viewport with `CaptureService:CaptureScreenshot`, reads it with an `EditableImag
 playtest client's screen (`Context::Client`) and one image per simulated device (`devices`). A
 client captures but cannot read its capture (a running game may not make an `EditableImage` from a
 temporary texture), so the server's bridge returns the client's content ids and Hangar has the Edit
-Studio read them. Only the window that captured can read, so this works in solo playtests, not for
-a multiplayer test's clients, which run in Studios of their own.
+Studio read them. Only the window that captured can read, so a multiplayer test's clients, which
+run in Studios of their own, read their own view instead (bridge 21): the Edit bridge first asks
+Studio for the plugin's screenshot permission (`allowScreenshots`, `RequestScreenshotPermissionAsync`,
+which a playtest cannot ask), then the client captures RGBA pixels with
+`StudioCaptureService:CaptureScreenshot` and holds them, the server's bridge reads them in 1 MB
+parts through the client remote and posts them to `/upload` as Edit mode's render does. A flat
+one-colour capture (a client window that draws nothing) is an error.
 
 ## Bridge 7: the widget
 
