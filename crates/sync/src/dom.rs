@@ -353,9 +353,8 @@ fn compared(node: &Node) -> Vec<String> {
     let extension = node.owner.as_deref().and_then(Path::extension).and_then(|ext| ext.to_str());
     let model = extension.is_some_and(|ext| ext.eq_ignore_ascii_case("rbxm") || ext.eq_ignore_ascii_case("rbxmx"));
     let class = node.class.as_str();
-    let studio_set = |key: &str| {
-        STUDIO_SET.contains(&key) || crate::writeback::IGNORED.contains(&key) || class == "PackageLink"
-    };
+    let studio_set =
+        |key: &str| STUDIO_SET.contains(&key) || crate::writeback::IGNORED.contains(&key) || class == "PackageLink";
     let mut keys: Vec<String> = node
         .props
         .iter()
