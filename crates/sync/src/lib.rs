@@ -636,6 +636,18 @@ impl Tree {
         self.node(id).is_some_and(|n| n.ignore_unknown)
     }
 
+    /// Whether the files set `property` of the service named `service`, or with None its attributes
+    /// and tags, which they then own as one set. What they set is Hangar's to sync: each build and
+    /// patch gives it to Studio, and two-way sync writes Studio's edits to it back or names them as
+    /// not written.
+    pub fn sets_on_service(&self, service: &str, property: Option<&str>) -> bool {
+        let found = self.root.children.iter().find(|child| child.name == service && value::is_service(&child.class));
+        found.is_some_and(|node| match property {
+            Some(property) => node.props.contains_key(property),
+            None => node.sets_attributes(),
+        })
+    }
+
     /// The root node's id (the DataModel for a place).
     pub fn root_id(&self) -> &str {
         diff::ROOT_ID

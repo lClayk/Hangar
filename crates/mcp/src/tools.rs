@@ -122,9 +122,9 @@ fn all() -> Vec<(Offered, Value)> {
                     Hangar you get it unnamed); without it, open puts you in a Studio connected to Hangar, by studio \
                     or place (its name or place ID). \
                     close closes a lane's Studio, ending its playtest first and saving to .hangar/unsaved the \
-                    instances there that no file holds and a changed Terrain; services' properties no file holds \
-                    are not saved. When saving fails, or a published lane's own instances or services were \
-                    edited, it stays open, unless discard. The reply names the lane's journal when it keeps a file \
+                    instances there that no file holds and a changed Terrain. When saving fails, a service's own \
+                    property or attribute that no file sets was changed (set it in the project so it syncs), or a \
+                    published lane's own instances were edited, it stays open, unless discard. The reply names the lane's journal when it keeps a file \
                     two-way sync deleted. The place's own stays open. Playtests \
                     leave the user's cursor alone while its Studio is hidden; keep_cursor true does so in a shown \
                     one too, so mouse lock never grabs the user's mouse. \
@@ -1160,6 +1160,9 @@ fn setup(info: &SetupInfo) -> String {
     let bridge = match (info.bridge_installed, info.bridge_version) {
         (false, _) => "not installed; setup install installs it".to_string(),
         (true, Some(version)) if version == bundled => format!("{version}, current"),
+        (true, Some(_)) if info.bridge_older_build => {
+            format!("an older build of {bundled}; Hangar carries a newer one, and setup install updates it")
+        }
         (true, Some(version)) => format!("{version}; Hangar carries {bundled}, and setup install updates it"),
         (true, None) => format!("version unknown; Hangar carries {bundled}, and setup install updates it"),
     };

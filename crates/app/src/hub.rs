@@ -3445,6 +3445,7 @@ impl Handler for Hub {
         Ok(SetupInfo {
             bridge_installed: bridge.installed,
             bridge_version: bridge.version,
+            bridge_older_build: bridge.older_build,
             bridge_bundled: bridge.bundled,
             rojo: bridge.rojo.state,
             studio: studio_installed(),
@@ -3760,8 +3761,8 @@ impl Hub {
                     if let Some(s) = self.lock().sessions.get_mut(&session) {
                         s.set_lane(owner, Some(lane));
                     }
-                    let hint = "lane close with discard true closes it anyway, losing that; save what matters first \
-                                with instance save.";
+                    // Only the agent's way out: the error says how to keep what it can.
+                    let hint = "lane close with discard true closes it anyway, losing that.";
                     let error = if discard { error } else { format!("{error} Or {hint}") };
                     return Err(ControlError::bad(error));
                 }
@@ -4103,9 +4104,11 @@ fn find(account: &Account, workspace: WorkspaceId, agent: AgentId) -> Option<(us
 /// The bridge plugin in Studio's Plugins folder, as Settings shows it. A few file checks.
 fn bridge_status(data: &Path) -> BridgeStatus {
     let plugins = install::plugins_dir().unwrap_or_default();
+    let built = install::installed_bridge(&plugins, data);
     BridgeStatus {
         installed: plugins.join(install::BRIDGE_PLUGIN).is_file(),
-        version: install::installed_bridge(&plugins, data).map(|b| b.version()),
+        version: built.as_ref().map(|b| b.version()),
+        older_build: built.is_some_and(|b| b.version() != b.bridge),
         bundled: install::BRIDGE_VERSION,
         installing: false,
         last: None,

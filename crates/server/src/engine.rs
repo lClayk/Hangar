@@ -332,20 +332,25 @@ pub struct Unsaved {
     /// Its place file was built over the published place (a published lane), whose own instances
     /// were there when it opened, so they cannot be saved as models.
     pub published: bool,
-    /// In a published lane, what Studio knows of edits to the place's own instances or services,
-    /// which closing would lose; None when it saw none, and always elsewhere.
+    /// What Studio knows of edits that closing would lose, which no model holds: to a published
+    /// lane's own instances, or to a service's own properties or attributes in any lane. None when
+    /// it saw none.
     pub edited: Option<Edited>,
 }
 
-/// Edits a published lane's Studio made to the place's own instances or services (see
-/// `Unsaved::edited`).
+/// Edits a lane's Studio made that no model holds (see `Unsaved::edited`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Edited {
-    /// The first edit Studio saw, as "<instance> (<property>)".
+    /// In a published lane, the first edit Studio saw to the place's own instances, as
+    /// "<instance> (<property>)".
     First(String),
-    /// Its bridge has not watched since the Studio opened (an older bridge, or one updated with the
-    /// lane open), so an edit may have gone unseen.
+    /// In a published lane, its bridge has not watched since the Studio opened (an older bridge,
+    /// or one updated with the lane open), so an edit may have gone unseen.
     Untracked,
+    /// A service property or attribute that changed in Studio which the files do not set, as
+    /// "<service> (<property>)" or "<service> (attribute <name>)": Studio cannot copy a service,
+    /// so nothing saves it.
+    Service(String),
 }
 
 /// The children that live only in a Studio under one parent, as one binary model.
@@ -2388,11 +2393,12 @@ impl Server {
         // Untrusted: a name in a sentence, kept short.
         const MAX_CHANGED: usize = 300;
         let tracked = reply.get("tracked") == Some(&Value::Bool(true));
+        let edits = reply.get("services").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let clip = |what: &str| what.chars().take(MAX_CHANGED).collect::<String>();
         let edited = match reply.get("changed").and_then(Value::as_str) {
-            _ if !published => None,
-            Some(what) => Some(Edited::First(what.chars().take(MAX_CHANGED).collect())),
-            None if tracked => None,
-            None => Some(Edited::Untracked),
+            Some(what) if published => Some(Edited::First(clip(what))),
+            None if published && !tracked => Some(Edited::Untracked),
+            _ => self.service_edit(bridge, edits).map(|what| Edited::Service(clip(&what))),
         };
         let Some(mut upload) = upload else {
             return Ok(StudioOnly::Known(Unsaved { cleared, published, edited, ..Unsaved::default() }));
@@ -2410,6 +2416,31 @@ impl Server {
         let terrain = upload.get("terrain").and_then(Value::as_str).map(decode).transpose();
         let terrain = terrain.map_err(|e| format!("Studio sent a damaged Terrain: {e}"))?;
         Ok(StudioOnly::Known(Unsaved { models, terrain, cleared, published, edited }))
+    }
+
+    /// The first of `edits`, the service edits a bridge's `unsaved` reply lists, that its target's
+    /// files do not set (see `Tree::sets_on_service`), as `Edited::Service` names it. Untrusted:
+    /// entries that are not a service and a property or attribute are skipped.
+    fn service_edit(&self, bridge: u64, edits: &[Value]) -> Option<String> {
+        const MAX_EDITS: usize = 1000;
+        let sync = {
+            let state = self.lock();
+            let target = state.bridges.get(&bridge).and_then(|b| b.target.as_ref());
+            target.and_then(|id| state.targets.get(id)).and_then(|t| t.hangar.clone())
+        };
+        let tree = sync.as_ref().map(|sync| sync.tree());
+        let unset = |service: &str, property: Option<&str>| {
+            !tree.as_ref().is_some_and(|tree| tree.sets_on_service(service, property))
+        };
+        edits.iter().take(MAX_EDITS).find_map(|edit| {
+            let service = edit.get("service")?.as_str()?;
+            let text = |key: &str| edit.get(key).and_then(Value::as_str);
+            match (text("property"), text("attribute")) {
+                (Some(property), _) => unset(service, Some(property)).then(|| format!("{service} ({property})")),
+                (None, Some(attribute)) => unset(service, None).then(|| format!("{service} (attribute {attribute})")),
+                (None, None) => None,
+            }
+        })
     }
 
     /// Select in the target's Studio the instances `file` makes (a script, a model file or a
