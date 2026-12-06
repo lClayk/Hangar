@@ -47,6 +47,20 @@ impl Node {
         Node { name: name.to_string(), class: class.to_string(), ..Node::default() }
     }
 
+    /// Whether the files share this instance with the place instead of owning it whole, as Rojo
+    /// serves it: a service or Terrain, which Studio never makes twice, or a node with
+    /// `$ignoreUnknownInstances` (the default without `$path`). A shared instance keeps the
+    /// properties the files do not set, and its attributes and tags unless the files set either
+    /// (see [`Node::sets_attributes`]). Its other children stay with `$ignoreUnknownInstances`.
+    pub fn shared(&self) -> bool {
+        value::is_service(&self.class) || self.class == "Terrain" || self.ignore_unknown
+    }
+
+    /// Whether the files set its attributes or tags, which they then own as one set.
+    pub fn sets_attributes(&self) -> bool {
+        self.props.contains_key("Attributes") || self.props.contains_key("Tags")
+    }
+
     pub fn attributes_mut(&mut self) -> &mut Attributes {
         let slot = self.props.entry("Attributes".into()).or_insert_with(|| Variant::Attributes(Attributes::new()));
         if !matches!(slot, Variant::Attributes(_)) {

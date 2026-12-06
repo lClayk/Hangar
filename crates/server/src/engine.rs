@@ -92,6 +92,9 @@ pub const PROPERTIES_BRIDGE: u32 = 11;
 pub const SERVICE_ATTRIBUTES_BRIDGE: u32 = 12;
 /// The first bridge that adds a service new to the project (`service` in a patch's `added`).
 pub const NEW_SERVICE_BRIDGE: u32 = 20;
+/// The first bridge that takes only the files' properties onto an instance they share with the
+/// place (`keys` in a patch); an older one copies the whole model over it.
+const SHARED_BRIDGE: u32 = 21;
 /// The first bridge that says what lives only in its Studio (see `Server::studio_only`).
 const UNSAVED_BRIDGE: u32 = 21;
 /// How long an export or a render may take in Studio.
@@ -1389,10 +1392,11 @@ impl Server {
                 Ok(next) => {
                     let next = next.map(|q| (q.revision, q.for_bridge(bridge)));
                     if let Some((revision, patch)) = next {
-                        // The bridge the patch's service changes need, which older ones skip (or fail, for a new service).
+                        // The bridge a patch's shared changes need; older ones skip them (or fail on a new service).
                         let needs = patch["updated"].as_array().into_iter().flatten().filter_map(|u| {
+                            let keys = u.get("keys").map(|_| SHARED_BRIDGE);
                             let attributes = u.get("attributes").map(|_| SERVICE_ATTRIBUTES_BRIDGE);
-                            attributes.or(u.get("properties").map(|_| PROPERTIES_BRIDGE))
+                            keys.or(attributes).or(u.get("properties").map(|_| PROPERTIES_BRIDGE))
                         });
                         let added = patch["added"].as_array().into_iter().flatten();
                         let services = added.filter(|a| a.get("service").is_some()).map(|_| NEW_SERVICE_BRIDGE);

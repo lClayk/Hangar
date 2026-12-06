@@ -118,11 +118,15 @@ pub struct Updated {
     /// rbxm of the instance alone (no children, no `HangarId`), when properties other than its name
     /// and source changed: attributes and tags included.
     pub model: Option<Vec<u8>>,
-    /// A service's changed properties as `{"Name": json}`, in place of `model`: Studio cannot load
-    /// a service from a model. Values are written the way a project file holds them.
+    /// For an instance the files share with the place (`$ignoreUnknownInstances`, see
+    /// `Node::shared`), the properties the bridge takes from `model`, whose files' value changed.
+    /// It keeps the instance and the rest of it (bridge 21).
+    pub keys: Option<Vec<String>>,
+    /// A service's or Terrain's changed properties as `{"Name": json}`, in place of `model`: Studio
+    /// cannot load a service from a model. Values are written the way a project file holds them.
     pub properties: Option<Value>,
-    /// A service's attributes and tags, the whole set, when they changed: rbxm of a Folder holding
-    /// them, which the bridge copies onto the service (bridge 12).
+    /// A shared instance's attributes and tags, the whole set, when the files set and changed them:
+    /// rbxm of a Folder holding them, which the bridge copies onto the instance (bridge 12).
     pub attributes: Option<Vec<u8>>,
     /// Terrain's `MaterialColors`, every material's color as `{"Grass": [r, g, b], ...}`, when it
     /// changed. Studio has no property for them (only `Terrain:SetMaterialColor`), so they travel
@@ -183,6 +187,9 @@ impl Patch {
                 }
                 if let Some(model) = &u.model {
                     map.insert("model".into(), json!(b64(model)));
+                }
+                if let Some(keys) = &u.keys {
+                    map.insert("keys".into(), json!(keys));
                 }
                 if let Some(properties) = &u.properties {
                     map.insert("properties".into(), properties.clone());

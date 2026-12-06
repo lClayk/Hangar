@@ -1781,8 +1781,20 @@ local function update(change: any)
 			error(`The model for {change.id} is empty`, 0)
 		end
 		local pivot = takePivot(copy)
+		-- `keys`: the files share the instance with the place, so it stays and takes only these
+		-- properties from the copy, as a service takes `properties` (bridge 21).
+		if type(change.keys) == "table" then
+			for _, name in change.keys do
+				local ok, wanted = read(copy, if type(name) == "string" then name else "")
+				if ok and typeof(wanted) ~= "Instance" and not pcall(function()
+					(live :: any)[name] = wanted
+				end) then
+					warn(`[Hangar] Could not set {live.Name}.{name} from files`)
+				end
+			end
+			copy:Destroy()
 		-- `replace`: Hangar saw a saved property Luau cannot read differ (bridge 20).
-		if change.replace == true or needsReplace(live, copy) then
+		elseif change.replace == true or needsReplace(live, copy) then
 			replace(change.id, live, copy)
 			live = copy
 		else
@@ -1793,8 +1805,8 @@ local function update(change: any)
 			setPivots({ [live :: PVInstance] = pivot })
 		end
 	end
-	-- A service's properties, written the way a project file holds them (Studio cannot load a
-	-- service from a model). Each value is read against the type the property has now.
+	-- A service's or Terrain's properties, written the way a project file holds them (Studio cannot
+	-- load a service from a model). Each value is read against the type the property has now.
 	if type(change.properties) == "table" then
 		for name, json in change.properties do
 			local ok, current = read(live, name)
@@ -1806,7 +1818,7 @@ local function update(change: any)
 			end
 		end
 	end
-	-- A service's attributes and tags, on a stand-in Folder (bridge 12).
+	-- A shared instance's attributes and tags, on a stand-in Folder (bridge 12).
 	if change.attributes ~= nil then
 		local standIn = instancesIn(change.attributes)[1]
 		if not standIn then
