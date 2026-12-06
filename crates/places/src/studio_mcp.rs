@@ -244,9 +244,7 @@ enum Picked {
 fn pick(listed: &[Listed], place: &Place) -> Picked {
     let has = |studio: &&Listed| match place {
         Place::Published(id) => studio.place_id == Some(*id),
-        Place::File(name) => studio.file.as_deref().is_some_and(|file| {
-            file.rsplit(['/', '\\']).next().is_some_and(|file| file.eq_ignore_ascii_case(name))
-        }),
+        Place::File(name) => studio.file.as_deref().is_some_and(|file| file_name(file).eq_ignore_ascii_case(name)),
     };
     let mut found = listed.iter().filter(has);
     match (found.next(), found.count()) {
@@ -254,6 +252,11 @@ fn pick(listed: &[Listed], place: &Place) -> Picked {
         (Some(studio), 0) => Picked::One(studio.id.clone()),
         (Some(_), more) => Picked::Several(more + 1),
     }
+}
+
+/// A path's file name, after its last / or \.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 /// What save_place's reply says, for the agent; a save that did not happen is an error.
