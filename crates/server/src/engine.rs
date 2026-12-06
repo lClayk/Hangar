@@ -208,6 +208,9 @@ pub struct OutputLine {
     pub level: Level,
     pub context: Context,
     pub text: String,
+    /// The Studio process whose Edit or playtest DataModel printed it (see `Route::studio`).
+    #[serde(skip)]
+    pub studio: Option<u32>,
 }
 
 impl OutputLine {
@@ -293,6 +296,10 @@ pub struct Route {
     pub target: Option<TargetId>,
     /// Its Studio process, when the host knows it.
     pub pid: Option<u32>,
+    /// The process of the Edit Studio its DataModel belongs to, when the host knows it: its own in
+    /// Edit mode, the one running the playtest for a playtest's server or client (a multiplayer one
+    /// runs in processes of its own). Calls aimed at an Edit Studio find its playtest by it.
+    pub studio: Option<u32>,
     /// The host opened this Studio on the place file `build_for_studio` made, so a new bridge here
     /// starts at that file's revision instead of matching the tree.
     pub opened: bool,
@@ -328,8 +335,8 @@ pub trait Host: Send + Sync + 'static {
     }
     /// Keep copies of what Rojo is removing from an Edit-mode bridge's Studio.
     fn rojo_removed(&self, _bridge: u64, _removed: Removed) {}
-    /// The target a batch of Output belongs to.
-    fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Option<TargetId>;
+    /// Where a batch of Output belongs: its `target` (None drops it) and `studio`.
+    fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Route;
     /// Whether a bridge's token is one this host put in a place file it opened (once each).
     fn activate(&self, _token: &str) -> bool {
         false
@@ -492,6 +499,8 @@ struct Bridge {
     since: Instant,
     /// Its Studio process, as the host found it.
     pid: Option<u32>,
+    /// The Edit Studio's process its DataModel belongs to (see `Route::studio`).
+    studio: Option<u32>,
     target: Option<TargetId>,
     sync: Applied,
     /// Where its last hydrate found Studio and files apart, until resolved.
@@ -530,6 +539,21 @@ impl Bridge {
     /// Whether it sends its Studio's edits back: an Edit-mode bridge new enough.
     fn writes(&self) -> bool {
         self.syncs() && self.status.bridge.is_some_and(|v| v >= WRITEBACK_BRIDGE)
+    }
+
+    /// Why its Studio takes no file changes at all while it still takes tools: another Studio holds
+    /// Team Create's sync lock, or the project's place rules refuse its place.
+    fn excluded(&self) -> Option<String> {
+        match (&self.locked_by, &self.place_refused) {
+            (Some(user), _) => Some(format!("in Team Create, {user}'s Studio holds the sync lock")),
+            (None, refused) => refused.clone(),
+        }
+    }
+
+    /// Whether it belongs to the playtest the Edit Studio in process `studio` runs; any playtest of
+    /// its target when either process is unknown.
+    fn plays_in(&self, studio: Option<u32>) -> bool {
+        studio.is_none() || self.studio.is_none() || self.studio == studio
     }
 
     /// What the host shows of it.
@@ -624,9 +648,19 @@ impl State {
         found
     }
 
-    /// The live bridge in a target's Studio, in `context`.
-    fn bridge(&self, id: &TargetId, context: Context, link: &Link) -> Option<(u64, &Bridge)> {
-        self.bridges_of(id, context, link).into_iter().next()
+    /// The live bridge in the server of the playtest the Studio of Edit bridge `edit` runs, so two
+    /// Studios sharing a target each reach their own; with no `edit`, any of the target's.
+    fn server_of(&self, id: &TargetId, edit: Option<u64>, link: &Link) -> Option<(u64, &Bridge)> {
+        let studio = edit.and_then(|edit| self.bridges.get(&edit)?.pid);
+        self.bridges_of(id, Context::Server, link).into_iter().find(|(_, b)| b.plays_in(studio))
+    }
+
+    /// The playtest the Studio of Edit bridge `edit` runs (see `running`), with its own server's
+    /// players.
+    fn playtest(&self, id: &TargetId, edit: Option<u64>, link: &Link) -> Option<Playtest> {
+        let reported = edit.and_then(|edit| self.bridges.get(&edit)).map(|b| &b.status);
+        let server = self.server_of(id, edit, link).map(|(_, b)| b.status.players.unwrap_or(0));
+        running(reported.and_then(|r| r.playtest.as_deref()), reported.and_then(|r| r.players), server)
     }
 
     fn status(&self, id: &TargetId, link: &Link, journal: Option<PathBuf>) -> Option<Status> {
@@ -653,8 +687,8 @@ impl State {
             true => SyncState::Serving,
         };
         let shown = target.logs.len().saturating_sub(LOG_SHOWN);
-        let reported = edits.first().or(all.first()).map(|(_, b)| &b.status);
-        let server = self.bridge(id, Context::Server, link).map(|(_, b)| b.status.players.unwrap_or(0));
+        let first = edits.first().or(all.first()).copied();
+        let reported = first.map(|(_, b)| &b.status);
         let diverged = edits.iter().flat_map(|(_, b)| b.diverged.iter().cloned()).collect();
         let other_sync = edits.iter().find_map(|(_, b)| b.status.other_sync);
         let outdated = edits.iter().find(|(_, b)| b.sync.outdated).and_then(|(_, b)| b.status.bridge);
@@ -686,7 +720,7 @@ impl State {
                     .filter(|_| hangar),
                 rojo: None,
             },
-            playtest: running(reported.and_then(|r| r.playtest.as_deref()), reported.and_then(|r| r.players), server),
+            playtest: self.playtest(id, first.map(|(bridge, _)| bridge), link),
             bridge: reported.and_then(|r| r.bridge),
             writeback: target.writeback,
             protected: target.protected,
@@ -1759,9 +1793,10 @@ impl Server {
         b.sync.choosing |= choosing;
     }
 
-    /// Flush the target's watcher, then wait (`timeout` at most) until every Studio of a syncing
-    /// target has applied its latest revision. Answers that revision; errors name why a Studio has
-    /// not.
+    /// Flush the target's watcher, then wait (`timeout` at most) until the Studio a call uses (see
+    /// `edit_bridge`) has applied the target's latest revision. Answers that revision; errors name
+    /// why that Studio has not, such as Team Create's lock or the place rules keeping it from
+    /// syncing. The target's other Studios show in its status.
     pub fn sync_barrier(&self, id: &TargetId, timeout: Duration) -> Result<u64, String> {
         let Some(sync) = self.lock().targets.get(id).and_then(|t| t.hangar.clone()) else {
             return self.lock().targets.get(id).map(|t| t.revision).ok_or_else(|| missing(id));
@@ -1772,34 +1807,54 @@ impl Server {
         }
         drop(sync);
         self.wait_until(timeout, || !matches!(self.synced(id), Ok(false)));
-        let status = self.status(id).ok_or_else(|| missing(id))?;
-        match self.synced(id) {
-            Ok(true) => Ok(status.sync.revision),
-            Err(problem) => Err(problem),
-            Ok(false) => {
-                let behind = status.sync.studios.iter().find(|s| s.applied < Some(status.sync.revision));
-                let at = behind.and_then(|s| s.applied).map_or("none yet".into(), |at| at.to_string());
+        match self.synced(id)? {
+            true => self.lock().targets.get(id).map(|t| t.revision).ok_or_else(|| missing(id)),
+            false => {
+                let bridge = self.call_bridge(id).ok().flatten();
+                let (revision, at) = {
+                    let state = self.lock();
+                    let revision = state.targets.get(id).map_or(0, |t| t.revision);
+                    let bridge = bridge.and_then(|bridge| state.bridges.get(&bridge));
+                    (revision, bridge.and_then(|b| studio_sync(b, revision).applied))
+                };
+                let at = at.map_or("none yet".into(), |at| at.to_string());
                 Err(format!(
-                    "{id}'s Studio has not applied revision {} after {} seconds (it has applied {at}). Its Output may \
-                     say why.",
-                    status.sync.revision,
+                    "{id}'s Studio has not applied revision {revision} after {} seconds (it has applied {at}). Its \
+                     Output may say why.",
                     timeout.as_secs()
                 ))
             }
         }
     }
 
-    /// Whether every Studio of a syncing target has applied its latest revision: Ok(true) yes (or
-    /// nothing syncs), Ok(false) not yet, Err why one cannot.
+    /// Whether the Studio a call uses (see `edit_bridge`) has applied its syncing target's latest
+    /// revision: Ok(true) yes (or nothing is sent to wait for), Ok(false) not yet, Err why it cannot.
     pub fn synced(&self, id: &TargetId) -> Result<bool, String> {
-        let status = self.status(id).ok_or_else(|| missing(id))?;
-        if status.protected {
-            return Ok(true); // nothing is sent to wait for
+        let bridge = self.call_bridge(id)?;
+        let state = self.lock();
+        let target = state.targets.get(id).ok_or_else(|| missing(id))?;
+        let Some(b) = bridge.and_then(|bridge| state.bridges.get(&bridge)) else { return Ok(true) };
+        if target.hangar.is_none() || target.protected {
+            return Ok(true);
         }
-        if let Some(problem) = status.sync.studios.iter().find_map(|s| s.problem.as_ref()) {
-            return Err(format!("{id}'s Studio {problem}"));
+        if let Some(why) = b.excluded() {
+            return Err(format!("{id}'s Studio does not sync: {why}"));
         }
-        Ok(status.sync.studios.iter().all(|s| s.applied >= Some(status.sync.revision)))
+        let studio = studio_sync(b, target.revision);
+        match studio.problem {
+            Some(problem) => Err(format!("{id}'s Studio {problem}")),
+            None => Ok(studio.applied >= Some(target.revision)),
+        }
+    }
+
+    /// The Edit bridge a call uses (see `edit_bridge`); None when none reports and the call aims at
+    /// none.
+    fn call_bridge(&self, id: &TargetId) -> Result<Option<u64>, String> {
+        match self.edit_bridge(id) {
+            Ok(bridge) => Ok(Some(bridge)),
+            Err(_) if AIMED.with(Cell::get).is_none() => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     // ------------------------------------------------------------- Studio tools
@@ -1826,11 +1881,21 @@ impl Server {
         self.link.run(self.edit_bridge(id)?, action, args, timeout)
     }
 
-    /// The bridge in the server of the playtest running in the target's Studio.
+    /// The bridge in the server of the playtest running in the Studio a call uses (see
+    /// `edit_bridge`), never another Studio's that shares the target.
     fn server_bridge(&self, id: &TargetId) -> Result<u64, String> {
+        let edit = self.call_bridge(id)?;
         let state = self.lock();
-        let found = state.bridge(id, Context::Server, &self.link).map(|(bridge, _)| bridge);
-        found.ok_or_else(|| format!("No playtest is running in {id}'s Studio"))
+        let found = state.server_of(id, edit, &self.link).map(|(bridge, _)| bridge);
+        found.ok_or_else(|| {
+            format!("No playtest is running in {id}'s Studio. Start one with playtest, then use its server.")
+        })
+    }
+
+    /// The playtest running in the Studio a call uses (see `edit_bridge`).
+    pub fn playtest(&self, id: &TargetId) -> Result<Option<Playtest>, String> {
+        let edit = self.call_bridge(id)?;
+        Ok(self.lock().playtest(id, edit, &self.link))
     }
 
     /// Run Luau in the target's Studio with plugin permissions: in Edit mode, once every file change
@@ -1928,6 +1993,15 @@ impl Server {
         if context != Context::Edit {
             return Ok((bridge, None));
         }
+        // A Studio that takes no file changes has none to wait for, so even a change runs there.
+        let excluded = {
+            let state = self.lock();
+            let syncs = state.targets.get(id).is_some_and(|t| t.hangar.is_some());
+            state.bridges.get(&bridge).and_then(Bridge::excluded).filter(|_| syncs)
+        };
+        if let Some(why) = excluded {
+            return Ok((bridge, Some(format!("This Studio does not sync files: {why}."))));
+        }
         match self.sync_barrier(id, SYNC_TIMEOUT) {
             Ok(_) => Ok((bridge, None)),
             Err(problem) if changes => Err(problem),
@@ -1967,17 +2041,27 @@ impl Server {
             Playtest::Multiplayer(players) => json!({ "mode": "multi", "players": players }),
         };
         let edit = self.edit_bridge(id)?;
-        if self.status(id).is_some_and(|s| s.playtest.is_some()) {
+        let (playing, excluded) = {
+            let state = self.lock();
+            (state.playtest(id, Some(edit), &self.link).is_some(), state.bridges.get(&edit).and_then(Bridge::excluded))
+        };
+        if playing {
             return Err(format!("A playtest already runs in {id}'s Studio. End it first with playtest stop."));
         }
-        self.sync_barrier(id, SYNC_TIMEOUT)?;
-        // A server still reporting from an earlier playtest is not this one's.
+        // A Studio that takes no file changes has none to wait for.
+        if excluded.is_none() {
+            self.sync_barrier(id, SYNC_TIMEOUT)?;
+        }
+        // A server still reporting from an earlier playtest is not this one's, nor is the server of
+        // another Studio's playtest on the same target.
         let servers = |server: &Self| -> HashSet<u64> {
             let state = server.lock();
-            state.bridges_of(id, Context::Server, &server.link).into_iter().map(|(bridge, _)| bridge).collect()
+            let studio = state.bridges.get(&edit).and_then(|b| b.pid);
+            let found = state.bridges_of(id, Context::Server, &server.link).into_iter();
+            found.filter(|(_, b)| b.plays_in(studio)).map(|(bridge, _)| bridge).collect()
         };
         let earlier = servers(self);
-        self.command(id, "playtest", args, COMMAND_TIMEOUT)?;
+        self.link.run(edit, "playtest", args, COMMAND_TIMEOUT)?;
         let outcome = || -> Option<Result<(), String>> {
             if servers(self).difference(&earlier).next().is_some() {
                 return Some(Ok(()));
@@ -2004,9 +2088,10 @@ impl Server {
     /// once its Studio reports the playtest over. A command the server is running goes first, and
     /// a bridge stops one that runs past its time, so stop waits as long as that may take.
     pub fn stop_playtest(&self, id: &TargetId) -> Result<(), String> {
+        let edit = self.call_bridge(id)?;
         let server = self.server_bridge(id).map_err(|error| {
-            let edit = self.lock().bridge(id, Context::Edit, &self.link).map(|(_, b)| b.status.playtest.is_some());
-            match edit {
+            let playing = edit.and_then(|edit| Some(self.lock().bridges.get(&edit)?.status.playtest.is_some()));
+            match playing {
                 Some(true) => format!(
                     "The playtest in {id}'s Studio runs, but its server stopped answering (paused at a breakpoint, \
                      or frozen). Show that Studio and press Stop there, or close the lane."
@@ -2018,22 +2103,27 @@ impl Server {
         self.link.run(server, "stop", json!({}), timeout)?;
         // It is ending; a playtest started next must not find it while it still counts as live.
         self.lock().bridges.remove(&server);
-        let stopped = self.wait_until(COMMAND_TIMEOUT, || self.status(id).is_some_and(|s| s.playtest.is_none()));
+        let stopped = self.wait_until(COMMAND_TIMEOUT, || self.lock().playtest(id, edit, &self.link).is_none());
         stopped.then_some(()).ok_or_else(|| format!("The playtest in {id}'s Studio did not stop"))
     }
 
     /// The target's Studio Output for `read`, oldest first: of the lines after its `after` at least
     /// as severe as its `level`, the newest `limit` (the oldest with `oldest`), and `next`, the
     /// `after` for the next read. Warnings and errors outlast other lines (PROBLEMS_CAP), so a
-    /// game that prints a lot never pushes out its first errors.
+    /// game that prints a lot never pushes out its first errors. Only the lines of the Studio a call
+    /// uses (see `edit_bridge`) and its playtest, while another Studio shares the target.
     pub fn output(&self, id: &TargetId, read: &ReadOutput) -> Result<OutputPage, String> {
         let since = read.after.unwrap_or(0);
         let level = read.level.unwrap_or(Level::Output);
         let count = read.limit.unwrap_or(OUTPUT_READ).clamp(1, OUTPUT_READ_MAX) as usize;
+        let edit = self.call_bridge(id)?;
         let state = self.lock();
         let target = state.targets.get(id).ok_or_else(|| missing(id))?;
+        let studio = edit.and_then(|edit| state.bridges.get(&edit)?.pid);
+        let theirs = |line: &OutputLine| studio.is_none() || line.studio.is_none() || line.studio == studio;
         let all = target.problems.iter().chain(&target.output);
-        let lines: Vec<&OutputLine> = all.filter(|line| line.seq > since && line.level >= level).collect();
+        let lines: Vec<&OutputLine> =
+            all.filter(|line| line.seq > since && line.level >= level && theirs(line)).collect();
         let next = target.output.back().map_or(since, |line| line.seq.max(since));
         let kept = match read.oldest {
             true => &lines[..count.min(lines.len())],
@@ -2437,6 +2527,7 @@ impl Server {
                 seen: now,
                 since: before.filter(|b| b.target == target).map_or(now, |b| b.since),
                 pid: route.pid.or(before.and_then(|b| b.pid)),
+                studio: route.studio.or(before.and_then(|b| b.studio)),
                 target: target.clone(),
                 sync,
                 diverged,
@@ -2455,13 +2546,15 @@ impl Server {
                 events.extend(bridge.studio_event(true));
             }
             let ended = poll.context == Context::Edit && was_playing && bridge.status.playtest.is_none();
+            let studio = bridge.pid;
             state.bridges.insert(id, bridge);
             // The playtest its Edit Studio ran is over: its server's bridge goes now, so a playtest
-            // started next never takes it for its own while it would still count as live.
+            // started next never takes it for its own while it would still count as live. Another
+            // Studio's playtest on the target goes on.
             let mut left = Vec::new();
             if let Some(t) = target.as_ref().filter(|_| ended) {
                 state.bridges.retain(|bridge, b| {
-                    let gone = b.context == Context::Server && b.target.as_ref() == Some(t);
+                    let gone = b.context == Context::Server && b.target.as_ref() == Some(t) && b.plays_in(studio);
                     if gone {
                         left.push(*bridge);
                     }
@@ -2559,7 +2652,7 @@ impl Server {
 
     /// Keep a batch of Studio's Output under the target whose Studio printed it.
     pub(crate) fn report_output(&self, batch: OutputBatch, connection: Option<Connection>) {
-        let Some(id) = self.host.route_output(&batch, connection) else { return };
+        let Route { target: Some(id), studio, .. } = self.host.route_output(&batch, connection) else { return };
         let lines = {
             let mut guard = self.lock();
             let state = &mut *guard;
@@ -2577,6 +2670,7 @@ impl Server {
                     level: line.kind,
                     context: batch.context,
                     text,
+                    studio,
                 };
                 if target.output.len() == OUTPUT_CAP {
                     let old = target.output.pop_front();

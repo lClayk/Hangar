@@ -186,8 +186,8 @@ impl Host for Cli {
         Route { target: self.target.clone().filter(|_| refusal.is_none()), ..Route::default() }
     }
 
-    fn route_output(&self, _: &OutputBatch, _: Option<Connection>) -> Option<TargetId> {
-        self.target.clone()
+    fn route_output(&self, _: &OutputBatch, _: Option<Connection>) -> Route {
+        Route { target: self.target.clone(), ..Route::default() }
     }
 }
 

@@ -19,6 +19,7 @@
 //! has quit the app, `wait_for_host` lets an agent wait for it to come back. The session ends
 //! when stdin closes.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +42,8 @@ pub struct Session {
     changed: AtomicBool,
     /// Set once the client has the game's guidance (see `take_briefing`).
     briefed: AtomicBool,
+    /// The owners holding a lane of their own (see `owners`).
+    owners: Mutex<BTreeSet<String>>,
 }
 
 struct State {
@@ -78,7 +81,14 @@ impl Session {
     pub fn new(port: u16, cwd: PathBuf) -> Session {
         let info = ClientInfo { name: "unknown".into(), version: String::new() };
         let state = Mutex::new(State { info, phase: Phase::New(None) });
-        Session { port, cwd, fixed: None, state, changed: AtomicBool::new(false), briefed: AtomicBool::new(false) }
+        let (changed, briefed, owners) = (AtomicBool::new(false), AtomicBool::new(false), Mutex::default());
+        Session { port, cwd, fixed: None, state, changed, briefed, owners }
+    }
+
+    /// The owners holding a lane of their own on this connection, as `tools::run` notes their lane
+    /// open and close.
+    pub fn owners(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.owners.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A session with the host behind `client`, never hosting the bridge itself.
@@ -409,8 +419,8 @@ impl Host for McpHost {
         Route { target: Some(self.target.clone()), ..Route::default() }
     }
 
-    fn route_output(&self, _: &OutputBatch, _: Option<Connection>) -> Option<TargetId> {
-        Some(self.target.clone())
+    fn route_output(&self, _: &OutputBatch, _: Option<Connection>) -> Route {
+        Route { target: Some(self.target.clone()), ..Route::default() }
     }
 }
 

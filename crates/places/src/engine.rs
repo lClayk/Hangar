@@ -477,8 +477,8 @@ impl Host for AppHost {
         }
     }
 
-    fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Option<TargetId> {
-        self.0.upgrade()?.route_output(batch, connection)
+    fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Route {
+        self.0.upgrade().map(|engine| engine.route_output(batch, connection)).unwrap_or_default()
     }
 
     fn activate(&self, token: &str) -> bool {
@@ -1816,6 +1816,11 @@ impl Engine {
         self.server.stop_playtest(id)
     }
 
+    /// The playtest running in the Studio a call uses (see `Server::playtest`).
+    pub fn playtest(&self, id: &TargetId) -> Result<Option<Playtest>, String> {
+        self.server.playtest(id)
+    }
+
     /// The target's Studio Output for a read, oldest first (see `Server::output`).
     pub fn output(&self, id: &TargetId, read: &ReadOutput) -> Result<OutputPage, String> {
         self.server.output(id, read)
@@ -1886,6 +1891,10 @@ impl Engine {
                     state.target_of(&owners).or_else(|| state.resolve(poll.place_id, place_name.as_deref(), pid))
                 }
             };
+            let studio = match poll.context {
+                Context::Edit => pid,
+                Context::Server | Context::Client => state.edit_bridge_of(&owners).and_then(|b| b.pid),
+            };
             let before = state.bridges.get(&bridge);
             let reported = poll.idle.and_then(|idle| now.checked_sub(Duration::from_secs(idle)));
             let active = match (foreground, before.map(|b| b.active), reported) {
@@ -1923,7 +1932,7 @@ impl Engine {
                 reported.reported = Some(pid);
             }
             let shown = (was_hidden != Some(hidden)).then(|| target.clone()).flatten();
-            (Route { target: target.clone(), pid, opened }, idle.zip(target), shown)
+            (Route { target: target.clone(), pid, studio, opened }, idle.zip(target), shown)
         };
         if let Some(pid) = pid {
             self.watch_exit(pid);
@@ -1956,16 +1965,19 @@ impl Engine {
     }
 
     /// The target whose Studio printed a batch of Output; a Studio that prints is in use.
-    fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Option<TargetId> {
+    fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Route {
         let pid = connection_studio(connection);
         let owners = owners(pid);
-        let id = {
+        let (target, studio) = {
             let state = self.lock();
             let name = batch.place_name.as_deref().filter(|name| batch.place_id == 0 && name.len() <= MAX_PLACE_NAME);
-            state.target_of(&owners).or_else(|| state.resolve(batch.place_id, name, pid))?
+            let target = state.target_of(&owners).or_else(|| state.resolve(batch.place_id, name, pid));
+            (target, state.edit_bridge_of(&owners).and_then(|b| b.pid))
         };
-        self.touch(&id);
-        Some(id)
+        if let Some(id) = &target {
+            self.touch(id);
+        }
+        Route { target, pid, studio, opened: false }
     }
 }
 
@@ -2113,9 +2125,9 @@ mod tests {
                 "placeId": place_id, "placeName": place_name, "context": "edit", "lines": [] }))
             .unwrap()
         };
-        assert_eq!(engine.route_output(&batch(0, Some(&file)), None), Some(lane));
-        assert_eq!(engine.route_output(&batch(123456, None), None), Some(lobby));
-        assert_eq!(engine.route_output(&batch(0, Some("Other-00000000.rbxl")), None), None);
+        assert_eq!(engine.route_output(&batch(0, Some(&file)), None).target, Some(lane));
+        assert_eq!(engine.route_output(&batch(123456, None), None).target, Some(lobby));
+        assert_eq!(engine.route_output(&batch(0, Some("Other-00000000.rbxl")), None).target, None);
     }
 
     #[test]
