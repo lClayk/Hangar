@@ -1,13 +1,16 @@
 //! Turns nodes into rbx-dom instances and binary files, resolving references the way Rojo does.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use rbx_dom_weak::types::{CFrame, Color3uint8, ContentType, FontStyle, Matrix3, Ref, Variant, Vector3};
+use rbx_dom_weak::types::{
+    CFrame, Color3, Color3uint8, ContentType, FontStyle, Matrix3, Ref, Variant, VariantType, Vector3,
+};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
-use rbx_reflection::Scriptability;
+use rbx_reflection::{DataType, Scriptability};
 use serde_json::{Value, json};
 
+use crate::Id;
 use crate::diff::child_ids;
 use crate::snapshot::{Node, attribute_text};
 
@@ -228,19 +231,26 @@ pub fn source_hash(source: &str) -> u32 {
 }
 
 /// `{ id, name, className, children }`, with `ignoreUnknownInstances` where it is set, `hash` (see
-/// [`source_hash`]) on scripts, and `state` with `keys` where the node has file-owned properties,
-/// attributes or tags to compare (see [`state`]). `keys` indexes `keySets` on the root: each set
-/// lists the properties compared, "@" for attributes and tags, so nodes of a class alike share
-/// one, each key as `[key, hash]` with the hash its class default has, or alone when it has none.
-/// `state` holds a hash for each key in that order, a run of keys at their default as one negative
-/// number (minus the run's length) and a run at the end left out (see [`runs`]): a model file holds
-/// every property, most at their defaults.
+/// [`source_hash`]) on scripts, `state` with `keys` where the node has file-owned properties,
+/// attributes or tags to compare (see [`state`]), and `refs` where its files set references Luau
+/// can read: each property with the id of the node it points at, "" for none (a reference the
+/// files leave unresolved). `keys` indexes `keySets` on the root: each set lists the properties
+/// compared, "@" for attributes and tags, so nodes of a class alike share one, each key as
+/// `[key, hash]` with the hash its class default has, or alone when it has none. `state` holds a
+/// hash for each key in that order, a run of keys at their default as one negative number (minus
+/// the run's length) and a run at the end left out (see [`runs`]): a model file holds every
+/// property, most at their defaults. The bridge (21) compares each key alone, and each reference
+/// once it has matched every id.
 pub(crate) fn hydrate(node: &Node, id: &str) -> Value {
     let mut sets = KeySets::default();
-    let mut tree = hydrate_node(node, id, &mut sets);
+    let refs = crate::diff::resolved_refs(node, id);
+    let mut tree = hydrate_node(node, id, &mut sets, &refs);
     tree["keySets"] = Value::Array(sets.list);
     tree
 }
+
+/// Each node's references as a build resolves them (see `diff::resolved_refs`).
+type Refs = HashMap<Id, BTreeMap<String, Option<Id>>>;
 
 /// A key set's class and keys.
 type SetKey = (String, Vec<String>);
@@ -300,7 +310,7 @@ fn runs(hashes: &[u32], defaults: &[Option<u32>]) -> Vec<i64> {
     out
 }
 
-fn hydrate_node(node: &Node, id: &str, sets: &mut KeySets) -> Value {
+fn hydrate_node(node: &Node, id: &str, sets: &mut KeySets, refs: &Refs) -> Value {
     let mut map = serde_json::Map::new();
     map.insert("id".into(), json!(id));
     map.insert("name".into(), json!(node.name));
@@ -318,8 +328,18 @@ fn hydrate_node(node: &Node, id: &str, sets: &mut KeySets) -> Value {
         map.insert("state".into(), json!(runs(&hashes, defaults)));
         map.insert("keys".into(), json!(index));
     }
+    let readable_refs: serde_json::Map<String, Value> = refs
+        .get(id)
+        .into_iter()
+        .flatten()
+        .filter(|(property, _)| readable(&node.class, property))
+        .map(|(property, target)| (property.clone(), json!(target.as_deref().unwrap_or(""))))
+        .collect();
+    if !readable_refs.is_empty() {
+        map.insert("refs".into(), Value::Object(readable_refs));
+    }
     let ids = child_ids(id, &node.children);
-    let children = node.children.iter().zip(&ids).map(|(c, id)| hydrate_node(c, id, sets)).collect();
+    let children = node.children.iter().zip(&ids).map(|(c, id)| hydrate_node(c, id, sets, refs)).collect();
     map.insert("children".into(), Value::Array(children));
     Value::Object(map)
 }
@@ -408,16 +428,22 @@ fn readable(class: &str, property: &str) -> bool {
 
 /// A node's file-owned state for the hydrate to compare: a hash per key of `keys`, so the bridge
 /// compares only what Studio can read. A property's is the [`source_hash`] of "p<name>=<value>";
-/// "@"'s is the sum (mod 2^32, so order does not matter) of one of "a<name>=<value>" per attribute
-/// but markers and reference attributes ("?" for a type [`canonical`] skips) and one of "t<tag>"
-/// per tag. The bridge (20) hashes the instance in Studio the same way.
+/// "@"'s is 0 with no attributes or tags, else the [`source_hash`] of its entries sorted (by
+/// bytes, as Luau sorts strings) and joined by "\n": one "a<name>=<value>" per attribute but
+/// markers and reference attributes ("?" for a type [`canonical`] skips) and one "t<tag>" per tag.
+/// A sum of their hashes would let swapped values of the same width cancel out. The bridge (21)
+/// hashes the instance in Studio the same way.
 fn state(node: &Node, keys: &[String]) -> Vec<u32> {
     let mut hashes = Vec::with_capacity(keys.len());
     for key in keys {
         if key != "@" {
-            let value = match (key.as_str(), pivot(node)) {
-                ("WorldPivot", Some(pivot)) => canonical(&Variant::CFrame(pivot)),
-                _ => node.props.get(key).and_then(canonical),
+            let value = match (key.as_str(), pivot(node), node.props.get(key)) {
+                ("WorldPivot", Some(pivot), _) => canonical(&Variant::CFrame(pivot)),
+                // A float color the build stores as bytes, as rbx-dom turns it into them.
+                (_, _, Some(Variant::Color3(color))) if stores_bytes(&node.class, key) => {
+                    Some(bytes(Color3uint8::from(*color)))
+                }
+                (_, _, value) => value.and_then(canonical),
             };
             let value = value.unwrap_or_else(|| "!".into());
             hashes.push(source_hash(&format!("p{key}={value}")));
@@ -434,9 +460,15 @@ fn state(node: &Node, keys: &[String]) -> Vec<u32> {
             let unique: std::collections::BTreeSet<&str> = tags.iter().collect();
             entries.extend(unique.into_iter().map(|tag| format!("t{tag}")));
         }
-        hashes.push(entries.iter().fold(0u32, |sum, entry| sum.wrapping_add(source_hash(entry))));
+        entries.sort();
+        hashes.push(if entries.is_empty() { 0 } else { source_hash(&entries.join("\n")) });
     }
     hashes
+}
+
+/// Whether Studio keeps `class.key` as a byte color (a part's `Color`), not a float one.
+fn stores_bytes(class: &str, key: &str) -> bool {
+    matches!(crate::value::property_type(class, key), Some(DataType::Value(VariantType::Color3uint8)))
 }
 
 /// A number as the state writes it: thousandths, rounded half up; "?" when not finite. Both sides
@@ -448,11 +480,21 @@ fn quantized(x: f64) -> String {
     }
 }
 
-/// A color as the state writes it: "c<r>,<g>,<b>" in bytes, as a place file stores a part's Color
-/// (a float color becomes bytes the way the build turns it into one), so a float color in the files
-/// and the bytes Studio keeps of it agree.
+/// A color as the state writes it: "c<r>,<g>,<b>" in bytes, as a place file stores a part's Color,
+/// so a float color in the files and the bytes Studio keeps of it agree.
 fn bytes(color: Color3uint8) -> String {
     format!("c{},{},{}", color.r, color.g, color.b)
+}
+
+/// A float color in bytes the way the bridge works them out from what Luau reads (Sync.luau's
+/// `bytes`): in doubles, clamped, rounded half up, 0 for NaN. rbx-dom rounds in single precision,
+/// which can land on the other byte for a channel right between two.
+fn float_bytes(color: Color3) -> Color3uint8 {
+    let byte = |x: f32| match x.is_nan() {
+        true => 0,
+        false => (f64::from(x).clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8,
+    };
+    Color3uint8::new(byte(color.r), byte(color.g), byte(color.b))
 }
 
 /// A value as the state writes it, the way the bridge writes the same value read in Studio
@@ -480,7 +522,7 @@ fn canonical(value: &Variant) -> Option<String> {
         Variant::Vector2int16(v) => format!("v{}", n(&[v.x.into(), v.y.into()])),
         Variant::Vector3(v) => format!("v{}", n(&[v.x.into(), v.y.into(), v.z.into()])),
         Variant::Vector3int16(v) => format!("v{}", n(&[v.x.into(), v.y.into(), v.z.into()])),
-        Variant::Color3(c) => bytes(Color3uint8::from(*c)),
+        Variant::Color3(c) => bytes(float_bytes(*c)),
         Variant::Color3uint8(c) => bytes(*c),
         Variant::UDim(u) => format!("u{}", n(&[u.scale.into(), u.offset.into()])),
         Variant::UDim2(u) => {
@@ -502,8 +544,8 @@ fn canonical(value: &Variant) -> Option<String> {
             format!("q{}", points.join("/"))
         }
         Variant::ColorSequence(s) => {
-            let points: Vec<String> =
-                s.keypoints.iter().map(|k| format!("{}{}", quantized(k.time.into()), bytes(k.color.into()))).collect();
+            let point = |time: f32, color: Color3| format!("{}{}", quantized(time.into()), bytes(float_bytes(color)));
+            let points: Vec<String> = s.keypoints.iter().map(|k| point(k.time, k.color)).collect();
             format!("k{}", points.join("/"))
         }
         Variant::Font(font) => {
@@ -539,22 +581,131 @@ impl crate::Tree {
 mod tests {
     use std::sync::Arc;
 
-    use rbx_dom_weak::types::{Color3, Tags, UDim, UDim2, Vector3};
+    use rbx_dom_weak::types::{
+        Axes, BrickColor, ColorSequence, ColorSequenceKeypoint, Content, ContentId, Enum, Faces, Font, FontWeight,
+        NumberRange, NumberSequence, NumberSequenceKeypoint, PhysicalProperties, Rect, Tags, UDim, UDim2, Vector2,
+        Vector3int16,
+    };
 
     use super::*;
 
     #[test]
     fn values_are_written_the_way_the_bridge_writes_them() {
-        // Sync.luau's `canonical` mirrors these: a change here needs the same change there.
-        let written = |value: Variant| canonical(&value);
-        assert_eq!(written(Variant::Vector3(Vector3::new(1.0, 2.5, -0.0004))).unwrap(), "v1000,2500,0");
-        // A float color as bytes, the way the build stores a part's Color.
-        assert_eq!(written(Variant::Color3(Color3::new(0.5, 0.0, 1.0))).unwrap(), "c128,0,255");
+        // Sync.luau's `canonical` mirrors these, and lists the same values as Luau reads them, in
+        // this order: a change here needs the same change there.
+        let v3 = |x: f32, y: f32, z: f32| Vector3::new(x, y, z);
+        let rows = Matrix3::new(v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0), v3(-1.0, 0.0, 0.0));
+        let turned = CFrame::new(v3(1.0, 2.0, 3.0), rows);
+        let font = Font::new("rbxasset://fonts/families/GothamSSm.json", FontWeight::Bold, FontStyle::Italic);
+        let point = NumberSequenceKeypoint::new;
+        let numbers = NumberSequence { keypoints: vec![point(0.0, 1.0, 0.0), point(1.0, 0.0, 0.5)] };
+        let (key, white, black) = (ColorSequenceKeypoint::new, Color3::new(1.0, 1.0, 1.0), Color3::new(0.0, 0.0, 0.0));
+        let colors = ColorSequence { keypoints: vec![key(0.0, white), key(1.0, black)] };
+        // A channel right between two bytes, which rbx-dom rounds in single precision to 129.
+        let between = Color3::new(f32::from_bits(0x3F01_0101), 0.0, 0.0);
         let size = UDim2::new(UDim::new(0.5, 10), UDim::new(0.0, -4));
-        assert_eq!(written(Variant::UDim2(size)).unwrap(), "u500,10000,0,-4000");
-        assert_eq!(written(Variant::String("hé".into())).unwrap(), "s3:hé");
-        assert_eq!(written(Variant::Float64(f64::NAN)).unwrap(), "n?");
-        assert_eq!(written(Variant::Ref(Ref::none())), None);
+        let rect = Rect::new(Vector2::new(0.0, 0.0), Vector2::new(1.0, 2.0));
+        let cases = [
+            (Variant::Bool(true), Some("t")),
+            (Variant::Int32(-3), Some("n-3000")),
+            (Variant::Int64(5), Some("n5000")),
+            (Variant::Float32(0.3), Some("n300")),
+            (Variant::Float64(f64::NAN), Some("n?")),
+            (Variant::String("hé".into()), Some("s3:hé")),
+            (Variant::ContentId(ContentId::from("rbxassetid://1")), Some("s14:rbxassetid://1")),
+            (Variant::Content(Content::from_uri("rbxassetid://1")), Some("s14:rbxassetid://1")),
+            (Variant::Content(Content::none()), Some("s0:")),
+            (Variant::Enum(Enum::from_u32(2)), Some("e2")),
+            (Variant::BrickColor(BrickColor::from_number(194).unwrap()), Some("b194")),
+            (Variant::Vector2(Vector2::new(1.5, -2.0)), Some("v1500,-2000")),
+            (Variant::Vector3(v3(1.0, 2.5, -0.0004)), Some("v1000,2500,0")),
+            (Variant::Vector3int16(Vector3int16::new(1, -2, 3)), Some("v1000,-2000,3000")),
+            (Variant::Color3(Color3::new(0.5, 0.0, 1.0)), Some("c128,0,255")),
+            (Variant::Color3(between), Some("c128,0,0")),
+            (Variant::Color3uint8(Color3uint8::new(10, 20, 30)), Some("c10,20,30")),
+            (Variant::UDim(UDim::new(0.5, 10)), Some("u500,10000")),
+            (Variant::UDim2(size), Some("u500,10000,0,-4000")),
+            (Variant::Rect(rect), Some("r0,0,1000,2000")),
+            (Variant::NumberRange(NumberRange::new(1.0, 2.0)), Some("r1000,2000")),
+            (Variant::CFrame(turned), Some("f1000,2000,3000,0,0,1000,0,1000,0,-1000,0,0")),
+            (Variant::NumberSequence(numbers), Some("q0,1000,0/1000,0,500")),
+            (Variant::ColorSequence(colors), Some("k0c255,255,255/1000c0,0,0")),
+            (Variant::Font(font), Some("F40:rbxasset://fonts/families/GothamSSm.json700,1")),
+            // Not compared: Luau writes them "?".
+            (Variant::Ref(Ref::none()), None),
+            (Variant::PhysicalProperties(PhysicalProperties::Default), None),
+            (Variant::Faces(Faces::TOP), None),
+            (Variant::Axes(Axes::X), None),
+            (Variant::OptionalCFrame(Some(turned)), None),
+        ];
+        for (value, written) in cases {
+            assert_eq!(canonical(&value).as_deref(), written, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_state_tells_apart_values_swapped_between_keys() {
+        // A Frame's Position and Size offsets swapped: the sums of their hashes match, which the
+        // bridge compared before 21, but each key's hash differs.
+        let frame = |position: (i32, i32), size: (i32, i32)| {
+            let udim2 = |(x, y): (i32, i32)| Variant::UDim2(UDim2::new(UDim::new(0.0, x), UDim::new(0.0, y)));
+            let mut frame = Node::new("Panel", "Frame");
+            frame.props.insert("Position".into(), udim2(position));
+            frame.props.insert("Size".into(), udim2(size));
+            frame
+        };
+        let (before, after) = (frame((100, 200), (200, 100)), frame((200, 100), (100, 200)));
+        let keys = compared(&before);
+        assert_eq!(keys, ["Position", "Size", "@"]);
+        let (was, now) = (state(&before, &keys), state(&after, &keys));
+        let sum = |hashes: &[u32]| hashes.iter().fold(0u32, |sum, hash| sum.wrapping_add(*hash));
+        assert_eq!(sum(&was), sum(&now));
+        assert!(was[0] != now[0] && was[1] != now[1]);
+
+        // Attributes and tags hash as one key, so values swapped between two attributes count too.
+        let mut door = Node::new("Door", "Part");
+        door.attributes_mut().insert("A".into(), Variant::Float64(100.0));
+        door.attributes_mut().insert("B".into(), Variant::Float64(200.0));
+        let keys = compared(&door);
+        let was = state(&door, &keys);
+        door.attributes_mut().insert("A".into(), Variant::Float64(200.0));
+        door.attributes_mut().insert("B".into(), Variant::Float64(100.0));
+        assert_ne!(state(&door, &keys), was);
+    }
+
+    #[test]
+    fn a_hydrate_names_where_the_files_point_each_reference() {
+        let named = |name: &str, class: &str, attribute: &str, value: &str| {
+            let mut node = Node::new(name, class);
+            node.attributes_mut().insert(attribute.into(), Variant::String(value.into()));
+            node
+        };
+        let door = named("Door", "Part", "Rojo_Id", "door");
+        let gate = named("Gate", "Part", "Rojo_Id", "gate");
+        let lost = named("Lost", "ObjectValue", "Rojo_Target_Value", "nowhere");
+        // A model file's own reference, by index in the file.
+        let mut cart = Node::new("Cart", "Model");
+        (cart.owner, cart.file_index) = (Some(PathBuf::from("src/Cart.rbxm")), Some(0));
+        cart.refs.insert("PrimaryPart".into(), 1);
+        let mut seat = Node::new("Seat", "Part");
+        (seat.owner, seat.file_index) = (cart.owner.clone(), Some(1));
+        cart.children.push(Arc::new(seat));
+        let build = |link: &Node| {
+            let mut workspace = Node::new("Workspace", "Workspace");
+            workspace.children = [&door, &gate, link, &lost, &cart].into_iter().map(|n| Arc::new(n.clone())).collect();
+            let mut root = Node::new("Game", "DataModel");
+            root.children.push(Arc::new(workspace));
+            hydrate(&root, "0")["children"][0]["children"].clone()
+        };
+
+        let nodes = build(&named("Link", "ObjectValue", "Rojo_Target_Value", "door"));
+        assert_eq!(nodes[2]["refs"], json!({ "Value": nodes[0]["id"] }));
+        assert_eq!(nodes[3]["refs"], json!({ "Value": "" }), "one the files leave unresolved points at nothing");
+        assert_eq!(nodes[4]["refs"], json!({ "PrimaryPart": nodes[4]["children"][0]["id"] }));
+        assert!(nodes[0].get("refs").is_none());
+        // Only the file changed where it points: the hydrate says so, and the bridge finds Studio apart.
+        let nodes = build(&named("Link", "ObjectValue", "Rojo_Target_Value", "gate"));
+        assert_eq!(nodes[2]["refs"], json!({ "Value": nodes[1]["id"] }));
     }
 
     #[test]
@@ -567,7 +718,7 @@ mod tests {
         let keys = compared(&part);
         assert_eq!(keys, ["Anchored", "Size", "@"]);
         let before = state(&part, &keys);
-        let attributes = source_hash("tDoor").wrapping_add(source_hash("aLocked=t"));
+        let attributes = source_hash("aLocked=t\ntDoor");
         assert_eq!(before, [source_hash("pAnchored=t"), source_hash("pSize=v4000,1000,2000"), attributes]);
         // Markers and reference attributes are never compared; anything else changes the state.
         part.attributes_mut().insert("__MCPTopologyMode".into(), Variant::Bool(true));

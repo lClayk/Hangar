@@ -74,8 +74,8 @@ addition. Studio maps ids to instances:
 - Instances in an `added` model carry `HangarId` the same way.
 - A Studio that did not open Hangar's build gets a `hydrate` message on its first poll: the synced
   services as `{ id, name, className, children }`, scripts with `hash` (djb2 of their Source, mod
-  2^32), and `state` with `keys` where the files set properties, attributes or tags (see Divergence;
-  `hydrateKeys` beside it lists what each `keys` covers). That is a published place, a reloaded plugin (a new bridge id from a Studio Hangar knows),
+  2^32), `state` with `keys` where the files set properties, attributes or tags (see Divergence;
+  `hydrateKeys` beside it lists what each `keys` covers), and `refs` where they set references. That is a published place, a reloaded plugin (a new bridge id from a Studio Hangar knows),
   a Studio that outlived a restart of Hangar, a Studio of a target whose sync restarted, one too
   far behind for the patches Hangar keeps (256, holding 64 MB of models and sources at most), and
   one whose patch failed. The bridge matches children by name and class in order (bridge 20: siblings
@@ -298,11 +298,15 @@ on every rewrite.
 ### Divergence
 
 After a hydrate, a bridge 5 reports scripts whose Source hash differs from their file's, Hangar's
-instances Studio lacks, and Studio-only instances where the files own the children. A bridge 20 also
-reports, as `differs`, instances whose `state` differs: a djb2 hash per property the files set
-(`p<name>=<value>`), and one for attributes and tags, the sum (mod 2^32) of one per attribute but
-markers and Rojo's reference attributes (`a<name>=<value>`) and per tag (`t<tag>`), values written
-alike on both sides (`dom::canonical`, Sync.luau's `canonical`). The bridge compares only the
+instances Studio lacks, and Studio-only instances where the files own the children. A bridge 21 also
+reports, as `differs`, instances whose `state` differs in any key: a djb2 hash per property the
+files set (`p<name>=<value>`), and one for attributes and tags (0 for none), of one entry per
+attribute but markers and Rojo's reference attributes (`a<name>=<value>`) and one per tag
+(`t<tag>`), sorted by bytes and joined by newlines, values written alike on both sides
+(`dom::canonical`, Sync.luau's `canonical`). It also reports instances whose references point
+elsewhere than the files say: `refs` names, for each reference property Luau can read, the id of
+the node the files point it at (a model file's own refs and `Rojo_Target_<Property>` attributes, as
+a build resolves them), "" for none, compared once every id is matched. The bridge compares only the
 properties it can read in that Studio. An instance from a model file (.rbxm, .rbxmx) holds every
 property: those place files save count (not aliases or migrated ones), but those Studio sets on
 its own (`Velocity`, `RotVelocity`, `CollisionGroupId`, a sound's `TimePosition`, a scrolling
@@ -655,8 +659,9 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   as stale. Polls carry up to 32 MB.
 - **Strict changes.** Every change refuses a path whose name several siblings share (`Door[2]` picks
   one), and the strict `source` read an edit starts from does too; `write` takes `expect`, the source
-  the edit started from, and refuses when the script holds anything else. So every change tool but
-  `revert` needs bridge 20; an older bridge would change an arbitrary sibling. `save` refuses a model
+  the edit started from, and refuses when the script holds anything else (bridge 21: some bridge 20
+  builds ignored it, so a write with `expect` needs 21). So every change tool but `revert` needs
+  bridge 20; an older bridge would change an arbitrary sibling. `save` refuses a model
   over 22 MB, which base64 would push past the 30 MB upload.
 - **Open scripts.** In Edit mode, a synced script the user opens in Studio's editor posts
   `POST /open/<bridgeId>` with `{ "id" }`. A host that opens it in the user's editor
@@ -669,6 +674,22 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   its children as additions of their own. A service property a plugin cannot set
   (`Lighting.Technology`, `ServerScriptService.LoadStringEnabled`) is a target error saying it
   applies when Hangar builds the place, instead of a patch the bridge fails.
+
+## Bridge 21: exact divergences
+
+Bridge 20 shipped twice, before and after its hydrate format changed, so Hangar cannot tell the two
+apart and treats both as old.
+
+- **Hydrate.** Each key is compared alone, attributes and tags hash their sorted entries, and
+  `refs` are compared (see Divergence). Siblings alike are still found by the sum of their hashes,
+  then confirmed key by key: swapped values of the same width (a Frame's Position and Size offsets)
+  sum alike. An older bridge gets a hydrate without `state`, `keys` or `refs` and an empty
+  `hydrateKeys`, so it compares names, classes and sources only, and its target shows a warning to
+  update it.
+- **Resolve.** Use files sets references, and Keep Studio fails when Hangar did not take Studio's
+  side. Both need bridge 21 (`STATE_BRIDGE`); an older bridge's resolve is refused with the update
+  hint.
+- **Write.** `expect` needs bridge 21 (see Strict changes).
 
 ## Attach
 

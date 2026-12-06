@@ -78,6 +78,9 @@ local extras: { [string]: Instance } = {}
 -- Ids whose properties, attributes or tags the last hydrate found apart from the files', until
 -- resolved: Keep Studio sends them back.
 local statesDiffer: { [string]: boolean } = {}
+-- Ids whose references the last hydrate found pointing elsewhere than the files say, with those
+-- properties, until resolved: Keep Studio sends them back.
+local refsDiffer: { [string]: { [string]: boolean } } = {}
 
 -- Above zero while Hangar changes the place, and through the deferred events that causes.
 local applying = 0
@@ -1047,6 +1050,36 @@ local function bytes(color: Color3): string
 end
 
 -- A value as Hangar's state writes it (dom.rs `canonical`); "?" for a type it does not compare.
+-- dom.rs's `values_are_written_the_way_the_bridge_writes_them` holds the same values, in order, so
+-- these can be checked in Studio (run each through canonical):
+--   true                                       t
+--   -3                                         n-3000
+--   5                                          n5000
+--   a float property set to 0.3                n300
+--   0 / 0                                      n?
+--   "hé"                                       s3:hé
+--   "rbxassetid://1" (a ContentId property)    s14:rbxassetid://1
+--   Content.fromUri("rbxassetid://1")          s14:rbxassetid://1
+--   Content.none                               s0:
+--   an EnumItem whose Value is 2               e2
+--   BrickColor.new(194)                        b194
+--   Vector2.new(1.5, -2)                       v1500,-2000
+--   Vector3.new(1, 2.5, -0.0004)               v1000,2500,0
+--   Vector3int16.new(1, -2, 3)                 v1000,-2000,3000
+--   Color3.new(0.5, 0, 1)                      c128,0,255
+--   Color3.new(0.50392156839, 0, 0)            c128,0,0
+--   Color3.fromRGB(10, 20, 30)                 c10,20,30
+--   UDim.new(0.5, 10)                          u500,10000
+--   UDim2.new(0.5, 10, 0, -4)                  u500,10000,0,-4000
+--   Rect.new(0, 0, 1, 2)                       r0,0,1000,2000
+--   NumberRange.new(1, 2)                      r1000,2000
+--   CFrame.new(1, 2, 3, 0, 0, 1, 0, 1, 0, -1, 0, 0)   f1000,2000,3000,0,0,1000,0,1000,0,-1000,0,0
+--   NumberSequence.new({ NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(1, 0, 0.5) })
+--                                              q0,1000,0/1000,0,500
+--   ColorSequence.new(Color3.new(1, 1, 1), Color3.new(0, 0, 0))   k0c255,255,255/1000c0,0,0
+--   Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Italic)
+--                                              F40:rbxasset://fonts/families/GothamSSm.json700,1
+--   nil, PhysicalProperties, Faces, Axes       ?
 local function canonical(value: any): string
 	local kind = typeof(value)
 	if kind == "boolean" then
@@ -1125,10 +1158,11 @@ local function hashed(text: string): number
 end
 
 -- An instance's hash of each of `keys`, as Hangar hashes the files' (dom.rs `state`): for a
--- property the sourceHash of "p<name>=<value>", for "@" the sum mod 2^32 of one per attribute
--- (markers and reference attributes aside) and per tag, by the key's index. None where Studio
--- cannot read the property, or the instance's attributes and tags for "@", or the property's type
--- is one the state does not write, so comparisons skip that key.
+-- property the sourceHash of "p<name>=<value>", for "@" 0 with no attributes or tags, else the
+-- sourceHash of one "a<name>=<value>" per attribute (markers and reference attributes aside) and
+-- one "t<tag>" per tag, sorted and joined by "\n", by the key's index. None where Studio cannot
+-- read the property, or the instance's attributes and tags for "@", or the property's type is one
+-- the state does not write, so comparisons skip that key.
 local function hashesOf(instance: Instance, keys: { string }): { [number]: number }
 	local hashes: { [number]: number } = {}
 	for index, key in keys do
@@ -1136,16 +1170,18 @@ local function hashesOf(instance: Instance, keys: { string }): { [number]: numbe
 			local okAttributes, attributes = pcall(instance.GetAttributes, instance)
 			local okTags, tags = pcall(CollectionService.GetTags, CollectionService, instance)
 			if okAttributes and okTags then
-				local sum = 0
+				local entries = {}
 				for name, value in attributes do
 					if not isMarker(name) and not isReference(name) then
-						sum += hashed(`a{name}=` .. canonical(value))
+						table.insert(entries, `a{name}=` .. canonical(value))
 					end
 				end
 				for _, tag in tags do
-					sum += hashed("t" .. tag)
+					table.insert(entries, "t" .. tag)
 				end
-				hashes[index] = sum % 4294967296
+				-- Luau compares strings by their bytes, as Rust sorts them.
+				table.sort(entries)
+				hashes[index] = if #entries == 0 then 0 else hashed(table.concat(entries, "\n"))
 			end
 		else
 			local ok, value = read(instance, key)
@@ -1170,7 +1206,8 @@ local function comparable(hashes: { [number]: number }, state: { [number]: numbe
 end
 
 -- The sum mod 2^32 of `hashes` over the keys `mask` compares, so Studio's state and the files'
--- cover the same keys.
+-- cover the same keys. Only for finding candidates fast: swapped values of the same width sum
+-- alike, so a match is confirmed with `agrees`.
 local function sumOver(hashes: { [number]: number }, mask: { [number]: number }): number
 	local sum = 0
 	for index in mask do
@@ -1180,6 +1217,16 @@ local function sumOver(hashes: { [number]: number }, mask: { [number]: number })
 		end
 	end
 	return sum % 4294967296
+end
+
+-- Whether `hashes` and `state` agree on every key `mask` compares, each key alone.
+local function agrees(hashes: { [number]: number }, state: { [number]: number }, mask: { [number]: number }): boolean
+	for index in mask do
+		if hashes[index] ~= state[index] then
+			return false
+		end
+	end
+	return true
 end
 
 -- Children alike (same class and name) in order, and the first that may not be claimed yet.
@@ -1198,19 +1245,21 @@ type Planned = { kind: string?, state: { [number]: number }?, hit: Instance? }
 
 -- Match Hangar's tree to this Studio, children by name and class in order, and make it the map.
 -- `roots` are services as { id, name, className, children, ignoreUnknownInstances?, hash?, state?,
--- keys? }; `keySets` (bridge 20) lists, for each node's `keys` (from 0), the properties its `state`
+-- keys?, refs? }; `keySets` lists, for each node's `keys` (from 0), the properties its `state`
 -- holds a hash of in order, "@" for attributes and tags (see hashesOf), each as [key, hash] with
 -- the hash it has at its class default, or alone. A state holds a hash per key, a run of keys at
 -- their default as minus its length, and leaves out a run at the end (dom.rs `runs`). Only keys
--- Studio can read are compared. Siblings alike are matched by state first, every exact match before
--- any by order, so reordered duplicates pair with the instance that holds their files' state; the
--- rest by order.
+-- Studio can read are compared, each alone. `refs` names, per reference property, the id of the
+-- node it points at ("" for none). Siblings alike are matched by state first, every exact match
+-- before any by order, so reordered duplicates pair with the instance that holds their files'
+-- state; the rest by order.
 -- Counts subtrees, not instances: missing are Hangar's nodes this Studio lacks, extra are
 -- Studio-only children of matched instances. Also lists where Studio and the files disagree:
--- scripts whose Source hash differs and instances whose state differs (`differs`), missing nodes,
--- and extra children where the files own the children (each extra keyed for resolving), each list
--- at most MAX_LISTED long so the poll carrying them stays small (`capped` when one is cut short;
--- Hangar matches again once the listed ones are resolved). Changes nothing in the place.
+-- scripts whose Source hash differs and instances whose state or references differ (`differs`),
+-- missing nodes, and extra children where the files own the children (each extra keyed for
+-- resolving), each list at most MAX_LISTED long so the poll carrying them stays small (`capped`
+-- when one is cut short; Hangar matches again once the listed ones are resolved). Changes nothing
+-- in the place.
 function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 	if type(roots) ~= "table" then
 		error("hydrate must be a list of services", 0)
@@ -1272,6 +1321,10 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 	local diverged: Diverged = { differs = {}, missing = {}, extra = {} }
 	local foundExtras: { [string]: Instance } = {}
 	local statesFound: { [string]: boolean } = {}
+	local refsFound: { [string]: { [string]: boolean } } = {}
+	-- Matched nodes with references (bridge 21), compared once every id is matched.
+	local referrers: { { node: any, instance: Instance } } = {}
+	local listedDiffers: { [string]: boolean } = {}
 	-- Add `entry` to one of the lists while it is below MAX_LISTED; answers whether it did.
 	local function listed(list: { any }, entry: any): boolean
 		if #list >= MAX_LISTED then
@@ -1343,7 +1396,8 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 			byState[at] = made
 			return made
 		end
-		-- The sibling alike not claimed yet that holds exactly the files' state of `node`.
+		-- The sibling alike not claimed yet that holds exactly the files' state of `node`: found by
+		-- the sum of its hashes, then checked key by key.
 		local function exact(kind: string, node: any, state: { [number]: number }?): Instance?
 			local cursor = byKind[kind]
 			local keys = keysOf(node)
@@ -1356,8 +1410,17 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 					return nil
 				end
 			end
-			local same = known.states[sumOver(state, known.mask)]
-			return if same then nextFree(same) else nil
+			local candidates = known.states[sumOver(state, known.mask)]
+			if not candidates or not nextFree(candidates) then
+				return nil
+			end
+			for at = candidates.at, #candidates.list do
+				local child = candidates.list[at]
+				if not claimed[child] and agrees(known.hashes[child], state, known.mask) then
+					return child
+				end
+			end
+			return nil
 		end
 		-- Exact matches first, so taking by order never claims an instance a later node holds the
 		-- state of.
@@ -1405,13 +1468,16 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 						hashes = if ok then got else nil
 					end
 					local mask = if hashes then comparable(hashes, state) else {}
-					if sumOver(mask, mask) ~= sumOver(state, mask) then
+					if not agrees(mask, state, mask) then
 						differs = true
 						statesFound[node.id] = true
 					end
 				end
 				if differs then
-					listed(diverged.differs, node.id)
+					listedDiffers[node.id] = listed(diverged.differs, node.id)
+				end
+				if type(node.refs) == "table" then
+					table.insert(referrers, { node = node, instance = hit })
 				end
 				local ok, inside = pcall(hit.GetChildren, hit)
 				match(node.children or {}, if ok then inside else {}, node)
@@ -1438,10 +1504,29 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 	end
 	match(roots, game:GetChildren(), nil)
 	table.clear(hashedTexts)
+	-- References: each one Luau reads must point at the instance matched to the id the files name,
+	-- or at nothing for "" (a reference the files leave unresolved).
+	for _, referrer in referrers do
+		local node, instance = referrer.node, referrer.instance
+		for property, target in node.refs do
+			if type(property) == "string" and type(target) == "string" then
+				local ok, value = read(instance, property)
+				local wanted = if target == "" then nil else found[target]
+				if ok and (value == nil or typeof(value) == "Instance") and value ~= wanted then
+					local apart = refsFound[node.id] or {}
+					apart[property] = true
+					refsFound[node.id] = apart
+					if not listedDiffers[node.id] then
+						listedDiffers[node.id] = listed(diverged.differs, node.id)
+					end
+				end
+			end
+		end
+	end
 	-- The map changes, so edits waiting to be sent go. Instances that stay in it keep their
 	-- connections: a big place is not unwatched and watched again whole on every hydrate.
 	dirty, relocated, added, refused = {}, {}, {}, {}
-	ids, idOf, owned, extras, statesDiffer = {}, {}, ownedFound, foundExtras, statesFound
+	ids, idOf, owned, extras, statesDiffer, refsDiffer = {}, {}, ownedFound, foundExtras, statesFound, refsFound
 	for id, instance in found do
 		setId(id, instance)
 	end
@@ -1819,6 +1904,7 @@ function Sync.resolve(args: any): any
 			for _, change in ipairs(if type(args.updated) == "table" then args.updated else {}) do
 				update(change)
 				statesDiffer[change.id] = nil
+				refsDiffer[change.id] = nil
 			end
 			for _, addition in ipairs(if type(args.added) == "table" then args.added else {}) do
 				add(addition)
@@ -1846,7 +1932,15 @@ function Sync.resolve(args: any): any
 				entry.props = differs or entry.props
 				-- A service's own properties are named as not written, so the user hears it.
 				entry.service = (differs and instance.Parent == game) or entry.service
+				if refsDiffer[id] then
+					local refs = entry.refs or {}
+					for name in refsDiffer[id] do
+						refs[name] = true
+					end
+					entry.refs = refs
+				end
 				statesDiffer[id] = nil
+				refsDiffer[id] = nil
 				dirty[instance] = entry
 			end
 		end
