@@ -105,6 +105,11 @@ pub struct Register {
     /// The session HangarMCP had before the host restarted, so it carries on with its entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<SessionId>,
+    /// The game a session outside every game folder names, by its name: it works in that game as if
+    /// from the game's folder (`Registered::folder`). HangarMCP names it again whenever it registers
+    /// anew, so a host that restarted keeps it. A session in a game folder naming another is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -132,6 +137,10 @@ pub struct Registered {
     /// game whose Studio it works in, which records what it does there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_game: bool,
+    /// For a session outside every game folder that works in a game it named (`Register::game`), or
+    /// got as the only game: that game's folder, where its file edits go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
 }
 
 /// One of the game's experiences, as an agent learns of it at registration.
@@ -943,6 +952,18 @@ pub struct Lane {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ListStudios;
 
+/// The games in the app with a folder, which a session outside every game folder can name
+/// (`Register::game`).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ListGames;
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct GameInfo {
+    pub name: String,
+    /// Its places' names.
+    pub places: Vec<String>,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct StudioChoice {
     /// Its number, as `lane open studio` and sync status take it.
@@ -1459,6 +1480,7 @@ calls! {
     ListStudios => studios -> Vec<StudioChoice>, 15;
     /// Waits like a cloud call: `wait` takes a pending one.
     PlaceChange => place_change -> ActionReply, CLOUD_TIMEOUT;
+    ListGames => games -> Vec<GameInfo>, 15;
 }
 
 /// The error for a call this host does not offer.

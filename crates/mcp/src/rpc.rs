@@ -197,7 +197,16 @@ fn instructions(session: &Session) -> String {
     }
     let places = tools::places(session.cwd(), &registered.places, false);
     let sides = sides(&registered.sides, say(Block::TestFirst));
-    let _ = write!(text, "\n\nGame: {}.\n{places}\n{sides}", registered.workspace);
+    let _ = write!(text, "\n\nGame: {}.", registered.workspace);
+    // A game named from outside every game folder, or the only one (`Registered::folder`).
+    if let Some(folder) = &registered.folder {
+        let _ = write!(
+            text,
+            " Your own folder is in no game, so you work in this one as if from its folder: edit its files in {}.",
+            folder.display()
+        );
+    }
+    let _ = write!(text, "\n{places}\n{sides}");
     if !registered.skills.is_empty() {
         text.push_str("\nSkills:");
         for skill in &registered.skills {
@@ -485,17 +494,30 @@ mod tests {
     #[test]
     fn a_session_outside_every_game_learns_how_and_lists_the_connected_studios() {
         let fake = Arc::new(Fake { no_game: true, ..Fake::default() });
-        let replies = exchange(fake, Path::new("C:/Notes"), &[initialize(), call(2, "places", json!({}))]);
+        let replies = exchange(fake.clone(), Path::new("C:/Notes"), &[initialize(), call(2, "places", json!({}))]);
         let instructions = replies["1"]["result"]["instructions"].as_str().unwrap();
         assert!(instructions.starts_with("Your folder is in no game in Hangar"), "{instructions}");
         assert!(!instructions.contains("Game:"), "{instructions}");
         assert_eq!(
             text(&replies["2"]),
-            "Your folder is in no game in Hangar, so it has no places. Studios connected to Hangar; lane open picks \
-             one by studio (its number) or place (its name or place ID), and you stay in it until it closes:\n\
+            "Games you can work on by passing game (on lane open, task or places open):\n- MyGame: Lobby\nWithout a \
+             game, you work in a Studio connected to Hangar. lane open picks one by studio (its number) or place (its \
+             name or place ID), and you stay in it until it closes:\n\
              - 3: Lobby, place 123456, the user's Studio\n\
              - 7: Arena, place 234567, Arena lane 1's Studio"
         );
+
+        // Naming a game registers again as this session, into that game, and the reply says so after its
+        // guidance. Calls run at once, so this one goes in a session of its own.
+        let named = call(3, "lane", json!({"action": "open", "place": "Lobby", "game": "MyGame"}));
+        let replies = exchange(fake.clone(), Path::new("C:/Notes"), &[initialize(), named]);
+        let content = replies["3"]["result"]["content"].as_array().unwrap();
+        let texts: Vec<&str> = content.iter().filter_map(|c| c["text"].as_str()).collect();
+        assert!(texts[0].contains("Game: MyGame. Your own folder is in no game"), "{}", texts[0]);
+        assert!(texts[1].starts_with("You work in MyGame now: edit its files in C:/MyGame.\nLane 1 of Lobby"));
+        let calls = fake.calls.lock().unwrap().clone();
+        let again = calls.iter().rfind(|call| call[0] == "register").unwrap();
+        assert_eq!((&again[2]["resume"], &again[2]["game"]), (&json!(1), &json!("MyGame")));
     }
 
     #[test]

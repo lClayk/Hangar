@@ -123,7 +123,8 @@ struct State {
 ///
 /// A session whose folder is in no game has no game of its own: it works only with the Studio tools,
 /// in a Studio connected to Hangar, which its lanes keep (see `Hub::studio_of`). While that Studio
-/// is a game's, it joins that game, with an entry there (see `Hub::settle_game`).
+/// is a game's, it joins that game, with an entry there (see `Hub::settle_game`). Once it names a
+/// game (`named`), it is that game's session like one in its folder.
 struct Session {
     id: SessionId,
     /// None outside every game folder.
@@ -134,6 +135,10 @@ struct Session {
     /// `joined` as HangarMCP last heard it, when the session registered: a Studio call that finds
     /// them apart has it register again (see `Hub::told`), for that game's guidance.
     told: Option<WorkspaceId>,
+    /// The game a session outside every game folder named (`Register::game`), or got as the only
+    /// game (see `Hub::in_game`). It then works in that game as if from its folder: `workspace` is
+    /// that game and `copy` its folder. Set without `workspace`, it registers again into that game.
+    named: Option<WorkspaceId>,
     cwd: PathBuf,
     /// The game folder in the agent's working copy (`game_for`): lanes sync its places from here
     /// and publish builds them from here.
@@ -1859,12 +1864,33 @@ impl Hub {
         }
     }
 
-    /// The session's game, for a call that needs one. A session outside every game is refused with
-    /// how it gets one, or sent to register again once a game holds its folder (see `moved`).
+    /// The session's game, for a call that needs one. A session outside every game is sent to
+    /// register again once a game holds its folder (see `moved`), or into the only game in Hangar
+    /// (see `Session::named`), and HangarMCP repeats the call there. With several games it is
+    /// refused with how to name one.
     fn in_game(&self, state: &mut State, session: SessionId) -> Result<WorkspaceId, ControlError> {
         self.moved(state, session)?;
-        let s = Self::session(state, session)?;
-        s.workspace.ok_or_else(|| ControlError::bad(format!("This needs a game folder. {}", unlinked(&s.cwd))))
+        if let Some(workspace) = Self::session(state, session)?.workspace {
+            return Ok(workspace);
+        }
+        let Some(only) = only_game(&state.account).map(|w| w.id) else {
+            return Err(ControlError::bad(format!("This needs a game. {}", unlinked(&state.account))));
+        };
+        if let Some(s) = state.sessions.get_mut(&session) {
+            s.named = Some(only);
+        }
+        Err(ControlError::new("This session works in the only game now.", ControlError::UNKNOWN_SESSION))
+    }
+
+    /// Whether `lane open` of `place` works in a connected Studio, as outside every game folder,
+    /// rather than in a place of the session's game, or of the only game (see `in_game`).
+    fn picks_studio(&self, session: SessionId, place: Option<&str>) -> Result<bool, ControlError> {
+        let state = self.lock();
+        if Self::session(&state, session)?.workspace.is_some() {
+            return Ok(false);
+        }
+        let only = only_game(&state.account);
+        Ok(!only.is_some_and(|w| w.places.iter().any(|p| Some(p.name.as_str()) == place)))
     }
 
     /// Refuses a call of a session outside every game folder once a game holds its folder (the user
@@ -1903,6 +1929,76 @@ impl Hub {
             true => Ok(()),
             false => Err(ControlError::new("This session's game changed.", ControlError::UNKNOWN_SESSION)),
         }
+    }
+
+    /// The game a session registering from outside every game folder works in (see
+    /// `Session::named`): the one `call` names, else the only game a live session got. None in a
+    /// game folder, where a live session of that folder naming another game is refused, since its
+    /// files are elsewhere.
+    fn named_game(state: &State, call: &Register) -> Result<Option<WorkspaceId>, ControlError> {
+        let live = call.resume.and_then(|id| state.sessions.get(&id));
+        let account = &state.account;
+        if let Some((index, _)) = game_for(account, &call.cwd) {
+            let own = &account.workspaces[index].name;
+            let in_folder = live.is_some_and(|s| s.workspace.is_some() && s.named.is_none());
+            return match &call.game {
+                Some(name) if in_folder && !own.eq_ignore_ascii_case(name.trim()) => Err(ControlError::bad(format!(
+                    "You work in {own}'s folder, so your files are {own}'s, not {name}'s. To work on {name}, start \
+                     the agent in its folder, or in a folder of no game and name it."
+                ))),
+                _ => Ok(None),
+            };
+        }
+        let game = match (&call.game, live.and_then(|s| s.named)) {
+            (Some(name), _) => {
+                let found = account.workspaces.iter().find(|w| w.name.eq_ignore_ascii_case(name.trim()));
+                found.ok_or_else(|| ControlError::bad(format!("No game named {name}. {}", unlinked(account))))?
+            }
+            (None, Some(named)) => match account.workspaces.iter().find(|w| w.id == named) {
+                Some(w) => w,
+                None => return Ok(None),
+            },
+            (None, None) => return Ok(None),
+        };
+        match game.folder {
+            Some(_) => Ok(Some(game.id)),
+            None => Err(ControlError::bad(format!(
+                "{} has no game folder in Hangar, so it has no files to work on. Ask the user to set its folder on \
+                 its Game page in Hangar.",
+                game.name
+            ))),
+        }
+    }
+
+    /// Takes live session `session` out to register again in `game`, which it named (see
+    /// `Session::named`): its entries in the game it had leave, as at the end of a session, and it
+    /// keeps its lanes. A lane in another game refuses, so no Studio closes under an agent.
+    fn leave_for(
+        &self,
+        state: &mut State,
+        session: SessionId,
+        game: WorkspaceId,
+    ) -> Result<BTreeMap<Caller, SessionLane>, ControlError> {
+        let s = Self::session(state, session)?;
+        let name = |id: WorkspaceId| state.account.workspaces.iter().find(|w| w.id == id).map(|w| w.name.clone());
+        if s.workspace == Some(game) {
+            let name = name(game).unwrap_or_default();
+            return Err(ControlError::bad(format!("This session works in {name} already.")));
+        }
+        let elsewhere = |lane: &SessionLane| game_of(&state.account, &lane.target).filter(|other| *other != game);
+        if let Some((other, lane)) = s.lanes.values().find_map(|lane| Some((elsewhere(lane)?, lane))) {
+            let other = name(other).unwrap_or_default();
+            return Err(ControlError::bad(format!(
+                "This connection has {} lane {} open in {other}, and works in one game at a time: close its lanes \
+                 with lane close (each owner its own), then name the game again.",
+                lane.place, lane.number
+            )));
+        }
+        let Some(s) = state.sessions.remove(&session) else { return Ok(BTreeMap::new()) };
+        if let Some(left) = s.game() {
+            self.leave_entries(state, left, &s.agents);
+        }
+        Ok(s.lanes)
     }
 
     /// The entries `agents` of a session in `workspace` leave, as when the session ends
@@ -2425,24 +2521,37 @@ impl Handler for Hub {
     fn register(&self, call: Register) -> Result<Registered, ControlError> {
         // A live session outside every game folder registers again when it joined or left a game
         // (see `told`): it keeps its id and lanes, and hears that game. Once a game holds its folder,
-        // it goes, and registers there as a new session (see `moved`).
-        {
+        // it goes, and registers there as a new session (see `moved`). One that names a game (see
+        // `Session::named`) leaves for it with its lanes and registers as if from that game's folder.
+        let (named, mut kept) = {
             let mut state = self.lock();
-            let outside = call.resume.filter(|id| state.sessions.get(id).is_some_and(|s| s.workspace.is_none()));
-            if let Some(id) = outside {
-                if game_for(&state.account, &call.cwd).is_some() {
-                    let _ = self.moved(&mut state, id);
-                } else if let Some(registered) = Self::outside_registered(&mut state, id) {
-                    return Ok(registered);
+            let named = Self::named_game(&state, &call)?;
+            let mut kept = None;
+            let live = call.resume.and_then(|id| state.sessions.get(&id).map(|s| (id, s.workspace)));
+            match (live, named) {
+                (Some((id, _)), Some(game)) => kept = Some(self.leave_for(&mut state, id, game)?),
+                (Some((id, None)), None) => {
+                    if game_for(&state.account, &call.cwd).is_some() {
+                        let _ = self.moved(&mut state, id);
+                    } else if let Some(registered) = Self::outside_registered(&mut state, id) {
+                        return Ok(registered);
+                    }
                 }
+                _ => {}
             }
-        }
-        if game_for(&self.lock().account, &call.cwd).is_none() {
+            (named, kept)
+        };
+        let switched = kept.is_some();
+        if named.is_none() && game_for(&self.lock().account, &call.cwd).is_none() {
             self.adopt(&call.cwd);
         }
         let (session, registered, relanes) = {
             let mut state = self.lock();
-            let Some((index, copy)) = game_for(&state.account, &call.cwd) else {
+            let found = match named {
+                Some(game) => named_folder(&state.account, game),
+                None => game_for(&state.account, &call.cwd),
+            };
+            let Some((index, copy)) = found else {
                 drop(state);
                 return self.register_outside(call);
             };
@@ -2488,8 +2597,11 @@ impl Handler for Hub {
                 places: Vec::new(),
                 guidance,
                 no_game: false,
+                folder: named.map(|_| copy.clone()),
             };
-            track(Usage::AgentConnected { client: Client::of(&call.client.name) });
+            if !switched {
+                track(Usage::AgentConnected { client: Client::of(&call.client.name) });
+            }
             let agents = match resumed.last() {
                 Some(&current) => {
                     if let Some(entry) = w.agents.iter_mut().find(|a| a.id == current) {
@@ -2517,19 +2629,24 @@ impl Handler for Hub {
                 workspace: Some(workspace),
                 joined: None,
                 told: None,
+                named,
                 cwd: call.cwd.clone(),
                 copy: copy.clone(),
                 default_env,
                 client: call.client,
                 agents,
-                lanes: own.map(|lane| (None, lane)).into_iter().collect(),
+                // The lanes a session that named this game kept (see `leave_for`) win over one from before.
+                lanes: own.map(|lane| (None, lane)).into_iter().chain(kept.take().unwrap_or_default()).collect(),
                 diffing: Diffing::Idle,
                 diffed: None,
             };
             registered.places = self.place_infos(&state, &session_state);
             state.sessions.insert(session, session_state);
+            // Only after a restart: a session that switched games has its lanes.
             let relanes = match (resume, last) {
-                (Some(_), Some((place, lane))) => self.relanes(&state, index, session, &copy, (&place, lane)),
+                (Some(_), Some((place, lane))) if !switched => {
+                    self.relanes(&state, index, session, &copy, (&place, lane))
+                }
                 _ => Vec::new(),
             };
             (session, registered, relanes)
@@ -2950,8 +3067,9 @@ impl Handler for Hub {
             LaneCall::Open { studio: Some(bridge), keep_cursor, .. } => {
                 return self.studio_lane(session, bridge, keep_cursor);
             }
-            // Outside every game a place is a connected Studio's, by its name or place ID.
-            LaneCall::Open { place, keep_cursor, .. } if Self::session(&self.lock(), session)?.workspace.is_none() => {
+            // Outside every game a place is a connected Studio's, by its name or place ID, unless the
+            // only game has a place of that name, which the session then gets (see `in_game`).
+            LaneCall::Open { place, keep_cursor, .. } if self.picks_studio(session, place.as_deref())? => {
                 let bridge = pick_studio(&self.studio_choices(), place.as_deref()).map_err(ControlError::bad)?;
                 return self.studio_lane(session, bridge, keep_cursor);
             }
@@ -3326,6 +3444,20 @@ impl Handler for Hub {
         Ok(self.studio_choices())
     }
 
+    fn games(
+        &self,
+        session: SessionId,
+        _: hangar_control::ListGames,
+    ) -> Result<Vec<hangar_control::GameInfo>, ControlError> {
+        let state = self.lock();
+        Self::session(&state, session)?;
+        let info = |w: &Workspace| hangar_control::GameInfo {
+            name: w.name.clone(),
+            places: w.places.iter().map(|p| p.name.clone()).collect(),
+        };
+        Ok(state.account.workspaces.iter().filter(|w| w.folder.is_some()).map(info).collect())
+    }
+
     fn place_change(&self, session: SessionId, call: PlaceChange) -> Result<ActionReply, ControlError> {
         let mut state = self.lock();
         let (workspace, agent) = self.working(&mut state, session)?;
@@ -3371,6 +3503,7 @@ impl Hub {
                 workspace: None,
                 joined: None,
                 told: None,
+                named: None,
                 copy: normalize(&call.cwd),
                 cwd: call.cwd.clone(),
                 default_env: None,
@@ -3867,6 +4000,7 @@ impl Hub {
             places: Vec::new(),
             guidance: state.settings.guidance.iter().map(|(block, custom)| (*block, custom.text.clone())).collect(),
             no_game: true,
+            folder: None,
         })
     }
 
@@ -4253,6 +4387,22 @@ impl Hub {
     }
 }
 
+/// The only game in Hangar, when it has a folder: a session outside every game folder gets it
+/// without naming it (see `Hub::in_game`).
+fn only_game(account: &Account) -> Option<&Workspace> {
+    match &account.workspaces[..] {
+        [only] if only.folder.is_some() => Some(only),
+        _ => None,
+    }
+}
+
+/// Game `game`, which a session outside every game folder named (see `Session::named`), and its
+/// folder, which the session works in as if it ran there.
+fn named_folder(account: &Account, game: WorkspaceId) -> Option<(usize, PathBuf)> {
+    let index = account.workspaces.iter().position(|w| w.id == game)?;
+    Some((index, normalize(account.workspaces[index].folder.as_deref()?)))
+}
+
 /// The game an agent working in `cwd` belongs to, and the game folder in its working copy: the game
 /// folder itself; its copy in a linked git worktree (`git worktree add`, wherever that lies) of
 /// the repo holding the game folder; or a game folder that itself lies in a linked worktree. Else
@@ -4293,14 +4443,21 @@ fn worktree(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((tree.to_path_buf(), worktrees.parent()?.parent()?.to_path_buf()))
 }
 
-/// Why an agent in `cwd` belongs to no game, and how that changes. It names no other game: an
-/// agent learns of a game only once it works in its folder.
-fn unlinked(cwd: &Path) -> String {
-    format!(
-        "No game in Hangar has its folder at {}. A folder with a Rojo project file becomes a game on its own. \
-         Otherwise ask the user to set the game's folder on its Game page in Hangar, then try again.",
-        cwd.display()
-    )
+/// How an agent outside every game folder gets a game: by naming one with a folder (see
+/// `Session::named`), or, while none has one, how a game comes to be.
+fn unlinked(account: &Account) -> String {
+    let named = account.workspaces.iter().filter(|w| w.folder.is_some()).map(|w| w.name.as_str());
+    let games: Vec<&str> = named.collect();
+    const NO_GAMES: &str = "No game in Hangar has a folder yet. A folder with a Rojo project file becomes a game on \
+                            its own; otherwise ask the user to set a game's folder on its Game page in Hangar.";
+    match games.is_empty() {
+        true => NO_GAMES.into(),
+        false => format!(
+            "Your folder is in no game: pass game on lane open, task or places open with one of {}. places lists \
+             their places.",
+            games.join(", ")
+        ),
+    }
 }
 
 /// What `places open` opens.
@@ -4996,11 +5153,23 @@ mod tests {
             cwd: cwd.into(),
             pid: 0,
             resume: None,
+            game: None,
         })
     }
 
     fn folder(hub: &Hub, workspace: usize) -> PathBuf {
         hub.lock().account.workspaces[workspace].folder.clone().unwrap()
+    }
+
+    /// Registers again as live session `resume`, as HangarMCP does, naming `game`.
+    fn register_as(hub: &Hub, cwd: &Path, resume: SessionId, game: Option<&str>) -> Result<Registered, ControlError> {
+        hub.register(Register {
+            client: ClientInfo { name: "codex".into(), version: "1.0".into() },
+            cwd: cwd.into(),
+            pid: 0,
+            resume: Some(resume),
+            game: game.map(Into::into),
+        })
     }
 
     #[test]
@@ -5014,12 +5183,13 @@ mod tests {
         assert_eq!(copy(&inside), normalize(&game), "a subfolder works on the game folder itself");
         assert_eq!(register(&hub, &folder(&hub, 1)).unwrap().workspace, "Obby Rush");
 
-        // Outside every game a session gets only the Studio tools, on the Studios connected to Hangar.
+        // Outside every game a session gets only the Studio tools, on the Studios connected to Hangar,
+        // until it names a game; a call that needs one says which it can name.
         let outside = register(&hub, dir.path()).unwrap();
         assert!(outside.no_game && outside.workspace.is_empty() && outside.places.is_empty());
         let error = hub.task(outside.session, task(Some("Fix the door"), None)).unwrap_err();
-        assert!(error.message.starts_with("This needs a game folder. No game in Hangar has"), "{}", error.message);
-        assert!(!error.message.contains("MyGame"), "other games stay private: {}", error.message);
+        assert!(error.message.starts_with("This needs a game. Your folder is in no game"), "{}", error.message);
+        assert!(error.message.contains("MyGame, Obby Rush"), "{}", error.message);
         let tree: StudioCall = serde_json::from_value(json!({"tool": "tree"})).unwrap();
         let error = hub.studio(outside.session, tree).unwrap_err();
         assert!(error.message.starts_with("No Studio is connected to Hangar"), "{}", error.message);
@@ -5558,6 +5728,7 @@ mod tests {
             cwd: game.clone(),
             pid: 0,
             resume: Some(old),
+            game: None,
         };
         let own = restarted.place_target(workspace, &place).unwrap();
         restarted.engine.serve(&own).unwrap();
@@ -5583,6 +5754,7 @@ mod tests {
             cwd: game.clone(),
             pid: 0,
             resume: Some(old),
+            game: None,
         };
         assert_eq!(restarted.register(resume).unwrap_err().status, 410);
     }
@@ -5764,5 +5936,73 @@ mod tests {
             done.1.recv_timeout(Duration::from_secs(10)).unwrap();
         }
         assert_eq!(*ran.lock().unwrap(), (0..20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_session_outside_every_game_names_one_and_works_from_its_folder() {
+        let (dir, hub) = hub();
+        let (game, my_game) = (folder(&hub, 0), hub.lock().account.workspaces[0].id);
+        let (place, project) = {
+            let place = &hub.lock().account.workspaces[0].places[0];
+            (place.name.clone(), place.folder.join("default.project.json"))
+        };
+        let outside = register(&hub, dir.path()).unwrap().session;
+        assert!(register_as(&hub, dir.path(), outside, Some("Nope")).unwrap_err().message.starts_with("No game named"));
+
+        // Named in any case, it works in MyGame as if from its folder.
+        let named = register_as(&hub, dir.path(), outside, Some("mygame")).unwrap();
+        assert!(!named.no_game && named.workspace == "MyGame");
+        assert_eq!(named.folder, Some(normalize(&game)));
+        assert!(named.places.iter().all(|p| p.folder.starts_with(normalize(&game))));
+        let copy = hub.lock().sessions[&named.session].copy.clone();
+        assert_eq!(copy, normalize(&game));
+        hub.task(named.session, task(Some("Fix the door"), None)).unwrap();
+        // Its lane is the game's, as for an agent in the game folder; without the place's project
+        // it fails the same way, before any Studio could open.
+        std::fs::remove_file(project).unwrap();
+        let open = || LaneCall::Open {
+            place: Some(place.clone()),
+            hidden: Some(true),
+            keep_cursor: None,
+            separate: true,
+            studio: None,
+        };
+        let inside = register(&hub, &game).unwrap().session;
+        let expected = hub.lane(inside, open()).unwrap_err().message;
+        assert_eq!(hub.lane(named.session, open()).unwrap_err().message, expected);
+
+        // An agent in a game folder that names another game stays where its files are.
+        let error = register_as(&hub, &game, inside, Some("Obby Rush")).unwrap_err();
+        assert!(error.message.starts_with("You work in MyGame's folder"), "{}", error.message);
+        assert_eq!(hub.lock().sessions[&inside].workspace, Some(my_game));
+
+        // Naming another game switches, once no lane of this one is open.
+        let lane = SessionLane {
+            place: place.clone(),
+            number: 0,
+            folder: game.clone(),
+            target: TargetId::place(&place_key(my_game, &place)),
+            bridge: None,
+        };
+        hub.lock().sessions.get_mut(&named.session).unwrap().lanes.insert(None, lane);
+        let error = register_as(&hub, dir.path(), named.session, Some("Obby Rush")).unwrap_err();
+        assert!(error.message.contains("lane 0 open in MyGame"), "{}", error.message);
+        hub.lock().sessions.get_mut(&named.session).unwrap().lanes.clear();
+        let obby = register_as(&hub, dir.path(), named.session, Some("Obby Rush")).unwrap();
+        assert_eq!((obby.workspace.as_str(), obby.folder), ("Obby Rush", Some(normalize(&folder(&hub, 1)))));
+    }
+
+    #[test]
+    fn with_one_game_a_session_outside_every_game_gets_it_when_a_call_needs_one() {
+        let (dir, hub) = hub();
+        hub.lock().account.workspaces.truncate(1);
+        let outside = register(&hub, dir.path()).unwrap();
+        assert!(outside.no_game, "Studio tools need no game");
+        // A call that needs one sends HangarMCP to register again, which lands in the only game.
+        let error = hub.task(outside.session, task(Some("Fix the door"), None)).unwrap_err();
+        assert_eq!(error.status, ControlError::UNKNOWN_SESSION, "{}", error.message);
+        let again = register_as(&hub, dir.path(), outside.session, None).unwrap();
+        assert_eq!((again.workspace.as_str(), again.folder), ("MyGame", Some(normalize(&folder(&hub, 0)))));
+        hub.task(again.session, task(Some("Fix the door"), None)).unwrap();
     }
 }

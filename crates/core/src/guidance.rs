@@ -128,15 +128,18 @@ as a lane built from the files holds it, so it takes replace true only when the 
 Hangar holds the keys; never ask for one.
 - skill reads a skill by name; read the ones that fit your work. Only the user updates skills, in Hangar.";
 
-const NO_GAME: &str = "Your folder is in no game in Hangar, so there are no files, places, sync, tasks or Open \
-Cloud here: you work in Studio itself with the Studio tools, in a Studio connected to Hangar. With one connected, the \
-tools use it; with several, they list them and you pick one with lane open (studio takes its number, place its name \
-or place ID). places lists them too. You stay in the Studio you work in until it closes. What you change lives in its \
-place, so the user saves it in Studio. In a Studio of a game in Hangar you join that game while you work there: the \
-user sees what you do under it and can revert your Studio changes, and subagents sharing your connection stay in that \
-game. places open opens a published place, a temporary baseplate or a place file in your folder. Tools that need a \
-game say so: a folder with a Rojo project file, or one the user sets as a game's folder in Hangar, brings files, sync, \
-lanes, tasks and Open Cloud.";
+const NO_GAME: &str = "Your folder is in no game in Hangar. To work on a game, name it: pass game (its name; places \
+lists the games and their places) on lane open, task or places open. You then work in that game as if from its \
+folder: its lanes, sync, tasks and Open Cloud, and your file edits go to its folder, which the reply names. With one \
+game in Hangar, a call that needs a game gets it without the name. You work in one game at a time; naming another \
+switches once your lanes are closed. Subagents sharing your connection work in the game you named with no setup: each \
+passes its own owner on lane and Studio calls; one on a connection of its own names the game itself. Without a game \
+you work in Studio itself with the Studio tools, in a Studio connected to Hangar. With one connected, the tools use \
+it; with several, they list them and you pick one with lane open (studio takes its number, place its name or place \
+ID). You stay in the Studio you work in until it closes. What you change lives in its place, so the user saves it in \
+Studio. In a Studio of a game in Hangar you join that game while you work there: the user sees what you do under it \
+and can revert your Studio changes, and subagents sharing your connection stay in that game. places open opens a \
+published place, a temporary baseplate or a place file in your folder.";
 
 const STUDIO: &str = "Studio tools work on the connected Studio's place. Instances are named by their path from the \
 DataModel, Workspace/Map/Door, as tree and search show them (Studio's dotted Workspace.Map.Door works too; a / or \\ \

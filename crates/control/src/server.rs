@@ -268,6 +268,7 @@ mod tests {
             cwd: "C:/MyGame".into(),
             pid: 1,
             resume: None,
+            game: None,
         }
     }
 

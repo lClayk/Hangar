@@ -97,17 +97,23 @@ impl Session {
         Session { fixed: Some(client), ..Session::new(hangar_server::BRIDGE_PORT, cwd) }
     }
 
-    /// Registers with the host; `resume` names the session a restarted host should carry on.
+    /// Registers with the host; `resume` names the session a restarted host should carry on, and
+    /// `game` the game it works in from outside every game folder (`Register::game`).
     /// `wait`: a Hangar app this starts is waited for; else it starts in the background.
-    fn connect(&self, info: &ClientInfo, resume: Option<SessionId>, wait: bool) -> Result<Live, String> {
+    fn connect(
+        &self,
+        info: &ClientInfo,
+        resume: Option<SessionId>,
+        game: Option<String>,
+        wait: bool,
+    ) -> Result<Live, String> {
+        let register = Register { client: info.clone(), cwd: self.cwd.clone(), pid: std::process::id(), resume, game };
         match &self.fixed {
             Some(client) => {
-                let register =
-                    Register { client: info.clone(), cwd: self.cwd.clone(), pid: std::process::id(), resume };
                 let registered = client.call(None, &register).map_err(|error| error.to_string())?;
                 Ok(Live { client: client.clone(), registered, hosted: None, output_seen: 0 })
             }
-            None => connect(self.port, &self.cwd, info, resume, wait),
+            None => connect(self.port, &register, wait),
         }
     }
 
@@ -150,7 +156,7 @@ impl Session {
             Phase::Ended => return Err("This session has ended.".into()),
             Phase::New(_) => {}
         }
-        match self.connect(&state.info, None, wait) {
+        match self.connect(&state.info, None, None, wait) {
             Ok(live) => {
                 let found = live.found();
                 state.phase = Phase::Live(Box::new(live));
@@ -166,15 +172,19 @@ impl Session {
     /// Connects again after the host answered that it does not know session `stale`, or went away.
     /// Another call may have done it first; then that registration is used. A session that moved
     /// into a game (a game came to hold its folder), or from outside every game into a game's
-    /// Studio or out of it, gets that game's guidance with its next reply.
+    /// Studio or out of it, or into the only game, gets that game's guidance with its next reply.
+    /// A game it named, it names again.
     fn reconnect(&self, stale: SessionId) -> Result<Found, String> {
         let mut state = self.state();
-        let (before, no_game, game) = match &state.phase {
+        let (before, no_game, game, named) = match &state.phase {
             Phase::Live(live) if live.registered.session != stale => return Ok(live.found()),
-            Phase::Live(live) => (live.registered.host, live.registered.no_game, live.registered.workspace.clone()),
+            Phase::Live(live) => {
+                let r = &live.registered;
+                (r.host, r.no_game, r.workspace.clone(), r.folder.as_ref().map(|_| r.workspace.clone()))
+            }
             _ => return Err("This session has ended.".into()),
         };
-        let live = self.connect(&state.info, Some(stale), true)?;
+        let live = self.connect(&state.info, Some(stale), named, true)?;
         let found = live.found();
         if found.2 != before {
             self.changed.store(true, Ordering::Relaxed);
@@ -184,6 +194,30 @@ impl Session {
         }
         state.phase = Phase::Live(Box::new(live));
         Ok(found)
+    }
+
+    /// Works in `game` from outside every game folder, as if from its folder (`Register::game`):
+    /// registers again naming it, unless the session works in it already. Answers a line saying so
+    /// when it switched; a refusal, such as from a game folder, leaves the session as it was.
+    pub fn name_game(&self, game: &str) -> Result<Option<String>, String> {
+        let game = game.trim();
+        if self.live()?.2 != HostKind::App {
+            return Err("game needs the Hangar app; this session's host serves one project.".into());
+        }
+        let mut state = self.state();
+        let Phase::Live(live) = &state.phase else { return Err("This session has ended.".into()) };
+        let r = &live.registered;
+        if !r.no_game && r.workspace.eq_ignore_ascii_case(game) {
+            return Ok(None);
+        }
+        let live = self.connect(&state.info, Some(r.session), Some(game.to_string()), true)?;
+        let (name, folder) = (live.registered.workspace.clone(), live.registered.folder.clone());
+        state.phase = Phase::Live(Box::new(live));
+        self.briefed.store(false, Ordering::Relaxed);
+        Ok(Some(match folder {
+            Some(folder) => format!("You work in {name} now: edit its files in {}.", folder.display()),
+            None => format!("You work in {name} now."),
+        }))
     }
 
     /// Calls the host for this session. A host that restarted no longer knows it: register again
@@ -288,8 +322,8 @@ impl Session {
 
 /// Finds the bridge port's owner, or hosts the bridge, and registers (see the module docs). A
 /// Hangar app this has to start is waited for when `wait`; else it starts in the background.
-fn connect(port: u16, cwd: &Path, info: &ClientInfo, resume: Option<SessionId>, wait: bool) -> Result<Live, String> {
-    let register = Register { client: info.clone(), cwd: cwd.to_path_buf(), pid: std::process::id(), resume };
+fn connect(port: u16, register: &Register, wait: bool) -> Result<Live, String> {
+    let cwd = &register.cwd;
     let data = hangar_core::data_dir().ok_or("No data folder found; set HANGAR_DATA_DIR")?;
     let app = data.join("account.json").is_file();
     let registered = |client: Client, reply: Result<Registered, ClientError>| -> Result<Live, String> {
@@ -298,13 +332,13 @@ fn connect(port: u16, cwd: &Path, info: &ClientInfo, resume: Option<SessionId>, 
     };
     if app {
         let client = Client::locate();
-        match client.call(None, &register) {
+        match client.call(None, register) {
             Err(ClientError::NotRunning) => {}
             reply => return registered(client, reply),
         }
     }
     if let Some(client) = Client::for_bridge(port) {
-        match client.call(None, &register) {
+        match client.call(None, register) {
             Err(ClientError::NotRunning) => {} // a control file left by a host that crashed
             reply => return registered(client, reply),
         }
@@ -319,12 +353,12 @@ fn connect(port: u16, cwd: &Path, info: &ClientInfo, resume: Option<SessionId>, 
             start_app().map_err(|error| error.to_string())?;
             return Err("Hangar is starting in the background; wait waits until its tools work.".into());
         }
-        let reply = launch_app(&client, &register);
+        let reply = launch_app(&client, register);
         return registered(client, reply);
     }
     let hosted = Hosted::start(port, cwd, data)?;
     let client = Client::for_bridge(port).ok_or("The bridge this process hosts has no control file")?;
-    let registered = client.call(None, &register).map_err(|error| error.to_string())?;
+    let registered = client.call(None, register).map_err(|error| error.to_string())?;
     Ok(Live { client, registered, hosted: Some(hosted), output_seen: 0 })
 }
 
