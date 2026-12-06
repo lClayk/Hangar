@@ -201,15 +201,23 @@ local function summarize(session: any, args: any, window: { first: number?, last
 		end
 	end
 	local newest = if #frames > 0 then frames[#frames].ends else 0
-	local kept: { Frame } = {}
-	for _, frame in frames do
-		local inside = if window.first
-			then frame.absolute >= window.first and frame.absolute <= (window.last or math.huge)
-			elseif window.seconds then (newest - frame.ends) * toMs < window.seconds * 1000
-			else true
-		if inside then
-			table.insert(kept, frame)
+	-- The frames in the window: by absolute id, else (or when the ids match none) by time.
+	local function pick(byId: boolean): { Frame }
+		local kept = {}
+		for _, frame in frames do
+			local inside = if byId and window.first
+				then frame.absolute >= window.first and frame.absolute <= (window.last or math.huge)
+				elseif window.seconds then (newest - frame.ends) * toMs < window.seconds * 1000
+				else true
+			if inside then
+				table.insert(kept, frame)
+			end
 		end
+		return kept
+	end
+	local kept = pick(true)
+	if #kept == 0 and window.first then
+		kept = pick(false)
 	end
 	if #kept == 0 then
 		error(NO_FRAMES, 0)
