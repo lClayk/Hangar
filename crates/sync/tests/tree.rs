@@ -792,7 +792,7 @@ fn argon_sync_rules_map_to_rojo_middleware_and_skip_what_has_none() {
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     let project = dir.path().join("default.project.json");
     let rules = r#"[
-        { "type": "StringValue", "pattern": "*.notes", "suffix": ".notes", "exclude": ["Draft.notes"] },
+        { "type": "StringValue", "pattern": "*.notes", "suffix": ".notes", "exclude": ["src/Draft.notes"] },
         { "type": "MsgpackModule", "pattern": "*.msgpack" }
     ]"#;
     write(&project, &format!(r#"{{ "name": "MyGame", "syncRules": {rules}, "tree": {{ "$path": "src" }} }}"#));
