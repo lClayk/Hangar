@@ -298,10 +298,11 @@ fn all() -> Vec<(Offered, Value)> {
                 "description": "An image of the viewport of the Studio you work in, also saved as a file. Edit mode \
                     (default): framed on what is at instance (a part, a model, or a folder of parts), or what the \
                     camera sees, with StarterGui's GUIs over it. A Studio that stopped drawing is an error, not an \
-                    old frame. context client: what a solo playtest's player sees, GUIs included (Studio reads a \
-                    client's capture only in its own window, so not in multiplayer); input then takes positions in \
-                    this image. Roblox's capture leaves out BillboardGuis and SurfaceGuis. An image is no wider \
-                    than Studio's viewport; the reply says so, and whether Studio had your latest file edits. \
+                    old frame. context client: what a playtest's player sees, GUIs included; in multiplayer, player \
+                    picks whose, and Studio asks the user once to let Hangar's plugin take screenshots. Input then \
+                    takes positions in this image. Roblox's capture leaves out BillboardGuis and SurfaceGuis. An \
+                    image is no wider than Studio's viewport; the reply says so, and whether Studio had your latest \
+                    file edits. \
                     devices: one image per simulated device (at most 6), then the device goes back; in Edit mode \
                     each takes its device's shape, in a client the window's.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {

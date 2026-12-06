@@ -99,6 +99,8 @@ const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 pub const CLIENT_BRIDGE: u32 = 18;
 /// The first bridge whose every render captures anew; an older one hands back its first capture.
 pub const RENDER_BRIDGE: u32 = 19;
+/// The first bridge whose multiplayer playtest clients render their own view (StudioCaptureService).
+const CAPTURE_BRIDGE: u32 = 21;
 /// The first bridge whose batches take loads, whose set clears properties (`clear`), and whose
 /// search takes `tag` and `attribute`; an older one would ignore them and answer as if it had not.
 /// Also the first whose changes refuse a name several siblings share and whose write takes
@@ -2192,13 +2194,6 @@ impl Server {
             Context::Client if call.instance.is_some() => {
                 return Err("instance frames a render in Edit mode; a client shows what its player sees".into());
             }
-            Context::Client if matches!(self.status(id).and_then(|s| s.playtest), Some(Playtest::Multiplayer(_))) => {
-                return Err(
-                    "A multiplayer playtest's clients run in Studios of their own, whose captures this Studio \
-                     cannot read, so render shows a client only in a solo playtest (players 1)."
-                        .into(),
-                );
-            }
             _ => {}
         }
         let edit = self.edit_bridge(id)?;
@@ -2217,15 +2212,40 @@ impl Server {
         if let Some(devices) = &call.devices {
             args["devices"] = json!(devices);
         }
-        // A client captures but cannot read its captures; Edit mode in the same Studio reads them.
-        if context == Context::Client {
-            let server = self.server_bridge(id)?;
-            self.require(server, RENDER_BRIDGE, "Render")?;
-            args["client"] = client(call.player.as_deref());
-            let taken = self.link.run(server, "render", args, EXPORT_TIMEOUT)?;
-            args = json!({ "captures": taken["captures"], "width": call.width });
-        }
-        let upload = self.run_for_upload(edit, "render", args)?;
+        let upload = match context {
+            Context::Client => {
+                let server = self.server_bridge(id)?;
+                args["client"] = client(call.player.as_deref());
+                match self.status(id).and_then(|s| s.playtest) {
+                    // A multiplayer client's Studio has no Edit mode to read its captures, so it reads
+                    // its own with StudioCaptureService, which needs the user's permission, asked in
+                    // Edit mode since a playtest cannot ask.
+                    Some(Playtest::Multiplayer(_)) => {
+                        let what = "Render in a multiplayer client";
+                        self.require(server, CAPTURE_BRIDGE, what)?;
+                        self.require(edit, CAPTURE_BRIDGE, what)?;
+                        let allowed = self.link.run(edit, "allowScreenshots", json!({}), EXPORT_TIMEOUT)?;
+                        if allowed.get("allowed").and_then(Value::as_bool) == Some(false) {
+                            return Err(
+                                "Studio does not let Hangar's plugin take screenshots (refused when Studio asked, \
+                                 or its screenshot setting is off), which a multiplayer client's render needs."
+                                    .into(),
+                            );
+                        }
+                        args["own"] = json!(true);
+                        self.run_for_upload(server, "render", args)?
+                    }
+                    // A client captures but cannot read its captures; Edit mode in the same Studio reads them.
+                    _ => {
+                        self.require(server, RENDER_BRIDGE, "Render")?;
+                        let taken = self.link.run(server, "render", args, EXPORT_TIMEOUT)?;
+                        let captures = json!({ "captures": taken["captures"], "width": call.width });
+                        self.run_for_upload(edit, "render", captures)?
+                    }
+                }
+            }
+            _ => self.run_for_upload(edit, "render", args)?,
+        };
         let last = instance.and_then(|i| hangar_core::path_parts(i).pop());
         let last = last.or(call.player.as_deref()).unwrap_or("view");
         let name: String =

@@ -180,6 +180,10 @@ local RENDER_WIDTH, MAX_RENDER_WIDTH = 768, 1600
 local MAX_DEVICES, MATRIX_WIDTH = 6, 768
 -- How long a viewport capture may take.
 local CAPTURE_TIMEOUT = 10
+-- How long Edit mode waits for the user to answer Studio's screenshot permission prompt.
+local PERMISSION_WAIT = 20
+-- The most base64 text a multiplayer client hands its server per call, in characters.
+local CLIENT_PART = 1024 * 1024
 -- How long selection changes wait to be reported together, and how many instances are reported.
 local SELECTION_DELAY = 0.25
 local MAX_SELECTED = 50
@@ -1052,6 +1056,77 @@ local function snapshot(wanted: any, captured: string?): Snapshot
 	return { width = size.X, height = size.Y, pixels = pixels, scale = viewport / size.X }
 end
 
+-- Bridge 21: a multiplayer playtest client's own viewport, `wanted` pixels wide at most, read with
+-- StudioCaptureService, since no other Studio can read its CaptureService captures (see capture).
+-- Edit mode asks the user for that service's permission first (see allowScreenshots).
+local function ownSnapshot(wanted: any): Snapshot
+	local name = (Players.LocalPlayer :: Player).Name
+	local found, service = pcall(function()
+		return game:GetService("StudioCaptureService")
+	end)
+	local can = found and select(2, pcall(function()
+		return service:CanCaptureScreenshot()
+	end)) == true
+	if not can then
+		error(
+			`Studio cannot capture {name}'s view: StudioCaptureService refuses (Studio may not allow Hangar's plugin `
+				.. "to take screenshots, or this Studio does not support it). Allow screenshots for the plugin when "
+				.. "Studio asks, then start the playtest again.",
+			0
+		)
+	end
+	settle()
+	local view = workspace.CurrentCamera.ViewportSize
+	local scale = shrink(wanted, view.X)
+	local size = Vector2.new(math.max(1, math.floor(view.X * scale)), math.max(1, math.floor(view.Y * scale)))
+	local ok, result = pcall(function()
+		local shot = service:CaptureScreenshot({
+			OutputSize = size,
+			ResampleMode = Enum.ResamplerMode.Default,
+			Format = Enum.StudioCaptureScreenshotFormat.RGBA8,
+		})
+		local started = os.clock()
+		while
+			(
+				shot.BufferStatus == Enum.StudioCaptureBufferStatus.NotStarted
+				or shot.BufferStatus == Enum.StudioCaptureBufferStatus.Pending
+			) and os.clock() - started < CAPTURE_TIMEOUT
+		do
+			task.wait(0.02)
+		end
+		if shot.BufferStatus ~= Enum.StudioCaptureBufferStatus.Ready then
+			local problems = table.concat(shot:GetErrors(), "; ")
+			error(if problems ~= "" then problems else "the capture did not finish (a minimized Studio draws nothing)", 0)
+		end
+		local resolution, pixels = shot.Resolution, shot:GetBuffer()
+		if buffer.len(pixels) ~= resolution.X * resolution.Y * 4 then
+			error("the capture was not RGBA pixels", 0)
+		end
+		return { width = resolution.X, height = resolution.Y, pixels = pixels, scale = view.X / resolution.X }
+	end)
+	if not ok then
+		error(`Studio could not capture {name}'s view: {result}`, 0)
+	end
+	-- A client that does not draw (seen on some Studio builds) captures one flat colour.
+	local pixels = result.pixels
+	local first, flat = buffer.readu32(pixels, 0), true
+	for offset = 0, buffer.len(pixels) - 4, 4 * 97 do
+		if buffer.readu32(pixels, offset) ~= first then
+			flat = false
+			break
+		end
+	end
+	if flat then
+		error(
+			`Studio captured {name}'s view as one flat colour: its window draws nothing (minimized or hidden), or `
+				.. "this Studio cannot capture a multiplayer client. Show the Studio (lane open with hidden false), "
+				.. "then render again.",
+			0
+		)
+	end
+	return result
+end
+
 -- One shot by `take` (a snapshot by default), or with `devices` (at most MAX_DEVICES, each as
 -- Tools.setDevice takes it, with an optional `label`) one per device, `settle` seconds after
 -- setting it (0.3 by default), at most MATRIX_WIDTH wide; the device simulated before comes back.
@@ -1396,6 +1471,10 @@ local function resetClients()
 	end
 end
 
+-- In a multiplayer playtest's client: its last own render, each image as base64 RGBA, until the
+-- server has read it (see clientActions.part).
+local heldShots: { string } = {}
+
 -- In a playtest's client: what the server may pass on.
 local clientActions = {
 	luau = function(args)
@@ -1403,9 +1482,25 @@ local clientActions = {
 	end,
 	tool = Tools.run,
 	-- Captures (see snapshots) for Edit mode to read, which a client cannot: their content ids and
-	-- the width each is read at. Input then takes positions in it, unless it shows devices.
+	-- the width each is read at. Input then takes positions in it, unless it shows devices. With
+	-- args.own (bridge 21, a multiplayer client, whose Studio has no Edit mode), images it read
+	-- itself (see ownSnapshot) and holds for the server to read in parts: each one's size and length.
 	render = function(args)
 		local devices = type(args.devices) == "table" and #args.devices > 0
+		if args.own == true then
+			heldShots = {}
+			local shots = snapshots(args, function(width)
+				local shot = ownSnapshot(width)
+				if not devices then
+					checkFresh("own", shot, workspace.CurrentCamera.CFrame)
+					Tools.state.viewScale = shot.scale
+				end
+				local rgba = buffer.tostring(EncodingService:Base64Encode(shot.pixels))
+				table.insert(heldShots, rgba)
+				return { width = shot.width, height = shot.height, length = #rgba }
+			end)
+			return { shots = shots }
+		end
 		local captures = snapshots(args, function(width)
 			if not devices then
 				Tools.state.viewScale = 1 / shrink(width, workspace.CurrentCamera.ViewportSize.X)
@@ -1416,6 +1511,18 @@ local clientActions = {
 			return { content = content, width = width, camera = camera, player = (Players.LocalPlayer :: Player).Name }
 		end)
 		return { captures = captures }
+	end,
+	-- Bridge 21: CLIENT_PART characters of held image args.shot from character args.from on. The
+	-- last part lets the image go.
+	part = function(args)
+		local rgba = heldShots[args.shot]
+		if type(rgba) ~= "string" or type(args.from) ~= "number" then
+			error("No render is held for that part", 0)
+		end
+		if args.from + CLIENT_PART > #rgba then
+			heldShots[args.shot] = ""
+		end
+		return string.sub(rgba, args.from, args.from + CLIENT_PART - 1)
 	end,
 	reset = function()
 		Tools.resetSimulation()
@@ -1479,6 +1586,38 @@ local actions = {
 	end,
 	capture = captureRoots,
 	restore = restoreBackup,
+	-- Bridge 21: let this plugin take screenshots with StudioCaptureService, which a multiplayer
+	-- client's render needs. Studio asks the user once and remembers; a playtest cannot ask. Answers
+	-- {"allowed"}: false when the user or Studio's screenshot setting says no, nil when this Studio
+	-- cannot ask.
+	allowScreenshots = function()
+		local found, service = pcall(function()
+			return game:GetService("StudioCaptureService")
+		end)
+		if not found then
+			return {}
+		end
+		local answered, ok, allowed = false, false, nil :: any
+		task.spawn(function()
+			ok, allowed = pcall(function()
+				return service:RequestScreenshotPermissionAsync()
+			end)
+			answered = true
+		end)
+		local started = os.clock()
+		while not answered and os.clock() - started < PERMISSION_WAIT do
+			task.wait(0.1)
+		end
+		if not answered then
+			error(
+				"Studio asks in its window whether Hangar's plugin may take screenshots, which a multiplayer "
+					.. "client's render needs. Answer there (lane open with hidden false shows a hidden Studio), "
+					.. "then render again.",
+				0
+			)
+		end
+		return { allowed = if ok then allowed == true else nil }
+	end,
 	-- Settle where this Studio and the files disagree, for the files or for Studio (Sync.resolve).
 	resolve = Sync.resolve,
 	-- Start a playtest: args.mode "play" (solo, with a player), "run" (the server only) or "multi"
@@ -1534,8 +1673,45 @@ local serverActions = {
 	tool = function(args)
 		return if args.client ~= nil then toClient("tool", args) else Tools.run(args)
 	end,
+	-- With args.own (bridge 21), a multiplayer client's own images, read from it in parts, a pause
+	-- as long as each read between them (back-to-back large reads were seen to drop a client), and
+	-- posted to /upload as Edit mode's render posts them.
 	render = function(args)
-		return toClient("render", args)
+		if args.own ~= true then
+			return toClient("render", args)
+		end
+		local player = clientOf(args.client)
+		args.client = nil
+		local taken = invokeClient(player, "render", args)
+		if type(taken) ~= "table" or type(taken.shots) ~= "table" then
+			error(`{player.Name}'s client sent no images`, 0)
+		end
+		local images, pause = {}, 0
+		for index, shot in taken.shots do
+			if type(shot) ~= "table" or type(shot.length) ~= "number" or shot.length > MAX_UPLOAD_BYTES then
+				error(`{player.Name}'s client sent an unreadable image`, 0)
+			end
+			local parts, read = {}, 0
+			while read < shot.length do
+				task.wait(pause)
+				local started = os.clock()
+				local part = invokeClient(player, "part", { shot = index, from = read + 1 })
+				if type(part) ~= "string" or part == "" then
+					error(`{player.Name}'s client stopped sending its image`, 0)
+				end
+				table.insert(parts, part)
+				read += #part
+				pause = os.clock() - started
+			end
+			local rgba = table.concat(parts)
+			local label = if type(shot.label) == "string" then shot.label else nil
+			table.insert(images, { width = shot.width, height = shot.height, rgba = rgba, label = label })
+		end
+		local posted, problem = post(`upload/{bridgeId}`, { images = images })
+		if not posted then
+			error(`Hangar did not take the render: {problem}`, 0)
+		end
+		return { images = #images }
 	end,
 	-- End this playtest, after the answer is on its way, with the value Tools' test set. Clients
 	-- put back what they simulated first.
