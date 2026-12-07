@@ -434,17 +434,23 @@ pub fn approval_card(
         [card_row()
             .text_color(rgb(c().muted))
             .child(icon("shield", 14., c().orange))
+            // The agent goes above what it wants, so the sentence wraps across the card's width
+            // instead of a column squeezed beside the agent's name.
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(6.))
+                    .gap(px(2.))
                     .children(context.map(|context| {
                         link(eid("approval-agent", key), context)
+                            .max_w_full()
+                            .truncate()
+                            .text_size(TEXT_SM)
                             .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(agent_id), cx)))
                     }))
-                    .child(div().min_w_0().child(rich(&wants.parts))),
+                    .child(div().w_full().child(rich(&wants.parts))),
             )
             .children((!places).then(|| {
                 div().flex().gap(px(4.)).text_size(TEXT_SM).child("with").child(
