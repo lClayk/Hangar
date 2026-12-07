@@ -767,6 +767,27 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
         server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
         let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
         assert_eq!(found.edited, edited, "accounted: {accounted}, unwritten: {unwritten:?}");
+        assert_eq!(found.unchecked, None);
+    }
+
+    // An older build leaves out `accounted`, so closing goes by what it reports and names what it
+    // cannot check. In a published lane it tells only with `tracked`; the oldest lists no services.
+    let lighting = Some(Edited::Service("Lighting (attribute Mood)".into()));
+    for (published, tracked, services, edited, unchecked) in [
+        (false, false, None, None, Unchecked::UnwrittenAndServices),
+        (false, true, Some(services.clone()), lighting, Unchecked::Unwritten),
+        (true, false, None, Some(Edited::Older), Unchecked::UnwrittenAndServices),
+        (true, true, Some(json!([])), None, Unchecked::Unwritten),
+    ] {
+        let asking = ask();
+        let unsaved = command();
+        let mut known = json!({ "known": true, "groups": 0, "published": published, "tracked": tracked });
+        if let Some(services) = services {
+            known["services"] = services;
+        }
+        server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+        let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+        assert_eq!((found.edited, found.unchecked), (edited, Some(unchecked)), "published: {published}");
     }
 }
 

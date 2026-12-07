@@ -339,6 +339,16 @@ pub struct Unsaved {
     /// sync wrote it, or Hangar wrote that from the files since) and no model saves it. None when
     /// every edit is accounted for.
     pub edited: Option<Edited>,
+    /// What its bridge, an older build, cannot check, so closing goes without it; None for this build.
+    pub unchecked: Option<Unchecked>,
+}
+
+/// What an older build of bridge 21 cannot check as its lane closes (see `Unsaved::unchecked`): it
+/// never reported edits two-way sync did not write, and the oldest none to services' own properties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unchecked {
+    Unwritten,
+    UnwrittenAndServices,
 }
 
 /// An edit a lane's Studio made that nothing accounts for (see `Unsaved::edited`).
@@ -347,9 +357,12 @@ pub enum Edited {
     /// In a published lane, the first edit Studio saw to the place's own instances, as
     /// "<instance> (<property>)".
     First(String),
-    /// Its bridge has not seen every edit since the Studio opened (an older bridge, or one updated
-    /// with the lane open), so it cannot tell.
+    /// Its bridge was updated with the lane open, and has not seen every edit since the Studio
+    /// opened, so it cannot tell.
     Untracked,
+    /// In a published lane, its bridge is an older build that did not watch the place's own
+    /// instances from the start, so it cannot tell.
+    Older,
     /// An edit to a synced instance that two-way sync did not write, as "<instance> (<kind>)",
     /// until the files write that instance.
     Unwritten(String),
@@ -2397,8 +2410,8 @@ impl Server {
 
     /// What lives only in the Studio of `bridge`, an Edit-mode one, which no file holds: asked as
     /// Hangar closes a lane's Studio (see `unsaved` in HangarBridge.luau). Fails on a bridge before
-    /// UNSAVED_BRIDGE, which cannot say. Any build of it can, so an older one is asked too: what its
-    /// reply leaves out reads as not knowing.
+    /// UNSAVED_BRIDGE, which cannot say. Any build of it can, so an older one is asked too, and
+    /// closing goes by what it reports (see `Unchecked`).
     pub fn studio_only(&self, bridge: u64) -> Result<StudioOnly, String> {
         use base64::Engine as _;
         self.require_by(bridge, UNSAVED_BRIDGE, "Saving it", Reported::said)?;
@@ -2411,19 +2424,29 @@ impl Server {
         let terrain_unchecked = reply.get("terrainUnchecked") == Some(&Value::Bool(true));
         // Untrusted: a name in a sentence, kept short.
         const MAX_CHANGED: usize = 300;
-        // An older build of the bridge leaves it out: it did not see every edit.
+        // An older build of the bridge leaves out `accounted`: closing then goes by what that build
+        // reports, as it did then (see `Unchecked`). This one says false for a record an older
+        // build left before an update reloaded it, which may have missed edits.
+        let older = reply.get("accounted").is_none();
         let accounted = reply.get("accounted") == Some(&Value::Bool(true));
-        let edits = reply.get("services").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let tracked = reply.get("tracked") == Some(&Value::Bool(true));
+        let edits = reply.get("services").and_then(Value::as_array);
+        let unchecked = older.then_some(match edits {
+            Some(_) => Unchecked::Unwritten,
+            None => Unchecked::UnwrittenAndServices,
+        });
+        let edits = edits.map(Vec::as_slice).unwrap_or_default();
         let clip = |what: &str| what.chars().take(MAX_CHANGED).collect::<String>();
         let text = |key: &str| reply.get(key).and_then(Value::as_str).map(clip);
         let edited = match (text("changed"), text("unwritten")) {
             (Some(what), _) if published => Some(Edited::First(what)),
-            _ if !accounted => Some(Edited::Untracked),
+            _ if older && published && !tracked => Some(Edited::Older),
+            _ if !older && !accounted => Some(Edited::Untracked),
             (_, Some(what)) => Some(Edited::Unwritten(what)),
             _ => Self::service_edit(edits).map(|what| Edited::Service(clip(&what))),
         };
         let Some(mut upload) = upload else {
-            let known = Unsaved { cleared, terrain_unchecked, published, edited, ..Unsaved::default() };
+            let known = Unsaved { cleared, terrain_unchecked, published, edited, unchecked, ..Unsaved::default() };
             return Ok(StudioOnly::Known(known));
         };
         let decode = |data: &str| base64::engine::general_purpose::STANDARD.decode(data);
@@ -2438,7 +2461,8 @@ impl Server {
         }
         let terrain = upload.get("terrain").and_then(Value::as_str).map(decode).transpose();
         let terrain = terrain.map_err(|e| format!("Studio sent a damaged Terrain: {e}"))?;
-        Ok(StudioOnly::Known(Unsaved { models, terrain, cleared, terrain_unchecked, published, edited }))
+        let known = Unsaved { models, terrain, cleared, terrain_unchecked, published, edited, unchecked };
+        Ok(StudioOnly::Known(known))
     }
 
     /// The first of `edits`, the service edits a bridge's `unsaved` reply lists, as `Edited::Service`

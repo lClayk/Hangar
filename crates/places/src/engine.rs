@@ -26,7 +26,7 @@ use hangar_core::{
 use hangar_server::{
     BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Edited, Event, Host, Keep, LogLine, MAX_PLACE_NAME, OutputBatch,
     OutputPage, Playtest, Poll, Removed, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server, Sourcemap,
-    StudioOnly, SyncTool, TargetId, file_stem, project_file, short_hash,
+    StudioOnly, SyncTool, TargetId, Unchecked, file_stem, project_file, short_hash,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -206,8 +206,35 @@ struct Bridge {
     /// When something last happened in its Studio.
     active: Instant,
     hidden: bool,
+    /// The last revision it said it applied (see `Poll::synced`).
+    synced: Option<u64>,
+    closing: IdleClose,
+}
+
+/// Where idle close stands for a bridge's Studio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleClose {
+    Waiting,
     /// Being closed for being idle.
-    closing: bool,
+    Closing,
+    /// Closing failed when it had applied revision `synced` and was last `active`. It tries again
+    /// once either moves (an edit written either way, a reconnect, someone using it), not each idle
+    /// period.
+    Kept {
+        synced: Option<u64>,
+        active: Instant,
+    },
+}
+
+impl IdleClose {
+    /// This state as a poll finds it, from a bridge that applied revision `synced`, its Studio last
+    /// `active`.
+    fn polled(self, synced: Option<u64>, active: Instant) -> IdleClose {
+        match self {
+            IdleClose::Kept { synced: was, active: at } if was != synced || active > at => IdleClose::Waiting,
+            state => state,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -527,6 +554,38 @@ enum Silent {
     Unheard,
 }
 
+/// Why Hangar left a Studio open (see `Engine::close`), and until when.
+#[derive(Debug, PartialEq, Eq)]
+struct NotClosed {
+    error: String,
+    until: Until,
+}
+
+/// What a Studio Hangar left open waits on (see `NotClosed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Until {
+    /// Someone acting on what keeps it open: idle close shows a hidden one, and tries again once
+    /// something changes (see `IdleClose::Kept`).
+    Acted,
+    /// The bridge update, which waits for every Studio to close: an older build that cannot tell
+    /// (`Edited::Older`). Idle close leaves it hidden and does not try again.
+    Updated,
+    /// Closing it in Studio: Hangar did not open it. Idle close does not try again.
+    ClosedInStudio,
+}
+
+impl From<String> for NotClosed {
+    fn from(error: String) -> Self {
+        NotClosed { error, until: Until::Acted }
+    }
+}
+
+impl From<&str> for NotClosed {
+    fn from(error: &str) -> Self {
+        error.to_string().into()
+    }
+}
+
 pub struct Engine {
     data_dir: PathBuf,
     /// Gives a lane the place file it builds on (see `on_lane_base`).
@@ -805,9 +864,9 @@ impl Engine {
                     let folder = restored.folder.as_deref().unwrap_or(&self.data_dir);
                     match self.save_studio_only(&restored.mode, bridge, silent, folder, false) {
                         Ok(said) => said,
-                        Err(error) => {
+                        Err(kept) => {
                             self.show_kept(&id);
-                            self.notice(kept_open(&id, &error));
+                            self.notice(kept_open(&id, &kept.error));
                             continue;
                         }
                     }
@@ -1907,6 +1966,11 @@ impl Engine {
     /// unless `discard`, which an agent asks for on purpose: it then closes, saying what is lost.
     /// Answers what that did, in a sentence. Anything else unsaved there is lost.
     pub fn close_studio(&self, id: &TargetId, discard: bool) -> Result<Option<String>, String> {
+        self.close(id, discard).map_err(|kept| kept.error)
+    }
+
+    /// `close_studio`, saying why it stayed open.
+    fn close(&self, id: &TargetId, discard: bool) -> Result<Option<String>, NotClosed> {
         let (bridge, pid) = self.studio(id)?;
         let Some(pid) = pid else {
             // Opened without a known process, and its bridge never reported: nothing to close.
@@ -1917,7 +1981,8 @@ impl Engine {
             return Ok(None);
         };
         if !self.opened_by_us(id, pid) {
-            return Err(format!("{id}'s Studio was not opened by Hangar, so it stays open. Close it in Studio."));
+            let error = format!("{id}'s Studio was not opened by Hangar, so it stays open. Close it in Studio.");
+            return Err(NotClosed { error, until: Until::ClosedInStudio });
         }
         // A playtest stops first, so its server and client Studios end with it. One that cannot stop
         // (its server is stuck) has them closed with the Studio below.
@@ -1934,12 +1999,12 @@ impl Engine {
                 };
                 match self.save_studio_only(&mode, bridge, silent, &folder, discard) {
                     Ok(said) => said,
-                    Err(error) if discard => Some(format!(
+                    Err(kept) if discard => Some(format!(
                         "{}. Closed anyway, as discard asked, so what lived only in its Studio is lost: instances \
                          there that no file holds, and Terrain edits.",
-                        error.trim_end_matches('.')
+                        kept.error.trim_end_matches('.')
                     )),
-                    Err(error) => return Err(kept_open(id, &error)),
+                    Err(kept) => return Err(NotClosed { error: kept_open(id, &kept.error), ..kept }),
                 }
             }
             false => None,
@@ -1956,7 +2021,8 @@ impl Engine {
     /// there. Fails, and the Studio must stay open, when Studio could not say (an older bridge, no
     /// answer from a Studio that may hold work, no record of what it opened with), an edit there is
     /// accounted for by no file and no model (see `edited`), or the models could not be written.
-    /// `discard` lets those edits go, saving the rest.
+    /// `discard` lets those edits go, saving the rest. An older build of bridge 21 closes on what
+    /// it can tell, and the answer says what it could not check (see `Unchecked`).
     fn save_studio_only(
         &self,
         mode: &SyncMode,
@@ -1964,7 +2030,7 @@ impl Engine {
         silent: Silent,
         folder: &Path,
         discard: bool,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, NotClosed> {
         if *mode != SyncMode::Hangar {
             return Ok(Some(format!(
                 "Hangar cannot tell what lived only in its Studio, which synced with {}, so nothing there was saved.",
@@ -1982,27 +2048,37 @@ impl Engine {
             StudioOnly::Unknown => Err(NO_RECORD.into()),
             StudioOnly::Known(found) => {
                 if let Some(changed) = found.edited.as_ref().filter(|_| !discard) {
-                    return Err(edited(changed));
+                    let until = if *changed == Edited::Older { Until::Updated } else { Until::Acted };
+                    return Err(NotClosed { error: edited(changed), until });
                 }
                 let saved = unsaved::save(folder, &found, SystemTime::now())?;
-                let lost = match &found.edited {
-                    None => return Ok(saved),
-                    Some(Edited::First(changed)) => format!(
+                let lost = found.edited.as_ref().map(|edited| match edited {
+                    Edited::First(changed) => format!(
                         "Its edits to the published place's own instances, first {changed}, are lost, as discard \
                          asked."
                     ),
-                    Some(Edited::Untracked) => LOST_UNTRACKED.to_string(),
-                    Some(Edited::Unwritten(changed)) => {
+                    Edited::Untracked | Edited::Older => LOST_UNTRACKED.to_string(),
+                    Edited::Unwritten(changed) => {
                         format!("Its edits two-way sync did not write, first {changed}, are lost, as discard asked.")
                     }
-                    Some(Edited::Service(changed)) => {
+                    Edited::Service(changed) => {
                         format!("Its edits to services' own properties, first {changed}, are lost, as discard asked.")
                     }
-                };
-                Ok(Some(match saved {
-                    Some(saved) => format!("{saved} {lost}"),
-                    None => lost,
-                }))
+                });
+                let unchecked = found.unchecked.map(|unchecked| {
+                    let what = match unchecked {
+                        Unchecked::Unwritten => "edits two-way sync could not write",
+                        Unchecked::UnwrittenAndServices => {
+                            "edits two-way sync could not write, and edits to services' own properties,"
+                        }
+                    };
+                    format!(
+                        "This Studio runs an older build of the Hangar bridge, so {what} were not checked; any such \
+                         edits are lost. The bridge updates once every Studio is closed."
+                    )
+                });
+                let said: Vec<String> = [saved, lost, unchecked].into_iter().flatten().collect();
+                Ok((!said.is_empty()).then(|| said.join(" ")))
             }
         }
     }
@@ -2352,7 +2428,7 @@ impl Engine {
                 (false, Some(before), Some(reported)) => before.max(reported),
                 (false, before, reported) => before.or(reported).unwrap_or(now),
             };
-            let closing = before.is_some_and(|b| b.closing);
+            let closing = before.map_or(IdleClose::Waiting, |b| b.closing.polled(poll.synced, active));
             let was_hidden = before.map(|b| b.hidden);
             let found = target.as_ref().and_then(|t| state.targets.get(t));
             let minutes = found.and_then(|t| t.idle_close);
@@ -2361,7 +2437,7 @@ impl Engine {
             let idle = minutes.filter(|minutes| {
                 poll.context == Context::Edit
                     && poll.idle.is_some()
-                    && !closing
+                    && closing == IdleClose::Waiting
                     && !busy
                     && active.elapsed() >= Duration::from_secs(u64::from(*minutes) * 60)
             });
@@ -2372,7 +2448,8 @@ impl Engine {
                 seen: now,
                 active,
                 hidden,
-                closing: closing || idle.is_some(),
+                synced: poll.synced,
+                closing: if idle.is_some() { IdleClose::Closing } else { closing },
             };
             state.bridges.insert(bridge, record);
             if poll.context == Context::Edit
@@ -2397,9 +2474,9 @@ impl Engine {
         route
     }
 
-    /// Close an idle Studio. One Hangar did not open stays, and stays marked so this runs once.
+    /// Close an idle Studio. One that stays open is tried again only as `Until` says.
     fn close_idle(&self, id: &TargetId, bridge: u64, minutes: u32) {
-        match self.close_studio(id, false) {
+        match self.close(id, false) {
             Ok(said) => {
                 let closed = format!("{}: closed its Studio after {minutes} min idle", label(id));
                 match said {
@@ -2410,13 +2487,17 @@ impl Engine {
                     None => self.notice(closed),
                 }
             }
-            Err(error) => {
-                // What keeps it open needs someone, so it is not tried again each idle period (the
-                // bridge stays `closing`), and a hidden one shows.
-                if self.lock().bridges.get(&bridge).is_some_and(|b| b.hidden) {
-                    let _ = self.set_hidden(id, false);
+            Err(kept) => {
+                // Otherwise the bridge stays `Closing`, so this runs once (see `Until`).
+                if kept.until == Until::Acted {
+                    if self.lock().bridges.get(&bridge).is_some_and(|b| b.hidden) {
+                        let _ = self.set_hidden(id, false);
+                    }
+                    if let Some(b) = self.lock().bridges.get_mut(&bridge) {
+                        b.closing = IdleClose::Kept { synced: b.synced, active: b.active };
+                    }
                 }
-                self.notice(format!("{}: its Studio is idle but was not closed: {error}", label(id)));
+                self.notice(format!("{}: its Studio is idle but was not closed: {}", label(id), kept.error));
             }
         }
     }
@@ -2500,6 +2581,12 @@ fn edited(changed: &Edited) -> String {
                     there reached the files. Keep what matters with instance save, or make it in the files"
                 .to_string();
         }
+        Edited::Older => {
+            return "Its Studio runs an older build of the Hangar bridge, which cannot tell whether it saw every edit \
+                    to the published place's own instances (the bridge updates once every Studio is closed). Keep \
+                    what matters with instance save, or make it in the files"
+                .to_string();
+        }
         Edited::Unwritten(changed) => {
             return format!(
                 "Its Studio made an edit two-way sync did not write to the files (first {changed}; the place's log \
@@ -2524,7 +2611,7 @@ fn edited(changed: &Edited) -> String {
 /// Why Hangar left the lane Studio of `id` open: closing it would lose what lives only there.
 fn kept_open(id: &TargetId, error: &str) -> String {
     format!(
-        "{}'s Studio stays open, so nothing in it is lost: {}. To let that go, close it in Studio.",
+        "{}'s Studio stays open, so nothing in it is lost. {}. To let that go, close it in Studio.",
         label(id),
         error.trim_end_matches('.')
     )
@@ -2664,6 +2751,16 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_close_that_failed_tries_again_once_something_changes() {
+        let at = Instant::now();
+        let kept = IdleClose::Kept { synced: Some(3), active: at };
+        assert_eq!(kept.polled(Some(3), at), kept, "nothing changed");
+        assert_eq!(kept.polled(Some(4), at), IdleClose::Waiting, "an edit was written");
+        assert_eq!(kept.polled(Some(3), at + Duration::from_secs(1)), IdleClose::Waiting, "someone used it");
+        assert_eq!(IdleClose::Closing.polled(Some(4), at), IdleClose::Closing, "one closing, or never tried again");
+    }
+
+    #[test]
     fn a_tool_mode_says_its_folder_is_missing_as_hangars_mode_does() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::new(dir.path().join("data"), |_| {});
@@ -2747,7 +2844,7 @@ mod tests {
         assert_eq!(engine.bridge_of(&id, pid, shown).1, Silent::Unheard, "the user may have worked in it");
         let save = |mode: &SyncMode, silent| engine.save_studio_only(mode, None, silent, dir.path(), false);
         assert_eq!(save(&SyncMode::Hangar, Silent::Unused), Ok(None));
-        assert_eq!(save(&SyncMode::Hangar, Silent::Unheard), Err(UNHEARD.to_string()), "it stays open");
+        assert_eq!(save(&SyncMode::Hangar, Silent::Unheard), Err(UNHEARD.into()), "it stays open");
         let rojo = save(&SyncMode::Rojo, Silent::Unheard).unwrap().unwrap();
         assert!(rojo.contains("synced with Rojo"), "a Rojo lane cannot tell, so it closes as before: {rojo}");
     }
