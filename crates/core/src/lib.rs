@@ -1678,6 +1678,7 @@ mod tests {
                 session: None,
                 cwd: None,
                 output: vec![],
+                printed: 0,
                 connected: false,
             }],
         }
