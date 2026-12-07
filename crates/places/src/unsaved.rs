@@ -2,12 +2,14 @@
 //! (see `Engine::close_studio`): each parent's Studio-only children as one model in
 //! `<lane folder>/.hangar/unsaved/<time>/`, named after that parent, for the user to insert there
 //! again in Studio, and a changed Terrain as TerrainRegions there, one per tile (see `terrain_files`),
-//! which `PASTE` puts back where they were.
+//! which `PASTE` puts back where they were, unless the newest save there holds that Terrain already.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use hangar_server::Unsaved;
+use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::{UstrMap, WeakDom};
 
 /// The longest file name a model takes from its parent's path, before ".rbxm".
 const MAX_NAME: usize = 120;
@@ -22,29 +24,21 @@ const PASTE: &str = "then run for _, r in workspace:GetChildren() do if r.Name =
                      true) end end in the command bar to put it back where it was";
 /// What a Terrain cleared of every cell takes to make again.
 const CLEARED: &str = "Its Terrain was cleared, which no file holds: workspace.Terrain:Clear() clears it again.";
-/// Why Terrain went unsaved though agent Luau ran (see `Unsaved::terrain_unchecked`).
-const UNCHECKED: &str = "Its Terrain was not saved: agent Luau ran there, but neither its code nor a module it \
-                         required names Terrain or voxels, and Hangar can't tell a change to Terrain made any other \
-                         way.";
 
 /// Save `unsaved` in `folder`'s `.hangar/unsaved/<time>`. Answers what it saved where, in a
-/// sentence, how to clear Terrain again when it was cleared, and why Terrain went unsaved after
-/// agent Luau; None when there was nothing to say.
+/// sentence, how to clear Terrain again when it was cleared, and where its Terrain was saved before
+/// when the newest save holds it as it is now; None when there was nothing to say.
 pub fn save(folder: &Path, unsaved: &Unsaved, at: SystemTime) -> Result<Option<String>, String> {
-    let saved = save_files(folder, unsaved, at)?;
-    if !unsaved.terrain_unchecked {
-        return Ok(saved);
-    }
-    Ok(Some(saved.map_or_else(|| UNCHECKED.to_string(), |saved| format!("{saved} {UNCHECKED}"))))
-}
-
-fn save_files(folder: &Path, unsaved: &Unsaved, at: SystemTime) -> Result<Option<String>, String> {
     let models = &unsaved.models;
-    let tiles = terrain_files(unsaved.terrain.len());
+    let saves = folder.join(".hangar").join("unsaved");
+    // A close that stayed open, tried again, would otherwise save the same Terrain each time.
+    let before = saved_before(&saves, &unsaved.terrain)
+        .map(|path| format!("Its changed Terrain is as it was saved in {}, not saved again.", path.display()));
+    let tiles = if before.is_some() { Vec::new() } else { terrain_files(unsaved.terrain.len()) };
     if models.is_empty() && tiles.is_empty() {
-        return Ok(unsaved.cleared.then(|| CLEARED.to_string()));
+        return Ok(before.or_else(|| unsaved.cleared.then(|| CLEARED.to_string())));
     }
-    let saved = folder.join(".hangar").join("unsaved").join(hangar_sync::stamp(at));
+    let saved = saves.join(hangar_sync::stamp(at));
     let failed = |e: std::io::Error| format!("Could not save what lives only in Studio to {}: {e}", saved.display());
     std::fs::create_dir_all(&saved).map_err(failed)?;
     for (model, name) in models.iter().zip(file_names(models.iter().map(|m| m.parent.as_str()))) {
@@ -75,11 +69,58 @@ fn save_files(folder: &Path, unsaved: &Unsaved, at: SystemTime) -> Result<Option
          parent, named after it.",
         saved.display()
     );
-    Ok(Some(match (tiles.is_empty(), unsaved.cleared) {
-        (false, _) => format!("{said} Its changed Terrain is there too, {terrain}."),
-        (true, true) => format!("{said} {CLEARED}"),
-        (true, false) => said,
+    Ok(Some(match (tiles.is_empty(), before, unsaved.cleared) {
+        (false, _, _) => format!("{said} Its changed Terrain is there too, {terrain}."),
+        (true, Some(before), _) => format!("{said} {before}"),
+        (true, None, true) => format!("{said} {CLEARED}"),
+        (true, None, false) => said,
     }))
+}
+
+/// The newest save in `saves` (`.hangar/unsaved`) that holds a Terrain, when that Terrain is `tiles`
+/// (see `same_tile`); None when no save holds one, it differs, or `tiles` is empty.
+fn saved_before(saves: &Path, tiles: &[Vec<u8>]) -> Option<PathBuf> {
+    if tiles.is_empty() {
+        return None;
+    }
+    let mut folders: Vec<PathBuf> =
+        std::fs::read_dir(saves).ok()?.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
+    // Named by when they were saved (see `hangar_sync::stamp`), so the newest sorts last.
+    folders.sort();
+    let (folder, saved) = folders.into_iter().rev().find_map(|folder| {
+        let saved: Vec<Vec<u8>> = match std::fs::read(folder.join(TERRAIN)) {
+            Ok(tile) => vec![tile],
+            Err(_) => (1..).map_while(|n| std::fs::read(folder.join(format!("Terrain {n}.rbxm"))).ok()).collect(),
+        };
+        (!saved.is_empty()).then_some((folder, saved))
+    })?;
+    let same = saved.len() == tiles.len() && saved.iter().zip(tiles).all(|(a, b)| same_tile(a, b));
+    same.then_some(folder)
+}
+
+/// Whether two Terrain tiles, binary models, hold the same: the same bytes, or the same instances
+/// apart from their UniqueIds, which Studio gives each copy anew. Data that does not read never is.
+fn same_tile(a: &[u8], b: &[u8]) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Ok(a), Ok(b)) = (rbx_binary::from_reader(a), rbx_binary::from_reader(b)) else {
+        return false;
+    };
+    fn same(a: &WeakDom, x: Ref, b: &WeakDom, y: Ref) -> bool {
+        let (Some(x), Some(y)) = (a.get_by_ref(x), b.get_by_ref(y)) else {
+            return false;
+        };
+        let identity = |value: &Variant| matches!(value, Variant::UniqueId(_));
+        let kept = |properties: &UstrMap<Variant>| properties.values().filter(|&v| !identity(v)).count();
+        x.class == y.class
+            && x.name == y.name
+            && kept(&x.properties) == kept(&y.properties)
+            && x.properties.iter().all(|(key, value)| identity(value) || y.properties.get(key) == Some(value))
+            && x.children().len() == y.children().len()
+            && x.children().iter().zip(y.children()).all(|(&cx, &cy)| same(a, cx, b, cy))
+    }
+    same(&a, a.root_ref(), &b, b.root_ref())
 }
 
 /// The file names of a Terrain saved in `count` tiles: `TERRAIN` for one, numbered for several.
@@ -151,8 +192,31 @@ mod tests {
         // A cleared Terrain has nothing to save, only how to clear it again.
         let cleared = Unsaved { cleared: true, ..Unsaved::default() };
         assert_eq!(save(dir.path(), &cleared, at).unwrap().as_deref(), Some(CLEARED));
-        // Terrain left unsaved after agent Luau that named neither it nor its voxels is said.
-        let unchecked = Unsaved { terrain_unchecked: true, ..Unsaved::default() };
-        assert_eq!(save(dir.path(), &unchecked, at).unwrap().as_deref(), Some(UNCHECKED));
+        // The same Terrain again, as a close tried again saves it, is said, not saved a second time.
+        let again = later + std::time::Duration::from_secs(1);
+        let said = save(dir.path(), &tiled, again).unwrap().unwrap();
+        assert!(said.contains(&folder.display().to_string()) && said.contains("not saved again"), "{said}");
+        assert!(!dir.path().join(".hangar").join("unsaved").join(hangar_sync::stamp(again)).exists());
+    }
+
+    #[test]
+    fn terrain_copies_differing_only_in_unique_ids_are_the_same() {
+        use rbx_dom_weak::types::{BinaryString, UniqueId};
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let tile = |id: u32, grid: &[u8]| {
+            let region = InstanceBuilder::new("TerrainRegion")
+                .with_name("SavedTerrain")
+                .with_property("UniqueId", UniqueId::new(id, 0, 0))
+                .with_property("SmoothGrid", BinaryString::from(grid.to_vec()));
+            let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(region));
+            let mut out = Vec::new();
+            rbx_binary::to_writer(&mut out, &dom, dom.root().children()).unwrap();
+            out
+        };
+        let (a, b) = (tile(1, &[1, 2, 3]), tile(2, &[1, 2, 3]));
+        assert_ne!(a, b, "each copy has its own UniqueId");
+        assert!(same_tile(&a, &b));
+        assert!(!same_tile(&a, &tile(1, &[1, 2, 4])), "a repaint differs");
+        assert!(!same_tile(&a, b"not a model"));
     }
 }

@@ -1,11 +1,13 @@
 -- SPDX-License-Identifier: MPL-2.0
 -- Drives Sync.luau's edit bookkeeping outside Studio, with just enough of Roblox stubbed for it:
 -- a batch where Hangar writes one edit and refuses another, file patches that write part of an
--- instance, all of it, or fail, and two-way sync off. Closing a lane trusts this record (see
+-- instance, all of it, or fail, and two-way sync off, and Terrain's digest before and after agent
+-- Luau. Closing a lane trusts this record (see
 -- `opened` in Sync.luau), and no Rust test reaches it. CI runs it: `lune run tests/bridge_sync`.
 
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
+local roblox = require("@lune/roblox")
 local task = require("@lune/task")
 
 -- ------------------------------------------------------------- a small Roblox
@@ -169,6 +171,12 @@ local services = {
 		Base64Decode = function(_, data)
 			return data
 		end,
+		-- What is hashed, as is, so a test sees which bytes count.
+		ComputeBufferHash = function(_, data)
+			local copy = buffer.create(buffer.len(data))
+			buffer.copy(copy, 0, data)
+			return copy
+		end,
 	},
 	ReflectionService = {
 		GetPropertiesOfClass = function(_, className)
@@ -204,7 +212,11 @@ local env = {
 	game = game,
 	shared = {},
 	task = task,
-	Enum = { FinishRecordingOperation = { Commit = "Commit", Cancel = "Cancel" } },
+	Enum = {
+		FinishRecordingOperation = { Commit = "Commit", Cancel = "Cancel" },
+		HashAlgorithm = { Blake3 = "Blake3" },
+		CompressionAlgorithm = { Zstd = "Zstd" },
+	},
 	warn = function(...)
 		table.insert(warnings, table.concat({ ... }, " "))
 	end,
@@ -215,6 +227,14 @@ local env = {
 local a = new("Part", "Door", { Color = "red", Transparency = 0 })
 local b = new("Part", "Lamp", { Color = "white", Transparency = 0 })
 a.Parent, b.Parent = workspace, workspace
+-- Terrain with cells, as the place opened.
+local terrain = new("Terrain", "Terrain", {
+	CountCells = function()
+		return 100
+	end,
+	MaxExtents = { Min = "0", Max = "9" },
+})
+terrain.Parent = workspace
 a:SetAttribute("HangarId", "1")
 b:SetAttribute("HangarId", "2")
 models.door = function()
@@ -287,3 +307,56 @@ check(unwritten() == "Workspace.Lamp3 (Name)", "an edit with two-way sync off st
 Sync.unwatch()
 check(#warnings == 0, `no warnings: {table.concat(warnings, "; ")}`)
 print("Sync bookkeeping: ok")
+
+-- ------------------------------------------------------------- Terrain
+
+-- A model's digest leaves out each copy's UniqueIds and keeps the rest. A real model from rbx-dom,
+-- with an extra PROP chunk (classId 8, a name and its type) before its END chunk, stored as is or
+-- as an LZ4 block that reaches the name through a match.
+local model = roblox.serializeModel({ roblox.Instance.new("Part") })
+check(string.sub(model, -25, -22) == "END" .. string.char(0), "a model ends with its END chunk")
+local function prop(name: string, kind: number, value: string, lz4: boolean): string
+	local head = string.pack("<I4I4", 8, #name)
+	local data = head .. name .. string.char(kind) .. value
+	local stored = data
+	if lz4 then
+		-- The class id as literals, the name's length as a 4-byte match of them, then the rest.
+		local rest = name .. string.char(kind) .. value
+		stored = string.char(0x40) .. string.pack("<I4I2", 8, 4) .. string.char(0xF0, #rest - 15) .. rest
+	end
+	local compressed = if lz4 then #stored else 0
+	local chunk = "PROP" .. string.pack("<I4I4I4", compressed, #data, 0) .. stored
+	return string.sub(model, 1, -26) .. chunk .. string.sub(model, -25)
+end
+local function sum(data: string): string
+	return Sync.modelSum(buffer.fromstring(data))
+end
+for _, lz4 in { false, true } do
+	local first = prop("UniqueId", 0x1F, string.rep("a", 16), lz4)
+	local second = prop("UniqueId", 0x1F, string.rep("b", 16), lz4)
+	check(first ~= second and sum(first) == sum(second), `copies differing in UniqueId are the same (lz4 {lz4})`)
+	local named, renamed = prop("Tag", 0x01, string.rep("a", 16), lz4), prop("Tag", 0x01, string.rep("b", 16), lz4)
+	check(sum(named) ~= sum(renamed), `other properties count (lz4 {lz4})`)
+end
+
+-- Closing compares Terrain with how it was before agent Luau first ran: nothing is copied before
+-- any runs, the copy is taken once, and only a different digest saves it.
+local digest, copies = "before", 0
+local function digestOf(_land): string?
+	copies += 1
+	return digest
+end
+local function saved(): boolean
+	local found = Sync.studioOnly({ "Workspace" }, digestOf)
+	return found ~= nil and found.terrain == terrain
+end
+check(not saved() and copies == 0, "no Luau ran: Terrain is neither copied nor saved")
+Sync.beforeLuau(digestOf)
+Sync.beforeLuau(digestOf)
+check(copies == 1, "Terrain is copied once, before the first Luau")
+check(not saved(), "Luau that left Terrain as it was saves nothing")
+digest = "repainted"
+check(saved(), "a repaint, however it was made, saves Terrain")
+digest = "before"
+check(saved(), "a close tried again saves it without comparing")
+print("Terrain digest: ok")
