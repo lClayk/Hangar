@@ -1273,15 +1273,16 @@ pub fn activity(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         };
         body("activity").child(column().max_w(px(960.)).child(empty(none, None))).into_any_element()
     } else {
-        // As `body`, whose padding it keeps, but only the rows in view are laid out.
+        // As `body`, whose padding it keeps, but only the rows in view are laid out. A list ignores
+        // its side padding, so the box around it holds that.
         div()
             .relative()
             .flex_1()
             .min_h_0()
+            .px(px(72.))
             .child(
                 list(view.activity_list.clone(), cx.processor(|this, index, _, cx| this.activity_item(index, cx)))
                     .size_full()
-                    .px(px(72.))
                     .pt(px(32.))
                     .pb(px(64.)),
             )

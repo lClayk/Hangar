@@ -1142,14 +1142,16 @@ pub fn agent(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElemen
         .child(nav("next-agent", "arrow-down", view.agent_after(1).unwrap_or(here), "Next agent", "]"));
 
     // The page's document: its head, then the timeline, of which only the entries in view are
-    // laid out (see `Hangar::prepare_timeline`).
+    // laid out (see `Hangar::prepare_timeline`). A list lays its rows out across its whole width,
+    // whatever its side padding, so the box around it keeps them off the panel's edge.
     let item = cx.processor(move |this, item, _, cx| this.timeline_item(index, item, cx));
     let doc = div()
         .relative()
         .flex_1()
         .min_w_0()
         .h_full()
-        .child(list(view.timeline_list.clone(), item).size_full().pr(px(48.)).pt(px(32.)).pb(px(64.)))
+        .pr(px(48.))
+        .child(list(view.timeline_list.clone(), item).size_full().pt(px(32.)).pb(px(64.)))
         .vertical_scrollbar(&view.timeline_list);
     div()
         .flex()
