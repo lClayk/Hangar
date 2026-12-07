@@ -2364,7 +2364,8 @@ impl Engine {
         };
         // Roblox's list holds nothing that tells apart Studios the bridges report alike (a place from
         // Roblox by its IDs, a place file by its name), so while another is open, the one listed might
-        // be it. `studio_mcp::save` then needs a single match in its list too.
+        // be it. `studio_mcp::save` then needs a single match in its list too, from a Studio that is
+        // this one or runs a bridge too (see `studio_mcp::Studios`).
         let alike = |s: &&OpenStudio| match studio.place_id {
             0 => s.place_id == 0 && s.name.eq_ignore_ascii_case(&studio.name),
             place => (s.place_id, s.universe_id) == (place, studio.universe_id),
@@ -2379,11 +2380,23 @@ impl Engine {
         if self.playtest(id)?.is_some() {
             return Err(PLAYING.into());
         }
+        // The processes the bridges report from: the live Edit ones counted above, and playtests'.
+        let (this, bridged) = {
+            let state = self.lock();
+            let pid = |bridge: &u64| state.bridges.get(bridge).and_then(|b| b.pid);
+            let edit = studios.iter().filter_map(|s| pid(&s.bridge));
+            let playtests = state.bridges.values().filter(|b| b.context != Context::Edit).filter_map(|b| b.pid);
+            (pid(&bridge), edit.chain(playtests).collect::<Vec<u32>>())
+        };
+        let this = this.ok_or(
+            "Hangar can't find that Studio's process, so it can't tell which Studio Roblox's Studio MCP lists is \
+             this one. Save in Studio.",
+        )?;
         let unverified = match self.barrier(id).map_err(|why| format!("Not saved: {why}"))? {
             Barrier::Synced(_) => None,
             Barrier::Unverified(why) => Some(why),
         };
-        let saved = studio_mcp::save(&place, &label, notes)?;
+        let saved = studio_mcp::save(&place, &label, notes, &studio_mcp::Studios { this, bridged: &bridged })?;
         Ok(match unverified {
             Some(why) => format!("{saved} {why}"),
             None => saved,
