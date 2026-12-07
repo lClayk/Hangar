@@ -23,6 +23,9 @@ pub struct Command {
 /// How long past its caller's wait a handed command keeps its bridge busy: the bridge stops the
 /// command a little before the caller gives up, then answers with its next poll.
 const HANDED_GRACE: Duration = Duration::from_secs(15);
+/// The most posts to /upload one command keeps: a command posts its result once, and `unsaved` once
+/// per 22 MB of a large Terrain (100 MB at most), or a little more.
+const MAX_UPLOADS: usize = 16;
 
 #[derive(Default)]
 pub struct Link {
@@ -43,8 +46,8 @@ struct Inner {
     /// busy with it: a bridge runs one command at a time, without polling, and posts its large result
     /// before answering, so what it posts belongs to this one.
     handed: HashMap<u64, (u64, Instant)>,
-    /// Large results posted for commands someone waits on (see `upload`), until taken.
-    uploads: HashMap<u64, Value>,
+    /// Large results posted for commands someone waits on (see `upload`), in order, until taken.
+    uploads: HashMap<u64, Vec<Value>>,
 }
 
 impl Link {
@@ -57,14 +60,15 @@ impl Link {
         self.run_uploading(bridge, action, args, timeout).map(|(result, _)| result)
     }
 
-    /// `run`, with what the bridge posted to /upload while it ran the command, if anything.
+    /// `run`, with what the bridge posted to /upload while it ran the command, in order: usually one
+    /// post or none, several for a result larger than one post takes (see `Server::studio_only`).
     pub fn run_uploading(
         &self,
         bridge: u64,
         action: &str,
         args: Value,
         timeout: Duration,
-    ) -> Result<(Value, Option<Value>), String> {
+    ) -> Result<(Value, Vec<Value>), String> {
         let deadline = Instant::now() + timeout;
         let mut inner = self.lock();
         inner.last_id += 1;
@@ -76,8 +80,8 @@ impl Link {
         loop {
             if let Some(result) = inner.results.get_mut(&id).and_then(|(_, result)| result.take()) {
                 inner.results.remove(&id);
-                let upload = inner.uploads.remove(&id);
-                return result.map(|result| (result, upload));
+                let uploads = inner.uploads.remove(&id).unwrap_or_default();
+                return result.map(|result| (result, uploads));
             }
             let now = Instant::now();
             if now >= deadline {
@@ -151,14 +155,18 @@ impl Link {
 
     /// Keep what `bridge` posted to /upload for the command it is running, while someone waits on
     /// that command. Answers whether it was kept: a late one (its command timed out), or anything
-    /// else posted there, would stay for good.
+    /// else posted there, would stay for good, and past `MAX_UPLOADS` a bridge could grow it.
     pub fn upload(&self, bridge: u64, upload: Value) -> bool {
         let mut inner = self.lock();
         let Some(&(id, _)) = inner.handed.get(&bridge) else { return false };
         if !inner.results.get(&id).is_some_and(|(_, result)| result.is_none()) {
             return false;
         }
-        inner.uploads.insert(id, upload);
+        let uploads = inner.uploads.entry(id).or_default();
+        if uploads.len() >= MAX_UPLOADS {
+            return false;
+        }
+        uploads.push(upload);
         true
     }
 

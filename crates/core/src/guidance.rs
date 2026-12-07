@@ -111,7 +111,7 @@ status puts you in another open Studio, such as a baseplate. Subagents sharing y
 each passes its own owner (a short key) on every lane and Studio call; with separate true each owner gets a Studio. \
 Before a lane's Studio closes (lane close, the user, idle close, quitting), Hangar saves each instance there that no \
 file holds, made with instance, run_luau or by hand, as models in .hangar/unsaved in the lane's folder, and Terrain \
-as a TerrainRegion when it may have changed (after Luau naming Terrain or a Terrain tool). Its Studio closes only when \
+as TerrainRegions when it may have changed (after Luau naming Terrain or a Terrain tool). Its Studio closes only when \
 every edit there is accounted for: written to a file by two-way sync, saved that way, or overwritten by the files. \
 Anything else keeps it open, naming the first such edit: a service property or attribute changed in Studio (set \
 that value on the service in the project, $properties or $attributes, so it syncs), an edit two-way sync did not \

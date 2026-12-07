@@ -728,14 +728,16 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
 
     let asking = ask();
     let unsaved = command();
-    server.upload(1, json!({ "groups": [{ "parent": "Workspace", "count": 2, "data": "AAEC" }], "terrain": "AwQ=" }));
+    // A large Terrain comes in tiles, over as many posts as it takes.
+    server.upload(1, json!({ "groups": [{ "parent": "Workspace", "count": 2, "data": "AAEC" }], "terrain": ["AwQ="] }));
+    server.upload(1, json!({ "groups": [], "terrain": ["BQ=="] }));
     let changed = "Workspace.Map.Door (CFrame)";
-    let known = json!({ "known": true, "groups": 1, "published": true, "changed": changed, "accounted": true });
+    let known = json!({ "known": true, "groups": 1, "terrain": 2, "published": true, "changed": changed });
     server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
     let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
     let models: Vec<_> = found.models.iter().map(|m| (m.parent.as_str(), m.count, m.model.as_slice())).collect();
     assert_eq!(models, [("Workspace", 2, &[0, 1, 2][..])]);
-    assert_eq!((found.terrain, found.cleared, found.published), (Some(vec![3, 4]), false, true));
+    assert_eq!((found.terrain, found.cleared, found.published), (vec![vec![3, 4], vec![5]], false, true));
     assert_eq!(found.edited, Some(Edited::First(changed.into())), "an edit to the published place's own instances");
 
     // A cleared Terrain uploads nothing, and a name past its limit is cut.
@@ -745,8 +747,16 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
     let known = json!({ "known": true, "groups": 0, "published": true, "cleared": true, "changed": long });
     server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
     let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
-    assert!(found.cleared && found.terrain.is_none());
+    assert!(found.cleared && found.terrain.is_empty());
     assert!(matches!(found.edited, Some(Edited::First(changed)) if changed.len() < long.len()));
+
+    // A tile the reply counts that never arrived saves nothing.
+    let asking = ask();
+    let unsaved = command();
+    server.upload(1, json!({ "terrain": ["AwQ="] }));
+    let known = json!({ "known": true, "groups": 0, "terrain": 2, "accounted": true });
+    server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+    assert!(asking.join().unwrap().is_err());
 
     // In any lane, every edit is accounted for only where its bridge saw them all from the start:
     // not through an older bridge's record. Nothing accounts for an edit two-way sync did not
