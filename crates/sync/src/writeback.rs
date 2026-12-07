@@ -738,7 +738,7 @@ impl<'a> Plan<'a> {
                 Where::Project => self.declared(),
                 Where::Dir(dir) if value::is_service(&node.class) => format!(
                     "Studio cannot copy a service's properties; set them in {}",
-                    self.shown(&dir_meta(node, &dir))
+                    self.shown(&dir_meta(node, dir))
                 ),
                 _ => "Studio could not copy its properties".into(),
             });
