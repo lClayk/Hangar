@@ -238,6 +238,16 @@ pub fn connection_owner(client: u16, server: u16) -> Option<u32> {
     None
 }
 
+/// The processes with a connection to one of `ports`, at the client end.
+pub fn clients_of(ports: &[u16]) -> io::Result<Vec<u32>> {
+    let mut found = Vec::new();
+    for pid in pids()? {
+        sockets_of(pid, &mut found);
+    }
+    let client = |socket: &&Socket| socket.state != TSI_S_LISTEN && ports.contains(&socket.remote);
+    Ok(found.iter().filter(client).map(|socket| socket.pid).collect())
+}
+
 /// The process that started a running one (proc_pidinfo), or None.
 pub fn parent_process(pid: u32) -> Option<u32> {
     // SAFETY: proc_bsdinfo is plain data, so all zeroes is a valid value.

@@ -5,7 +5,8 @@
 //! Hangar starts its own for one save and ends it after: nothing runs at rest. When another client's
 //! StudioMCP already hosts, Hangar's relays through it; when Hangar's hosted, the others bind the
 //! socket again once it ends and their Studios rejoin (StudioMCP's own reconnect). Hangar only ends
-//! the process it started.
+//! the process it started. The host is a WebSocket server on a loopback TCP port, which is how
+//! Hangar tells which Studio processes it lists (see `joined`).
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -40,11 +41,21 @@ pub enum Place {
     File(String),
 }
 
+/// The Studio a save is for, by its process, and the processes Hangar's bridges report from: every
+/// Studio in Edit mode (`this` among them) and every playtest's. Roblox's list names no process, so
+/// `save` checks the Studios joined to StudioMCP against these (see `vouch`).
+pub struct Studios<'a> {
+    pub this: u32,
+    pub bridged: &'a [u32],
+}
+
 /// Save the one Studio with `place` open, as File > Save does: a new version of a place from Roblox
 /// (never published), or the file a place file came from. `label` names the place in the reply;
 /// `notes` titles the version. Fails with what to do when StudioMCP is missing, not enabled, lists
-/// several Studios on the place (naming them to close), or the place was never saved.
-pub fn save(place: &Place, label: &str, notes: Option<&str>) -> Result<String, String> {
+/// several Studios on the place (naming them to close), is joined by a Studio without Hangar's
+/// bridge, or the place was never saved. The caller makes sure `studios.this` is the only Studio
+/// with the place among Hangar's bridges.
+pub fn save(place: &Place, label: &str, notes: Option<&str>, studios: &Studios) -> Result<String, String> {
     // One at a time: a second StudioMCP of Hangar's would relay through the first, which ends with
     // its own save. A second is refused at once: queued, it could outlive the call that asked.
     static SAVING: Mutex<()> = Mutex::new(());
@@ -59,7 +70,25 @@ pub fn save(place: &Place, label: &str, notes: Option<&str>) -> Result<String, S
     let studio = loop {
         let listed = listed(&client.tool("list_roblox_studios", json!({}), ANSWER)?)?;
         match pick(&listed, place) {
-            Picked::One(id) => break id,
+            Picked::One(id) => match vouch(&joined()?, studios) {
+                Joined::Ours => break id,
+                Joined::Strangers(count) => {
+                    return Err(format!(
+                        "Roblox's Studio MCP is joined by {count} Studio process(es) without Hangar's bridge, so \
+                         Hangar can't tell whether the {label} it lists is this Studio or a copy in one of those. \
+                         Close the Studios Import place doesn't list, or restart them so Hangar's bridge loads, \
+                         or save in Studio."
+                    ));
+                }
+                Joined::Missing if Instant::now() < waited => thread::sleep(RETRY),
+                Joined::Missing => {
+                    return Err(format!(
+                        "Roblox's Studio MCP lists a Studio with {label} open, but this Studio has not joined it, \
+                         so Hangar can't be sure that is this one. If this Studio was open before Studio MCP was \
+                         turned on, or is older, restart it; otherwise {ENABLE}"
+                    ));
+                }
+            },
             Picked::Several(open) => {
                 return Err(format!(
                     "Roblox's Studio MCP lists {} Studios with {label} open ({}), so Hangar can't tell which to \
@@ -94,6 +123,48 @@ pub fn save(place: &Place, label: &str, notes: Option<&str>) -> Result<String, S
         args["notes"] = json!(notes);
     }
     saved(&client.tool("save_place", args, SAVE)?, label)
+}
+
+/// How the Studios joined to StudioMCP stand against Hangar's bridges (see `vouch`).
+#[derive(Debug, PartialEq, Eq)]
+enum Joined {
+    /// `this` joined, and every joined Studio is one Hangar's bridges report from.
+    Ours,
+    /// `this` has not joined (yet).
+    Missing,
+    /// This many joined Studio processes run no Hangar bridge Hangar knows the process of.
+    Strangers(usize),
+}
+
+/// Whether a single Edit-mode match in Roblox's list (see `pick`) can only be `studios.this`.
+/// Roblox's list names no process, but every Studio it lists has joined StudioMCP, so when each
+/// joined process is one Hangar's bridges report from, the list holds no Studio Hangar can't see.
+/// Among those, the caller made sure only `this` has the place in Edit mode (a playtest's lists in
+/// Play mode), so the one match is `this`. A Studio without Hangar's bridge could hold a copy of
+/// the place that both lists name alike, so any such Studio refuses the save.
+fn vouch(joined: &[u32], studios: &Studios) -> Joined {
+    let strangers = joined.iter().filter(|pid| !studios.bridged.contains(pid)).count();
+    match strangers {
+        0 if joined.contains(&studios.this) => Joined::Ours,
+        0 => Joined::Missing,
+        count => Joined::Strangers(count),
+    }
+}
+
+/// The Studio processes joined to the StudioMCP that hosts: each Studio holds a WebSocket to the
+/// loopback port it listens on, so the TCP table names them. Read after the list: a Studio that
+/// left in between leaves an id that no longer saves, and one that joined in between can only
+/// refuse the save.
+fn joined() -> Result<Vec<u32>, String> {
+    let unread = |e: std::io::Error| format!("Hangar could not read which Studios joined Roblox's Studio MCP: {e}");
+    let hosts = |pid: &u32| procs::process_name(*pid).is_some_and(|name| name.to_lowercase().starts_with("studiomcp"));
+    let listening = procs::listeners().map_err(unread)?;
+    let ports: Vec<u16> = listening.into_iter().filter(|(_, pid)| hosts(pid)).map(|(port, _)| port).collect();
+    let mut studios: Vec<u32> = procs::clients_of(&ports).map_err(unread)?;
+    studios.retain(|pid| procs::is_studio(*pid));
+    studios.sort_unstable();
+    studios.dedup();
+    Ok(studios)
 }
 
 /// StudioMCP from the newest Studio installed where its installer puts it.
@@ -281,10 +352,10 @@ enum Picked {
 /// not to a file, or a place file by its `file`'s name (any case, as on Windows). Roblox lists a
 /// local place without a place ID by name alone, so an entry with no `file` and no place ID whose
 /// name is the place file's name counts as that file too. The list holds no path or process Hangar
-/// knows, so every match counts, in any mode, and only a single one in Edit mode is surely the
+/// knows, so every match counts, in any mode, and only a single one in Edit mode can be the
 /// bridge's Studio (`save` refuses a playtest's Studio before this, so one in Play mode is another).
-/// The caller makes sure Hangar's bridges report a single Studio with the place, so a match counts
-/// one Studio on each side.
+/// Matching alone can't tell a copy Hangar's bridge doesn't see from the bridge's Studio, which
+/// `vouch` rules out.
 fn pick(listed: &[Listed], place: &Place) -> Picked {
     let editing = |studio: &Listed| studio.mode.as_deref().is_none_or(|mode| mode.eq_ignore_ascii_case("edit"));
     let has = |studio: &&Listed| match place {
@@ -481,6 +552,21 @@ mod tests {
         ]);
         let several = Picked::Several(vec!["C:/Games/Arena.rbxlx".into(), "Arena.rbxlx".into()]);
         assert_eq!(pick(&listed(&mixed).unwrap(), &Place::File("Arena.rbxlx".into())), several);
+    }
+
+    #[test]
+    fn a_match_counts_only_when_every_joined_studio_runs_a_bridge() {
+        // This Studio is process 10; 20 is another with Hangar's bridge, 21 a playtest of it.
+        let studios = Studios { this: 10, bridged: &[10, 20, 21] };
+        assert_eq!(vouch(&[10, 20, 21], &studios), Joined::Ours);
+        assert_eq!(vouch(&[10], &studios), Joined::Ours);
+        // Two copies of Lobby.rbxl: this one reports to Hangar but never joined Studio MCP, and 30,
+        // without Hangar's bridge, is the one Roblox lists. Its match must not be saved.
+        assert_eq!(vouch(&[30], &studios), Joined::Strangers(1));
+        assert_eq!(vouch(&[10, 30, 31], &studios), Joined::Strangers(2));
+        // Only Studios Hangar sees joined, but not this one (yet): wait for it, then refuse.
+        assert_eq!(vouch(&[20], &studios), Joined::Missing);
+        assert_eq!(vouch(&[], &studios), Joined::Missing);
     }
 
     #[test]

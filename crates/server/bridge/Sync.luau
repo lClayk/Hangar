@@ -88,7 +88,8 @@ type ServiceState = { [string]: any }
 -- Studio makes itself (a Camera, Terrain, chat settings) and, `published`, the published place's own
 -- instances (a published lane), never taken for work done here. `cells`: Terrain's non-empty cells
 -- then, and `mark`, Terrain as markOf read it then, with `terrainChanged` once it may have changed
--- (see Sync.checkTerrain), and `ranLuau` once agent Luau that named neither ran (see Sync.luauRan).
+-- (see Sync.checkTerrain), and `terrainSum`, Terrain's digest before agent Luau first ran (see
+-- Sync.beforeLuau).
 -- `changed`: in a published lane, the first edit seen to the place's own
 -- instances, which closing cannot save (see watchOpened). `services`: the exported services' own
 -- state then, by name, which Hangar's writes from the files move along (see absorb). `unwritten`:
@@ -106,7 +107,7 @@ type Opened = {
 	published: boolean,
 	mark: string?,
 	terrainChanged: boolean?,
-	ranLuau: boolean?,
+	terrainSum: string?,
 	changed: string?,
 	services: { [string]: ServiceState }?,
 	unwritten: { [string]: { [string]: Unwritten } }?,
@@ -262,7 +263,9 @@ local function openedBefore(): Opened?
 	local function either(value: any, kind: string): boolean
 		return value == nil or type(value) == kind
 	end
-	local terrainKept = either(kept.mark, "string") and either(kept.terrainChanged, "boolean")
+	local terrainKept = either(kept.mark, "string")
+		and either(kept.terrainChanged, "boolean")
+		and either(kept.terrainSum, "string")
 	local editsKept = either(kept.changed, "string") and either(kept.unwritten, "table")
 	if not (terrainKept and editsKept and either(kept.services, "table")) then
 		return nil
@@ -302,16 +305,117 @@ function Sync.stepped(name: string?)
 	Sync.checkTerrain()
 end
 
--- Agent Luau ran (run_luau). Luau that repaints Terrain records no undo step and keeps what markOf
--- reads, and no event tells, so Luau that `named` Terrain or its voxels (in its code or a module it
--- required) marks it changed, and closing saves it whenever it has cells. Other Luau is only noted,
--- so closing can say Terrain went unsaved after it.
-function Sync.luauRan(named: boolean)
-	if opened and named then
-		opened.terrainChanged = true
-	elseif opened then
-		opened.ranLuau = true
+-- Agent Luau is about to run in Edit mode (run_luau). Luau that repaints Terrain records no undo
+-- step and keeps what markOf reads, and no event tells, so before the first such run Terrain's
+-- `digest` is kept ("" for no cells), and closing takes it again to compare (see Sync.studioOnly).
+-- Nothing is copied while no Luau runs, or once Terrain counts as changed. A Terrain `digest` cannot
+-- copy (nil) counts as changed.
+function Sync.beforeLuau(digest: (Terrain) -> string?)
+	local record = opened
+	if not record or record.terrainSum ~= nil then
+		return
 	end
+	Sync.checkTerrain()
+	if record.terrainChanged then
+		return
+	end
+	local terrain = terrainOf()
+	local sum = if terrain and cellsOf(terrain) > 0 then digest(terrain) else ""
+	if sum then
+		record.terrainSum = sum
+	else
+		record.terrainChanged = true
+	end
+end
+
+-- The rbx binary format's type of a UniqueId property, which each copy of an instance gets anew.
+local UNIQUE_ID = 0x1F
+-- The magic a zstd frame starts with, read little-endian; other compressed chunks are LZ4 blocks.
+local ZSTD_MAGIC = 0xFD2FB528
+
+-- Up to `want` bytes from the start of the chunk data at `at` in `data`, `size` bytes in all and
+-- `compressed` bytes stored (0: stored as is). Errors on data that does not decode.
+local function chunkStart(data: buffer, at: number, compressed: number, size: number, want: number): buffer
+	local out = buffer.create(math.min(want, size))
+	local wanted = buffer.len(out)
+	if compressed == 0 then
+		buffer.copy(out, 0, data, at, wanted)
+		return out
+	elseif compressed >= 4 and buffer.readu32(data, at) == ZSTD_MAGIC then
+		local packed = buffer.create(compressed)
+		buffer.copy(packed, 0, data, at, compressed)
+		return EncodingService:DecompressBuffer(packed, Enum.CompressionAlgorithm.Zstd)
+	end
+	-- An LZ4 block, decoded only as far as `want`.
+	local o, i, stop = 0, at, at + compressed
+	local function length(n: number): number
+		if n == 15 then
+			repeat
+				local more = buffer.readu8(data, i)
+				i += 1
+				n += more
+			until more ~= 255
+		end
+		return n
+	end
+	while o < wanted and i < stop do
+		local token = buffer.readu8(data, i)
+		i += 1
+		local literals = length(bit32.rshift(token, 4))
+		buffer.copy(out, o, data, i, math.min(literals, wanted - o))
+		o, i = o + literals, i + literals
+		if o >= wanted or i >= stop then
+			break
+		end
+		local offset = buffer.readu16(data, i)
+		i += 2
+		if offset == 0 or offset > o then
+			error("bad LZ4 offset")
+		end
+		for _ = 1, length(bit32.band(token, 15)) + 4 do
+			if o >= wanted then
+				break
+			end
+			buffer.writeu8(out, o, buffer.readu8(out, o - offset))
+			o += 1
+		end
+	end
+	return out
+end
+
+-- A digest of `data`, a binary model, that two copies of the same instances share: every chunk but
+-- the UniqueId properties (see UNIQUE_ID), hashed. Data that does not read as a model is hashed
+-- whole, which can only take an unchanged copy for a changed one.
+function Sync.modelSum(data: buffer): string
+	local read, kept = pcall(function(): buffer
+		local size = buffer.len(data)
+		local out = buffer.create(size)
+		-- The header: the magic, the format version, class and instance counts.
+		buffer.copy(out, 0, data, 0, 32)
+		local at, pos = 32, 32
+		while pos < size do
+			local name = buffer.readstring(data, pos, 4)
+			local compressed, length = buffer.readu32(data, pos + 4), buffer.readu32(data, pos + 8)
+			local total = 16 + (if compressed == 0 then length else compressed)
+			local identity = false
+			if name == "PROP" then
+				-- Class id, the name's length, the name (well under 200 bytes) and the type.
+				local head = chunkStart(data, pos + 16, compressed, length, 209)
+				local named = buffer.readu32(head, 4)
+				identity = named < 200 and buffer.readu8(head, 8 + named) == UNIQUE_ID
+			end
+			if not identity then
+				buffer.copy(out, at, data, pos, total)
+				at += total
+			end
+			pos += total
+		end
+		local trimmed = buffer.create(at)
+		buffer.copy(trimmed, 0, out, 0, at)
+		return trimmed
+	end)
+	local hashed = if read then kept else data
+	return buffer.tostring(EncodingService:ComputeBufferHash(hashed, Enum.HashAlgorithm.Blake3))
 end
 
 -- Record the HangarIds of a place file Hangar built, and set its pivots; with any found, note what
@@ -445,6 +549,8 @@ local sending = false
 local writtenMeanwhile: { [string]: { [string]: boolean } } = {}
 -- When the batch waiting to go saw its first edit, and its last.
 local firstEdit, lastEdit = 0, 0
+-- How many edits this Studio made: closing's change stamp (see Sync.edits).
+local edits = 0
 local historyConnections: { RBXScriptConnection } = {}
 -- Why this Studio's map can no longer be trusted, for the bridge's next poll (Sync.takeRematch).
 local rematchWhy: string? = nil
@@ -467,6 +573,7 @@ local function settle()
 end
 
 local function schedule()
+	edits += 1
 	lastEdit = os.clock()
 	if not scheduled then
 		scheduled = true
@@ -2679,6 +2786,22 @@ function Sync.flushNow()
 	end
 end
 
+-- An undo step named `step` finished, or an undo or redo took one back: an edit, unless it is
+-- Hangar's own sync step. The bridge calls it from ChangeHistoryService's events.
+function Sync.edited(step: string?)
+	if not (step and SYNC_STEPS[step]) then
+		edits += 1
+	end
+end
+
+-- How many edits this Studio made so far: each one two-way sync noted and each undo step but
+-- Hangar's own (see Sync.edited). Closing reads it with its capture of what lives only here and
+-- asks again before Studio ends, so an edit made in between is not lost (see `unsaved` in
+-- HangarBridge.luau).
+function Sync.edits(): number
+	return edits
+end
+
 -- The instance named `id`, if this Studio has it.
 function Sync.get(id: string): Instance?
 	return ids[id]
@@ -2690,10 +2813,9 @@ function Sync.idOf(instance: Instance): string?
 end
 
 export type StudioOnly = { parent: Instance, children: { Instance } }
--- `terrain`: Terrain, when it may have changed since the place opened (see Sync.checkTerrain,
--- Sync.stepped and Sync.luauRan) and has cells. No file holds voxels, so this is the only
+-- `terrain`: Terrain, when it changed since the place opened (see Sync.checkTerrain, Sync.stepped
+-- and Sync.beforeLuau) and has cells. No file holds voxels, so this is the only
 -- copy, even where a file sets Terrain's properties. `cleared`: it changed to no cells at all.
--- `terrainUnchecked`: Terrain has cells and is not saved, though agent Luau ran (see Sync.luauRan).
 -- `published` and `changed`: see opened. `accounted`: the record saw every edit since the place
 -- opened (see opened). `unwrittenEdits`: each instance with edits two-way sync did not write, for
 -- Hangar to check against the files (see UnwrittenOf).
@@ -2704,7 +2826,6 @@ export type Unsaved = {
 	groups: { StudioOnly },
 	terrain: Terrain?,
 	cleared: boolean,
-	terrainUnchecked: boolean,
 	published: boolean,
 	changed: string?,
 	accounted: boolean,
@@ -2763,8 +2884,9 @@ end
 -- that parent, and Terrain when it changed. What cannot be saved (not Archivable) is left out. Nil
 -- when this Studio cannot tell (see opened). Edits to baseline instances are only noted, in a
 -- published lane (`changed`), edits two-way sync did not write listed for Hangar to check
--- (`unwrittenEdits`), and services' own edits listed (`services`).
-function Sync.studioOnly(containers: { string }): Unsaved?
+-- (`unwrittenEdits`), and services' own edits listed (`services`). `digest`: as Sync.beforeLuau
+-- takes it, to tell whether Terrain changed since agent Luau first ran.
+function Sync.studioOnly(containers: { string }, digest: ((Terrain) -> string?)?): Unsaved?
 	local record = opened
 	if not record then
 		return nil
@@ -2795,6 +2917,12 @@ function Sync.studioOnly(containers: { string }): Unsaved?
 	Sync.checkTerrain()
 	local cells = cellsOf(terrain)
 	local changed = record.terrainChanged == true or cells ~= record.cells
+	if not changed and terrain and cells > 0 and record.terrainSum ~= nil then
+		local now = if digest then digest(terrain) else nil
+		changed = now == nil or now ~= record.terrainSum
+		-- Once changed, a later close (one that stayed open) saves it without comparing again.
+		record.terrainChanged = changed
+	end
 	local unwrittenEdits: { UnwrittenOf } = {}
 	for id, edits in record.unwritten or {} do
 		table.insert(unwrittenEdits, unwrittenOf(id, edits, #unwrittenEdits < MAX_HASHED))
@@ -2829,7 +2957,6 @@ function Sync.studioOnly(containers: { string }): Unsaved?
 		groups = found,
 		terrain = if terrain and changed and cells > 0 then terrain else nil,
 		cleared = cells == 0 and record.cells > 0,
-		terrainUnchecked = record.ranLuau == true and not changed and cells > 0,
 		published = record.published,
 		changed = record.changed,
 		accounted = record.unwritten ~= nil and record.services ~= nil,

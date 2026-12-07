@@ -111,19 +111,23 @@ pub(crate) struct SyncRule {
     pub suffix: Option<String>,
 }
 
-/// The Rojo middleware an Argon sync rule `type` stands for. None for the types Hangar has no
-/// middleware for (InstanceData, RichStringValue, MsgpackModule) or does not know.
+/// The middleware an Argon sync rule `type` stands for, by its Rojo `use` name. Argon's types Rojo
+/// lacks get Hangar's own names: `instanceData`, `richText` and `msgpack`. None for a type Hangar
+/// does not know.
 fn argon_type(name: &str) -> Option<&'static str> {
     Some(match name {
         "Project" => "project",
+        "InstanceData" => "instanceData",
         "ServerScript" => "serverScript",
         "ClientScript" => "clientScript",
         "ModuleScript" => "moduleScript",
         "StringValue" => "text",
+        "RichStringValue" => "richText",
         "LocalizationTable" => "csv",
         "JsonModule" => "json",
         "TomlModule" => "toml",
         "YamlModule" => "yaml",
+        "MsgpackModule" => "msgpack",
         "JsonModel" => "jsonModel",
         "RbxmModel" => "rbxm",
         "RbxmxModel" => "rbxmx",
@@ -249,12 +253,14 @@ impl ProjectNode {
     }
 }
 
-/// An `X.meta.json` or `init.meta.json` file.
+/// An `X.meta.json` or `init.meta.json` file, or an Argon InstanceData file (`X.data.json`), which
+/// also takes `tags` and calls ignoreUnknownInstances `keepUnknowns`.
 #[derive(Debug, Default)]
 pub(crate) struct Meta {
     pub class_name: Option<String>,
     pub properties: Map<String, Value>,
     pub attributes: Map<String, Value>,
+    pub tags: Option<Vec<String>>,
     pub ignore_unknown_instances: Option<bool>,
     pub id: Option<String>,
 }
@@ -267,7 +273,17 @@ impl Meta {
             class_name: map.get("className").map(|v| string(v, "className")).transpose()?,
             properties: map.get("properties").map(|v| object(v, "properties")).transpose()?.unwrap_or_default(),
             attributes: map.get("attributes").map(|v| object(v, "attributes")).transpose()?.unwrap_or_default(),
-            ignore_unknown_instances: map.get("ignoreUnknownInstances").and_then(Value::as_bool),
+            tags: match map.get("tags") {
+                Some(Value::Array(items)) => {
+                    Some(items.iter().map(|v| string(v, "tags entries")).collect::<Result<_, _>>()?)
+                }
+                Some(_) => return Err("tags must be an array".into()),
+                None => None,
+            },
+            ignore_unknown_instances: map
+                .get("ignoreUnknownInstances")
+                .or_else(|| map.get("keepUnknowns"))
+                .and_then(Value::as_bool),
             id: map.get("id").map(|v| string(v, "id")).transpose()?,
         })
     }

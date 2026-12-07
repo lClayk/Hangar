@@ -322,6 +322,8 @@ pub enum StudioOnly {
     /// bridge that lost it), so it cannot tell.
     Unknown,
     Known(Unsaved),
+    /// Asked again with the stamp of an earlier capture (see `Unsaved::stamp`): no edit since.
+    Unchanged,
 }
 
 /// What lives only in a Studio that can tell (see `StudioOnly`).
@@ -334,9 +336,6 @@ pub struct Unsaved {
     pub terrain: Vec<Vec<u8>>,
     /// Its Terrain changed to no cells at all, which no TerrainRegion holds.
     pub cleared: bool,
-    /// Its Terrain has cells and was not saved, though agent Luau ran there: Luau that named neither
-    /// Terrain nor its voxels, in its code or a module it required, which is taken as not changing it.
-    pub terrain_unchecked: bool,
     /// Its place file was built over the published place (a published lane), whose own instances
     /// were there when it opened, so they cannot be saved as models.
     pub published: bool,
@@ -346,6 +345,9 @@ pub struct Unsaved {
     pub edited: Option<Edited>,
     /// What its bridge, an older build, cannot check, so closing goes without it; None for this build.
     pub unchecked: Option<Unchecked>,
+    /// How many edits the Studio had made when this capture began, to ask again with just before it
+    /// ends (see `Server::studio_only`); None from an older build of bridge 21, which cannot say.
+    pub stamp: Option<u64>,
 }
 
 /// What an older build of bridge 21 cannot check as its lane closes (see `Unsaved::unchecked`): it
@@ -2425,19 +2427,26 @@ impl Server {
     }
 
     /// What lives only in the Studio of `bridge`, an Edit-mode one, which no file holds: asked as
-    /// Hangar closes a lane's Studio (see `unsaved` in HangarBridge.luau). Fails on a bridge before
-    /// UNSAVED_BRIDGE, which cannot say. Any build of it can, so an older one is asked too, and
-    /// closing goes by what it reports (see `Unchecked`).
-    pub fn studio_only(&self, bridge: u64) -> Result<StudioOnly, String> {
+    /// Hangar closes a Studio (see `unsaved` in HangarBridge.luau). Asked again `since` an earlier
+    /// capture's stamp just before the Studio ends, it answers `Unchanged`, or captures anew when an
+    /// edit came meanwhile. Fails on a bridge before UNSAVED_BRIDGE, which cannot say. Any build of
+    /// it can, so an older one is asked too, and closing goes by what it reports (see `Unchecked`).
+    pub fn studio_only(&self, bridge: u64, since: Option<u64>) -> Result<StudioOnly, String> {
         use base64::Engine as _;
         self.require_by(bridge, UNSAVED_BRIDGE, "Saving it", Reported::said)?;
-        let (reply, uploads) = self.link.run_uploading(bridge, "unsaved", json!({}), UNSAVED_TIMEOUT)?;
+        let args = match since {
+            Some(since) => json!({ "since": since }),
+            None => json!({}),
+        };
+        let (reply, uploads) = self.link.run_uploading(bridge, "unsaved", args, UNSAVED_TIMEOUT)?;
         if reply.get("known") != Some(&Value::Bool(true)) {
             return Ok(StudioOnly::Unknown);
         }
+        if since.is_some() && reply.get("unchanged") == Some(&Value::Bool(true)) {
+            return Ok(StudioOnly::Unchanged);
+        }
         let published = reply.get("published") == Some(&Value::Bool(true));
         let cleared = reply.get("cleared") == Some(&Value::Bool(true));
-        let terrain_unchecked = reply.get("terrainUnchecked") == Some(&Value::Bool(true));
         // Untrusted: a name in a sentence, kept short.
         const MAX_CHANGED: usize = 300;
         // An older build of the bridge leaves out `accounted`: closing then goes by what that build
@@ -2495,7 +2504,8 @@ impl Server {
         if !arrived("groups", models.len()) || !arrived("terrain", terrain.len()) {
             return Err("Not all of what lives only in Studio reached Hangar, so none was saved. Close again.".into());
         }
-        let known = Unsaved { models, terrain, cleared, terrain_unchecked, published, edited, unchecked };
+        let stamp = reply.get("stamp").and_then(Value::as_u64);
+        let known = Unsaved { models, terrain, cleared, published, edited, unchecked, stamp };
         Ok(StudioOnly::Known(known))
     }
 

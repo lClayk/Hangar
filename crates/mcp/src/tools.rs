@@ -122,7 +122,7 @@ fn all() -> Vec<(Offered, Value)> {
                     Hangar you get it unnamed); without it, open puts you in a Studio connected to Hangar, by studio \
                     or place (its name or place ID). \
                     close closes a lane's Studio, ending its playtest first and saving to .hangar/unsaved the \
-                    instances there that no file holds and Terrain once it may have changed. It closes only when \
+                    instances there that no file holds and Terrain once it changed. It closes only when \
                     every edit there is accounted for (written to a file by two-way sync, saved so, or overwritten \
                     by the files): when saving fails, a service's property or attribute was changed (set it in the \
                     project so it syncs), an edit the files do not hold (make it in the files; one made while \

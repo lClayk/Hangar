@@ -661,30 +661,20 @@ local function gameLuau(args)
 	return { success = true, returnValue = if count <= 1 then values[1] else values, output = output }
 end
 
--- Whether Luau names Terrain or its voxels, so it may change Terrain (see Sync.luauRan).
-local function namesTerrain(code: string): boolean
-	return string.find(code, "Terrain", 1, true) ~= nil or string.find(code, "Voxel", 1, true) ~= nil
-end
-
 -- A `require` for agent code in Edit mode that runs ModuleScripts from their Source, each once per
 -- run: Studio keeps a module's first result for as long as the plugin runs, so Roblox's `require`
--- would miss edits synced since. Anything else (an asset id) goes to Roblox's. Calls `terrain` for
--- a module that names Terrain (see namesTerrain), and for code it cannot read (an asset id).
-local function freshRequire(terrain: () -> ()): (any) -> any
+-- would miss edits synced since. Anything else (an asset id) goes to Roblox's.
+local function freshRequire(): (any) -> any
 	local loaded: { [Instance]: any } = {}
 	local LOADING = {}
 	local function load(module: any): any
 		if typeof(module) ~= "Instance" or not module:IsA("ModuleScript") then
-			terrain()
 			return require(module)
 		end
 		if loaded[module] == LOADING then
 			error(`{module:GetFullName()} requires itself`, 2)
 		elseif loaded[module] ~= nil then
 			return loaded[module]
-		end
-		if namesTerrain(module.Source) then
-			terrain()
 		end
 		local chunk, problem = loadstring(module.Source, "=" .. module:GetFullName())
 		if not chunk then
@@ -702,6 +692,9 @@ local function freshRequire(terrain: () -> ()): (any) -> any
 	end
 	return load
 end
+
+-- Terrain's digest for Sync.beforeLuau, defined with terrainTiles.
+local terrainSum: (land: Terrain) -> string?
 
 -- Run args.code with plugin permissions (or with args.game among the game's scripts). Returns what
 -- it printed and returned.
@@ -721,18 +714,14 @@ local function luau(args)
 		end
 	end
 	local env = setmetatable({ print = capture(""), warn = capture("warning: ") }, { __index = getfenv() })
-	-- Its Luau may have changed Terrain, which records no undo step of its own: code or a module it
-	-- requires that names Terrain or its voxels, so a big map is not saved again after every
-	-- unrelated run.
-	local named = namesTerrain(tostring(args.code))
 	if RunService:IsEdit() then
-		env.require = freshRequire(function()
-			named = true
-		end)
+		-- Its Luau may repaint Terrain, which records no undo step: closing compares Terrain with
+		-- how it was before the first run.
+		Sync.beforeLuau(terrainSum)
+		env.require = freshRequire()
 	end
 	setfenv(chunk, env :: any)
 	local results = table.pack(pcall(chunk))
-	Sync.luauRan(named)
 	if not results[1] then
 		local printed = if #output > 0 then "\nOutput:\n" .. table.concat(output, "\n") else ""
 		error(codeLines(tostring(results[2])) .. printed, 0)
@@ -983,16 +972,15 @@ local MAX_UNSAVED_BYTES = 22 * 1024 * 1024
 -- The most a changed Terrain may come to as TerrainRegions in all, and the most copies saving it
 -- may take (see terrainTiles).
 local MAX_TERRAIN_BYTES, MAX_TERRAIN_COPIES = 100 * 1024 * 1024, 64
-local TERRAIN_TOO_LARGE = "Terrain may have changed here (agent Luau ran, or it was edited), and it is too large for "
-	.. "Hangar to save (over 100 MB as TerrainRegions, or past 64 tries to copy it), so it was not saved. Keep it "
-	.. "with File > Save to File As first."
+local TERRAIN_TOO_LARGE = "Terrain changed here, and it is too large for Hangar to save (over 100 MB as TerrainRegions, "
+	.. "or past 64 tries to copy it), so it was not saved. Keep it with File > Save to File As first."
 
 -- A changed Terrain as tiles: TerrainRegions named SavedTerrain, each with the cell it was copied
 -- from as its Corner attribute for PasteRegion, passed to `add` as models of at most
 -- MAX_UNSAVED_BYTES. A region too large for one model, or for CopyRegion, is split in half along its
 -- longest side, the halves sharing one layer of cells so they cover it whether or not CopyRegion
--- takes Max in. Errors past MAX_TERRAIN_BYTES or MAX_TERRAIN_COPIES.
-local function terrainTiles(land: Terrain, add: (buffer) -> ())
+-- takes Max in. Errors past MAX_TERRAIN_COPIES, and when `capped`, past MAX_TERRAIN_BYTES.
+local function terrainTiles(land: Terrain, add: (buffer) -> (), capped: boolean)
 	local copies, total = 0, 0
 	local function copy(low: { number }, high: { number })
 		copies += 1
@@ -1013,12 +1001,12 @@ local function terrainTiles(land: Terrain, add: (buffer) -> ())
 			local size = buffer.len(data)
 			if size <= MAX_UNSAVED_BYTES then
 				total += size
-				if total > MAX_TERRAIN_BYTES then
+				if capped and total > MAX_TERRAIN_BYTES then
 					error(TERRAIN_TOO_LARGE, 0)
 				end
 				add(data)
 				return
-			elseif size > MAX_TERRAIN_BYTES then
+			elseif capped and size > MAX_TERRAIN_BYTES then
 				error(TERRAIN_TOO_LARGE, 0)
 			end
 		else
@@ -1043,17 +1031,35 @@ local function terrainTiles(land: Terrain, add: (buffer) -> ())
 	copy({ extents.Min.X, extents.Min.Y, extents.Min.Z }, { extents.Max.X, extents.Max.Y, extents.Max.Z })
 end
 
+-- Its tiles' model sums (see Sync.modelSum), with no cap on the bytes they take, since none is
+-- posted; nil when it cannot be copied. Only a hash per tile stays in memory.
+function terrainSum(land: Terrain): string?
+	local sums = {}
+	local copied = pcall(terrainTiles, land, function(data: buffer)
+		table.insert(sums, Sync.modelSum(data))
+	end, false)
+	return if copied then table.concat(sums) else nil
+end
+
 -- Bridge 21, before Hangar closes a lane's Studio: post what lives only here, which no file holds
 -- (Sync.studioOnly), to /upload as `groups`, each parent's Studio-only children as one base64
 -- binary model with the parent's path, and `terrain`, a changed Terrain as base64 tiles (see
 -- terrainTiles and unsaved.rs), in as many posts as MAX_UNSAVED_BYTES takes. `groups` and `terrain`
 -- in the reply count what was posted, so Hangar can tell it all arrived. Edits on their way to the
 -- files go first, so nothing two-way sync takes is saved twice. `known` false: this Studio cannot
--- tell, and nothing is posted. `published`, `changed`, `accounted`, `unwrittenEdits`, `cleared`,
--- `terrainUnchecked` and `services`: see Sync.studioOnly.
-local function unsaved(_args)
+-- tell, and nothing is posted. `published`, `changed`, `accounted`, `unwrittenEdits`, `cleared` and
+-- `services`: see Sync.studioOnly. `stamp` counts this Studio's edits when
+-- the capture began (Sync.edits). Hangar asks again with it as `args.since` just before it ends the
+-- Studio: `unchanged` true when no edit came since, or else a new capture, so an edit made while
+-- this one serialized and uploaded is not lost.
+local function unsaved(args)
+	-- First: an edit from here on, even one the flush below waits through, moves it.
+	local stamp = Sync.edits()
+	if type(args.since) == "number" and args.since == stamp then
+		return { known = true, unchanged = true, stamp = stamp }
+	end
 	Sync.flushNow()
-	local found = Sync.studioOnly(EXPORTED)
+	local found = Sync.studioOnly(EXPORTED, terrainSum)
 	if not found then
 		return { known = false }
 	end
@@ -1092,7 +1098,7 @@ local function unsaved(_args)
 			size += buffer.len(data)
 			tiles += 1
 			table.insert(body.terrain, buffer.tostring(EncodingService:Base64Encode(data)))
-		end)
+		end, true)
 	end
 	if #body.groups > 0 or #body.terrain > 0 then
 		send()
@@ -1106,8 +1112,8 @@ local function unsaved(_args)
 		accounted = found.accounted,
 		unwrittenEdits = found.unwrittenEdits,
 		cleared = found.cleared,
-		terrainUnchecked = found.terrainUnchecked,
 		services = found.services,
+		stamp = stamp,
 	}
 end
 
@@ -2667,6 +2673,10 @@ history.OnUndo:Connect(restore)
 history.OnRedo:Connect(restore)
 -- A lane's Terrain is checked after each undo step that may have changed it (see Sync.checkTerrain).
 history.OnRecordingFinished:Connect(Sync.stepped)
+-- Closing's change stamp counts each undo step, undo and redo as an edit (see Sync.edits).
+history.OnRecordingFinished:Connect(Sync.edited)
+history.OnUndo:Connect(Sync.edited)
+history.OnRedo:Connect(Sync.edited)
 history.OnRecordingFinished:Connect(function(_, _, _, operation)
 	if operation == Enum.FinishRecordingOperation.Cancel then
 		restore()

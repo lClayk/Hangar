@@ -273,7 +273,8 @@ be hydrated again instead of sending it.
 Who owns what, and so where an edit goes:
 
 - Script file: its Source and name. `.meta.json` (or a folder's `init.meta.json`): properties,
-  attributes and tags of the instance beside it. A project node with a `$path` keeps its properties
+  attributes and tags of the instance beside it. An edit goes to the meta file the instance was
+  read from, a `.meta.jsonc` or an Argon InstanceData file included. A project node with a `$path` keeps its properties
   in that path's meta file too, except the keys its `$properties` or `$attributes` set. A directory
   that is not a Folder (a service's `$path` folder) gets `"className"` in its `init.meta.json`, since
   Rojo, and Hangar with it, reads one without it as a Folder's.
@@ -669,10 +670,15 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   a script's Luau file. A name siblings share maps to no file. When Hangar can't read the project,
   the place's sync status warns and names what goes without the tree. Argon's `syncRules` entries
   map their `type` to the Rojo middleware it matches (`ServerScript` to `serverScript`, `StringValue`
-  to `text`, and so on), with `exclude` as a list; a rule Hangar has no middleware for
-  (`InstanceData`, `RichStringValue`, `MsgpackModule`) is skipped and logged. A `childPattern` makes
-  the file in a folder whose name it matches that folder's init, as `init.server.luau` is; a model
-  type has no init file, so a rule with both is skipped the same way. A Rojo or Argon server that had come up and stops by itself starts again, at most 3
+  to `text`, and so on), with `exclude` as a list. Argon's types Rojo lacks make what Argon makes:
+  `MsgpackModule` a ModuleScript returning the file's MessagePack value, `RichStringValue` a
+  StringValue whose Value is the Markdown file as rich text, and `InstanceData` a meta file like
+  `.meta.json`: its `pattern` with the instance's name for `*` beside a file, its `childPattern` in a
+  folder, with `tags` and `keepUnknowns` read too. A project's InstanceData rules come before
+  Rojo's meta files, and one meta file applies. A type Hangar does not know is skipped and logged.
+  A `childPattern` makes the file in a folder whose name it matches that folder's init, as
+  `init.server.luau` is; a model type has no init file, so a rule with both is skipped the same way.
+  A Rojo or Argon server that had come up and stops by itself starts again, at most 3
   times a minute.
 - The poll's `status.rojo` (`{"state", "port", "error"}`) says where Rojo stands: the place reads
   Connected, or says what to do (accept the first sync, disconnect it from another server).
@@ -792,17 +798,19 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   under Workspace and the other exported services, each Archivable instance that is
   neither synced (in the id map) nor in the baseline, grouped under the nearest parent that is, and
   `terrain`, all of Terrain as TerrainRegions named SavedTerrain, each with the cell it was copied
-  from as its `Corner` attribute, when Terrain may have changed and has cells: `MaxExtents` halved
+  from as its `Corner` attribute, when Terrain changed and has cells: `MaxExtents` halved
   along its longest side (the halves share a layer of cells) until each tile is 22 MB at most as a
   model. Models come to 22 MB at most and Terrain to 100 MB, past which close stays open and says so.
-  Terrain may have changed after an Edit `run_luau` whose code, or a
-  ModuleScript it requires, names `Terrain` or `Voxel`, or that requires a module by asset id (Luau
-  can repaint it without changing what is cheap to read, and no event tells), after an undo step
-  whose name holds "terrain" (Roblox's terrain tools name theirs after the tool), or when its mark (`CountCells` and `MaxExtents`)
-  differed from the one at open after any other undo step that is not Hangar's sync, or at close.
-  Files never hold voxels, so this holds even where a file sets Terrain's properties. When other
-  `run_luau` ran and Terrain with cells goes unsaved, `terrainUnchecked` says so and the close reply
-  names the limit. The baseline
+  Terrain changed after an undo step whose name holds "terrain" (Roblox's terrain tools name theirs
+  after the tool), when its mark (`CountCells` and `MaxExtents`) differed from the one at open after
+  any other undo step that is not Hangar's sync, or at close, or when an Edit `run_luau` changed it.
+  Luau can repaint it without changing what is cheap to read, and no event tells, so before the
+  first Edit `run_luau` (`Sync.beforeLuau`), unless Terrain already counts as changed, the bridge
+  copies Terrain in the same tiles, with no 100 MB cap since nothing is posted, and keeps a Blake3
+  hash of each tile's model with its UniqueId properties left out (`Sync.modelSum`: each copy gets
+  new ones); close copies it again and compares. Nothing is copied while no Luau runs, and only the
+  hashes stay in memory. A Terrain that cannot be copied counts as changed. Files never hold voxels,
+  so this holds even where a file sets Terrain's properties. The baseline
   is what was outside the map in the exported services when the Studio opened Hangar's build: a
   Camera, Terrain, chat settings and, in a lane built over the published place, that place's own
   instances. Never other services: plugin widgets (Hangar's own in PluginGuiService) and CoreGui
@@ -848,12 +856,24 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   "attribute" }`, each an edit closing loses. The app
   writes each group to `.hangar/unsaved/<time>/<parent>.rbxm` and Terrain to `Terrain.rbxm` there
   (tiles to `Terrain 1.rbxm` and on),
-  in the lane's folder (`crates/places/src/unsaved.rs`). When the bridge is older, does not answer,
+  in the lane's folder (`crates/places/src/unsaved.rs`), but not when the newest save there that
+  holds a Terrain has the same tiles (the same bytes, or the same instances apart from UniqueIds),
+  which the reply names instead. When the bridge is older, does not answer,
   answers `known` false, `changed`, `accounted` false, an edit the files do not hold, a service edit, or the write fails, the
   Studio stays open, unless the agent's `lane close` passed `discard` (which still saves the rest). No answer from a Studio that never
   reported closes it only when Hangar opened it hidden since it last started; studios.json keeps
   each lane's sync mode, so a Rojo or Argon lane says it cannot tell, after a restart too. A hidden
   Studio kept open that no session holds is shown.
+- **Close handshake.** `unsaved` reads `Sync.edits()` first, a count of the edits the Studio made
+  (each one two-way sync notes, each undo step but Hangar's sync steps, each undo and redo), and
+  replies with it as `stamp`. Just before ending the Studio, Hangar sends `unsaved` again with
+  `since` set to it: the bridge answers `{ "known": true, "unchanged": true }` when no edit came
+  since, or captures and posts anew, checked as the first was (unwritten edits against the files
+  too), so an edit made while the first capture serialized and uploaded is saved too. After three captures that keep changing, the Studio stays open. A reply
+  without `stamp` (an older build) closes on its one capture. A place's own Studio Hangar opened
+  goes the same way on a place file Hangar built for Hangar sync (`Ending::Saved`); on a published
+  place, or synced with another tool, Hangar asks Studio to close as its close button does
+  (`WM_CLOSE`, Quit on macOS), so Studio's own save prompt guards it (`Ending::Asked`).
 - **Older builds of 21.** A lane opened while a bridge update waits for every Studio to close runs
   the previous build, whose reply lacks `accounted` (and its unwritten edits; the oldest lack `services`
   too). Closing then goes by what that build reports, as it did (`Unchecked`): its models, Terrain
