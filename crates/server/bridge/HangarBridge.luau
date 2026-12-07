@@ -31,7 +31,9 @@
 -- place, the playtest it runs, the bridge version, the last sync revision applied, and how long
 -- this Studio has been idle. An unpublished place (PlaceId 0) is named by its file name, which
 -- Studio gives game.Name when it opens the file (see placeName). Hangar holds the poll until it has
--- something for this Studio, or a few seconds.
+-- something for this Studio, or 50 seconds; when what the poll reports changes (a playtest ends, Rojo
+-- connects, a player joins), the bridge asks Hangar to end the held poll at once (see wake), so an
+-- idle Studio wakes itself and Hangar about once a minute.
 --
 -- In Edit mode the answer can carry `hydrate` (Hangar's synced tree, to match, with `hydrateKeys`,
 -- what its nodes' states cover; see Sync.hydrate), `owned` (the subtrees
@@ -74,11 +76,11 @@
 -- a Studio process of its own), all through StudioTestService.
 --
 -- In a Studio Hangar hides, Studio moves the user's cursor to the hidden game view when a
--- playtest's client starts with mouse lock on (first person, shift lock). So the playtest's server
--- asks Hangar every few seconds whether to keep the cursor (its Studio is hidden, or its agent
--- asked, as the keep cursor setting allows), and while it says so flags each player and gives them
--- an invisible modal button, which frees the mouse. The client keeps that button, and undoes every
--- mouse lock, because the button does nothing while the right mouse button is down.
+-- playtest's client starts with mouse lock on (first person, shift lock). So each answer to the
+-- playtest's server's poll says whether to keep the cursor (its Studio is hidden, or its agent
+-- asked, as the keep cursor setting allows), and while it says so the server flags each player and
+-- gives them an invisible modal button, which frees the mouse. The client keeps that button, and
+-- undoes every mouse lock, because the button does nothing while the right mouse button is down.
 -- A client's plugins load after its camera script first locks the mouse. In a multiplayer playtest
 -- the server's button is there before that. In a solo one the server's plugin is late too, so the
 -- Edit-mode bridge, which learns from each poll answer (keepCursor) whether a playtest started now
@@ -114,12 +116,13 @@ local hangarPort = DEFAULT_PORT_HANGAR
 local function url(path: string): string
 	return `http://localhost:{hangarPort}/{path}`
 end
+-- Ask Hangar to end this DataModel's held poll, so the next poll reports what just changed (set below,
+-- once the bridge has its id).
+local wake: () -> () = function() end
 -- Set on each Player in a playtest that keeps the cursor; the client then keeps a ScreenGui of this
 -- name in PlayerGui. Both exist only while the playtest runs.
 local KEEP_CURSOR_ATTRIBUTE = "HangarKeepCursor"
--- How often a playtest's server asks whether to keep the cursor, and how many unanswered asks in a
--- row (Hangar closed) clear the flags.
-local HIDDEN_RECHECK_SECONDS = 2
+-- How many unanswered polls in a row (Hangar closed) clear a playtest server's keep cursor flags.
 local HIDDEN_RECHECK_MISSES = 3
 -- How many mouse locks a playtest's client undoes per frame. A game that locks again each time it is
 -- undone would otherwise run into Roblox's event re-entrancy limit and fill the Output with errors.
@@ -365,6 +368,9 @@ local otherSync: string?, otherSyncAt = nil, 0
 local function noteStep(name: string?)
 	for pattern, tool in OTHER_SYNCS do
 		if name and string.find(name, pattern) then
+			if otherSync ~= tool then
+				wake()
+			end
 			otherSync, otherSyncAt = tool, os.clock()
 		end
 	end
@@ -759,6 +765,25 @@ local function post(path: string, body: any): (boolean, string?)
 		return false, tostring(response)
 	end
 	return response.Success, if response.Success then nil else response.StatusMessage
+end
+
+-- Hangar holds each poll until it has something for this Studio, so a change in what the poll
+-- reports asks it to end the held poll (POST /wake), and the next poll reports it. Changes in one
+-- frame ask once, and nothing is asked before this DataModel polls.
+local wakeAsked, polling = false, false
+wake = function()
+	if wakeAsked or not polling then
+		return
+	end
+	wakeAsked = true
+	task.defer(function()
+		wakeAsked = false
+		post(`wake/{bridgeId}`, {})
+	end)
+end
+-- A Studio that must match the files again says so now.
+Sync.onRematch = function()
+	wake()
 end
 
 -- Tools post large results (a saved model) through it; a client cannot.
@@ -1974,6 +1999,7 @@ local actions = {
 				playtestError = tostring(problem)
 				warn(`Hangar could not run the playtest: {problem}`)
 			end
+			wake()
 		end)
 		return { started = args.mode }
 	end,
@@ -2192,7 +2218,15 @@ local function trimmed(diverged: Sync.Diverged): Sync.Diverged?
 	}
 end
 
+-- In a playtest's server: whether it keeps the user's cursor, as Hangar's last answer said (nil
+-- before the first), and how a poll hands it each answer's (see keepCursorWhileHidden).
+local keepingCursor: boolean? = nil
+local takeKeepCursor: (answer: boolean?) -> boolean = function()
+	return false
+end
+
 local function poll(context: string, mine: number)
+	polling = true
 	local edit = context == "edit"
 	-- A playtest's server applies file changes too, when Hangar sends them (playtest sync).
 	local syncing = edit or context == "server"
@@ -2224,7 +2258,7 @@ local function poll(context: string, mine: number)
 			diverged = diverged,
 			gameId = game.GameId,
 			lockedBy = if edit then syncLock() else nil,
-			keepCursor = if edit then keepCursorNext else nil,
+			keepCursor = if edit then keepCursorNext elseif context == "server" then keepingCursor == true else nil,
 		}
 		local encoded, json = pcall(HttpService.JSONEncode, HttpService, report)
 		if result and (not encoded or #json > MAX_POLL_BYTES) then
@@ -2309,14 +2343,23 @@ local function poll(context: string, mine: number)
 			local keep = body ~= nil and body.keepCursor == true
 			keepChanged = keep ~= keepCursorNext
 			keepCursorNext = keep
+		elseif context == "server" then
+			-- nil when Hangar did not answer.
+			keepChanged = takeKeepCursor(if body then body.keepCursor == true else nil)
 		end
 		if body and type(body.command) == "table" then
 			result = runWithin(if edit then actions else serverActions, body.command)
 		elseif body == nil and not shrunk then
 			-- Hangar is not running: ask again, further apart the longer it stays away.
 			task.wait(math.min(RETRY_SECONDS * 2 ^ (misses - 1), MAX_RETRY_SECONDS))
-		elseif os.clock() - started < 1 and body.sync == nil and body.hydrate == nil and not keepChanged then
-			-- Hangar did not hold the poll. It answers at once when keepCursor changes.
+		elseif
+			os.clock() - started < 1
+			and body.sync == nil
+			and body.hydrate == nil
+			and not keepChanged
+			and body.woken ~= true
+		then
+			-- Hangar did not hold the poll. It answers at once when keepCursor changes, and when asked to.
 			task.wait(RETRY_SECONDS)
 		end
 	end
@@ -2438,17 +2481,6 @@ local function forwardClientOutput()
 	end
 end
 
--- Whether Hangar says to keep the user's cursor: this Studio's window is hidden, or its agent asked,
--- as the keep cursor setting allows. nil when it does not answer.
-local function keepCursor(): boolean?
-	local ok, response = pcall(HttpService.RequestAsync, HttpService, { Url = url("keep-cursor"), Method = "GET" })
-	if not ok or not response.Success then
-		return nil
-	end
-	local decoded, reply = pcall(HttpService.JSONDecode, HttpService, response.Body)
-	return decoded and type(reply) == "table" and reply.keep == true
-end
-
 -- An invisible modal button: while it is in PlayerGui and enabled, Roblox keeps the mouse free.
 local function modalGui(): ScreenGui
 	local button = Instance.new("TextButton")
@@ -2465,14 +2497,17 @@ local function modalGui(): ScreenGui
 	return screen
 end
 
--- In a playtest's server, for as long as it runs: while Hangar says to keep the cursor, flag each
--- player, as when an agent hides the Studio mid-playtest. Once Hangar says otherwise or is gone, the
--- flags go, or turn false in a playtest with the early unlock script, whose client keeps the mouse
--- free until it is told. The button is there before the flag, so the client adopts it.
+-- In a playtest's server, for as long as it runs: while Hangar says to keep the cursor (its Studio
+-- is hidden, or its agent asked, as the keep cursor setting allows), flag each player, as when an
+-- agent hides the Studio mid-playtest. Once Hangar says otherwise or is gone, the flags go, or turn
+-- false in a playtest with the early unlock script, whose client keeps the mouse free until it is
+-- told. The button is there before the flag, so the client adopts it. Hangar's answer comes with
+-- each poll (takeKeepCursor), which answers whether it changed.
 local function keepCursorWhileHidden()
 	local early = game:GetService("ReplicatedFirst"):FindFirstChild(EARLY_UNLOCK_NAME) ~= nil
-	local keeping: boolean?, misses = nil, 0
+	local misses = 0
 	local function flag(player: Player)
+		local keeping = keepingCursor
 		local playerGui = player:FindFirstChildOfClass("PlayerGui")
 		local screen = playerGui and playerGui:FindFirstChild(KEEP_CURSOR_ATTRIBUTE)
 		if keeping and playerGui and not screen then
@@ -2484,17 +2519,17 @@ local function keepCursorWhileHidden()
 		end
 	end
 	Players.PlayerAdded:Connect(flag)
-	while loaded do
-		local answer = keepCursor()
+	takeKeepCursor = function(answer: boolean?): boolean
 		misses = if answer == nil then misses + 1 else 0
-		local keep = if answer ~= nil then answer elseif misses < HIDDEN_RECHECK_MISSES then keeping else false
-		if keep ~= keeping then
-			keeping = keep
-			for _, player in Players:GetPlayers() do
-				flag(player)
-			end
+		local keep = if answer ~= nil then answer elseif misses < HIDDEN_RECHECK_MISSES then keepingCursor else false
+		if keep == keepingCursor then
+			return false
 		end
-		task.wait(HIDDEN_RECHECK_SECONDS)
+		keepingCursor = keep
+		for _, player in Players:GetPlayers() do
+			flag(player)
+		end
+		return true
 	end
 end
 
@@ -2647,6 +2682,42 @@ end
 -- Connections to drop when the plugin unloads.
 local connections: { RBXScriptConnection } = {}
 
+-- What HangarRojo reports of Rojo, which the poll passes on (see rojoStatus).
+local ROJO_REPORTED = { Status = true, At = true, Error = true, Pending = true }
+
+-- Report Rojo's state as HangarRojo changes it, and send what Rojo removed as soon as there is some,
+-- rather than with the next poll. HangarRojo makes its folder again when the Rojo plugin reloads.
+local function watchRojo()
+	local function follow(folder: Instance)
+		local seen: { [string]: any } = {}
+		table.insert(
+			connections,
+			folder.AttributeChanged:Connect(function(name: string)
+				local value = folder:GetAttribute(name)
+				if name == "Removed" then
+					task.spawn(sendRemovals)
+				elseif ROJO_REPORTED[name] and value ~= seen[name] then
+					seen[name] = value
+					wake()
+				end
+			end)
+		)
+	end
+	local folder = rojoFolder()
+	if folder then
+		follow(folder)
+	end
+	table.insert(
+		connections,
+		game:GetService("CoreGui").ChildAdded:Connect(function(child: Instance)
+			if child.Name == ROJO_FOLDER then
+				follow(child)
+				wake()
+			end
+		end)
+	)
+end
+
 -- Start an active bridge in Edit mode: take the place's sync ids, then poll and forward Output.
 local function startEdit()
 	keepPlaceName()
@@ -2664,6 +2735,12 @@ local function startEdit()
 	table.insert(connections, history.OnUndo:Connect(skipStep))
 	table.insert(connections, history.OnRedo:Connect(skipStep))
 	table.insert(connections, unlockPlaytestsEarly())
+	-- What the poll reports: a playtest the user starts or stops, Rojo's state, and in Team Create
+	-- who holds the sync lock as collaborators come and go.
+	table.insert(connections, StudioTestService:GetPropertyChangedSignal("EditModeActive"):Connect(wake))
+	table.insert(connections, Players.PlayerAdded:Connect(wake))
+	table.insert(connections, Players.PlayerRemoving:Connect(wake))
+	watchRojo()
 	task.spawn(poll, "edit", session)
 end
 
@@ -2677,7 +2754,10 @@ local function startServer()
 	relayClientOutput()
 	relayClients()
 	table.insert(connections, forwardOutput("server"))
-	task.spawn(keepCursorWhileHidden)
+	-- How many players it has, which its poll reports.
+	table.insert(connections, Players.PlayerAdded:Connect(wake))
+	table.insert(connections, Players.PlayerRemoving:Connect(wake))
+	keepCursorWhileHidden()
 	task.spawn(poll, "server", session)
 end
 

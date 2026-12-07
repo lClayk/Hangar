@@ -1282,6 +1282,7 @@ end
 local function rematch(why: string)
 	rematchWhy = why
 	stopWatching()
+	Sync.onRematch()
 end
 
 -- New instances Hangar did not write: the root stays watched (see `refused`), what is in it goes
@@ -1766,6 +1767,10 @@ end
 function Sync.unwatch()
 	stopWatching()
 end
+
+-- Called as this Studio must match the files again, so the bridge polls now rather than at the end
+-- of its held poll.
+function Sync.onRematch() end
 
 -- Why this Studio must match the files again, once: the bridge reports it with its next poll.
 function Sync.takeRematch(): string?

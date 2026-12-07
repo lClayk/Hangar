@@ -124,6 +124,15 @@ reports (a place file by its file name), and that place's sync decides whether i
 and patches. Connecting never starts a sync. `hangar-sync serve` and Hangar MCP's own host answer
 false; there a Studio connects from the widget. While nothing answers, the bridge asks again after
 5 s, then 10 s apart, and a connected bridge's polls back off the same way while Hangar is closed.
+A connected bridge polls `/bridge/<id>` again as soon as each poll is answered. Hangar holds a poll
+until it has a command or a patch for that Studio, or 50 s (5 s for a bridge older than its own
+build of 21). When what the poll reports changes (a playtest starts or ends, Rojo's state, the
+players in a playtest's server, Team Create collaborators, a rematch), the bridge posts
+`/wake/<id>` and Hangar ends the held poll with `"woken": true`, so the next poll reports it. A
+bridge has one poll at a time: a newer one ends the one held before (answered `{}`), and a command
+whose answer never reached the bridge is handed again. A playtest's server takes `keepCursor` from
+its poll answers; older bridges ask `GET /keep-cursor` every 2 s. A bridge with no poll held, no
+command running and nothing heard for 15 s has gone.
 Disconnect keeps that Studio out until it closes (`HangarOff` on CoreGui). A place file Hangar
 builds still carries a one-time token (`/activate`), which also names the port of the Hangar that
 opened it.
@@ -665,7 +674,7 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   `abort` and `removals`, which the bridge's `rojo` action passes on. `Pending` (JSON) says what
   accepting Rojo's first sync would add, change and remove; the poll carries it in `status.rojo`.
 - Backups: before Rojo applies a patch, the module copies what it removes that only Studio has. The
-  bridge takes the copies with its next poll and posts them to `/removed/<id>`; the app keeps the last
+  bridge takes the copies as the module counts them (`Removed`) and posts them to `/removed/<id>`; the app keeps the last
   20 per place in `backups/` (`crates/places/src/backups.rs`). `restore` puts one back where it was.
 - Pull (`crates/places/src/pull.rs`): `capture` uploads the instances at the project's topmost `$path`
   nodes, the app puts them into a place built from the project, and `rojo syncback` (7.7 or later)

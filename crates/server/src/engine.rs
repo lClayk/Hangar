@@ -30,7 +30,7 @@ use crate::bridge::{
     self, BridgePort, Changes, Context, Diverged, Level, OutputBatch, Poll, Removed, Reported, RojoLink, Selection,
     SyncTool,
 };
-use crate::link::Link;
+use crate::link::{Held, Link};
 use crate::noise;
 
 /// Log lines kept per target, and shown in its status.
@@ -44,10 +44,17 @@ const PROBLEMS_CAP: usize = 500;
 /// Output lines one read answers by default, and at most.
 const OUTPUT_READ: u32 = 200;
 const OUTPUT_READ_MAX: u32 = 500;
-/// A bridge polls every few seconds; one silent this long has unloaded with its Studio.
+/// A bridge polls again as soon as its poll is answered; one silent this long, with no poll held and
+/// no command running, has unloaded with its Studio.
 pub const BRIDGE_TTL: Duration = Duration::from_secs(15);
-/// How long a bridge's poll waits for a command or a sync before the bridge reports again.
-const BRIDGE_HOLD: Duration = Duration::from_secs(5);
+/// How long a bridge's poll waits for a command or a sync before the bridge reports again. Commands
+/// and syncs end a held poll at once, and so does the bridge when what it reports changes (POST
+/// /wake, WAKE_BRIDGE), so the hold only bounds how often an idle Studio and the host wake. Well
+/// below the two minutes after which Studio's HttpService is reported to give up on a request; one
+/// that gives up sooner costs a retry, never a command (see `Link::hold`).
+const BRIDGE_HOLD: Duration = Duration::from_secs(50);
+/// The hold for a bridge before WAKE_BRIDGE, which reports a change only with its next poll.
+const SHORT_HOLD: Duration = Duration::from_secs(5);
 /// How long Studio tools may run: as long as agent Luau by default (a call to it may name its own).
 const LUAU_TIMEOUT: Duration = Duration::from_secs(hangar_control::LUAU_SECONDS);
 /// How long other bridge commands may take.
@@ -134,6 +141,10 @@ pub const LOAD_OPS_BRIDGE: u32 = 20;
 /// (see `tool_bridge`), and whose resolve sets references and fails when Studio's side was not
 /// written. Bridges 20 shipped before and after the hydrate changed, so one cannot tell them apart.
 pub const STATE_BRIDGE: u32 = 21;
+/// The first bridge that ends its held poll when what it reports changes (POST /wake), and whose
+/// playtest server takes keepCursor from its poll answers instead of asking every few seconds; its
+/// polls are held for BRIDGE_HOLD.
+const WAKE_BRIDGE: u32 = 21;
 /// How long generating a model may take; Roblox takes up to two minutes.
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(170);
 
@@ -471,7 +482,9 @@ pub trait Host: Send + Sync + 'static {
         false
     }
     /// Whether the playtest asking keeps the user's cursor, so its client keeps the mouse free (as
-    /// in a hidden Studio). Asked every few seconds while a playtest runs.
+    /// in a hidden Studio). Asked for each answer to its server's poll (WAKE_BRIDGE), and every few
+    /// seconds by older bridges (GET /keep-cursor); call `Server::recheck_keep_cursor` when it may
+    /// have changed.
     fn keep_cursor(&self, _connection: Option<Connection>) -> bool {
         false
     }
@@ -786,7 +799,8 @@ impl State {
             .filter(|(bridge, b)| live(**bridge, b, link) && b.context == context && b.target.as_ref() == Some(id))
             .map(|(bridge, b)| (*bridge, b))
             .collect();
-        let quiet = |bridge: u64, b: &Bridge| !link.busy(bridge) && b.seen.elapsed() > BRIDGE_HOLD * 2;
+        let stopped = SHORT_HOLD * 2;
+        let quiet = |bridge: u64, b: &Bridge| !link.busy(bridge) && !link.holds(bridge) && b.seen.elapsed() > stopped;
         match context {
             Context::Edit => found.sort_by_key(|(bridge, b)| (quiet(*bridge, b), b.since)),
             _ => found.sort_by_key(|(_, b)| std::cmp::Reverse(b.seen)),
@@ -986,9 +1000,9 @@ impl Exit {
     }
 }
 
-/// A bridge polled recently, or is running a command it was handed.
+/// A bridge polled recently, has a poll held, or is running a command it was handed.
 fn live(id: u64, bridge: &Bridge, link: &Link) -> bool {
-    bridge.seen.elapsed() < BRIDGE_TTL || link.busy(id)
+    bridge.seen.elapsed() < BRIDGE_TTL || link.busy(id) || link.holds(id)
 }
 
 /// The fix for a Studio whose bridge is too old. Studio reloads a plugin whose file changes.
@@ -2947,18 +2961,28 @@ impl Server {
 
     // ------------------------------------------------------------- the bridge port
 
-    /// Have every Edit-mode bridge look at `Host::bridge_keeps_cursor` again, as after its Studio
-    /// was hidden or shown or the keep cursor choice changed. One whose answer changed hears at once.
+    /// Have every Edit-mode bridge look at `Host::bridge_keeps_cursor` again, and every playtest
+    /// server at `Host::keep_cursor`, as after its Studio was hidden or shown or the keep cursor
+    /// choice changed. One whose answer changed hears at once.
     pub fn recheck_keep_cursor(&self) {
-        let edits: Vec<u64> =
-            self.lock().bridges.iter().filter(|(_, b)| b.context == Context::Edit).map(|(id, _)| *id).collect();
-        edits.into_iter().for_each(|bridge| self.link.nudge(bridge));
+        let asks: Vec<u64> =
+            self.lock().bridges.iter().filter(|(_, b)| b.context != Context::Client).map(|(id, _)| *id).collect();
+        asks.into_iter().for_each(|bridge| self.link.nudge(bridge));
+    }
+
+    /// A bridge whose report changed (a playtest ended, Rojo connected) asks to end its held poll,
+    /// so its next poll says so. Untrusted: any program can post it, so only a known bridge counts.
+    pub(crate) fn wake(&self, bridge: u64) {
+        if self.lock().bridges.contains_key(&bridge) {
+            self.link.wake(bridge);
+        }
     }
 
     /// A bridge's poll: record what it says, then answer at once with a sync it lacks, or with a
-    /// keepCursor it has wrong, or hold it until its next command or sync (BRIDGE_HOLD at most).
-    /// Answers {"command", "sync"|"hydrate", "owned", "writeback", "keepCursor", "rojo", "host",
-    /// "project", "revision", "applied", "pending"}.
+    /// keepCursor it has wrong, or hold it until its next command or sync, until it asks to report
+    /// again (`wake`), or BRIDGE_HOLD (SHORT_HOLD before WAKE_BRIDGE). Answers {"command",
+    /// "sync"|"hydrate", "owned", "writeback", "keepCursor", "woken", "rojo", "host", "project",
+    /// "revision", "applied", "pending"}; {} to a poll a newer one of the bridge replaced.
     pub(crate) fn poll_bridge(self: &Arc<Self>, id: u64, mut poll: Poll, connection: Option<Connection>) -> Value {
         let mut result = poll.result.take().map(|result| {
             let outcome = match result.ok {
@@ -2972,28 +2996,48 @@ impl Server {
         // back again (none are while it hydrates).
         let choosing = |server: &Self| server.lock().bridges.get(&id).map(|b| b.sync.choosing);
         let before = choosing(self);
-        let (edit, told, hydrated) = (poll.context == Context::Edit, poll.keep_cursor, poll.hydrated.is_some());
+        let (context, told, hydrated) = (poll.context, poll.keep_cursor, poll.hydrated.is_some());
+        let wakes = poll.status.bridge.is_some_and(|v| v >= WAKE_BRIDGE);
         self.report_bridge(id, poll, connection);
         let tell = before.is_none() || hydrated || (choosing(self) == Some(true) && before == Some(false));
-        let deadline = Instant::now() + BRIDGE_HOLD;
+        let deadline = Instant::now() + if wakes { BRIDGE_HOLD } else { SHORT_HOLD };
+        // Whether a playtest started now keeps the user's cursor, for Edit mode, or whether the one
+        // running does, for a playtest's server that takes it from its answers.
+        let keep = || match context {
+            Context::Edit => Some(self.host.bridge_keeps_cursor(id)),
+            Context::Server if wakes => Some(self.host.keep_cursor(connection)),
+            _ => None,
+        };
         loop {
             let mut answer = self.sync_answer(id);
             // A bridge with the wrong idea of keepCursor hears at once: a playtest may start any time.
-            let keep = || edit.then(|| self.host.bridge_keeps_cursor(id));
-            let outdated = told.zip(keep()).is_some_and(|(told, keep)| told != keep);
+            let keep = keep();
+            let outdated = told.zip(keep).is_some_and(|(told, keep)| told != keep);
             let urgent = tell || outdated || !answer.is_empty();
             let hold = if urgent { Duration::ZERO } else { deadline.saturating_duration_since(Instant::now()) };
-            let command = self.link.poll(id, result.take(), hold);
+            let (command, woken) = match self.link.hold(id, result.take(), hold) {
+                Held::Superseded => return json!({}),
+                Held::Command(command) => (Some(command), false),
+                Held::Woken => (None, true),
+                Held::Nudged => (None, false),
+            };
             // A nudge with nothing new for this bridge (another Studio's patch) holds on.
-            if command.is_some() || urgent || Instant::now() >= deadline {
+            if command.is_some() || urgent || woken || Instant::now() >= deadline {
                 answer.insert("command".into(), json!(command));
-                if let Some(keep) = keep() {
+                if let Some(keep) = keep {
                     answer.insert("keepCursor".into(), json!(keep));
+                }
+                if woken {
+                    answer.insert("woken".into(), json!(true));
                 }
                 if let Some(on) = self.writeback_for(id) {
                     answer.insert("writeback".into(), json!(on));
                 }
                 answer.extend(self.connection_answer(id));
+                // It polls again at once; its silence counts from here (see `live`).
+                if let Some(b) = self.lock().bridges.get_mut(&id) {
+                    b.seen = Instant::now();
+                }
                 return Value::Object(answer);
             }
         }
@@ -3169,7 +3213,7 @@ impl Server {
             let mut state = self.lock();
             let before = state.bridges.len();
             let events = self.expire(&mut state);
-            let due = |(id, b): (&u64, &Bridge)| match self.link.busy(*id) {
+            let due = |(id, b): (&u64, &Bridge)| match self.link.busy(*id) || self.link.holds(*id) {
                 true => BRIDGE_TTL,
                 false => BRIDGE_TTL.saturating_sub(b.seen.elapsed()),
             };
