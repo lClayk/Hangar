@@ -2422,9 +2422,8 @@ impl Hub {
                 let key = pick_key_for(&state.account.keys, universe, call.action(), call.scopes(), now)?;
                 let key = (key.id.clone(), key.user, key.group);
                 // The place in this environment's experience, checked again: it may have changed.
-                let place = named_place(call).map(|place| {
-                    w.place_in(place, env).map(|(p, id)| (id, source(w, p, cwd), p.mode.clone()))
-                });
+                let place = named_place(call)
+                    .map(|place| w.place_in(place, env).map(|(p, id)| (id, source(w, p, cwd), p.mode.clone())));
                 Some((key, universe, place))
             })
         };
