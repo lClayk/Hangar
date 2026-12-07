@@ -806,8 +806,8 @@ impl<'a> Builder<'a> {
     }
 
     fn text(&mut self, path: &Path) -> Option<String> {
-        match &*self.vfs.load(path, |b| Ok(Parsed::Text(text(b)?.to_string())))? {
-            Parsed::Text(t) => Some(t.clone()),
+        match &*self.vfs.load(path, |b| Ok(Parsed::Text(crate::vfs::shared_text(text(b)?))))? {
+            Parsed::Text(t) => Some(t.to_string()),
             _ => None,
         }
     }

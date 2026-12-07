@@ -193,6 +193,10 @@ fn large_project_memory() {
     let id = tree.made_from(&files[1]).pop().unwrap();
     assert!(tree.instance_path(&id).is_some());
     println!("{:<40} {:>9.1} MB", "tree with its id index", live_mb(before));
-    drop(tree);
-    println!("{:<40} {:>9.1} MB", "left once dropped", live_mb(before));
+    // Another lane on the same files, as lanes are working copies of one game.
+    let second = LIVE.load(Ordering::Relaxed);
+    let lane = Tree::open(&project).unwrap();
+    println!("{:<40} {:>9.1} MB", "another tree of the same files", live_mb(second));
+    drop((tree, lane));
+    println!("{:<40} {:>9.1} MB", "left once both dropped", live_mb(before));
 }
