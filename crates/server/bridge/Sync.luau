@@ -1361,9 +1361,9 @@ flush = function(): boolean
 	end
 	sending = true
 	table.clear(writtenMeanwhile)
-	local sent, reply = pcall(sender, changes)
+	local answered, reply = pcall(sender, changes)
 	sending = false
-	if not sent or type(reply) ~= "table" then
+	if not answered or type(reply) ~= "table" then
 		-- Hangar may have written them and given ids this Studio never heard.
 		rematch("Hangar did not answer this Studio's last edits")
 		return false
