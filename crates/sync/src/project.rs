@@ -143,6 +143,9 @@ pub(crate) struct ProjectNode {
     pub path: Option<(String, bool)>,
     pub properties: Map<String, Value>,
     pub attributes: Map<String, Value>,
+    /// Argon's `$tags`.
+    pub tags: Option<Vec<String>>,
+    /// `$ignoreUnknownInstances`, or Argon's `$keepUnknowns`.
     pub ignore_unknown_instances: Option<bool>,
     pub id: Option<String>,
     pub children: Vec<(String, ProjectNode)>,
@@ -150,6 +153,11 @@ pub(crate) struct ProjectNode {
 
 fn string(value: &Value, what: &str) -> Result<String, String> {
     value.as_str().map(str::to_string).ok_or_else(|| format!("{what} must be a string"))
+}
+
+fn strings(value: &Value, what: &str) -> Result<Vec<String>, String> {
+    let items = value.as_array().ok_or_else(|| format!("{what} must be an array"))?;
+    items.iter().map(|v| string(v, &format!("{what} entries"))).collect()
 }
 
 fn object(value: &Value, what: &str) -> Result<Map<String, Value>, String> {
@@ -242,7 +250,8 @@ impl ProjectNode {
                 }
                 "$properties" => node.properties = object(value, &format!("{at}.$properties"))?,
                 "$attributes" => node.attributes = object(value, &format!("{at}.$attributes"))?,
-                "$ignoreUnknownInstances" => node.ignore_unknown_instances = value.as_bool(),
+                "$ignoreUnknownInstances" | "$keepUnknowns" => node.ignore_unknown_instances = value.as_bool(),
+                "$tags" => node.tags = Some(strings(value, &format!("{at}.$tags"))?),
                 "$id" => node.id = Some(string(value, &format!("{at}.$id"))?),
                 key if key.starts_with('$') => {} // Rojo ignores unknown `$` keys too
                 name => node.children.push((name.to_string(), ProjectNode::parse(value, &format!("{at}.{name}"))?)),
@@ -254,7 +263,7 @@ impl ProjectNode {
 }
 
 /// An `X.meta.json` or `init.meta.json` file, or an Argon InstanceData file (`X.data.json`), which
-/// also takes `tags` and calls ignoreUnknownInstances `keepUnknowns`.
+/// also takes `tags` and `originalName` and calls ignoreUnknownInstances `keepUnknowns`.
 #[derive(Debug, Default)]
 pub(crate) struct Meta {
     pub class_name: Option<String>,
@@ -263,6 +272,8 @@ pub(crate) struct Meta {
     pub tags: Option<Vec<String>>,
     pub ignore_unknown_instances: Option<bool>,
     pub id: Option<String>,
+    /// Argon's `originalName`: the instance's name, where its file's name can't hold it.
+    pub original_name: Option<String>,
 }
 
 impl Meta {
@@ -273,18 +284,13 @@ impl Meta {
             class_name: map.get("className").map(|v| string(v, "className")).transpose()?,
             properties: map.get("properties").map(|v| object(v, "properties")).transpose()?.unwrap_or_default(),
             attributes: map.get("attributes").map(|v| object(v, "attributes")).transpose()?.unwrap_or_default(),
-            tags: match map.get("tags") {
-                Some(Value::Array(items)) => {
-                    Some(items.iter().map(|v| string(v, "tags entries")).collect::<Result<_, _>>()?)
-                }
-                Some(_) => return Err("tags must be an array".into()),
-                None => None,
-            },
+            tags: map.get("tags").map(|v| strings(v, "tags")).transpose()?,
             ignore_unknown_instances: map
                 .get("ignoreUnknownInstances")
                 .or_else(|| map.get("keepUnknowns"))
                 .and_then(Value::as_bool),
             id: map.get("id").map(|v| string(v, "id")).transpose()?,
+            original_name: map.get("originalName").map(|v| string(v, "originalName")).transpose()?,
         })
     }
 }

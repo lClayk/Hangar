@@ -247,7 +247,56 @@ pub(crate) const DEFAULT_RULES: &[(&str, Middleware, &str)] = {
     ]
 };
 
-/// Files that turn their directory into the instance they describe, in order of preference.
+/// Argon's built-in sync rules, in its order (`default_sync_rules` in Argon's constants.rs): pattern,
+/// childPattern, middleware, suffix (without one the last extension is stripped) and excludes. The
+/// `.src` childPatterns are Argon's legacy init files.
+const ARGON_RULES: &[ArgonRule] = {
+    use Middleware::*;
+    use ScriptKind::*;
+    &[
+        ("*.project.json", "default.project.json", Project, None, &[]),
+        ("*.data.json", ".data.json", InstanceData, None, &[]),
+        ("*.meta.json", "init.meta.json", InstanceData, None, &[]),
+        ("*.server.luau", "init.server.luau", Script(Server), Some(".server.luau"), &[]),
+        ("*.client.luau", "init.client.luau", Script(Client), Some(".client.luau"), &[]),
+        ("*.luau", "init.luau", Script(Module), None, &[]),
+        ("*.server.luau", ".src.server.luau", Script(Server), Some(".server.luau"), &["init.server.luau"]),
+        ("*.client.luau", ".src.client.luau", Script(Client), Some(".client.luau"), &["init.client.luau"]),
+        ("*.luau", ".src.luau", Script(Module), None, &["init.luau"]),
+        ("*.server.lua", "init.server.lua", Script(Server), Some(".server.lua"), &[]),
+        ("*.client.lua", "init.client.lua", Script(Client), Some(".client.lua"), &[]),
+        ("*.lua", "init.lua", Script(Module), None, &[]),
+        ("*.server.lua", ".src.server.lua", Script(Server), Some(".server.lua"), &["init.server.lua"]),
+        ("*.client.lua", ".src.client.lua", Script(Client), Some(".client.lua"), &["init.client.lua"]),
+        ("*.lua", ".src.lua", Script(Module), None, &["init.lua"]),
+        ("*.txt", "init.txt", Text, None, &[]),
+        ("*.md", "init.md", RichText, None, &[]),
+        ("*.csv", "init.csv", Csv, None, &[]),
+        ("*.json", "init.json", Json, None, &["*.model.json", "*.data.json", "*.meta.json"]),
+        ("*.toml", "init.toml", Toml, None, &[]),
+        ("*.yaml", "init.yaml", Yaml, None, &[]),
+        ("*.yml", "init.yml", Yaml, None, &[]),
+        ("*.msgpack", "init.msgpack", Msgpack, None, &[]),
+        ("*.model.json", "init.model.json", JsonModel, Some(".model.json"), &[]),
+        ("*.rbxm", "init.rbxm", Rbxm, None, &[]),
+        ("*.rbxmx", "init.rbxmx", Rbxmx, None, &[]),
+    ]
+};
+
+type ArgonRule = (&'static str, &'static str, Middleware, Option<&'static str>, &'static [&'static str]);
+
+/// Whose rules turn files into instances. Hangar reads a project as Rojo does, unless Argon syncs
+/// the place. Argon has built-in rules of its own (`ARGON_RULES`), a project's `syncRules` replace
+/// them rather than coming first, and a nested project starts afresh rather than adding its rules,
+/// `ignoreGlobs` and `legacyScripts` to its parent's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    Rojo,
+    Argon,
+}
+
+/// Files that turn their directory into the instance they describe, in order of preference (Rojo's;
+/// Argon's are its rules' childPatterns).
 pub(crate) const INIT_FILES: &[&str] = &[
     "init.server.luau",
     "init.server.lua",
@@ -276,29 +325,49 @@ struct Ctx {
     rules: Arc<Vec<Rule>>,
     ignores: Arc<Vec<Ignore>>,
     legacy: bool,
+    dialect: Dialect,
+}
+
+fn built_in_glob(pattern: &str) -> GlobMatcher {
+    Glob::new(pattern).expect("built-in globs are valid").compile_matcher()
+}
+
+/// Argon's built-in rules (`ARGON_RULES`).
+fn argon_rules() -> Vec<Rule> {
+    let rules = ARGON_RULES.iter().map(|(pattern, child, middleware, suffix, exclude)| Rule {
+        glob: Some(built_in_glob(pattern)),
+        child: Some(built_in_glob(child)),
+        exclude: exclude.iter().map(|pattern| built_in_glob(pattern)).collect(),
+        middleware: *middleware,
+        suffix: suffix.map(str::to_string),
+        base: None,
+    });
+    rules.collect()
 }
 
 impl Ctx {
-    fn root() -> Ctx {
-        let glob = |pattern: &str| Glob::new(pattern).expect("built-in globs are valid").compile_matcher();
-        let rules = DEFAULT_RULES
-            .iter()
-            .map(|(pattern, middleware, suffix)| Rule {
-                glob: Some(glob(pattern)),
-                child: (*middleware == Middleware::InstanceData).then(|| glob(&format!("init{suffix}"))),
-                exclude: Vec::new(),
-                middleware: *middleware,
-                suffix: Some(suffix.to_string()),
-                base: None,
-            })
-            .collect();
-        // Rojo 7 emits Script/LocalScript unless a project says otherwise.
-        Ctx { rules: Arc::new(rules), ignores: Arc::new(Vec::new()), legacy: true }
+    fn root(dialect: Dialect) -> Ctx {
+        let rules = match dialect {
+            Dialect::Rojo => DEFAULT_RULES
+                .iter()
+                .map(|(pattern, middleware, suffix)| Rule {
+                    glob: Some(built_in_glob(pattern)),
+                    child: (*middleware == Middleware::InstanceData).then(|| built_in_glob(&format!("init{suffix}"))),
+                    exclude: Vec::new(),
+                    middleware: *middleware,
+                    suffix: Some(suffix.to_string()),
+                    base: None,
+                })
+                .collect(),
+            Dialect::Argon => argon_rules(),
+        };
+        // Rojo 7 (and Argon) emit Script/LocalScript unless a project says otherwise.
+        Ctx { rules: Arc::new(rules), ignores: Arc::new(Vec::new()), legacy: true, dialect }
     }
 
     /// The context inside `project`, whose folder is `dir`, and why each sync rule it skips is
-    /// skipped (one Hangar has no middleware for, or a `childPattern` for a model, which has no
-    /// directory form); the others still apply.
+    /// skipped (one Hangar has no middleware for, or under Rojo's rules a `childPattern` for a model,
+    /// whose directory form Hangar can't write back); the others still apply.
     fn enter(&self, project: &Project, dir: &Path) -> Result<(Ctx, Vec<String>), String> {
         let glob = |pattern: &str| Glob::new(pattern).map(|g| g.compile_matcher()).map_err(|e| e.to_string());
         let (mut rules, mut skipped) = (Vec::new(), Vec::new());
@@ -307,8 +376,11 @@ impl Ctx {
             let middleware = rule.use_.clone().and_then(|name| {
                 let unknown = || format!("the sync rule for {named} uses unknown {name}");
                 let middleware = Middleware::parse(&name).ok_or_else(unknown)?;
-                let has_init =
-                    middleware.takes_meta() || matches!(middleware, Middleware::Project | Middleware::InstanceData);
+                // Argon makes a folder with an `init.rbxm` that model, holding the folder's other
+                // files; its rules are only ever read, never written back through.
+                let has_init = middleware.takes_meta()
+                    || matches!(middleware, Middleware::Project | Middleware::InstanceData)
+                    || self.dialect == Dialect::Argon;
                 if rule.child.is_some() && !has_init {
                     return Err(format!(
                         "the sync rule for {named} has a childPattern for {name}, which has no init file"
@@ -332,37 +404,53 @@ impl Ctx {
                 base: Some(dir.to_path_buf()),
             });
         }
-        let ctx_rules = if rules.is_empty() {
-            self.rules.clone()
-        } else {
-            rules.extend(self.rules.iter().map(|r| Rule {
-                glob: r.glob.clone(),
-                child: r.child.clone(),
-                exclude: r.exclude.clone(),
-                middleware: r.middleware,
-                suffix: r.suffix.clone(),
-                base: r.base.clone(),
-            }));
-            Arc::new(rules)
+        let ctx_rules = match self.dialect {
+            // Argon: the project's rules alone, even when Hangar skips them all, else its built-ins.
+            Dialect::Argon if project.sync_rules.is_empty() => Arc::new(argon_rules()),
+            Dialect::Argon => Arc::new(rules),
+            Dialect::Rojo if rules.is_empty() => self.rules.clone(),
+            Dialect::Rojo => {
+                rules.extend(self.rules.iter().map(|r| Rule {
+                    glob: r.glob.clone(),
+                    child: r.child.clone(),
+                    exclude: r.exclude.clone(),
+                    middleware: r.middleware,
+                    suffix: r.suffix.clone(),
+                    base: r.base.clone(),
+                }));
+                Arc::new(rules)
+            }
         };
-        let ignores = if project.glob_ignore_paths.is_empty() {
-            self.ignores.clone()
-        } else {
-            let globs = project
-                .glob_ignore_paths
-                .iter()
-                .map(|p| match p.strip_prefix('!') {
-                    Some(rest) => Ok((glob(rest)?, true)),
-                    None => Ok((glob(p)?, false)),
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            let mut all: Vec<Ignore> =
-                self.ignores.iter().map(|i| Ignore { base: i.base.clone(), globs: i.globs.clone() }).collect();
-            all.push(Ignore { base: dir.to_path_buf(), globs });
-            Arc::new(all)
+        let own = match project.glob_ignore_paths.is_empty() {
+            true => None,
+            false => {
+                let globs = project
+                    .glob_ignore_paths
+                    .iter()
+                    .map(|p| match p.strip_prefix('!') {
+                        Some(rest) => Ok((glob(rest)?, true)),
+                        None => Ok((glob(p)?, false)),
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Some(Ignore { base: dir.to_path_buf(), globs })
+            }
         };
-        let legacy = project.emit_legacy_scripts.unwrap_or(self.legacy);
-        Ok((Ctx { rules: ctx_rules, ignores, legacy }, skipped))
+        let ignores = match (self.dialect, own) {
+            (Dialect::Argon, own) => Arc::new(own.into_iter().collect()),
+            (Dialect::Rojo, None) => self.ignores.clone(),
+            (Dialect::Rojo, Some(own)) => {
+                let mut all: Vec<Ignore> =
+                    self.ignores.iter().map(|i| Ignore { base: i.base.clone(), globs: i.globs.clone() }).collect();
+                all.push(own);
+                Arc::new(all)
+            }
+        };
+        let inherited = match self.dialect {
+            Dialect::Rojo => self.legacy,
+            Dialect::Argon => true,
+        };
+        let legacy = project.emit_legacy_scripts.unwrap_or(inherited);
+        Ok((Ctx { rules: ctx_rules, ignores, legacy, dialect: self.dialect }, skipped))
     }
 
     fn ignored(&self, path: &Path) -> bool {
@@ -416,6 +504,7 @@ pub(crate) struct Builder<'a> {
     pub legacy: bool,
     /// The root project's place rules.
     pub places: PlaceRules,
+    dialect: Dialect,
     loading: Vec<PathBuf>,
     /// The class a project node gives the `$path` directory being read, so an init.meta.json
     /// that sets its properties without "className" can be told what to add.
@@ -423,13 +512,14 @@ pub(crate) struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    pub fn new(vfs: &'a mut Vfs) -> Self {
+    pub fn new(vfs: &'a mut Vfs, dialect: Dialect) -> Self {
         Builder {
             vfs,
             errors: Vec::new(),
             roots: Vec::new(),
             legacy: true,
             places: PlaceRules::default(),
+            dialect,
             loading: Vec::new(),
             class_hint: None,
         }
@@ -441,7 +531,7 @@ impl<'a> Builder<'a> {
 
     /// The root project's tree, or `None` when it never loaded.
     pub fn build(&mut self, project_file: &Path) -> Option<Node> {
-        self.project(&Ctx::root(), project_file)
+        self.project(&Ctx::root(self.dialect), project_file)
     }
 
     /// A project's tree, named after the project.
@@ -554,6 +644,11 @@ impl<'a> Builder<'a> {
         for e in errors {
             self.error(file, format!("{name}: {e}"));
         }
+        // Argon's `$tags`, over a "Tags" property as in Argon.
+        if let Some(tags) = &spec.tags {
+            node.props.insert("Tags".into(), Variant::Tags(Tags::from(tags.clone())));
+            node.project_props.push("Tags".into());
+        }
         node.ignore_unknown =
             spec.ignore_unknown_instances.unwrap_or(if spec.path.is_some() { node.ignore_unknown } else { true });
         if let Some(id) = &spec.id {
@@ -575,7 +670,7 @@ impl<'a> Builder<'a> {
             Kind::Dir => self.dir(ctx, path),
             Kind::File => {
                 let middleware = ctx.rule(path)?.middleware;
-                self.file(ctx, path, middleware)
+                self.file(ctx, path, middleware, None)
             }
         }
     }
@@ -584,15 +679,17 @@ impl<'a> Builder<'a> {
         let hint = self.class_hint.take();
         let list = self.vfs.list(dir);
         let has = |name: &str| list.iter().any(|(n, k)| n == name && *k == Kind::File);
-        if let Some(project) = DEFAULT_PROJECTS.iter().find(|&&name| has(name)) {
+        let rojo = ctx.dialect == Dialect::Rojo;
+        if rojo && let Some(project) = DEFAULT_PROJECTS.iter().find(|&&name| has(name)) {
             return self.project(ctx, &dir.join(project));
         }
         let name = dir.file_name()?.to_str()?.to_string();
-        // A project's childPattern (Argon's) first, then the built-in init files.
+        // A rule's childPattern first (a project's, or any of Argon's), then Rojo's init files.
         let files: Vec<&str> = list.iter().filter(|(_, k)| *k == Kind::File).map(|(n, _)| n.as_str()).collect();
         let init = match ctx.child_rule(dir, &files) {
             Some((file, rule)) if rule.middleware == Middleware::Project => return self.project(ctx, &file),
             Some((file, rule)) => Some((file, rule.middleware)),
+            None if !rojo => None,
             None => INIT_FILES
                 .iter()
                 .map(|f| dir.join(f))
@@ -602,7 +699,7 @@ impl<'a> Builder<'a> {
         let mut node = init
             .as_ref()
             .and_then(|(file, middleware)| {
-                let mut node = self.file(ctx, file, *middleware)?;
+                let mut node = self.file(ctx, file, *middleware, Some(name.as_str()))?;
                 node.init = true;
                 // A directory's meta file is its init.meta.json, whatever its init file is named.
                 if let Some(meta) = self.meta_file(ctx, dir, &name, true)
@@ -620,10 +717,9 @@ impl<'a> Builder<'a> {
                 }
                 node
             });
-        node.name = name;
         let init_file = init.as_ref().and_then(|(file, _)| file.file_name());
         for (entry, _) in list.iter() {
-            if INIT_FILES.contains(&entry.as_str())
+            if (rojo && INIT_FILES.contains(&entry.as_str()))
                 || ctx.is_meta_init(entry)
                 || init_file.is_some_and(|file| file == entry.as_str())
             {
@@ -636,10 +732,12 @@ impl<'a> Builder<'a> {
         Some(node)
     }
 
-    fn file(&mut self, ctx: &Ctx, path: &Path, middleware: Middleware) -> Option<Node> {
+    /// The instance the file `path` makes, named `name` (a directory's, for its init file) or else
+    /// after the file. A meta file's originalName names it over both.
+    fn file(&mut self, ctx: &Ctx, path: &Path, middleware: Middleware, name: Option<&str>) -> Option<Node> {
         let file_name = path.file_name()?.to_str()?;
         let rule_suffix = ctx.rule(path).and_then(|r| r.suffix.clone());
-        let name = match rule_suffix.as_deref().and_then(|s| file_name.strip_suffix(s)) {
+        let stem = match rule_suffix.as_deref().and_then(|s| file_name.strip_suffix(s)) {
             Some(stem) if !stem.is_empty() => stem.to_string(),
             _ => Path::new(file_name).file_stem()?.to_str()?.to_string(),
         };
@@ -679,11 +777,11 @@ impl<'a> Builder<'a> {
             Middleware::Rbxm => self.binary(path, crate::dom::read_binary)?,
             Middleware::Rbxmx => self.binary(path, read_xml)?,
         };
-        node.name = name.clone();
+        node.name = name.unwrap_or(&stem).to_string();
         node.owner = Some(path.to_path_buf());
         node.paths = vec![path.to_path_buf()];
         if middleware.takes_meta()
-            && let Some(meta) = self.meta_file(ctx, path, &name, false)
+            && let Some(meta) = self.meta_file(ctx, path, &stem, false)
         {
             self.apply_meta(&mut node, &meta, None);
         }
@@ -736,13 +834,16 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Applies a meta file. `hint` is the class a project node gives this directory: as in Rojo,
-    /// its properties still resolve as a Folder's unless the file sets "className".
+    /// Applies a meta file, Rojo's or Argon's. `hint` is the class a project node gives this directory:
+    /// as in Rojo, its properties still resolve as a Folder's unless the file sets "className".
     fn apply_meta(&mut self, node: &mut Node, path: &Path, hint: Option<&str>) {
         let Some(parsed) = self.vfs.load(path, |b| Ok(Parsed::Meta(Meta::parse(text(b)?)?))) else { return };
         let Parsed::Meta(meta) = &*parsed else { return };
         node.paths.push(path.to_path_buf());
         node.meta = Some(path.to_path_buf());
+        if let Some(name) = &meta.original_name {
+            node.name = name.clone();
+        }
         if let Some(class) = &meta.class_name {
             if node.class == "Folder" {
                 node.class = class.clone();

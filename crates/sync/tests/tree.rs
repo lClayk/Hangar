@@ -4,7 +4,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use hangar_sync::{Addition, Format, ID_ATTRIBUTE, Patch, SetRef, Tree};
+use hangar_sync::{Addition, Dialect, Format, ID_ATTRIBUTE, Patch, SetRef, Tree};
 use rbx_dom_weak::WeakDom;
 use rbx_dom_weak::types::Variant;
 use serde_json::Value;
@@ -836,6 +836,34 @@ fn argon_sync_rules_map_to_middleware_and_skip_what_has_none() {
     // A model has no init file, so a childPattern for one skips the rule.
     let errors = tree.errors();
     assert!(errors.len() == 1 && errors[0].message.contains("childPattern for rbxm"), "{errors:?}");
+
+    // Argon reads the same rules alone: they replace its built-ins, so nothing makes Hinge.luau a
+    // script. It also makes a folder with an init.rbxm that model, so no rule is skipped.
+    let argon = Tree::open_as(&project, Dialect::Argon).unwrap();
+    assert!(has(&argon, "Readme") && !has(&argon, "Door/Hinge"), "{}", argon.hydrate());
+    assert!(argon.errors().is_empty(), "{:?}", argon.errors());
+
+    // Without syncRules Argon's built-ins apply, not Rojo's: Markdown, legacy `.src` inits, no
+    // `.local` form, originalName, and a project node's `$tags`.
+    let root = r#"{ "$className": "Folder", "Src": { "$path": "src", "$tags": ["Synced"] } }"#;
+    write(&project, &format!(r#"{{ "name": "MyGame", "tree": {root} }}"#));
+    write(&dir.path().join("src/Lamp.local.luau"), "return 1");
+    std::fs::create_dir_all(dir.path().join("src/Pack")).unwrap();
+    write(&dir.path().join("src/Pack/.src.luau"), "return 2");
+    write(&dir.path().join("src/Pack/.data.json"), r#"{ "originalName": "Pack?" }"#);
+    let argon = Tree::open_as(&project, Dialect::Argon).unwrap();
+    for path in ["Src/Guide", "Src/Stats", "Src/Door/main", "Src/Door/Hinge", "Src/Lamp.local", "Src/Pack?"] {
+        assert!(has(&argon, path), "{path}: {}", argon.hydrate());
+    }
+    assert!(!has(&argon, "Src/Readme") && !has(&argon, "Src/Pack?/.src"), "{}", argon.hydrate());
+    let dom = common::read(&argon.build(Format::Rbxm).unwrap());
+    let find = |name: &str| dom.descendants().find(|i| i.name == name).unwrap();
+    assert_eq!((find("Pack?").class.as_str(), find("Lamp.local").class.as_str()), ("ModuleScript", "ModuleScript"));
+    let tags = find("Src").properties.get(&"Tags".into()).cloned();
+    assert_eq!(tags, Some(Variant::Tags(vec!["Synced".to_string()].into())));
+    // Hangar and Rojo places keep Rojo's rules.
+    let rojo = Tree::open(&project).unwrap();
+    assert!(!has(&rojo, "Src/Guide") && has(&rojo, "Src/Lamp") && !has(&rojo, "Src/Pack?"), "{}", rojo.hydrate());
 }
 
 #[test]
