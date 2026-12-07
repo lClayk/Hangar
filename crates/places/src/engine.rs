@@ -28,6 +28,7 @@ use hangar_server::{
     OutputPage, Playtest, Poll, Removed, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server, Sourcemap,
     StudioOnly, SyncTool, TargetId, Unchecked, file_stem, project_file, short_hash,
 };
+use hangar_sync::Dialect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1455,10 +1456,13 @@ impl Engine {
             let phase = if listens { Phase::Starting } else { Phase::Listening };
             target.server = Some(ToolServer { child, job, phase, id: server_id });
             target.port = Some(port);
-            // Rojo and Argon: the project's tree, read by Hangar; sourcemap.json for Rojo.
-            let write = target.mode == SyncMode::Rojo;
-            let tool = write || target.mode == SyncMode::Argon;
-            let mapped = tool.then(|| (target.folder.join(&target.project_file), write));
+            // Rojo and Argon: the project's tree, read by Hangar with that tool's rules.
+            let tool = match target.mode {
+                SyncMode::Rojo => Some(Dialect::Rojo),
+                SyncMode::Argon => Some(Dialect::Argon),
+                _ => None,
+            };
+            let mapped = tool.map(|tool| (target.folder.join(&target.project_file), tool));
             // A place keeps its port across restarts; a lane ends with its session.
             let ports = id.lane.is_none() && last != Some(port);
             if ports {
@@ -1471,8 +1475,8 @@ impl Engine {
         }
         self.server.log(id, &format!("$ {shown}"));
         self.changed(id);
-        if let Some((project, write)) = mapped {
-            self.keep_sourcemap(id, server, project, write);
+        if let Some((project, tool)) = mapped {
+            self.keep_sourcemap(id, server, project, tool);
         }
         let engine = Arc::clone(self);
         let id = id.clone();
@@ -1481,10 +1485,10 @@ impl Engine {
     }
 
     /// Keep the tree of a Rojo or Argon place current while `server` runs, read by Hangar itself
-    /// without running the tool, so the Studio tools name the file each instance comes from; with
-    /// `write` (Rojo), sourcemap.json beside it too. Argon writes its own when asked to. Loading the
-    /// project can take a while, so on a thread of its own.
-    fn keep_sourcemap(self: &Arc<Self>, id: &TargetId, server: u64, project: PathBuf, write: bool) {
+    /// without running the tool, so the Studio tools name the file each instance comes from; for
+    /// Rojo, sourcemap.json beside it too. Argon writes its own when asked to. Loading the project
+    /// can take a while, so on a thread of its own.
+    fn keep_sourcemap(self: &Arc<Self>, id: &TargetId, server: u64, project: PathBuf, tool: Dialect) {
         let (engine, id) = (Arc::clone(self), id.clone());
         let (log_to, target) = (Arc::downgrade(&self.server), id.clone());
         let log = move |line: String| {
@@ -1493,9 +1497,9 @@ impl Engine {
             }
         };
         std::thread::spawn(move || {
-            let kept = Sourcemap::keep(&project, write, log);
+            let kept = Sourcemap::keep(&project, tool, log);
             if let Err(error) = &kept {
-                let what = if write { "sourcemap.json is not kept and the" } else { "The" };
+                let what = if tool == Dialect::Rojo { "sourcemap.json is not kept and the" } else { "The" };
                 engine.server.log(&id, &format!("{what} Studio tools name no files: {error}"));
             }
             {

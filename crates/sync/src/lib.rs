@@ -21,7 +21,8 @@
 //! ```
 //!
 //! It follows Rojo 7's rules, including `emitLegacyScripts` defaulting to true (`.client.luau` is a
-//! LocalScript unless a project sets it to false). See `docs/sync.md` for the design.
+//! LocalScript unless a project sets it to false), or Argon's with [`Tree::open_as`]. See
+//! `docs/sync.md` for the design.
 
 mod diff;
 mod dom;
@@ -51,6 +52,7 @@ pub use dom::{ID_ATTRIBUTE, PIVOT_ATTRIBUTE, read_binary, source_hash};
 pub use import::{ImportRoot, Imported, import};
 pub use journal::{JOURNAL_BYTES, JOURNAL_ENTRIES, journal_holds_deletion, keep_in_journal, stamp};
 pub use project::{PlaceRules, ProjectInfo, is_project_file, project_info};
+pub use snapshot::Dialect;
 pub use vfs::inside;
 pub use watch::Watcher;
 pub use writeback::{Change, FileAction, FileChange, RefTarget, Skipped, WriteBack};
@@ -257,6 +259,7 @@ impl Format {
 /// A loaded Rojo project and the instance tree it describes.
 pub struct Tree {
     project_file: PathBuf,
+    dialect: Dialect,
     vfs: Vfs,
     root: Node,
     revision: u64,
@@ -282,9 +285,15 @@ impl Tree {
     /// Loads a Rojo project. Fails only when the project file itself cannot be read or parsed; any
     /// other bad file is left out and listed in [`Tree::errors`].
     pub fn open(project_file: &Path) -> Result<Tree, String> {
+        Tree::open_as(project_file, Dialect::Rojo)
+    }
+
+    /// Loads a project as `dialect` reads it: Argon's for a place Argon syncs, else Rojo's.
+    pub fn open_as(project_file: &Path, dialect: Dialect) -> Result<Tree, String> {
         let project_file = normalize(project_file);
         let mut tree = Tree {
             project_file,
+            dialect,
             vfs: Vfs::default(),
             root: Node::default(),
             revision: 0,
@@ -313,7 +322,7 @@ impl Tree {
 
     fn snapshot(&mut self) -> Option<Node> {
         self.vfs.begin();
-        let mut builder = Builder::new(&mut self.vfs);
+        let mut builder = Builder::new(&mut self.vfs, self.dialect);
         let root = builder.build(&self.project_file);
         let (errors, roots) = (std::mem::take(&mut builder.errors), std::mem::take(&mut builder.roots));
         let (legacy, places) = (builder.legacy, std::mem::take(&mut builder.places));

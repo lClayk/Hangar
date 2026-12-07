@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use hangar_sync::{Tree, Watcher};
+use hangar_sync::{Dialect, Tree, Watcher};
 use serde_json::Value;
 
 /// Keeps the tree current until dropped.
@@ -22,15 +22,16 @@ struct Kept {
 }
 
 impl Sourcemap {
-    /// Load the project file `project` and keep it current after each change to its files, writing
-    /// sourcemap.json beside it each time with `write` (another tool may write its own). Blocks while
-    /// the project loads. `log` gets the watcher's rescan lines, for the place's log.
+    /// Load the project file `project` as the tool syncing it reads it, and keep it current after each
+    /// change to its files. For Rojo it writes sourcemap.json beside it each time; Argon writes its own
+    /// when asked to. Blocks while the project loads. `log` gets the watcher's rescan lines, for the
+    /// place's log.
     pub fn keep(
         project: &Path,
-        write: bool,
+        tool: Dialect,
         log: impl Fn(String) + Send + Sync + 'static,
     ) -> Result<Sourcemap, String> {
-        let tree = Tree::open(project)?;
+        let tree = Tree::open_as(project, tool)?;
         // What the project file itself got wrong, such as a sync rule Hangar skips, for the log.
         for error in tree.errors().into_iter().filter(|error| error.path == project) {
             log(format!("{}: {}", project.display(), error.message));
@@ -39,7 +40,7 @@ impl Sourcemap {
         let kept = Arc::new(Kept {
             tree: Mutex::new(tree),
             watcher: OnceLock::new(),
-            file: write.then(|| project.with_file_name("sourcemap.json")),
+            file: (tool == Dialect::Rojo).then(|| project.with_file_name("sourcemap.json")),
         });
         let weak = Arc::downgrade(&kept);
         let watcher = Watcher::new(roots, move |paths| {
@@ -130,7 +131,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("src")).unwrap();
         std::fs::write(&project, r#"{"name": "MyGame", "tree": {"$path": "src"}}"#).unwrap();
         let map = || std::fs::read_to_string(dir.path().join("sourcemap.json")).unwrap();
-        let kept = Sourcemap::keep(&project, true, |_| {}).unwrap();
+        let kept = Sourcemap::keep(&project, Dialect::Rojo, |_| {}).unwrap();
         assert!(map().contains("MyGame") && !map().contains("Door"));
         std::fs::write(dir.path().join("src/Door.luau"), "return 1").unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);

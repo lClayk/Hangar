@@ -673,10 +673,22 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   `MsgpackModule` a ModuleScript returning the file's MessagePack value, `RichStringValue` a
   StringValue whose Value is the Markdown file as rich text, and `InstanceData` a meta file like
   `.meta.json`: its `pattern` with the instance's name for `*` beside a file, its `childPattern` in a
-  folder, with `tags` and `keepUnknowns` read too. A project's InstanceData rules come before
-  Rojo's meta files, and one meta file applies. A type Hangar does not know is skipped and logged.
-  A `childPattern` makes the file in a folder whose name it matches that folder's init, as
-  `init.server.luau` is; a model type has no init file, so a rule with both is skipped the same way.
+  folder, with `tags`, `keepUnknowns` and `originalName` (the instance's name, where a file name
+  can't hold it) read too. A project's InstanceData rules come before Rojo's meta files, and one
+  meta file applies. A type Hangar does not know is skipped and logged. A `childPattern` makes the
+  file in a folder whose name it matches that folder's init, as `init.server.luau` is; under Rojo's
+  rules a model type has no init file, so a rule with both is skipped the same way. Project nodes
+  take Argon's `$tags` and `$keepUnknowns` (`$ignoreUnknownInstances`) in every mode.
+- An Argon place's tree is read with Argon's rules (`Tree::open_as` with `Dialect::Argon`); Hangar
+  and Rojo places keep Rojo's. A project without `syncRules` gets Argon's built-ins, in Argon's
+  order (`ARGON_RULES` in `snapshot.rs`, from `default_sync_rules` in Argon's `constants.rs`):
+  `*.data.json` and `*.meta.json` meta files (`.data.json` and `init.meta.json` in a folder), Luau
+  and Lua scripts with `init.*` and legacy `.src.*` inits, `.txt`, `.md` (rich text), `.csv`,
+  `.json`, `.toml`, `.yaml`/`.yml`, `.msgpack`, `.model.json`, `.rbxm` and `.rbxmx`, each with an
+  `init.<ext>` that makes its folder that instance (a model's holding the folder's other files).
+  Argon has no `.jsonc`, `.plugin`, `.local` or `.legacy` forms, so `Door.local.luau` is a
+  ModuleScript named `Door.local`. A project with `syncRules` uses those alone, and a nested project
+  starts afresh from its own rules (or the built-ins), `ignoreGlobs` and `legacyScripts`.
   A Rojo or Argon server that had come up and stops by itself starts again, at most 3
   times a minute.
 - The poll's `status.rojo` (`{"state", "port", "error"}`) says where Rojo stands: the place reads
