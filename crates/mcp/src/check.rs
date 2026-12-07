@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use hangar_core::Diagnostic;
+use hangar_core::{Diagnostic, SyncMode};
 
 /// Where luau-lsp publishes Roblox's API as a definitions file.
 const DEFINITIONS_URL: &str =
@@ -60,8 +60,8 @@ pub fn runs_in(folder: &Path) -> bool {
 
 /// Check `files` (relative to `folder`; none checks all of it but Wally packages) in the project
 /// folder `folder`. `syncing`: Hangar Sync keeps its sourcemap.json current; otherwise one is built
-/// into the data folder now. Blocks while luau-lsp runs.
-pub fn check(folder: &Path, syncing: bool, data: &Path, files: &[PathBuf]) -> Result<Checked, String> {
+/// into the data folder now, read with the rules of `mode`'s tool. Blocks while luau-lsp runs.
+pub fn check(folder: &Path, syncing: bool, mode: &SyncMode, data: &Path, files: &[PathBuf]) -> Result<Checked, String> {
     let exe = luau_lsp().ok_or(
         "luau-lsp is not installed. Install it with Rokit (rokit add JohnnyMorganz/luau-lsp in the game's folder), \
          then check again.",
@@ -70,7 +70,7 @@ pub fn check(folder: &Path, syncing: bool, data: &Path, files: &[PathBuf]) -> Re
         true => folder.join("sourcemap.json"),
         false => {
             let project = folder.join(hangar_server::project_file(folder)?);
-            let map = hangar_sync::Tree::open(&project)?.sourcemap(true);
+            let map = hangar_sync::Tree::open_as(&project, hangar_server::dialect(mode))?.sourcemap(true);
             let key = folder.to_string_lossy().to_lowercase();
             let name = format!("{}-sourcemap.json", hangar_server::short_hash(&key));
             let path = data.join("luau-lsp").join(name);

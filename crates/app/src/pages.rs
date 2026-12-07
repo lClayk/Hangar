@@ -1348,14 +1348,15 @@ impl Hangar {
 /// and how the last one went.
 pub fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let b = &view.bridge;
+    let waits = if b.update_waits { " It updates once every Studio is closed." } else { "" };
     let state = match b.version.filter(|_| b.installed) {
         _ if !b.installed => "Not installed. Studio cannot reach Hangar without it.".to_string(),
         None => format!("Installed, version unknown. This Hangar carries version {}.", b.bundled),
         Some(version) if version == b.bundled => format!("Version {version}, up to date."),
         Some(_) if b.older_build => {
-            format!("An older build of version {}. This Hangar carries a newer one.", b.bundled)
+            format!("An older build of version {}. This Hangar carries a newer one.{waits}", b.bundled)
         }
-        Some(version) => format!("Version {version}. This Hangar carries version {}.", b.bundled),
+        Some(version) => format!("Version {version}. This Hangar carries version {}.{waits}", b.bundled),
     };
     let label = match () {
         _ if b.installing => "Installing",

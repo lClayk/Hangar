@@ -671,10 +671,11 @@ impl Hub {
     /// Reads the bridge plugin and the tools its install needs again, such as when a window opens.
     pub fn refresh_bridge(&self) {
         let fresh = bridge_status(&self.data);
+        let update_waits = self.engine.bridge_update_waits();
         let mut state = self.lock();
         let before = std::mem::take(&mut state.bridge);
         let rojo = RojoPlugin { state: fresh.rojo.state.clone(), ..before.rojo };
-        state.bridge = BridgeStatus { installing: before.installing, last: before.last, rojo, ..fresh };
+        state.bridge = BridgeStatus { installing: before.installing, last: before.last, rojo, update_waits, ..fresh };
     }
 
     /// Builds and installs the bridge plugin off this thread; Settings follows it in snapshots.
@@ -703,16 +704,23 @@ impl Hub {
             Some(plugins) => install::install_bridge(&plugins, &self.data),
             None => Err("Studio has no plugins folder here".into()),
         };
-        let fresh = bridge_status(&self.data);
-        let mut state = self.lock();
         if result.is_ok() {
-            track(Usage::BridgeInstalled { update: state.bridge.installed });
+            track(Usage::BridgeInstalled { update: self.lock().bridge.installed });
         }
+        self.bridge_installed(result.clone());
+        result
+    }
+
+    /// Settings shows how an install of the bridge plugin went: the window's or setup's, or an
+    /// update that waited for every Studio to close.
+    fn bridge_installed(&self, result: Result<String, String>) {
+        let fresh = bridge_status(&self.data);
+        let update_waits = self.engine.bridge_update_waits();
+        let mut state = self.lock();
         let rojo = std::mem::take(&mut state.bridge.rojo);
-        state.bridge = BridgeStatus { last: Some(result.clone()), rojo, ..fresh };
+        state.bridge = BridgeStatus { last: Some(result), rojo, update_waits, ..fresh };
         drop(state);
         (self.changed)();
-        result
     }
 
     /// Downloads Rojo's plugin for the installed Rojo and installs it with HangarRojo, off this
@@ -1791,6 +1799,15 @@ impl Hub {
                 }
             }
             EngineEvent::Notice(message) => self.notice(message),
+            // Said once, in the notice and on Settings' bridge row.
+            EngineEvent::BridgeUpdated(result) => {
+                let result = result
+                    .map(|_| "Every Studio closed, so Hangar updated the bridge plugin to this build.".to_string())
+                    .map_err(|error| format!("Could not update the bridge plugin once every Studio closed: {error}"));
+                let (Ok(said) | Err(said)) = &result;
+                self.set_notice(said.clone());
+                self.bridge_installed(result);
+            }
             EngineEvent::OpenScript(file) => {
                 let editor = self.lock().settings.editor;
                 crate::editor::open(editor, &file, 1);
@@ -2405,8 +2422,8 @@ impl Hub {
                 let key = pick_key_for(&state.account.keys, universe, call.action(), call.scopes(), now)?;
                 let key = (key.id.clone(), key.user, key.group);
                 // The place in this environment's experience, checked again: it may have changed.
-                let place =
-                    named_place(call).map(|place| w.place_in(place, env).map(|(p, id)| (id, source(w, p, cwd))));
+                let place = named_place(call)
+                    .map(|place| w.place_in(place, env).map(|(p, id)| (id, source(w, p, cwd), p.mode.clone())));
                 Some((key, universe, place))
             })
         };
@@ -3300,7 +3317,7 @@ impl Handler for Hub {
                 Ok(SyncReply::Status { targets: lane.into_iter().chain(places).collect(), studios })
             }
             SyncCall::Build { path, place } => {
-                let (folder, cwd) = {
+                let (folder, mode, cwd) = {
                     let mut state = self.lock();
                     let workspace = self.in_game(&mut state, session)?;
                     let (s, w) = (Self::session(&state, session)?, game(&state, workspace)?);
@@ -3317,12 +3334,12 @@ impl Handler for Hub {
                             "{name}'s project folder is outside the game folder, so it cannot be built."
                         ))
                     })?;
-                    (folder, s.folder().to_path_buf())
+                    (folder, found.mode.clone(), s.folder().to_path_buf())
                 };
                 let out = inside(&cwd, &path)
                     .filter(|out| out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rbxl")))
                     .ok_or_else(|| ControlError::bad("path must be an .rbxl file inside your working directory."))?;
-                let place = hangar_places::place_file(&folder).map_err(ControlError::bad)?;
+                let place = hangar_places::place_file(&folder, &mode).map_err(ControlError::bad)?;
                 let write = |out: &Path| {
                     std::fs::create_dir_all(out.parent().unwrap_or(out)).and_then(|()| std::fs::write(out, place))
                 };
@@ -4118,6 +4135,7 @@ fn bridge_status(data: &Path) -> BridgeStatus {
         installing: false,
         last: None,
         rojo: RojoPlugin { state: rojo_plugin(&plugins, data), ..RojoPlugin::default() },
+        update_waits: false,
     }
 }
 
@@ -4876,14 +4894,14 @@ impl std::fmt::Display for Fail {
 
 /// Makes the Open Cloud call with the key stored under `key`, whose Roblox user is `user` and,
 /// for a group's key, whose group is `group`. `place` is the place the call names, as (place id,
-/// project folder). Blocks.
+/// project folder, sync mode). Blocks.
 fn execute(
     cloud: &hangar_cloud::Client,
     key: &str,
     user: Option<u64>,
     group: Option<u64>,
     universe: u64,
-    place: Option<(u64, PathBuf)>,
+    place: Option<(u64, PathBuf, SyncMode)>,
     call: &CloudCall,
 ) -> Result<Value, Fail> {
     let secret =
@@ -4963,13 +4981,13 @@ fn execute(
             Ok(entry(written))
         }
         CloudCall::RestartServers { bleed_off_minutes, .. } => {
-            let places: Vec<u64> = place.iter().map(|(id, _)| *id).collect();
+            let places: Vec<u64> = place.iter().map(|(id, ..)| *id).collect();
             cloud.restart_servers(&secret, universe, &places, *bleed_off_minutes)?;
             Ok(json!({"restarted": "servers running an older version", "places": places}))
         }
         CloudCall::Publish { place: name, version_type, .. } => {
-            let (place_id, folder) = place_named(name)?;
-            let file = hangar_places::place_file(&folder)?;
+            let (place_id, folder, mode) = place_named(name)?;
+            let file = hangar_places::place_file(&folder, &mode)?;
             let version = match version_type {
                 VersionType::Saved => hangar_cloud::VersionType::Saved,
                 VersionType::Published => hangar_cloud::VersionType::Published,
@@ -4980,7 +4998,7 @@ fn execute(
             Ok(json!({"version": number}))
         }
         CloudCall::ExecuteLuau { place: name, code, version, timeout_secs } => {
-            let (place_id, _) = place_named(name)?;
+            let (place_id, ..) = place_named(name)?;
             let timeout = timeout_secs.map(Duration::from_secs);
             let run = match cloud.run_luau(&secret, universe, place_id, *version, code, timeout) {
                 Err(hangar_cloud::Error::RateLimited) => return Err(Fail::Other(LUAU_LIMIT.into())),
@@ -5045,7 +5063,7 @@ fn execute(
         CloudCall::ReadSettings { .. } => {
             let experience = cloud.get_universe(&secret, universe).map_err(fail)?;
             let place_id = match &place {
-                Some((id, _)) => *id,
+                Some((id, ..)) => *id,
                 None => root_place(&experience)?,
             };
             let place = cloud.get_place(&secret, universe, place_id).map_err(fail)?;
@@ -5060,7 +5078,7 @@ fn execute(
             }
             if !place_changes.is_empty() {
                 let place_id = match &place {
-                    Some((id, _)) => *id,
+                    Some((id, ..)) => *id,
                     None => root_place(&cloud.get_universe(&secret, universe).map_err(fail)?)?,
                 };
                 let updated = match cloud.update_place(&secret, universe, place_id, &place_changes) {

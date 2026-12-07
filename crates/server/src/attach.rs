@@ -176,7 +176,7 @@ impl Handler for Attach {
                 if !out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rbxl")) {
                     return Err(ControlError::bad(format!("path must be {rbxl}.")));
                 }
-                let place = crate::place_file(&self.status()?.folder).map_err(ControlError::bad)?;
+                let place = crate::place_file(&self.status()?.folder, &SyncMode::Hangar).map_err(ControlError::bad)?;
                 std::fs::write(&out, place)
                     .map_err(|e| ControlError::bad(format!("Could not write {}: {e}", out.display())))?;
                 Ok(SyncReply::Built { built: out })

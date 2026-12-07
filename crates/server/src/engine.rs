@@ -18,9 +18,10 @@ use std::time::{Duration, Instant, SystemTime};
 use hangar_control::{FilesSynced, LuauContext, ReadOutput, Render, Rendered, RunLuau};
 pub use hangar_core::discover::project_file;
 pub use hangar_core::{Divergence, DivergenceKind, Keep, StudioWrite};
-use hangar_core::{OpenStudio, Selected, StudioSync, SyncState, SyncStatus};
+use hangar_core::{OpenStudio, Selected, StudioSync, SyncMode, SyncState, SyncStatus};
 use hangar_sync::{
-    Added, Change, FileAction, FileError, Format, ImportRoot, Patch, SetRef, StudioState, Tree, Watcher, WriteBack,
+    Added, Change, Dialect, FileAction, FileError, Format, ImportRoot, Patch, SetRef, StudioState, Tree, Watcher,
+    WriteBack,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -283,6 +284,9 @@ pub enum Event {
     },
     /// A short message for the user, such as a crashed server or an idle Studio closed.
     Notice(String),
+    /// An update of the bridge plugin that waited for every Studio to close went in (what the
+    /// install said) or failed (why).
+    BridgeUpdated(Result<String, String>),
     /// A synced script's Luau file for the app to open in the user's editor: a host's
     /// `open_script` sends it (the app's).
     OpenScript(PathBuf),
@@ -977,10 +981,19 @@ pub fn file_stem(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect()
 }
 
-/// The place file (rbxl) the Rojo project in `folder` builds, in process and with no token or
-/// `HangarId`s, for publishing or for an agent.
-pub fn place_file(folder: &Path) -> Result<Vec<u8>, String> {
-    Tree::open(&folder.join(project_file(folder)?))?.build(Format::Rbxl)
+/// The place file (rbxl) the project in `folder` builds when synced in `mode`, in process and with
+/// no token or `HangarId`s, for publishing or for an agent.
+pub fn place_file(folder: &Path, mode: &SyncMode) -> Result<Vec<u8>, String> {
+    Tree::open_as(&folder.join(project_file(folder)?), dialect(mode))?.build(Format::Rbxl)
+}
+
+/// Whose rules read a project synced in `mode`: Argon's when Argon syncs it, else Rojo's, as
+/// Hangar's own sync reads one. Every tree Hangar builds or maps for a place uses its place's.
+pub fn dialect(mode: &SyncMode) -> Dialect {
+    match mode {
+        SyncMode::Argon => Dialect::Argon,
+        _ => Dialect::Rojo,
+    }
 }
 
 pub struct Server {
@@ -1321,12 +1334,14 @@ impl Server {
     /// The target's place file for a Studio the host opens, built in process with `attributes` on
     /// ServerStorage (the one-time token its bridge activates with), over `base` when given (a
     /// lane's published place; see `Tree::place_file_over`). The first poll of the Studio that
-    /// opens it starts at the tree's revision instead of matching the tree.
+    /// opens it starts at the tree's revision instead of matching the tree. Without Hangar sync the
+    /// project is read with `dialect`'s rules: those of the tool that syncs the target.
     pub fn build_for_studio(
         &self,
         id: &TargetId,
         attributes: &[(&str, &str)],
         base: Option<&[u8]>,
+        dialect: Dialect,
     ) -> Result<Vec<u8>, String> {
         let (sync, project) = {
             let mut state = self.lock();
@@ -1339,7 +1354,7 @@ impl Server {
                 let tree = sync.tree();
                 (tree.place_file_over(base, attributes)?, Some(tree.revision()))
             }
-            (None, Some(project)) => (Tree::open(&project)?.place_file_over(base, attributes)?, None),
+            (None, Some(project)) => (Tree::open_as(&project, dialect)?.place_file_over(base, attributes)?, None),
             (None, None) => return Err(format!("{id} has no Rojo project to build")),
         };
         self.lock().target(id)?.fresh = revision;

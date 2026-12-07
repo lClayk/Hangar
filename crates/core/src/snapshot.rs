@@ -78,6 +78,9 @@ pub struct BridgeStatus {
     pub last: Option<Result<String, String>>,
     #[serde(default)]
     pub rojo: RojoPlugin,
+    /// An update of the older bridge Hangar installed waits for every Studio to close.
+    #[serde(default)]
+    pub update_waits: bool,
 }
 
 /// The Rojo plugin Hangar connects by itself, as Settings shows it.

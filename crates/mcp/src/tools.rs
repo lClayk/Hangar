@@ -1375,13 +1375,15 @@ fn with_default_action(args: &Args) -> Args {
 /// lane, in the app), else its first; without a host that syncs, the working directory's project.
 fn check(session: &Session, files: Vec<PathBuf>) -> Result<String, String> {
     let cwd = &session.folder();
-    let (folder, syncing) = match session.host() {
-        HostKind::Studio => (cwd.to_path_buf(), false),
+    let (folder, syncing, mode) = match session.host() {
+        HostKind::Studio => (cwd.to_path_buf(), false, SyncMode::None),
         host => {
             let SyncReply::Status { targets, .. } = session.call(&SyncCall::Status)? else {
                 return Err("The host answered sync status with something else".into());
             };
-            let synced = |t: &TargetSync| (t.folder.clone(), t.mode == SyncMode::Hangar && t.state != SyncState::Off);
+            let synced = |t: &TargetSync| {
+                (t.folder.clone(), t.mode == SyncMode::Hangar && t.state != SyncState::Off, t.mode.clone())
+            };
             if host != HostKind::App {
                 let target = targets.iter().find(|t| t.folder.starts_with(cwd)).or(targets.first());
                 synced(target.ok_or("No project syncs for this session yet.")?)
@@ -1396,12 +1398,12 @@ fn check(session: &Session, files: Vec<PathBuf>) -> Result<String, String> {
                     _ => None,
                 });
                 let place = place.ok_or("Open a lane first (lane open), or run check from inside a place's folder.")?;
-                (place.folder.clone(), false)
+                (place.folder.clone(), false, place.mode.clone())
             }
         }
     };
     let data = hangar_core::data_dir().ok_or("No data folder found; set HANGAR_DATA_DIR")?;
-    let checked = check::check(&folder, syncing, &data, &files)?;
+    let checked = check::check(&folder, syncing, &mode, &data, &files)?;
     let mut out = match checked.total {
         0 => "No problems found.".to_string(),
         total if total > checked.diagnostics.len() => {
