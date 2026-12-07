@@ -549,7 +549,7 @@ impl Encoder {
 mod tests {
     use super::*;
     use windows::Win32::Media::MediaFoundation::{
-        IMF2DBuffer, IMFSample, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+        IMFSample, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
         MFCreateSourceReaderFromURL,
     };
 
@@ -626,15 +626,19 @@ mod tests {
                     break;
                 }
             }
-            let buffer: IMF2DBuffer = sample.expect("a first frame").GetBufferByIndex(0).unwrap().cast().unwrap();
-            let (mut scanline, mut pitch): (*mut u8, i32) = (std::ptr::null_mut(), 0);
-            buffer.Lock2D(&mut scanline, &mut pitch).unwrap();
+            let buffer = sample.expect("a first frame").ConvertToContiguousBuffer().unwrap();
+            // Rows bottom to top when the decoder names no stride, as RGB goes in Media Foundation.
+            let kind = reader.GetCurrentMediaType(stream).unwrap();
+            let stride = kind.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(-(width as i32 * 4), |stride| stride as i32);
+            let mut data: *mut u8 = std::ptr::null_mut();
+            buffer.Lock(&mut data, None, None).unwrap();
+            let top = if stride < 0 { data.offset((height as isize - 1) * -stride as isize) } else { data };
             let pixel = |y: u32| {
-                let at = scanline.offset(y as isize * pitch as isize + (width / 2 * 4) as isize);
+                let at = top.offset(y as isize * stride as isize + (width / 2 * 4) as isize);
                 [*at, *at.add(1), *at.add(2)]
             };
             let found = (pixel(height / 4), pixel(height * 3 / 4));
-            buffer.Unlock2D().unwrap();
+            buffer.Unlock().unwrap();
             found
         }
     }
