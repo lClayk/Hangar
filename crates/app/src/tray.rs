@@ -54,6 +54,9 @@ impl Dot {
     }
 }
 
+/// What the tray shows: the approvals waiting, the hidden lane Studios' labels, and the places.
+type Status = (usize, Vec<String>, Vec<TrayPlace>);
+
 pub struct Tray {
     icon: TrayIcon,
     menu: Menu,
@@ -67,6 +70,9 @@ pub struct Tray {
     sync: Submenu,
     sync_shown: RefCell<Vec<(TrayPlace, CheckMenuItem)>>,
     dot: Cell<Option<Dot>>,
+    /// What `set_status` last showed, so a change that leaves it the same touches neither the menu
+    /// nor the shell.
+    status: RefCell<Option<Status>>,
     #[cfg(windows)]
     guid: u128,
 }
@@ -104,6 +110,7 @@ impl Tray {
             sync,
             sync_shown,
             dot: Cell::new(None),
+            status: RefCell::new(None),
             #[cfg(windows)]
             guid,
         })
@@ -113,6 +120,11 @@ impl Tray {
     /// (`hidden`, their labels), as a submenu that shows them; each place's sync, as a submenu that
     /// starts and stops it; the dot; and the counts in the tooltip.
     pub fn set_status(&self, waiting: usize, hidden: &[String], places: &[TrayPlace]) {
+        let status = (waiting, hidden.to_vec(), places.to_vec());
+        if self.status.borrow().as_ref() == Some(&status) {
+            return;
+        }
+        *self.status.borrow_mut() = Some(status);
         let problems = places.iter().filter(|p| p.problem).count();
         let parts = [(waiting, "waiting"), (hidden.len(), "hidden"), (problems, "sync needs you")];
         let parts: Vec<String> =

@@ -10,18 +10,29 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Account, Agent, AgentId, Event, OutputLine, Studio, SyncStatus, WorkspaceId};
 
-/// The events the window already has, by agent, as the snapshots sent so far left them. Each
-/// snapshot sends an agent's events only from the first one that differs, so weeks of history
-/// cross the pipe once. The host keeps one per window; a new window, or one that lost track
-/// (`Snapshot::merge`), starts from an empty one.
+/// What the window already has of each agent, as the snapshots sent so far left it. Each snapshot
+/// sends an agent's events only from the first one that differs, and only the Output lines printed
+/// since the last one, so weeks of history and a busy Studio's Output cross the pipe once. The
+/// host keeps one per window; a new window, or one that lost track (`Snapshot::merge`), starts
+/// from an empty one.
 #[derive(Default)]
-pub struct Sent(HashMap<AgentId, Vec<Event>>);
+pub struct Sent(HashMap<AgentId, Had>);
+
+/// What the window has of one agent.
+#[derive(Default)]
+struct Had {
+    events: Vec<Event>,
+    /// `Agent::printed` as the window last heard it; None before its Output was sent.
+    printed: Option<u64>,
+}
 
 pub struct Snapshot {
     /// The account, with each agent's events from the index `from` holds for it (all of them when
-    /// it holds none) until `merge` puts back the ones before.
+    /// it holds none), and only its Output lines printed since the last snapshot when `kept` holds
+    /// how many of the window's newest it keeps, until `merge` puts back the ones left out.
     pub account: Account,
     from: HashMap<AgentId, usize>,
+    kept: HashMap<AgentId, usize>,
     pub studios: Vec<LaneStudio>,
     /// The last thing that went wrong in the host, such as a server that would not start.
     pub notice: Option<String>,
@@ -150,6 +161,9 @@ struct AgentOut<'a> {
     #[serde(skip_serializing_if = "is_zero")]
     events_from: usize,
     events: &'a [Event],
+    /// How many of the window's newest Output lines stay before `output`; none replaces them all.
+    #[serde(skip_serializing_if = "is_zero")]
+    output_kept: usize,
     output: &'a [OutputLine],
     connected: bool,
 }
@@ -184,14 +198,16 @@ struct AgentIn {
     #[serde(default)]
     events_from: usize,
     events: Vec<Event>,
+    #[serde(default)]
+    output_kept: usize,
     output: Vec<OutputLine>,
     #[serde(default)]
     connected: bool,
 }
 
 impl Snapshot {
-    /// The snapshot as JSON, for the pipe, with each agent's events from the first one `sent` does
-    /// not have as it is now; `sent` then has them all.
+    /// The snapshot as JSON text, for the pipe, with each agent's events from the first one `sent`
+    /// does not have as it is now, and its Output lines printed since; `sent` then has them all.
     pub fn encode(
         account: &Account,
         studios: &[LaneStudio],
@@ -200,7 +216,7 @@ impl Snapshot {
         open: &[OpenStudio],
         places: &[PlaceStudio],
         sent: &mut Sent,
-    ) -> serde_json::Value {
+    ) -> String {
         let mut live = Vec::new();
         let mut agents_in = HashSet::new();
         for w in &account.workspaces {
@@ -209,34 +225,45 @@ impl Snapshot {
             for agent in w.agents.iter().filter(|agent| agent.started) {
                 agents_in.insert(agent.id);
                 let had = sent.0.entry(agent.id).or_default();
-                let from = had.iter().zip(&agent.events).take_while(|(a, b)| a == b).count();
-                had.truncate(from);
-                had.extend_from_slice(&agent.events[from..]);
+                let from = had.events.iter().zip(&agent.events).take_while(|(a, b)| a == b).count();
+                had.events.truncate(from);
+                had.events.extend_from_slice(&agent.events[from..]);
+                // The lines printed since, when the window still has the ones before them.
+                let printed = had.printed.and_then(|printed| agent.printed.checked_sub(printed));
+                let new = printed.and_then(|new| usize::try_from(new).ok()).filter(|new| *new <= agent.output.len());
+                let output_kept = new.map_or(0, |new| agent.output.len() - new);
+                had.printed = Some(agent.printed);
                 agents.push(AgentOut {
                     agent,
                     events_from: from,
                     events: &agent.events[from..],
-                    output: &agent.output,
+                    output_kept,
+                    output: &agent.output[output_kept..],
                     connected: agent.connected,
                 });
             }
             live.push(LiveOut { agents, sync: w.places.iter().map(|p| &p.sync).collect() });
         }
         sent.0.retain(|id, _| agents_in.contains(id));
-        serde_json::to_value(Out { account, live, studios, notice, bridge, open, places }).expect("snapshots serialize")
+        let out = Out { account, live, studios, notice, bridge, open, places };
+        serde_json::to_string(&out).expect("snapshots serialize")
     }
 
-    /// A snapshot from the pipe. Agents whose events start later than their first wait for `merge`.
+    /// A snapshot from the pipe. Agents whose events start later than their first, or whose Output
+    /// keeps lines the window has, wait for `merge`.
     pub fn decode(value: serde_json::Value) -> serde_json::Result<Snapshot> {
         let In { mut account, live, studios, notice, bridge, open, places } = serde_json::from_value(value)?;
-        let mut from = HashMap::new();
+        let (mut from, mut kept) = (HashMap::new(), HashMap::new());
         for (workspace, live) in account.workspaces.iter_mut().zip(live) {
             workspace.agents = live
                 .agents
                 .into_iter()
-                .map(|AgentIn { mut agent, events_from, events, output, connected }| {
+                .map(|AgentIn { mut agent, events_from, events, output_kept, output, connected }| {
                     if events_from > 0 {
                         from.insert(agent.id, events_from);
+                    }
+                    if output_kept > 0 {
+                        kept.insert(agent.id, output_kept);
                     }
                     (agent.events, agent.output, agent.connected) = (events, output, connected);
                     agent
@@ -246,30 +273,40 @@ impl Snapshot {
                 place.sync = sync;
             }
         }
-        Ok(Snapshot { account, from, studios, notice, bridge, open, places })
+        Ok(Snapshot { account, from, kept, studios, notice, bridge, open, places })
     }
 
-    /// Moves the events each agent's entry left out from `had`, the window's copy as the last
-    /// snapshot left it. False, with `had` untouched, when it lacks some (a snapshot was lost):
-    /// the host must send them all again.
+    /// Moves the events and Output lines each agent's entry left out from `had`, the window's copy
+    /// as the last snapshot left it. False, with `had` untouched, when it lacks some (a snapshot
+    /// was lost): the host must send them all again.
     pub fn merge(&mut self, had: &mut Account) -> bool {
-        if self.from.is_empty() {
+        if self.from.is_empty() && self.kept.is_empty() {
             return true;
         }
         let mut old: HashMap<AgentId, &mut Agent> =
             had.workspaces.iter_mut().flat_map(|w| &mut w.agents).map(|a| (a.id, a)).collect();
         let has = |id: &AgentId, from: &usize| old.get(id).is_some_and(|old| old.events.len() >= *from);
-        if !self.from.iter().all(|(id, from)| has(id, from)) {
+        let keeps = |id: &AgentId, kept: &usize| old.get(id).is_some_and(|old| old.output.len() >= *kept);
+        if !self.from.iter().all(|(id, from)| has(id, from)) || !self.kept.iter().all(|(id, kept)| keeps(id, kept)) {
             return false;
         }
         for agent in self.account.workspaces.iter_mut().flat_map(|w| &mut w.agents) {
-            let (Some(&from), Some(old)) = (self.from.get(&agent.id), old.get_mut(&agent.id)) else { continue };
-            let mut events = std::mem::take(&mut old.events);
-            events.truncate(from);
-            events.append(&mut agent.events);
-            agent.events = events;
+            let Some(old) = old.get_mut(&agent.id) else { continue };
+            if let Some(&from) = self.from.get(&agent.id) {
+                let mut events = std::mem::take(&mut old.events);
+                events.truncate(from);
+                events.append(&mut agent.events);
+                agent.events = events;
+            }
+            if let Some(&kept) = self.kept.get(&agent.id) {
+                let mut output = std::mem::take(&mut old.output);
+                output.drain(..output.len() - kept);
+                output.append(&mut agent.output);
+                agent.output = output;
+            }
         }
         self.from.clear();
+        self.kept.clear();
         true
     }
 }
@@ -334,8 +371,9 @@ mod tests {
 
     /// Through the pipe as the window takes it: decoded, then merged into its copy.
     fn send(account: &Account, sent: &mut Sent, had: &mut Account) -> (serde_json::Value, bool) {
-        let value = Snapshot::encode(account, &[], None, &BridgeStatus::default(), &[], &[], sent);
-        let mut back = Snapshot::decode(serde_json::from_str(&value.to_string()).unwrap()).unwrap();
+        let text = Snapshot::encode(account, &[], None, &BridgeStatus::default(), &[], &[], sent);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mut back = Snapshot::decode(value.clone()).unwrap();
         let merged = back.merge(had);
         if merged {
             *had = back.account;
@@ -344,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn events_cross_once_and_changed_ones_again() {
+    fn events_and_output_cross_once_and_changed_events_again() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let mut account = crate::demo::account(now, &std::env::temp_dir().join("HangarSnapshotTest"));
         let (mut sent, mut had) = (Sent::default(), Account::default());
@@ -367,6 +405,24 @@ mod tests {
         assert_eq!(value["live"][0]["agents"][0]["events_from"], waiting);
         assert_eq!(sent_events(&value), account.workspaces[0].agents[0].events.len() - waiting);
         assert_eq!(events(&had), events(&account));
+
+        // Only the Output lines printed since cross, and the window keeps its newest beside them;
+        // more than the host keeps replace them all.
+        let line = |text: &str| OutputLine { at: now, level: crate::Level::Output, text: text.into(), refs: vec![] };
+        let output = |account: &Account| -> Vec<String> {
+            account.workspaces[0].agents[0].output.iter().map(|line| line.text.clone()).collect()
+        };
+        let sent_output = |value: &serde_json::Value| value["live"][0]["agents"][0]["output"].as_array().unwrap().len();
+        for (printed, crossed) in [(&["one"][..], 1), (&["two", "three", "four", "five"][..], 3), (&["six"][..], 1)] {
+            for &text in printed {
+                account.workspaces[0].agents[0].print(line(text), 3);
+            }
+            let (value, merged) = send(&account, &mut sent, &mut had);
+            assert!(merged);
+            assert_eq!(sent_output(&value), crossed);
+            assert_eq!(output(&had), output(&account));
+        }
+        assert_eq!(output(&had), ["four", "five", "six"]);
 
         // A window that lost a snapshot keeps what it has and asks for everything again.
         account.workspaces[0].agents[0].events.push(Event { at: now, kind: EventKind::Reconnected });

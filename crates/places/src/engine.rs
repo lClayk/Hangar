@@ -249,6 +249,9 @@ struct State {
     bridges: HashMap<u64, Bridge>,
     /// Studio processes a thread waits on to exit.
     watched: HashSet<u32>,
+    /// The parent process of each watched one, read once (see `Engine::owners`): reading it walks
+    /// every process, and a bridge or its Output asks on every poll and batch.
+    parents: HashMap<u32, Option<u32>>,
     /// Studios opened before Hangar last restarted, until their target is added again, and lane
     /// Studios Hangar could not close as what lives only there could not be saved.
     restored: HashMap<TargetId, Restored>,
@@ -309,16 +312,6 @@ impl State {
     fn target(&mut self, id: &TargetId) -> Result<&mut Target, String> {
         self.targets.get_mut(id).ok_or_else(|| missing(id))
     }
-}
-
-/// The Studio processes whose Edit-mode bridge a DataModel in `pid` belongs to: its own (a solo
-/// playtest runs in its Studio's process), and for a multiplayer playtest's server or client, the
-/// Studio that started it. Looked up outside the engine's lock.
-fn owners(pid: Option<u32>) -> Vec<u32> {
-    let Some(pid) = pid else { return Vec::new() };
-    let mut owners = vec![pid, studio_process::root(pid)];
-    owners.extend(procs::parent_process(pid));
-    owners
 }
 
 /// How a Studio process ended, by its exit code: one with an error code (an NTSTATUS error, such as
@@ -743,7 +736,7 @@ impl Host for AppHost {
         let Some(engine) = self.0.upgrade() else { return false };
         let Some(pid) = connection_studio(connection) else { return false };
         // A multiplayer playtest's server is its own process; the Studio that started it decides.
-        let owners = owners(Some(pid));
+        let owners = engine.owners(Some(pid));
         let edit = engine.lock().edit_bridge_of(&owners).and_then(|b| Some((b.pid?, b.target.clone())));
         let (studio, target) = edit.unwrap_or_else(|| (studio_process::root(pid), None));
         let hidden = studio_process::hidden(studio) == Some(true);
@@ -2417,7 +2410,10 @@ impl Engine {
             if procs::is_studio(pid) {
                 return;
             }
-            engine.lock().watched.remove(&pid);
+            let mut state = engine.lock();
+            state.watched.remove(&pid);
+            state.parents.remove(&pid);
+            drop(state);
             if !engine.follow_launcher(pid) {
                 engine.forget_studio(pid, exit_of(code));
             }
@@ -2685,7 +2681,7 @@ impl Engine {
             studio_process::watch(pid); // again after a restart of Hangar
         }
         let foreground = pid.is_some_and(studio_process::foreground);
-        let owners = if poll.context == Context::Edit { Vec::new() } else { owners(pid) };
+        let owners = if poll.context == Context::Edit { Vec::new() } else { self.owners(pid) };
         let place_name = poll.place_name.clone().filter(|name| poll.place_id == 0 && name.len() <= MAX_PLACE_NAME);
         let now = Instant::now();
         let busy = self.server.busy(bridge);
@@ -2760,6 +2756,26 @@ impl Engine {
         route
     }
 
+    /// The Studio processes whose Edit-mode bridge a DataModel in `pid` belongs to: its own (a solo
+    /// playtest runs in its Studio's process), and for a multiplayer playtest's server or client, the
+    /// Studio that started it. Looked up outside the engine's lock.
+    fn owners(&self, pid: Option<u32>) -> Vec<u32> {
+        let Some(pid) = pid else { return Vec::new() };
+        let known = self.lock().parents.get(&pid).copied();
+        let parent = known.unwrap_or_else(|| {
+            let parent = procs::parent_process(pid);
+            let mut state = self.lock();
+            // Only while it is watched, which forgets it once it exits and its number may be reused.
+            if state.watched.contains(&pid) {
+                state.parents.insert(pid, parent);
+            }
+            parent
+        });
+        let mut owners = vec![pid, studio_process::root(pid)];
+        owners.extend(parent);
+        owners
+    }
+
     /// Close an idle Studio. One that stays open is tried again only as `Until` says.
     fn close_idle(&self, id: &TargetId, bridge: u64, minutes: u32) {
         match self.close(id, false) {
@@ -2791,7 +2807,7 @@ impl Engine {
     /// The target whose Studio printed a batch of Output; a Studio that prints is in use.
     fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Route {
         let pid = connection_studio(connection);
-        let owners = owners(pid);
+        let owners = self.owners(pid);
         let (target, studio) = {
             let state = self.lock();
             let name = batch.place_name.as_deref().filter(|name| batch.place_id == 0 && name.len() <= MAX_PLACE_NAME);

@@ -11,13 +11,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use hangar_control::{ControlServer, Handler};
 use hangar_core::{AgentId, Sent, Settings, Store, WorkspaceId};
 use hangar_places::BridgeUpdate;
 
-use crate::hub::Hub;
+use crate::hub::{Change, Hub};
 use crate::ipc::{self, Open, ToHost, ToWindow, Unclean};
 use crate::telemetry::{self, Usage};
 use crate::tray::{self, Tray};
@@ -50,7 +50,8 @@ pub enum Msg {
     Updates,
     /// Quit and start Hangar.exe again, and why: an update is in place, or Settings' Restart.
     Restart(&'static str),
-    /// The hub's state changed: send the window a snapshot, update the tray, maybe notify.
+    /// The hub's state changed: send the window a snapshot and, unless only Output changed, update
+    /// the tray and maybe notify.
     Changed,
     /// The window lost track of the events it has: send them all again.
     Resync,
@@ -60,6 +61,14 @@ pub enum Msg {
 static INBOX: OnceLock<mpsc::Sender<Msg>> = OnceLock::new();
 /// A Changed message is queued; changes come in bursts, and one snapshot covers them.
 static CHANGED: AtomicBool = AtomicBool::new(false);
+/// A change since the last Changed was more than Output, so the tray and notifications look again.
+/// Set at start, for the first look.
+static ALERTS: AtomicBool = AtomicBool::new(true);
+/// A window process is open; only it shows Output, so Output alone wakes nothing without one.
+static WINDOW: AtomicBool = AtomicBool::new(false);
+/// The least time between two Changed snapshots: a burst of changes (an agent's calls, a Studio's
+/// Output) gets one per gap, however many it holds, and the window redraws as often at most.
+const SNAPSHOT_GAP: Duration = Duration::from_millis(100);
 
 thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
@@ -134,6 +143,8 @@ struct Host {
     unclean: Option<Unclean>,
     /// Approvals already seen, so each notifies once.
     seen: HashSet<(AgentId, usize)>,
+    /// When the last Changed snapshot went out (see `SNAPSHOT_GAP`).
+    changed_at: Instant,
     /// Agents already seen done or failed, and the key warnings already given (kept in warned.json, so
     /// a restart doesn't repeat them), so each notifies once.
     finished: HashSet<AgentId>,
@@ -190,9 +201,21 @@ impl Host {
                 }
                 Msg::WindowClosed(id) => self.window_closed(id),
                 Msg::Changed => {
+                    // CHANGED stays set while it waits, so the changes meanwhile queue nothing more.
+                    let wait = SNAPSHOT_GAP.saturating_sub(self.changed_at.elapsed());
+                    if !wait.is_zero() {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(wait);
+                            post(Msg::Changed);
+                        });
+                        continue;
+                    }
                     CHANGED.store(false, Ordering::SeqCst);
+                    self.changed_at = Instant::now();
                     self.send_state();
-                    self.alerts();
+                    if ALERTS.swap(false, Ordering::SeqCst) {
+                        self.alerts();
+                    }
                 }
                 Msg::Resync => {
                     self.sent = Sent::default();
@@ -218,15 +241,15 @@ impl Host {
                 });
             }
             *self.sink.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            WINDOW.store(false, Ordering::SeqCst);
         }
     }
 
     /// Sends the open window a snapshot. Only an open window reads it, and a window that opens
     /// gets a whole one.
     fn send_state(&mut self) {
-        if self.sink.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
-            let snapshot = self.hub.snapshot(&mut self.sent);
-            self.send(&ToWindow::State { snapshot });
+        if let Some(tx) = &*self.sink.lock().unwrap_or_else(PoisonError::into_inner) {
+            let _ = tx.send(ipc::state_line(&self.hub.snapshot(&mut self.sent)));
         }
     }
 
@@ -341,8 +364,10 @@ impl Host {
         });
         // The plugin may have changed since the last window.
         self.hub.refresh_bridge();
+        // Before its first snapshot, so Output printed after that snapshot reaches it.
+        WINDOW.store(true, Ordering::SeqCst);
         self.sent = Sent::default();
-        let _ = tx.send(ipc::line(&ToWindow::State { snapshot: self.hub.snapshot(&mut self.sent) }));
+        let _ = tx.send(ipc::state_line(&self.hub.snapshot(&mut self.sent)));
         let _ = tx.send(ipc::line(&ToWindow::Updates { state: self.updater.state() }));
         if let Some(what) = self.unclean.take() {
             let _ = tx.send(ipc::line(&ToWindow::Unclean { what }));
@@ -454,6 +479,7 @@ impl Host {
     fn shutdown(mut self, quit: bool) {
         self.tray = None;
         *self.sink.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        WINDOW.store(false, Ordering::SeqCst);
         if let Some((_, mut child)) = self.window.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -517,7 +543,12 @@ pub fn run() {
     let (settings, settings_aside) = Settings::load_or_set_aside(SystemTime::now());
     let beta = settings.beta_updates;
     telemetry::init(data.clone(), &settings);
-    let hub = Hub::new(store, account, settings, data, || {
+    let hub = Hub::new(store, account, settings, data, |change| {
+        match change {
+            Change::State => ALERTS.store(true, Ordering::SeqCst),
+            Change::Output if !WINDOW.load(Ordering::SeqCst) => return,
+            Change::Output => {}
+        }
         if !CHANGED.swap(true, Ordering::SeqCst) {
             post(Msg::Changed);
         }
@@ -598,6 +629,7 @@ pub fn run() {
         bridge_down: down,
         updater: Updater::start(app_dir, || post(Msg::Updates), || post(Msg::Restart("restarting into the update"))),
         unclean,
+        changed_at: Instant::now().checked_sub(SNAPSHOT_GAP).unwrap_or_else(Instant::now),
         seen: alerts.waiting.iter().map(|w| (w.agent, w.event)).collect(),
         finished: alerts.finished.into_iter().map(|(agent, ..)| agent).collect(),
         expiring: warned_file()

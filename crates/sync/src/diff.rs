@@ -68,7 +68,7 @@ fn shared_keys(old: &Node, new: &Node, errors: &mut Vec<String>) -> Vec<String> 
     let differs = |(key, value): &(&String, &Variant)| {
         !NEVER_REPLACE.contains(&key.as_str())
             && !matches!(value, Variant::Ref(_))
-            && old.props.get(*key) != Some(*value)
+            && old.props.get(key) != Some(*value)
     };
     let changed = new.props.iter().filter(differs).map(|(key, _)| key.clone());
     let (keys, unwritable): (Vec<String>, Vec<String>) = changed.partition(|key| value::scriptable(&new.class, key));
@@ -150,7 +150,7 @@ fn service_properties(old: &Node, new: &Node, errors: &mut Vec<String>) -> Optio
 /// bridge copies them onto the instance, replacing the set as Rojo does. Where the files set
 /// neither, Studio's stay.
 fn shared_attributes(old: &Node, new: &Node, errors: &mut Vec<String>) -> Option<Vec<u8>> {
-    if !new.sets_attributes() || ON_STAND_IN.iter().all(|key| old.props.get(*key) == new.props.get(*key)) {
+    if !new.sets_attributes() || ON_STAND_IN.iter().all(|key| old.props.get(key) == new.props.get(key)) {
         return None;
     }
     let mut stand_in = Node::new(&new.name, "Folder");

@@ -3,8 +3,9 @@
 //! A file that fails to parse keeps its last good content and reports the error.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::project::{Meta, Project};
 use crate::snapshot::Node;
@@ -17,7 +18,8 @@ pub(crate) enum Kind {
 
 /// A file's parsed content.
 pub(crate) enum Parsed {
-    Text(String),
+    /// A text file, shared with every tree that read the same text (see `shared_text`).
+    Text(Arc<str>),
     Node(Node),
     Meta(Meta),
     Project(Project),
@@ -36,6 +38,42 @@ pub(crate) struct Vfs {
     kinds: HashMap<PathBuf, Option<Kind>>,
     dirs: HashMap<PathBuf, Arc<Vec<(String, Kind)>>>,
     files: HashMap<PathBuf, FileEntry>,
+}
+
+/// The text files every tree's cache holds, by a hash of their text. Lanes are working copies of
+/// one game, so most of their files read the same; their trees then keep one copy between them.
+static TEXTS: Mutex<Option<HashMap<u64, Vec<Arc<str>>>>> = Mutex::new(None);
+
+/// `text`, as the copy any tree already holds, or else a new one the others will share. Equal
+/// texts share, and only those: a hash finds the candidates, which are compared whole.
+pub(crate) fn shared_text(text: &str) -> Arc<str> {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    let mut texts = TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    let same = texts.get_or_insert_default().entry(hasher.finish()).or_default();
+    if let Some(found) = same.iter().find(|held| &***held == text) {
+        return found.clone();
+    }
+    let text: Arc<str> = Arc::from(text);
+    same.push(text.clone());
+    text
+}
+
+/// Drops the shared texts no tree holds any more.
+fn forget_unshared_texts() {
+    if let Some(texts) = TEXTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        texts.retain(|_, same| {
+            same.retain(|text| Arc::strong_count(text) > 1);
+            !same.is_empty()
+        });
+    }
+}
+
+impl Drop for Vfs {
+    fn drop(&mut self) {
+        self.files.clear();
+        forget_unshared_texts();
+    }
 }
 
 /// An absolute path with `.` and `..` resolved and the platform's separators, so the same file always
@@ -180,8 +218,10 @@ impl Vfs {
         self.files.values_mut().for_each(|e| e.used = false);
     }
 
+    /// Ends a build: drops the files it did not load, and the texts no tree holds any more.
     pub fn prune(&mut self) {
         self.files.retain(|_, e| e.used);
+        forget_unshared_texts();
     }
 
     /// Files that failed to load, with the reason.

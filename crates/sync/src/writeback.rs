@@ -28,6 +28,7 @@ use crate::diff::child_ids;
 use crate::dom::is_reference_attribute;
 use crate::journal::Journal;
 use crate::project::parse_json;
+use crate::props::Props;
 use crate::snapshot::{DEFAULT_RULES, Node, from_dom};
 use crate::{ID_ATTRIBUTE, Id, Patch, Tree, dom, value};
 
@@ -1255,7 +1256,7 @@ impl<'a> Plan<'a> {
         r: Ref,
         path: PathBuf,
         class: &str,
-        mut props: BTreeMap<String, Variant>,
+        mut props: Props,
         names_class: bool,
     ) -> Result<(), String> {
         let at = dom.get_by_ref(r).map_or_else(String::new, |i| i.name.clone());
@@ -1943,12 +1944,8 @@ fn changed<'v>(node: &Node, copy: impl Iterator<Item = (&'v str, &'v Variant)>) 
 /// The properties files hold for a Studio instance: those written that differ from the class
 /// default, attributes without markers. Refs are left out. `binary` keeps the ones newer than the
 /// reflection database too.
-fn kept<'v>(
-    class: &str,
-    props: impl Iterator<Item = (&'v str, &'v Variant)>,
-    binary: bool,
-) -> BTreeMap<String, Variant> {
-    let mut out = BTreeMap::new();
+fn kept<'v>(class: &str, props: impl Iterator<Item = (&'v str, &'v Variant)>, binary: bool) -> Props {
+    let mut out = Props::default();
     for (key, value) in props {
         if matches!(value, Variant::Ref(_)) || !written(class, key, binary) {
             continue;
@@ -2295,7 +2292,7 @@ fn holds_script(dom: &WeakDom, r: Ref) -> bool {
 }
 
 /// Whether a meta file can hold all of a new instance's properties and attributes.
-fn fits_json(class: &str, props: &BTreeMap<String, Variant>) -> bool {
+fn fits_json(class: &str, props: &Props) -> bool {
     props.iter().all(|(key, value)| match value {
         Variant::Attributes(a) => clean_attributes(a).values().all(|v| attribute_json(v).is_some()),
         value => json_value(class, key, value).is_some(),

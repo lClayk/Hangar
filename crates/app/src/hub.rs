@@ -79,6 +79,8 @@ pub struct Hub {
     pub sources: crate::sources::Sources,
     /// Tells the host the state changed; it sends the window a snapshot.
     changed: Box<dyn Fn() + Send + Sync>,
+    /// Tells the host a lane Studio printed Output, which only an open window shows.
+    printed: Box<dyn Fn() + Send + Sync>,
     me: Weak<Hub>,
     /// Held while a project an agent started in is added as a game, so two agents starting there
     /// at once add it once.
@@ -89,6 +91,15 @@ pub struct Hub {
 
 /// A window command for a place, run off the window's thread (see `Hub::in_order`).
 type PlaceJob = Box<dyn FnOnce(&Hub) + Send>;
+
+/// What changed in the hub, as the host hears it (see `Hub::new`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Change {
+    /// Anything the window, the tray or notifications show.
+    State,
+    /// Only a lane Studio's Output, which only an open window shows.
+    Output,
+}
 
 impl State {
     /// Every session's lanes, with their session.
@@ -154,9 +165,15 @@ struct Session {
     default_env: Option<Env>,
     /// The background diff refresh Studio calls ask for (`refresh_diff_soon`).
     diffing: Diffing,
+    /// When the last background diff refresh started (see `DIFF_GAP`).
+    diff_started: Option<Instant>,
     /// When the diff last recorded was started, so an older one finishing later never replaces it.
     diffed: Option<Instant>,
 }
+
+/// The least time between two background diff refreshes of a session (`Hub::refresh_diff_soon`):
+/// each runs git twice, and a busy agent makes several Studio calls a second.
+const DIFF_GAP: Duration = Duration::from_secs(5);
 
 /// Whether a background diff refresh runs for a session, and whether another was asked for
 /// while it ran.
@@ -389,13 +406,16 @@ pub struct Alerts {
 
 impl Hub {
     /// The hub over `account`, saved in `store`, with its engine keeping files in `engine_dir`.
+    /// `changed` hears each change, from any thread.
     pub fn new(
         store: Store,
         account: Account,
         settings: Settings,
         engine_dir: PathBuf,
-        changed: impl Fn() + Send + Sync + 'static,
+        changed: impl Fn(Change) + Send + Sync + 'static,
     ) -> Arc<Hub> {
+        let changed = Arc::new(changed);
+        let printed = Arc::clone(&changed);
         Arc::new_cyclic(|me: &Weak<Hub>| {
             let events = me.clone();
             let bridge = bridge_status(&engine_dir);
@@ -434,7 +454,8 @@ impl Hub {
                 notifier: Notifier::default(),
                 cloud: hangar_cloud::Client::new(),
                 sources: crate::sources::Sources::default(),
-                changed: Box::new(changed),
+                changed: Box::new(move || changed(Change::State)),
+                printed: Box::new(move || printed(Change::Output)),
                 me: me.clone(),
                 adopting: Mutex::new(()),
                 queued: Mutex::default(),
@@ -533,9 +554,10 @@ impl Hub {
         urls
     }
 
-    /// The window's state: the account with runtime state, lane Studios, and the last notice. Each
-    /// agent's events go from the first one `sent`, what the window has, lacks.
-    pub fn snapshot(&self, sent: &mut hangar_core::Sent) -> Value {
+    /// The window's state, encoded for the pipe: the account with runtime state, lane Studios, and
+    /// the last notice. Each agent's events go from the first one `sent`, what the window has,
+    /// lacks, and its Output lines from the first it lacks.
+    pub fn snapshot(&self, sent: &mut hangar_core::Sent) -> String {
         let mut state = self.lock();
         let state = &mut *state;
         for workspace in &mut state.account.workspaces {
@@ -1784,18 +1806,15 @@ impl Hub {
                 let mut kept = false;
                 for (workspace, agent) in lane_agents(&state, &target) {
                     let Some((w, a)) = find(&state.account, workspace, agent) else { continue };
-                    let output = &mut state.account.workspaces[w].agents[a].output;
                     let (text, refs) = (line.text.clone(), refs.clone());
-                    output.push(OutputLine { at: line.at, level: line.level, text, refs });
-                    if output.len() > OUTPUT_KEPT {
-                        output.drain(..output.len() - OUTPUT_KEPT);
-                    }
+                    let line = OutputLine { at: line.at, level: line.level, text, refs };
+                    state.account.workspaces[w].agents[a].print(line, OUTPUT_KEPT);
                     kept = true;
                 }
                 drop(state);
                 // A Studio no agent works in prints for no one here: no snapshot for it.
                 if kept {
-                    (self.changed)();
+                    (self.printed)();
                 }
             }
             EngineEvent::Notice(message) => self.notice(message),
@@ -2354,7 +2373,8 @@ impl Hub {
     }
 
     /// `refresh_diff` on a thread of its own, so Studio calls never wait on git (two runs of it,
-    /// 100 ms or more each). One runs per session at a time; asked again meanwhile, it runs once more.
+    /// 100 ms or more each). One runs per session at a time, `DIFF_GAP` after the one before; asked
+    /// again meanwhile, it runs once more.
     fn refresh_diff_soon(&self, session: SessionId) {
         {
             let mut state = self.lock();
@@ -2367,7 +2387,21 @@ impl Hub {
         }
         let hub = self.me.clone();
         std::thread::spawn(move || {
-            while let Some(hub) = hub.upgrade() {
+            loop {
+                let wait = {
+                    let Some(hub) = hub.upgrade() else { return };
+                    let state = hub.lock();
+                    let Some(s) = state.sessions.get(&session) else { return };
+                    s.diff_started.map_or(Duration::ZERO, |at| DIFF_GAP.saturating_sub(at.elapsed()))
+                };
+                std::thread::sleep(wait);
+                let Some(hub) = hub.upgrade() else { return };
+                {
+                    // What was asked while it waited, this run covers.
+                    let mut state = hub.lock();
+                    let Some(s) = state.sessions.get_mut(&session) else { return };
+                    (s.diffing, s.diff_started) = (Diffing::Running, Some(Instant::now()));
+                }
                 hub.refresh_diff(session);
                 let mut state = hub.lock();
                 let Some(s) = state.sessions.get_mut(&session) else { return };
@@ -2716,6 +2750,7 @@ impl Handler for Hub {
                 // The lanes a session that named this game kept (see `leave_for`) win over one from before.
                 lanes: own.map(|lane| (None, lane)).into_iter().chain(kept.take().unwrap_or_default()).collect(),
                 diffing: Diffing::Idle,
+                diff_started: None,
                 diffed: None,
             };
             registered.places = self.place_infos(&state, &session_state);
@@ -3613,6 +3648,7 @@ impl Hub {
                 agents: Vec::new(),
                 lanes: BTreeMap::new(),
                 diffing: Diffing::Idle,
+                diff_started: None,
                 diffed: None,
             };
             state.sessions.insert(session, s);
@@ -5241,6 +5277,9 @@ fn content_type(extension: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::AtomicIsize;
+
     use hangar_core::{Action, Rule};
 
     use super::*;
@@ -5253,7 +5292,7 @@ mod tests {
         for workspace in &account.workspaces {
             std::fs::create_dir_all(workspace.folder.as_ref().unwrap()).unwrap();
         }
-        let hub = Hub::new(store, account, Settings::default(), dir.path().join("engine"), || {});
+        let hub = Hub::new(store, account, Settings::default(), dir.path().join("engine"), |_| {});
         (dir, hub)
     }
 
@@ -5835,7 +5874,7 @@ mod tests {
         let agents = &account.workspaces[0].agents;
         let left = agents.iter().find(|a| a.id.0 == old.0).unwrap();
         assert!(left.phase == Phase::Ended && left.settled, "the one that left settles");
-        let restarted = Hub::new(store, account, Settings::default(), dir.path().join("engine"), || {});
+        let restarted = Hub::new(store, account, Settings::default(), dir.path().join("engine"), |_| {});
         assert_eq!(restarted.places(old, ListPlaces).unwrap_err().status, ControlError::UNKNOWN_SESSION);
 
         // HangarMCP registers again with the session it had: the same entry runs again.
@@ -5888,7 +5927,51 @@ mod tests {
         assert_eq!(serde_json::from_value::<hangar_core::Key>(old).unwrap().user, None);
     }
 
-    /// How long a snapshot holds the hub lock with a long history: 200 agents of 150 events.
+    /// Live heap bytes, for the benchmarks' memory figures.
+    static LIVE: AtomicIsize = AtomicIsize::new(0);
+
+    struct Counting;
+
+    // SAFETY: forwards every call to the system allocator unchanged, only counting sizes.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: as the caller promised for `layout`.
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() {
+                LIVE.fetch_add(layout.size() as isize, std::sync::atomic::Ordering::Relaxed);
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: `ptr` came from `alloc` or `realloc` with `layout`.
+            unsafe { System.dealloc(ptr, layout) };
+            LIVE.fetch_sub(layout.size() as isize, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // SAFETY: as the caller promised for `ptr`, `layout` and `new_size`.
+            let moved = unsafe { System.realloc(ptr, layout, new_size) };
+            if !moved.is_null() {
+                let grew = new_size as isize - layout.size() as isize;
+                LIVE.fetch_add(grew, std::sync::atomic::Ordering::Relaxed);
+            }
+            moved
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    /// The line a snapshot crosses the pipe as.
+    fn state_line(hub: &Hub, sent: &mut hangar_core::Sent) -> String {
+        crate::ipc::state_line(&hub.snapshot(sent))
+    }
+
+    /// What snapshots cost the host with a long history (200 finished agents of 150 events) while 6
+    /// agents run with full Output: the first a window gets, one when nothing changed, and one per
+    /// Output line Studio prints. Run with
+    /// `cargo test -p hangar --release -- --ignored snapshot_cost --nocapture`.
     #[test]
     #[ignore = "benchmark"]
     fn snapshot_cost() {
@@ -5896,7 +5979,7 @@ mod tests {
         {
             let mut state = hub.lock();
             let w = &mut state.account.workspaces[0];
-            for n in 0..200 {
+            for n in 0..206 {
                 let mut agent = Agent::start(
                     AgentId(10_000 + n),
                     "Codex".into(),
@@ -5905,6 +5988,7 @@ mod tests {
                     Vec::new(),
                     SystemTime::now(),
                 );
+                agent.started = true;
                 for _ in 0..75 {
                     agent.events.push(Event {
                         at: SystemTime::now(),
@@ -5914,21 +5998,54 @@ mod tests {
                         "local part = workspace:FindFirstChild('Door')\nreturn part and part.Position\n".repeat(4);
                     agent.events.push(Event { at: SystemTime::now(), kind: EventKind::RanLuau { code, error: None } });
                 }
+                if n < 200 {
+                    agent.finish(Finish::Done, Some("Fixed the shop".into()), SystemTime::now());
+                } else {
+                    agent.output = (0..OUTPUT_KEPT)
+                        .map(|i| OutputLine {
+                            at: SystemTime::now(),
+                            level: Level::Output,
+                            text: format!("[server] round {i}: Player1 dealt 12 damage to Dummy"),
+                            refs: Vec::new(),
+                        })
+                        .collect();
+                }
                 w.agents.push(agent);
             }
+            let running = w.agents.iter().filter(|a| a.live()).count();
+            println!("{} agents, {running} running", w.agents.len());
         }
-        let mut samples: Vec<Duration> = (0..20)
-            .map(|_| {
-                let started = Instant::now();
-                std::hint::black_box(hub.snapshot(&mut hangar_core::Sent::default()));
-                started.elapsed()
-            })
-            .collect();
-        samples.sort();
-        println!("snapshot: p50 {:?}, max {:?}", samples[10], samples[19]);
+        let time = |what: &str, sent: &mut hangar_core::Sent, change: &dyn Fn()| {
+            let mut samples: Vec<(Duration, usize)> = (0..20)
+                .map(|_| {
+                    change();
+                    let started = Instant::now();
+                    let line = state_line(&hub, sent);
+                    (started.elapsed(), line.len())
+                })
+                .collect();
+            samples.sort();
+            let (p50, max, bytes) = (samples[10].0, samples[19].0, samples[10].1);
+            println!("{what:<36} p50 {p50:>10.3?}, max {max:>10.3?}, {bytes:>9} bytes");
+        };
+        time("snapshot for a new window", &mut hangar_core::Sent::default(), &|| ());
+        let before = LIVE.load(std::sync::atomic::Ordering::Relaxed);
+        let mut sent = hangar_core::Sent::default();
+        drop(state_line(&hub, &mut sent));
+        let kept = LIVE.load(std::sync::atomic::Ordering::Relaxed) - before;
+        println!("{:<36} {:>9.2} MB", "kept for the open window", kept as f64 / (1024.0 * 1024.0));
+        time("snapshot, nothing changed", &mut sent, &|| ());
+        let print = || {
+            let mut state = hub.lock();
+            let agent = state.account.workspaces[0].agents.last_mut().unwrap();
+            let text = "[server] Player1 dealt 12 damage to Dummy".into();
+            let line = OutputLine { at: SystemTime::now(), level: Level::Output, text, refs: Vec::new() };
+            agent.print(line, OUTPUT_KEPT);
+        };
+        time("snapshot after one Output line", &mut sent, &print);
         let started = Instant::now();
         std::hint::black_box(hub.alerts(SystemTime::now()));
-        println!("alerts: {:?}", started.elapsed());
+        println!("{:<36} {:>10.3?}", "alerts", started.elapsed());
     }
 
     /// What the hub adds to each Studio call before and after the engine's: run with

@@ -12,6 +12,7 @@ use rbx_dom_weak::{WeakDom, types::Ref};
 
 use crate::lua;
 use crate::project::{DEFAULT_PROJECTS, JsonModel, Meta, PlaceRules, Project, ProjectNode, parse_json};
+use crate::props::Props;
 use crate::value;
 use crate::vfs::{Kind, Parsed, Vfs, normalize};
 
@@ -23,7 +24,7 @@ pub(crate) struct Node {
     pub name: String,
     pub class: String,
     /// Every property except `Name`, including `Source`, `Attributes` and `Tags`.
-    pub props: BTreeMap<String, Variant>,
+    pub props: Props,
     /// Ref properties of instances from a model file, pointing at another instance of that file by
     /// its [`Node::file_index`].
     pub refs: BTreeMap<String, u32>,
@@ -69,7 +70,7 @@ impl Node {
     }
 
     pub fn attributes_mut(&mut self) -> &mut Attributes {
-        let slot = self.props.entry("Attributes".into()).or_insert_with(|| Variant::Attributes(Attributes::new()));
+        let slot = self.props.get_or_insert_with("Attributes", || Variant::Attributes(Attributes::new()));
         if !matches!(slot, Variant::Attributes(_)) {
             *slot = Variant::Attributes(Attributes::new());
         }
@@ -806,8 +807,8 @@ impl<'a> Builder<'a> {
     }
 
     fn text(&mut self, path: &Path) -> Option<String> {
-        match &*self.vfs.load(path, |b| Ok(Parsed::Text(text(b)?.to_string())))? {
-            Parsed::Text(t) => Some(t.clone()),
+        match &*self.vfs.load(path, |b| Ok(Parsed::Text(crate::vfs::shared_text(text(b)?))))? {
+            Parsed::Text(t) => Some(t.to_string()),
             _ => None,
         }
     }

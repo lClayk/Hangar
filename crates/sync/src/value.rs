@@ -2,8 +2,6 @@
 //! values, the way Rojo reads them: either fully qualified (`{"Vector3": [1, 2, 3]}`) or implicit
 //! (`[1, 2, 3]`), where the property's type comes from the reflection database.
 
-use std::collections::BTreeMap;
-
 use rbx_dom_weak::types::{
     Attributes, BinaryString, CFrame, Color3, Color3uint8, Content, ContentId, Enum, Font, FontStyle, FontWeight,
     MaterialColors, Matrix3, NumberRange, Rect, Tags, UDim, UDim2, Variant, VariantType, Vector2, Vector2int16,
@@ -11,6 +9,8 @@ use rbx_dom_weak::types::{
 };
 use rbx_reflection::{DataType, PropertyDescriptor, PropertyKind, PropertySerialization, Scriptability};
 use serde_json::{Map, Value};
+
+use crate::props::Props;
 
 pub(crate) fn database() -> &'static rbx_reflection::ReflectionDatabase<'static> {
     rbx_reflection_database::get().unwrap_or_else(|_| rbx_reflection_database::get_bundled())
@@ -183,13 +183,7 @@ fn rotation(degrees: Vector3, yxz: bool) -> Matrix3 {
 }
 
 /// Keeps `value` of an unsaved `class.key` as the property that saves it, answering that one.
-fn keep(
-    class: &str,
-    key: &str,
-    how: Unsaved,
-    value: Variant,
-    props: &mut BTreeMap<String, Variant>,
-) -> Result<String, String> {
+fn keep(class: &str, key: &str, how: Unsaved, value: Variant, props: &mut Props) -> Result<String, String> {
     let cframe = || match props.get("CFrame") {
         Some(Variant::CFrame(cframe)) => *cframe,
         _ => CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity()),
@@ -224,7 +218,7 @@ fn keep(
 pub(crate) fn properties(
     class: &str,
     values: &Map<String, Value>,
-    props: &mut BTreeMap<String, Variant>,
+    props: &mut Props,
 ) -> (Vec<String>, Vec<(String, String)>) {
     let (mut keys, mut errors) = (Vec::new(), Vec::new());
     let in_cframe =
@@ -516,7 +510,7 @@ mod tests {
     #[test]
     fn properties_place_files_never_save_are_kept_as_the_ones_they_do() {
         let read = |class: &str, values: Value| {
-            let mut props = BTreeMap::new();
+            let mut props = Props::default();
             let (keys, errors) = properties(class, values.as_object().unwrap(), &mut props);
             (keys, errors, props)
         };
@@ -533,7 +527,7 @@ mod tests {
         let (_, _, props) = read("Script", json!({ "Enabled": false }));
         assert_eq!(props.get("Disabled"), Some(&Variant::Bool(true)));
         let (_, errors, props) = read("WeldConstraint", json!({ "Enabled": false }));
-        assert!(errors[0].1.contains("not saved") && props.is_empty(), "{errors:?}");
+        assert!(errors[0].1.contains("not saved") && props == Props::default(), "{errors:?}");
         // A service's go to the bridge, which sets them one by one.
         let (keys, _, _) = read("Workspace", json!({ "FilteringEnabled": true }));
         assert_eq!(keys, ["FilteringEnabled"]);

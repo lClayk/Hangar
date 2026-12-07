@@ -192,6 +192,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         session: None,
         connected: true,
         cwd: None,
+        printed: 0,
         output: vec![
             line(mins(now, 3), Level::Output, "Shop loaded 12 products"),
             line(mins(now, 3), Level::Output, "Player1 joined"),
@@ -231,6 +232,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         session: None,
         connected: true,
         cwd: None,
+        printed: 0,
         output: vec![],
     };
 
@@ -258,6 +260,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         session: None,
         connected: false,
         cwd: None,
+        printed: 0,
         output: vec![],
     };
 
@@ -324,6 +327,7 @@ fn tycoon(now: SystemTime, folder: &Path) -> Workspace {
         session: None,
         connected: true,
         cwd: None,
+        printed: 0,
         output: vec![],
     };
     Workspace {
