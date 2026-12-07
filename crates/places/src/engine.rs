@@ -468,10 +468,38 @@ fn journal_kept(journal: &Path) -> Option<String> {
 /// their last change (see `sweep`).
 const KEPT_DAYS: u64 = 30;
 
+/// The journal and backups folders the places and lanes in `state` use, which `sweep` never touches.
+fn held_folders(state: &State, data_dir: &Path) -> HashSet<PathBuf> {
+    let targets = state.targets.iter().map(|(id, t)| (id, Some(&t.folder)));
+    let restored = state.restored.iter().map(|(id, r)| (id, r.folder.as_ref()));
+    let folders = targets.chain(restored).flat_map(|(id, folder)| {
+        let journal = folder.map(|folder| journal_folder(data_dir, id, folder));
+        journal.into_iter().chain([backups_folder(data_dir, id)])
+    });
+    folders.collect()
+}
+
+/// Delete `path`, a folder no place or lane used when `sweep` looked, unless one took it up since:
+/// checked under the lock that adds targets, where the folder is also moved aside, so a lane added
+/// the moment after starts a journal of its own instead of losing this one half deleted. True when
+/// it is gone.
+fn release(state: &Mutex<State>, data_dir: &Path, path: &Path) -> bool {
+    let mut aside = path.as_os_str().to_owned();
+    aside.push("~");
+    {
+        let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if held_folders(&state, data_dir).contains(path) || std::fs::rename(path, &aside).is_err() {
+            return false;
+        }
+    }
+    std::fs::remove_dir_all(aside).is_ok()
+}
+
 /// Delete the folders in `parents` (the data folder's `journal` and `backups`) that `held` lacks,
 /// as no place or lane Hangar has uses them: each untouched for KEPT_DAYS before `now`, then the
-/// oldest while together they pass `budget` bytes. A folder `held` names is never touched.
-fn sweep(parents: &[PathBuf], held: &HashSet<PathBuf>, now: SystemTime, budget: u64) {
+/// oldest while together they pass `budget` bytes. A folder `held` names is never touched, and
+/// `remove` (see `release`) deletes one only if it is still unused then, answering whether it did.
+fn sweep(parents: &[PathBuf], held: &HashSet<PathBuf>, now: SystemTime, budget: u64, remove: &dyn Fn(&Path) -> bool) {
     let folders = parents.iter().flat_map(|parent| std::fs::read_dir(parent).into_iter().flatten().flatten());
     let mut gone: Vec<(SystemTime, PathBuf)> = folders
         .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
@@ -483,7 +511,7 @@ fn sweep(parents: &[PathBuf], held: &HashSet<PathBuf>, now: SystemTime, budget: 
     let cutoff = now.checked_sub(Duration::from_secs(KEPT_DAYS * 24 * 60 * 60)).unwrap_or(SystemTime::UNIX_EPOCH);
     let (old, kept): (Vec<_>, Vec<_>) = gone.into_iter().partition(|(at, _)| *at < cutoff);
     for (_, path) in old {
-        let _ = std::fs::remove_dir_all(path);
+        remove(&path);
     }
     let sized: Vec<(u64, PathBuf)> = kept.into_iter().map(|(_, path)| (folder_size(&path), path)).collect();
     let mut total: u64 = sized.iter().map(|(size, _)| size).sum();
@@ -491,7 +519,7 @@ fn sweep(parents: &[PathBuf], held: &HashSet<PathBuf>, now: SystemTime, budget: 
         if total <= budget {
             break;
         }
-        if std::fs::remove_dir_all(&path).is_ok() {
+        if remove(&path) {
             total -= size;
         }
     }
@@ -592,7 +620,8 @@ pub struct Engine {
     lane_base: OnceLock<BaseHook>,
     /// Hangar Sync, the bridge port and the Studio tools.
     server: Arc<Server>,
-    state: Mutex<State>,
+    /// Shared with the sweep of unused journals (see `release`).
+    state: Arc<Mutex<State>>,
     /// Held while studios.json or syncing.json is written, so an older snapshot never lands last.
     saving: Mutex<()>,
     emit: Box<dyn Fn(Event) + Send + Sync>,
@@ -733,7 +762,7 @@ impl Engine {
         Arc::new_cyclic(|engine| Engine {
             server: Server::new(data_dir.clone(), AppHost(engine.clone())),
             data_dir,
-            state: Mutex::new(State { restored, syncing, ports, ..State::default() }),
+            state: Arc::new(Mutex::new(State { restored, syncing, ports, ..State::default() })),
             lane_base: OnceLock::new(),
             saving: Mutex::new(()),
             emit: Box::new(emit),
@@ -926,18 +955,13 @@ impl Engine {
     /// has, by age and total size (see `sweep`). Runs `LANE_GRACE` after start, once every place is
     /// added and the sessions still around took up their lanes again, and as a lane goes.
     fn sweep_kept(&self) {
-        let held: HashSet<PathBuf> = {
-            let state = self.lock();
-            let targets = state.targets.iter().map(|(id, t)| (id, Some(&t.folder)));
-            let restored = state.restored.iter().map(|(id, r)| (id, r.folder.as_ref()));
-            let folders = targets.chain(restored).flat_map(|(id, folder)| {
-                let journal = folder.map(|folder| journal_folder(&self.data_dir, id, folder));
-                journal.into_iter().chain([backups_folder(&self.data_dir, id)])
-            });
-            folders.collect()
-        };
+        let held = held_folders(&self.lock(), &self.data_dir);
         let parents = [self.data_dir.join("journal"), self.data_dir.join("backups")];
-        std::thread::spawn(move || sweep(&parents, &held, SystemTime::now(), hangar_sync::JOURNAL_BYTES));
+        let (state, data_dir) = (self.state.clone(), self.data_dir.clone());
+        std::thread::spawn(move || {
+            let remove = |path: &Path| release(&state, &data_dir, path);
+            sweep(&parents, &held, SystemTime::now(), hangar_sync::JOURNAL_BYTES, &remove)
+        });
     }
 
     /// Mute hidden Studios, or stop muting them. On by default.
@@ -2868,18 +2892,23 @@ mod tests {
         assert!(said.contains(&journal.display().to_string()), "{said}");
         assert!(journal.join("20261130-142502-123").is_dir(), "the only copy of the deleted file stays");
         // Gone with its lane, the journal goes once untouched for KEPT_DAYS, or the oldest first past
-        // the budget; never while a lane holds it.
+        // the budget; never while a lane holds it, even one that took it up after the sweep looked.
         let parents = [data.join("journal"), data.join("backups")];
+        let remove = |path: &Path| release(&engine.state, &data, path);
+        let month = SystemTime::now() + Duration::from_secs((KEPT_DAYS + 1) * 24 * 60 * 60);
+        engine.add_lane("Lobby", "fix-door", dir.path(), None, SyncMode::None).unwrap();
+        sweep(&parents, &HashSet::new(), month, 0, &remove);
+        assert!(journal.join("20261130-142502-123").is_dir(), "the lane is back");
+        engine.remove_lane("Lobby", "fix-door").unwrap();
         let other = data.join("backups").join("Lobby-other");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("1.rbxm"), [0; 10]).unwrap();
-        let month = SystemTime::now() + Duration::from_secs((KEPT_DAYS + 1) * 24 * 60 * 60);
-        sweep(&parents, &HashSet::from([journal.clone(), other.clone()]), month, 0);
-        sweep(&parents, &HashSet::new(), SystemTime::now(), u64::MAX);
+        sweep(&parents, &HashSet::from([journal.clone(), other.clone()]), month, 0, &remove);
+        sweep(&parents, &HashSet::new(), SystemTime::now(), u64::MAX, &remove);
         assert!(journal.is_dir() && other.is_dir(), "held, or recent and within the budget");
-        sweep(&parents, &HashSet::from([other.clone()]), SystemTime::now(), 10);
+        sweep(&parents, &HashSet::from([other.clone()]), SystemTime::now(), 10, &remove);
         assert!(!journal.exists() && other.is_dir(), "past the budget");
-        sweep(&parents, &HashSet::new(), month, u64::MAX);
+        sweep(&parents, &HashSet::new(), month, u64::MAX, &remove);
         assert!(!other.exists(), "untouched for KEPT_DAYS");
     }
 

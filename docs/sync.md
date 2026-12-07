@@ -205,8 +205,9 @@ Bridge 5 adds:
   inside them.
 - `"writeback": true | false` in every Edit-mode answer: whether to watch and send edits. It is
   false while the target does not sync, two-way sync is off, the Studio chooses a side, or Hangar
-  has no target for the Studio (a removed place, a restarted Hangar). Off, the bridge disconnects
-  its watchers.
+  has no target for the Studio (a removed place, a restarted Hangar). Off, the bridge sends
+  nothing; in a Studio that opened Hangar's build it keeps watching synced instances and notes
+  each edit as unwritten for close (below), else it disconnects its watchers.
 - `"diverged": { "differs": ["id"], "missing": ["id"], "extra": [{ "key": "x1", "parent": "id",
   "name": "Spare", "className": "Script" }] }` in the poll after a hydrate. `key` names a
   Studio-only instance until the next hydrate.
@@ -806,8 +807,10 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   or what is in it, what is not Archivable, computed or world-space properties but a Model's
   `WorldPivot`, markers or Hangar's own changes) and records the first edit. In any lane the record
   also keeps the edits to synced instances that two-way sync did not write (`unwritten` in the
-  reply to their batch), by id and kind, until a patch or Use files writes that instance from the
-  files, or Studio's next edit of that kind is written; and the exported services' own state at open: each property a
+  reply to their batch, or every edit while two-way sync is off), by id and by what changed (each
+  property, attribute and tag, the name, Source, or the parent), until a patch or Use files writes
+  that much of the instance from the files, or Studio's next change covering it is written; a
+  patch that fails changes none of it; and the exported services' own state at open: each property a
   service saves and a plugin can set, but aliases (Lighting's `ClockTime` counts as its
   `TimeOfDay`), references, world-space ones and `ShowDevelopmentGui` (View > UI toggles it), and
   each attribute but markers. Studio cannot copy a service and two-way sync never writes its
