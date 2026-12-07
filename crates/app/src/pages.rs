@@ -43,7 +43,7 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
         },
         Page::Overview => overview::overview(view, now, cx),
         Page::Inbox => overview::inbox(view, now, cx),
-        Page::Activity => overview::activity(view, now, cx),
+        Page::Activity => overview::activity(view, cx),
         Page::Places => crate::places::render(view, cx),
         Page::AllPlaces => crate::places::render_all(view, cx),
         Page::Keys => keys(view, now, cx),

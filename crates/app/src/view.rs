@@ -168,6 +168,9 @@ pub struct Hangar {
     pub activity: Filter,
     /// How many of Activity's newest events show (see `overview::ACTIVITY_PAGE`).
     pub activity_shown: usize,
+    /// Activity's rows and its list, which lays out only the rows in view (`prepare_activity`).
+    pub activity_rows: overview::ActivityRows,
+    pub activity_list: ListState,
     /// How many of the open agent's newest timeline entries show (see `agent::TIMELINE_PAGE`).
     pub timeline_shown: usize,
     /// Folded timeline runs and file lists the user opened, by (agent, first event).
@@ -411,6 +414,8 @@ impl Hangar {
             decided_open: false,
             activity: Filter::default(),
             activity_shown: overview::ACTIVITY_PAGE,
+            activity_rows: Default::default(),
+            activity_list: ListState::new(0, ListAlignment::Top, px(300.)),
             timeline_shown: crate::agent::TIMELINE_PAGE,
             unfolded: HashSet::new(),
             output_open: true,
@@ -562,6 +567,9 @@ impl Hangar {
         };
         if !matches!(self.page, Page::Settings(_)) {
             self.back = self.page;
+        }
+        if page != self.page {
+            self.forget_activity();
         }
         if self.settings.usage_data && page != self.page {
             self.link.send(&ToHost::Track { event: crate::telemetry::Usage::PageViewed { page: page.into() } });
@@ -826,16 +834,22 @@ impl Hangar {
         self.link.send(&ToHost::Command { command });
     }
 
+    /// A state from the host, decoded (see `window::Incoming`). Changes play their motion only while
+    /// the window is active: with the user in another app, they show in one frame.
+    pub fn on_state(&mut self, snapshot: serde_json::Result<Snapshot>, window: &mut Window, cx: &mut Context<Self>) {
+        match snapshot {
+            Ok(snapshot) => self.apply_snapshot(snapshot, window.is_window_active(), cx),
+            Err(error) => {
+                eprintln!("Unreadable state from Hangar: {error}");
+                self.link.send(&ToHost::Resync);
+            }
+        }
+    }
+
     /// A message from the host.
     pub fn on_message(&mut self, message: ToWindow, window: &mut Window, cx: &mut Context<Self>) {
         match message {
-            ToWindow::State { snapshot } => match Snapshot::decode(snapshot) {
-                Ok(snapshot) => self.apply_snapshot(snapshot, cx),
-                Err(error) => {
-                    eprintln!("Unreadable state from Hangar: {error}");
-                    self.link.send(&ToHost::Resync);
-                }
-            },
+            ToWindow::State { snapshot } => self.on_state(Snapshot::decode(snapshot), window, cx),
             ToWindow::KeyChecked { id, result } => self.key_checked(id, result, window, cx),
             ToWindow::Diff { id, result, path } => self.diff_answer(id, result, path, cx),
             ToWindow::Rojo { id, result } => self.rojo_answer(id, result, cx),
@@ -897,8 +911,8 @@ impl Hangar {
     /// Takes the host's state. The current workspace stays the same one; skills, which the host
     /// leaves out, are kept, or read for a workspace that is new or has a new folder. The events
     /// this copy already has move over from it (`Snapshot::merge`); when some are missing, the host
-    /// sends them all again.
-    fn apply_snapshot(&mut self, mut snapshot: Snapshot, cx: &mut Context<Self>) {
+    /// sends them all again. What changed plays its motion when `animate`.
+    fn apply_snapshot(&mut self, mut snapshot: Snapshot, animate: bool, cx: &mut Context<Self>) {
         let current: Option<WorkspaceId> = self.account.workspaces.get(self.current).map(|w| w.id);
         let before = Before::of(&self.account, &self.studios);
         if !snapshot.merge(&mut self.account) {
@@ -916,7 +930,7 @@ impl Hangar {
                 None => workspace.reload_skills(),
             }
         }
-        self.motion.add(diff(&before, &account, &snapshot.studios));
+        self.motion.add(diff(&before, &account, &snapshot.studios), animate);
         // The agent page's Output length and newest line, to tell new lines from old.
         let (len, last) = match self.page {
             Page::Agent(id) => {
@@ -1751,6 +1765,7 @@ impl Render for Hangar {
         self.sync_skill_editor(window, cx);
         self.sync_game_fields(window, cx);
         self.sync_guidance_editor(window, cx);
+        self.prepare_activity();
         orb::begin_frame(window);
         self.width = window.viewport_size().width;
         self.height = window.viewport_size().height;

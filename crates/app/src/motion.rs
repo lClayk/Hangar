@@ -112,16 +112,21 @@ pub struct Motion {
 }
 
 impl Motion {
-    /// Takes in a snapshot's changes.
-    pub fn add(&mut self, changes: Changes) {
+    /// Takes in a snapshot's changes. Without `animate` nothing moves: only the approvals decided
+    /// are kept, as the results that stand in for their cards.
+    pub fn add(&mut self, changes: Changes, animate: bool) {
         self.seq += 1;
         let seq = self.seq;
-        self.statuses.extend(changes.statuses.into_iter().map(|agent| (agent, seq)));
-        self.events.extend(changes.events.into_iter().map(|event| (event, seq)));
-        self.syncs.extend(changes.syncs.into_iter().map(|sync| (sync, seq)));
-        self.inbox.extend(changes.inbox.into_iter().map(|workspace| (workspace, seq)));
+        if animate {
+            self.statuses.extend(changes.statuses.into_iter().map(|agent| (agent, seq)));
+            self.events.extend(changes.events.into_iter().map(|event| (event, seq)));
+            self.syncs.extend(changes.syncs.into_iter().map(|sync| (sync, seq)));
+            self.inbox.extend(changes.inbox.into_iter().map(|workspace| (workspace, seq)));
+        }
         for decided in changes.decided {
-            self.events.insert(decided, seq);
+            if animate {
+                self.events.insert(decided, seq);
+            }
             if !self.decided.contains(&decided) {
                 self.decided.push(decided);
             }
@@ -130,12 +135,12 @@ impl Motion {
 
     /// Marks a change the user just made to event `event` of `agent`, which changed its status.
     pub fn mark(&mut self, agent: AgentId, event: usize) {
-        self.add(Changes { statuses: vec![agent], events: vec![(agent, event)], ..Changes::default() });
+        self.add(Changes { statuses: vec![agent], events: vec![(agent, event)], ..Changes::default() }, true);
     }
 
     /// Marks an approval the user just decided.
     pub fn decide(&mut self, agent: AgentId, event: usize) {
-        self.add(Changes { statuses: vec![agent], decided: vec![(agent, event)], ..Changes::default() });
+        self.add(Changes { statuses: vec![agent], decided: vec![(agent, event)], ..Changes::default() }, true);
     }
 
     pub fn clear(&mut self) {
@@ -210,5 +215,11 @@ mod tests {
         let changes = diff(&Before::of(&after, &[]), &denied, &[]);
         assert_eq!(changes.decided, vec![(agent, event)]);
         assert!(changes.inbox.is_empty() && changes.events.is_empty());
+
+        // With the window inactive nothing moves, but the decided approval keeps its result line.
+        let mut motion = Motion::default();
+        motion.add(changes, false);
+        assert_eq!((motion.status(agent), motion.event(agent, event)), (None, None));
+        assert_eq!(motion.decided, vec![(agent, event)]);
     }
 }
