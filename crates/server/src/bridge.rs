@@ -339,7 +339,7 @@ impl Pool {
     /// Start one more worker, unless MAX_WORKERS run.
     fn grow(self: &Arc<Self>) -> io::Result<()> {
         let room = |n: usize| (n < MAX_WORKERS).then_some(n + 1);
-        if self.workers.fetch_update(Ordering::SeqCst, Ordering::SeqCst, room).is_err() {
+        if self.workers.try_update(Ordering::SeqCst, Ordering::SeqCst, room).is_err() {
             return Ok(());
         }
         let pool = Arc::clone(self);
