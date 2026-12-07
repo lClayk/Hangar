@@ -189,14 +189,7 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
                 .child(icon(if shown { "window" } else { "eye-off" }, 14., c().muted))
                 .child(div().flex_shrink_0().text_color(rgb(c().text)).child(name))
                 .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(10.))
-                        .overflow_hidden()
-                        .text_size(TEXT_SM)
-                        .children(agents),
+                    div().flex().flex_1().min_w_0().gap(px(10.)).overflow_hidden().text_size(TEXT_SM).children(agents),
                 )
                 .children(memory.map(|bytes| mono(memory_text(bytes)).text_color(rgb(c().muted))))
                 .child(match view.studio_pending(studio.workspace, &studio.place, studio.lane) {
