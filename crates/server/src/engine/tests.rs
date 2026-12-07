@@ -711,7 +711,7 @@ fn use_files_keeps_the_scripts_it_replaces_in_the_journal() {
 
 #[test]
 fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
-    let (_dir, server, _host, _lane) = hangar_lane();
+    let (_dir, server, _host, lane) = hangar_lane();
     server.report_bridge(1, writer(None, UNSAVED_BRIDGE), None);
     let ask = || {
         let server = Arc::clone(&server);
