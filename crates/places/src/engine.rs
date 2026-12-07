@@ -2498,7 +2498,8 @@ impl Engine {
     }
 
     /// Record the window of the target's Studio (the one a call uses) for `render` with video (see
-    /// `Render::video`). A hidden Studio is refused, never shown.
+    /// `Render::video`), once file changes have synced as far as they can, as for an Edit-mode
+    /// still, with `files` saying how far. A hidden Studio is refused, never shown.
     #[cfg(windows)]
     fn record(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
         if call.instance.is_some() || call.devices.as_ref().is_some_and(|devices| !devices.is_empty()) {
@@ -2518,8 +2519,13 @@ impl Engine {
                         with hidden false), or render with seconds for a storyboard."
                 .into());
         }
+        let files = match self.unverified(id)? {
+            Some(why) => Some(FilesSynced::Unverified(why)),
+            None => self.server.files_synced(id),
+        };
         let window = studio_process::main_window(pid).ok_or("That Studio has no window to record yet")?;
-        crate::video::render(window, self.server.viewport(id), call, &self.data_dir)
+        let rendered = crate::video::render(window, self.server.viewport(id), call, &self.data_dir)?;
+        Ok(Rendered { files, ..rendered })
     }
 
     /// Video needs Windows (see the Windows `record`).

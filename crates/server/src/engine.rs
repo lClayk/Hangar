@@ -2572,6 +2572,17 @@ impl Server {
         Ok(paths)
     }
 
+    /// Wait for the target's file changes to reach the Studio a call uses (see `sync_barrier`), for
+    /// an Edit-mode render, which shows Studio as it is: a sync that cannot finish does not stop
+    /// it, and the reply says so. None when Hangar does not sync the target.
+    pub fn files_synced(&self, id: &TargetId) -> Option<FilesSynced> {
+        let syncs = self.lock().targets.get(id).is_some_and(|t| t.hangar.is_some());
+        syncs.then(|| match self.sync_barrier(id, SYNC_TIMEOUT) {
+            Ok(_) => FilesSynced::Synced,
+            Err(problem) => FilesSynced::Failed(problem),
+        })
+    }
+
     /// Render the target's Studio viewport to images in the data folder's renders (see `Render`):
     /// in Edit mode, once file changes have synced as far as they can, framed on what is at
     /// `instance` (a path as the other tools take it, "Workspace/Map/Door") or what the camera sees,
@@ -2608,13 +2619,7 @@ impl Server {
         }
         let edit = self.edit_bridge(id)?;
         self.require(edit, version, what)?;
-        // A render shows Studio as it is; a sync that cannot finish does not stop it, and the reply
-        // says so.
-        let syncs = self.lock().targets.get(id).is_some_and(|t| t.hangar.is_some());
-        let files = (context == Context::Edit && syncs).then(|| match self.sync_barrier(id, SYNC_TIMEOUT) {
-            Ok(_) => FilesSynced::Synced,
-            Err(problem) => FilesSynced::Failed(problem),
-        });
+        let files = if context == Context::Edit { self.files_synced(id) } else { None };
         let instance = call.instance.as_deref();
         // Bridge 20 resolves `instance` as the other tools do; older ones take names split on "/".
         let path: Option<Vec<&str>> = instance.map(|i| i.split('/').filter(|n| !n.is_empty()).collect());
