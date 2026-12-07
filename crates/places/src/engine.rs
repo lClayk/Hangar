@@ -651,8 +651,14 @@ pub struct Engine {
     emit: Box<dyn Fn(Event) + Send + Sync>,
     /// Runs once Hangar closed a lane's Studio by itself (see `on_saved`).
     saved: OnceLock<SavedHook>,
-    /// A bridge update waits for every Studio to close (see `update_bridge`).
+    /// A bridge update waits until no Studio holds work its files do not (see `update_bridge`).
     bridge_due: AtomicBool,
+    /// Set while a thread tries a waiting bridge update, and `bridge_again` when bridges came or went
+    /// since it began (see `try_bridge_update`).
+    bridge_trying: AtomicBool,
+    bridge_again: AtomicBool,
+    /// When the bridge port began serving (see `studios_at_rest`).
+    listening: OnceLock<Instant>,
 }
 
 /// What `Engine::update_bridge` did with an older bridge Hangar installed.
@@ -660,7 +666,8 @@ pub struct Engine {
 pub enum BridgeUpdate {
     /// Installed this build; the message says so.
     Updated(String),
-    /// A Studio runs, so it waits until none does.
+    /// A Studio runs that is not at rest or holds work its files do not, so it waits (see
+    /// `Engine::update_bridge`).
     Waits,
     Failed(String),
 }
@@ -745,18 +752,10 @@ impl Host for AppHost {
         true
     }
 
-    /// A bridge update that waited goes in once the last Studio closed, and the host hears how it
-    /// went. Taking the flag first lets one thread try when bridges leave on several at once; a
-    /// Studio still running sets it again.
-    fn bridges_gone(&self) {
-        if let Some(engine) = self.0.upgrade()
-            && engine.bridge_due.swap(false, Ordering::SeqCst)
-        {
-            match engine.update_bridge() {
-                Some(BridgeUpdate::Updated(said)) => (engine.emit)(Event::BridgeUpdated(Ok(said))),
-                Some(BridgeUpdate::Failed(error)) => (engine.emit)(Event::BridgeUpdated(Err(error))),
-                Some(BridgeUpdate::Waits) | None => {}
-            }
+    /// A bridge update that waits is tried again as bridges come and go (see `update_bridge`).
+    fn bridges_changed(&self) {
+        if let Some(engine) = self.0.upgrade() {
+            engine.try_bridge_update();
         }
     }
 }
@@ -797,21 +796,27 @@ impl Engine {
             emit: Box::new(emit),
             saved: OnceLock::new(),
             bridge_due: AtomicBool::new(false),
+            bridge_trying: AtomicBool::new(false),
+            bridge_again: AtomicBool::new(false),
+            listening: OnceLock::new(),
         })
     }
 
-    /// Install this build of the bridge over an older one Hangar installed (see `bridge_outdated`),
-    /// unless a Studio runs: Studio reloads a plugin whose file changes, which would swap the bridge
-    /// under the lanes and edits open there. It then waits, and goes in once the last bridge left and
-    /// no Studio runs (`Host::bridges_gone`), or at the next start. Hosts call it as they start,
-    /// before opening any Studio. None when there is nothing to update.
+    /// Install this build of the bridge over an older one Hangar installed (see `bridge_outdated`).
+    /// Studio reloads a plugin whose file changes, swapping the bridge under every open Studio, so
+    /// while Studios run it goes in only once each is at rest and holds nothing its files do not (see
+    /// `studios_at_rest`): the reloaded bridge then starts afresh with nothing lost. Until then it
+    /// waits, and is tried again as bridges come and go (`Host::bridges_changed`) or at the next
+    /// start. Hosts call it as they start, before opening any Studio. None when there is nothing to
+    /// update.
     pub fn update_bridge(&self) -> Option<BridgeUpdate> {
         let plugins = install::plugins_dir().filter(|plugins| install::bridge_outdated(plugins, &self.data_dir));
         let Some(plugins) = plugins else {
             self.bridge_due.store(false, Ordering::SeqCst);
             return None;
         };
-        if procs::studio_running() {
+        let studios = procs::studio_pids();
+        if !studios.is_empty() && !self.studios_at_rest(&studios) {
             self.bridge_due.store(true, Ordering::SeqCst);
             return Some(BridgeUpdate::Waits);
         }
@@ -822,9 +827,67 @@ impl Engine {
         })
     }
 
-    /// Whether an update of the bridge waits for every Studio to close (see `update_bridge`).
+    /// Whether an update of the bridge waits (see `update_bridge`).
     pub fn bridge_update_waits(&self) -> bool {
         self.bridge_due.load(Ordering::SeqCst)
+    }
+
+    /// Whether each Studio process in `studios` runs a bridge at rest, a live Edit-mode one with no
+    /// playtest and no command running (see `Server::bridges_at_rest`), whose Studio holds nothing
+    /// its files do not (see `Server::holds_studio_only`). A Studio that cannot tell keeps a bridge
+    /// update waiting until it closes: one the user opened on a place no file holds, or one whose
+    /// bridge predates bridge 21 or is an older build of it. So does a Studio with no bridge, until
+    /// every bridge had BRIDGE_TTL to connect since the port began serving; after that only one
+    /// Hangar opened does, since another holds nothing of Hangar's (Studio's start page, its plugin
+    /// off, a place still loading, which loads the new bridge).
+    fn studios_at_rest(&self, studios: &[u32]) -> bool {
+        let Some(bridges) = self.server.bridges_at_rest() else { return false };
+        let settled = self.listening.get().is_some_and(|since| since.elapsed() >= BRIDGE_TTL);
+        let opened: HashSet<u32> = {
+            let state = self.lock();
+            let lanes = state.targets.values().filter_map(|t| t.opened?.pid);
+            lanes.chain(state.restored.values().filter_map(|r| r.opened.pid)).collect()
+        };
+        let reached = |pid: &u32| bridges.iter().any(|(_, studio)| studio == pid);
+        if !studios.iter().all(|pid| reached(pid) || (settled && !opened.contains(pid))) {
+            return false;
+        }
+        let rules = |bridge: u64| {
+            let state = self.lock();
+            let target = state.bridges.get(&bridge).and_then(|b| state.targets.get(b.target.as_ref()?));
+            target.map_or(Dialect::Rojo, |t| dialect(&t.mode))
+        };
+        let quiet = bridges.iter().all(|(id, _)| self.server.holds_studio_only(*id, rules(*id)) == Ok(false));
+        // A playtest or a command that began while they were asked keeps it waiting too.
+        quiet && self.server.bridges_at_rest().as_ref() == Some(&bridges)
+    }
+
+    /// Try a waiting bridge update (see `update_bridge`) on a thread of its own, since it asks each
+    /// Studio, telling the host once it went in or failed. One try runs at a time, and bridges that
+    /// come or go during it bring one more.
+    fn try_bridge_update(self: &Arc<Self>) {
+        if !self.bridge_due.load(Ordering::SeqCst) {
+            return;
+        }
+        self.bridge_again.store(true, Ordering::SeqCst);
+        if self.bridge_trying.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let engine = Arc::clone(self);
+        std::thread::spawn(move || {
+            while engine.bridge_again.swap(false, Ordering::SeqCst) {
+                match engine.update_bridge() {
+                    Some(BridgeUpdate::Updated(said)) => (engine.emit)(Event::BridgeUpdated(Ok(said))),
+                    Some(BridgeUpdate::Failed(error)) => (engine.emit)(Event::BridgeUpdated(Err(error))),
+                    Some(BridgeUpdate::Waits) | None => {}
+                }
+            }
+            engine.bridge_trying.store(false, Ordering::SeqCst);
+            // Bridges that changed between the last try and the line above.
+            if engine.bridge_again.load(Ordering::SeqCst) {
+                engine.try_bridge_update();
+            }
+        });
     }
 
     /// Sets what runs once Hangar closed a lane's Studio by itself (idle, unclaimed after a restart,
@@ -856,6 +919,17 @@ impl Engine {
         // A bridge that stops reporting without its Studio closing (a closed place tab, a reloaded
         // plugin) leaves once it times out, which shows in the window and fails what it was asked.
         self.server.keep_pruning();
+        // Once every running Studio's bridge had time to connect, a waiting bridge update is tried
+        // again, once (see `studios_at_rest`).
+        if self.listening.set(Instant::now()).is_ok() {
+            let engine = Arc::downgrade(self);
+            std::thread::spawn(move || {
+                std::thread::sleep(BRIDGE_TTL);
+                if let Some(engine) = engine.upgrade() {
+                    engine.try_bridge_update();
+                }
+            });
+        }
         Ok(port)
     }
 
@@ -2174,7 +2248,7 @@ impl Engine {
                 };
                 format!(
                     "This Studio runs an older build of the Hangar bridge, so {what} were not checked; any such \
-                     edits are lost. The bridge updates once every Studio is closed."
+                     edits are lost. Hangar updates the bridge once no open Studio holds work its files do not."
                 )
             });
             let parts: Vec<String> = [saved, lost, unchecked].into_iter().flatten().collect();
@@ -2753,8 +2827,8 @@ fn edited(changed: &Edited, mode: &SyncMode) -> String {
         }
         Edited::Older => {
             return "Its Studio runs an older build of the Hangar bridge, which cannot tell whether it saw every edit \
-                    to the published place's own instances (the bridge updates once every Studio is closed). Keep \
-                    what matters with instance save, or make it in the files"
+                    to the published place's own instances (Hangar updates the bridge once it closes). Keep what \
+                    matters with instance save, or make it in the files"
                 .to_string();
         }
         Edited::Unwritten(changed, hangar_server::NotWritten::Refused) => {

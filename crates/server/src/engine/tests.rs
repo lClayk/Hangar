@@ -17,6 +17,8 @@ struct TestHost {
     /// the Edit Studio's process Output comes from.
     processes: Mutex<HashMap<u64, (u32, u32)>>,
     output_studio: Mutex<Option<u32>>,
+    /// How often bridges came or went (see `Host::bridges_changed`).
+    bridges_changed: std::sync::atomic::AtomicUsize,
 }
 
 impl TestHost {
@@ -52,6 +54,9 @@ impl Host for Arc<TestHost> {
     fn open_script(&self, file: &Path) -> bool {
         self.opened.lock().unwrap().push(file.to_path_buf());
         true
+    }
+    fn bridges_changed(&self) {
+        self.bridges_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -564,6 +569,55 @@ fn an_older_build_of_21_still_saves_its_lane_but_takes_nothing_only_this_build_t
     assert_eq!(unsaved.action, "unsaved");
     server.link.poll(1, Some((unsaved.id, Ok(json!({ "known": false })))), Duration::ZERO);
     assert!(matches!(asking.join().unwrap(), Ok(StudioOnly::Unknown)));
+}
+
+#[test]
+fn a_bridge_update_waits_for_studios_at_rest_that_hold_nothing_the_files_do_not() {
+    let (_dir, server, host, _lane) = hangar_lane();
+    let changes = || host.bridges_changed.load(std::sync::atomic::Ordering::SeqCst);
+    host.processes.lock().unwrap().insert(1, (100, 100));
+    server.report_bridge(1, writer(None, UNSAVED_BRIDGE), None);
+    server.report_bridge(1, writer(None, UNSAVED_BRIDGE), None);
+    assert_eq!(changes(), 1, "a bridge connecting tells the host, which tries a waiting update");
+    assert_eq!(server.bridges_at_rest(), Some(vec![(1, 100)]));
+    let command = || (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("unsaved");
+    let accounted = json!({ "known": true, "groups": 0, "terrain": 0, "accounted": true, "services": [] });
+    let with = |key: &str, value: Value| {
+        let mut reply = accounted.clone();
+        reply[key] = value;
+        reply
+    };
+    for (reply, holds) in [
+        (accounted.clone(), false),
+        // Counted, never sent: models and Terrain only this Studio has.
+        (with("groups", json!(1)), true),
+        (with("terrain", json!(1)), true),
+        (with("cleared", json!(true)), true),
+        (with("accounted", json!(false)), true),
+        // An older build of 21 cannot check everything, and one with no record cannot tell.
+        (json!({ "known": true, "groups": 0, "terrain": 0 }), true),
+        (json!({ "known": false }), true),
+    ] {
+        let asking = {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || server.holds_studio_only(1, Dialect::Rojo))
+        };
+        let unsaved = command();
+        assert_eq!((unsaved.action.as_str(), &unsaved.args["check"]), ("unsaved", &json!(true)));
+        assert_eq!(server.bridges_at_rest(), None, "a command runs");
+        server.link.poll(1, Some((unsaved.id, Ok(reply.clone()))), Duration::ZERO);
+        assert_eq!(asking.join().unwrap(), Ok(holds), "{reply}");
+    }
+    // A playtest's bridge keeps it waiting until it leaves.
+    host.processes.lock().unwrap().insert(2, (100, 100));
+    server.report_bridge(2, poll(0, Some(FILE), Context::Server), None);
+    assert_eq!(server.bridges_at_rest(), None);
+    server.disconnect(2);
+    assert_eq!(changes(), 3);
+    assert_eq!(server.bridges_at_rest(), Some(vec![(1, 100)]));
+    // A bridge before 21 cannot say, so its Studio holds what it may.
+    server.report_bridge(1, writer(None, UNSAVED_BRIDGE - 1), None);
+    assert!(server.holds_studio_only(1, Dialect::Rojo).is_err());
 }
 
 #[test]

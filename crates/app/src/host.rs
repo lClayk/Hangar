@@ -523,14 +523,15 @@ pub fn run() {
         }
     });
     // Before any Studio opens. Studio reloads a plugin whose file changes, so while one runs (a lane
-    // kept open across an update, the user's own) the update waits until the last one closes.
+    // kept open across an update, the user's own) the update waits until each Studio's bridge says it
+    // holds nothing its files do not, asked as bridges come and go.
     match hub.engine().update_bridge() {
         Some(BridgeUpdate::Updated(_)) => log::line("updated the bridge plugin Hangar installed to this build"),
-        Some(BridgeUpdate::Waits) => log::line("a Studio is open, so the bridge plugin updates once none is"),
+        Some(BridgeUpdate::Waits) => log::line("Studios are open, so the bridge plugin updates once each is at rest"),
         Some(BridgeUpdate::Failed(error)) => log::line(&format!("could not update the bridge plugin: {error}")),
         None => {}
     }
-    // Settings shows the update, or that it waits for every Studio to close.
+    // Settings shows the update, or that it waits.
     hub.refresh_bridge();
     let bridge = hub.engine().listen().inspect_err(|error| hub.notice(bridge_down(error)));
     hub.start_places();

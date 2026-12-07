@@ -1348,7 +1348,10 @@ impl Hangar {
 /// and how the last one went.
 pub fn bridge(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let b = &view.bridge;
-    let waits = if b.update_waits { " It updates once every Studio is closed." } else { "" };
+    let waits = match b.update_waits {
+        true => " It updates once no open Studio holds work its files do not or runs a playtest.",
+        false => "",
+    };
     let state = match b.version.filter(|_| b.installed) {
         _ if !b.installed => "Not installed. Studio cannot reach Hangar without it.".to_string(),
         None => format!("Installed, version unknown. This Hangar carries version {}.", b.bundled),

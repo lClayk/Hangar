@@ -19,7 +19,7 @@ pub fn no_window(command: &mut Command) {
 
 #[cfg(windows)]
 pub use platform::{
-    Job, children, clients_of, connection_owner, kill_process, listeners, parent_process, process_name, studio_running,
+    Job, children, clients_of, connection_owner, kill_process, listeners, parent_process, process_name, studio_pids,
     wait_exit,
 };
 
@@ -42,10 +42,10 @@ pub fn is_studio(pid: u32) -> bool {
     process_name(pid).is_some_and(|name| name.to_lowercase().starts_with("robloxstudio"))
 }
 
-/// Whether any Roblox Studio runs, in any session of this user.
+/// The running Roblox Studios, in any session of this user.
 #[cfg(target_os = "macos")]
-pub fn studio_running() -> bool {
-    pids().unwrap_or_default().into_iter().any(is_studio)
+pub fn studio_pids() -> Vec<u32> {
+    pids().unwrap_or_default().into_iter().filter(|pid| is_studio(*pid)).collect()
 }
 
 #[cfg(windows)]
@@ -167,18 +167,20 @@ mod platform {
         Path::new(&path).file_name().map(|name| name.to_string_lossy().into_owned())
     }
 
-    /// Whether any Roblox Studio runs, by the image names in one process snapshot.
-    pub fn studio_running() -> bool {
+    /// The running Roblox Studios, by the image names in one process snapshot.
+    pub fn studio_pids() -> Vec<u32> {
         // SAFETY: a snapshot read with a correctly sized entry, closed below.
         unsafe {
-            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return Vec::new() };
             let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
             let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-            let mut found = false;
-            while more && !found {
+            let mut found = Vec::new();
+            while more {
                 let length = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
-                found = name.to_lowercase().starts_with("robloxstudio");
+                if name.to_lowercase().starts_with("robloxstudio") {
+                    found.push(entry.th32ProcessID);
+                }
                 more = Process32NextW(snapshot, &mut entry).is_ok();
             }
             close(snapshot);
