@@ -1071,8 +1071,9 @@ function terrainSum(land: Terrain, background: boolean): string?
 	return table.concat(sums)
 end
 
--- Bridge 21, before Hangar closes a lane's Studio: post what lives only here, which no file holds
--- (Sync.studioOnly), to /upload as `groups`, each parent's Studio-only children as one base64
+-- Bridge 21, before Hangar closes a Studio it opened: post what lives only here, which no file holds
+-- (Sync.studioOnly, by the files' tree `args.mapped` where Hangar sends it: another tool or nothing
+-- syncs this Studio), to /upload as `groups`, each parent's Studio-only children as one base64
 -- binary model with the parent's path, and `terrain`, a changed Terrain as base64 tiles (see
 -- terrainTiles and unsaved.rs), in as many posts as MAX_UNSAVED_BYTES takes. `groups` and `terrain`
 -- in the reply count what was posted, so Hangar can tell it all arrived. Edits on their way to the
@@ -1089,7 +1090,7 @@ local function unsaved(args)
 		return { known = true, unchanged = true, stamp = stamp }
 	end
 	Sync.flushNow()
-	local found = Sync.studioOnly(EXPORTED, terrainSum)
+	local found = Sync.studioOnly(EXPORTED, terrainSum, args.mapped)
 	if not found then
 		return { known = false }
 	end

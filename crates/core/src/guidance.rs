@@ -120,7 +120,9 @@ the published place's own instances (keep it with \
 instance save or a copy, File > Save to File As, never by publishing a lane's Studio; Ctrl+S saves only Hangar's \
 copy, which the next lane open replaces). When Hangar cannot save or tell, the Studio stays open; lane close with \
 discard true closes it anyway, losing that. A lane's journal outlives it; when it keeps a file \
-two-way sync deleted, the close reply says where. A Rojo or Argon lane cannot tell, so nothing is saved there. \
+two-way sync deleted, the close reply says where. A Rojo, Argon or unsynced lane closes the same way, its files read \
+with that tool's rules (Rojo writes no Studio edit to files: take one there with sync rojo pull, or make it in the \
+files); only one a custom command syncs closes saving nothing. \
 sync status shows what synced and which files failed to load; check, listed when luau-lsp is installed, type checks them. \
 A lane's Studio opens a place built from the files alone: it holds only what the files hold, so a map, UI or assets \
 kept only in the published place are missing. Where places says a place's lanes start from the published place, its \

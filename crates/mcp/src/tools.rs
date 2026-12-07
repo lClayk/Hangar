@@ -127,7 +127,9 @@ fn all() -> Vec<(Offered, Value)> {
                     by the files): when saving fails, a service's property or attribute was changed (set it in the \
                     project so it syncs), an edit the files do not hold (make it in the files; one made while \
                     two-way sync was off goes once it is on), or a published lane's own \
-                    instances were edited, it stays open naming the first, unless discard. On an older bridge \
+                    instances were edited, it stays open naming the first, unless discard. Rojo, Argon and \
+                    unsynced lanes alike (with Rojo, sync rojo pull takes an edit to the files); a lane a custom \
+                    command syncs closes saving nothing. On an older bridge \
                     build it closes on what that build can check, and the reply says what it could not. The reply \
                     names the lane's journal when it keeps a file \
                     two-way sync deleted. The place's own stays open. Playtests \

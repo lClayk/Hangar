@@ -514,6 +514,16 @@ impl Tree {
         dom::hydrate(&self.root, diff::ROOT_ID)
     }
 
+    /// The tree by name and class alone, each node `[name, className, [children]]`, from the
+    /// services down: what a closing Studio that another tool syncs matches to tell what lives only
+    /// there (`mapped` in the bridge's `unsaved`).
+    pub fn shape(&self) -> Value {
+        fn of(node: &Node) -> Value {
+            json!([node.name, node.class, node.children.iter().map(|child| of(child)).collect::<Vec<_>>()])
+        }
+        Value::Array(self.root.children.iter().map(|child| of(child)).collect())
+    }
+
     /// Files that failed to load, and problems in project and meta files.
     pub fn errors(&self) -> Vec<FileError> {
         let mut errors: Vec<FileError> = self

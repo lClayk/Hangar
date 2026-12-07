@@ -558,7 +558,7 @@ fn an_older_build_of_21_still_saves_its_lane_but_takes_nothing_only_this_build_t
     // Its lane, open across a Hangar update, is still asked what lives only in its Studio.
     let asking = {
         let server = Arc::clone(&server);
-        std::thread::spawn(move || server.studio_only(1, None))
+        std::thread::spawn(move || server.studio_only(1, None, Dialect::Rojo))
     };
     let unsaved = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("unsaved");
     assert_eq!(unsaved.action, "unsaved");
@@ -715,7 +715,7 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
     server.report_bridge(1, writer(None, UNSAVED_BRIDGE), None);
     let ask = || {
         let server = Arc::clone(&server);
-        std::thread::spawn(move || server.studio_only(1, None))
+        std::thread::spawn(move || server.studio_only(1, None, Dialect::Rojo))
     };
     let command = || (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("unsaved");
 
@@ -743,7 +743,7 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
     // Asked again with its stamp just before the Studio ends: no edit came since.
     let asking = {
         let server = Arc::clone(&server);
-        std::thread::spawn(move || server.studio_only(1, found.stamp))
+        std::thread::spawn(move || server.studio_only(1, found.stamp, Dialect::Rojo))
     };
     let again = command();
     assert_eq!(again.args["since"], 7);
@@ -842,7 +842,7 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
     // A capture taken again because the stamp moved is checked the same way.
     let asking = {
         let server = Arc::clone(&server);
-        std::thread::spawn(move || server.studio_only(1, Some(7)))
+        std::thread::spawn(move || server.studio_only(1, Some(7), Dialect::Rojo))
     };
     let unsaved = command();
     let entry = json!({ "id": &main, "name": "Main2", "edits": { "Name": { "what": script, "why": "refused" } } });
@@ -870,6 +870,49 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
         server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
         let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
         assert_eq!((found.edited, found.unchecked), (edited, Some(unchecked)), "published: {published}");
+    }
+}
+
+#[test]
+fn a_studio_hangar_does_not_sync_is_checked_against_its_files_read_as_it_closes() {
+    let (dir, server, _host, lane) = hangar_lane();
+    // As a Rojo or Argon lane: its files are read with its place's rules as it closes, as they are then.
+    server.stop(&lane);
+    let project = dir.path().join("game/default.project.json");
+    let text = r#"{"name": "Game", "tree": {"$className": "DataModel",
+        "Lighting": {"$className": "Lighting", "$properties": {"Brightness": 2}},
+        "ServerScriptService": {"$className": "ServerScriptService", "Main": {"$path": "src/main.server.luau"}}}}"#;
+    std::fs::write(&project, text).unwrap();
+    server.report_bridge(1, writer(None, UNSAVED_BRIDGE), None);
+    let tree = Tree::open_as(&project, Dialect::Rojo).unwrap().hydrate();
+    let service = |name: &str| tree["children"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap();
+    let (lighting, main) = (&service("Lighting")["id"], &service("ServerScriptService")["children"][0]["id"]);
+    let hash = hangar_sync::source_hash;
+    let script = "ServerScriptService.Main";
+    // An edit another tool wrote from the files (Rojo sets what a file says) counts as written, of
+    // a service too; one they do not hold keeps the Studio open.
+    for (source, brightness, edited) in [
+        ("print(1)", "pBrightness=n2000", None),
+        ("print(2)", "pBrightness=n2000", Some(Edited::Unwritten(script.into(), NotWritten::Unsent))),
+        ("print(1)", "pBrightness=n3000", Some(Edited::Service("Lighting (Brightness)".into()))),
+    ] {
+        let asking = {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || server.studio_only(1, None, Dialect::Rojo))
+        };
+        let unsaved = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("unsaved");
+        // The bridge tells what lives only there by the files' paths and classes.
+        let scripts = json!(["ServerScriptService", "ServerScriptService", [["Main", "Script", []]]]);
+        assert!(unsaved.args["mapped"].as_array().unwrap().contains(&scripts), "{}", unsaved.args);
+        let edits = json!({ "Source": { "what": script, "why": "unsent" } });
+        let entry = json!({ "id": main, "name": "Main", "source": hash(source), "edits": edits });
+        let hashes = json!({ "Brightness": hash(brightness) });
+        let services = json!([{ "service": "Lighting", "property": "Brightness", "id": lighting, "hashes": hashes }]);
+        let known = json!({ "known": true, "groups": 0, "published": false, "accounted": true,
+            "unwrittenEdits": [entry], "services": services });
+        server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+        let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+        assert_eq!(found.edited, edited, "{source}, {brightness}");
     }
 }
 

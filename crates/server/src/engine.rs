@@ -2451,16 +2451,31 @@ impl Server {
     /// What lives only in the Studio of `bridge`, an Edit-mode one, which no file holds: asked as
     /// Hangar closes a Studio (see `unsaved` in HangarBridge.luau). Asked again `since` an earlier
     /// capture's stamp just before the Studio ends, it answers `Unchanged`, or captures anew when an
-    /// edit came meanwhile. Fails on a bridge before UNSAVED_BRIDGE, which cannot say. Any build of
-    /// it can, so an older one is asked too, and closing goes by what it reports (see `Unchecked`).
-    pub fn studio_only(&self, bridge: u64, since: Option<u64>) -> Result<StudioOnly, String> {
+    /// edit came meanwhile. A Studio Hangar does not sync now (Rojo, Argon, no sync) has its target's
+    /// files read with `rules`, its place's, as its place file was built: its bridge tells what lives
+    /// only there by their paths and classes (`mapped`), since its own map holds only what that build
+    /// had, and its edits are checked against them. Fails on a bridge before UNSAVED_BRIDGE, which
+    /// cannot say. Any build of it can, so an older one is asked too, and closing goes by what it
+    /// reports (see `Unchecked`).
+    pub fn studio_only(&self, bridge: u64, since: Option<u64>, rules: Dialect) -> Result<StudioOnly, String> {
         use base64::Engine as _;
         self.require_by(bridge, UNSAVED_BRIDGE, "Saving it", Reported::said)?;
-        let args = match since {
-            Some(since) => json!({ "since": since }),
-            None => json!({}),
+        let (sync, project) = {
+            let state = self.lock();
+            let target = state.bridges.get(&bridge).and_then(|b| state.targets.get(b.target.as_ref()?));
+            let project = target.and_then(|t| Some(t.folder.join(t.project_file.as_ref()?)));
+            (target.and_then(|t| t.hangar.clone()), project)
         };
-        let (reply, uploads) = self.link.run_uploading(bridge, "unsaved", args, UNSAVED_TIMEOUT)?;
+        // Files that do not load leave the bridge its own map, and each edit unwritten.
+        let read = project.filter(|_| sync.is_none()).and_then(|project| Tree::open_as(&project, rules).ok());
+        let mut args = Map::new();
+        if let Some(since) = since {
+            args.insert("since".into(), json!(since));
+        }
+        if let Some(tree) = &read {
+            args.insert("mapped".into(), tree.shape());
+        }
+        let (reply, uploads) = self.link.run_uploading(bridge, "unsaved", Value::Object(args), UNSAVED_TIMEOUT)?;
         if reply.get("known") != Some(&Value::Bool(true)) {
             return Ok(StudioOnly::Unknown);
         }
@@ -2491,9 +2506,13 @@ impl Server {
             _ if !older && !accounted => Some(Edited::Untracked),
             // An older build names its first unwritten edit, unchecked.
             (_, Some(what)) => Some(Edited::Unwritten(what, NotWritten::Refused)),
-            _ => match self.unwritten_edit(bridge, &reply) {
+            _ => match self.unwritten_edit(bridge, &reply, sync.as_ref(), read.as_ref()) {
                 Some((what, why)) => Some(Edited::Unwritten(clip(&what), why)),
-                None => Self::service_edit(edits).map(|what| Edited::Service(clip(&what))),
+                None => {
+                    let synced = sync.as_ref().map(|sync| sync.tree());
+                    let files = synced.as_deref().or(read.as_ref());
+                    Self::service_edit(edits, files).map(|what| Edited::Service(clip(&what)))
+                }
             },
         };
         let decode = |data: &str| base64::engine::general_purpose::STANDARD.decode(data);
@@ -2533,32 +2552,34 @@ impl Server {
 
     /// The first edit a bridge's `unsaved` reply lists as unwritten (`unwrittenEdits`, see
     /// UnwrittenOf in Sync.luau) that the files of its target do not hold now (see `Tree::holds`),
-    /// with why two-way sync did not write it. Every one counts where the target does not sync with
-    /// Hangar now. Checked once, as the lane closes, after a file written just before reached the
-    /// tree. Instances the reply left unhashed (`unhashed`) are asked for in pages of `unwrittenOf`;
-    /// one Studio does not answer for stays unchecked, so unwritten. Untrusted: an entry with no id
-    /// is skipped.
-    fn unwritten_edit(&self, bridge: u64, reply: &Value) -> Option<(String, NotWritten)> {
+    /// with why two-way sync did not write it. The files are Hangar sync's tree `sync`, once a file
+    /// written just before reached it, or else those `read` as the Studio closes; every edit counts
+    /// with neither. Checked once, as the Studio closes. Instances the reply left unhashed
+    /// (`unhashed`) are asked for in pages of `unwrittenOf`; one Studio does not answer for stays
+    /// unchecked, so unwritten. Untrusted: an entry with no id is skipped.
+    fn unwritten_edit(
+        &self,
+        bridge: u64,
+        reply: &Value,
+        sync: Option<&Arc<HangarSync>>,
+        read: Option<&Tree>,
+    ) -> Option<(String, NotWritten)> {
         const MAX_INSTANCES: usize = 100_000;
         // As many as one `unwrittenOf` answers (MAX_HASHED in Sync.luau).
         const PAGE: usize = 500;
         let listed = reply.get("unwrittenEdits")?.as_array()?;
-        let sync = {
-            let state = self.lock();
-            let target = state.bridges.get(&bridge).and_then(|b| b.target.clone());
-            target.and_then(|id| state.targets.get(&id)?.hangar.clone())
-        };
-        if let Some(sync) = sync.as_ref().filter(|_| !listed.is_empty()) {
+        if let Some(sync) = sync.filter(|_| !listed.is_empty()) {
             sync.settle();
         }
         // The first edit of `entries`, each with its instance as Studio has it, the files do not hold.
         let unheld = |entries: Vec<(&Value, StudioState)>| {
             // Taken once the server's lock is let go (see HangarSync), and never across a command.
-            let tree = sync.as_ref().map(|sync| sync.tree());
+            let synced = sync.map(|sync| sync.tree());
+            let tree = synced.as_deref().or(read);
             entries.into_iter().find_map(|(entry, studio)| {
                 let id = entry.get("id")?.as_str()?;
                 entry.get("edits")?.as_object()?.iter().find_map(|(key, edit)| {
-                    let held = tree.as_ref().is_some_and(|tree| tree.holds(id, key, &studio));
+                    let held = tree.is_some_and(|tree| tree.holds(id, key, &studio));
                     let why = match edit.get("why").and_then(Value::as_str) {
                         Some("unsent") => NotWritten::Unsent,
                         Some("unanswered") => NotWritten::Unanswered,
@@ -2587,17 +2608,22 @@ impl Server {
     }
 
     /// The first of `edits`, the service edits a bridge's `unsaved` reply lists, as `Edited::Service`
-    /// names it. Untrusted: entries that are not a service and a property or attribute are skipped.
-    fn service_edit(edits: &[Value]) -> Option<String> {
+    /// names it, that the `files` do not hold: another tool (Rojo, Argon) sets a service's values
+    /// from them too. Checked by the service's `id` and `hashes` as the reply has them (see
+    /// `Tree::holds`). Untrusted: entries that are not a service and a property or attribute are
+    /// skipped.
+    fn service_edit(edits: &[Value], files: Option<&Tree>) -> Option<String> {
         const MAX_EDITS: usize = 1000;
         edits.iter().take(MAX_EDITS).find_map(|edit| {
             let service = edit.get("service")?.as_str()?;
             let text = |key: &str| edit.get(key).and_then(Value::as_str);
-            match (text("property"), text("attribute")) {
-                (Some(property), _) => Some(format!("{service} ({property})")),
-                (None, Some(attribute)) => Some(format!("{service} (attribute {attribute})")),
-                (None, None) => None,
-            }
+            let (what, key) = match (text("property"), text("attribute")) {
+                (Some(property), _) => (format!("{service} ({property})"), property.to_string()),
+                (None, Some(attribute)) => (format!("{service} (attribute {attribute})"), format!("@{attribute}")),
+                (None, None) => return None,
+            };
+            let held = files.zip(text("id")).is_some_and(|(tree, id)| tree.holds(id, &key, &studio_state(edit)));
+            (!held).then_some(what)
         })
     }
 

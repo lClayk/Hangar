@@ -587,19 +587,21 @@ enum Silent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ending {
     /// Save what lives only there, which no file holds (see `Engine::save_studio_only`), then end it
-    /// by force: a lane's Studio, and a place's own on a place file Hangar built for Hangar Sync.
+    /// by force, or keep it open saying why: a lane's Studio, and a place's own on a place file
+    /// Hangar built, whatever syncs it (Hangar reads Rojo's and Argon's files as they do). A lane a
+    /// custom sync command syncs, whose files Hangar cannot read, ends saying nothing was saved.
     Saved,
     /// Ask Studio to close as its own close button does, so it asks to save what is unsaved: a
-    /// place's own Studio on its published place, whose edits only Studio saves, or syncing with
-    /// another tool, where Hangar cannot tell what lives only there.
+    /// place's own Studio on its published place, whose edits only Studio saves, or on a place file
+    /// a custom sync command syncs.
     Asked,
 }
 
 impl Ending {
     fn of(id: &TargetId, place: &StudioPlace, mode: &SyncMode) -> Ending {
         match (&id.lane, place, mode) {
-            (Some(_), _, _) | (None, StudioPlace::Local { .. }, SyncMode::Hangar) => Ending::Saved,
-            _ => Ending::Asked,
+            (None, StudioPlace::Published { .. }, _) | (None, _, SyncMode::Custom { .. }) => Ending::Asked,
+            _ => Ending::Saved,
         }
     }
 }
@@ -2092,18 +2094,23 @@ impl Engine {
             return Err(error.into());
         }
         let why = match place {
-            StudioPlace::Published { .. } => "Hangar cannot save a published place's own edits",
-            StudioPlace::Local { .. } => "only Hangar sync tells Hangar what lives only in a Studio",
+            StudioPlace::Published { .. } => "Hangar cannot save a published place's own edits.",
+            StudioPlace::Local { .. } => {
+                "a custom sync command syncs it, so Hangar cannot tell what lives only there. Saving there keeps \
+                 only Hangar's copy of the place, which the next open builds again from the files: keep work in the \
+                 files, or use File > Save to File As."
+            }
         };
         Ok(Some(format!(
-            "Studio closes as with its own close button, asking first to save anything unsaved there: {why}."
+            "Studio closes as with its own close button, asking first to save anything unsaved there: {why}"
         )))
     }
 
     /// Before Hangar ends a Studio that syncs in `mode` (see `Ending::Saved`), saves what lives only
     /// there, which no file holds, in `folder` (see `crate::unsaved`), as its Edit-mode `bridge` says
-    /// it (bridge 21), or as `silent` tells without one. Answers what it did, in a sentence: what it
-    /// saved where, or that a lane in another sync mode cannot tell. None when nothing lived only
+    /// it (bridge 21), or as `silent` tells without one. Its files are read with `mode`'s rules (see
+    /// `Server::studio_only`). Answers what it did, in a sentence: what it saved where, or that a
+    /// custom sync command's lane cannot tell. None when nothing lived only
     /// there. Fails, and the Studio must stay open, when Studio could not say (an older bridge, no
     /// answer from a Studio that may hold work, no record of what it opened with), an edit there is
     /// accounted for by no file and no model (see `edited`), the models could not be written, or it
@@ -2118,11 +2125,8 @@ impl Engine {
         folder: &Path,
         discard: bool,
     ) -> Result<Option<String>, NotClosed> {
-        if *mode != SyncMode::Hangar {
-            return Ok(Some(format!(
-                "Hangar cannot tell what lived only in its Studio, which synced with {}, so nothing there was saved.",
-                mode.label()
-            )));
+        if let SyncMode::Custom { .. } = mode {
+            return Ok(Some(CUSTOM.into()));
         }
         let Some(bridge) = bridge else {
             return match silent {
@@ -2136,7 +2140,7 @@ impl Engine {
         // up to CAPTURES of them. The last is asked about like the rest.
         let (mut since, mut said) = (None, None);
         for capture in 0..=CAPTURES {
-            let found = match self.server.studio_only(bridge, since)? {
+            let found = match self.server.studio_only(bridge, since, dialect(mode))? {
                 StudioOnly::Unknown => return Err(NO_RECORD.into()),
                 StudioOnly::Unchanged => return Ok(said),
                 // Edited while the last one saved too: this capture is not saved.
@@ -2145,7 +2149,7 @@ impl Engine {
             };
             if let Some(changed) = found.edited.as_ref().filter(|_| !discard) {
                 let until = if *changed == Edited::Older { Until::Updated } else { Until::Acted };
-                return Err(NotClosed { error: edited(changed), until });
+                return Err(NotClosed { error: edited(changed, mode), until });
             }
             let saved = unsaved::save(folder, &found, SystemTime::now())?;
             let lost = found.edited.as_ref().map(|edited| match edited {
@@ -2155,7 +2159,7 @@ impl Engine {
                 ),
                 Edited::Untracked | Edited::Older => LOST_UNTRACKED.to_string(),
                 Edited::Unwritten(changed, _) => {
-                    format!("Its edits two-way sync did not write, first {changed}, are lost, as discard asked.")
+                    format!("Its edits the files do not hold, first {changed}, are lost, as discard asked.")
                 }
                 Edited::Service(changed) => {
                     format!("Its edits to services' own properties, first {changed}, are lost, as discard asked.")
@@ -2709,6 +2713,11 @@ const STOPPED: &str = "Its Hangar bridge stopped answering, so it cannot say wha
 const UNHEARD: &str = "Its Hangar bridge has not answered yet (Studio may still be loading, or Hangar restarted since \
                        it opened), so it cannot say what lives only there.";
 
+/// What closing a lane a custom sync command syncs says: Hangar cannot read where that command puts
+/// files, so it ends the Studio as it is (see `Ending::Saved`).
+const CUSTOM: &str = "A custom sync command syncs it, so Hangar cannot tell what lived only in its Studio, and \
+                      nothing there was saved.";
+
 /// Why a lane's Studio cannot say what lives only there: its bridge has no record of what it opened
 /// with (see `opened` in Sync.luau), as after a bridge update that `shared` did not outlive.
 const NO_RECORD: &str = "Its Hangar bridge has no record of what the Studio opened with, so it cannot tell what \
@@ -2731,8 +2740,8 @@ const LOST_UNTRACKED: &str = "Any edits its Hangar bridge did not see, which no 
 /// cannot tell (see `Edited`). A published lane's place file is Hangar's copy, which the next lane
 /// open builds again, so saving it there keeps nothing. Never advises publishing: that Studio holds
 /// a working copy's unreviewed state. What two-way sync did not write, and a service's own
-/// property, last only in the files.
-fn edited(changed: &Edited) -> String {
+/// property, last only in the files; in `mode`, the way to get them there.
+fn edited(changed: &Edited, mode: &SyncMode) -> String {
     let what = match changed {
         Edited::First(changed) => {
             format!("its Studio changed that place's own instances, which closing cannot save (first {changed})")
@@ -2754,11 +2763,27 @@ fn edited(changed: &Edited) -> String {
                  says why). To keep it, make that change in the files, so Hangar writes it from there"
             );
         }
+        // Another tool's Studio (Rojo, Argon, none) sends Hangar no edit, so each is unsent.
         Edited::Unwritten(changed, hangar_server::NotWritten::Unsent) => {
-            return format!(
-                "Two-way sync was off when its Studio made an edit, so it never reached the files (first {changed}). \
-                 To keep it, turn two-way sync on, which sends it, or make that change in the files"
-            );
+            return match mode {
+                SyncMode::Hangar => format!(
+                    "Two-way sync was off when its Studio made an edit, so it never reached the files (first \
+                     {changed}). To keep it, turn two-way sync on, which sends it, or make that change in the files"
+                ),
+                SyncMode::Rojo => format!(
+                    "Its Studio made an edit the files do not hold, and Rojo writes no Studio edit to them (first \
+                     {changed}). To keep it, pull it into the files (Pull, or sync rojo pull), or make that change \
+                     in the files"
+                ),
+                SyncMode::Argon => format!(
+                    "Its Studio made an edit Argon has not written to the files (first {changed}). To keep it, let \
+                     Argon's two-way sync write it, or make that change in the files"
+                ),
+                SyncMode::Custom { .. } | SyncMode::None => format!(
+                    "Its Studio made an edit the files do not hold, and nothing writes Studio's edits to them \
+                     (first {changed}). To keep it, make that change in the files"
+                ),
+            };
         }
         Edited::Unwritten(changed, hangar_server::NotWritten::Unanswered) => {
             return format!(
@@ -3019,8 +3044,9 @@ mod tests {
         let save = |mode: &SyncMode, silent| engine.save_studio_only(mode, None, silent, dir.path(), false);
         assert_eq!(save(&SyncMode::Hangar, Silent::Unused), Ok(None));
         assert_eq!(save(&SyncMode::Hangar, Silent::Unheard), Err(UNHEARD.into()), "it stays open");
-        let rojo = save(&SyncMode::Rojo, Silent::Unheard).unwrap().unwrap();
-        assert!(rojo.contains("synced with Rojo"), "a Rojo lane cannot tell, so it closes as before: {rojo}");
+        assert_eq!(save(&SyncMode::Rojo, Silent::Unheard), Err(UNHEARD.into()), "a Rojo lane tells as well");
+        let custom = SyncMode::Custom { command: "sync {project}".into() };
+        assert_eq!(save(&custom, Silent::Unheard), Ok(Some(CUSTOM.into())), "only a custom command cannot tell");
     }
 
     #[test]
@@ -3028,10 +3054,13 @@ mod tests {
         let (place, lane) = (TargetId::place("Lobby"), TargetId::lane("Lobby", "a1"));
         let local = StudioPlace::Local { file: "Lobby.rbxl".into() };
         let published = StudioPlace::Published { place_id: 123456, universe_id: 1 };
-        assert_eq!(Ending::of(&place, &local, &SyncMode::Hangar), Ending::Saved, "a file Hangar built");
+        let custom = SyncMode::Custom { command: "sync {project}".into() };
+        for mode in [SyncMode::Hangar, SyncMode::Rojo, SyncMode::Argon, SyncMode::None] {
+            assert_eq!(Ending::of(&place, &local, &mode), Ending::Saved, "a file Hangar built, read as {mode:?}");
+        }
         assert_eq!(Ending::of(&place, &published, &SyncMode::Hangar), Ending::Asked, "only Studio saves it");
-        assert_eq!(Ending::of(&place, &local, &SyncMode::Rojo), Ending::Asked, "Hangar cannot tell");
-        assert_eq!(Ending::of(&lane, &published, &SyncMode::Rojo), Ending::Saved, "a lane saves or says why");
+        assert_eq!(Ending::of(&place, &local, &custom), Ending::Asked, "Hangar cannot read a command's files");
+        assert_eq!(Ending::of(&lane, &published, &custom), Ending::Saved, "a lane saves or says why");
     }
 
     #[test]

@@ -2866,7 +2866,8 @@ export type StudioOnly = { parent: Instance, children: { Instance } }
 -- Hangar to check against the files (see UnwrittenOf).
 -- `services`: each service property and attribute that differs from its state at open, which
 -- Hangar's own writes from the files move along (see absorb): Studio cannot copy a service and two-way
--- sync never writes its properties, so each is an edit closing loses.
+-- sync never writes its properties, so each is an edit closing loses, unless the files hold it (another
+-- tool sets a service's values from them too), which Hangar checks.
 export type Unsaved = {
 	groups: { StudioOnly },
 	terrain: Terrain?,
@@ -2877,8 +2878,15 @@ export type Unsaved = {
 	unwrittenEdits: { UnwrittenOf },
 	services: { ServiceEdit },
 }
--- A service's property or attribute that changed in this Studio (see Unsaved).
-export type ServiceEdit = { service: string, property: string?, attribute: string? }
+-- A service's property or attribute that changed in this Studio (see Unsaved), with the service's
+-- `id` and `hashes` as UnwrittenOf has them, where it is synced, for Hangar to check against the files.
+export type ServiceEdit = {
+	service: string,
+	property: string?,
+	attribute: string?,
+	id: string?,
+	hashes: { [string]: number }?,
+}
 
 -- An instance with edits in the close record (see Opened), for Hangar to check against the files
 -- as the lane closes (see Unsaved), so an edit the files hold now counts as written however it got
@@ -2946,25 +2954,49 @@ function Sync.unwrittenStates(list: any): { UnwrittenOf }
 	return found
 end
 
+-- The children of a node of `mapped` (see Sync.studioOnly), by name and class, each list in order.
+-- Untrusted: what is not a node is skipped.
+local function mappedChildren(node: any): { [string]: { any } }
+	local byKey: { [string]: { any } } = {}
+	local children = if type(node) == "table" then node[3] else nil
+	for _, child in if type(children) == "table" then children else {} do
+		if type(child) == "table" and type(child[1]) == "string" and type(child[2]) == "string" then
+			local key = child[1] .. "\0" .. child[2]
+			local alike = byKey[key] or {}
+			table.insert(alike, child)
+			byKey[key] = alike
+		end
+	end
+	return byKey
+end
+
 -- What lives only in this Studio, which no file holds (bridge 21): under the services `containers`
 -- names, each instance neither in the map nor in the baseline, under the nearest one that is, by
 -- that parent, and Terrain when it changed. What cannot be saved (not Archivable) is left out. Nil
--- when this Studio cannot tell (see opened). Edits to baseline instances are only noted, in a
--- published lane (`changed`), edits two-way sync did not write listed for Hangar to check
--- (`unwrittenEdits`), and services' own edits listed (`services`). `digest`: as Sync.collect takes
--- it, to tell whether Terrain changed since the place opened.
-function Sync.studioOnly(containers: { string }, digest: Digest): Unsaved?
+-- when this Studio cannot tell (see opened). With `mapped`, the files' tree by name and class
+-- (`[name, className, children]` per node, from the services down), the map is that instead of
+-- the ids: Hangar sends it where another tool (Rojo, Argon) or nothing syncs this Studio, whose
+-- ids are only what its build had. Each node takes the first child of its name and class, as a
+-- build over a place does. Edits to baseline instances are only noted, in a published lane
+-- (`changed`), edits two-way sync did not write listed for Hangar to check (`unwrittenEdits`), and
+-- services' own edits listed (`services`). `digest`: as Sync.collect takes it, to tell whether
+-- Terrain changed since the place opened.
+function Sync.studioOnly(containers: { string }, digest: Digest, mapped: any?): Unsaved?
 	local record = opened
 	if not record then
 		return nil
 	end
 	local known = record.baseline
 	local found: { StudioOnly } = {}
-	local function visit(parent: Instance)
+	local byPath = type(mapped) == "table"
+	local function visit(parent: Instance, node: any)
 		local group: StudioOnly? = nil
+		local alike: { [string]: { any } } = if byPath then mappedChildren(node) else {}
 		for _, child in parent:GetChildren() do
-			if idOf[child] or known[child] then
-				visit(child)
+			local list = alike[child.Name .. "\0" .. child.ClassName]
+			local match = if list then table.remove(list, 1) else nil
+			if match or (not byPath and idOf[child]) or known[child] then
+				visit(child, match)
 			elseif child.Archivable then
 				if not group then
 					group = { parent = parent, children = {} }
@@ -2974,10 +3006,12 @@ function Sync.studioOnly(containers: { string }, digest: Digest): Unsaved?
 			end
 		end
 	end
+	local services = mappedChildren({ "", "DataModel", mapped })
 	for _, name in containers do
 		local service = game:FindService(name)
 		if service then
-			visit(service)
+			local list = services[service.Name .. "\0" .. service.ClassName]
+			visit(service, if list then list[1] else nil)
 		end
 	end
 	local terrain = terrainOf()
@@ -3000,14 +3034,22 @@ function Sync.studioOnly(containers: { string }, digest: Digest): Unsaved?
 	local before, now = record.services or {}, stateOfServices(containers)
 	for _, name in containers do
 		local was, is = before[name], now[name]
+		local service = game:FindService(name)
+		local id = if service then idOf[service] else nil
+		local hashes: { [string]: number }? = nil
 		if was and is then
 			local function compare(key: string)
 				if not same(was[key], is[key]) then
 					local attribute = string.sub(key, 1, 1) == "@"
+					if id and not hashes then
+						hashes = unwrittenOf(id, {}, true).hashes
+					end
 					table.insert(edits, {
 						service = name,
 						property = if attribute then nil else key,
 						attribute = if attribute then string.sub(key, 2) else nil,
+						id = id,
+						hashes = hashes,
 					})
 				end
 			end
@@ -3021,6 +3063,7 @@ function Sync.studioOnly(containers: { string }, digest: Digest): Unsaved?
 			end
 		end
 	end
+	table.clear(hashedTexts)
 	return {
 		groups = found,
 		terrain = if terrain and changed and cells > 0 then terrain else nil,

@@ -864,7 +864,7 @@ notice and that row then say so, once.
   which the bridge removes. It answers `{ "known", "groups", "terrain", "published", "changed",
   "accounted", "unwrittenEdits", "cleared", "services" }`; `groups` and `terrain` count the models and
   tiles it posted, and close stays open when fewer arrived;
-  `known` is false without a baseline (Rojo, Argon, or a
+  `known` is false without a baseline (a
   reload that `shared` did not outlive), `changed` names a published lane's first edit,
   `accounted` says the record saw every edit since the Studio opened (a record an older bridge left
   in `shared` lacks the unwritten edits or the services' state, so Hangar cannot tell),
@@ -877,7 +877,15 @@ notice and that row then say so, once.
   file watcher, so a file saved just before counts, then compares those with the files and names
   the first edit they do not hold, saying why it went unwritten. `cleared` says Terrain lost every cell, and `services` lists each service property and
   attribute that differs from the state at open, as `{ "service", "property" }` or `{ "service",
-  "attribute" }`, each an edit closing loses. The app
+  "attribute" }`, with the service's `id` and `hashes` (as for an unwritten edit) where it is synced,
+  each an edit closing loses unless the files hold it now. Where Hangar does not sync the Studio
+  (Rojo, Argon, or no sync), it reads the target's files as the Studio closes, with the place's rules
+  (`Server::studio_only`), and sends their tree with `unsaved` as `mapped`, `[name, className,
+  children]` per node from the services down. The bridge then counts an instance as synced when the
+  files hold its path and class (each node takes the first sibling of its name and class, as a build
+  over a place does) instead of by its ids, which are only what its build had: the tool has added
+  and replaced instances since. The unwritten edits (each edit there is unsent, as no edit is sent
+  to Hangar) and service edits are checked against that tree. The app
   writes each group to `.hangar/unsaved/<time>/<parent>.rbxm` and Terrain to `Terrain.rbxm` there
   (tiles to `Terrain 1.rbxm` and on),
   in the lane's folder (`crates/places/src/unsaved.rs`), but not when the newest save there that
@@ -886,7 +894,8 @@ notice and that row then say so, once.
   answers `known` false, `changed`, `accounted` false, an edit the files do not hold, a service edit, or the write fails, the
   Studio stays open, unless the agent's `lane close` passed `discard` (which still saves the rest). No answer from a Studio that never
   reported closes it only when Hangar opened it hidden since it last started; studios.json keeps
-  each lane's sync mode, so a Rojo or Argon lane says it cannot tell, after a restart too. A hidden
+  each lane's sync mode, so a lane a custom command syncs, whose files Hangar cannot read, says it
+  cannot tell and closes saving nothing, after a restart too. A hidden
   Studio kept open that no session holds is shown.
 - **Close handshake.** `unsaved` reads `Sync.edits()` first, a count of the edits the Studio made
   (each edit to a synced instance, two-way sync on or off, each new instance in a synced service,
@@ -897,9 +906,9 @@ notice and that row then say so, once.
   too), so an edit made while the first capture serialized and uploaded is saved too. Each capture saved
   is asked about so, three at most: an edit made while the third saved keeps the Studio open. A reply
   without `stamp` (an older build) closes on its one capture. A place's own Studio Hangar opened
-  goes the same way on a place file Hangar built for Hangar sync (`Ending::Saved`); on a published
-  place, or synced with another tool, Hangar asks Studio to close as its close button does
-  (`WM_CLOSE`, Quit on macOS), so Studio's own save prompt guards it (`Ending::Asked`).
+  goes the same way on a place file Hangar built, whatever syncs it (`Ending::Saved`); on a
+  published place, or a place file a custom command syncs, Hangar asks Studio to close as its close
+  button does (`WM_CLOSE`, Quit on macOS), so Studio's own save prompt guards it (`Ending::Asked`).
 - **Older builds of 21.** A lane opened while a bridge update waits for every Studio to close runs
   the previous build, whose reply lacks `accounted` (and its unwritten edits; the oldest lack `services`
   too). Closing then goes by what that build reports, as it did (`Unchecked`): its models, Terrain
