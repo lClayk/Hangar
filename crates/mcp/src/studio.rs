@@ -1659,7 +1659,7 @@ fn rendered_text(rendered: &Rendered, asked: Option<u32>) -> String {
         })
         .collect();
     if let Some(video) = &rendered.video {
-        lines.splice(0..0, video_text(video));
+        lines = video_text(video).into_iter().chain(lines).collect();
     }
     if let Some(board) = &rendered.storyboard {
         let at: Vec<String> = board.at.iter().map(|ms| format!("{:.2}", f64::from(*ms) / 1000.0)).collect();

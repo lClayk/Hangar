@@ -418,7 +418,7 @@ fn fit(pixels: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
             let (left, right) = span(x, from_width, to_width);
             let mut sum = [0u32; 4];
             for row in top..bottom {
-                for pixel in pixels[(row * from_width + left) * 4..(row * from_width + right) * 4].chunks_exact(4) {
+                for pixel in pixels[(row * from_width + left) * 4..(row * from_width + right) * 4].as_chunks::<4>().0 {
                     for (total, value) in sum.iter_mut().zip(pixel) {
                         *total += u32::from(*value);
                     }
@@ -452,7 +452,8 @@ fn still_slots(slots: u32, count: u32) -> Vec<u32> {
 fn still(bgra: &[u8], size: (u32, u32), width: u32, slot: u32) -> Frame {
     let width = width.clamp(1, size.0);
     let height = ((u64::from(size.1) * u64::from(width) / u64::from(size.0)) as u32).max(1);
-    let rgba = fit(bgra, size, (width, height)).chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+    let fitted = fit(bgra, size, (width, height));
+    let rgba = fitted.as_chunks::<4>().0.iter().flat_map(|[b, g, r, _]| [*r, *g, *b, 255]).collect();
     Frame { width, height, rgba, label: None, at: slot * 1000 / FPS }
 }
 
