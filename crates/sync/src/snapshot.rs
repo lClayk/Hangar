@@ -250,7 +250,7 @@ pub(crate) const DEFAULT_RULES: &[(&str, Middleware, &str)] = {
 /// Argon's built-in sync rules, in its order (`default_sync_rules` in Argon's constants.rs): pattern,
 /// childPattern, middleware, suffix (without one the last extension is stripped) and excludes. The
 /// `.src` childPatterns are Argon's legacy init files.
-const ARGON_RULES: &[(&str, &str, Middleware, Option<&str>, &[&str])] = {
+const ARGON_RULES: &[ArgonRule] = {
     use Middleware::*;
     use ScriptKind::*;
     &[
@@ -282,6 +282,8 @@ const ARGON_RULES: &[(&str, &str, Middleware, Option<&str>, &[&str])] = {
         ("*.rbxmx", "init.rbxmx", Rbxmx, None, &[]),
     ]
 };
+
+type ArgonRule = (&'static str, &'static str, Middleware, Option<&'static str>, &'static [&'static str]);
 
 /// Whose rules turn files into instances. Hangar reads a project as Rojo does, unless Argon syncs
 /// the place. Argon has built-in rules of its own (`ARGON_RULES`), a project's `syncRules` replace
