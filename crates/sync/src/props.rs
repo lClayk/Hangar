@@ -74,7 +74,7 @@ impl<'a> IntoIterator for &'a Props {
     type IntoIter = Iter<'a>;
 
     fn into_iter(self) -> Iter<'a> {
-        fn pair<'b>((name, value): &'b (String, Variant)) -> (&'b String, &'b Variant) {
+        fn pair((name, value): &(String, Variant)) -> (&String, &Variant) {
             (name, value)
         }
         self.0.iter().map(pair as fn(&'a (String, Variant)) -> (&'a String, &'a Variant))
