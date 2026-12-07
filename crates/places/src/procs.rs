@@ -19,14 +19,17 @@ pub fn no_window(command: &mut Command) {
 
 #[cfg(windows)]
 pub use platform::{
-    Job, children, connection_owner, kill_process, listeners, parent_process, process_name, studio_running, wait_exit,
+    Job, children, clients_of, connection_owner, kill_process, listeners, parent_process, process_name, studio_running,
+    wait_exit,
 };
 
 #[cfg(target_os = "macos")]
 #[path = "procs_macos.rs"]
 mod platform;
 #[cfg(target_os = "macos")]
-pub use platform::{Job, connection_owner, kill_process, listeners, parent_process, pids, process_name, wait_exit};
+pub use platform::{
+    Job, clients_of, connection_owner, kill_process, listeners, parent_process, pids, process_name, wait_exit,
+};
 
 /// The running processes `pid` started, even after it exited.
 #[cfg(target_os = "macos")]
@@ -137,6 +140,16 @@ mod platform {
             let rows = table(family, TCP_TABLE_OWNER_PID_CONNECTIONS).ok()?;
             rows.iter().find(|row| row.local == client && row.remote == server).map(|row| row.pid)
         })
+    }
+
+    /// The processes with a connection to one of `ports`, at the client end, IPv4 and IPv6.
+    pub fn clients_of(ports: &[u16]) -> io::Result<Vec<u32>> {
+        let mut clients = Vec::new();
+        for family in [AF_INET, AF_INET6] {
+            let rows = table(family, TCP_TABLE_OWNER_PID_CONNECTIONS)?;
+            clients.extend(rows.iter().filter(|row| ports.contains(&row.remote)).map(|row| row.pid));
+        }
+        Ok(clients)
     }
 
     /// Executable file name of a running process, or None.
