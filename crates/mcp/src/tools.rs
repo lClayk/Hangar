@@ -62,7 +62,8 @@ fn all() -> Vec<(Offered, Value)> {
                 "name": "task",
                 "description": "Lists your work in Hangar, which shows you once you name a task. title names or \
                     renames the current task, or starts the next once one is finished; goal says what done looks \
-                    like, and the user sees it under the title. outcome finishes it.",
+                    like, and the user sees it under the title. outcome finishes it. Without title or outcome: \
+                    your task and the others running in the game.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "title": {"type": "string", "description": "A few words"},
                     "goal": {"type": "string", "description": "What done looks like, in a sentence"},
@@ -261,7 +262,7 @@ fn all() -> Vec<(Offered, Value)> {
                     "children": {"type": "array", "items": {"type": "object"}},
                     "ops": {"type": "array", "items": {"type": "object"}},
                     "file": {"type": "string", "description": "For save and load: .rbxm or .rbxmx, relative to your \
-                        working directory"},
+                        working directory, or a full path in the folder you started in or the system's temp folder"},
                     "context": context,
                     "player": player}},
             }),
@@ -344,8 +345,8 @@ fn all() -> Vec<(Offered, Value)> {
                     "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Default png"},
                     "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG; default 90"},
                     "devices": {"type": "array", "maxItems": 6, "items": {}, "description": "Each a device id \
-                        (playtest simulate lists them) or {id, orientation, resolution: [w, h], density, scaling, \
-                        label}"},
+                        (playtest simulate or an unknown id's error lists them) or {id, orientation (landscape, \
+                        portrait or a ScreenOrientation), resolution: [w, h] for any size, density, scaling, label}"},
                     "seconds": {"type": "number", "minimum": 0.1, "maximum": 30, "description": "A storyboard over \
                         this long, or a video's length"},
                     "frames": {"type": "integer", "minimum": 2, "maximum": 16, "description": "For seconds and \
@@ -376,16 +377,19 @@ fn all() -> Vec<(Offered, Value)> {
                         players load; default 0"},
                     "code": {"type": "string", "description": "For run: Luau for the server"},
                     "client_code": {"type": "string", "description": "For run: Luau for each client"},
+                    "game": {"type": "boolean", "description": "For run: run code and client_code among the game's \
+                        scripts, as run_luau game does, so require gives the modules they hold"},
                     "args": {"description": "For run and start"},
                     "value": {"description": "For run and stop"},
                     "player": {"type": "string", "description": "For leave and simulate: whose client; all for \
                         every client (simulate)"},
                     "context": {"type": "string", "enum": ["edit", "client"], "description": "For simulate; \
                         default client"},
-                    "device": {"description": "For simulate: a device id, off (as before), or {id, orientation, \
+                    "device": {"description": "For simulate: a device id, off (as before), or {id, orientation \
+                        (landscape, portrait or a ScreenOrientation), \
                         resolution: [w, h], density, scaling}"},
-                    "network": {"description": "For simulate: great, good, poor, off (as before), or \
-                        {InboundNetworkMinDelayMs, OutboundNetworkMinDelayMs, InboundNetworkJitterMs, \
+                    "network": {"description": "For simulate: great, good, poor, off or false (no delay, jitter \
+                        or loss), or {InboundNetworkMinDelayMs, OutboundNetworkMinDelayMs, InboundNetworkJitterMs, \
                         OutboundNetworkJitterMs, InboundNetworkLossPercent, OutboundNetworkLossPercent}"}}},
             }),
         ),
@@ -441,10 +445,11 @@ fn all() -> Vec<(Offered, Value)> {
                         microprofiler), 10 (scene)"},
                     "native": {"type": "boolean", "description": "Include native frames"},
                     "plugin": {"type": "boolean", "description": "Include frames of plugins and Roblox's core scripts"},
-                    "file": {"type": "string", "description": "For script: save the raw profile here, in your \
-                        working directory"},
+                    "file": {"type": "string", "description": "For script: save the raw profile here, relative to \
+                        your working directory, or a full path in the folder you started in or the system's temp \
+                        folder"},
                     "dump": {"type": "string", "description": "For microprofiler: read this capture instead, a .gprx \
-                        in your working directory or one Hangar saved"},
+                        where file may be or one Hangar saved"},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "For memory"},
                     "mode": {"type": "string", "enum":
                         ["all", "instances", "scripts", "unparented", "triangles", "animations", "audio"]}}},
@@ -875,8 +880,9 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<Reply, String> 
     }
     let mut args = args.clone();
     let owner = match args.remove("owner") {
+        // Subagents pass theirs on every call; a tool that works in no lane has no use for it.
+        _ if !OWNED.contains(&name) => None,
         None => None,
-        Some(_) if !OWNED.contains(&name) => return Err(format!("{name} takes no owner")),
         Some(Value::String(owner)) if hangar_control::valid_owner(&owner) => Some(owner),
         Some(_) => return Err(format!("owner takes 1 to {} letters, digits, - and _.", hangar_control::MAX_OWNER)),
     };
@@ -888,7 +894,12 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<Reply, String> 
         Some(_) => return Err("game takes a game's name, as places lists it.".into()),
     };
     let (_running, named) = session.begin(game.as_deref())?;
-    let mut reply = hangar_control::with_owner(owner.clone(), || run_owned(session, name, &args))?;
+    let reply = hangar_control::with_owner(owner.clone(), || run_owned(session, name, &args));
+    // A game named here is the session's now even when the call fails, so either reply says so.
+    let mut reply = match (reply, &named) {
+        (Err(error), Some(named)) => return Err(format!("{named}\n{error}")),
+        (reply, _) => reply?,
+    };
     if let Some(named) = named {
         reply.text = format!("{named}\n{}", reply.text);
     }

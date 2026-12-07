@@ -726,8 +726,9 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   StudioTestService, its end value, and what the last one returned), `input` (`CreateVirtualInput`,
   positions scaled from the client's last render, walking by held W, A, S and D steered from the
   camera), `simulate` (StudioDeviceSimulatorService, and
-  NetworkSettings in a client, both put back by `off`, `reset` and on unload; Studio saves its
-  NetworkSettings with its own settings, so they must go back), `profile`
+  NetworkSettings in a client, both put back by `reset` and on unload, a device by `off` too, while
+  network `off` simulates nothing; Studio saves its NetworkSettings with its own settings, so they
+  must go back), `profile`
   (ScriptProfilerService), `memory` (Stats by DeveloperMemoryTag), `scene` (SceneAnalysisService),
   `breakpoint` (ScriptDebuggerService) and `generate` (GenerationService). `search` takes `match`
   (`exact`, `any_case`, `pattern`) for source; `inspect` of the DataModel adds `place`.

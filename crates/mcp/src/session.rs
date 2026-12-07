@@ -32,6 +32,10 @@ use hangar_control::{
 };
 use hangar_server::{Attach, Connection, Event, Host, OutputBatch, Poll, Route, Server, TargetId};
 
+/// Where a file `Session::file` refused must be, after the argument's name.
+pub const OUTSIDE: &str =
+    "must be inside your working directory, the game folder you named, or the system's temp folder";
+
 pub struct Session {
     port: u16,
     cwd: PathBuf,
@@ -127,11 +131,20 @@ impl Session {
         self.port
     }
 
-    /// Where the agent works, which every file a tool takes must be inside and a relative one starts
-    /// from: its working directory, or the folder of the game it works in from outside every game
-    /// folder (`Registered::folder`), since it works there as if from that folder.
+    /// Where the agent works, which a relative file a tool takes starts from: its working directory,
+    /// or the folder of the game it works in from outside every game folder (`Registered::folder`),
+    /// since it works there as if from that folder.
     pub fn folder(&self) -> PathBuf {
         self.registered().and_then(|registered| registered.folder).unwrap_or_else(|| self.cwd.clone())
+    }
+
+    /// A file the agent names for a tool to read or write itself (a model, a profile): relative to
+    /// `folder`, and inside it, the working directory the client started in, or the system's temp
+    /// folder, where agents keep scratch files. None anywhere else (`OUTSIDE` says so).
+    pub fn file(&self, file: &str) -> Option<PathBuf> {
+        let folder = self.folder();
+        let path = folder.join(file);
+        [folder, self.cwd.clone(), std::env::temp_dir()].iter().find_map(|root| hangar_sync::inside(root, &path))
     }
 
     /// Records the MCP client and connects, without waiting for a Hangar app it has to start.
@@ -521,5 +534,20 @@ impl Drop for Hosted {
             control.close();
         }
         self.server.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_named_file_is_in_the_working_directory_or_the_temp_folder() {
+        let session = Session::new(0, PathBuf::from("C:/MyGame"));
+        assert_eq!(session.file("out/profile.json"), Some(PathBuf::from("C:/MyGame/out/profile.json")));
+        let scratch = std::env::temp_dir().join("agent").join("profile.json");
+        assert_eq!(session.file(&scratch.to_string_lossy()), Some(scratch));
+        assert_eq!(session.file("../Elsewhere/profile.json"), None);
+        assert_eq!(session.file("C:/Elsewhere/profile.json"), None);
     }
 }

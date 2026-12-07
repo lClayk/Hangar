@@ -459,7 +459,7 @@ mod tests {
         // An owner's calls run as that owner in the host, which gives it a lane of its own.
         assert!(text(&replies["10"]).starts_with("Lane 2 of Lobby"), "{}", text(&replies["10"]));
         assert_eq!(text(&replies["11"]), "owner takes 1 to 32 letters, digits, - and _.");
-        assert_eq!(text(&replies["12"]), "skill takes no owner");
+        assert_eq!(text(&replies["12"]), "Use tabs.", "a tool that works in no lane ignores owner");
         assert_eq!(replies["null"]["error"]["code"], -32700);
 
         let calls = fake.calls.lock().unwrap().clone();
@@ -471,7 +471,10 @@ mod tests {
         assert_eq!(calls.last().unwrap(), &json!(["end", 1, null]));
         let mut ops = fake.ops();
         ops.sort();
-        assert_eq!(ops, ["approval", "end", "lane", "lane", "open_place", "register", "request", "skill", "task"]);
+        assert_eq!(
+            ops,
+            ["approval", "end", "lane", "lane", "open_place", "register", "request", "skill", "skill", "task"]
+        );
     }
 
     #[test]

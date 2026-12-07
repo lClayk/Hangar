@@ -2094,6 +2094,35 @@ impl Hub {
         (self.changed)();
     }
 
+    /// `task` with nothing to set: the session's own task, then the others running in its game, so
+    /// an agent that just named the game sees who works there.
+    fn tasks(&self, session: SessionId) -> Result<String, ControlError> {
+        let mut state = self.lock();
+        let (workspace, current) = self.working(&mut state, session)?;
+        let (w, a) = find(&state.account, workspace, current).ok_or_else(|| ControlError::bad("The agent is gone"))?;
+        let agents = &state.account.workspaces[w].agents;
+        let yours = &agents[a];
+        let mut text = match (yours.started, yours.phase) {
+            (true, Phase::Running) if yours.goal.is_empty() => format!("Your task: {}.", yours.title),
+            (true, Phase::Running) => format!("Your task: {}. Goal: {}", yours.title, yours.goal),
+            (true, phase) => {
+                let word = if phase == Phase::Failed { "failed" } else { "done" };
+                format!("Your last task, {}, is {word}; title starts the next.", yours.title)
+            }
+            (false, _) => "You have no task yet; title names one when you start work on the game.".to_string(),
+        };
+        let others: Vec<_> = agents.iter().filter(|o| o.id != current && o.started && o.live()).collect();
+        if others.is_empty() {
+            text.push_str("\nNo other task runs in this game.");
+        } else {
+            text.push_str("\nOther tasks running in this game:");
+            for other in others {
+                text.push_str(&format!("\n- {} ({})", other.title, other.client));
+            }
+        }
+        Ok(text)
+    }
+
     /// The session's workspace and current entry. If the user removed that entry while the session
     /// went on, a fresh one under the client's name takes its place, so its work is still recorded.
     /// A session outside every game has none (see `in_game`).
@@ -2765,7 +2794,7 @@ impl Handler for Hub {
         self.refresh_diff(session);
         let title = call.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
         if title.is_none() && call.outcome.is_none() {
-            return Err(ControlError::bad("Pass title to name your task, or outcome to finish it."));
+            return self.tasks(session);
         }
         let reply = {
             let mut state = self.lock();
@@ -5338,6 +5367,9 @@ mod tests {
             (a.started, a.settled)
         };
         assert_eq!(entry(first), (false, false), "not listed until it starts a task");
+        let listed = hub.task(session, task(None, None)).unwrap();
+        assert!(listed.starts_with("You have no task yet"), "{listed}");
+        assert_eq!(entry(first), (false, false), "asking lists nothing");
 
         // Work is recorded without a task: a cloud call the game's rule denies.
         hub.command(Command::SetRule { workspace, env: Env::Live, action: Action::ReadData, rule: Rule::Deny });
@@ -5349,6 +5381,9 @@ mod tests {
         hub.task(session, task(Some("Fix the shop door"), None)).unwrap();
         assert_eq!(current(&hub, session), (first, "Fix the shop door".into(), Phase::Running));
         assert_eq!(entry(first), (true, false));
+        let listed = hub.task(session, task(None, None)).unwrap();
+        assert!(listed.starts_with("Your task: Fix the shop door.\nOther tasks running in this game:"), "{listed}");
+        assert!(listed.contains("\n- Shop purchase fix (Codex)"), "{listed}");
         let reply = hub.task(session, task(None, Some(TaskOutcome::Done))).unwrap();
         assert_eq!(reply, "Marked Fix the shop door done.");
         assert!(
