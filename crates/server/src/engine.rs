@@ -486,9 +486,9 @@ pub trait Host: Send + Sync + 'static {
     fn open_script(&self, _file: &Path) -> bool {
         false
     }
-    /// The last bridge left: one timed out or disconnected, or a Studio process closed, and none is
-    /// left. Called on the thread that saw it, without the server's lock held.
-    fn bridges_gone(&self) {}
+    /// A bridge connected, or some left: one timed out or disconnected, a playtest ended, or a Studio
+    /// process closed. Called on the thread that saw it, without the server's lock held.
+    fn bridges_changed(&self) {}
 }
 
 /// Hangar sync for one target: its tree and the watcher that refreshes it. The tree has a lock of
@@ -934,9 +934,10 @@ fn live(id: u64, bridge: &Bridge, link: &Link) -> bool {
     bridge.seen.elapsed() < BRIDGE_TTL || link.busy(id)
 }
 
-/// The fix for a Studio whose bridge is too old. Studio loads plugins only when it starts.
-const UPDATE_BRIDGE: &str = "Update the bridge (Hangar Settings > Agents, or plugin install with hangar-sync or \
-                             HangarMCP), then restart that Studio to load it.";
+/// The fix for a Studio whose bridge is too old. Studio reloads a plugin whose file changes.
+const UPDATE_BRIDGE: &str = "Update the bridge in Hangar Settings > Agents, or with plugin install in hangar-sync or \
+                             HangarMCP; open Studios reload it. Hangar updates a bridge it installed by itself once \
+                             no open Studio holds work its files do not.";
 
 /// Strip a hydrate's tree to what every bridge reads alike, for one before STATE_BRIDGE: names,
 /// classes and sources, without states or references, so it never matches them another way.
@@ -2461,6 +2462,36 @@ impl Server {
     /// cannot say. Any build of it can, so an older one is asked too, and closing goes by what it
     /// reports (see `Unchecked`).
     pub fn studio_only(&self, bridge: u64, since: Option<u64>, rules: Dialect) -> Result<StudioOnly, String> {
+        self.ask_unsaved(bridge, since, rules, false).map(|(found, _)| found)
+    }
+
+    /// Whether the Studio of `bridge` holds anything no file does, or cannot tell, as `studio_only`
+    /// would capture it, asked without sending any of it: Hangar installs a waiting bridge update
+    /// only while no Studio does (see `hangar_places::Engine::update_bridge`).
+    pub fn holds_studio_only(&self, bridge: u64, rules: Dialect) -> Result<bool, String> {
+        let (found, counted) = self.ask_unsaved(bridge, None, rules, true)?;
+        Ok(match found {
+            StudioOnly::Known(found) => {
+                counted
+                    || found.cleared
+                    || found.edited.is_some()
+                    || found.unchecked.is_some()
+                    || !found.models.is_empty()
+                    || !found.terrain.is_empty()
+            }
+            StudioOnly::Unknown | StudioOnly::Unchanged => true,
+        })
+    }
+
+    /// `studio_only`, and whether the reply counted any model or Terrain. With `check`, a bridge of
+    /// this build counts them and sends none; an older build ignores it and sends them all.
+    fn ask_unsaved(
+        &self,
+        bridge: u64,
+        since: Option<u64>,
+        rules: Dialect,
+        check: bool,
+    ) -> Result<(StudioOnly, bool), String> {
         use base64::Engine as _;
         self.require_by(bridge, UNSAVED_BRIDGE, "Saving it", Reported::said)?;
         let (sync, project) = {
@@ -2478,12 +2509,15 @@ impl Server {
         if let Some(tree) = &read {
             args.insert("mapped".into(), tree.shape());
         }
+        if check {
+            args.insert("check".into(), json!(true));
+        }
         let (reply, uploads) = self.link.run_uploading(bridge, "unsaved", Value::Object(args), UNSAVED_TIMEOUT)?;
         if reply.get("known") != Some(&Value::Bool(true)) {
-            return Ok(StudioOnly::Unknown);
+            return Ok((StudioOnly::Unknown, false));
         }
         if since.is_some() && reply.get("unchanged") == Some(&Value::Bool(true)) {
-            return Ok(StudioOnly::Unchanged);
+            return Ok((StudioOnly::Unchanged, false));
         }
         let published = reply.get("published") == Some(&Value::Bool(true));
         let cleared = reply.get("cleared") == Some(&Value::Bool(true));
@@ -2545,12 +2579,14 @@ impl Server {
         // What the reply counts must all have arrived, or a post Hangar did not keep loses work.
         let counted = |key: &str| reply.get(key).and_then(Value::as_u64);
         let arrived = |key: &str, count: usize| counted(key).is_none_or(|n| n == count as u64);
-        if !arrived("groups", models.len()) || !arrived("terrain", terrain.len()) {
+        if !check && (!arrived("groups", models.len()) || !arrived("terrain", terrain.len())) {
             return Err("Not all of what lives only in Studio reached Hangar, so none was saved. Close again.".into());
         }
+        // A build before tiles said `terrain` as true or false.
+        let any = |key: &str| counted(key).is_some_and(|n| n > 0) || reply.get(key) == Some(&Value::Bool(true));
         let stamp = reply.get("stamp").and_then(Value::as_u64);
         let known = Unsaved { models, terrain, cleared, published, edited, unchecked, stamp };
-        Ok(StudioOnly::Known(known))
+        Ok((StudioOnly::Known(known), any("groups") || any("terrain")))
     }
 
     /// The first edit a bridge's `unsaved` reply lists as unwritten (`unwrittenEdits`, see
@@ -2907,10 +2943,12 @@ impl Server {
             Some(divergences(&tree, &folder, id, diverged))
         });
         let now = Instant::now();
-        let (changed, logs, events, left) = {
+        let (changed, logs, events, left, moved) = {
             let mut guard = self.lock();
             let state = &mut *guard;
+            let count = state.bridges.len();
             let mut events = self.expire(state);
+            let expired = state.bridges.len() < count;
             let mut changed: HashSet<TargetId> = events.iter().filter_map(event_target).collect();
             let before = state.bridges.get(&id);
             let was_playing = before.is_some_and(|b| b.status.playtest.is_some());
@@ -3000,7 +3038,7 @@ impl Server {
             }
             let ended = poll.context == Context::Edit && was_playing && bridge.status.playtest.is_none();
             let studio = bridge.pid;
-            state.bridges.insert(id, bridge);
+            let joined = state.bridges.insert(id, bridge).is_none();
             // The playtest its Edit Studio ran is over: its server's bridge goes now, so a playtest
             // started next never takes it for its own while it would still count as live. Another
             // Studio's playtest on the target goes on.
@@ -3014,8 +3052,9 @@ impl Server {
                     !gone
                 });
             }
-            (changed, target.map(|t| (t, logs)), events, left)
+            (changed, target.map(|t| (t, logs)), events, left, joined || expired)
         };
+        let moved = moved || !left.is_empty();
         left.into_iter().for_each(|bridge| self.link.abandon(bridge));
         if let Some((target, logs)) = logs {
             for line in logs {
@@ -3025,6 +3064,9 @@ impl Server {
         events.into_iter().for_each(|event| self.host.emit(event));
         for target in &changed {
             self.changed(target);
+        }
+        if moved {
+            self.host.bridges_changed();
         }
     }
 
@@ -3081,8 +3123,8 @@ impl Server {
         self.after_leaving(gone.and_then(|b| b.studio_event(false)).into_iter().collect(), left);
     }
 
-    /// Forget the bridges of a Studio process that closed. With none left, `Host::bridges_gone` runs
-    /// even when its bridges had already timed out, now that its process is gone too.
+    /// Forget the bridges of a Studio process that closed. `Host::bridges_changed` runs even when its
+    /// bridges had already timed out, now that its process is gone too.
     pub fn forget_process(&self, pid: u32) {
         let (mut events, mut gone) = (Vec::new(), Vec::new());
         self.lock().bridges.retain(|id, b| {
@@ -3097,7 +3139,7 @@ impl Server {
         self.after_leaving(events, true);
     }
 
-    /// Say what bridges leaving changed; `left` when some did, which tells the host once none is left.
+    /// Say what bridges leaving changed; `left` when some did, which tells the host.
     fn after_leaving(&self, events: Vec<Event>, left: bool) {
         let targets: HashSet<TargetId> = events.iter().filter_map(event_target).collect();
         events.into_iter().for_each(|event| self.host.emit(event));
@@ -3105,9 +3147,24 @@ impl Server {
         if targets.is_empty() {
             self.bump();
         }
-        if left && self.lock().bridges.is_empty() {
-            self.host.bridges_gone();
+        if left {
+            self.host.bridges_changed();
         }
+    }
+
+    /// Each bridge with its Studio process, sorted, while every one is a live Edit-mode bridge with a
+    /// known process and no command running: what Hangar asks before it installs a waiting bridge
+    /// update (see `hangar_places::Engine::update_bridge`). None while any is not, such as during a
+    /// playtest.
+    pub fn bridges_at_rest(&self) -> Option<Vec<(u64, u32)>> {
+        let state = self.lock();
+        let mut found = Vec::with_capacity(state.bridges.len());
+        for (id, b) in &state.bridges {
+            let at_rest = b.context == Context::Edit && live(*id, b, &self.link) && !self.link.busy(*id);
+            found.push((*id, b.pid.filter(|_| at_rest)?));
+        }
+        found.sort_unstable();
+        Some(found)
     }
 
     /// Keep a batch of Studio's Output under the target whose Studio printed it.

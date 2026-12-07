@@ -133,7 +133,7 @@ pub fn install_bridge(plugins: &Path, data_dir: &Path) -> Result<String, String>
 /// Whether the plugin in `plugins` is an older bridge Hangar wrote (its record in bridge.json
 /// matches the file), which `install_bridge` may update. False for a plugin Hangar did not write,
 /// this build, or a newer bridge. Studio reloads a plugin whose file changes, so a host updates it
-/// only while no Studio runs (see `hangar_places::Engine::update_bridge`).
+/// only while no open Studio holds work its files do not (see `hangar_places::Engine::update_bridge`).
 pub fn bridge_outdated(plugins: &Path, data_dir: &Path) -> bool {
     installed_bridge(plugins, data_dir).is_some_and(|installed| installed.version() < BRIDGE_VERSION)
 }

@@ -1082,7 +1082,9 @@ end
 -- `services`: see Sync.studioOnly. `stamp` counts this Studio's edits when
 -- the capture began (Sync.edits). Hangar asks again with it as `args.since` just before it ends the
 -- Studio: `unchanged` true when no edit came since, or else a new capture, so an edit made while
--- this one serialized and uploaded is not lost.
+-- this one serialized and uploaded is not lost. `args.check`: only count `groups` and `terrain`,
+-- posting nothing, as Hangar asks before it installs a bridge update (see `holds_studio_only` in
+-- engine.rs).
 local function unsaved(args)
 	-- First: an edit from here on, even one the flush below waits through, moves it.
 	local stamp = Sync.edits()
@@ -1093,6 +1095,19 @@ local function unsaved(args)
 	local found = Sync.studioOnly(EXPORTED, terrainSum, args.mapped)
 	if not found then
 		return { known = false }
+	end
+	if args.check == true then
+		return {
+			known = true,
+			groups = #found.groups,
+			terrain = if found.terrain then 1 else 0,
+			published = found.published,
+			changed = found.changed,
+			accounted = found.accounted,
+			unwrittenEdits = found.unwrittenEdits,
+			cleared = found.cleared,
+			services = found.services,
+		}
 	end
 	-- The next post, and its size before base64.
 	local body: { groups: { any }, terrain: { string } }, size = { groups = {}, terrain = {} }, 0
@@ -2693,6 +2708,12 @@ if storage:GetAttribute(BASE_ATTRIBUTE) ~= nil then
 end
 local coreGui = game:GetService("CoreGui")
 local remembered = coreGui:GetAttribute(ACTIVE_ATTRIBUTE) == true
+-- Kept on CoreGui too, so a reloaded plugin (an updated bridge) still knows a published lane where
+-- `shared` lost its record (see Sync.collect).
+if overPublished then
+	coreGui:SetAttribute(BASE_ATTRIBUTE, "published")
+end
+overPublished = coreGui:GetAttribute(BASE_ATTRIBUTE) == "published"
 -- Left by an older bridge's active Studio whose place was saved.
 if storage:GetAttribute(ACTIVE_ATTRIBUTE) ~= nil then
 	setMarker(ACTIVE_ATTRIBUTE, nil)

@@ -712,7 +712,7 @@ impl Hub {
     }
 
     /// Settings shows how an install of the bridge plugin went: the window's or setup's, or an
-    /// update that waited for every Studio to close.
+    /// update that waited for the open Studios.
     fn bridge_installed(&self, result: Result<String, String>) {
         let fresh = bridge_status(&self.data);
         let update_waits = self.engine.bridge_update_waits();
@@ -1802,8 +1802,8 @@ impl Hub {
             // Said once, in the notice and on Settings' bridge row.
             EngineEvent::BridgeUpdated(result) => {
                 let result = result
-                    .map(|_| "Every Studio closed, so Hangar updated the bridge plugin to this build.".to_string())
-                    .map_err(|error| format!("Could not update the bridge plugin once every Studio closed: {error}"));
+                    .map(|_| "Hangar updated the bridge plugin to this build. Open Studios reload it.".to_string())
+                    .map_err(|error| format!("Could not update the bridge plugin: {error}"));
                 let (Ok(said) | Err(said)) = &result;
                 self.set_notice(said.clone());
                 self.bridge_installed(result);

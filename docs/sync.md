@@ -791,9 +791,19 @@ but Unsaved treats it as 20. Every build of 21 answers `unsaved`, so a lane Stud
 Hangar update still saves and closes. Messages name it "an older build of bridge 21", never 20. The
 same goes for the build recorded in `bridge.json` at install. As the app starts, it reinstalls the
 plugin when `bridge.json` says Hangar wrote the file there (its size matches) and its build is older
-(`Engine::update_bridge`); a plugin Hangar did not write, or a newer bridge, is left alone. While a
-Studio runs the update waits, as Settings' bridge row says, and goes in once the last one closes; a
-notice and that row then say so, once.
+(`Engine::update_bridge`); a plugin Hangar did not write, or a newer bridge, is left alone. Studio
+reloads a changed plugin in every open Studio, so while Studios run it goes in only once each is at
+rest and holds nothing its files do not (`studios_at_rest`): every running Studio process has a live
+Edit-mode bridge (past BRIDGE_TTL after the port began serving, only those Hangar opened must; another
+with none holds nothing of Hangar's, such as Studio's start page), none runs a playtest or a command
+(`Server::bridges_at_rest`), and each answers
+`unsaved` with `check` (counting, posting nothing; `Server::holds_studio_only`) with no models, no
+Terrain, no cleared Terrain, no unaccounted edit and nothing unchecked. A bridge that cannot answer
+(before 21, no record) keeps it waiting. The reloaded bridge finds its record in `shared`, or starts a
+fresh one with nothing lost; a published lane's mark is kept on CoreGui for that case. Until then the
+update waits, as Settings' bridge row says, and is tried again on a thread of its own whenever a bridge
+connects or leaves (`Host::bridges_changed`), and once BRIDGE_TTL after the port began serving, never
+on a timer; a notice and that row say once it went in.
 
 - **Hydrate.** Each key is compared alone, attributes and tags hash their sorted entries, and
   `refs` are compared (see Divergence). Siblings alike are still found by the sum of their hashes,
