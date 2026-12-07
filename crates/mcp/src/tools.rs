@@ -349,7 +349,8 @@ fn all() -> Vec<(Offered, Value)> {
                     "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Default png"},
                     "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG; default 90"},
                     "devices": {"type": "array", "maxItems": 6, "items": {}, "description": "Each a device id \
-                        (playtest simulate or an unknown id's error lists them) or {id, orientation (landscape, \
+                        (playtest simulate or an unknown id's error lists them; phone, tablet, desktop and \
+                        console pick a common one) or {id, orientation (landscape, \
                         portrait or a ScreenOrientation), resolution: [w, h] for any size, density, scaling, label}"},
                     "seconds": {"type": "number", "minimum": 0.1, "maximum": 30, "description": "A storyboard over \
                         this long, or a video's length"},
@@ -391,8 +392,8 @@ fn all() -> Vec<(Offered, Value)> {
                         every client (simulate)"},
                     "context": {"type": "string", "enum": ["edit", "client"], "description": "For simulate; \
                         default client"},
-                    "device": {"description": "For simulate: a device id, off (as before), or {id, orientation \
-                        (landscape, portrait or a ScreenOrientation), \
+                    "device": {"description": "For simulate: a device id (or phone, tablet, desktop, console), \
+                        off (as before), or {id, orientation (landscape, portrait or a ScreenOrientation), \
                         resolution: [w, h], density, scaling}"},
                     "network": {"description": "For simulate: great, good, poor, off or false (no delay, jitter \
                         or loss), or {InboundNetworkMinDelayMs, OutboundNetworkMinDelayMs, InboundNetworkJitterMs, \
@@ -998,6 +999,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         },
         "lane" => match args.get("action").and_then(Value::as_str) {
             Some("save") => session.call(&parse::<hangar_control::SaveStudio>(args)?),
+            Some("status") => Err("lane has no status: sync status lists the open Studios and lanes.".into()),
             _ => Ok(lane(cwd, session.call(&parse::<LaneCall>(args)?)?)),
         },
         "run_luau" => {

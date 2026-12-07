@@ -2022,11 +2022,14 @@ local function deviceIds(): { string }
 	return ids
 end
 
+-- Devices by the words agents use for them, each a common one of its kind.
+local DEVICES = { phone = "iphone_14", tablet = "ipad_10th_generation", desktop = "average_windows", console = "xbox" }
+
 -- Orientations by the words agents use for them.
 local ORIENTATIONS = { landscape = "LandscapeLeft", portrait = "Portrait" }
 
--- Apply a device: a built-in device id, "off", or {id, orientation, resolution = [w, h],
--- density, scaling} (enum names for orientation and scaling). An unknown id's error lists them.
+-- Apply a device: a built-in device id (or phone, tablet, desktop, console), "off", or {id,
+-- orientation, resolution = [w, h], density, scaling} (enum names for orientation and scaling). An unknown id's error lists them.
 function Tools.setDevice(device: any)
 	local service = simulator()
 	savedDevice = savedDevice or tostring(service:GetDeviceAsync())
@@ -2040,6 +2043,7 @@ function Tools.setDevice(device: any)
 	end
 	if spec.id ~= nil then
 		local id = tostring(spec.id)
+		id = DEVICES[string.lower(id)] or id
 		local ok, problem = pcall(function()
 			service:SetDeviceAsync(id)
 		end)

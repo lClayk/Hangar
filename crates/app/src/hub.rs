@@ -1916,6 +1916,20 @@ impl Hub {
 
     /// Whether `lane open` of `place` works in a connected Studio, as outside every game folder,
     /// rather than in a place of the session's game, or of the only game (see `in_game`).
+    /// `error` of a session outside every game whose `place` names one of the user's games or
+    /// their places, which it meant to work in: it says to name that game.
+    fn name_the_game(&self, error: String, place: Option<&str>) -> String {
+        let Some(place) = place.map(str::trim) else { return error };
+        let state = self.lock();
+        let games = &state.account.workspaces;
+        if let Some(w) = games.iter().find(|w| w.name.eq_ignore_ascii_case(place)) {
+            return format!("{error}\n{0} is a game in Hangar: pass game {0} to work in it.", w.name);
+        }
+        let has = |w: &&Workspace| w.places.iter().any(|p| p.name.eq_ignore_ascii_case(place));
+        let Some(w) = games.iter().find(has) else { return error };
+        format!("{error}\n{place} is a place of {0} in Hangar: pass game {0} to work in it.", w.name)
+    }
+
     fn picks_studio(&self, session: SessionId, place: Option<&str>) -> Result<bool, ControlError> {
         let state = self.lock();
         if Self::session(&state, session)?.workspace.is_some() {
@@ -3134,7 +3148,8 @@ impl Handler for Hub {
             // Outside every game a place is a connected Studio's, by its name or place ID, unless the
             // only game has a place of that name, which the session then gets (see `in_game`).
             LaneCall::Open { place, keep_cursor, .. } if self.picks_studio(session, place.as_deref())? => {
-                let bridge = pick_studio(&self.studio_choices(), place.as_deref()).map_err(ControlError::bad)?;
+                let bridge = pick_studio(&self.studio_choices(), place.as_deref())
+                    .map_err(|error| ControlError::bad(self.name_the_game(error, place.as_deref())))?;
                 return self.studio_lane(session, bridge, keep_cursor);
             }
             // A game with one place needs no name; with several the error names them.
@@ -6115,6 +6130,25 @@ mod tests {
         hub.lock().sessions.get_mut(&named.session).unwrap().lanes.clear();
         let obby = register_as(&hub, dir.path(), named.session, Some("Obby Rush")).unwrap();
         assert_eq!((obby.workspace.as_str(), obby.folder), ("Obby Rush", Some(normalize(&folder(&hub, 1)))));
+    }
+
+    #[test]
+    fn a_session_outside_every_game_that_names_a_game_as_its_place_is_told_to_name_the_game() {
+        let (dir, hub) = hub();
+        let outside = register(&hub, dir.path()).unwrap().session;
+        let open = |place: &str| LaneCall::Open {
+            place: Some(place.into()),
+            hidden: None,
+            keep_cursor: None,
+            separate: false,
+            studio: None,
+        };
+        let error = hub.lane(outside, open("mygame")).unwrap_err().message;
+        assert!(error.ends_with("MyGame is a game in Hangar: pass game MyGame to work in it."), "{error}");
+        let error = hub.lane(outside, open("Arena")).unwrap_err().message;
+        assert!(error.ends_with("Arena is a place of MyGame in Hangar: pass game MyGame to work in it."), "{error}");
+        let error = hub.lane(outside, open("Nowhere")).unwrap_err().message;
+        assert!(!error.contains("is a game in Hangar") && !error.contains("pass game"), "{error}");
     }
 
     #[test]
