@@ -618,9 +618,10 @@ mod tests {
             wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).unwrap();
             wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).unwrap();
             reader.SetCurrentMediaType(stream, None, &wanted).unwrap();
-            let mut sample: Option<IMFSample> = None;
+            // Read wants somewhere to put the stream's flags and the sample's time.
+            let (mut sample, mut flags, mut time): (Option<IMFSample>, u32, i64) = (None, 0, 0);
             for _ in 0..5 {
-                reader.ReadSample(stream, 0, None, None, None, Some(&mut sample)).unwrap();
+                reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample)).unwrap();
                 if sample.is_some() {
                     break;
                 }
