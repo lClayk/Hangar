@@ -724,7 +724,8 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   gsub over texts, for find and replace across scripts), `players` (waits for `count` ready players),
   `add_players`, `leave`, `test` (test args for the next playtest, which `playtest` passes to
   StudioTestService, its end value, and what the last one returned), `input` (`CreateVirtualInput`,
-  positions scaled from the client's last render), `simulate` (StudioDeviceSimulatorService, and
+  positions scaled from the client's last render, walking by held W, A, S and D steered from the
+  camera), `simulate` (StudioDeviceSimulatorService, and
   NetworkSettings in a client, both put back by `off`, `reset` and on unload; Studio saves its
   NetworkSettings with its own settings, so they must go back), `profile`
   (ScriptProfilerService), `memory` (Stats by DeveloperMemoryTag), `scene` (SceneAnalysisService),
@@ -944,7 +945,7 @@ base64; Hangar MCP refuses a larger model file before sending it. Start with
 | `sync` | `import` (`studio`, `path`, `name`), `select` (`path`), `build` (`path`) | as in the app |
 | `studio` | `{ "tool": "tree" \| "set" \| ..., "args", "context" }` | `{ result, wrote }`, see Bridge 8 |
 | `playtest` | `{ "action": "start", "players": 1 }` or `{ "action": "stop" }` | `{ running, players }` |
-| `output` | `{ "after", "limit", "level", "oldest" }` | `{ lines: [{ seq, level, context, text }] }`, the newest `limit` unless `oldest`; warnings and errors outlast other lines (500 beyond the 2000 kept); Hangar MCP's `studio_output` keeps `after` per session |
+| `output` | `{ "after", "limit", "level", "oldest" }` | `{ lines: [{ seq, level, context, text, plugin }] }`, the newest `limit` unless `oldest`; `plugin` marks a line another Studio plugin printed (its stack, or HttpService naming a plugin id); warnings and errors outlast other lines (500 beyond the 2000 kept); Hangar MCP's `studio_output` keeps `after` per session |
 | `render` | `{ "instance", "width", "context", "player", "format", "quality", "devices", "seconds", "frames" }` | `{ images: [{ path, width, height, label }], storyboard }` |
 
 The app answers these for the session's lane and everything else it offers; `hangar-sync serve`

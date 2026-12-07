@@ -61,6 +61,7 @@ pub fn luau_result(result: Result<Value, String>) -> LuauResult {
                     level: Level::Output,
                     context: LuauContext::Edit,
                     text: line.as_str().map_or_else(|| line.to_string(), str::to_string),
+                    plugin: false,
                 })
                 .collect();
             let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(true);

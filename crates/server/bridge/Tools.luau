@@ -1696,8 +1696,8 @@ local function virtual(): any
 		local ok, made = pcall(function()
 			return (UserInputService :: any):CreateVirtualInput()
 		end)
-		if not ok then
-			error(`This Studio cannot simulate input: {made}`, 0)
+		if not ok or made == nil then
+			error(`This Studio cannot simulate input: {if ok then "Roblox did not make it" else made}`, 0)
 		end
 		virtualInput = made
 	end
@@ -1718,6 +1718,108 @@ local function keyCode(name: any): Enum.KeyCode
 		error(`{tostring(name)} is not a KeyCode name (W, Space, E, LeftShift, One, Return...)`, 0)
 	end
 	return key
+end
+
+-- Roblox's refusal of input `name` (a key or button), with what to do about it.
+local function refused(name: string, problem: string): string
+	if string.find(problem, "core action", 1, true) then
+		return `{name} is bound to Roblox's own UI, so input cannot press it. Roblox keeps Escape, and the `
+			.. "number keys One to Zero while the default Backpack hotbar is on (StarterGui:SetCoreGuiEnabled("
+			.. "Enum.CoreGuiType.Backpack, false) frees them). Use another key, or call the game's code with run_luau."
+	end
+	return problem
+end
+
+-- Press (`isDown`) or release `name` through `send`. Roblox throws when a key or button is already in
+-- that state, so a press of one already down releases it first, and a release of one already up does
+-- nothing: presses and releases always pair up.
+local function sendState(name: string, isDown: boolean, send: (boolean) -> ())
+	local ok, problem = pcall(send, isDown)
+	if not ok and string.find(tostring(problem), "duplicate", 1, true) then
+		if not isDown then
+			return
+		end
+		ok, problem = pcall(function()
+			send(false)
+			send(true)
+		end)
+	end
+	if not ok then
+		error(refused(name, tostring(problem)), 0)
+	end
+end
+
+local function sendKey(input: any, key: Enum.KeyCode, isDown: boolean)
+	sendState(key.Name, isDown, function(down)
+		input:SendKey(down, key)
+	end)
+end
+
+-- The keys a player holds to walk each of eight ways, clockwise from forward: forward, forward and
+-- right, right, and so on round.
+local WALK_KEYS = {
+	{ Enum.KeyCode.W },
+	{ Enum.KeyCode.W, Enum.KeyCode.D },
+	{ Enum.KeyCode.D },
+	{ Enum.KeyCode.S, Enum.KeyCode.D },
+	{ Enum.KeyCode.S },
+	{ Enum.KeyCode.S, Enum.KeyCode.A },
+	{ Enum.KeyCode.A },
+	{ Enum.KeyCode.W, Enum.KeyCode.A },
+}
+-- Within this many studs of `to`, walk has arrived.
+local ARRIVED = 1
+
+-- The walking keys for `direction` (flat, in the world), seen from the camera as the player's
+-- controls see them.
+local function walkKeys(direction: Vector3): { Enum.KeyCode }
+	local view = workspace.CurrentCamera.CFrame
+	-- A camera looking straight down walks the way its top points.
+	local look = if math.abs(view.LookVector.Y) > 0.99 then view.UpVector else view.LookVector
+	local forward = Vector3.new(look.X, 0, look.Z).Unit
+	local right = Vector3.new(-forward.Z, 0, forward.X)
+	local turn = math.atan2(direction:Dot(right), direction:Dot(forward))
+	return WALK_KEYS[math.round(turn / (math.pi / 4)) % 8 + 1]
+end
+
+-- Hold the walking keys toward what `toward` answers each frame, until it answers nil (arrived) or
+-- `seconds` pass, then let go of every key whatever happened. Whether it arrived.
+local function steer(input: any, seconds: number, toward: () -> Vector3?): boolean
+	local held: { [Enum.KeyCode]: boolean } = {}
+	local deadline = os.clock() + seconds
+	local ok, arrived = pcall(function()
+		while os.clock() < deadline do
+			local direction = toward()
+			if not direction then
+				return true
+			end
+			local wanted = {}
+			for _, key in walkKeys(direction) do
+				wanted[key] = true
+			end
+			for key in held do
+				if not wanted[key] then
+					held[key] = nil
+					sendKey(input, key, false)
+				end
+			end
+			for key in wanted do
+				if not held[key] then
+					held[key] = true
+					sendKey(input, key, true)
+				end
+			end
+			task.wait()
+		end
+		return false
+	end)
+	for key in held do
+		pcall(sendKey, input, key, false)
+	end
+	if not ok then
+		error(arrived, 0)
+	end
+	return arrived
 end
 
 -- A position in the client's last render, as viewport pixels.
@@ -1750,55 +1852,52 @@ end
 -- the user's own cursor never moves. `action`: key (tap `key`, held `hold` seconds, 0.1 by
 -- default), key_down, key_up, text (typed into the focused TextBox), click, mouse_down, mouse_up
 -- (`button` left, right or middle at x, y), move (the mouse to x, y), scroll (`wheel` notches at x,
--- y), walk (the character to `to` [x, y, z], or along `direction` [x, z] for `seconds`).
+-- y), walk (the character to `to` [x, y, z], or along `direction` [x, z] for `seconds`). walk holds
+-- W, A, S and D as a player would, steering each frame, so it moves a character the game's own
+-- controls drive: Humanoid:MoveTo is overridden by any controller that sets Move every frame.
 function handlers.input(args)
 	inPlaytest("client")
 	local action = args.action
+	local input = virtual()
 	if action == "walk" then
-		local humanoid, root = character()
+		local _, root = character()
 		local seconds = if type(args.seconds) == "number" then math.clamp(args.seconds, 0, 30) else nil
+		local function standing()
+			if not root.Parent then
+				error("The character was removed while it walked", 0)
+			end
+		end
 		if args.to ~= nil then
 			local target = decode(args.to, Vector3.zero)
-			local reached = false
-			local done = humanoid.MoveToFinished:Once(function(arrived)
-				reached = arrived
+			local reached = steer(input, seconds or 10, function()
+				standing()
+				local offset = target - root.Position
+				local flat = Vector3.new(offset.X, 0, offset.Z)
+				return if flat.Magnitude > ARRIVED then flat else nil
 			end)
-			humanoid:MoveTo(target)
-			local deadline = os.clock() + (seconds or 10)
-			while not reached and os.clock() < deadline and done.Connected do
-				task.wait(0.05)
-			end
-			done:Disconnect()
 			return { reached = reached, position = placeOf(root) }
 		end
-		-- The player's controls reset Humanoid:Move every frame, so it walks to points along the way
-		-- instead, again before MoveTo gives up after 8 seconds.
 		local flat = decode(args.direction, Vector2.zero)
 		local direction = Vector3.new(flat.X, 0, flat.Y)
 		if direction.Magnitude == 0 then
 			error("direction is [x, z], not zero", 0)
 		end
-		local left = seconds or 1
-		while left > 0 do
-			humanoid:MoveTo(root.Position + direction.Unit * humanoid.WalkSpeed * left)
-			local step = math.min(left, 7)
-			task.wait(step)
-			left -= step
-		end
-		humanoid:MoveTo(root.Position)
+		steer(input, seconds or 1, function()
+			standing()
+			return direction
+		end)
 		return { position = placeOf(root) }
 	end
-	local input = virtual()
 	if action == "key" or action == "key_down" or action == "key_up" then
 		local key = keyCode(args.key)
 		if action ~= "key_up" then
-			input:SendKey(true, key)
+			sendKey(input, key, true)
 		end
 		if action == "key" then
 			task.wait(if type(args.hold) == "number" then math.clamp(args.hold, 0, 10) else 0.1)
 		end
 		if action ~= "key_down" then
-			input:SendKey(false, key)
+			sendKey(input, key, false)
 		end
 	elseif action == "text" then
 		if type(args.text) ~= "string" then
@@ -1811,14 +1910,17 @@ function handlers.input(args)
 			error("button is left, right or middle", 0)
 		end
 		local position = at(args)
+		local function send(down: boolean)
+			input:SendMouseButton(position, button, down)
+		end
 		if action ~= "mouse_up" then
-			input:SendMouseButton(position, button, true)
+			sendState(button.Name, true, send)
 		end
 		if action == "click" then
 			task.wait(0.05)
 		end
 		if action ~= "mouse_down" then
-			input:SendMouseButton(position, button, false)
+			sendState(button.Name, false, send)
 		end
 	elseif action == "move" then
 		input:SendMousePosition(at(args))

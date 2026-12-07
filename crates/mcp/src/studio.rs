@@ -159,10 +159,22 @@ fn output_lines(out: &mut String, lines: &[OutputLine]) {
 
 /// Studio's Output lines, oldest first, a run of the same line once with how many times it came.
 /// Where a playtest printed some, each run of lines from one context (edit, server, client) starts
-/// with its name in brackets. `cut` says older lines were left out.
-pub fn output(lines: &[OutputLine], cut: bool) -> String {
+/// with its name in brackets. `cut` says older lines were left out. Lines other Studio plugins
+/// printed are left out and counted at the end, unless `plugins`.
+pub fn output(lines: &[OutputLine], cut: bool, plugins: bool) -> String {
+    let theirs = lines.iter().filter(|line| line.plugin && !plugins && !in_stack(&line.text)).count();
+    let lines: Vec<&OutputLine> = lines.iter().filter(|line| plugins || !line.plugin).collect();
+    let left_out = match theirs {
+        0 => String::new(),
+        1 => "1 line from another plugin".into(),
+        n => format!("{n} lines from other plugins"),
+    };
+    let how = "studio_output with all and plugins true shows them";
     if lines.is_empty() {
-        return "No new output.".into();
+        return match theirs {
+            0 => "No new output.".into(),
+            _ => format!("No new output besides {left_out}; {how}."),
+        };
     }
     let mut out = String::new();
     if cut {
@@ -170,7 +182,7 @@ pub fn output(lines: &[OutputLine], cut: bool) -> String {
     }
     let tagged = lines.iter().any(|line| line.context != LuauContext::Edit);
     let mut context = None;
-    let mut rest = lines;
+    let mut rest = lines.as_slice();
     while let Some(line) = rest.first() {
         if tagged && context != Some(line.context) {
             context = Some(line.context);
@@ -198,7 +210,15 @@ pub fn output(lines: &[OutputLine], cut: bool) -> String {
         out.push('\n');
         rest = &rest[run..];
     }
+    if theirs > 0 {
+        let _ = write!(out, "({left_out} left out; {how}.)");
+    }
     out.trim_end().to_string()
+}
+
+/// Whether `text` is a line of an error's stack, which shows with the error as one line.
+fn in_stack(text: &str) -> bool {
+    text == "Stack Begin" || text == "Stack End" || text.starts_with("Script '")
 }
 
 /// "Script 'ServerScriptService.Main', Line 3" as "ServerScriptService.Main:3".
@@ -208,14 +228,21 @@ fn frame(text: &str) -> String {
 }
 
 /// Studio's Output since the session last read it (or all Hangar keeps, with `all`), at most
-/// `limit` lines, the newest, only those at least as severe as `level` when given.
-pub fn read_output(session: &Session, all: bool, limit: Option<u32>, level: Option<Level>) -> Result<String, String> {
+/// `limit` lines, the newest, only those at least as severe as `level` when given, and those
+/// other plugins printed only with `plugins`.
+pub fn read_output(
+    session: &Session,
+    all: bool,
+    limit: Option<u32>,
+    level: Option<Level>,
+    plugins: bool,
+) -> Result<String, String> {
     let after = if all { None } else { Some(session.output_seen()) };
     let (lines, cut) = newest(session, after, limit.unwrap_or(OUTPUT_LINES), level)?;
     if let Some(last) = lines.last() {
         session.saw_output(last.seq);
     }
-    Ok(output(&lines, cut))
+    Ok(output(&lines, cut, plugins))
 }
 
 /// The newest `limit` Output lines after `after` (at least as severe as `level`), and whether older
@@ -594,15 +621,16 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
         let shown = lines.first().map_or(u64::MAX, |line| line.seq);
         let read =
             ReadOutput { after: Some(mark), limit: Some(FIRST_PROBLEMS), level: Some(Level::Warning), oldest: true };
-        let first: Vec<OutputLine> = session.call(&read)?.lines.into_iter().filter(|line| line.seq < shown).collect();
+        let first = session.call(&read)?.lines.into_iter().filter(|line| line.seq < shown && !line.plugin);
+        let first: Vec<OutputLine> = first.collect();
         if !first.is_empty() {
-            let _ = write!(out, "\nFirst warnings and errors:\n{}", output(&first, false));
+            let _ = write!(out, "\nFirst warnings and errors:\n{}", output(&first, false, false));
         }
     }
     match lines.is_empty() {
         true => out.push_str("\nNo output."),
         false => {
-            let _ = write!(out, "\nOutput:\n{}", output(&lines, cut));
+            let _ = write!(out, "\nOutput:\n{}", output(&lines, cut, false));
         }
     }
     Ok(out)
@@ -2061,7 +2089,13 @@ mod tests {
 
     #[test]
     fn output_folds_repeats_and_stacks() {
-        let line = |seq, level, text: &str| OutputLine { seq, level, context: LuauContext::Edit, text: text.into() };
+        let line = |seq, level, text: &str| OutputLine {
+            seq,
+            level,
+            context: LuauContext::Edit,
+            text: text.into(),
+            plugin: false,
+        };
         let lines = [
             line(1, Level::Error, "attempt to index nil"),
             line(2, Level::Info, "Stack Begin"),
@@ -2072,14 +2106,22 @@ mod tests {
             line(7, Level::Output, "tick"),
             line(8, Level::Warning, "tick"),
         ];
-        assert_eq!(
-            output(&lines, false),
-            "error: attempt to index nil\n  at ServerScriptService.Main:3, ReplicatedStorage.Util:10\ntick (x2)\nwarning: tick"
+        let folded = concat!(
+            "error: attempt to index nil\n  at ServerScriptService.Main:3, ReplicatedStorage.Util:10\n",
+            "tick (x2)\nwarning: tick"
         );
+        assert_eq!(output(&lines, false, false), folded);
+        // Another plugin's lines are left out, an error with its stack counted as one, unless asked for.
+        let plugin = |line: OutputLine| OutputLine { plugin: true, ..line };
+        let theirs = lines.clone().map(plugin);
+        let left = "(4 lines from other plugins left out; studio_output with all and plugins true shows them.)";
+        assert_eq!(output(&[lines.as_slice(), theirs.as_slice()].concat(), false, false), format!("{folded}\n{left}"));
+        assert!(output(&theirs[..5], false, false).starts_with("No new output besides 1 line from another plugin;"));
+        assert_eq!(output(&theirs, false, true), folded);
         // Once a playtest prints too, each context's lines say where they come from.
         let server = |seq, text: &str| OutputLine { context: LuauContext::Server, ..line(seq, Level::Error, text) };
         let mixed = [line(1, Level::Error, "boom"), server(2, "boom"), server(3, "boom"), line(4, Level::Output, "hi")];
-        assert_eq!(output(&mixed, false), "[edit]\nerror: boom\n[server]\nerror: boom (x2)\n[edit]\nhi");
+        assert_eq!(output(&mixed, false, false), "[edit]\nerror: boom\n[server]\nerror: boom (x2)\n[edit]\nhi");
     }
 
     #[test]

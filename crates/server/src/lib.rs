@@ -44,6 +44,7 @@ mod attach;
 mod bridge;
 mod engine;
 mod link;
+mod noise;
 pub mod plugin;
 pub mod render;
 pub mod rojo;

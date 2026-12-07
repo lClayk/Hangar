@@ -817,6 +817,9 @@ pub struct OutputLine {
     #[serde(default)]
     pub context: LuauContext,
     pub text: String,
+    /// Another Studio plugin printed it, not the game or Hangar, as far as its text tells.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plugin: bool,
 }
 
 /// The game's places.
@@ -1651,7 +1654,8 @@ mod tests {
         ] {
             assert_eq!(serde_json::from_value::<SyncReply>(serde_json::to_value(&reply).unwrap()).unwrap(), reply);
         }
-        let line = OutputLine { seq: 1, level: Level::Output, context: LuauContext::Server, text: "hi".into() };
+        let line =
+            OutputLine { seq: 1, level: Level::Output, context: LuauContext::Server, text: "hi".into(), plugin: false };
         assert_eq!(serde_json::to_value(&line).unwrap()["level"], "output");
         assert_eq!(serde_json::to_value(line).unwrap()["context"], "server");
         assert_eq!(serde_json::to_value(Studio::Hidden).unwrap(), "hidden");
