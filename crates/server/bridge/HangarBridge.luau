@@ -693,8 +693,8 @@ local function freshRequire(): (any) -> any
 	return load
 end
 
--- Terrain's digest for Sync.beforeLuau, defined with terrainTiles.
-local terrainSum: (land: Terrain) -> string?
+-- Terrain's digest for Sync.collect and Sync.studioOnly, defined after terrainTiles.
+local terrainSum: Sync.Digest
 
 -- Run args.code with plugin permissions (or with args.game among the game's scripts). Returns what
 -- it printed and returned.
@@ -716,8 +716,8 @@ local function luau(args)
 	local env = setmetatable({ print = capture(""), warn = capture("warning: ") }, { __index = getfenv() })
 	if RunService:IsEdit() then
 		-- Its Luau may repaint Terrain, which records no undo step: closing compares Terrain with
-		-- how it was before the first run.
-		Sync.beforeLuau(terrainSum)
+		-- how it was as the place opened, or counts it changed if that is not known yet.
+		Sync.beforeLuau()
 		env.require = freshRequire()
 	end
 	setfenv(chunk, env :: any)
@@ -1031,14 +1031,44 @@ local function terrainTiles(land: Terrain, add: (buffer) -> (), capped: boolean)
 	copy({ extents.Min.X, extents.Min.Y, extents.Min.Z }, { extents.Max.X, extents.Max.Y, extents.Max.Z })
 end
 
--- Its tiles' model sums (see Sync.modelSum), with no cap on the bytes they take, since none is
--- posted; nil when it cannot be copied. Only a hash per tile stays in memory.
-function terrainSum(land: Terrain): string?
-	local sums = {}
-	local copied = pcall(terrainTiles, land, function(data: buffer)
-		table.insert(sums, Sync.modelSum(data))
-	end, false)
-	return if copied then table.concat(sums) else nil
+-- A model sum (Sync.modelSum) per cube of DIGEST_TILE cells a side across Terrain's extents, so the
+-- same extents always split the same way and nothing is copied twice. In the `background`, Studio
+-- gets a frame after each DIGEST_SLICE seconds of copying. Nil when a cube cannot be copied. Only a
+-- hash per cube stays in memory.
+local DIGEST_TILE, DIGEST_SLICE = 64, 0.01
+function terrainSum(land: Terrain, background: boolean): string?
+	local extents = land.MaxExtents
+	local low, high = extents.Min, extents.Max
+	local sums, since = {}, os.clock()
+	-- Neighbouring cubes share a layer of cells, so they cover the extents whether or not
+	-- CopyRegion takes Max in.
+	for x = low.X, high.X, DIGEST_TILE do
+		for y = low.Y, high.Y, DIGEST_TILE do
+			for z = low.Z, high.Z, DIGEST_TILE do
+				local from = Vector3int16.new(x, y, z)
+				local to = Vector3int16.new(
+					math.min(x + DIGEST_TILE, high.X),
+					math.min(y + DIGEST_TILE, high.Y),
+					math.min(z + DIGEST_TILE, high.Z)
+				)
+				local copied, region = pcall(land.CopyRegion, land, Region3int16.new(from, to))
+				if not copied then
+					return nil
+				end
+				local ok, data = pcall(SerializationService.SerializeInstancesAsync, SerializationService, { region })
+				region:Destroy()
+				if not ok then
+					return nil
+				end
+				table.insert(sums, Sync.modelSum(data))
+				if background and os.clock() - since > DIGEST_SLICE then
+					task.wait()
+					since = os.clock()
+				end
+			end
+		end
+	end
+	return table.concat(sums)
 end
 
 -- Bridge 21, before Hangar closes a lane's Studio: post what lives only here, which no file holds
@@ -2580,7 +2610,7 @@ local connections: { RBXScriptConnection } = {}
 -- Start an active bridge in Edit mode: take the place's sync ids, then poll and forward Output.
 local function startEdit()
 	keepPlaceName()
-	Sync.collect(overPublished, EXPORTED)
+	Sync.collect(overPublished, EXPORTED, terrainSum)
 	local history = game:GetService("ChangeHistoryService")
 	table.insert(connections, forwardOutput("edit"))
 	table.insert(connections, Selection.SelectionChanged:Connect(markActive))
