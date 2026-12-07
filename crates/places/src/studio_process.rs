@@ -54,6 +54,9 @@ mod platform {
     /// Hidden Studios in a job of ours, by process, with the Studios they started since: a
     /// multiplayer playtest's server and clients.
     static FAMILIES: Mutex<Option<HashMap<u32, Family>>> = Mutex::new(None);
+    /// Each Studio's main window as last found, by process, so every bridge poll asking whether it
+    /// is hidden checks that one window instead of walking every window on the desktop.
+    static MAIN: Mutex<Option<HashMap<u32, isize>>> = Mutex::new(None);
 
     struct Family {
         job: isize,
@@ -314,9 +317,10 @@ mod platform {
         }
     }
 
-    /// Drop the windows `hide` remembered for a process that exited.
+    /// Drop the windows `hide` remembered for a process that exited, and its main window.
     fn forget_windows(pid: u32) {
         HIDDEN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(|hidden| hidden.remove(&pid));
+        MAIN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(|main| main.remove(&pid));
     }
 
     fn owner(window: HWND) -> u32 {
@@ -357,9 +361,25 @@ mod platform {
         unsafe { GetWindow(window, GW_OWNER) }.is_ok_and(|owner| !owner.is_invalid())
     }
 
-    /// Studio's main window: the unowned one titled "<place> - Roblox Studio".
+    /// Studio's main window: the unowned one titled "<place> - Roblox Studio". The one found last
+    /// is checked first, as a window handle may outlive its window or name another one later.
     pub fn main_window(pid: u32) -> Option<HWND> {
-        windows_of(pid).into_iter().find(|window| !owned(*window) && title(*window).ends_with(" - Roblox Studio"))
+        let is_main = |window: HWND| {
+            // SAFETY: a plain query; a destroyed window reads as not a window.
+            let alive = unsafe { IsWindow(Some(window)) }.as_bool();
+            alive && owner(window) == pid && !owned(window) && title(window).ends_with(" - Roblox Studio")
+        };
+        let mut main = MAIN.lock().unwrap_or_else(|p| p.into_inner());
+        let main = main.get_or_insert_default();
+        if let Some(window) = main.get(&pid).map(|window| HWND(*window as *mut _)).filter(|window| is_main(*window)) {
+            return Some(window);
+        }
+        let found = windows_of(pid).into_iter().find(|window| is_main(*window));
+        match found {
+            Some(window) => main.insert(pid, window.0 as isize),
+            None => main.remove(&pid),
+        };
+        found
     }
 
     /// The hidden windows of a Studio that has no main window, as one stuck on a sign-in or error

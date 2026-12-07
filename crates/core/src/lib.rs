@@ -1128,9 +1128,14 @@ pub struct Agent {
     /// game it named from outside every game folder); the diff sheet reads its changes there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
-    /// Studio's Output from the agent's lane, oldest first. Runtime only, never saved.
+    /// Studio's Output from the agent's lane, oldest first. Runtime only, never saved. Lines are
+    /// added with `print`.
     #[serde(skip)]
     pub output: Vec<OutputLine>,
+    /// How many lines `output` ever took, the ones it let go included, so a snapshot sends the
+    /// window only the lines printed since its last one. Runtime only.
+    #[serde(skip)]
+    pub printed: u64,
     /// The user settled it: it leaves the sidebar and Overview until it asks for an approval, and
     /// its events stay in Activity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1384,8 +1389,18 @@ impl Agent {
             session: Some(id),
             cwd: Some(cwd),
             output: Vec::new(),
+            printed: 0,
             connected: false,
         }
+    }
+
+    /// Adds a line of its lane's Studio Output, keeping the newest `kept`.
+    pub fn print(&mut self, line: OutputLine, kept: usize) {
+        self.output.push(line);
+        if self.output.len() > kept {
+            self.output.drain(..self.output.len() - kept);
+        }
+        self.printed += 1;
     }
 
     /// Whether the entry recorded nothing but its start.

@@ -211,6 +211,12 @@ pub fn line(message: &impl Serialize) -> String {
     serde_json::to_string(message).expect("messages serialize")
 }
 
+/// `ToWindow::State`'s line around a snapshot already encoded (`Snapshot::encode`), so the host
+/// never builds it as a `Value` first.
+pub fn state_line(snapshot: &str) -> String {
+    format!(r#"{{"message":"state","snapshot":{snapshot}}}"#)
+}
+
 /// The window's way to the host: its stdout.
 pub struct Link {
     out: Mutex<std::io::Stdout>,
@@ -225,5 +231,17 @@ impl Link {
         let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
         // A host that is gone ends this process through stdin; nothing to do here.
         let _ = writeln!(out, "{}", line(message)).and_then(|()| out.flush());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_state_line_reads_as_the_state_message() {
+        let line = state_line(r#"{"notice":"Rojo is not installed"}"#);
+        let Ok(ToWindow::State { snapshot }) = serde_json::from_str(&line) else { panic!("not a state message") };
+        assert_eq!(snapshot, serde_json::json!({ "notice": "Rojo is not installed" }));
     }
 }
