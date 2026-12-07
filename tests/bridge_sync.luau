@@ -2,7 +2,8 @@
 -- Drives Sync.luau's edit bookkeeping outside Studio, with just enough of Roblox stubbed for it:
 -- a batch where Hangar writes one edit and refuses another, file patches that write part of an
 -- instance, all of it, or fail, two-way sync off and on again, closing's change stamp, a batch
--- Hangar never answers and edits made while it waited, and Terrain's digest as the place opened.
+-- Hangar never answers and edits made while it waited, Terrain's digest as the place opened, and what
+-- lives only in a Studio another tool syncs, by the files' paths.
 -- Closing a lane trusts this record (see `opened` in Sync.luau), and has Hangar check what it
 -- lists against the files (the Rust close test). CI runs it: `lune run tests/bridge_sync`.
 
@@ -488,3 +489,45 @@ check(opening(function(sync)
 	check(savedBy(sync), "a close before the digest")
 end), "and it stays changed")
 print("Terrain digest: ok")
+
+-- ------------------------------------------------------------- another tool's Studio
+
+-- Where another tool (Rojo, Argon) or nothing syncs a Studio, Hangar sends the files' tree, and what
+-- lives only there goes by its paths and classes: the ids are only what the build had, so an
+-- instance the tool added from a new file since is the files', and what was made in it is not.
+local shop = new("Part", "Shop", { Color = "red", Transparency = 0 })
+shop.Parent = workspace
+shop:SetAttribute("HangarId", "s")
+workspace:SetAttribute("HangarId", "w")
+local fresh = table.clone(env)
+fresh.shared = {}
+local other = luau.load(fs.readFile(path), { debugName = path, environment = fresh })()
+other.collect(false, { "Workspace" }, digestOf)
+task.wait()
+local sign = new("Part", "Sign", { Color = "red", Transparency = 0 })
+sign.Parent = workspace
+new("Part", "Bolt", { Color = "red", Transparency = 0 }).Parent = sign
+new("Part", "Crate2", { Color = "red", Transparency = 0 }).Parent = workspace
+local function groups(mapped: any): string
+	local out = {}
+	for _, group in other.studioOnly({ "Workspace" }, digestOf, mapped).groups do
+		for _, child in group.children do
+			table.insert(out, `{group.parent.Name}/{child.Name}`)
+		end
+	end
+	table.sort(out)
+	return table.concat(out, ", ")
+end
+local byIds = groups(nil)
+check(byIds == "Workspace/Crate2, Workspace/Sign", `by the build's ids, got {byIds}`)
+local files = { { "Workspace", "Workspace", { { "Shop", "Part", {} }, { "Sign", "Part", {} } } } }
+local byPaths = groups(files)
+check(byPaths == "Sign/Bolt, Workspace/Crate2", `by the files' paths, got {byPaths}`)
+
+-- A service's own edit carries the service's id and state, so Hangar can tell when the files hold
+-- it: another tool sets a service's values from them too.
+workspace:SetAttribute("Mood", "calm")
+local edit = other.studioOnly({ "Workspace" }, digestOf, files).services[1]
+check(edit.attribute == "Mood" and edit.id == "w", "the service's edit, with its id")
+check(edit.hashes["@"] == hash("aMood=s4:calm"), "and its attributes hashed as the files' state is")
+print("Another tool's Studio: ok")
