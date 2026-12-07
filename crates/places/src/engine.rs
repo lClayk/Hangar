@@ -2125,12 +2125,15 @@ impl Engine {
             };
         };
         // Asked again just before the Studio ends, with the stamp of the capture saved: an edit made
-        // while that capture serialized and uploaded brings a new one, saved too (see `studio_only`).
+        // while that capture serialized and uploaded brings a new one, saved too (see `studio_only`),
+        // up to CAPTURES of them. The last is asked about like the rest.
         let (mut since, mut said) = (None, None);
-        for _ in 0..CAPTURES {
+        for capture in 0..=CAPTURES {
             let found = match self.server.studio_only(bridge, since)? {
                 StudioOnly::Unknown => return Err(NO_RECORD.into()),
                 StudioOnly::Unchanged => return Ok(said),
+                // Edited while the last one saved too: this capture is not saved.
+                StudioOnly::Known(_) if capture == CAPTURES => break,
                 StudioOnly::Known(found) => found,
             };
             if let Some(changed) = found.edited.as_ref().filter(|_| !discard) {
@@ -2698,8 +2701,9 @@ const UNHEARD: &str = "Its Hangar bridge has not answered yet (Studio may still 
 const NO_RECORD: &str = "Its Hangar bridge has no record of what the Studio opened with, so it cannot tell what \
                          lives only there; keep what matters with instance save first.";
 
-/// How many captures of what lives only in a Studio closing takes at most: each edit made while one
-/// was saved brings another (see `Engine::save_studio_only`).
+/// How many captures of what lives only in a Studio closing saves at most: each edit made while one
+/// was saved brings another, and one made while the last was saved keeps the Studio open (see
+/// `Engine::save_studio_only`).
 const CAPTURES: usize = 3;
 
 /// Why a Studio stays open: edits kept coming while Hangar saved what lives only there.
@@ -2745,7 +2749,7 @@ fn edited(changed: &Edited) -> String {
         }
         Edited::Unwritten(changed, hangar_server::NotWritten::Unanswered) => {
             return format!(
-                "Its Studio made an edit Hangar did not answer for when it was sent, and the files do not hold it \
+                "Its Studio made an edit while Hangar did not answer its edits, and the files do not hold it \
                  (first {changed}). To keep it, make it again in Studio so two-way sync sends it, or make that \
                  change in the files"
             );

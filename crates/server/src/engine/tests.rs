@@ -821,6 +821,24 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
         let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
         assert_eq!(found.edited, edited, "{key} with {state}");
     }
+    // An instance past those one reply hashes is asked for, hashed, in a page of its own; one Studio
+    // does not answer for stays unwritten.
+    let state = json!({ "id": &main, "name": "Main", "hashes": { "Disabled": hash("pDisabled=f") } });
+    let gone = unwritten(NotWritten::Unanswered);
+    for (answer, edited) in [(Ok(json!({ "entries": [state] })), None), (Err("gone".to_string()), gone)] {
+        let asking = ask();
+        let unsaved = command();
+        let edits = json!({ "Enabled": { "what": script, "why": "unanswered" } });
+        let entry = json!({ "id": &main, "name": "Main", "unhashed": true, "edits": edits });
+        let known = json!({ "known": true, "groups": 0, "published": false, "accounted": true,
+            "unwrittenEdits": [entry], "services": [] });
+        server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+        let page = command();
+        assert_eq!((page.action.as_str(), &page.args["ids"]), ("unwrittenOf", &json!([&main])));
+        server.link.poll(1, Some((page.id, answer)), Duration::ZERO);
+        let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+        assert_eq!(found.edited, edited);
+    }
     // A capture taken again because the stamp moved is checked the same way.
     let asking = {
         let server = Arc::clone(&server);

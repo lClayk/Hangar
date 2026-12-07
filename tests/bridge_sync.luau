@@ -2,9 +2,9 @@
 -- Drives Sync.luau's edit bookkeeping outside Studio, with just enough of Roblox stubbed for it:
 -- a batch where Hangar writes one edit and refuses another, file patches that write part of an
 -- instance, all of it, or fail, two-way sync off and on again, closing's change stamp, a batch
--- Hangar never answers, and Terrain's digest before and after agent Luau. Closing a lane trusts
--- this record (see `opened` in Sync.luau), and has Hangar check what it lists against the files
--- (the Rust close test). CI runs it: `lune run tests/bridge_sync`.
+-- Hangar never answers and edits made while it waited, and Terrain's digest before and after agent
+-- Luau. Closing a lane trusts this record (see `opened` in Sync.luau), and has Hangar check what it
+-- lists against the files (the Rust close test). CI runs it: `lune run tests/bridge_sync`.
 
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
@@ -284,10 +284,16 @@ task.wait()
 Sync.setOwned({})
 
 -- Hangar refuses every properties change and writes the rest, unless it is down: then it never
--- answers.
+-- answers. `during` runs once while a batch waits for the answer.
 local batches, down = 0, false
+local during: (() -> ())? = nil
 local function sender(changes)
 	batches += 1
+	local meanwhile = during
+	during = nil
+	if meanwhile then
+		meanwhile()
+	end
 	if down then
 		return nil
 	end
@@ -346,7 +352,7 @@ check(batches == 2, "the noted edit is sent once two-way sync is on")
 check(unwritten() == "", "Hangar wrote the Lamp's name")
 
 -- Closing's change stamp: a patch from the files and Hangar's own sync step leave it, an edit moves
--- it, two-way sync on or off (see Sync.edits).
+-- it, two-way sync on or off, and sending an edit again does not (see Sync.edits).
 local stamp = Sync.edits()
 Sync.apply({ revision = 4, updated = { { id = "1", model = "door", keys = { "Transparency" } } } })
 task.wait()
@@ -355,6 +361,14 @@ check(Sync.edits() == stamp, "neither a patch nor Hangar's sync step is an edit"
 b.Transparency = 0.25
 Sync.flushNow()
 check(Sync.edits() > stamp, "an edit moves the stamp")
+Sync.watch(nil)
+b.Transparency = 0.5
+Sync.flushNow()
+check(Sync.edits() > stamp + 1, "an edit with two-way sync off moves it too")
+stamp = Sync.edits()
+Sync.watch(sender)
+Sync.flushNow()
+check(batches == 4 and Sync.edits() == stamp, "sending a noted edit once two-way sync is on is no edit")
 
 -- Hangar never answers a batch: its edits count as not written, as far as this Studio can tell,
 -- until closing has Hangar check them against the files. This Studio then matches the files again.
@@ -365,6 +379,20 @@ Sync.flushNow()
 check(batches == sent + 1, "the batch went")
 check(unwritten() == "Workspace.Lamp3 (Transparency) unanswered", `an unanswered edit stays, got {unwritten()}`)
 check(listed()[1].hashes.Transparency == hash("pTransparency=n1000"), "with Studio's value now")
+check(Sync.takeRematch() ~= nil, "this Studio matches the files again")
+
+-- Edits made while that batch waited stay too, before matching again drops them: the Door's Color
+-- goes, and is put back while Hangar does not answer, and the Lamp's Color changes meanwhile.
+Sync.watch(sender)
+during = function()
+	a.Color = "green"
+	b.Color = "black"
+end
+a.Color = "orange"
+Sync.flushNow()
+local after = unwritten()
+check(string.find(after, "Workspace.Door (Color) unanswered", 1, true) ~= nil, `the sent edit stays, got {after}`)
+check(string.find(after, "Workspace.Lamp3 (Color) unanswered", 1, true) ~= nil, `a queued edit stays, got {after}`)
 check(Sync.takeRematch() ~= nil, "this Studio matches the files again")
 
 Sync.unwatch()

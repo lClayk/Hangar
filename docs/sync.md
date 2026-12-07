@@ -833,7 +833,8 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   also keeps the edits to synced instances that two-way sync did not write, by id and by what
   changed (each property, attribute and tag, the name, Source, or the parent), with why: refused
   (`unwritten` in the reply to their batch), unsent (made while two-way sync is off; sent once it
-  is on again), or unanswered (a batch Hangar did not answer, which it may have written). Each
+  is on again), or unanswered (a batch Hangar did not answer, which it may have written, and the
+  edits queued behind it). Each
   stays until a patch or Use files writes that much of the instance from the files, or Studio's
   next change covering it is written; a patch that fails changes none of it. At close Hangar checks
   what is left against the files (`Tree::holds`), so an edit the files hold now counts as written
@@ -861,9 +862,11 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   `unwrittenEdits` lists each instance with edits two-way sync did not write as `{ "id", "edits":
   { "<key>": { "what", "why" } }, "name", "parent", "removed", "source", "hashes" }`: its edits by
   key, and the instance now (its parent's id, its Source's hash, and each property's hash and "@"
-  for its attributes and tags, as a hydrate hashes them; hashes for the first 500 only). Hangar
-  compares those with the files and names the first edit they do not hold, saying why it went
-  unwritten. `cleared` says Terrain lost every cell, and `services` lists each service property and
+  for its attributes and tags, as a hydrate hashes them; hashes for the first 500, the rest marked
+  `"unhashed": true` and asked for with `unwrittenOf` `{ "ids" }`, 500 at a time, answered
+  `{ "entries" }`; one Studio does not answer for counts as unwritten). Hangar first flushes its
+  file watcher, so a file saved just before counts, then compares those with the files and names
+  the first edit they do not hold, saying why it went unwritten. `cleared` says Terrain lost every cell, and `services` lists each service property and
   attribute that differs from the state at open, as `{ "service", "property" }` or `{ "service",
   "attribute" }`, each an edit closing loses. The app
   writes each group to `.hangar/unsaved/<time>/<parent>.rbxm` and Terrain to `Terrain.rbxm` there
@@ -877,11 +880,13 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   each lane's sync mode, so a Rojo or Argon lane says it cannot tell, after a restart too. A hidden
   Studio kept open that no session holds is shown.
 - **Close handshake.** `unsaved` reads `Sync.edits()` first, a count of the edits the Studio made
-  (each one two-way sync notes, each undo step but Hangar's sync steps, each undo and redo), and
-  replies with it as `stamp`. Just before ending the Studio, Hangar sends `unsaved` again with
+  (each edit to a synced instance, two-way sync on or off, each new instance in a synced service,
+  each undo step but Hangar's sync steps, each undo and redo; never batching or sending an edit
+  again), and replies with it as `stamp`. Just before ending the Studio, Hangar sends `unsaved` again with
   `since` set to it: the bridge answers `{ "known": true, "unchanged": true }` when no edit came
   since, or captures and posts anew, checked as the first was (unwritten edits against the files
-  too), so an edit made while the first capture serialized and uploaded is saved too. After three captures that keep changing, the Studio stays open. A reply
+  too), so an edit made while the first capture serialized and uploaded is saved too. Each capture saved
+  is asked about so, three at most: an edit made while the third saved keeps the Studio open. A reply
   without `stamp` (an older build) closes on its one capture. A place's own Studio Hangar opened
   goes the same way on a place file Hangar built for Hangar sync (`Ending::Saved`); on a published
   place, or synced with another tool, Hangar asks Studio to close as its close button does

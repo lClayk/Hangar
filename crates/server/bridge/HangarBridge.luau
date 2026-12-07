@@ -1869,6 +1869,11 @@ local actions = {
 		return { allowed = if ok then allowed == true else nil }
 	end,
 	unsaved = unsaved,
+	-- The instances an `unsaved` reply left unhashed, hashed, a page of args.ids at a time
+	-- (Sync.unwrittenStates).
+	unwrittenOf = function(args)
+		return { entries = Sync.unwrittenStates(args.ids) }
+	end,
 	-- Settle where this Studio and the files disagree, for the files or for Studio (Sync.resolve).
 	resolve = Sync.resolve,
 	-- Start a playtest: args.mode "play" (solo, with a player), "run" (the server only) or "multi"
