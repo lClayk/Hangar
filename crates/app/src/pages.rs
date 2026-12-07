@@ -150,27 +150,31 @@ pub fn column() -> Div {
 fn wide_column() -> Div {
     column().max_w(px(960.))
 }
-/// The host's last problem, across the top of every page until dismissed.
+/// The host's last problem, floating over the foot of every page until dismissed: it comes while the
+/// user works, so it never moves what they may be about to click.
 pub fn notice_banner(view: &Hangar, cx: &mut Context<Hangar>) -> Option<Div> {
     let notice = view.notice.clone()?;
-    Some(
-        div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(10.))
-            .min_h(px(40.))
-            .pl(px(20.))
-            .pr(px(12.))
-            .border_b_1()
-            .border_color(rgb(c().border))
-            .child(icon("status-alert", 14., c().red))
-            .child(div().flex_1().min_w_0().py(px(8.)).text_color(rgb(c().text)).child(notice))
-            .child(
-                icon_button("dismiss-notice", "x", "Dismiss")
-                    .on_click(cx.listener(|this, _, _, cx| this.clear_notice(cx))),
-            ),
-    )
+    let card = div()
+        .id("notice")
+        .occlude()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .w_full()
+        .max_w(px(760.))
+        .min_h(px(40.))
+        .pl(px(14.))
+        .pr(px(8.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(c().border_2))
+        .bg(rgb(c().pop))
+        .child(icon("status-alert", 14., c().red))
+        .child(div().flex_1().min_w_0().py(px(8.)).text_color(rgb(c().text)).child(notice))
+        .child(
+            icon_button("dismiss-notice", "x", "Dismiss").on_click(cx.listener(|this, _, _, cx| this.clear_notice(cx))),
+        );
+    Some(div().absolute().bottom(px(16.)).left(px(16.)).right(px(16.)).flex().justify_center().child(card))
 }
 
 /// When a key expires, from its exact expiry: "Expires today" through its last day, then "Expired".

@@ -1810,8 +1810,8 @@ impl Hangar {
                         .bg(rgb(c().panel))
                         .overflow_hidden()
                         .children(crate::update_view::unclean_banner(self, cx))
-                        .children(pages::notice_banner(self, cx))
-                        .child(pages::render(self, now, cx)),
+                        .child(pages::render(self, now, cx))
+                        .children(pages::notice_banner(self, cx)),
                 ),
             )
             .children(self.render_menu(cx))
