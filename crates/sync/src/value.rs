@@ -183,13 +183,7 @@ fn rotation(degrees: Vector3, yxz: bool) -> Matrix3 {
 }
 
 /// Keeps `value` of an unsaved `class.key` as the property that saves it, answering that one.
-fn keep(
-    class: &str,
-    key: &str,
-    how: Unsaved,
-    value: Variant,
-    props: &mut Props,
-) -> Result<String, String> {
+fn keep(class: &str, key: &str, how: Unsaved, value: Variant, props: &mut Props) -> Result<String, String> {
     let cframe = || match props.get("CFrame") {
         Some(Variant::CFrame(cframe)) => *cframe,
         _ => CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity()),

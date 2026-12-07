@@ -1944,11 +1944,7 @@ fn changed<'v>(node: &Node, copy: impl Iterator<Item = (&'v str, &'v Variant)>) 
 /// The properties files hold for a Studio instance: those written that differ from the class
 /// default, attributes without markers. Refs are left out. `binary` keeps the ones newer than the
 /// reflection database too.
-fn kept<'v>(
-    class: &str,
-    props: impl Iterator<Item = (&'v str, &'v Variant)>,
-    binary: bool,
-) -> Props {
+fn kept<'v>(class: &str, props: impl Iterator<Item = (&'v str, &'v Variant)>, binary: bool) -> Props {
     let mut out = Props::default();
     for (key, value) in props {
         if matches!(value, Variant::Ref(_)) || !written(class, key, binary) {
