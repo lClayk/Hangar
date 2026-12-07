@@ -359,9 +359,10 @@ check(Sync.edits() > stamp, "an edit moves the stamp")
 -- Hangar never answers a batch: its edits count as not written, as far as this Studio can tell,
 -- until closing has Hangar check them against the files. This Studio then matches the files again.
 down = true
+local sent = batches
 b.Transparency = 1
 Sync.flushNow()
-check(batches == 3, "the batch went")
+check(batches == sent + 1, "the batch went")
 check(unwritten() == "Workspace.Lamp3 (Transparency) unanswered", `an unanswered edit stays, got {unwritten()}`)
 check(listed()[1].hashes.Transparency == hash("pTransparency=n1000"), "with Studio's value now")
 check(Sync.takeRematch() ~= nil, "this Studio matches the files again")
