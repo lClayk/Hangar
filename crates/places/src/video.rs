@@ -101,7 +101,8 @@ pub fn render(window: isize, view: Option<(u32, u32)>, call: &Render, data_dir: 
 /// Record Studio's main window (`window`, its raw handle) for `seconds` into `<folder>/<name>.mp4`,
 /// cropped to the viewport when Studio's `view` size finds it there (see `viewport_area`), keeping
 /// `stills` frames spread evenly over it, `still_width` wide, for a storyboard. Blocks while it
-/// records; nothing of it runs after.
+/// records; nothing of it runs after. A failed recording leaves no file, and only a good one makes
+/// room for itself among the kept videos.
 fn record(
     window: isize,
     view: Option<(u32, u32)>,
@@ -113,10 +114,16 @@ fn record(
 ) -> Result<Recording, String> {
     std::fs::create_dir_all(folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
     let path = folder.join(format!("{name}.mp4"));
-    let work = move || with_media(|| take(HWND(window as *mut _), view, seconds, stills, still_width, path));
+    let file = path.clone();
+    let work = move || with_media(|| take(HWND(window as *mut _), view, seconds, stills, still_width, file));
     let recorded = std::thread::spawn(work).join();
-    prune(folder);
-    recorded.map_err(|_| "Recording Studio's window failed unexpectedly".to_string())?
+    let recorded = recorded.unwrap_or_else(|_| Err("Recording Studio's window failed unexpectedly".to_string()));
+    match &recorded {
+        Ok(_) => prune(folder),
+        // The thread has ended, so the encoder no longer holds the file open.
+        Err(_) => _ = std::fs::remove_file(&path),
+    }
+    recorded
 }
 
 /// Run `work` with COM and Media Foundation started on this thread, and stop them after.
@@ -176,13 +183,14 @@ fn take(
     // Where Windows lets it: no cursor (Windows 10 2004 on), no yellow border (Windows 11).
     let _ = session.SetIsCursorCaptureEnabled(false);
     let _ = session.SetIsBorderRequired(false);
-    let encoder = Encoder::create(&path, width, height)?;
     session.StartCapture().map_err(&start)?;
 
     let slots = ((seconds * f64::from(FPS)).ceil() as u32).max(1);
     let wanted = still_slots(slots, stills);
     let mut kept = Vec::new();
     let (mut pixels, mut first, mut written, mut drawn) = (None::<Vec<u8>>, None::<Instant>, None::<u32>, 0);
+    // Made with the first frame, so a window that gives none leaves no file.
+    let mut encoder = None::<Encoder>;
     let begun = Instant::now();
     loop {
         let mut newest = None;
@@ -203,6 +211,10 @@ fn take(
             std::thread::sleep(Duration::from_millis(5));
             continue;
         };
+        let encoder = match &mut encoder {
+            Some(encoder) => &*encoder,
+            none => &*none.insert(Encoder::create(&path, width, height)?),
+        };
         let first = *first.get_or_insert_with(Instant::now);
         let slot = (first.elapsed().as_secs_f64() * f64::from(FPS)) as u32;
         if slot >= slots {
@@ -220,7 +232,7 @@ fn take(
     }
     let _ = session.Close();
     let _ = pool.Close();
-    encoder.finish()?;
+    encoder.ok_or("Studio's window gave Windows no frame to record")?.finish()?;
     // A storyboard's last stills, when the last slots went by while a frame was encoded.
     let last = written.unwrap_or(0);
     if let Some(bgra) = &pixels {
@@ -579,6 +591,18 @@ mod tests {
         let block = [0u8, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12];
         assert_eq!(fit(&block, (2, 2), (1, 1)), [6, 6, 6, 6]);
         assert_eq!(still_slots(150, 9), [0, 18, 37, 55, 74, 93, 111, 130, 149]);
+    }
+
+    #[test]
+    fn a_failed_recording_leaves_no_file_and_deletes_no_video() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..=KEPT {
+            std::fs::write(dir.path().join(format!("video-{index}.mp4")), b"kept").unwrap();
+        }
+        // No window to record, so it fails.
+        assert!(record(0, None, 0.5, 2, 64, dir.path(), "video-new").is_err());
+        assert!(!dir.path().join("video-new.mp4").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), KEPT + 1);
     }
 
     #[test]
