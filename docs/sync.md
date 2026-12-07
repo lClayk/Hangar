@@ -272,7 +272,8 @@ be hydrated again instead of sending it.
 Who owns what, and so where an edit goes:
 
 - Script file: its Source and name. `.meta.json` (or a folder's `init.meta.json`): properties,
-  attributes and tags of the instance beside it. A project node with a `$path` keeps its properties
+  attributes and tags of the instance beside it. An edit goes to the meta file the instance was
+  read from, a `.meta.jsonc` or an Argon InstanceData file included. A project node with a `$path` keeps its properties
   in that path's meta file too, except the keys its `$properties` or `$attributes` set. A directory
   that is not a Folder (a service's `$path` folder) gets `"className"` in its `init.meta.json`, since
   Rojo, and Hangar with it, reads one without it as a Folder's.
@@ -668,10 +669,15 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   a script's Luau file. A name siblings share maps to no file. When Hangar can't read the project,
   the place's sync status warns and names what goes without the tree. Argon's `syncRules` entries
   map their `type` to the Rojo middleware it matches (`ServerScript` to `serverScript`, `StringValue`
-  to `text`, and so on), with `exclude` as a list; a rule Hangar has no middleware for
-  (`InstanceData`, `RichStringValue`, `MsgpackModule`) is skipped and logged. A `childPattern` makes
-  the file in a folder whose name it matches that folder's init, as `init.server.luau` is; a model
-  type has no init file, so a rule with both is skipped the same way. A Rojo or Argon server that had come up and stops by itself starts again, at most 3
+  to `text`, and so on), with `exclude` as a list. Argon's types Rojo lacks make what Argon makes:
+  `MsgpackModule` a ModuleScript returning the file's MessagePack value, `RichStringValue` a
+  StringValue whose Value is the Markdown file as rich text, and `InstanceData` a meta file like
+  `.meta.json`: its `pattern` with the instance's name for `*` beside a file, its `childPattern` in a
+  folder, with `tags` and `keepUnknowns` read too. A project's InstanceData rules come before
+  Rojo's meta files, and one meta file applies. A type Hangar does not know is skipped and logged.
+  A `childPattern` makes the file in a folder whose name it matches that folder's init, as
+  `init.server.luau` is; a model type has no init file, so a rule with both is skipped the same way.
+  A Rojo or Argon server that had come up and stops by itself starts again, at most 3
   times a minute.
 - The poll's `status.rojo` (`{"state", "port", "error"}`) says where Rojo stands: the place reads
   Connected, or says what to do (accept the first sync, disconnect it from another server).
