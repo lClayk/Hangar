@@ -1504,6 +1504,11 @@ impl Engine {
         }
     }
 
+    /// What the Studio a call uses keeps as its own, once a Studio (see `Server::kept_once`).
+    pub fn kept_once(&self, id: &TargetId) -> Option<String> {
+        self.server.kept_once(id)
+    }
+
     /// Why Hangar cannot tell whether the target's Studio has its latest files: a tool it hears
     /// nothing from syncs it. None with Hangar sync or none.
     pub fn unverified(&self, id: &TargetId) -> Result<Option<String>, String> {
@@ -2708,7 +2713,9 @@ impl Engine {
             let was_hidden = before.map(|b| b.hidden);
             let found = target.as_ref().and_then(|t| state.targets.get(t));
             let minutes = found.and_then(|t| t.idle_close);
-            let opened = found.is_some_and(|t| t.opened.is_some_and(|o| o.pid.is_none() || o.pid == pid));
+            // On a place file Hangar built, not a published place Studio downloads itself.
+            let built = found.is_some_and(|t| matches!(t.place, StudioPlace::Local { .. }));
+            let opened = built && found.is_some_and(|t| t.opened.is_some_and(|o| o.pid.is_none() || o.pid == pid));
             // A Studio running a command is in use, however long ago its last one came, and so is one
             // whose playtest's server runs one (a long soak in a client, say).
             let running = state.bridges.iter().any(|(other, b)| b.target == target && self.server.busy(*other));

@@ -1051,11 +1051,18 @@ fn a_client_call_goes_to_the_playtest_server_naming_the_player() {
     let call = std::thread::spawn(move || {
         calling.run_luau(
             &lane,
-            &RunLuau { code: "return 1".into(), context: LuauContext::Client, player: None, game: false },
+            &RunLuau {
+                code: "return 1".into(),
+                context: LuauContext::Client,
+                player: None,
+                game: false,
+                timeout: Some(300),
+            },
         )
     });
     let command = server.link.poll(2, None, Duration::from_secs(5)).unwrap();
     assert_eq!((command.action.as_str(), &command.args["client"]), ("luau", &json!(true)));
+    assert_eq!(command.seconds, 300, "the call's own limit, which the bridge stops it at");
     server.link.poll(2, Some((command.id, Ok(json!({ "returnValue": 1 })))), Duration::ZERO);
     call.join().unwrap().unwrap();
 }
@@ -1108,6 +1115,34 @@ fn a_studio_on_a_place_the_project_refuses_takes_tools_but_does_not_sync() {
     assert!(synced.contains("does not sync: the project's blockedPlaceIds lists place 123456"), "{synced}");
     let refused = "Not syncing this Studio: the project's blockedPlaceIds lists place 123456";
     assert_eq!(server.logs(&place).iter().filter(|l| l.text == refused).count(), 1, "said once");
+}
+
+#[test]
+fn a_studio_not_built_from_the_files_hears_it_keeps_what_scripts_cannot_set() {
+    let (dir, server, host, lane) = hangar_lane();
+    let folder = dir.path().join("game");
+    let project = r#"{"name": "Game", "tree": {"$className": "DataModel",
+        "Workspace": {"$className": "Workspace", "$properties": {"RejectCharacterDeletions": 2, "Gravity": 100}}, "ServerScriptService": {"$className": "ServerScriptService",
+        "Main": {"$path": "src/main.server.luau"}}}}"#;
+    std::fs::write(folder.join("default.project.json"), project).unwrap();
+    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+    server.on_files(&lane, &sync, vec![std::path::absolute(folder.join("default.project.json")).unwrap()]);
+    // The lane's Studio opened Hangar's build (PlaceId 0), which has the files' value.
+    server.report_bridge(1, writer(None, SHARED_BRIDGE), None);
+    assert_eq!(server.status(&lane).unwrap().sync.warning, None);
+    assert_eq!(server.kept_once(&lane), None);
+
+    // One on the published place keeps its own: status says so, and the barrier once.
+    let place = TargetId::place("Lobby");
+    host.places.lock().unwrap().push((123456, None, place.clone()));
+    server.add_target(&place, &folder, Some("default.project.json".into()));
+    server.start(&place).unwrap();
+    server.report_bridge(2, Poll { place_id: 123456, place_name: None, ..writer(None, SHARED_BRIDGE) }, None);
+    let warning = server.status(&place).unwrap().sync.warning.unwrap_or_default();
+    assert!(warning.starts_with("The files set Workspace.RejectCharacterDeletions, which scripts"), "{warning}");
+    assert!(!warning.contains("Gravity"), "scripts set it, so it syncs");
+    assert_eq!(server.kept_once(&place), Some(warning));
+    assert_eq!(server.kept_once(&place), None, "once a Studio");
 }
 
 #[test]

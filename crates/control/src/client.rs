@@ -69,7 +69,7 @@ impl Client {
     }
 
     /// Sends `call` for `session` (None only for `register`), as the owner this thread runs as
-    /// (`crate::owner`), and waits up to `C::TIMEOUT`.
+    /// (`crate::owner`), and waits up to its `Call::timeout`.
     pub fn call<C: Call>(&self, session: Option<SessionId>, call: &C) -> Result<C::Reply, ClientError> {
         let path = self.path.as_ref().ok_or(ClientError::NotRunning)?;
         let data = match std::fs::read(path) {
@@ -92,7 +92,7 @@ impl Client {
             io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut => ClientError::NotRunning,
             _ => ClientError::Unreachable(error.to_string()),
         })?;
-        let (status, reply) = post(stream, port, token, body.as_bytes(), C::TIMEOUT)
+        let (status, reply) = post(stream, port, token, body.as_bytes(), call.timeout())
             .map_err(|error| ClientError::Unreachable(error.to_string()))?;
         if (200..300).contains(&status) {
             return serde_json::from_slice(&reply).map_err(|error| ClientError::Unreachable(error.to_string()));

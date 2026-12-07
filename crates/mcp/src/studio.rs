@@ -308,6 +308,9 @@ pub struct PlaytestArgs {
     /// Run `code` and `client_code` among the game's scripts, as `run_luau` game does.
     #[serde(default)]
     game: bool,
+    /// Seconds `code` and `client_code` may each run, as `run_luau` timeout.
+    #[serde(default)]
+    timeout: Option<u64>,
     /// Test args the playtest starts with.
     #[serde(default)]
     args: Option<Value>,
@@ -583,14 +586,15 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
     let over = || call(session, StudioTool::Players, json!({}), LuauContext::Server).is_err_and(|e| ended(&e));
     let mut itself = over();
     let server = args.code.clone().filter(|_| !itself);
-    let game = args.game;
-    let server = server.map(|code| session.call(&RunLuau { code, context: LuauContext::Server, player: None, game }));
+    let (game, timeout) = (args.game, args.timeout);
+    let luau = |code: String, context, player: Option<String>| RunLuau { code, context, player, game, timeout };
+    let server = server.map(|code| session.call(&luau(code, LuauContext::Server, None)));
     let mut clients = Vec::new();
     if let Some(code) = args.client_code.as_ref().filter(|_| !itself) {
         let targets: Vec<Option<String>> =
             if names.is_empty() { vec![None] } else { names.iter().cloned().map(Some).collect() };
         for player in targets {
-            let call = RunLuau { code: code.clone(), context: LuauContext::Client, player: player.clone(), game };
+            let call = luau(code.clone(), LuauContext::Client, player.clone());
             let who = player.map_or("The client".to_string(), |name| format!("{name}'s client"));
             clients.push((who, session.call(&call)));
         }
@@ -1676,7 +1680,10 @@ pub fn script(session: &Session, call: ScriptCall, version: Option<&str>) -> Res
     swap(cwd, &[(file.as_path(), before.as_str(), after.as_str())])?;
     let name = shown(cwd, &file.to_string_lossy());
     Ok(match session.call(&SyncCall::Barrier) {
-        Ok(SyncReply::Synced { synced }) => format!("Edited {name}; Studio has it (revision {synced})."),
+        Ok(SyncReply::Synced { synced, note }) => {
+            let note = note.map(|note| format!(" {note}")).unwrap_or_default();
+            format!("Edited {name}; Studio has it (revision {synced}).{note}")
+        }
         Ok(SyncReply::Unverified { unverified }) => format!("Edited {name}. {unverified}"),
         Ok(_) => format!("Edited {name}."),
         Err(error) => format!("Edited {name}, but Studio has not applied it yet: {error}"),
@@ -1841,7 +1848,10 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
     let mut out = format!("{verb} {count} in {} scripts:\n{}", lines.len(), lines.join("\n"));
     if files > 0 {
         match session.call(&SyncCall::Barrier) {
-            Ok(SyncReply::Synced { synced }) => _ = write!(out, "\nStudio has the file edits (revision {synced})."),
+            Ok(SyncReply::Synced { synced, note }) => {
+                let _ = write!(out, "\nStudio has the file edits (revision {synced}).");
+                out.extend(note.map(|note| format!(" {note}")));
+            }
             Ok(SyncReply::Unverified { unverified }) => _ = write!(out, "\n{unverified}"),
             Ok(_) => {}
             Err(error) => _ = write!(out, "\nStudio has not applied the file edits yet: {error}"),
