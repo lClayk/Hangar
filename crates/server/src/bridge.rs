@@ -338,8 +338,8 @@ struct Pool {
 impl Pool {
     /// Start one more worker, unless MAX_WORKERS run.
     fn grow(self: &Arc<Self>) -> io::Result<()> {
-        let room = |n: usize| (n < MAX_WORKERS).then_some(n + 1);
-        if self.workers.try_update(Ordering::SeqCst, Ordering::SeqCst, room).is_err() {
+        if self.workers.fetch_add(1, Ordering::SeqCst) >= MAX_WORKERS {
+            self.workers.fetch_sub(1, Ordering::SeqCst);
             return Ok(());
         }
         let pool = Arc::clone(self);
