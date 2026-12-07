@@ -791,17 +791,19 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   under Workspace and the other exported services, each Archivable instance that is
   neither synced (in the id map) nor in the baseline, grouped under the nearest parent that is, and
   `terrain`, all of Terrain as TerrainRegions named SavedTerrain, each with the cell it was copied
-  from as its `Corner` attribute, when Terrain may have changed and has cells: `MaxExtents` halved
+  from as its `Corner` attribute, when Terrain changed and has cells: `MaxExtents` halved
   along its longest side (the halves share a layer of cells) until each tile is 22 MB at most as a
   model. Models come to 22 MB at most and Terrain to 100 MB, past which close stays open and says so.
-  Terrain may have changed after an Edit `run_luau` whose code, or a
-  ModuleScript it requires, names `Terrain` or `Voxel`, or that requires a module by asset id (Luau
-  can repaint it without changing what is cheap to read, and no event tells), after an undo step
-  whose name holds "terrain" (Roblox's terrain tools name theirs after the tool), or when its mark (`CountCells` and `MaxExtents`)
-  differed from the one at open after any other undo step that is not Hangar's sync, or at close.
-  Files never hold voxels, so this holds even where a file sets Terrain's properties. When other
-  `run_luau` ran and Terrain with cells goes unsaved, `terrainUnchecked` says so and the close reply
-  names the limit. The baseline
+  Terrain changed after an undo step whose name holds "terrain" (Roblox's terrain tools name theirs
+  after the tool), when its mark (`CountCells` and `MaxExtents`) differed from the one at open after
+  any other undo step that is not Hangar's sync, or at close, or when an Edit `run_luau` changed it.
+  Luau can repaint it without changing what is cheap to read, and no event tells, so before the
+  first Edit `run_luau` (`Sync.beforeLuau`), unless Terrain already counts as changed, the bridge
+  copies Terrain in the same tiles, with no 100 MB cap since nothing is posted, and keeps a Blake3
+  hash of each tile's model with its UniqueId properties left out (`Sync.modelSum`: each copy gets
+  new ones); close copies it again and compares. Nothing is copied while no Luau runs, and only the
+  hashes stay in memory. A Terrain that cannot be copied counts as changed. Files never hold voxels,
+  so this holds even where a file sets Terrain's properties. The baseline
   is what was outside the map in the exported services when the Studio opened Hangar's build: a
   Camera, Terrain, chat settings and, in a lane built over the published place, that place's own
   instances. Never other services: plugin widgets (Hangar's own in PluginGuiService) and CoreGui
@@ -838,7 +840,9 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   "attribute" }`, each an edit closing loses. The app
   writes each group to `.hangar/unsaved/<time>/<parent>.rbxm` and Terrain to `Terrain.rbxm` there
   (tiles to `Terrain 1.rbxm` and on),
-  in the lane's folder (`crates/places/src/unsaved.rs`). When the bridge is older, does not answer,
+  in the lane's folder (`crates/places/src/unsaved.rs`), but not when the newest save there that
+  holds a Terrain has the same tiles (the same bytes, or the same instances apart from UniqueIds),
+  which the reply names instead. When the bridge is older, does not answer,
   answers `known` false, `changed`, `accounted` false, `unwritten`, a service edit, or the write fails, the
   Studio stays open, unless the agent's `lane close` passed `discard` (which still saves the rest). No answer from a Studio that never
   reported closes it only when Hangar opened it hidden since it last started; studios.json keeps

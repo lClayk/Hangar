@@ -332,9 +332,6 @@ pub struct Unsaved {
     pub terrain: Vec<Vec<u8>>,
     /// Its Terrain changed to no cells at all, which no TerrainRegion holds.
     pub cleared: bool,
-    /// Its Terrain has cells and was not saved, though agent Luau ran there: Luau that named neither
-    /// Terrain nor its voxels, in its code or a module it required, which is taken as not changing it.
-    pub terrain_unchecked: bool,
     /// Its place file was built over the published place (a published lane), whose own instances
     /// were there when it opened, so they cannot be saved as models.
     pub published: bool,
@@ -2424,7 +2421,6 @@ impl Server {
         }
         let published = reply.get("published") == Some(&Value::Bool(true));
         let cleared = reply.get("cleared") == Some(&Value::Bool(true));
-        let terrain_unchecked = reply.get("terrainUnchecked") == Some(&Value::Bool(true));
         // Untrusted: a name in a sentence, kept short.
         const MAX_CHANGED: usize = 300;
         // An older build of the bridge leaves out `accounted`: closing then goes by what that build
@@ -2478,7 +2474,7 @@ impl Server {
         if !arrived("groups", models.len()) || !arrived("terrain", terrain.len()) {
             return Err("Not all of what lives only in Studio reached Hangar, so none was saved. Close again.".into());
         }
-        let known = Unsaved { models, terrain, cleared, terrain_unchecked, published, edited, unchecked };
+        let known = Unsaved { models, terrain, cleared, published, edited, unchecked };
         Ok(StudioOnly::Known(known))
     }
 
