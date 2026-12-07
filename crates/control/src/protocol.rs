@@ -1036,6 +1036,10 @@ pub fn pick_studio(studios: &[StudioChoice], place: Option<&str>) -> Result<u64,
     let found: Vec<&StudioChoice> = studios.iter().filter(named).collect();
     match found.as_slice() {
         [only] => Ok(only.studio),
+        // A place file opens in Studio first, as no Studio has it until then.
+        [] if [".rbxl", ".rbxlx"].iter().any(|ext| place.to_lowercase().ends_with(ext)) => Err(format!(
+            "No connected Studio has the place file {place}: places open file opens it. {PICK_STUDIO}\n{lines}"
+        )),
         [] => Err(format!("No connected Studio has the place {place}. {PICK_STUDIO}\n{lines}")),
         several => Err(format!(
             "{} connected Studios have the place {place}; pick one by its number with lane open studio.\n{lines}",
@@ -1691,6 +1695,8 @@ mod tests {
         assert_eq!(pick_studio(&studios, Some("arena")), Ok(7));
         assert_eq!(pick_studio(&studios, Some("123456")), Ok(3));
         assert!(pick_studio(&studios, Some("Shop")).unwrap_err().starts_with("No connected Studio has the place Shop"));
+        let file = pick_studio(&studios, Some("Shop.rbxl")).unwrap_err();
+        assert!(file.contains("places open file opens it"), "{file}");
         assert!(pick_studio(&[], None).unwrap_err().starts_with("No Studio is connected"));
     }
 }

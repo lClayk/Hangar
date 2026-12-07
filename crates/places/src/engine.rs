@@ -9,6 +9,7 @@
 //! Hangar's bridge still runs Luau and playtests.
 //! None syncs nothing.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -24,7 +25,7 @@ use hangar_core::{
     SyncState, SyncStatus,
 };
 use hangar_server::{
-    BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Edited, Event, Host, Keep, LogLine, MAX_PLACE_NAME, OutputBatch,
+    BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Edited, Event, Exit, Host, Keep, LogLine, MAX_PLACE_NAME, OutputBatch,
     OutputPage, Playtest, Poll, Removed, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server, Sourcemap,
     StudioOnly, SyncTool, TargetId, Unchecked, dialect, file_stem, project_file, short_hash,
 };
@@ -43,6 +44,10 @@ pub const MAX_IDLE_CLOSE: u32 = 7 * 24 * 60;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a new Studio has to load and its bridge to report.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(180);
+/// How often, and how long into that wait, its log is read for Studio refusing to open it (see
+/// `studio_process::refused`), which it does within seconds.
+const REFUSAL_CHECK: Duration = Duration::from_secs(2);
+const REFUSAL_WINDOW: Duration = Duration::from_secs(30);
 /// How long a pull waits for Rojo to connect again once its server is back.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
 // Opening a Studio (starting its tool server, the bridge reporting) ends before the agent's call
@@ -314,6 +319,15 @@ fn owners(pid: Option<u32>) -> Vec<u32> {
     let mut owners = vec![pid, studio_process::root(pid)];
     owners.extend(procs::parent_process(pid));
     owners
+}
+
+/// How a Studio process ended, by its exit code: one with an error code (an NTSTATUS error, such as
+/// an access violation) crashed.
+fn exit_of(code: Option<u32>) -> Exit {
+    match code {
+        Some(code) if code >= 0xC000_0000 => Exit::Crashed,
+        _ => Exit::Closed,
+    }
 }
 
 /// The Studio process at the other end of a bridge port connection.
@@ -1758,9 +1772,9 @@ impl Engine {
 
     /// Open the target's place in Studio, shown or hidden, starting its sync first. A Studio already
     /// open (such as one that outlived a restart of Hangar) is only shown or hidden, unless it is
-    /// still loading: then it stays as it is, as it may have been shown for the user. Returns once
-    /// its bridge reports, so the Studio tools reach it (see `wait_studio`); never waits on sync,
-    /// which the Studio tools wait for themselves.
+    /// still loading: then it is only shown when asked, and otherwise stays as it is, as it may have
+    /// been shown for the user. Returns once its bridge reports, so the Studio tools reach it (see
+    /// `wait_studio`); never waits on sync, which the Studio tools wait for themselves.
     pub fn open_studio(self: &Arc<Self>, id: &TargetId, hidden: bool) -> Result<Status, String> {
         self.serve(id)?;
         // One open at a time per target: a second waits for the first, then finds its Studio open.
@@ -1769,6 +1783,8 @@ impl Engine {
         if self.studio_open(id) || self.stalled(id).is_some() {
             if self.server.edit_bridge(id).is_ok() {
                 self.set_hidden(id, hidden)?;
+            } else if !hidden {
+                let _ = self.set_hidden(id, false);
             }
             self.wait_studio(id)?;
             return self.status(id).ok_or_else(|| missing(id));
@@ -1780,41 +1796,71 @@ impl Engine {
     }
 
     /// Wait for the bridge in the target's Studio to report, so the Studio tools reach it: 3 minutes
-    /// at most for a Studio Hangar opened, which ends the wait early if it closes, and 15 s for one
-    /// already open. A hidden Studio Hangar opened that does not report in time is shown and left
-    /// open: something there, such as a dialog or a sign-in, may need the user. One whose bridge
+    /// at most for a Studio Hangar opened, which ends the wait early if it closes or Studio refused
+    /// to open it (past its limit of open Studios, see `close_refused`), and 15 s for one already
+    /// open. A Studio Hangar opened that does not report in time is left open as it is, never shown
+    /// unasked: something there, such as a sign-in or a dialog, may need the user. One whose bridge
     /// stopped reporting (see `stalled`) fails at once, saying so.
     pub fn wait_studio(&self, id: &TargetId) -> Result<(), String> {
         if let Some(pid) = self.stalled(id) {
             return Err(self.stalled_error(id, pid));
         }
         let reported = || self.server.edit_bridge(id).is_ok();
-        let opened = || self.lock().targets.get(id).is_some_and(|t| t.opened.is_some());
-        let launched = opened();
+        let opened = || self.lock().targets.get(id).and_then(|t| t.opened);
+        let launched = opened().is_some();
         let timeout = if launched { REPORT_TIMEOUT } else { BRIDGE_TTL };
-        if self.server.wait_until(timeout, || reported() || (launched && !opened())) && reported() {
+        // Its log is read every REFUSAL_CHECK early in the wait, never later.
+        let pid = opened().and_then(|o| o.pid);
+        let started = Instant::now();
+        let (checked, refused) = (Cell::new(started), Cell::new(None));
+        let refusal = || {
+            let now = Instant::now();
+            let due = now.duration_since(checked.get()) >= REFUSAL_CHECK && started.elapsed() <= REFUSAL_WINDOW;
+            if let Some(pid) = pid.filter(|_| due) {
+                checked.set(now);
+                refused.set(studio_process::refused(pid));
+            }
+            refused.get().is_some()
+        };
+        let done = || reported() || (launched && opened().is_none()) || refusal();
+        if self.server.wait_until(timeout, done) && reported() {
             return Ok(());
         }
         let name = label(id);
+        if let (Some(pid), Some(count)) = (pid, refused.get()) {
+            return Err(self.close_refused(id, pid, count));
+        }
         if !launched {
             return Err(format!("No Studio with Hangar's bridge reports for {name}."));
         }
-        if !opened() {
+        let Some(opened) = opened() else {
             return Err(format!("{name}'s Studio closed before it finished loading."));
-        }
-        let opened = self.lock().targets.get(id).and_then(|t| t.opened).filter(|o| o.hidden);
-        if let Some(pid) = opened.and_then(|o| o.pid).filter(|pid| procs::is_studio(*pid)) {
-            studio_process::set_hidden(pid, false);
-            if let Some(opened) = self.lock().targets.get_mut(id).and_then(|t| t.opened.as_mut()) {
-                opened.hidden = false;
-            }
-            self.save_studios();
-            self.changed(id);
-        }
+        };
+        let look = match opened.hidden {
+            true => "It stays open, hidden: lane open with hidden false shows it for them",
+            false => "It stays open for them",
+        };
         Err(format!(
-            "Studio opened for {name} but has not finished loading after 3 minutes. It is shown now and stays open: \
-             something there, such as a dialog or a sign-in, may need the user. Ask them to look, then open it again."
+            "Studio opened for {name} but has not finished loading after 3 minutes: something there, such as a \
+             sign-in or a dialog, may need the user. {look} to look at, then open it again."
         ))
+    }
+
+    /// End the Studio `pid` Hangar opened for `id` that Studio refused to open, as it does past its
+    /// limit of open Studios (see `studio_process::refused`), before its message is ever shown. Answers
+    /// why, with what to close; `count` is the Studios it counted, itself included.
+    fn close_refused(&self, id: &TargetId, pid: u32, count: u32) -> String {
+        if self.opened_by_us(id, pid) && studio_process::hidden(pid).is_none() && kill_studio(pid).is_ok() {
+            self.forget_studio(pid, Exit::Hangar);
+        }
+        format!(
+            "Studio would not open {}: {} other Studios already run on this computer, the most Studio allows \
+             here, so Hangar closed the one it started. Every Studio counts: each lane's, the user's own, and a \
+             multiplayer playtest's server and each of its clients; agents working side by side share the limit. \
+             Close a lane no one needs (lane close), or end a multiplayer playtest, then open again.",
+            label(id),
+            count.saturating_sub(1)
+        )
     }
 
     /// Open the target's place in a shown Studio as it is, without starting its sync or waiting:
@@ -2074,7 +2120,7 @@ impl Engine {
             Ending::Asked => return self.ask_to_close(id, pid, &place),
         };
         kill_studio(pid).map_err(|e| format!("Could not close Studio (process {pid}): {e}"))?;
-        self.forget_studio(pid);
+        self.forget_studio(pid, Exit::Hangar);
         Ok(said)
     }
 
@@ -2230,8 +2276,8 @@ impl Engine {
         }
     }
 
-    /// Drop what is known of a Studio process that closed, and say so.
-    fn forget_studio(&self, pid: u32) {
+    /// Drop what is known of a Studio process that closed as `exit` says, and say so.
+    fn forget_studio(&self, pid: u32, exit: Exit) {
         let affected: Vec<TargetId> = {
             let mut state = self.lock();
             let mut affected: Vec<TargetId> = Vec::new();
@@ -2253,7 +2299,7 @@ impl Engine {
             }
             affected
         };
-        self.server.forget_process(pid);
+        self.server.forget_process(pid, exit);
         self.save_studios();
         let unique: HashSet<TargetId> = affected.into_iter().collect();
         for id in unique {
@@ -2287,14 +2333,14 @@ impl Engine {
         }
         let engine = Arc::clone(self);
         std::thread::spawn(move || {
-            procs::wait_exit(pid);
+            let code = procs::wait_exit(pid);
             // A process the system would not let us wait on still runs; it stays watched, unchecked.
             if procs::is_studio(pid) {
                 return;
             }
             engine.lock().watched.remove(&pid);
             if !engine.follow_launcher(pid) {
-                engine.forget_studio(pid);
+                engine.forget_studio(pid, exit_of(code));
             }
         });
     }
@@ -2589,7 +2635,10 @@ impl Engine {
             let found = target.as_ref().and_then(|t| state.targets.get(t));
             let minutes = found.and_then(|t| t.idle_close);
             let opened = found.is_some_and(|t| t.opened.is_some_and(|o| o.pid.is_none() || o.pid == pid));
-            // A Studio running a command is in use, however long ago its last one came.
+            // A Studio running a command is in use, however long ago its last one came, and so is one
+            // whose playtest's server runs one (a long soak in a client, say).
+            let running = state.bridges.iter().any(|(other, b)| b.target == target && self.server.busy(*other));
+            let busy = busy || (target.is_some() && running);
             let idle = minutes.filter(|minutes| {
                 poll.context == Context::Edit
                     && poll.idle.is_some()

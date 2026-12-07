@@ -139,15 +139,15 @@ impl Link {
         self.wake.notify_all();
     }
 
-    /// Fail every command waiting on `bridge`, whose Studio is gone, so callers hear it now rather
-    /// than at their timeout.
-    pub fn abandon(&self, bridge: u64) {
+    /// Fail every command waiting on `bridge`, whose Studio is gone, with `why` it went, so callers
+    /// hear it now rather than at their timeout.
+    pub fn abandon(&self, bridge: u64, why: &str) {
         let mut inner = self.lock();
         inner.queued.remove(&bridge);
         inner.handed.remove(&bridge);
         for (waiting, result) in inner.results.values_mut() {
             if *waiting == bridge && result.is_none() {
-                *result = Some(Err("Studio disconnected before it answered.".into()));
+                *result = Some(Err(why.into()));
             }
         }
         self.wake.notify_all();
@@ -234,8 +234,8 @@ mod tests {
         };
         link.poll(7, None, Duration::from_secs(5)).unwrap();
         let started = Instant::now();
-        link.abandon(7);
-        assert_eq!(caller.join().unwrap(), Err("Studio disconnected before it answered.".into()));
+        link.abandon(7, "Studio crashed before it answered.");
+        assert_eq!(caller.join().unwrap(), Err("Studio crashed before it answered.".into()));
         assert!(started.elapsed() < Duration::from_secs(5) && !link.busy(7));
     }
 

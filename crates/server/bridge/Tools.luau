@@ -1667,7 +1667,8 @@ function handlers.leave(_args)
 	if not service:CanLeaveTest() then
 		error("This client cannot leave the playtest (a solo playtest ends with stop)", 0)
 	end
-	task.defer(function()
+	-- Half a second on, so this answer reaches the server before the client goes.
+	task.delay(0.5, function()
 		service:LeaveTest()
 	end)
 	return { leaving = (Players.LocalPlayer :: Player).Name }

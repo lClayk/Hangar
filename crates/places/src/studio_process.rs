@@ -584,6 +584,48 @@ mod platform {
     }
 }
 
+/// How long ago a Studio log may have been started for `refused` to read it, and the most of it read:
+/// Studio refuses within seconds of starting, while its log is a few dozen KB.
+#[cfg(windows)]
+const REFUSAL_LOGS: std::time::Duration = std::time::Duration::from_secs(300);
+#[cfg(windows)]
+const REFUSAL_LOG_BYTES: u64 = 256 * 1024;
+
+/// How many Studios Studio counted, itself included, when it refused to open another window in
+/// process `pid`, as it does once as many run as it allows. Roblox documents no number, and it
+/// depends on the machine; every Studio process counts, a multiplayer playtest's server and each
+/// client too. Read from Studio's own log, since its message box cannot be read: a Studio notes the
+/// count as it starts and, refusing, ends its link to the other Studios (its UIThreadNotifier) at
+/// once, which one that opens keeps until it closes. None when its log says no such thing.
+#[cfg(windows)]
+pub fn refused(pid: u32) -> Option<u32> {
+    let logs = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Roblox").join("logs");
+    let since = std::time::SystemTime::now().checked_sub(REFUSAL_LOGS)?;
+    std::fs::read_dir(logs).ok()?.flatten().find_map(|entry| {
+        let meta = entry.metadata().ok()?;
+        let studio = entry.file_name().to_string_lossy().contains("_Studio_");
+        if !studio || meta.len() > REFUSAL_LOG_BYTES || meta.created().ok()? < since {
+            return None;
+        }
+        refusal(&String::from_utf8_lossy(&std::fs::read(entry.path()).ok()?), pid)
+    })
+}
+
+/// Off Windows, where Studio's logs are not read, never known.
+#[cfg(not(windows))]
+pub fn refused(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// The Studio count in a Studio log that says process `pid` refused to open (see `refused`).
+#[cfg(windows)]
+fn refusal(log: &str, pid: u32) -> Option<u32> {
+    if !log.contains(&format!("Destructing UIThreadNotifier for process '{pid}'")) {
+        return None;
+    }
+    log.lines().find_map(|line| line.split_once("Running instance count at launch ")?.1.trim().parse().ok())
+}
+
 /// Open `target`, a place file or a roblox-studio: link, in Studio. With `hidden`, Studio shows no
 /// window (and is muted, on Windows), and its splash and startup dialogs are hidden too. The
 /// answer is the process it started, when it is known.
@@ -662,4 +704,19 @@ pub fn foreground(pid: u32) -> bool {
 /// Studio still loading has no window yet.
 pub fn request_close(pid: u32) -> bool {
     platform::request_close(pid)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_is_read_from_the_studio_log_of_its_process() {
+        let log = "1.2,6,Info Constructing UIThreadNotifier for process '42' with id 'Studio'\n\
+                   1.3,6,Info [FLog::SystemCheck] Running instance count at launch 14\n";
+        assert_eq!(refusal(log, 42), None, "a Studio that opens keeps its notifier");
+        let refused = format!("{log}1.4,6,Info Destructing UIThreadNotifier for process '42'\n");
+        assert_eq!(refusal(&refused, 42), Some(14));
+        assert_eq!(refusal(&refused, 7), None, "another process's log");
+    }
 }

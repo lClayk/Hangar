@@ -164,7 +164,8 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "run_luau",
                 "description": "Run Luau in Studio with plugin permissions; returns what it returns (Roblox values \
-                    as text, an instance as its path) and prints. Hangar stops code still running near a minute in. \
+                    as text, an instance as its path) and prints. Hangar stops code still running near a minute in, \
+                    in a client too: start longer work with task.spawn and read how it goes in later calls. \
                     Where Hangar syncs the place with two-way sync on, edits to synced instances are written to \
                     their files; elsewhere they live only in Studio. In a playtest, game true runs it among the \
                     game's own scripts instead: require gives the modules they hold, with their current state, \
