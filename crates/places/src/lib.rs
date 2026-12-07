@@ -31,7 +31,7 @@
 //! engine.remove_place("Lobby")?;
 //! lanes::diff_stats(working_copy)?;                    // DiffStats { files, added, removed } against HEAD
 //! engine.targets(); engine.status(&id); engine.logs(&id);
-//! place_file(folder)?;                                 // an rbxl built in process, for publishing
+//! place_file(folder, &mode)?;                          // an rbxl built in process, for publishing
 //!
 //! // Sync (blocking: call off the UI thread)
 //! engine.serve(&id)?;                                  // Hangar: loads and watches; a tool: -> port once it answers

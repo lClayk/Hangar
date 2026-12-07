@@ -137,6 +137,12 @@ fn data_dir() -> Result<PathBuf, String> {
     hangar_core::data_dir().ok_or_else(|| "No data folder found; set HANGAR_DATA_DIR".into())
 }
 
+/// Where this CLI's servers keep their journals and renders: `cli` in the data folder, which the
+/// app's sweep of journals no place or lane of its own uses never reads.
+fn server_dir() -> Result<PathBuf, String> {
+    Ok(data_dir()?.join("cli"))
+}
+
 /// Every Studio that connects syncs the one project served, unless its `servePlaceIds` leaves the
 /// Studio's published place out or its `blockedPlaceIds` lists it; such Studios still connect (for
 /// import).
@@ -203,7 +209,7 @@ fn serve(args: Args) -> Result<(), String> {
     let ProjectInfo { name, places } = project_info(&folder.join(&file))?;
     let id = TargetId::place(&name);
     let cli = Cli { target: Some(id.clone()), name: name.clone(), places, refused: Mutex::default() };
-    let server = Server::new(data_dir()?, cli);
+    let server = Server::new(server_dir()?, cli);
     server.listen(port).map_err(|e| in_use(port, e))?;
     server.add_target(&id, &folder, Some(file.clone()));
     server.start(&id)?;
@@ -357,7 +363,7 @@ fn import(args: Args) -> Result<(), String> {
         }
     }
     let cli = Cli { target: None, name: name.clone(), places: PlaceRules::default(), refused: Mutex::default() };
-    let server = Server::new(data_dir()?, cli);
+    let server = Server::new(server_dir()?, cli);
     server.listen(port).map_err(|e| in_use(port, e))?;
     println!("Waiting for Studio: click Hangar in its toolbar, then Connect on port {port}.");
     server.wait_until(Duration::from_secs(24 * 3600), || call.pick(&server.studios()).is_ok());

@@ -26,7 +26,7 @@ use hangar_core::{
 use hangar_server::{
     BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Edited, Event, Host, Keep, LogLine, MAX_PLACE_NAME, OutputBatch,
     OutputPage, Playtest, Poll, Removed, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server, Sourcemap,
-    StudioOnly, SyncTool, TargetId, Unchecked, file_stem, project_file, short_hash,
+    StudioOnly, SyncTool, TargetId, Unchecked, dialect, file_stem, project_file, short_hash,
 };
 use hangar_sync::Dialect;
 use serde::{Deserialize, Serialize};
@@ -743,13 +743,18 @@ impl Host for AppHost {
         true
     }
 
-    /// A bridge update that waited goes in once the last Studio closed. Taking the flag first lets
-    /// one thread try when bridges leave on several at once; a Studio still running sets it again.
+    /// A bridge update that waited goes in once the last Studio closed, and the host hears how it
+    /// went. Taking the flag first lets one thread try when bridges leave on several at once; a
+    /// Studio still running sets it again.
     fn bridges_gone(&self) {
         if let Some(engine) = self.0.upgrade()
             && engine.bridge_due.swap(false, Ordering::SeqCst)
         {
-            let _ = engine.update_bridge();
+            match engine.update_bridge() {
+                Some(BridgeUpdate::Updated(said)) => (engine.emit)(Event::BridgeUpdated(Ok(said))),
+                Some(BridgeUpdate::Failed(error)) => (engine.emit)(Event::BridgeUpdated(Err(error))),
+                Some(BridgeUpdate::Waits) | None => {}
+            }
         }
     }
 }
@@ -813,6 +818,11 @@ impl Engine {
             Ok(said) => BridgeUpdate::Updated(said),
             Err(error) => BridgeUpdate::Failed(error),
         })
+    }
+
+    /// Whether an update of the bridge waits for every Studio to close (see `update_bridge`).
+    pub fn bridge_update_waits(&self) -> bool {
+        self.bridge_due.load(Ordering::SeqCst)
     }
 
     /// Sets what runs once Hangar closed a lane's Studio by itself (idle, unclaimed after a restart,
@@ -1457,12 +1467,8 @@ impl Engine {
             target.server = Some(ToolServer { child, job, phase, id: server_id });
             target.port = Some(port);
             // Rojo and Argon: the project's tree, read by Hangar with that tool's rules.
-            let tool = match target.mode {
-                SyncMode::Rojo => Some(Dialect::Rojo),
-                SyncMode::Argon => Some(Dialect::Argon),
-                _ => None,
-            };
-            let mapped = tool.map(|tool| (target.folder.join(&target.project_file), tool));
+            let tool = matches!(target.mode, SyncMode::Rojo | SyncMode::Argon);
+            let mapped = tool.then(|| (target.folder.join(&target.project_file), dialect(&target.mode)));
             // A place keeps its port across restarts; a lane ends with its session.
             let ports = id.lane.is_none() && last != Some(port);
             if ports {
@@ -1890,7 +1896,8 @@ impl Engine {
         if base.is_some() {
             attributes.push(("HangarBase", "published"));
         }
-        let bytes = self.server.build_for_studio(id, &attributes, base.as_deref())?;
+        let rules = dialect(&self.lock().target(id)?.mode);
+        let bytes = self.server.build_for_studio(id, &attributes, base.as_deref(), rules)?;
         let places = path.parent().ok_or("Invalid place folder")?;
         std::fs::create_dir_all(places).map_err(|e| format!("Could not make {}: {e}", places.display()))?;
         hangar_core::write_atomic(path, &bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;

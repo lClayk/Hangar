@@ -337,7 +337,8 @@ on every rewrite. A lane's journal outlives the lane, within the same limits, an
 reply and a notice. Lanes keep their Rojo Backups the same way. A journal or Backups folder no place
 or lane Hangar has uses is deleted 30 days after its last change, and the oldest such go first while
 together they pass 1 GB; Hangar sweeps them two minutes after it starts, once sessions took up their
-lanes again, and as a lane goes. One a place or lane uses is never swept.
+lanes again, and as a lane goes. One a place or lane uses is never swept. `hangar-sync serve` keeps
+its journals in the data folder's `cli` folder, which the sweep never reads.
 
 ### Divergence
 
@@ -681,7 +682,9 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   rules a model type has no init file, so a rule with both is skipped the same way. Project nodes
   take Argon's `$tags` and `$keepUnknowns` (`$ignoreUnknownInstances`) in every mode.
 - An Argon place's tree is read with Argon's rules (`Tree::open_as` with `Dialect::Argon`); Hangar
-  and Rojo places keep Rojo's. A project without `syncRules` gets Argon's built-ins, in Argon's
+  and Rojo places keep Rojo's (`hangar_server::dialect`). That goes for every tree Hangar reads for a
+  place: the map above, a local build Studio opens, `sync build`, a publish and `check`'s sourcemap.
+  Pull builds with Rojo's, as `rojo syncback` reads the project that way. A project without `syncRules` gets Argon's built-ins, in Argon's
   order (`ARGON_RULES` in `snapshot.rs`, from `default_sync_rules` in Argon's `constants.rs`):
   `*.data.json` and `*.meta.json` meta files (`.data.json` and `init.meta.json` in a folder), Luau
   and Lua scripts with `init.*` and legacy `.src.*` inits, `.txt`, `.md` (rich text), `.csv`,
@@ -787,7 +790,9 @@ but Unsaved treats it as 20. Every build of 21 answers `unsaved`, so a lane Stud
 Hangar update still saves and closes. Messages name it "an older build of bridge 21", never 20. The
 same goes for the build recorded in `bridge.json` at install. As the app starts, it reinstalls the
 plugin when `bridge.json` says Hangar wrote the file there (its size matches) and its build is older
-(`plugin::update_bridge`); a plugin Hangar did not write, or a newer bridge, is left alone.
+(`Engine::update_bridge`); a plugin Hangar did not write, or a newer bridge, is left alone. While a
+Studio runs the update waits, as Settings' bridge row says, and goes in once the last one closes; a
+notice and that row then say so, once.
 
 - **Hydrate.** Each key is compared alone, attributes and tags hash their sorted entries, and
   `refs` are compared (see Divergence). Siblings alike are still found by the sum of their hashes,

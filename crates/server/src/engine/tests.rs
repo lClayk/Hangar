@@ -82,7 +82,7 @@ fn hangar_lane() -> (tempfile::TempDir, Arc<Server>, Arc<TestHost>, TargetId) {
     host.places.lock().unwrap().push((0, Some(FILE.into()), lane.clone()));
     server.add_target(&lane, &folder, Some("default.project.json".into()));
     server.start(&lane).unwrap();
-    server.build_for_studio(&lane, &[], None).unwrap();
+    server.build_for_studio(&lane, &[], None, Dialect::Rojo).unwrap();
     (dir, server, host, lane)
 }
 
@@ -1191,7 +1191,7 @@ fn roblox_ts_output_is_refused_to_every_call_and_never_named_as_a_file() {
     host.places.lock().unwrap().push((0, Some(FILE.into()), lane.clone()));
     server.add_target(&lane, &folder, Some("default.project.json".into()));
     server.start(&lane).unwrap();
-    server.build_for_studio(&lane, &[], None).unwrap();
+    server.build_for_studio(&lane, &[], None, Dialect::Rojo).unwrap();
     let main = main_id(&server, &lane);
     // Its instances name no file, so an agent edits the .ts sources instead.
     let sync = server.lock().targets[&lane].hangar.clone().unwrap();
