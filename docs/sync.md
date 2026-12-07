@@ -785,12 +785,15 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   update it (`SHARED_BRIDGE`).
 - **Unsaved.** Before Hangar closes a lane's Studio (`Engine::close_studio`, and on quit or after a
   restart for lanes no session claimed), it sends `unsaved`. The bridge first sends edits waiting for
-  two-way sync, then posts `{ "groups": [{ "parent", "count", "data": "<base64 rbxm>" }], "terrain" }`
-  to `/upload`: under Workspace and the other exported services, each Archivable instance that is
+  two-way sync, then posts `{ "groups": [{ "parent", "count", "data": "<base64 rbxm>" }], "terrain":
+  ["<base64 rbxm>"] }` to `/upload`, in as many posts of 22 MB as it takes:
+  under Workspace and the other exported services, each Archivable instance that is
   neither synced (in the id map) nor in the baseline, grouped under the nearest parent that is, and
-  `terrain`, all of Terrain as one TerrainRegion named SavedTerrain with the cell it was copied from
-  as its `Corner` attribute, when Terrain may have changed and has cells; 22 MB at most, past which
-  close stays open and says so. Terrain may have changed after an Edit `run_luau` whose code, or a
+  `terrain`, all of Terrain as TerrainRegions named SavedTerrain, each with the cell it was copied
+  from as its `Corner` attribute, when Terrain may have changed and has cells: `MaxExtents` halved
+  along its longest side (the halves share a layer of cells) until each tile is 22 MB at most as a
+  model. Models come to 22 MB at most and Terrain to 100 MB, past which close stays open and says so.
+  Terrain may have changed after an Edit `run_luau` whose code, or a
   ModuleScript it requires, names `Terrain` or `Voxel`, or that requires a module by asset id (Luau
   can repaint it without changing what is cheap to read, and no event tells), after an undo step
   whose name holds "terrain" (Roblox's terrain tools name theirs after the tool), or when its mark (`CountCells` and `MaxExtents`)
@@ -819,8 +822,10 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   `Sync.collect` takes the baseline and that state once per place and keeps them, with what it
   noted, in Luau's `shared` table, which a reloaded bridge finds again. A place file built
   over the published place carries `HangarBase = "published"` on ServerStorage beside the token,
-  which the bridge removes. It answers `{ "known", "groups", "published", "changed", "accounted",
-  "unwritten", "cleared", "services" }`; `known` is false without a baseline (Rojo, Argon, or a
+  which the bridge removes. It answers `{ "known", "groups", "terrain", "published", "changed",
+  "accounted", "unwritten", "cleared", "services" }`; `groups` and `terrain` count the models and
+  tiles it posted, and close stays open when fewer arrived;
+  `known` is false without a baseline (Rojo, Argon, or a
   reload that `shared` did not outlive), `changed` names a published lane's first edit,
   `accounted` says the record saw every edit since the Studio opened (a record an older bridge left
   in `shared` lacks the unwritten edits or the services' state, and an older bridge's reply lacks
@@ -828,7 +833,8 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   write, `cleared` says Terrain lost every cell, and `services` lists each service property and
   attribute that differs from the state at open, as `{ "service", "property" }` or `{ "service",
   "attribute" }`, each an edit closing loses. The app
-  writes each group to `.hangar/unsaved/<time>/<parent>.rbxm` and Terrain to `Terrain.rbxm` there,
+  writes each group to `.hangar/unsaved/<time>/<parent>.rbxm` and Terrain to `Terrain.rbxm` there
+  (tiles to `Terrain 1.rbxm` and on),
   in the lane's folder (`crates/places/src/unsaved.rs`). When the bridge is older, does not answer,
   answers `known` false, `changed`, no `accounted`, `unwritten`, a service edit, or the write fails, the
   Studio stays open, unless the agent's `lane close` passed `discard` (which still saves the rest). No answer from a Studio that never

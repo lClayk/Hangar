@@ -101,6 +101,8 @@ const SHARED_BRIDGE: u32 = 21;
 const UNSAVED_BRIDGE: u32 = 21;
 /// How long an export or a render may take in Studio.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long saving what lives only in a Studio may take: a large Terrain goes in several tiles.
+const UNSAVED_TIMEOUT: Duration = Duration::from_secs(120);
 /// The first bridge that runs Luau, Studio tools and renders in a playtest's client, Luau among the
 /// game's scripts, and the tools added with it (see `tool_bridge`); its insert strips scripts.
 pub const CLIENT_BRIDGE: u32 = 18;
@@ -325,8 +327,9 @@ pub enum StudioOnly {
 pub struct Unsaved {
     /// Each parent's Studio-only children; empty when none live only there.
     pub models: Vec<UnsavedModel>,
-    /// Its Terrain as one TerrainRegion model, when its voxels changed in Studio (no file holds them).
-    pub terrain: Option<Vec<u8>>,
+    /// Its Terrain as TerrainRegion models, one per tile of it, when its voxels changed in Studio (no
+    /// file holds them); empty otherwise.
+    pub terrain: Vec<Vec<u8>>,
     /// Its Terrain changed to no cells at all, which no TerrainRegion holds.
     pub cleared: bool,
     /// Its Terrain has cells and was not saved, though agent Luau ran there: Luau that named neither
@@ -2340,8 +2343,8 @@ impl Server {
     /// Run a command whose result is too large for a poll: the bridge posts it to /upload, then
     /// answers the command.
     fn run_for_upload(&self, bridge: u64, action: &str, args: Value) -> Result<Value, String> {
-        let (_, upload) = self.link.run_uploading(bridge, action, args, EXPORT_TIMEOUT)?;
-        upload.ok_or_else(|| "Studio did not send its result".to_string())
+        let (_, mut uploads) = self.link.run_uploading(bridge, action, args, EXPORT_TIMEOUT)?;
+        uploads.pop().ok_or_else(|| "Studio did not send its result".to_string())
     }
 
     /// Make a Rojo project named `name` in `folder` (missing or empty) from the place open in the
@@ -2402,7 +2405,7 @@ impl Server {
     pub fn studio_only(&self, bridge: u64) -> Result<StudioOnly, String> {
         use base64::Engine as _;
         self.require_by(bridge, UNSAVED_BRIDGE, "Saving it", Reported::said)?;
-        let (reply, upload) = self.link.run_uploading(bridge, "unsaved", json!({}), EXPORT_TIMEOUT)?;
+        let (reply, uploads) = self.link.run_uploading(bridge, "unsaved", json!({}), UNSAVED_TIMEOUT)?;
         if reply.get("known") != Some(&Value::Bool(true)) {
             return Ok(StudioOnly::Unknown);
         }
@@ -2422,22 +2425,36 @@ impl Server {
             (_, Some(what)) => Some(Edited::Unwritten(what)),
             _ => Self::service_edit(edits).map(|what| Edited::Service(clip(&what))),
         };
-        let Some(mut upload) = upload else {
-            let known = Unsaved { cleared, terrain_unchecked, published, edited, ..Unsaved::default() };
-            return Ok(StudioOnly::Known(known));
-        };
         let decode = |data: &str| base64::engine::general_purpose::STANDARD.decode(data);
-        let groups = upload.get_mut("groups").map(Value::take).unwrap_or_default();
-        // Absent or null when none came.
-        let models: Option<Vec<UnsavedModel>> =
-            serde_json::from_value(groups).map_err(|e| format!("Studio sent unreadable models: {e}"))?;
-        let mut models = models.unwrap_or_default();
-        for model in &mut models {
-            let data = std::mem::take(&mut model.data);
-            model.model = decode(&data).map_err(|e| format!("Studio sent a damaged model: {e}"))?;
+        let (mut models, mut terrain) = (Vec::new(), Vec::new());
+        // Each post holds some of the models and Terrain's tiles, as many as one post takes.
+        for mut upload in uploads {
+            let groups = upload.get_mut("groups").map(Value::take).unwrap_or_default();
+            // Absent or null when none came.
+            let groups: Option<Vec<UnsavedModel>> =
+                serde_json::from_value(groups).map_err(|e| format!("Studio sent unreadable models: {e}"))?;
+            for mut model in groups.unwrap_or_default() {
+                let data = std::mem::take(&mut model.data);
+                model.model = decode(&data).map_err(|e| format!("Studio sent a damaged model: {e}"))?;
+                models.push(model);
+            }
+            // A list of tiles, or one string from a bridge build before tiles.
+            let tiles = match upload.get_mut("terrain").map(Value::take) {
+                Some(Value::Array(tiles)) => tiles,
+                Some(tile) if tile.is_string() => vec![tile],
+                _ => Vec::new(),
+            };
+            for tile in tiles {
+                let tile = tile.as_str().map(decode).ok_or_else(|| "Studio sent a damaged Terrain".to_string())?;
+                terrain.push(tile.map_err(|e| format!("Studio sent a damaged Terrain: {e}"))?);
+            }
         }
-        let terrain = upload.get("terrain").and_then(Value::as_str).map(decode).transpose();
-        let terrain = terrain.map_err(|e| format!("Studio sent a damaged Terrain: {e}"))?;
+        // What the reply counts must all have arrived, or a post Hangar did not keep loses work.
+        let counted = |key: &str| reply.get(key).and_then(Value::as_u64);
+        let arrived = |key: &str, count: usize| counted(key).is_none_or(|n| n == count as u64);
+        if !arrived("groups", models.len()) || !arrived("terrain", terrain.len()) {
+            return Err("Not all of what lives only in Studio reached Hangar, so none was saved. Close again.".into());
+        }
         Ok(StudioOnly::Known(Unsaved { models, terrain, cleared, terrain_unchecked, published, edited }))
     }
 

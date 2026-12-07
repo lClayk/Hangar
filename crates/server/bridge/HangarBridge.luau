@@ -976,69 +976,130 @@ local function captureRoots(args)
 	return { entries = #entries }
 end
 
--- The most what lives only in this Studio may come to as models: base64 makes it a third larger,
--- within MAX_UPLOAD_BYTES.
+-- The most one post of what lives only in this Studio may come to, models and Terrain tiles: base64
+-- makes it a third larger, within MAX_UPLOAD_BYTES. Models come to this much at most in all.
 local MAX_UNSAVED_BYTES = 22 * 1024 * 1024
+-- The most a changed Terrain may come to as TerrainRegions in all, and the most copies saving it
+-- may take (see terrainTiles).
+local MAX_TERRAIN_BYTES, MAX_TERRAIN_COPIES = 100 * 1024 * 1024, 64
+local TERRAIN_TOO_LARGE = "Terrain may have changed here (agent Luau ran, or it was edited), and it is too large for "
+	.. "Hangar to save (over 100 MB as TerrainRegions, or past 64 tries to copy it), so it was not saved. Keep it "
+	.. "with File > Save to File As first."
+
+-- A changed Terrain as tiles: TerrainRegions named SavedTerrain, each with the cell it was copied
+-- from as its Corner attribute for PasteRegion, passed to `add` as models of at most
+-- MAX_UNSAVED_BYTES. A region too large for one model, or for CopyRegion, is split in half along its
+-- longest side, the halves sharing one layer of cells so they cover it whether or not CopyRegion
+-- takes Max in. Errors past MAX_TERRAIN_BYTES or MAX_TERRAIN_COPIES.
+local function terrainTiles(land: Terrain, add: (buffer) -> ())
+	local copies, total = 0, 0
+	local function copy(low: { number }, high: { number })
+		copies += 1
+		if copies > MAX_TERRAIN_COPIES then
+			error(TERRAIN_TOO_LARGE, 0)
+		end
+		local from, to = Vector3int16.new(low[1], low[2], low[3]), Vector3int16.new(high[1], high[2], high[3])
+		local copied, region = pcall(land.CopyRegion, land, Region3int16.new(from, to))
+		local problem = "it is too large for one model"
+		if copied then
+			region.Name = "SavedTerrain"
+			region:SetAttribute("Corner", Vector3.new(low[1], low[2], low[3]))
+			local ok, data = pcall(SerializationService.SerializeInstancesAsync, SerializationService, { region })
+			region:Destroy()
+			if not ok then
+				error(`Terrain could not be saved as a model: {data}`, 0)
+			end
+			local size = buffer.len(data)
+			if size <= MAX_UNSAVED_BYTES then
+				total += size
+				if total > MAX_TERRAIN_BYTES then
+					error(TERRAIN_TOO_LARGE, 0)
+				end
+				add(data)
+				return
+			elseif size > MAX_TERRAIN_BYTES then
+				error(TERRAIN_TOO_LARGE, 0)
+			end
+		else
+			problem = tostring(region)
+		end
+		local axis = 1
+		for each = 2, 3 do
+			if high[each] - low[each] > high[axis] - low[axis] then
+				axis = each
+			end
+		end
+		if high[axis] - low[axis] < 2 then
+			error(`Terrain could not be copied: {problem}`, 0)
+		end
+		local middle = (low[axis] + high[axis]) // 2
+		local upper, lower = table.clone(high), table.clone(low)
+		upper[axis], lower[axis] = middle, middle
+		copy(low, upper)
+		copy(lower, high)
+	end
+	local extents = land.MaxExtents
+	copy({ extents.Min.X, extents.Min.Y, extents.Min.Z }, { extents.Max.X, extents.Max.Y, extents.Max.Z })
+end
 
 -- Bridge 21, before Hangar closes a lane's Studio: post what lives only here, which no file holds
 -- (Sync.studioOnly), to /upload as `groups`, each parent's Studio-only children as one base64
--- binary model with the parent's path, and `terrain`, a changed Terrain as one TerrainRegion of all
--- of it, named SavedTerrain, with the cell it was copied from as its Corner attribute for PasteRegion
--- (see unsaved.rs). Edits on their way to the files go first, so nothing two-way sync takes is saved
--- twice. `known` false: this Studio cannot tell, and nothing is posted. `published`, `changed`,
--- `accounted`, `unwritten`, `cleared`, `terrainUnchecked` and `services`: see Sync.studioOnly.
+-- binary model with the parent's path, and `terrain`, a changed Terrain as base64 tiles (see
+-- terrainTiles and unsaved.rs), in as many posts as MAX_UNSAVED_BYTES takes. `groups` and `terrain`
+-- in the reply count what was posted, so Hangar can tell it all arrived. Edits on their way to the
+-- files go first, so nothing two-way sync takes is saved twice. `known` false: this Studio cannot
+-- tell, and nothing is posted. `published`, `changed`, `accounted`, `unwritten`, `cleared`,
+-- `terrainUnchecked` and `services`: see Sync.studioOnly.
 local function unsaved(_args)
 	Sync.flushNow()
 	local found = Sync.studioOnly(EXPORTED)
 	if not found then
 		return { known = false }
 	end
-	local total = 0
-	-- One model as base64, within MAX_UNSAVED_BYTES with the ones before it; `over` says why not.
-	local function encode(instances: { Instance }, what: string, over: string): string
-		local ok, data = pcall(SerializationService.SerializeInstancesAsync, SerializationService, instances)
-		if not ok then
-			error(`{what} could not be saved as a model: {data}`, 0)
-		end
-		total += buffer.len(data)
-		if total > MAX_UNSAVED_BYTES then
-			error(over, 0)
-		end
-		return buffer.tostring(EncodingService:Base64Encode(data))
-	end
-	local tooMuch = "What lives only in this Studio comes to more than 22 MB as models, more than Hangar takes at "
-		.. "once. Save parts of it with instance save, or delete what is not needed, then close again."
-	local groups = {}
-	for _, group in found.groups do
-		local parent = Tools.pathOf(group.parent)
-		local data = encode(group.children, `What lives only under {parent}`, tooMuch)
-		table.insert(groups, { parent = parent, count = #group.children, data = data })
-	end
-	local terrain: string? = nil
-	local land = found.terrain
-	if land then
-		local extents = land.MaxExtents
-		local region = land:CopyRegion(extents)
-		region.Name = "SavedTerrain"
-		region:SetAttribute("Corner", Vector3.new(extents.Min.X, extents.Min.Y, extents.Min.Z))
-		terrain = encode(
-			{ region },
-			"Terrain",
-			"Terrain may have changed here (agent Luau ran, or it was edited), and with what else lives only in "
-				.. "this Studio it comes to more than 22 MB as a TerrainRegion, more than Hangar takes at once, so "
-				.. "it was not saved. Keep it with File > Save to File As first."
-		)
-		region:Destroy()
-	end
-	if #groups > 0 or terrain then
-		local ok, problem = post(`upload/{bridgeId}`, { groups = groups, terrain = terrain })
+	-- The next post, and its size before base64.
+	local body: { groups: { any }, terrain: { string } }, size = { groups = {}, terrain = {} }, 0
+	local function send()
+		local ok, problem = post(`upload/{bridgeId}`, body)
 		if not ok then
 			error(`Hangar did not take the models: {problem}`, 0)
 		end
+		body, size = { groups = {}, terrain = {} }, 0
+	end
+	for _, group in found.groups do
+		local parent = Tools.pathOf(group.parent)
+		local ok, data = pcall(SerializationService.SerializeInstancesAsync, SerializationService, group.children)
+		if not ok then
+			error(`What lives only under {parent} could not be saved as a model: {data}`, 0)
+		end
+		size += buffer.len(data)
+		if size > MAX_UNSAVED_BYTES then
+			error(
+				"What lives only in this Studio comes to more than 22 MB as models, more than Hangar takes at "
+					.. "once. Save parts of it with instance save, or delete what is not needed, then close again.",
+				0
+			)
+		end
+		local encoded = buffer.tostring(EncodingService:Base64Encode(data))
+		table.insert(body.groups, { parent = parent, count = #group.children, data = encoded })
+	end
+	local tiles = 0
+	if found.terrain then
+		terrainTiles(found.terrain, function(data: buffer)
+			if size + buffer.len(data) > MAX_UNSAVED_BYTES then
+				send()
+			end
+			size += buffer.len(data)
+			tiles += 1
+			table.insert(body.terrain, buffer.tostring(EncodingService:Base64Encode(data)))
+		end)
+	end
+	if #body.groups > 0 or #body.terrain > 0 then
+		send()
 	end
 	return {
 		known = true,
-		groups = #groups,
+		groups = #found.groups,
+		terrain = tiles,
 		published = found.published,
 		changed = found.changed,
 		accounted = found.accounted,
