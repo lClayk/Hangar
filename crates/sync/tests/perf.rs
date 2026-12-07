@@ -1,10 +1,51 @@
 //! Timings for a large generated project. Ignored: run with
 //! `cargo test -p hangar-sync --release --test perf -- --ignored --nocapture`.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Instant;
 
 use hangar_sync::{Format, Tree};
+
+/// Live heap bytes, for `large_project_memory`.
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+
+struct Counting;
+
+// SAFETY: forwards every call to the system allocator unchanged, only counting sizes.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: as the caller promised for `layout`.
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from `alloc` or `realloc` with `layout`.
+        unsafe { System.dealloc(ptr, layout) };
+        LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: as the caller promised for `ptr`, `layout` and `new_size`.
+        let moved = unsafe { System.realloc(ptr, layout, new_size) };
+        if !moved.is_null() {
+            LIVE.fetch_add(new_size as isize - layout.size() as isize, Ordering::Relaxed);
+        }
+        moved
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+fn live_mb(since: isize) -> f64 {
+    (LIVE.load(Ordering::Relaxed) - since) as f64 / (1024.0 * 1024.0)
+}
 
 /// Scripts per folder, folders per level, and levels: 10 * 8^3 = 5120 scripts by default.
 const PER_FOLDER: usize = 10;
@@ -133,4 +174,25 @@ fn large_write_back() {
         let done = time("write_back 1000 sources", || tree.write_back(&changes, Some(&journal), &|_| {}));
         assert_eq!(done.files.len(), 1000);
     }
+}
+
+/// What a synced tree keeps in memory for the large project: each lane and syncing place holds one.
+#[test]
+#[ignore]
+fn large_project_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, files) = generate(&std::path::absolute(dir.path()).unwrap());
+    let source: u64 = files.iter().map(|f| std::fs::metadata(f).unwrap().len()).sum();
+    println!("{} scripts, {:.1} MB of script source", files.len(), source as f64 / (1024.0 * 1024.0));
+    let before = LIVE.load(Ordering::Relaxed);
+    let mut tree = Tree::open(&project).unwrap();
+    println!("{:<40} {:>9.1} MB", "tree after open", live_mb(before));
+    std::fs::write(&files[0], "return 1").unwrap();
+    tree.refresh(&files[..1]).unwrap();
+    println!("{:<40} {:>9.1} MB", "tree after a refresh", live_mb(before));
+    let id = tree.made_from(&files[1]).pop().unwrap();
+    assert!(tree.instance_path(&id).is_some());
+    println!("{:<40} {:>9.1} MB", "tree with its id index", live_mb(before));
+    drop(tree);
+    println!("{:<40} {:>9.1} MB", "left once dropped", live_mb(before));
 }
