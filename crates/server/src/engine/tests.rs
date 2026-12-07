@@ -558,7 +558,7 @@ fn an_older_build_of_21_still_saves_its_lane_but_takes_nothing_only_this_build_t
     // Its lane, open across a Hangar update, is still asked what lives only in its Studio.
     let asking = {
         let server = Arc::clone(&server);
-        std::thread::spawn(move || server.studio_only(1))
+        std::thread::spawn(move || server.studio_only(1, None))
     };
     let unsaved = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("unsaved");
     assert_eq!(unsaved.action, "unsaved");
@@ -715,7 +715,7 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
     server.report_bridge(1, writer(None, UNSAVED_BRIDGE), None);
     let ask = || {
         let server = Arc::clone(&server);
-        std::thread::spawn(move || server.studio_only(1))
+        std::thread::spawn(move || server.studio_only(1, None))
     };
     let command = || (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("unsaved");
 
@@ -732,13 +732,24 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
     server.upload(1, json!({ "groups": [{ "parent": "Workspace", "count": 2, "data": "AAEC" }], "terrain": ["AwQ="] }));
     server.upload(1, json!({ "groups": [], "terrain": ["BQ=="] }));
     let changed = "Workspace.Map.Door (CFrame)";
-    let known = json!({ "known": true, "groups": 1, "terrain": 2, "published": true, "changed": changed });
+    let known = json!({ "known": true, "groups": 1, "terrain": 2, "published": true, "changed": changed, "stamp": 7 });
     server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
     let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
     let models: Vec<_> = found.models.iter().map(|m| (m.parent.as_str(), m.count, m.model.as_slice())).collect();
     assert_eq!(models, [("Workspace", 2, &[0, 1, 2][..])]);
     assert_eq!((found.terrain, found.cleared, found.published), (vec![vec![3, 4], vec![5]], false, true));
     assert_eq!(found.edited, Some(Edited::First(changed.into())), "an edit to the published place's own instances");
+
+    // Asked again with its stamp just before the Studio ends: no edit came since.
+    let asking = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.studio_only(1, found.stamp))
+    };
+    let again = command();
+    assert_eq!(again.args["since"], 7);
+    let unchanged = json!({ "known": true, "unchanged": true, "stamp": 7 });
+    server.link.poll(1, Some((again.id, Ok(unchanged))), Duration::ZERO);
+    assert!(matches!(asking.join().unwrap(), Ok(StudioOnly::Unchanged)));
 
     // A cleared Terrain uploads nothing, and a name past its limit is cut.
     let asking = ask();

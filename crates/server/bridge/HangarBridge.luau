@@ -1050,8 +1050,16 @@ end
 -- in the reply count what was posted, so Hangar can tell it all arrived. Edits on their way to the
 -- files go first, so nothing two-way sync takes is saved twice. `known` false: this Studio cannot
 -- tell, and nothing is posted. `published`, `changed`, `accounted`, `unwritten`, `cleared`,
--- `terrainUnchecked` and `services`: see Sync.studioOnly.
-local function unsaved(_args)
+-- `terrainUnchecked` and `services`: see Sync.studioOnly. `stamp` counts this Studio's edits when
+-- the capture began (Sync.edits). Hangar asks again with it as `args.since` just before it ends the
+-- Studio: `unchanged` true when no edit came since, or else a new capture, so an edit made while
+-- this one serialized and uploaded is not lost.
+local function unsaved(args)
+	-- First: an edit from here on, even one the flush below waits through, moves it.
+	local stamp = Sync.edits()
+	if type(args.since) == "number" and args.since == stamp then
+		return { known = true, unchanged = true, stamp = stamp }
+	end
 	Sync.flushNow()
 	local found = Sync.studioOnly(EXPORTED)
 	if not found then
@@ -1108,6 +1116,7 @@ local function unsaved(_args)
 		cleared = found.cleared,
 		terrainUnchecked = found.terrainUnchecked,
 		services = found.services,
+		stamp = stamp,
 	}
 end
 
@@ -2666,6 +2675,10 @@ history.OnUndo:Connect(restore)
 history.OnRedo:Connect(restore)
 -- A lane's Terrain is checked after each undo step that may have changed it (see Sync.checkTerrain).
 history.OnRecordingFinished:Connect(Sync.stepped)
+-- Closing's change stamp counts each undo step, undo and redo as an edit (see Sync.edits).
+history.OnRecordingFinished:Connect(Sync.edited)
+history.OnUndo:Connect(Sync.edited)
+history.OnRedo:Connect(Sync.edited)
 history.OnRecordingFinished:Connect(function(_, _, _, operation)
 	if operation == Enum.FinishRecordingOperation.Cancel then
 		restore()

@@ -1574,7 +1574,7 @@ impl Hub {
 
     /// Shows, hides or closes a lane's Studio from the window; showing a closed one opens it. Lane 0
     /// is the place's own Studio (see `place_studio`), which the Studios list hides or closes only
-    /// when Hangar opened it.
+    /// when Hangar opened it. Closing either says what it did with what lived only there.
     fn lane_studio(&self, workspace: WorkspaceId, place: &str, lane: u8, studio: Studio) {
         self.retry();
         if lane == 0 {
@@ -1582,7 +1582,12 @@ impl Hub {
                 Studio::Shown => self.place_studio(workspace, place).map(drop),
                 Studio::Hidden => self.place_target(workspace, place).and_then(|id| self.engine.set_hidden(&id, true)),
                 Studio::Closed => {
-                    self.place_target(workspace, place).and_then(|id| self.engine.close_studio(&id, false)).map(drop)
+                    let id = self.place_target(workspace, place);
+                    id.and_then(|id| self.engine.close_studio(&id, false)).map(|said| {
+                        if let Some(said) = said {
+                            self.notice(format!("{place}: {said}"));
+                        }
+                    })
                 }
             };
             match result {

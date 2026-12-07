@@ -431,6 +431,8 @@ local sending = false
 local writtenMeanwhile: { [string]: { [string]: boolean } } = {}
 -- When the batch waiting to go saw its first edit, and its last.
 local firstEdit, lastEdit = 0, 0
+-- How many edits this Studio made: closing's change stamp (see Sync.edits).
+local edits = 0
 local historyConnections: { RBXScriptConnection } = {}
 -- Why this Studio's map can no longer be trusted, for the bridge's next poll (Sync.takeRematch).
 local rematchWhy: string? = nil
@@ -453,6 +455,7 @@ local function settle()
 end
 
 local function schedule()
+	edits += 1
 	lastEdit = os.clock()
 	if not scheduled then
 		scheduled = true
@@ -2619,6 +2622,22 @@ function Sync.flushNow()
 		end
 		flush()
 	end
+end
+
+-- An undo step named `step` finished, or an undo or redo took one back: an edit, unless it is
+-- Hangar's own sync step. The bridge calls it from ChangeHistoryService's events.
+function Sync.edited(step: string?)
+	if not (step and SYNC_STEPS[step]) then
+		edits += 1
+	end
+end
+
+-- How many edits this Studio made so far: each one two-way sync noted and each undo step but
+-- Hangar's own (see Sync.edited). Closing reads it with its capture of what lives only here and
+-- asks again before Studio ends, so an edit made in between is not lost (see `unsaved` in
+-- HangarBridge.luau).
+function Sync.edits(): number
+	return edits
 end
 
 -- The instance named `id`, if this Studio has it.

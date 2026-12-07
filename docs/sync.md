@@ -844,6 +844,16 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   reported closes it only when Hangar opened it hidden since it last started; studios.json keeps
   each lane's sync mode, so a Rojo or Argon lane says it cannot tell, after a restart too. A hidden
   Studio kept open that no session holds is shown.
+- **Close handshake.** `unsaved` reads `Sync.edits()` first, a count of the edits the Studio made
+  (each one two-way sync notes, each undo step but Hangar's sync steps, each undo and redo), and
+  replies with it as `stamp`. Just before ending the Studio, Hangar sends `unsaved` again with
+  `since` set to it: the bridge answers `{ "known": true, "unchanged": true }` when no edit came
+  since, or captures and posts anew, so an edit made while the first capture serialized and
+  uploaded is saved too. After three captures that keep changing, the Studio stays open. A reply
+  without `stamp` (an older build) closes on its one capture. A place's own Studio Hangar opened
+  goes the same way on a place file Hangar built for Hangar sync (`Ending::Saved`); on a published
+  place, or synced with another tool, Hangar asks Studio to close as its close button does
+  (`WM_CLOSE`, Quit on macOS), so Studio's own save prompt guards it (`Ending::Asked`).
 - **Older builds of 21.** A lane opened while a bridge update waits for every Studio to close runs
   the previous build, whose reply lacks `accounted` (and `unwritten`; the oldest lack `services`
   too). Closing then goes by what that build reports, as it did (`Unchecked`): its models, Terrain
