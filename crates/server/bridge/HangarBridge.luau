@@ -41,7 +41,8 @@
 -- Create only one Studio syncs a place: the first to take the lock (an unsaved ObjectValue in
 -- ServerStorage naming its user, as Rojo does); the others report who holds it. `writeback` says whether to
 -- send this Studio's edits back (two-way sync): Sync watches the synced trees and posts the edits to
--- Hangar's /changes, which writes them to files. A command is one of the actions below; its result
+-- Hangar's /changes, which writes them to files; while it is off, Sync only notes them, so closing a
+-- lane never loses them. A command is one of the actions below; its result
 -- goes back with the next poll too. Everything in an answer comes from Hangar's port and is
 -- validated before use.
 --
@@ -1965,15 +1966,16 @@ local showAnswer: (body: any?, lockedBy: string?) -> () = function() end
 local syncProblem: string? = nil
 
 -- Post a batch of this Studio's edits to Hangar and answer its reply: new ids for what was renamed,
--- moved and added, and what was not written. A batch too large to send goes edit by edit. nil when
--- Hangar's answer is lost, after which Sync matches the files again.
+-- moved and added, and what was not written. A batch too large to send goes edit by edit, each
+-- reply counted back to its place in the batch. nil when Hangar's answer is lost, after which Sync
+-- matches the files again.
 local function sendChanges(changes: { any }): any?
 	local encoded, json = pcall(HttpService.JSONEncode, HttpService, { synced = synced, changes = changes })
 	if not encoded or #json > MAX_CHANGES_BYTES then
 		if #changes == 1 then
-			return { remap = {}, adopted = {}, skipped = { "an edit: it is too large to send" } }
+			return { remap = {}, adopted = {}, skipped = { "an edit: it is too large to send" }, unwritten = { 1 } }
 		end
-		local merged = { remap = {}, adopted = {}, skipped = {} }
+		local merged = { remap = {}, adopted = {}, skipped = {}, unwritten = {} }
 		for index, change in changes do
 			local reply = sendChanges({ change })
 			if type(reply) ~= "table" then
@@ -1987,6 +1989,10 @@ local function sendChanges(changes: { any }): any?
 			end
 			for _, line in reply.skipped or {} do
 				table.insert(merged.skipped, line)
+			end
+			-- Its one change is this batch's `index`th.
+			if type(reply.unwritten) == "table" and next(reply.unwritten) ~= nil then
+				table.insert(merged.unwritten, index)
 			end
 		end
 		return merged
@@ -2134,7 +2140,8 @@ local function poll(context: string, mine: number)
 		if edit and body and body.writeback == true and Sync.ready() then
 			Sync.watch(sendChanges)
 		elseif edit and body and body.writeback == false then
-			Sync.unwatch()
+			-- Edits are only noted then, so closing a lane never loses them.
+			Sync.watch(nil)
 		end
 		if edit and body then
 			offerRojo(body.rojo)

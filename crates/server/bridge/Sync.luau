@@ -91,10 +91,12 @@ type ServiceState = { [string]: any }
 -- (see Sync.checkTerrain). `changed`: in a published lane, the first edit seen to the place's own
 -- instances, which closing cannot save (see watchOpened). `services`: the exported services' own
 -- state then, by name, which Hangar's writes from the files move along (see absorb). `unwritten`:
--- edits to synced instances two-way sync did not write, by id and kind, each as Studio names it,
--- until the files write that instance (see noteWrites). A record an older bridge left lacks
--- `unwritten` or `services`, so an edit made before the update may have gone unseen: closing says
--- it cannot tell. Kept in `shared` too, which a reloaded plugin (an updated bridge) finds again.
+-- edits to synced instances two-way sync did not write (or, with it off, never sent; see
+-- keepUnsent), by id and what changed (keyed as Dirty's `props`, or "Name", "Source", "Parent"),
+-- each as Studio names it, until the files write that much of the instance (see noteWrites and
+-- overwritten). A record an older bridge left lacks `unwritten` or `services`, so an edit made
+-- before the update may have gone unseen: closing says it cannot tell. Kept in `shared` too, which
+-- a reloaded plugin (an updated bridge) finds again.
 -- Nil when this Studio opened no such build (Rojo, Argon) or `shared` did not outlive a reload.
 type Opened = {
 	place: DataModel,
@@ -390,17 +392,20 @@ end
 
 -- ------------------------------------------------------------- watching
 
--- What changed of an instance; `refs` names the reference properties (bridge 20), `service` that
--- a service's own properties did, which Studio cannot copy.
+-- What changed of an instance. `props` names its properties by name, attributes as "@" and the
+-- name, tags as "#" and the tag, and "*" for properties not known by name (see Sync.resolve), so a
+-- refusal is kept for exactly what changed (see noteWrites). `refs` names the reference properties
+-- (bridge 20), `service` says a service's own properties changed, which Studio cannot copy.
 type Dirty = {
 	name: boolean?,
 	source: boolean?,
-	props: boolean?,
+	props: { [string]: boolean }?,
 	service: boolean?,
 	refs: { [string]: boolean }?,
 }
 
 local watching = false
+-- Posts a batch to Hangar (see Sync.watch); nil while two-way sync is off, when edits are only noted.
 local send: ((changes: { any }) -> any?)? = nil
 local connections: { [Instance]: { RBXScriptConnection } } = {}
 local tagConnections: { RBXScriptConnection } = {}
@@ -416,8 +421,8 @@ local refused: { [Instance]: boolean } = {}
 local scheduled = false
 -- While a batch waits for Hangar's answer: the next goes after it, with the ids it gives.
 local sending = false
--- Ids Hangar wrote from the files while a batch waited for its answer (see noteWrites).
-local writtenMeanwhile: { [string]: boolean } = {}
+-- What Hangar wrote from the files while a batch waited for its answer, by id (see noteWrites).
+local writtenMeanwhile: { [string]: { [string]: boolean } } = {}
 -- When the batch waiting to go saw its first edit, and its last.
 local firstEdit, lastEdit = 0, 0
 local historyConnections: { RBXScriptConnection } = {}
@@ -450,7 +455,7 @@ local function schedule()
 	end
 end
 
-local function mark(instance: Instance, what: string)
+local function mark(instance: Instance, what: "name" | "source" | "service")
 	if applying > 0 or not watching then
 		return
 	end
@@ -463,16 +468,21 @@ local function mark(instance: Instance, what: string)
 	schedule()
 end
 
--- A reference property changed, which a copy of the instance alone cannot carry: Hangar is told
--- its name, so the user hears it was not written.
-local function markRef(instance: Instance, name: string)
+-- A property, attribute or tag changed (`set` "props", `key` as Dirty names it), or a reference
+-- property ("refs"), which a copy of the instance alone cannot carry: Hangar is told its name, so
+-- the user hears it was not written.
+local function markKey(instance: Instance, set: "props" | "refs", key: string)
 	if applying > 0 or not watching then
 		return
 	end
 	local entry: Dirty = dirty[instance] or {}
-	local refs: { [string]: boolean } = entry.refs or {}
-	refs[name] = true
-	entry.refs = refs
+	local keys: { [string]: boolean } = (if set == "props" then entry.props else entry.refs) or {}
+	keys[key] = true
+	if set == "props" then
+		entry.props = keys
+	else
+		entry.refs = keys
+	end
 	dirty[instance] = entry
 	schedule()
 end
@@ -627,9 +637,10 @@ end
 
 local watchOne: (instance: Instance) -> ()
 
--- A child appeared under a watched instance whose children the files own.
+-- A child appeared under a watched instance whose children the files own. With two-way sync off it
+-- is left alone: closing saves what is new (see Sync.studioOnly).
 local function childAdded(child: Instance)
-	if applying > 0 or not watching or idOf[child] or connections[child] or not child.Archivable then
+	if applying > 0 or not watching or not send or idOf[child] or connections[child] or not child.Archivable then
 		return
 	end
 	added[child] = true
@@ -654,11 +665,7 @@ watchOne = function(instance: Instance)
 		table.insert(
 			list,
 			instance.Changed:Connect(function()
-				if ref then
-					markRef(instance, "Value")
-				else
-					mark(instance, "props")
-				end
+				markKey(instance, if ref then "refs" else "props", "Value")
 			end)
 		)
 		table.insert(
@@ -688,10 +695,12 @@ watchOne = function(instance: Instance)
 				elseif property == "Source" then
 					mark(instance, "source")
 				elseif refs[property] then
-					markRef(instance, property)
-				elseif tracked[property] then
+					markKey(instance, "refs", property)
+				elseif tracked[property] and instance.Parent == game then
 					-- Studio cannot copy a service: its own properties are only named as not written.
-					mark(instance, if instance.Parent == game then "service" else "props")
+					mark(instance, "service")
+				elseif tracked[property] then
+					markKey(instance, "props", property)
 				end
 			end)
 		)
@@ -700,7 +709,7 @@ watchOne = function(instance: Instance)
 		list,
 		instance.AttributeChanged:Connect(function(name: string)
 			if not isMarker(name) then
-				mark(instance, "props")
+				markKey(instance, "props", "@" .. name)
 			end
 		end)
 	)
@@ -849,16 +858,56 @@ stateOfServices = function(containers: { string }): { [string]: ServiceState }
 	return states
 end
 
--- Hangar wrote the instance `id` from the files: what Studio changed there and two-way sync did not
--- write is overwritten, or what the files hold now, so closing loses none of it.
-local function overwritten(id: string)
-	local record = opened
-	if record and record.unwritten then
-		record.unwritten[id] = nil
+-- What Hangar wrote of an instance, keyed as Dirty's `props` are, with "Name", "Source" and
+-- "Parent" for those, and more at once: "*" all a copy of it carries (every property, attribute and
+-- tag but its name, Source and references), "@" every attribute, "#" every tag, "!" all of it (the
+-- files removed it).
+type Written = { [string]: boolean }
+
+-- Whether `written` (see Written) covers the edit `key` (see Opened) of an instance whose reference
+-- properties are `refs`.
+local function covers(written: Written, key: string, refs: { [string]: boolean }): boolean
+	local first = string.sub(key, 1, 1)
+	if written[key] or written["!"] or (first == "@" and written["@"]) or (first == "#" and written["#"]) then
+		return true
 	end
-	if sending then
-		writtenMeanwhile[id] = true
+	local whole = key ~= "Name" and key ~= "Source" and key ~= "Parent" and not refs[key]
+	return written["*"] == true and whole
+end
+
+-- Drop from `kinds`, an instance's unwritten edits (see Opened), what `written` covers. True when
+-- none are left.
+local function clear(kinds: { [string]: string }, written: Written, refs: { [string]: boolean }): boolean
+	for key in kinds do
+		if covers(written, key, refs) then
+			kinds[key] = nil
+		end
 	end
+	return next(kinds) == nil
+end
+
+-- What the patch being applied changes in the close record (see overwritten and update), done once
+-- all of it is in (see recorded): a patch that fails is undone whole, and the record stays as it was.
+local afterPatch: { () -> () } = {}
+
+-- Hangar wrote `written` (see Written) of the instance `id`, whose reference properties are `refs`,
+-- from the files: what Studio changed there and two-way sync did not write is overwritten, or what
+-- the files hold now, so closing loses none of it. What the patch did not write stays unwritten.
+local function overwritten(id: string, written: Written, refs: { [string]: boolean })
+	table.insert(afterPatch, function()
+		local unwritten = if opened then opened.unwritten else nil
+		local kinds = if unwritten then unwritten[id] else nil
+		if unwritten and kinds and clear(kinds, written, refs) then
+			unwritten[id] = nil
+		end
+		if sending then
+			local meanwhile = writtenMeanwhile[id] or {}
+			for key in written do
+				meanwhile[key] = true
+			end
+			writtenMeanwhile[id] = meanwhile
+		end
+	end)
 end
 
 -- Hangar wrote the service `live` from the files (`change`, a patch's update), which was in `before`
@@ -1152,16 +1201,45 @@ local function adopt(reply: any, instancesOf: { [number]: { Instance } }, additi
 	end
 end
 
--- What a change was sent for (see noteWrites): its instance, and a service's state as sent.
-type Sent = { instance: Instance, state: ServiceState? }
+-- What a change was sent for (see noteWrites): its instance, what changed (`keys`, see Opened),
+-- what writing it writes (`writes`, see Written) when that is more than `keys`, and a service's
+-- state as sent.
+type Sent = { instance: Instance, keys: { [string]: boolean }, writes: Written?, state: ServiceState? }
+
+-- An unwritten edit as closing names it: the instance, and what changed (`key`, see Opened) of the
+-- change `kind` it went in.
+local function described(instance: Instance, key: string, kind: string): string
+	local first, rest = string.sub(key, 1, 1), string.sub(key, 2)
+	local what = if key == "*" or key == "Parent"
+		then kind
+		elseif first == "@" then `attribute {rest}`
+		elseif first == "#" then `tag {rest}`
+		else key
+	return `{instance:GetFullName()} ({what})`
+end
+
+-- Note in the close record `keys` of `instance` (see Opened), changed in a change `kind`, as not
+-- written. A service's own state is compared at close instead (see Sync.studioOnly).
+local function keepUnwritten(instance: Instance, keys: { [string]: boolean }, kind: string, id: string?)
+	local unwritten = if opened then opened.unwritten else nil
+	id = id or idOf[instance]
+	if not unwritten or not id or instance.Parent == game or next(keys) == nil then
+		return
+	end
+	local kinds = unwritten[id] or {}
+	for key in keys do
+		kinds[key] = kinds[key] or described(instance, key, kind)
+	end
+	unwritten[id] = kinds
+end
 
 -- Note which of `changes`, sent for `sent` by position, Hangar wrote, as its `reply` says
--- (`unwritten`, by position): an edit two-way sync did not write stays in the record until the
--- files write its instance (see overwritten), or Studio's next edit of that kind is written. A
--- service's own properties are never written: closing compares them (see Sync.studioOnly), with
--- attributes written taken into its state at open. Additions not written stay Studio-only, saved as
--- models at close, as is an instance that left sync. An instance the files wrote while the batch
--- waited is theirs already.
+-- (`unwritten`, by position): what a change two-way sync did not write changed stays in the record
+-- until the files write that much of its instance (see overwritten), or Studio's next change that
+-- covers it is written. A service's own properties are never written: closing compares them (see
+-- Sync.studioOnly), with attributes written taken into its state at open. Additions not written
+-- stay Studio-only, saved as models at close, as is an instance that left sync. What the files
+-- wrote while the batch waited is theirs already.
 local function noteWrites(reply: any, changes: { any }, sent: { [number]: Sent })
 	local record = opened
 	local unwritten = if record then record.unwritten else nil
@@ -1177,11 +1255,11 @@ local function noteWrites(reply: any, changes: { any }, sent: { [number]: Sent }
 	for index, entry in sent do
 		local change, instance = changes[index], entry.instance
 		local id = idOf[instance] or change.id
-		if writtenMeanwhile[id] then
-			continue
-		elseif instance.Parent == game then
+		local meanwhile = writtenMeanwhile[id]
+		local refs = propertiesOf(instance.ClassName).refs
+		if instance.Parent == game then
 			local state = if record.services then record.services[instance.Name] else nil
-			if state and entry.state and not refused[index] then
+			if state and entry.state and not refused[index] and not meanwhile then
 				for key in state do
 					if string.sub(key, 1, 1) == "@" then
 						state[key] = nil
@@ -1194,16 +1272,39 @@ local function noteWrites(reply: any, changes: { any }, sent: { [number]: Sent }
 				end
 			end
 		elseif refused[index] then
-			local kinds = unwritten[id] or {}
-			kinds[change.kind] = kinds[change.kind] or `{instance:GetFullName()} ({change.kind})`
-			unwritten[id] = kinds
-		elseif unwritten[id] then
-			unwritten[id][change.kind] = nil
-			if next(unwritten[id]) == nil then
-				unwritten[id] = nil
+			local keys: { [string]: boolean } = {}
+			for key in entry.keys do
+				if not (meanwhile and covers(meanwhile, key, refs)) then
+					keys[key] = true
+				end
 			end
+			keepUnwritten(instance, keys, change.kind, id)
+		elseif unwritten[id] and clear(unwritten[id], entry.writes or entry.keys, refs) then
+			unwritten[id] = nil
 		end
 	end
+end
+
+-- Two-way sync is off (Sync.watch without a sender): what changed of synced instances is noted in
+-- the close record as not written, never sent, so closing never loses it. New instances need no
+-- note: closing saves what is neither synced nor in the place it opened (see Sync.studioOnly).
+local function keepUnsent()
+	for instance, what in dirty do
+		if what.name then
+			keepUnwritten(instance, { Name = true }, "name")
+		end
+		if what.source then
+			keepUnwritten(instance, { Source = true }, "source")
+		end
+		keepUnwritten(instance, what.props or {}, "properties")
+		keepUnwritten(instance, what.refs or {}, "refs")
+	end
+	for instance in relocated do
+		if instance.Parent ~= parentAt[instance] then
+			keepUnwritten(instance, { Parent = true }, if instance.Parent then "moved" else "removed")
+		end
+	end
+	dirty, relocated, added, refused = {}, {}, {}, {}
 end
 
 -- Whether a synced instance moved into a new one not sent yet: it moves once that has an id.
@@ -1232,12 +1333,16 @@ local function waiting(): boolean
 	return false
 end
 
--- Send what changed since the last batch, unless one is on its way: then this goes after it.
--- Answers false when Hangar did not answer the batch it sent (this Studio then matches again).
+-- Send what changed since the last batch, unless one is on its way: then this goes after it. With
+-- two-way sync off, only note it (see keepUnsent). Answers false when Hangar did not answer the
+-- batch it sent (this Studio then matches again).
 flush = function(): boolean
 	scheduled = false
 	local sender = send
-	if not watching or not sender or sending then
+	if not watching or sending then
+		return true
+	elseif not sender then
+		keepUnsent()
 		return true
 	end
 	local changes = {}
@@ -1279,7 +1384,7 @@ flush = function(): boolean
 				else nil
 			if parentId and model then
 				table.insert(changes, { kind = "moved", id = id, parent = parentId, model = model })
-				sent[#changes] = { instance = instance }
+				sent[#changes] = { instance = instance, keys = { Parent = true } }
 				instancesOf[#changes] = preorder(instance)
 				parentAt[instance] = parent
 			elseif parent then
@@ -1288,7 +1393,7 @@ flush = function(): boolean
 				forget(instance)
 			else
 				table.insert(changes, { kind = "removed", id = id })
-				sent[#changes] = { instance = instance }
+				sent[#changes] = { instance = instance, keys = { Parent = true }, writes = { ["!"] = true } }
 				forget(instance)
 			end
 		end
@@ -1321,21 +1426,22 @@ flush = function(): boolean
 			dirty[instance] = nil
 			if what.name then
 				table.insert(changes, { kind = "name", id = id, name = instance.Name })
-				sent[#changes] = { instance = instance }
+				sent[#changes] = { instance = instance, keys = { Name = true } }
 			end
 			if what.source and instance:IsA("LuaSourceContainer") then
 				table.insert(changes, { kind = "source", id = id, source = (instance :: any).Source })
-				sent[#changes] = { instance = instance }
+				sent[#changes] = { instance = instance, keys = { Source = true } }
 			end
 			if what.props then
 				table.insert(changes, { kind = "properties", id = id, model = propertyModel(instance) })
 				local state = if instance.Parent == game then stateOf(instance) else nil
-				sent[#changes] = { instance = instance, state = state }
+				-- The copy carries all of it, so writing it writes what an earlier refusal kept too.
+				sent[#changes] = { instance = instance, keys = what.props, writes = { ["*"] = true }, state = state }
 			end
 			if what.service then
 				-- No copy: Hangar answers where the service's properties are set.
 				table.insert(changes, { kind = "properties", id = id })
-				sent[#changes] = { instance = instance }
+				sent[#changes] = { instance = instance, keys = {} }
 			end
 			if what.refs then
 				-- Each as the id it points at; one Luau cannot read is left out, not cleared.
@@ -1350,8 +1456,12 @@ flush = function(): boolean
 					end
 				end
 				if #refs > 0 then
+					local names: { [string]: boolean } = {}
+					for _, ref in refs do
+						names[ref.name] = true
+					end
 					table.insert(changes, { kind = "refs", id = id, refs = refs })
-					sent[#changes] = { instance = instance }
+					sent[#changes] = { instance = instance, keys = names }
 				end
 			end
 		end
@@ -1377,13 +1487,12 @@ flush = function(): boolean
 	return true
 end
 
-local function onTag(instance: Instance)
-	if connections[instance] then
-		mark(instance, "props")
-	end
-end
-
 local function watchTag(tag: string)
+	local function onTag(instance: Instance)
+		if connections[instance] then
+			markKey(instance, "props", "#" .. tag)
+		end
+	end
 	table.insert(tagConnections, CollectionService:GetInstanceAddedSignal(tag):Connect(onTag))
 	table.insert(tagConnections, CollectionService:GetInstanceRemovedSignal(tag):Connect(onTag))
 end
@@ -1407,9 +1516,15 @@ function Sync.setOwned(list: any)
 	owned = set
 end
 
--- Start sending this Studio's edits through `sender`, which posts them to Hangar and answers its
--- reply (or nil).
-function Sync.watch(sender: (changes: { any }) -> any?)
+-- Watch this Studio's edits. With `sender`, which posts them to Hangar and answers its reply (or
+-- nil), they go back to Hangar (two-way sync). Without, two-way sync is off: they are only noted
+-- as not written (see keepUnsent), in a Studio that opened Hangar's build (see opened), so closing
+-- never loses them; in any other Studio nothing is watched.
+function Sync.watch(sender: ((changes: { any }) -> any?)?)
+	if not sender and not (opened and opened.unwritten) then
+		stopWatching()
+		return
+	end
 	send = sender
 	if watching then
 		return
@@ -2151,6 +2266,8 @@ local function update(change: any)
 	end
 	local live = lookup(change.id)
 	local service = if opened and live.Parent == game then stateOf(live) else nil
+	-- What this writes of the instance, for the close record (see overwritten).
+	local written: Written = {}
 	if change.model ~= nil then
 		local copy = instancesIn(change.model)[1]
 		if not copy then
@@ -2162,6 +2279,7 @@ local function update(change: any)
 		if type(change.keys) == "table" then
 			for _, name in change.keys do
 				local key = tostring(name)
+				written[key] = true
 				local ok, wanted = read(copy, key)
 				if not ok or typeof(wanted) ~= "Instance" then
 					assign(live, key, ok, wanted)
@@ -2172,9 +2290,11 @@ local function update(change: any)
 		elseif change.replace == true or needsReplace(live, copy) then
 			replace(change.id, live, copy)
 			live = copy
+			written["*"], written.Name = true, true
 		else
 			copyOnto(live, copy)
 			copy:Destroy()
+			written["*"], written.Name = true, true
 		end
 		if pivot then
 			setPivots({ [live :: PVInstance] = pivot })
@@ -2187,6 +2307,7 @@ local function update(change: any)
 			local ok, current = read(live, tostring(name))
 			local value = if ok then fromJson(current, json) else nil
 			assign(live, tostring(name), value ~= nil, value)
+			written[tostring(name)] = true
 		end
 	end
 	-- A shared instance's attributes and tags, on a stand-in Folder (bridge 12).
@@ -2197,15 +2318,18 @@ local function update(change: any)
 		end
 		matchAttributesAndTags(live, standIn)
 		standIn:Destroy()
+		written["@"], written["#"] = true, true
 	end
 	if type(change.name) == "string" then
 		live.Name = change.name
+		written.Name = true
 	end
 	if type(change.source) == "string" then
 		if not live:IsA("LuaSourceContainer") then
 			error(`{change.id} is not a script`, 0)
 		end
 		(live :: any).Source = change.source
+		written.Source = true
 	end
 	-- Terrain's colors have no property, only SetMaterialColor: { Grass = { r, g, b }, ... }.
 	if type(change.materialColors) == "table" and live:IsA("Terrain") then
@@ -2220,9 +2344,12 @@ local function update(change: any)
 			end
 		end
 	end
-	overwritten(change.id)
+	overwritten(change.id, written, propertiesOf(live.ClassName).refs)
 	if service then
-		absorb(live, service, change)
+		local before, done = service, live
+		table.insert(afterPatch, function()
+			absorb(done, before, change)
+		end)
 	end
 end
 
@@ -2280,14 +2407,15 @@ local function setRefs(refs: any)
 		if instance and type(property) == "string" then
 			local target = if type(entry.target) == "string" then ids[entry.target] else nil
 			local ok, current = read(instance, property)
+			local function set()
+				(instance :: any)[property] = target
+			end
 			if type(entry.target) == "string" and not target then
 				warn(`[Hangar] {instance:GetFullName()}.{property} points at an instance this Studio lacks`)
-			elseif not ok or current ~= target then
-				if not pcall(function()
-					(instance :: any)[property] = target
-				end) then
-					warn(`[Hangar] Could not set {instance:GetFullName()}.{property} from files`)
-				end
+			elseif (ok and current == target) or pcall(set) then
+				overwritten(entry.id, { [property] = true }, propertiesOf(instance.ClassName).refs)
+			else
+				warn(`[Hangar] Could not set {instance:GetFullName()}.{property} from files`)
 			end
 		end
 	end
@@ -2300,7 +2428,9 @@ local function applyPatch(patch: any): number
 			forget(instance)
 			instance.Parent = nil -- not Destroy, so undo brings it back
 		end
-		overwritten(id)
+		if type(id) == "string" then
+			overwritten(id, { ["!"] = true }, {})
+		end
 	end
 	for _, addition in ipairs(patch.added or {}) do
 		add(addition)
@@ -2312,8 +2442,8 @@ local function applyPatch(patch: any): number
 	return patch.revision
 end
 
--- Run `f` as one undo step named `label`, quietly; if it fails, undo it whole, the map included,
--- and raise its error.
+-- Run `f` as one undo step named `label`, quietly; if it fails, undo it whole, the map and what it
+-- would change in the close record included (see afterPatch), and raise its error.
 local function recorded(label: string, f: () -> ())
 	local before, beforeOf = table.clone(ids), table.clone(idOf)
 	-- A playtest has no undo history.
@@ -2325,9 +2455,14 @@ local function recorded(label: string, f: () -> ())
 			if ok then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
 		)
 	end
+	local commits = table.clone(afterPatch)
+	table.clear(afterPatch)
 	if not ok then
 		ids, idOf = before, beforeOf
 		error(problem, 0)
+	end
+	for _, commit in commits do
+		commit()
 	end
 end
 
@@ -2402,16 +2537,20 @@ function Sync.resolve(args: any): any
 		end)
 		return { kept = "files" }
 	elseif args.keep == "studio" then
-		if not watching then
+		if not watching or not send then
 			error("Two-way sync is not running in this Studio", 0)
 		end
 		for _, id in ipairs(if type(args.send) == "table" then args.send else {}) do
 			local instance = if type(id) == "string" then ids[id] else nil
 			if instance then
-				local entry = dirty[instance] or {}
+				local entry: Dirty = dirty[instance] or {}
 				local differs = statesDiffer[id]
 				entry.source = true
-				entry.props = differs or entry.props
+				if differs then
+					local keys = entry.props or {}
+					keys["*"] = true
+					entry.props = keys
+				end
 				-- A service's own properties are named as not written, so the user hears it.
 				entry.service = (differs and instance.Parent == game) or entry.service
 				if refsDiffer[id] then
