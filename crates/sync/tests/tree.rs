@@ -787,13 +787,15 @@ fn rojo_jsonc_files_load_like_their_json_ones() {
 }
 
 #[test]
-fn argon_sync_rules_map_to_rojo_middleware_and_skip_what_has_none() {
+fn argon_sync_rules_map_to_middleware_and_skip_what_has_none() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     let project = dir.path().join("default.project.json");
     let rules = r#"[
         { "type": "StringValue", "pattern": "*.notes", "suffix": ".notes", "exclude": ["src/Draft.notes"] },
         { "type": "MsgpackModule", "pattern": "*.msgpack" },
+        { "type": "RichStringValue", "pattern": "*.md" },
+        { "type": "InstanceData", "pattern": "*.data.json", "childPattern": ".data.json" },
         { "type": "ServerScript", "childPattern": "main.server.luau" },
         { "type": "RbxmModel", "pattern": "*.rbxm", "childPattern": "init.rbxm" }
     ]"#;
@@ -805,6 +807,12 @@ fn argon_sync_rules_map_to_rojo_middleware_and_skip_what_has_none() {
     write(&dir.path().join("src/Door/main.server.luau"), "print(1)");
     write(&dir.path().join("src/Door/init.meta.json"), r#"{ "attributes": { "Open": true } }"#);
     write(&dir.path().join("src/Door/Hinge.luau"), "return 1");
+    // Argon's own types: MessagePack, Markdown, and InstanceData files beside a file and in a folder.
+    std::fs::write(dir.path().join("src/Stats.msgpack"), [0x82, 0xa2, b'h', b'p', 0x64, 0x01, 0xc3]).unwrap();
+    write(&dir.path().join("src/Guide.md"), "# Guide\n\nRead **this** & `that`.\n\n- one\n- two\n");
+    write(&dir.path().join("src/Door/Hinge.data.json"), r#"{ "attributes": { "Oiled": true }, "tags": ["Metal"] }"#);
+    std::fs::create_dir_all(dir.path().join("src/Props")).unwrap();
+    write(&dir.path().join("src/Props/.data.json"), r#"{ "className": "Model" }"#);
     let tree = Tree::open(&project).unwrap();
     assert!(has(&tree, "Readme") && !has(&tree, "Draft"), "{}", tree.hydrate());
     assert!(has(&tree, "Door/Hinge") && !has(&tree, "Door/main"), "{}", tree.hydrate());
@@ -814,11 +822,20 @@ fn argon_sync_rules_map_to_rojo_middleware_and_skip_what_has_none() {
     let dom = common::read(&tree.build(Format::Rbxm).unwrap());
     let door = dom.descendants().find(|i| i.name == "Door").unwrap();
     assert_eq!((door.class.as_str(), attribute(&dom, door.referent(), "Open")), ("Script", Some(Variant::Bool(true))));
+    let find = |name: &str| dom.descendants().find(|i| i.name == name).unwrap();
+    let prop = |name: &str, key: &str| find(name).properties.get(&key.into()).cloned();
+    let stats = "return {\n\thp = 100,\n\t[1] = true,\n}";
+    assert_eq!((find("Stats").class.as_str(), prop("Stats", "Source")), ("ModuleScript", Some(stats.into())));
+    let (mono, dot) = ("<font family='rbxasset://fonts/families/RobotoMono.json'>", "<b>\u{2022}</b>");
+    let guide = format!("<b>Guide</b>\n\nRead <b>this</b> &amp; {mono}that</font>.\n\n{dot} one\n{dot} two");
+    assert_eq!((find("Guide").class.as_str(), prop("Guide", "Value")), ("StringValue", Some(guide.into())));
+    assert_eq!(attribute(&dom, find("Hinge").referent(), "Oiled"), Some(Variant::Bool(true)));
+    assert_eq!(prop("Hinge", "Tags"), Some(Variant::Tags(vec!["Metal".to_string()].into())));
+    assert_eq!(find("Props").class.as_str(), "Model");
+    assert!(!has(&tree, "Door/Hinge.data") && !has(&tree, "Props/.data"), "{}", tree.hydrate());
     // A model has no init file, so a childPattern for one skips the rule.
     let errors = tree.errors();
-    assert!(errors.len() == 2, "{errors:?}");
-    assert!(errors.iter().any(|e| e.message.contains("MsgpackModule")), "{errors:?}");
-    assert!(errors.iter().any(|e| e.message.contains("childPattern for rbxm")), "{errors:?}");
+    assert!(errors.len() == 1 && errors[0].message.contains("childPattern for rbxm"), "{errors:?}");
 }
 
 #[test]

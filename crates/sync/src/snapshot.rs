@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use globset::{Glob, GlobMatcher};
-use rbx_dom_weak::types::{Attributes, Enum, Variant};
+use markdown::mdast::Node as Md;
+use rbx_dom_weak::types::{Attributes, Enum, Tags, Variant};
 use rbx_dom_weak::{WeakDom, types::Ref};
 
 use crate::lua;
@@ -39,6 +40,9 @@ pub(crate) struct Node {
     pub owner: Option<PathBuf>,
     /// The files that describe it, for the sourcemap.
     pub paths: Vec<PathBuf>,
+    /// The meta file that applies to it (`Door.meta.json`, `init.meta.json`, or a file an Argon
+    /// InstanceData rule names), which writeback edits.
+    pub meta: Option<PathBuf>,
     /// Made by its directory's init file (`owner`), so its meta file and children are that
     /// directory's.
     pub init: bool,
@@ -124,6 +128,13 @@ pub(crate) enum Middleware {
     Rbxm,
     Rbxmx,
     Ignore,
+    /// A meta file (Argon's InstanceData): no instance of its own, it sets another's class,
+    /// properties and attributes (see `Builder::meta_file`).
+    InstanceData,
+    /// Argon's MsgpackModule: a ModuleScript returning the file's MessagePack value.
+    Msgpack,
+    /// Argon's RichStringValue: a StringValue holding the Markdown file as rich text.
+    RichText,
 }
 
 impl Middleware {
@@ -146,6 +157,10 @@ impl Middleware {
             "rbxm" => Middleware::Rbxm,
             "rbxmx" => Middleware::Rbxmx,
             "ignore" => Middleware::Ignore,
+            // Hangar's own names, for Argon's types Rojo lacks.
+            "instanceData" => Middleware::InstanceData,
+            "msgpack" => Middleware::Msgpack,
+            "richText" => Middleware::RichText,
             _ => return None,
         })
     }
@@ -160,6 +175,8 @@ impl Middleware {
                 | Middleware::Yaml
                 | Middleware::Csv
                 | Middleware::Text
+                | Middleware::Msgpack
+                | Middleware::RichText
         )
     }
 }
@@ -170,7 +187,8 @@ struct Rule {
     /// None for an Argon rule with only a `childPattern`.
     glob: Option<GlobMatcher>,
     /// Argon's `childPattern`, matched against a file's name: that file in a directory makes the
-    /// directory this rule's instance. The built-in rules' inits are `INIT_FILES`.
+    /// directory this rule's instance, or for an InstanceData rule is the directory's meta file.
+    /// The built-in rules' inits are `INIT_FILES`, and their meta files `init.meta.json(c)`.
     child: Option<GlobMatcher>,
     exclude: Vec<GlobMatcher>,
     middleware: Middleware,
@@ -215,8 +233,8 @@ pub(crate) const DEFAULT_RULES: &[(&str, Middleware, &str)] = {
         ("*.project.jsonc", Project, ".project.jsonc"),
         ("*.model.json", JsonModel, ".model.json"),
         ("*.model.jsonc", JsonModel, ".model.jsonc"),
-        ("*.meta.json", Ignore, ".meta.json"),
-        ("*.meta.jsonc", Ignore, ".meta.jsonc"),
+        ("*.meta.json", InstanceData, ".meta.json"),
+        ("*.meta.jsonc", InstanceData, ".meta.jsonc"),
         ("*.json", Json, ".json"),
         ("*.jsonc", Json, ".jsonc"),
         ("*.toml", Toml, ".toml"),
@@ -228,10 +246,6 @@ pub(crate) const DEFAULT_RULES: &[(&str, Middleware, &str)] = {
         ("*.yml", Yaml, ".yml"),
     ]
 };
-
-/// A meta file's endings, in order of preference: `Door.meta.json` beside `Door.luau`,
-/// `init.meta.json` in a directory.
-const META_FILES: [&str; 2] = [".meta.json", ".meta.jsonc"];
 
 /// Files that turn their directory into the instance they describe, in order of preference.
 pub(crate) const INIT_FILES: &[&str] = &[
@@ -266,11 +280,12 @@ struct Ctx {
 
 impl Ctx {
     fn root() -> Ctx {
+        let glob = |pattern: &str| Glob::new(pattern).expect("built-in globs are valid").compile_matcher();
         let rules = DEFAULT_RULES
             .iter()
             .map(|(pattern, middleware, suffix)| Rule {
-                glob: Some(Glob::new(pattern).expect("built-in globs are valid").compile_matcher()),
-                child: None,
+                glob: Some(glob(pattern)),
+                child: (*middleware == Middleware::InstanceData).then(|| glob(&format!("init{suffix}"))),
                 exclude: Vec::new(),
                 middleware: *middleware,
                 suffix: Some(suffix.to_string()),
@@ -292,7 +307,9 @@ impl Ctx {
             let middleware = rule.use_.clone().and_then(|name| {
                 let unknown = || format!("the sync rule for {named} uses unknown {name}");
                 let middleware = Middleware::parse(&name).ok_or_else(unknown)?;
-                if rule.child.is_some() && !middleware.takes_meta() && middleware != Middleware::Project {
+                let has_init =
+                    middleware.takes_meta() || matches!(middleware, Middleware::Project | Middleware::InstanceData);
+                if rule.child.is_some() && !has_init {
                     return Err(format!(
                         "the sync rule for {named} has a childPattern for {name}, which has no init file"
                     ));
@@ -371,11 +388,21 @@ impl Ctx {
     /// The file in `dir` (one of `files`, by name) that a rule's `childPattern` makes the
     /// directory's init, and its rule. Rules apply in order, as for files.
     fn child_rule(&self, dir: &Path, files: &[&str]) -> Option<(PathBuf, &Rule)> {
-        self.rules.iter().find_map(|rule| {
+        self.rules.iter().filter(|rule| rule.middleware != Middleware::InstanceData).find_map(|rule| {
             let child = rule.child.as_ref()?;
             let mut paths = files.iter().filter(|name| child.is_match(name)).map(|name| dir.join(name));
             paths.find(|path| !rule.excluded(path) && !self.ignored(path)).map(|path| (path, rule))
         })
+    }
+
+    /// The InstanceData rules, which name meta files: a project's own (Argon's) before Rojo's.
+    fn meta_rules(&self) -> impl Iterator<Item = &Rule> {
+        self.rules.iter().filter(|rule| rule.middleware == Middleware::InstanceData)
+    }
+
+    /// Whether `name` is a directory's meta file, as an InstanceData rule's `childPattern` names it.
+    fn is_meta_init(&self, name: &str) -> bool {
+        self.meta_rules().any(|rule| rule.child.as_ref().is_some_and(|child| child.glob().glob() == name))
     }
 }
 
@@ -578,8 +605,7 @@ impl<'a> Builder<'a> {
                 let mut node = self.file(ctx, file, *middleware)?;
                 node.init = true;
                 // A directory's meta file is its init.meta.json, whatever its init file is named.
-                let mut metas = META_FILES.iter().map(|ext| dir.join(format!("init{ext}")));
-                if let Some(meta) = metas.find(|meta| self.vfs.kind(meta) == Some(Kind::File))
+                if let Some(meta) = self.meta_file(ctx, dir, &name, true)
                     && !node.paths.contains(&meta)
                 {
                     self.apply_meta(&mut node, &meta, None);
@@ -589,8 +615,8 @@ impl<'a> Builder<'a> {
             .unwrap_or_else(|| {
                 let mut node = Node::new(&name, "Folder");
                 node.owner = Some(dir.to_path_buf());
-                if let Some(meta) = META_FILES.iter().map(|ext| format!("init{ext}")).find(|meta| has(meta)) {
-                    self.apply_meta(&mut node, &dir.join(meta), hint.as_deref());
+                if let Some(meta) = self.meta_file(ctx, dir, &name, true) {
+                    self.apply_meta(&mut node, &meta, hint.as_deref());
                 }
                 node
             });
@@ -598,7 +624,7 @@ impl<'a> Builder<'a> {
         let init_file = init.as_ref().and_then(|(file, _)| file.file_name());
         for (entry, _) in list.iter() {
             if INIT_FILES.contains(&entry.as_str())
-                || META_FILES.iter().any(|ext| *entry == format!("init{ext}"))
+                || ctx.is_meta_init(entry)
                 || init_file.is_some_and(|file| file == entry.as_str())
             {
                 continue;
@@ -618,7 +644,7 @@ impl<'a> Builder<'a> {
             _ => Path::new(file_name).file_stem()?.to_str()?.to_string(),
         };
         let mut node = match middleware {
-            Middleware::Ignore => return None,
+            Middleware::Ignore | Middleware::InstanceData => return None,
             Middleware::Project => return self.project(ctx, path),
             Middleware::Script(kind) => {
                 // Rojo turns CRLF line endings into LF in scripts (only there).
@@ -630,6 +656,15 @@ impl<'a> Builder<'a> {
                 node.props.insert("Value".into(), Variant::String(self.text(path)?));
                 node
             }
+            Middleware::RichText => {
+                let mut node = Node::new("", "StringValue");
+                node.props.insert("Value".into(), Variant::String(rich_text(&self.text(path)?)));
+                node
+            }
+            Middleware::Msgpack => match &*self.vfs.load(path, |b| Ok(Parsed::Node(msgpack_module(b)?)))? {
+                Parsed::Node(node) => node.clone(),
+                _ => return None,
+            },
             Middleware::Json => self.parsed(path, |t| Ok(data_module(lua::from_json(&parse_json(t)?))))?,
             Middleware::Toml => self.parsed(path, |t| {
                 let table: toml::Table = t.parse().map_err(|e: toml::de::Error| e.to_string())?;
@@ -647,13 +682,29 @@ impl<'a> Builder<'a> {
         node.name = name.clone();
         node.owner = Some(path.to_path_buf());
         node.paths = vec![path.to_path_buf()];
-        if middleware.takes_meta() {
-            let mut metas = META_FILES.iter().map(|ext| path.with_file_name(format!("{name}{ext}")));
-            if let Some(meta) = metas.find(|meta| self.vfs.kind(meta) == Some(Kind::File)) {
-                self.apply_meta(&mut node, &meta, None);
-            }
+        if middleware.takes_meta()
+            && let Some(meta) = self.meta_file(ctx, path, &name, false)
+        {
+            self.apply_meta(&mut node, &meta, None);
         }
         Some(node)
+    }
+
+    /// The meta file of the instance `name` made from the file `path`, or from the directory `path`
+    /// when `dir`: the first that exists of those the InstanceData rules name, as Argon finds them.
+    /// A rule's `pattern` names one beside the file, its `*` the instance's name (`Door.meta.json`),
+    /// and its `childPattern` one in the directory (`init.meta.json`).
+    fn meta_file(&mut self, ctx: &Ctx, path: &Path, name: &str, dir: bool) -> Option<PathBuf> {
+        let mut metas = ctx.meta_rules().filter_map(|rule| match dir {
+            true => Some(path.join(rule.child.as_ref()?.glob().glob())),
+            false => {
+                // Only the pattern's file name: its folders (`**/`) can't name a file beside this one.
+                let pattern = rule.glob.as_ref()?.glob().glob();
+                let file = pattern.rsplit('/').next().unwrap_or(pattern);
+                Some(path.with_file_name(file.replace('*', name)))
+            }
+        });
+        metas.find(|meta| self.vfs.kind(meta) == Some(Kind::File))
     }
 
     fn text(&mut self, path: &Path) -> Option<String> {
@@ -691,12 +742,17 @@ impl<'a> Builder<'a> {
         let Some(parsed) = self.vfs.load(path, |b| Ok(Parsed::Meta(Meta::parse(text(b)?)?))) else { return };
         let Parsed::Meta(meta) = &*parsed else { return };
         node.paths.push(path.to_path_buf());
+        node.meta = Some(path.to_path_buf());
         if let Some(class) = &meta.class_name {
             if node.class == "Folder" {
                 node.class = class.clone();
             } else {
                 self.error(path, "className only applies to a directory without an init script");
             }
+        }
+        // Argon's "tags"; a "Tags" property wins over them.
+        if let Some(tags) = &meta.tags {
+            node.props.insert("Tags".into(), Variant::Tags(Tags::from(tags.clone())));
         }
         let (_, errors) = value::properties(&node.class, &meta.properties, &mut node.props);
         for (key, e) in errors {
@@ -770,6 +826,77 @@ fn data_module(data: lua::Data) -> Node {
     let mut node = Node::new("", "ModuleScript");
     node.props.insert("Source".into(), Variant::String(lua::module_source(&data)));
     node
+}
+
+/// A `.msgpack` file as Argon's MsgpackModule makes it: a ModuleScript returning its value, empty
+/// for an empty file.
+fn msgpack_module(bytes: &[u8]) -> Result<Node, String> {
+    if bytes.is_empty() {
+        let mut node = Node::new("", "ModuleScript");
+        node.props.insert("Source".into(), Variant::String(String::new()));
+        return Ok(node);
+    }
+    let value = rmpv::decode::read_value(&mut &bytes[..]).map_err(|e| e.to_string())?;
+    Ok(data_module(lua::from_msgpack(&value)))
+}
+
+/// Markdown as Roblox rich text, as Argon's RichStringValue writes it: headings and strong text
+/// bold, emphasis and quotes italic, code in Roboto Mono, list items bulleted or numbered, links as
+/// their text, images left out, and a blank line between blocks.
+fn rich_text(text: &str) -> String {
+    match markdown::to_mdast(text, &markdown::ParseOptions::default()) {
+        Ok(root) => rich_blocks(md_children(&root)),
+        // Plain Markdown always parses; only MDX can fail.
+        Err(_) => rich_escape(text),
+    }
+}
+
+const RICH_MONO: &str = "<font family='rbxasset://fonts/families/RobotoMono.json'>";
+
+fn rich_blocks(blocks: &[Md]) -> String {
+    let mut out = String::new();
+    for block in blocks {
+        match block {
+            Md::Heading(_) => out.push_str(&format!("<b>{}</b>\n\n", rich_spans(md_children(block)))),
+            Md::Paragraph(_) => out.push_str(&format!("{}\n\n", rich_spans(md_children(block)))),
+            Md::Blockquote(_) => out.push_str(&format!("<i>{}</i>\n\n", rich_blocks(md_children(block)))),
+            Md::Code(code) => out.push_str(&format!("{RICH_MONO}{}</font>\n\n", rich_escape(&code.value))),
+            Md::List(list) => {
+                for (i, item) in list.children.iter().enumerate() {
+                    let prefix = if list.ordered { format!("{}.", i + 1) } else { "<b>\u{2022}</b>".to_string() };
+                    out.push_str(&format!("{prefix} {}\n", rich_blocks(md_children(item))));
+                }
+                out.push('\n');
+            }
+            Md::Html(html) => out.push_str(&html.value),
+            Md::ThematicBreak(_) => out.push_str("\n\n"),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+fn rich_spans(spans: &[Md]) -> String {
+    let span_text = |span: &Md| match span {
+        Md::Text(text) => rich_escape(&text.value),
+        Md::Html(html) => rich_escape(&html.value),
+        Md::Strong(_) => format!("<b>{}</b>", rich_spans(md_children(span))),
+        Md::Emphasis(_) => format!("<i>{}</i>", rich_spans(md_children(span))),
+        Md::InlineCode(code) => format!("{RICH_MONO}{}</font>", rich_escape(&code.value)),
+        Md::Link(_) | Md::LinkReference(_) => rich_spans(md_children(span)),
+        Md::Break(_) => "\n".to_string(),
+        _ => String::new(),
+    };
+    spans.iter().map(span_text).collect()
+}
+
+fn md_children(node: &Md) -> &[Md] {
+    node.children().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn rich_escape(text: &str) -> String {
+    let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+    text.replace('\'', "&#8217;").replace('>', "&gt;")
 }
 
 /// A `.csv` file as a LocalizationTable: columns Key, Source, Context and Example, then one per locale.

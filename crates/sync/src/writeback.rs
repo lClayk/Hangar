@@ -738,7 +738,7 @@ impl<'a> Plan<'a> {
                 Where::Project => self.declared(),
                 Where::Dir(dir) if value::is_service(&node.class) => format!(
                     "Studio cannot copy a service's properties; set them in {}",
-                    self.shown(&dir.join("init.meta.json"))
+                    self.shown(&dir_meta(node, dir))
                 ),
                 _ => "Studio could not copy its properties".into(),
             });
@@ -775,7 +775,7 @@ impl<'a> Plan<'a> {
                 // A directory without an init script reads its init.meta.json as a Folder's unless
                 // it names its class, as in Rojo, so a service's `$path` folder gets "className".
                 let names_class = node.class != "Folder" && node.owner.as_deref() == Some(dir.as_path());
-                self.meta(id, dir.join("init.meta.json"), &node.class, names_class, changes)?
+                self.meta(id, dir_meta(node, &dir), &node.class, names_class, changes)?
             }
         }
         Ok(())
@@ -805,6 +805,9 @@ impl<'a> Plan<'a> {
                     false => drop(map.insert("attributes".into(), Value::Object(attributes))),
                 }
                 continue;
+            }
+            if key == "Tags" {
+                map.remove("tags");
             }
             let properties = map.entry("properties").or_insert_with(|| json!({}));
             if !properties.is_object() {
@@ -910,7 +913,8 @@ impl<'a> Plan<'a> {
                 self.rename(id, &file, renamed)?;
                 let meta = meta_for(node, &file);
                 if meta.is_file() {
-                    self.rename(id, &meta, format!("{new}.meta.json"))?;
+                    let ending = meta.file_name().and_then(|n| n.to_str()?.strip_prefix(node.name.as_str()));
+                    self.rename(id, &meta, format!("{new}{}", ending.unwrap_or(".meta.json")))?;
                 }
             }
             Where::Dir(dir) => self.rename(id, &dir, new.to_string())?,
@@ -1125,7 +1129,7 @@ impl<'a> Plan<'a> {
             }
             Where::Project => return Err(self.declared()),
             Where::File(path) => meta_for(node, &path),
-            Where::Dir(dir) => dir.join("init.meta.json"),
+            Where::Dir(dir) => dir_meta(node, &dir),
         };
         let mut map = self.read_meta(&meta)?;
         edit_attributes(&mut map, &edits);
@@ -1305,7 +1309,7 @@ impl<'a> Plan<'a> {
             let has_meta = matches!(from, Where::File(_)) && meta.is_file();
             self.push(MOVE, Op::Move { from: path, dir: dir.clone(), name });
             if has_meta {
-                self.push(MOVE, Op::Move { from: meta, dir: dir.clone(), name: format!("{}.meta.json", node.name) });
+                self.push(MOVE, Op::Move { name: file_name(&meta), from: meta, dir: dir.clone() });
             }
             self.shifts(old_parent, Some(id));
             self.shifts(parent, None);
@@ -2264,12 +2268,19 @@ fn is_model_file(name: &str) -> bool {
     name.ends_with(".model.json") || name.ends_with(".rbxm") || name.ends_with(".rbxmx")
 }
 
-/// The meta file beside `file` for its instance, named as the loader looks for it: after the
-/// instance (`Main.meta.json` for `Main.server.luau`, whatever sync rule named it).
+/// The meta file beside `file` for its instance: the one the loader read, else a new one named as
+/// the loader looks for it, after the instance (`Main.meta.json` for `Main.server.luau`, whatever
+/// sync rule named it).
 fn meta_for(node: &Node, file: &Path) -> PathBuf {
     // A project node's name is its key in the project file, not the file's.
     let name = if node.declared { instance_name(file) } else { node.name.clone() };
-    file.with_file_name(format!("{name}.meta.json"))
+    node.meta.clone().unwrap_or_else(|| file.with_file_name(format!("{name}.meta.json")))
+}
+
+/// The meta file of an instance made from the directory `dir`: the one the loader read, else its
+/// `init.meta.json`.
+fn dir_meta(node: &Node, dir: &Path) -> PathBuf {
+    node.meta.clone().unwrap_or_else(|| dir.join("init.meta.json"))
 }
 
 /// Whether two of `children` would need the same file (names alike but for case).

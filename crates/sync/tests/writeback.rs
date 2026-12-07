@@ -187,6 +187,35 @@ fn properties_go_to_the_meta_file_and_keep_its_other_keys() {
 }
 
 #[test]
+fn properties_go_to_the_meta_file_the_tree_read() {
+    // An Argon InstanceData file holds the instance's properties, so they are edited there rather
+    // than in a new Door.meta.json, which it would hide.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    let rules = r#"[{ "type": "InstanceData", "pattern": "*.data.json" }]"#;
+    let project = format!(r#"{{ "name": "MyGame", "syncRules": {rules}, "tree": {{ "$path": "src" }} }}"#);
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    std::fs::write(dir.path().join("src/Door.luau"), "return 1").unwrap();
+    let data = r#"{ "tags": ["Old"], "attributes": { "Open": false } }"#;
+    std::fs::write(dir.path().join("src/Door.data.json"), data).unwrap();
+    let mut tree = open(dir.path());
+    let copy = InstanceBuilder::new("ModuleScript")
+        .with_name("Door")
+        .with_property("Attributes", attributes(&[("Open", Variant::Bool(true))]))
+        .with_property("Tags", Tags::from(vec!["New".to_string()]));
+    let done =
+        write_back(dir.path(), &mut tree, |t| vec![Change::Properties { id: id(t, "Door"), model: Some(model(copy)) }]);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let expected = json!({ "attributes": { "Open": true }, "properties": { "Tags": ["New"] } });
+    assert_eq!(json(dir.path(), "src/Door.data.json"), expected);
+    assert!(!dir.path().join("src/Door.meta.json").exists());
+    // A rename keeps its ending.
+    let done = write_back(dir.path(), &mut tree, |t| vec![Change::Name { id: id(t, "Door"), name: "Gate".into() }]);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert!(dir.path().join("src/Gate.luau").is_file() && dir.path().join("src/Gate.data.json").is_file());
+}
+
+#[test]
 fn edits_inside_a_model_json_rewrite_it_in_place() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());
