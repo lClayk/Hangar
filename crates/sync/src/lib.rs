@@ -30,6 +30,7 @@ mod import;
 mod journal;
 mod lua;
 mod project;
+mod props;
 mod snapshot;
 mod value;
 mod vfs;
