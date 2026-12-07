@@ -329,6 +329,9 @@ pub struct Unsaved {
     pub terrain: Option<Vec<u8>>,
     /// Its Terrain changed to no cells at all, which no TerrainRegion holds.
     pub cleared: bool,
+    /// Its Terrain has cells and was not saved, though agent Luau ran there: Luau that named neither
+    /// Terrain nor its voxels, in its code or a module it required, which is taken as not changing it.
+    pub terrain_unchecked: bool,
     /// Its place file was built over the published place (a published lane), whose own instances
     /// were there when it opened, so they cannot be saved as models.
     pub published: bool,
@@ -2405,6 +2408,7 @@ impl Server {
         }
         let published = reply.get("published") == Some(&Value::Bool(true));
         let cleared = reply.get("cleared") == Some(&Value::Bool(true));
+        let terrain_unchecked = reply.get("terrainUnchecked") == Some(&Value::Bool(true));
         // Untrusted: a name in a sentence, kept short.
         const MAX_CHANGED: usize = 300;
         // An older build of the bridge leaves it out: it did not see every edit.
@@ -2419,7 +2423,8 @@ impl Server {
             _ => Self::service_edit(edits).map(|what| Edited::Service(clip(&what))),
         };
         let Some(mut upload) = upload else {
-            return Ok(StudioOnly::Known(Unsaved { cleared, published, edited, ..Unsaved::default() }));
+            let known = Unsaved { cleared, terrain_unchecked, published, edited, ..Unsaved::default() };
+            return Ok(StudioOnly::Known(known));
         };
         let decode = |data: &str| base64::engine::general_purpose::STANDARD.decode(data);
         let groups = upload.get_mut("groups").map(Value::take).unwrap_or_default();
@@ -2433,7 +2438,7 @@ impl Server {
         }
         let terrain = upload.get("terrain").and_then(Value::as_str).map(decode).transpose();
         let terrain = terrain.map_err(|e| format!("Studio sent a damaged Terrain: {e}"))?;
-        Ok(StudioOnly::Known(Unsaved { models, terrain, cleared, published, edited }))
+        Ok(StudioOnly::Known(Unsaved { models, terrain, cleared, terrain_unchecked, published, edited }))
     }
 
     /// The first of `edits`, the service edits a bridge's `unsaved` reply lists, as `Edited::Service`

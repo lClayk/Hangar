@@ -793,15 +793,32 @@ fn argon_sync_rules_map_to_rojo_middleware_and_skip_what_has_none() {
     let project = dir.path().join("default.project.json");
     let rules = r#"[
         { "type": "StringValue", "pattern": "*.notes", "suffix": ".notes", "exclude": ["src/Draft.notes"] },
-        { "type": "MsgpackModule", "pattern": "*.msgpack" }
+        { "type": "MsgpackModule", "pattern": "*.msgpack" },
+        { "type": "ServerScript", "childPattern": "main.server.luau" },
+        { "type": "RbxmModel", "pattern": "*.rbxm", "childPattern": "init.rbxm" }
     ]"#;
     write(&project, &format!(r#"{{ "name": "MyGame", "syncRules": {rules}, "tree": {{ "$path": "src" }} }}"#));
     write(&dir.path().join("src/Readme.notes"), "hi");
     write(&dir.path().join("src/Draft.notes"), "later");
+    // A childPattern makes its file the folder's init, with the folder's meta file and children.
+    std::fs::create_dir_all(dir.path().join("src/Door")).unwrap();
+    write(&dir.path().join("src/Door/main.server.luau"), "print(1)");
+    write(&dir.path().join("src/Door/init.meta.json"), r#"{ "attributes": { "Open": true } }"#);
+    write(&dir.path().join("src/Door/Hinge.luau"), "return 1");
     let tree = Tree::open(&project).unwrap();
     assert!(has(&tree, "Readme") && !has(&tree, "Draft"), "{}", tree.hydrate());
+    assert!(has(&tree, "Door/Hinge") && !has(&tree, "Door/main"), "{}", tree.hydrate());
+    let door = id(&tree, "Door");
+    assert_eq!(tree.owner(&door), Some(dir.path().join("src/Door/main.server.luau").as_path()));
+    assert_eq!(tree.made_from(&dir.path().join("src/Door")), vec![door]);
+    let dom = common::read(&tree.build(Format::Rbxm).unwrap());
+    let door = dom.descendants().find(|i| i.name == "Door").unwrap();
+    assert_eq!((door.class.as_str(), attribute(&dom, door.referent(), "Open")), ("Script", Some(Variant::Bool(true))));
+    // A model has no init file, so a childPattern for one skips the rule.
     let errors = tree.errors();
-    assert!(errors.len() == 1 && errors[0].message.contains("MsgpackModule"), "{errors:?}");
+    assert!(errors.len() == 2, "{errors:?}");
+    assert!(errors.iter().any(|e| e.message.contains("MsgpackModule")), "{errors:?}");
+    assert!(errors.iter().any(|e| e.message.contains("childPattern for rbxm")), "{errors:?}");
 }
 
 #[test]

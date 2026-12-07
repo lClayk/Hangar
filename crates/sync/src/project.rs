@@ -96,10 +96,14 @@ pub(crate) struct Project {
     pub emit_legacy_scripts: Option<bool>,
 }
 
-/// One of a project's `syncRules`: Rojo's (`use`) or Argon's (`type`, and `exclude` as a list).
+/// One of a project's `syncRules`: Rojo's (`use`) or Argon's (`type`, `childPattern`, and `exclude`
+/// as a list). It has a `pattern`, a `childPattern` or both.
 #[derive(Debug)]
 pub(crate) struct SyncRule {
-    pub pattern: String,
+    pub pattern: Option<String>,
+    /// Argon's `childPattern`: a glob on a file's name that makes the file its directory's init
+    /// (`main.server.luau` as `init.server.luau` is).
+    pub child: Option<String>,
     pub exclude: Vec<String>,
     /// The Rojo middleware it uses; Err says why Hangar skips the rule, which the tree lists as an
     /// error of the project file rather than failing the project.
@@ -108,8 +112,7 @@ pub(crate) struct SyncRule {
 }
 
 /// The Rojo middleware an Argon sync rule `type` stands for. None for the types Hangar has no
-/// middleware for (InstanceData, RichStringValue, MsgpackModule) or does not know. Argon's
-/// `childPattern` (a folder's init file) has no Rojo counterpart and is not read.
+/// middleware for (InstanceData, RichStringValue, MsgpackModule) or does not know.
 fn argon_type(name: &str) -> Option<&'static str> {
     Some(match name {
         "Project" => "project",
@@ -189,7 +192,8 @@ impl Project {
                 .iter()
                 .map(|rule| {
                     let field = |key: &str| rule.get(key).map(|v| string(v, &format!("syncRules {key}"))).transpose();
-                    let pattern = field("pattern")?.ok_or("a sync rule has no \"pattern\"")?;
+                    let (pattern, child) = (field("pattern")?, field("childPattern")?);
+                    let named = pattern.clone().or_else(|| child.clone()).ok_or("a sync rule has no \"pattern\"")?;
                     let exclude = match rule.get("exclude") {
                         Some(Value::Array(items)) => {
                             items.iter().map(|v| string(v, "syncRules exclude entries")).collect::<Result<_, _>>()?
@@ -200,11 +204,11 @@ impl Project {
                     let use_ = match (field("use")?, field("type")?) {
                         (Some(name), _) => Ok(name),
                         (None, Some(kind)) => argon_type(&kind).map(str::to_string).ok_or_else(|| {
-                            format!("the sync rule for {pattern} has type {kind}, which Hangar has no middleware for")
+                            format!("the sync rule for {named} has type {kind}, which Hangar has no middleware for")
                         }),
-                        (None, None) => Err(format!("the sync rule for {pattern} has no \"use\" or \"type\"")),
+                        (None, None) => Err(format!("the sync rule for {named} has no \"use\" or \"type\"")),
                     };
-                    Ok(SyncRule { pattern, exclude, use_, suffix: field("suffix")? })
+                    Ok(SyncRule { pattern, child, exclude, use_, suffix: field("suffix")? })
                 })
                 .collect::<Result<_, String>>()?,
             Some(_) => return Err("syncRules must be an array".into()),

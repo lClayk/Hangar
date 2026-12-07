@@ -668,8 +668,9 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   the place's sync status warns and names what goes without the tree. Argon's `syncRules` entries
   map their `type` to the Rojo middleware it matches (`ServerScript` to `serverScript`, `StringValue`
   to `text`, and so on), with `exclude` as a list; a rule Hangar has no middleware for
-  (`InstanceData`, `RichStringValue`, `MsgpackModule`) is skipped and logged, and `childPattern` is
-  not read. A Rojo or Argon server that had come up and stops by itself starts again, at most 3
+  (`InstanceData`, `RichStringValue`, `MsgpackModule`) is skipped and logged. A `childPattern` makes
+  the file in a folder whose name it matches that folder's init, as `init.server.luau` is; a model
+  type has no init file, so a rule with both is skipped the same way. A Rojo or Argon server that had come up and stops by itself starts again, at most 3
   times a minute.
 - The poll's `status.rojo` (`{"state", "port", "error"}`) says where Rojo stands: the place reads
   Connected, or says what to do (accept the first sync, disconnect it from another server).
@@ -789,11 +790,14 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   neither synced (in the id map) nor in the baseline, grouped under the nearest parent that is, and
   `terrain`, all of Terrain as one TerrainRegion named SavedTerrain with the cell it was copied from
   as its `Corner` attribute, when Terrain may have changed and has cells; 22 MB at most, past which
-  close stays open and says so. Terrain may have changed after a `run_luau` whose code names `Terrain`
-  or `Voxel` (Luau can repaint it without changing what is cheap to read), after an undo step whose name holds "terrain" (Roblox's
-  terrain tools name theirs after the tool), or when its mark (`CountCells` and `MaxExtents`)
+  close stays open and says so. Terrain may have changed after an Edit `run_luau` whose code, or a
+  ModuleScript it requires, names `Terrain` or `Voxel`, or that requires a module by asset id (Luau
+  can repaint it without changing what is cheap to read, and no event tells), after an undo step
+  whose name holds "terrain" (Roblox's terrain tools name theirs after the tool), or when its mark (`CountCells` and `MaxExtents`)
   differed from the one at open after any other undo step that is not Hangar's sync, or at close.
-  Files never hold voxels, so this holds even where a file sets Terrain's properties. The baseline
+  Files never hold voxels, so this holds even where a file sets Terrain's properties. When other
+  `run_luau` ran and Terrain with cells goes unsaved, `terrainUnchecked` says so and the close reply
+  names the limit. The baseline
   is what was outside the map in the exported services when the Studio opened Hangar's build: a
   Camera, Terrain, chat settings and, in a lane built over the published place, that place's own
   instances. Never other services: plugin widgets (Hangar's own in PluginGuiService) and CoreGui

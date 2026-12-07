@@ -28,7 +28,7 @@ use crate::diff::child_ids;
 use crate::dom::is_reference_attribute;
 use crate::journal::Journal;
 use crate::project::parse_json;
-use crate::snapshot::{DEFAULT_RULES, INIT_FILES, Node, from_dom};
+use crate::snapshot::{DEFAULT_RULES, Node, from_dom};
 use crate::{ID_ATTRIBUTE, Id, Patch, Tree, dom, value};
 
 /// One change a Studio made to a synced instance (the bridge's `changes`, see docs/sync.md).
@@ -680,7 +680,7 @@ impl<'a> Plan<'a> {
             });
         } else if owner.is_dir() {
             Where::Dir(owner)
-        } else if INIT_FILES.contains(&name.as_str()) {
+        } else if node.init {
             Where::Dir(owner.parent().unwrap_or(Path::new("")).to_path_buf())
         } else if is_model_file(&name) {
             let mut root = id.to_string();
