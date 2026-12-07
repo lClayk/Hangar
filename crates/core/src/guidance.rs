@@ -159,7 +159,8 @@ in a name is escaped with \\, HP\\/MP); inspect's values go back into instance s
 run_luau in Edit mode first waits until Studio has your latest file edits; while sync cannot finish, a change is \
 refused and anything else runs with a note saying so. Use tree, search and inspect to look, instance and script to \
 change, run_luau for anything else. Batch changes: instance ops, create with children, set and move on paths. \
-profile microprofiler shows what slow frames spend their time on; render seconds shows motion as a storyboard. \
+profile microprofiler shows what slow frames spend their time on; render seconds shows motion as a storyboard, \
+and on Windows render video records a shown Studio's viewport to an MP4. \
 playtest run plays, waits for its players to load, runs your code in the server and clients, stops, and returns the \
 Output in one call; studio_output returns only lines since your last read, and with level error only errors. In \
 Output, once a playtest prints, each run of lines starts with [edit], [server] or [client], and a client's lines with \

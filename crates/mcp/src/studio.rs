@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use hangar_control::{
     FilesSynced, HostKind, Level, LuauContext, LuauResult, OutputLine, Playtest, ReadOutput, Render, Rendered, RunLuau,
-    StudioCall, StudioReply, StudioTool, StudioWrite, SyncCall, SyncReply,
+    StudioCall, StudioReply, StudioTool, StudioWrite, SyncCall, SyncReply, Video,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1637,17 +1637,18 @@ pub fn script(session: &Session, call: ScriptCall, version: Option<&str>) -> Res
 /// The `render` tool: the images and where they went, said in text too.
 pub fn render(session: &Session, call: Render) -> Result<Reply, String> {
     // The width as the bridge reads it. With devices each image takes its device's shape instead,
-    // and a storyboard's frames share it.
+    // and a storyboard's frames (a video's too) share it.
     let asked = call.width.unwrap_or(RENDER_WIDTH).clamp(16, MAX_RENDER_WIDTH);
-    let asked = (call.devices.as_ref().is_none_or(Vec::is_empty) && call.seconds.is_none()).then_some(asked);
+    let still = call.devices.as_ref().is_none_or(Vec::is_empty) && call.seconds.is_none() && !call.video;
+    let asked = still.then_some(asked);
     let rendered = session.call(&call).map_err(|error| hint(session, error))?;
     let text = rendered_text(&rendered, asked);
     Ok(Reply { text, images: rendered.images.into_iter().map(|image| image.path).collect() })
 }
 
-/// What a render saved, one line per image; how a storyboard's frames sit in its image; when it is
-/// narrower than `asked` (a render without devices), why; and whether Studio had the latest file
-/// edits.
+/// What a render saved: a video first, then one line per image; how a storyboard's frames sit in
+/// its image; when it is narrower than `asked` (a render without devices), why; and whether Studio
+/// had the latest file edits.
 fn rendered_text(rendered: &Rendered, asked: Option<u32>) -> String {
     let mut lines: Vec<String> = rendered
         .images
@@ -1657,6 +1658,9 @@ fn rendered_text(rendered: &Rendered, asked: Option<u32>) -> String {
             format!("{label}saved {} ({}x{}).", image.path.display(), image.width, image.height)
         })
         .collect();
+    if let Some(video) = &rendered.video {
+        lines.splice(0..0, video_text(video));
+    }
     if let Some(board) = &rendered.storyboard {
         let at: Vec<String> = board.at.iter().map(|ms| format!("{:.2}", f64::from(*ms) / 1000.0)).collect();
         lines.push(format!(
@@ -1692,6 +1696,28 @@ fn rendered_text(rendered: &Rendered, asked: Option<u32>) -> String {
         None => {}
     }
     lines.join("\n")
+}
+
+/// What a video holds, and when it shows more than the viewport or Studio drew too few frames for
+/// it, so that some repeat.
+fn video_text(video: &Video) -> Vec<String> {
+    let seconds = f64::from(video.millis) / 1000.0;
+    let megabytes = video.bytes as f64 / 1_000_000.0;
+    let (path, width, height, fps) = (video.path.display(), video.width, video.height, video.fps);
+    let held = format!("{width}x{height}, {seconds:.1} s at {fps} fps, {megabytes:.1} MB");
+    let mut lines = vec![format!("Recorded {path} ({held}), with a storyboard:")];
+    if !video.viewport {
+        lines.push("It shows all of Studio's window, as Hangar could not find the viewport in it.".to_string());
+    }
+    if f64::from(video.drawn) < seconds * f64::from(fps) * 0.8 {
+        let rate = f64::from(video.drawn) / seconds.max(0.001);
+        lines.push(format!(
+            "Studio drew {} new frames ({rate:.0} a second), so some repeat: Studio draws slower behind other \
+             windows.",
+            video.drawn
+        ));
+    }
+    lines
 }
 
 /// The most scripts one find_replace changes.
@@ -1917,25 +1943,44 @@ mod tests {
     }
 
     #[test]
-    fn a_render_says_when_the_viewport_capped_it_and_whether_studio_had_the_files() {
+    fn a_render_says_when_the_viewport_capped_it_whether_studio_had_the_files_and_what_a_video_holds() {
         let image = |width| hangar_control::RenderedImage { path: "a.png".into(), width, height: 473, label: None };
         let failed = Some(FilesSynced::Failed("Lobby's Studio has not applied revision 3".into()));
-        let rendered = Rendered { images: vec![image(841)], files: failed, storyboard: None };
+        let rendered = Rendered { images: vec![image(841)], files: failed, storyboard: None, video: None };
         assert_eq!(
             rendered_text(&rendered, Some(1280)),
             "saved a.png (841x473).\nCapped at 841 wide, not the 1280 asked: a render is no wider than Studio's \
              viewport, which a larger Studio window makes wider.\nStudio may lack your latest file edits, so this can \
              show older files: Lobby's Studio has not applied revision 3"
         );
-        let rendered = Rendered { images: vec![image(1279)], files: Some(FilesSynced::Synced), storyboard: None };
+        let rendered =
+            Rendered { images: vec![image(1279)], files: Some(FilesSynced::Synced), storyboard: None, video: None };
         assert_eq!(rendered_text(&rendered, Some(1280)), "saved a.png (1279x473).\nStudio had your latest file edits.");
         let board = hangar_control::Storyboard { columns: 2, at: vec![0, 1500, 3020], same: true };
-        let rendered = Rendered { images: vec![image(1200)], files: None, storyboard: Some(board) };
+        let rendered = Rendered { images: vec![image(1200)], files: None, storyboard: Some(board), video: None };
         assert_eq!(
             rendered_text(&rendered, None),
             "saved a.png (1200x473).\nA storyboard of 3 frames, 2 across, left to right then top to bottom, taken at \
              0.00, 1.50, 3.02 s.\nEvery frame came out the same: nothing moved, or Studio is not redrawing (a hidden \
              Studio can stop after a playtest; lane open with hidden false shows it)."
+        );
+        let video = Video {
+            path: "v.mp4".into(),
+            width: 1280,
+            height: 720,
+            millis: 2000,
+            fps: 30,
+            drawn: 30,
+            bytes: 1_500_000,
+            viewport: false,
+        };
+        assert_eq!(
+            video_text(&video),
+            [
+                "Recorded v.mp4 (1280x720, 2.0 s at 30 fps, 1.5 MB), with a storyboard:",
+                "It shows all of Studio's window, as Hangar could not find the viewport in it.",
+                "Studio drew 30 new frames (15 a second), so some repeat: Studio draws slower behind other windows.",
+            ]
         );
     }
 

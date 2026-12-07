@@ -110,6 +110,8 @@ mod studio_process;
 #[cfg(windows)]
 mod studio_sound;
 mod unsaved;
+#[cfg(windows)]
+mod video;
 
 pub use engine::{
     Barrier, BridgeUpdate, Engine, FIRST_PORT, LANE_GRACE, MAX_IDLE_CLOSE, Status, StudioPlace, StudioState,

@@ -326,7 +326,10 @@ fn all() -> Vec<(Offered, Value)> {
                     devices: one image per simulated device (at most 6), then the device goes back; in Edit mode \
                     each takes its device's shape, in a client the window's. seconds: motion (an animation, a \
                     cutscene) as one storyboard image, frames captures spread evenly over that long, left to right \
-                    then top to bottom, with each frame's time in the reply.",
+                    then top to bottom, with each frame's time in the reply. \
+                    video (Windows): record the Studio window's viewport (a solo playtest's too) for seconds \
+                    (default 5) to an MP4 at 30 fps; the reply gives its path and size, with a storyboard of frames \
+                    of it. A hidden lane's window can't be recorded: show it, or use a storyboard.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "instance": {"type": "string"},
                     "width": {"type": "integer", "minimum": 16, "maximum": 1600, "description": "Default 768; a \
@@ -339,9 +342,10 @@ fn all() -> Vec<(Offered, Value)> {
                         (playtest simulate lists them) or {id, orientation, resolution: [w, h], density, scaling, \
                         label}"},
                     "seconds": {"type": "number", "minimum": 0.1, "maximum": 30, "description": "A storyboard over \
-                        this long"},
-                    "frames": {"type": "integer", "minimum": 2, "maximum": 16, "description": "For seconds; default \
-                        9"}}},
+                        this long, or a video's length"},
+                    "frames": {"type": "integer", "minimum": 2, "maximum": 16, "description": "For seconds and \
+                        video; default 9"},
+                    "video": {"type": "boolean", "description": "Record an MP4 (Windows)"}}},
             }),
         ),
         (
