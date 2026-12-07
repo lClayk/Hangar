@@ -578,8 +578,8 @@ impl<'a> Builder<'a> {
                 let mut node = self.file(ctx, file, *middleware)?;
                 node.init = true;
                 // A directory's meta file is its init.meta.json, whatever its init file is named.
-                let meta = META_FILES.iter().map(|ext| dir.join(format!("init{ext}")));
-                if let Some(meta) = meta.find(|meta| self.vfs.kind(meta) == Some(Kind::File))
+                let mut metas = META_FILES.iter().map(|ext| dir.join(format!("init{ext}")));
+                if let Some(meta) = metas.find(|meta| self.vfs.kind(meta) == Some(Kind::File))
                     && !node.paths.contains(&meta)
                 {
                     self.apply_meta(&mut node, &meta, None);

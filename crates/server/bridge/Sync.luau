@@ -88,7 +88,8 @@ type ServiceState = { [string]: any }
 -- Studio makes itself (a Camera, Terrain, chat settings) and, `published`, the published place's own
 -- instances (a published lane), never taken for work done here. `cells`: Terrain's non-empty cells
 -- then, and `mark`, Terrain as markOf read it then, with `terrainChanged` once it may have changed
--- (see Sync.checkTerrain). `changed`: in a published lane, the first edit seen to the place's own
+-- (see Sync.checkTerrain), and `ranLuau` once agent Luau that named neither ran (see Sync.luauRan).
+-- `changed`: in a published lane, the first edit seen to the place's own
 -- instances, which closing cannot save (see watchOpened). `services`: the exported services' own
 -- state then, by name, which Hangar's writes from the files move along (see absorb). `unwritten`:
 -- edits to synced instances two-way sync did not write, by id and kind, each as Studio names it,
@@ -103,6 +104,7 @@ type Opened = {
 	published: boolean,
 	mark: string?,
 	terrainChanged: boolean?,
+	ranLuau: boolean?,
 	changed: string?,
 	services: { [string]: ServiceState }?,
 	unwritten: { [string]: { [string]: string } }?,
@@ -284,11 +286,15 @@ function Sync.stepped(name: string?)
 	Sync.checkTerrain()
 end
 
--- Agent Luau ran (run_luau): it may have repainted Terrain, which records no undo step and keeps
--- what markOf reads, so closing saves Terrain whenever it has cells.
-function Sync.terrainTouched()
-	if opened then
+-- Agent Luau ran (run_luau). Luau that repaints Terrain records no undo step and keeps what markOf
+-- reads, and no event tells, so Luau that `named` Terrain or its voxels (in its code or a module it
+-- required) marks it changed, and closing saves it whenever it has cells. Other Luau is only noted,
+-- so closing can say Terrain went unsaved after it.
+function Sync.luauRan(named: boolean)
+	if opened and named then
 		opened.terrainChanged = true
+	elseif opened then
+		opened.ranLuau = true
 	end
 end
 
@@ -2488,8 +2494,9 @@ end
 
 export type StudioOnly = { parent: Instance, children: { Instance } }
 -- `terrain`: Terrain, when it may have changed since the place opened (see Sync.checkTerrain,
--- Sync.stepped and Sync.terrainTouched) and has cells. No file holds voxels, so this is the only
+-- Sync.stepped and Sync.luauRan) and has cells. No file holds voxels, so this is the only
 -- copy, even where a file sets Terrain's properties. `cleared`: it changed to no cells at all.
+-- `terrainUnchecked`: Terrain has cells and is not saved, though agent Luau ran (see Sync.luauRan).
 -- `published` and `changed`: see opened. `accounted`: the record saw every edit since the place
 -- opened (see opened). `unwritten`: an edit two-way sync did not write, as Studio names it.
 -- `services`: each service property and attribute that differs from its state at open, which
@@ -2499,6 +2506,7 @@ export type Unsaved = {
 	groups: { StudioOnly },
 	terrain: Terrain?,
 	cleared: boolean,
+	terrainUnchecked: boolean,
 	published: boolean,
 	changed: string?,
 	accounted: boolean,
@@ -2580,6 +2588,7 @@ function Sync.studioOnly(containers: { string }): Unsaved?
 		groups = found,
 		terrain = if terrain and changed and cells > 0 then terrain else nil,
 		cleared = cells == 0 and record.cells > 0,
+		terrainUnchecked = record.ranLuau == true and not changed and cells > 0,
 		published = record.published,
 		changed = record.changed,
 		accounted = record.unwritten ~= nil and record.services ~= nil,

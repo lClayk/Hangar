@@ -660,20 +660,30 @@ local function gameLuau(args)
 	return { success = true, returnValue = if count <= 1 then values[1] else values, output = output }
 end
 
+-- Whether Luau names Terrain or its voxels, so it may change Terrain (see Sync.luauRan).
+local function namesTerrain(code: string): boolean
+	return string.find(code, "Terrain", 1, true) ~= nil or string.find(code, "Voxel", 1, true) ~= nil
+end
+
 -- A `require` for agent code in Edit mode that runs ModuleScripts from their Source, each once per
 -- run: Studio keeps a module's first result for as long as the plugin runs, so Roblox's `require`
--- would miss edits synced since. Anything else (an asset id) goes to Roblox's.
-local function freshRequire(): (any) -> any
+-- would miss edits synced since. Anything else (an asset id) goes to Roblox's. Calls `terrain` for
+-- a module that names Terrain (see namesTerrain), and for code it cannot read (an asset id).
+local function freshRequire(terrain: () -> ()): (any) -> any
 	local loaded: { [Instance]: any } = {}
 	local LOADING = {}
 	local function load(module: any): any
 		if typeof(module) ~= "Instance" or not module:IsA("ModuleScript") then
+			terrain()
 			return require(module)
 		end
 		if loaded[module] == LOADING then
 			error(`{module:GetFullName()} requires itself`, 2)
 		elseif loaded[module] ~= nil then
 			return loaded[module]
+		end
+		if namesTerrain(module.Source) then
+			terrain()
 		end
 		local chunk, problem = loadstring(module.Source, "=" .. module:GetFullName())
 		if not chunk then
@@ -710,17 +720,18 @@ local function luau(args)
 		end
 	end
 	local env = setmetatable({ print = capture(""), warn = capture("warning: ") }, { __index = getfenv() })
+	-- Its Luau may have changed Terrain, which records no undo step of its own: code or a module it
+	-- requires that names Terrain or its voxels, so a big map is not saved again after every
+	-- unrelated run.
+	local named = namesTerrain(tostring(args.code))
 	if RunService:IsEdit() then
-		env.require = freshRequire()
+		env.require = freshRequire(function()
+			named = true
+		end)
 	end
 	setfenv(chunk, env :: any)
 	local results = table.pack(pcall(chunk))
-	-- Its Luau may have changed Terrain, which records no undo step of its own: code that names
-	-- Terrain or its voxels, so a big map is not saved again after every unrelated run.
-	local code = tostring(args.code)
-	if string.find(code, "Terrain", 1, true) or string.find(code, "Voxel", 1, true) then
-		Sync.terrainTouched()
-	end
+	Sync.luauRan(named)
 	if not results[1] then
 		local printed = if #output > 0 then "\nOutput:\n" .. table.concat(output, "\n") else ""
 		error(codeLines(tostring(results[2])) .. printed, 0)
@@ -975,7 +986,7 @@ local MAX_UNSAVED_BYTES = 22 * 1024 * 1024
 -- of it, named SavedTerrain, with the cell it was copied from as its Corner attribute for PasteRegion
 -- (see unsaved.rs). Edits on their way to the files go first, so nothing two-way sync takes is saved
 -- twice. `known` false: this Studio cannot tell, and nothing is posted. `published`, `changed`,
--- `accounted`, `unwritten`, `cleared` and `services`: see Sync.studioOnly.
+-- `accounted`, `unwritten`, `cleared`, `terrainUnchecked` and `services`: see Sync.studioOnly.
 local function unsaved(_args)
 	Sync.flushNow()
 	local found = Sync.studioOnly(EXPORTED)
@@ -1033,6 +1044,7 @@ local function unsaved(_args)
 		accounted = found.accounted,
 		unwritten = found.unwritten,
 		cleared = found.cleared,
+		terrainUnchecked = found.terrainUnchecked,
 		services = found.services,
 	}
 end

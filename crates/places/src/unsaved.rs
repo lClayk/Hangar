@@ -21,11 +21,23 @@ const PASTE: &str = "insert it into Workspace, then run local r = workspace.Save
                      true) in the command bar to put it back where it was";
 /// What a Terrain cleared of every cell takes to make again.
 const CLEARED: &str = "Its Terrain was cleared, which no file holds: workspace.Terrain:Clear() clears it again.";
+/// Why Terrain went unsaved though agent Luau ran (see `Unsaved::terrain_unchecked`).
+const UNCHECKED: &str = "Its Terrain was not saved: agent Luau ran there, but neither its code nor a module it \
+                         required names Terrain or voxels, and Hangar can't tell a change to Terrain made any other \
+                         way.";
 
 /// Save `unsaved` in `folder`'s `.hangar/unsaved/<time>`. Answers what it saved where, in a
-/// sentence, and how to clear Terrain again when it was cleared; None when there was nothing to
-/// save.
+/// sentence, how to clear Terrain again when it was cleared, and why Terrain went unsaved after
+/// agent Luau; None when there was nothing to say.
 pub fn save(folder: &Path, unsaved: &Unsaved, at: SystemTime) -> Result<Option<String>, String> {
+    let saved = save_files(folder, unsaved, at)?;
+    if !unsaved.terrain_unchecked {
+        return Ok(saved);
+    }
+    Ok(Some(saved.map_or_else(|| UNCHECKED.to_string(), |saved| format!("{saved} {UNCHECKED}"))))
+}
+
+fn save_files(folder: &Path, unsaved: &Unsaved, at: SystemTime) -> Result<Option<String>, String> {
     let models = &unsaved.models;
     if models.is_empty() && unsaved.terrain.is_none() {
         return Ok(unsaved.cleared.then(|| CLEARED.to_string()));
@@ -113,5 +125,8 @@ mod tests {
         // A cleared Terrain has nothing to save, only how to clear it again.
         let cleared = Unsaved { cleared: true, ..Unsaved::default() };
         assert_eq!(save(dir.path(), &cleared, at).unwrap().as_deref(), Some(CLEARED));
+        // Terrain left unsaved after agent Luau that named neither it nor its voxels is said.
+        let unchecked = Unsaved { terrain_unchecked: true, ..Unsaved::default() };
+        assert_eq!(save(dir.path(), &unchecked, at).unwrap().as_deref(), Some(UNCHECKED));
     }
 }
