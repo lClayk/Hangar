@@ -1844,13 +1844,15 @@ local NETWORK_KEYS = {
 	"InboundNetworkLossPercent",
 	"OutboundNetworkLossPercent",
 }
--- Round-trip delay, jitter and loss each way; Roblox caps simulated loss at 0.5 percent.
+-- Round-trip delay, jitter and loss each way; Roblox caps simulated loss at 0.5 percent. off (or
+-- false) simulates nothing, whatever Studio's own settings hold.
 local NETWORK_PROFILES = {
+	off = { 0, 0, 0, 0, 0, 0 },
 	great = { 15, 15, 0, 0, 0, 0 },
 	good = { 50, 50, 10, 10, 0, 0 },
 	poor = { 150, 150, 100, 100, 0.5, 0.5 },
 }
--- What this DataModel had before the first simulate, so off and resetSimulation can put it back:
+-- What this DataModel had before the first simulate, so resetSimulation can put it back:
 -- network settings are Studio's own, saved with its settings, and outlive the playtest otherwise.
 local savedNetwork: { [string]: number }? = nil
 
@@ -1881,8 +1883,8 @@ local function networkState(): { [string]: any }
 end
 
 local function setNetwork(wanted: any)
-	if wanted == "off" then
-		return restoreNetwork()
+	if wanted == false then
+		wanted = "off"
 	end
 	local network = settings():GetService("NetworkSettings") :: any
 	savedNetwork = savedNetwork or networkState()
@@ -1900,15 +1902,28 @@ local function setNetwork(wanted: any)
 			values[key] = if string.find(key, "Loss") then math.min(value, 0.5) else value
 		end
 	else
-		error("network is great, good, poor, off, or an object of NetworkSettings values", 0)
+		error("network is great, good, poor, off (or false), or an object of NetworkSettings values", 0)
 	end
 	for key, value in values do
 		network[key] = value
 	end
 end
 
+-- The simulator's device ids, as Tools.setDevice takes them.
+local function deviceIds(): { string }
+	local ids = {}
+	for _, entry in simulator():GetDeviceListAsync() do
+		local each = if type(entry) == "table" then (entry.DeviceId or entry.Id or entry[1]) else entry
+		table.insert(ids, tostring(each))
+	end
+	return ids
+end
+
+-- Orientations by the words agents use for them.
+local ORIENTATIONS = { landscape = "LandscapeLeft", portrait = "Portrait" }
+
 -- Apply a device: a built-in device id, "off", or {id, orientation, resolution = [w, h],
--- density, scaling} (enum names for orientation and scaling).
+-- density, scaling} (enum names for orientation and scaling). An unknown id's error lists them.
 function Tools.setDevice(device: any)
 	local service = simulator()
 	savedDevice = savedDevice or tostring(service:GetDeviceAsync())
@@ -1921,10 +1936,28 @@ function Tools.setDevice(device: any)
 		error("device is a device id, off, or {id, orientation, resolution, density, scaling}", 0)
 	end
 	if spec.id ~= nil then
-		service:SetDeviceAsync(tostring(spec.id))
+		local id = tostring(spec.id)
+		local ok, problem = pcall(function()
+			service:SetDeviceAsync(id)
+		end)
+		if not ok then
+			local listed, ids = pcall(deviceIds)
+			if listed and not table.find(ids, id) then
+				error(
+					`{id} is not a device id. A listed one with resolution [w, h] makes any size. Device ids: `
+						.. table.concat(ids, ", "),
+					0
+				)
+			end
+			error(problem, 0)
+		end
 	end
 	if spec.orientation ~= nil then
-		service:SetOrientationAsync(decode(spec.orientation, Enum.ScreenOrientation.LandscapeLeft))
+		local orientation = spec.orientation
+		if type(orientation) == "string" then
+			orientation = ORIENTATIONS[string.lower(orientation)] or orientation
+		end
+		service:SetOrientationAsync(decode(orientation, Enum.ScreenOrientation.LandscapeLeft))
 	end
 	if spec.resolution ~= nil then
 		local size = decode(spec.resolution, Vector2.zero)
@@ -1960,12 +1993,7 @@ local function deviceState(list: boolean?): { [string]: any }
 		end
 	end
 	if list then
-		local ids = {}
-		for _, entry in service:GetDeviceListAsync() do
-			local each = if type(entry) == "table" then (entry.DeviceId or entry.Id or entry[1]) else entry
-			table.insert(ids, tostring(each))
-		end
-		state.devices = ids
+		state.devices = deviceIds()
 	end
 	return state
 end

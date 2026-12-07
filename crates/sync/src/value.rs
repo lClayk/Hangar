@@ -52,6 +52,12 @@ pub(crate) fn scriptable(class: &str, property: &str) -> bool {
     descriptor(class, property).is_some_and(|(_, prop)| matches!(prop.scriptability, Scriptability::ReadWrite))
 }
 
+/// Whether scripts can neither read nor set `class.property` (`Workspace.RejectCharacterDeletions`):
+/// place files hold it, but no Studio tool or sync reaches it in an open Studio.
+pub fn unscriptable(class: &str, property: &str) -> bool {
+    descriptor(class, property).is_some_and(|(_, prop)| matches!(prop.scriptability, Scriptability::None))
+}
+
 /// The type of `class.property`, looked up through its superclasses.
 pub(crate) fn property_type(class: &str, property: &str) -> Option<DataType<'static>> {
     descriptor(class, property).map(|(_, prop)| prop.data_type.clone())

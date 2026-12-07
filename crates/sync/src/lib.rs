@@ -53,6 +53,7 @@ pub use import::{ImportRoot, Imported, import};
 pub use journal::{JOURNAL_BYTES, JOURNAL_ENTRIES, journal_holds_deletion, keep_in_journal, stamp};
 pub use project::{PlaceRules, ProjectInfo, is_project_file, project_info};
 pub use snapshot::Dialect;
+pub use value::unscriptable;
 pub use vfs::inside;
 pub use watch::Watcher;
 pub use writeback::{Change, FileAction, FileChange, RefTarget, Skipped, WriteBack};

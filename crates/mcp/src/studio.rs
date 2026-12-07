@@ -18,7 +18,7 @@ use hangar_control::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::session::Session;
+use crate::session::{OUTSIDE, Session};
 use crate::tools::Reply;
 
 /// Lines `script read` shows at most.
@@ -144,8 +144,28 @@ pub fn luau(session: &Session, result: LuauResult) -> Result<String, String> {
     }
     match result.ok {
         true => Ok(out),
-        false => Err(hint(session, out)),
+        false => {
+            out.push_str(&unscriptable(&out));
+            Err(hint(session, out))
+        }
     }
+}
+
+/// What sync does with a property scripts cannot read, for Luau that failed reading one: Roblox
+/// says only "RejectCharacterDeletions is not a valid member of Workspace "Workspace"". Empty
+/// for any other error.
+fn unscriptable(error: &str) -> String {
+    let Some((head, rest)) = error.split_once(" is not a valid member of ") else { return String::new() };
+    let property = head.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or_default();
+    let class = rest.split([' ', '"']).next().unwrap_or_default();
+    if !hangar_sync::unscriptable(class, property) {
+        return String::new();
+    }
+    format!(
+        "\n{class}.{property} is a property scripts can neither read nor set, so no Studio tool or sync reaches it \
+         in an open Studio. Place files hold it: a lane built from the files has the project file's value, and sync \
+         build makes a place with it."
+    )
 }
 
 fn output_lines(out: &mut String, lines: &[OutputLine]) {
@@ -258,6 +278,9 @@ pub struct PlaytestArgs {
     code: Option<String>,
     #[serde(default)]
     client_code: Option<String>,
+    /// Run `code` and `client_code` among the game's scripts, as `run_luau` game does.
+    #[serde(default)]
+    game: bool,
     /// Test args the playtest starts with.
     #[serde(default)]
     args: Option<Value>,
@@ -533,15 +556,14 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
     let over = || call(session, StudioTool::Players, json!({}), LuauContext::Server).is_err_and(|e| ended(&e));
     let mut itself = over();
     let server = args.code.clone().filter(|_| !itself);
-    let server =
-        server.map(|code| session.call(&RunLuau { code, context: LuauContext::Server, player: None, game: false }));
+    let game = args.game;
+    let server = server.map(|code| session.call(&RunLuau { code, context: LuauContext::Server, player: None, game }));
     let mut clients = Vec::new();
     if let Some(code) = args.client_code.as_ref().filter(|_| !itself) {
         let targets: Vec<Option<String>> =
             if names.is_empty() { vec![None] } else { names.iter().cloned().map(Some).collect() };
         for player in targets {
-            let call =
-                RunLuau { code: code.clone(), context: LuauContext::Client, player: player.clone(), game: false };
+            let call = RunLuau { code: code.clone(), context: LuauContext::Client, player: player.clone(), game };
             let who = player.map_or("The client".to_string(), |name| format!("{name}'s client"));
             clients.push((who, session.call(&call)));
         }
@@ -660,8 +682,7 @@ pub fn profile(session: &Session, args: ProfileArgs, mut raw: Value) -> Result<S
                 let _ = write!(out, "\n{:>9} us  {}{at}", f["us"].as_f64().unwrap_or(0.0).round(), text(&f["name"]));
             }
             if let Some(file) = &args.file {
-                let path = hangar_sync::inside(&session.folder(), Path::new(file))
-                    .ok_or("file must be inside your working directory")?;
+                let path = session.file(file).ok_or_else(|| format!("file {OUTSIDE}"))?;
                 std::fs::write(&path, text(&result["raw"]))
                     .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
                 let _ = write!(out, "\nRaw profile: {}", shown(&session.folder(), &path.to_string_lossy()));
@@ -705,11 +726,12 @@ fn microprofiler(session: &Session, args: &ProfileArgs, mut raw: Value) -> Resul
     let mut source = None;
     if let Some(dump) = &args.dump {
         let folder = session.folder();
-        let named = [Some(folder.as_path()), captures.as_deref()].into_iter().flatten();
-        let path = named
-            .filter_map(|base| hangar_sync::inside(base, Path::new(dump)))
+        let saved = captures.as_deref().and_then(|captures| hangar_sync::inside(captures, Path::new(dump)));
+        let path = [session.file(dump), saved]
+            .into_iter()
+            .flatten()
             .find(|path| path.is_file())
-            .ok_or("dump names no file in your working directory or among Hangar's saved captures")?;
+            .ok_or("dump names no file in your working directory, the system's temp folder or Hangar's captures")?;
         let bytes = std::fs::read(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
         if bytes.len() > hangar_control::MAX_MODEL {
             return Err(format!("dump takes files up to {} MB", hangar_control::MAX_MODEL / (1024 * 1024)));
@@ -1337,8 +1359,7 @@ fn change(cwd: &Path, action: InstanceAction, result: &Value) -> String {
 /// The model file an agent names, in its working directory, and whether it is XML (.rbxmx).
 fn model_file(session: &Session, args: &Value) -> Result<(std::path::PathBuf, bool), String> {
     let file = args["file"].as_str().ok_or("Give file, a .rbxm or .rbxmx")?;
-    let path =
-        hangar_sync::inside(&session.folder(), Path::new(file)).ok_or("file must be inside your working directory")?;
+    let path = session.file(file).ok_or_else(|| format!("file {OUTSIDE}"))?;
     match path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase).as_deref() {
         Some("rbxm") => Ok((path, false)),
         Some("rbxmx") => Ok((path, true)),
@@ -2090,5 +2111,12 @@ mod tests {
         assert!(read.ends_with(" 409  line 409\n... 41 more lines; pass from=410 to read on."));
         assert_eq!(numbered("a\nb", Some(2), Some(2)), "   2  b");
         assert_eq!(numbered("a\nb", Some(5), None), "(The script has 2 lines.)");
+    }
+
+    #[test]
+    fn reading_a_property_scripts_cannot_read_says_what_sync_does_with_it() {
+        let error = "Hangar:1: RejectCharacterDeletions is not a valid member of Workspace \"Workspace\"";
+        assert!(unscriptable(error).starts_with("\nWorkspace.RejectCharacterDeletions is a property scripts can"));
+        assert_eq!(unscriptable("Gravity2 is not a valid member of Workspace \"Workspace\""), "", "a typo");
     }
 }
