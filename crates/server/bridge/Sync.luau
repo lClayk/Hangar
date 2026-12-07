@@ -113,8 +113,8 @@ type Opened = {
 	unwritten: { [string]: { [string]: Unwritten } }?,
 }
 -- Why an edit two-way sync did not write is in the close record (see Opened): Hangar refused it,
--- two-way sync was off so it was never sent (see keepUnsent, and sendUnsent once it is on), or
--- Hangar did not answer the batch it went in, so it may or may not be in the files.
+-- two-way sync was off so it was never sent (see keepQueued, and sendUnsent once it is on), or
+-- Hangar did not answer the batch it went in or one before it, so it may or may not be in the files.
 export type Why = "refused" | "unsent" | "unanswered"
 -- An edit in the close record: how closing names it (see described), and why it is there.
 export type Unwritten = { what: string, why: Why }
@@ -575,7 +575,8 @@ local sending = false
 local writtenMeanwhile: { [string]: { [string]: boolean } } = {}
 -- When the batch waiting to go saw its first edit, and its last.
 local firstEdit, lastEdit = 0, 0
--- How many edits this Studio made: closing's change stamp (see Sync.edits).
+-- How many edits this Studio made: closing's change stamp (see Sync.edits). Moved where an edit
+-- is seen (mark, markKey, moved, a new instance), never by batching or sending it again.
 local edits = 0
 local historyConnections: { RBXScriptConnection } = {}
 -- Why this Studio's map can no longer be trusted, for the bridge's next poll (Sync.takeRematch).
@@ -599,7 +600,6 @@ local function settle()
 end
 
 local function schedule()
-	edits += 1
 	lastEdit = os.clock()
 	if not scheduled then
 		scheduled = true
@@ -618,6 +618,7 @@ local function mark(instance: Instance, what: "name" | "source" | "service")
 		dirty[instance] = entry
 	end
 	(entry :: any)[what] = true
+	edits += 1
 	schedule()
 end
 
@@ -637,6 +638,7 @@ local function markKey(instance: Instance, set: "props" | "refs", key: string)
 		entry.refs = keys
 	end
 	dirty[instance] = entry
+	edits += 1
 	schedule()
 end
 
@@ -785,15 +787,20 @@ local function moved(instance: Instance)
 		return
 	end
 	relocated[instance] = true
+	edits += 1
 	schedule()
 end
 
 local watchOne: (instance: Instance) -> ()
 
--- A child appeared under a watched instance whose children the files own. With two-way sync off it
--- is left alone: closing saves what is new (see Sync.studioOnly).
+-- A child appeared under a watched instance whose children the files own: an edit either way. With
+-- two-way sync off it is left alone: closing saves what is new (see Sync.studioOnly).
 local function childAdded(child: Instance)
-	if applying > 0 or not watching or not send or idOf[child] or connections[child] or not child.Archivable then
+	if applying > 0 or not watching or idOf[child] or connections[child] or not child.Archivable then
+		return
+	end
+	edits += 1
+	if not send then
 		return
 	end
 	added[child] = true
@@ -875,6 +882,9 @@ watchOne = function(instance: Instance)
 				local parent = descendant.Parent
 				if parent and connections[parent] and not isOwned(parent) then
 					childAdded(descendant)
+				elseif applying == 0 and descendant.Archivable and not idOf[descendant] then
+					-- Studio-only anywhere else, which closing saves too (see Sync.studioOnly).
+					edits += 1
 				end
 			end)
 		)
@@ -1439,36 +1449,40 @@ local function noteWrites(reply: any, changes: { any }, sent: { [number]: Sent }
 	end
 end
 
--- Two-way sync is off (Sync.watch without a sender): what changed of synced instances is noted in
--- the close record as not written, never sent, so closing never loses it. New instances need no
--- note: closing saves what is neither synced nor in the place it opened (see Sync.studioOnly).
-local function keepUnsent()
+-- What changed of synced instances and waits to be sent is noted in the close record as not
+-- written, for `why`, and leaves the queue, so closing never loses it: "unsent" with two-way sync
+-- off (Sync.watch without a sender), "unanswered" when a batch before it went unanswered and
+-- rematch is about to drop the queue. New instances need no note: closing saves what is neither
+-- synced nor in the place it opened (see Sync.studioOnly).
+local function keepQueued(why: Why)
 	for instance, what in dirty do
 		if what.name then
-			keepUnwritten(instance, { Name = true }, "name", "unsent")
+			keepUnwritten(instance, { Name = true }, "name", why)
 		end
 		if what.source then
-			keepUnwritten(instance, { Source = true }, "source", "unsent")
+			keepUnwritten(instance, { Source = true }, "source", why)
 		end
-		keepUnwritten(instance, what.props or {}, "properties", "unsent")
-		keepUnwritten(instance, what.refs or {}, "refs", "unsent")
+		keepUnwritten(instance, what.props or {}, "properties", why)
+		keepUnwritten(instance, what.refs or {}, "refs", why)
 	end
 	for instance in relocated do
 		if instance.Parent ~= parentAt[instance] then
-			keepUnwritten(instance, { Parent = true }, if instance.Parent then "moved" else "removed", "unsent")
+			keepUnwritten(instance, { Parent = true }, if instance.Parent then "moved" else "removed", why)
 		end
 	end
 	dirty, relocated, added, refused = {}, {}, {}, {}
 end
 
--- Two-way sync is on (again): what keepUnsent noted while it was off goes to Hangar as if just
+-- Two-way sync is on (again): what keepQueued noted while it was off goes to Hangar as if just
 -- made, and stays in the record, as not answered yet, until Hangar answers for it (see noteWrites).
 -- Nothing to do in a lane that never had two-way sync off, so it costs nothing on every poll.
+-- Sending them again is no new edit, so the stamp stays (see Sync.edits).
 local function sendUnsent()
 	local unwritten = if opened then opened.unwritten else nil
 	if applying > 0 or not watching then
 		return
 	end
+	local stamp = edits
 	for id, kinds in unwritten or {} do
 		local instance = ids[id]
 		if not instance then
@@ -1490,6 +1504,7 @@ local function sendUnsent()
 			end
 		end
 	end
+	edits = stamp
 end
 
 -- Whether a synced instance moved into a new one not sent yet: it moves once that has an id.
@@ -1519,7 +1534,7 @@ local function waiting(): boolean
 end
 
 -- Send what changed since the last batch, unless one is on its way: then this goes after it. With
--- two-way sync off, only note it (see keepUnsent). Answers false when Hangar did not answer the
+-- two-way sync off, only note it (see keepQueued). Answers false when Hangar did not answer the
 -- batch it sent (this Studio then matches again).
 flush = function(): boolean
 	scheduled = false
@@ -1527,7 +1542,7 @@ flush = function(): boolean
 	if not watching or sending then
 		return true
 	elseif not sender then
-		keepUnsent()
+		keepQueued("unsent")
 		return true
 	end
 	local changes = {}
@@ -1666,6 +1681,9 @@ flush = function(): boolean
 			table.insert(all, index)
 		end
 		noteWrites({ unwritten = all }, changes, sent, "unanswered")
+		-- Edits made while it waited, and those held for its ids, never went: noted the same way
+		-- before rematch drops the queue.
+		keepQueued("unanswered")
 		rematch("Hangar did not answer this Studio's last edits")
 		return false
 	end
@@ -1709,7 +1727,7 @@ end
 
 -- Watch this Studio's edits. With `sender`, which posts them to Hangar and answers its reply (or
 -- nil), they go back to Hangar (two-way sync). Without, two-way sync is off: they are only noted
--- as not written (see keepUnsent), in a Studio that opened Hangar's build (see opened), so closing
+-- as not written (see keepQueued), in a Studio that opened Hangar's build (see opened), so closing
 -- never loses them; in any other Studio nothing is watched.
 function Sync.watch(sender: ((changes: { any }) -> any?)?)
 	if not sender and not (opened and opened.unwritten) then
@@ -2820,8 +2838,9 @@ function Sync.edited(step: string?)
 	end
 end
 
--- How many edits this Studio made so far: each one two-way sync noted and each undo step but
--- Hangar's own (see Sync.edited). Closing reads it with its capture of what lives only here and
+-- How many edits this Studio made so far: each edit two-way sync noted, two-way sync on or off,
+-- each new instance in a watched service, and each undo step but Hangar's own (see Sync.edited).
+-- Batching, sending and matching again move it no more. Closing reads it with its capture of what lives only here and
 -- asks again before Studio ends, so an edit made in between is not lost (see `unsaved` in
 -- HangarBridge.luau).
 function Sync.edits(): number
@@ -2866,7 +2885,8 @@ export type ServiceEdit = { service: string, property: string?, attribute: strin
 -- there: its id, its edits by key, and the instance as this Studio has it now. `parent`: its
 -- parent's id, nil where that is not synced; `removed`: it is out of the place. `source` and
 -- `hashes`: its Source's sourceHash, and the hash of each property it reads and of its attributes
--- and tags ("@"), as a hydrate hashes them (see hashesOf); only for the first MAX_HASHED.
+-- and tags ("@"), as a hydrate hashes them (see hashesOf); only for the first MAX_HASHED. The
+-- rest are `unhashed`, and Hangar asks for them in pages (see Sync.unwrittenStates).
 export type UnwrittenOf = {
 	id: string,
 	edits: { [string]: Unwritten },
@@ -2875,9 +2895,9 @@ export type UnwrittenOf = {
 	removed: boolean,
 	source: number?,
 	hashes: { [string]: number }?,
+	unhashed: boolean?,
 }
--- Most instances closing hashes (see UnwrittenOf). Hangar cannot check the edits of the rest, so
--- they stay unwritten.
+-- Most instances one reply hashes (see UnwrittenOf), so it stays small and quick.
 local MAX_HASHED = 500
 
 local function unwrittenOf(id: string, edits: { [string]: Unwritten }, hashed: boolean): UnwrittenOf
@@ -2901,7 +2921,28 @@ local function unwrittenOf(id: string, edits: { [string]: Unwritten }, hashed: b
 		if instance:IsA("LuaSourceContainer") then
 			found.source = sourceHash((instance :: any).Source)
 		end
+	else
+		found.unhashed = true
 	end
+	return found
+end
+
+-- The synced instances `list` names (untrusted: ids, at most MAX_HASHED), each as this Studio has
+-- it now, hashed, with no edits: for an `unsaved` reply's entries past the first MAX_HASHED, which
+-- Hangar asks for in pages as the lane closes (see `unwritten_edit` in engine.rs).
+function Sync.unwrittenStates(list: any): { UnwrittenOf }
+	if type(list) ~= "table" then
+		error("unwrittenOf needs ids", 0)
+	end
+	local found: { UnwrittenOf } = {}
+	for _, id in list do
+		if #found >= MAX_HASHED then
+			break
+		elseif type(id) == "string" then
+			table.insert(found, unwrittenOf(id, {}, true))
+		end
+	end
+	table.clear(hashedTexts)
 	return found
 end
 

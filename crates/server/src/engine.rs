@@ -390,7 +390,8 @@ pub enum NotWritten {
     Refused,
     /// Two-way sync was off when Studio made it, so it was never sent. Turning it on sends it.
     Unsent,
-    /// Hangar never answered the batch it went in, so it may not have been written.
+    /// Hangar never answered the batch it went in, or one before it that it waited behind, so it
+    /// may not have been written.
     Unanswered,
 }
 
@@ -501,6 +502,15 @@ struct HangarSync {
 impl HangarSync {
     fn tree(&self) -> MutexGuard<'_, Tree> {
         self.tree.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Let a file written right before now reach the tree: the OS reports it within SETTLE, and
+    /// the watcher's flush returns once the tree took what it held. Never with the server's lock.
+    fn settle(&self) {
+        std::thread::sleep(SETTLE);
+        if let Some(watcher) = self.watcher.get() {
+            watcher.flush();
+        }
     }
 
     /// Write the sourcemap when it changed. Its own write never reaches the tree.
@@ -1978,10 +1988,7 @@ impl Server {
         let Some(sync) = self.lock().targets.get(id).and_then(|t| t.hangar.clone()) else {
             return self.lock().targets.get(id).map(|t| t.revision).ok_or_else(|| missing(id));
         };
-        std::thread::sleep(SETTLE);
-        if let Some(watcher) = sync.watcher.get() {
-            watcher.flush();
-        }
+        sync.settle();
         drop(sync);
         self.wait_until(timeout, || !matches!(self.synced(id), Ok(false)));
         match self.synced(id)? {
@@ -2527,30 +2534,55 @@ impl Server {
     /// The first edit a bridge's `unsaved` reply lists as unwritten (`unwrittenEdits`, see
     /// UnwrittenOf in Sync.luau) that the files of its target do not hold now (see `Tree::holds`),
     /// with why two-way sync did not write it. Every one counts where the target does not sync with
-    /// Hangar now. Checked once, as the lane closes. Untrusted: an entry with no id is skipped.
+    /// Hangar now. Checked once, as the lane closes, after a file written just before reached the
+    /// tree. Instances the reply left unhashed (`unhashed`) are asked for in pages of `unwrittenOf`;
+    /// one Studio does not answer for stays unchecked, so unwritten. Untrusted: an entry with no id
+    /// is skipped.
     fn unwritten_edit(&self, bridge: u64, reply: &Value) -> Option<(String, NotWritten)> {
         const MAX_INSTANCES: usize = 100_000;
+        // As many as one `unwrittenOf` answers (MAX_HASHED in Sync.luau).
+        const PAGE: usize = 500;
         let listed = reply.get("unwrittenEdits")?.as_array()?;
         let sync = {
             let state = self.lock();
             let target = state.bridges.get(&bridge).and_then(|b| b.target.clone());
             target.and_then(|id| state.targets.get(&id)?.hangar.clone())
         };
-        // Taken once the server's lock is let go (see HangarSync).
-        let tree = sync.as_ref().map(|sync| sync.tree());
-        listed.iter().take(MAX_INSTANCES).find_map(|entry| {
-            let id = entry.get("id")?.as_str()?;
-            let studio = studio_state(entry);
-            entry.get("edits")?.as_object()?.iter().find_map(|(key, edit)| {
-                let held = tree.as_ref().is_some_and(|tree| tree.holds(id, key, &studio));
-                let why = match edit.get("why").and_then(Value::as_str) {
-                    Some("unsent") => NotWritten::Unsent,
-                    Some("unanswered") => NotWritten::Unanswered,
-                    _ => NotWritten::Refused,
-                };
-                let what = edit.get("what").and_then(Value::as_str).unwrap_or(key.as_str());
-                (!held).then(|| (what.to_string(), why))
+        if let Some(sync) = sync.as_ref().filter(|_| !listed.is_empty()) {
+            sync.settle();
+        }
+        // The first edit of `entries`, each with its instance as Studio has it, the files do not hold.
+        let unheld = |entries: Vec<(&Value, StudioState)>| {
+            // Taken once the server's lock is let go (see HangarSync), and never across a command.
+            let tree = sync.as_ref().map(|sync| sync.tree());
+            entries.into_iter().find_map(|(entry, studio)| {
+                let id = entry.get("id")?.as_str()?;
+                entry.get("edits")?.as_object()?.iter().find_map(|(key, edit)| {
+                    let held = tree.as_ref().is_some_and(|tree| tree.holds(id, key, &studio));
+                    let why = match edit.get("why").and_then(Value::as_str) {
+                        Some("unsent") => NotWritten::Unsent,
+                        Some("unanswered") => NotWritten::Unanswered,
+                        _ => NotWritten::Refused,
+                    };
+                    let what = edit.get("what").and_then(Value::as_str).unwrap_or(key.as_str());
+                    (!held).then(|| (what.to_string(), why))
+                })
             })
+        };
+        let unhashed = |entry: &&Value| entry.get("unhashed") == Some(&Value::Bool(true));
+        let (rest, hashed): (Vec<&Value>, Vec<&Value>) = listed.iter().take(MAX_INSTANCES).partition(unhashed);
+        if let Some(found) = unheld(hashed.into_iter().map(|entry| (entry, studio_state(entry))).collect()) {
+            return Some(found);
+        }
+        rest.chunks(PAGE).find_map(|page| {
+            let ids: Vec<&str> = page.iter().filter_map(|entry| entry.get("id")?.as_str()).collect();
+            let answer = self.link.run(bridge, "unwrittenOf", json!({ "ids": ids }), UNSAVED_TIMEOUT);
+            let answer = answer.unwrap_or_default();
+            let entries = answer.get("entries").and_then(Value::as_array).into_iter().flatten();
+            let mut states: HashMap<&str, StudioState> =
+                entries.filter_map(|state| Some((state.get("id")?.as_str()?, studio_state(state)))).collect();
+            let mut state = |entry: &Value| entry.get("id").and_then(Value::as_str).and_then(|id| states.remove(id));
+            unheld(page.iter().map(|&entry| (entry, state(entry).unwrap_or_else(|| studio_state(entry)))).collect())
         })
     }
 
