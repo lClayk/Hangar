@@ -3,6 +3,8 @@
 //! allowances and Studio's Output; and the read-only diff sheet its changed files open.
 
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -298,74 +300,135 @@ impl Hangar {
 /// adds.
 pub const TIMELINE_PAGE: usize = 200;
 
-/// The agent's timeline: each entry on one rail, cards indented to the text, runs of repetitive
-/// events folded until clicked open. Only the newest `timeline_shown` entries are laid out.
-fn timeline(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>) -> Div {
-    let agent = &view.workspace().agents[index];
-    let top = view.top_approval();
-    let mut rows = div()
-        .relative()
-        .flex()
-        .flex_col()
-        .child(div().absolute().left(px(6.5)).top(px(15.)).bottom(px(15.)).w(px(1.)).bg(rgb(c().border_2)));
-    let all = entries(&agent.events);
-    let earlier = all.len().saturating_sub(view.timeline_shown);
-    if earlier > 0 {
-        let more = div()
-            .id("timeline-earlier")
-            .cursor_pointer()
-            .hover(|s| s.text_color(rgb(c().text)))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.timeline_shown += TIMELINE_PAGE;
-                cx.notify();
-            }))
-            .child(format!("Show {} earlier of {earlier}", earlier.min(TIMELINE_PAGE)));
-        rows = rows.child(event_row("chevron-up", c().faint, more, None));
-    }
-    for range in all.into_iter().skip(earlier) {
-        let first = range.start;
-        if range.len() > 1 {
-            let open = view.unfolded.contains(&(agent.id, first));
-            let last = &agent.events[range.end - 1];
-            let line = line_of(agent, &agent.events[first]);
-            let what = match &agent.events[first].kind {
-                EventKind::StudioTool { .. } => "Used Studio tools",
-                _ => "Ran Luau in Studio",
-            };
-            let mut tools: Vec<&str> = Vec::new();
-            for event in &agent.events[range.clone()] {
-                if let EventKind::StudioTool { tool, .. } = &event.kind
-                    && !tools.contains(&tool.as_str())
-                {
-                    tools.push(tool);
-                }
-            }
-            let (id, count) = (agent.id, range.len());
-            let head = div()
-                .id(eid("run", first))
-                .flex()
-                .gap(px(8.))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.unfolded.remove(&(id, first)) {
-                        this.unfolded.insert((id, first));
-                    }
-                    cx.notify();
-                }))
-                .child(rich(&[(what.to_string(), true), (format!(" {count} times"), false)]))
-                .when(!tools.is_empty(), |d| d.child(meta(tools.join(", ")).text_color(rgb(c().faint)).truncate()))
-                .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint).mt(px(3.)));
-            rows = rows.child(event_row(line.icon, line.color, head, Some(ago(last.at, now))));
-            if open {
-                for event in range {
-                    rows = rows.child(entry(view, index, event, top, now, cx));
-                }
-            }
+/// The agent page's timeline as its list draws it: `prepare_timeline` once per frame. The list's
+/// first item is the page's head (title, goal, summary, Studio changes), then "Show earlier" while
+/// entries are left out, then the entries.
+#[derive(Default)]
+pub struct TimelineRows {
+    agent: Option<AgentId>,
+    /// Entries left out before the first shown.
+    earlier: usize,
+    /// The entries shown, newest last, each a range of the agent's events (see `entries`).
+    entries: Vec<Range<usize>>,
+    /// The approval Ctrl+Shift+A and D answer (`Hangar::top_approval`).
+    top: Option<(usize, usize, usize)>,
+}
+
+impl Hangar {
+    /// Brings the open agent's timeline list up to date. Another agent starts at the top; for the
+    /// same one, the entries in view stay put as new ones come and old ones leave the page.
+    pub fn prepare_timeline(&mut self) {
+        let Page::Agent(id) = self.page else { return };
+        let Some(agent) = self.workspace().agents.iter().find(|a| a.id == id) else { return };
+        let all = entries(&agent.events);
+        let earlier = all.len().saturating_sub(self.timeline_shown);
+        let shown: Vec<Range<usize>> = all.into_iter().skip(earlier).collect();
+        let (list, old) = (&self.timeline_list, &self.timeline_rows);
+        let (had, has) = (usize::from(old.earlier > 0), usize::from(earlier > 0));
+        if old.agent != Some(id) {
+            list.reset(1 + has + shown.len());
         } else {
-            rows = rows.child(entry(view, index, first, top, now, cx));
+            list.splice(1..1 + had, has);
+            sync_list(list, 1 + has, &old.entries, &shown);
+        }
+        self.timeline_rows = TimelineRows { agent: Some(id), earlier, entries: shown, top: self.top_approval() };
+    }
+
+    /// Forgets the timeline list, so the agent page opens at the top next time.
+    pub fn forget_timeline(&mut self) {
+        self.timeline_rows = TimelineRows::default();
+    }
+
+    /// Item `item` of the timeline list of agent `index`: the head, "Show earlier", or an entry on
+    /// the rail, a run of repetitive events folded until clicked open.
+    fn timeline_item(&mut self, index: usize, item: usize, cx: &mut Context<Hangar>) -> AnyElement {
+        let now = SystemTime::now();
+        let Some(row) = item.checked_sub(1) else {
+            return div().flex().flex_col().max_w(px(620.)).child(doc_head(self, index, now, cx)).into_any_element();
+        };
+        // The rows on the rail: "Show earlier" while entries are left out, then the entries.
+        let rows = &self.timeline_rows;
+        let (earlier, link) = (rows.earlier, usize::from(rows.earlier > 0));
+        let content = match row.checked_sub(link) {
+            Some(at) => match rows.entries.get(at) {
+                Some(range) => timeline_entry(self, index, range.clone(), rows.top, now, cx),
+                None => return div().into_any_element(),
+            },
+            None => {
+                let more = div()
+                    .id("timeline-earlier")
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(c().text)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.timeline_shown += TIMELINE_PAGE;
+                        cx.notify();
+                    }))
+                    .child(format!("Show {} earlier of {earlier}", earlier.min(TIMELINE_PAGE)));
+                event_row("chevron-up", c().faint, more, None).into_any_element()
+            }
+        };
+        // The rail runs behind the rows, from the first row's icon to the last's.
+        let last = (link + rows.entries.len()).saturating_sub(1);
+        let rail = div()
+            .absolute()
+            .left(px(6.5))
+            .top(px(if row == 0 { 15. } else { 0. }))
+            .bottom(px(if row == last { 15. } else { 0. }))
+            .w(px(1.))
+            .bg(rgb(c().border_2));
+        div().relative().max_w(px(620.)).child(rail).child(content).into_any_element()
+    }
+}
+
+/// One timeline entry of agent `index`: an event, or a folded run of them.
+fn timeline_entry(
+    view: &Hangar,
+    index: usize,
+    range: Range<usize>,
+    top: Option<(usize, usize, usize)>,
+    now: SystemTime,
+    cx: &mut Context<Hangar>,
+) -> AnyElement {
+    let agent = &view.workspace().agents[index];
+    let first = range.start;
+    if range.len() == 1 {
+        return entry(view, index, first, top, now, cx);
+    }
+    let open = view.unfolded.contains(&(agent.id, first));
+    let last = &agent.events[range.end - 1];
+    let line = line_of(agent, &agent.events[first]);
+    let what = match &agent.events[first].kind {
+        EventKind::StudioTool { .. } => "Used Studio tools",
+        _ => "Ran Luau in Studio",
+    };
+    let mut tools: Vec<&str> = Vec::new();
+    for event in &agent.events[range.clone()] {
+        if let EventKind::StudioTool { tool, .. } = &event.kind
+            && !tools.contains(&tool.as_str())
+        {
+            tools.push(tool);
         }
     }
-    rows
+    let (id, count) = (agent.id, range.len());
+    let head = div()
+        .id(eid("run", first))
+        .flex()
+        .gap(px(8.))
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if !this.unfolded.remove(&(id, first)) {
+                this.unfolded.insert((id, first));
+            }
+            cx.notify();
+        }))
+        .child(rich(&[(what.to_string(), true), (format!(" {count} times"), false)]))
+        .when(!tools.is_empty(), |d| d.child(meta(tools.join(", ")).text_color(rgb(c().faint)).truncate()))
+        .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint).mt(px(3.)));
+    let run = div().flex().flex_col().child(event_row(line.icon, line.color, head, Some(ago(last.at, now))));
+    match open {
+        true => run.children(range.map(|event| entry(view, index, event, top, now, cx))).into_any_element(),
+        false => run.into_any_element(),
+    }
 }
 
 /// One event in the timeline, settling in when it just arrived.
@@ -823,7 +886,7 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         .on_click(cx.listener(|this, _, _, cx| {
             this.output_open = !this.output_open;
             if this.output_open {
-                this.output_scroll.scroll_to_bottom();
+                this.forget_output();
             }
             cx.notify();
         }))
@@ -854,7 +917,6 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                 move |this, _, _, cx| {
                     this.slide_from("output-filter", on);
                     this.output_filter = level;
-                    this.output_scroll.scroll_to_bottom();
                     cx.notify();
                 },
             ))
@@ -862,16 +924,14 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         on,
         view.slid("output-filter"),
     );
-    let now = SystemTime::now();
-    let mut log = div()
-        .id("output-log")
+    // Only the lines in view are laid out (see `Hangar::prepare_output`). The list's own text
+    // style does not reach its rows, so the box around it sets theirs.
+    let log = div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .mt(px(8.))
-        .overflow_y_scroll()
-        .track_scroll(&view.output_scroll)
         .font_family(MONO)
         .text_size(TEXT_SM)
         .line_height(px(19.))
@@ -882,71 +942,159 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                 this.output_selection.clear();
                 cx.notify();
             }),
+        )
+        .child(
+            list(view.output_list.clone(), cx.processor(move |this, row, _, cx| this.output_item(index, row, cx)))
+                .flex_1(),
         );
-    for (i, line) in agent.output.iter().enumerate() {
-        if view.output_filter.is_some_and(|level| line.level != level) {
-            continue;
-        }
-        let color = match line.level {
-            Level::Output | Level::Info => c().text,
-            Level::Warning => c().yellow,
-            Level::Error => c().red,
-        };
-        let unfolded = view.output_lines.contains(&i);
-        let selected = view.output_selection.contains(i);
-        log = log.child(
-            div()
-                .id(eid("output-line", i))
-                .flex()
-                .gap(px(8.))
-                .py(px(1.))
-                .px(px(4.))
-                .mx(px(-4.))
-                .cursor_pointer()
-                .rounded(px(4.))
-                .when(selected, |d| d.bg(rgba(c().selection)))
-                .when(!selected, |d| d.hover(|s| s.bg(rgba(c().lift))))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        let sel = &mut this.output_selection;
-                        match e.modifiers.control || e.modifiers.platform {
-                            true => sel.toggle(i),
-                            false => sel.press(i, e.modifiers.shift),
-                        }
-                        cx.notify();
-                    }),
-                )
-                .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
-                    if this.output_selection.hover(i, e.pressed_button == Some(MouseButton::Left)) {
-                        cx.notify();
-                    }
-                }))
-                // A plain click, not the end of a drag, unfolds the line.
-                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                    let m = e.modifiers();
-                    if m.control || m.platform || m.shift || this.output_selection.dragged() {
-                        return;
-                    }
-                    if !this.output_lines.remove(&i) {
-                        this.output_lines.insert(i);
-                    }
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(rgb(c().faint))
-                        .child(ago(line.at, now).trim_end_matches(" ago").to_string()),
-                )
-                .child(crate::places::output_text(view, agent, i, unfolded, color, cx)),
-        );
-    }
     drawer.flex_1().min_h_0().child(div().flex().child(filter)).child(log)
 }
 
-pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+/// Output line `i` of agent `index` of the current game, to select or unfold.
+fn output_line(view: &Hangar, index: usize, i: usize, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+    let agent = &view.workspace().agents[index];
+    let Some(line) = agent.output.get(i) else { return div().into_any_element() };
+    let color = match line.level {
+        Level::Output | Level::Info => c().text,
+        Level::Warning => c().yellow,
+        Level::Error => c().red,
+    };
+    let unfolded = view.output_lines.contains(&i);
+    let selected = view.output_selection.contains(i);
+    div()
+        .id(eid("output-line", i))
+        .flex()
+        .gap(px(8.))
+        .py(px(1.))
+        .px(px(4.))
+        .mx(px(-4.))
+        .cursor_pointer()
+        .rounded(px(4.))
+        .when(selected, |d| d.bg(rgba(c().selection)))
+        .when(!selected, |d| d.hover(|s| s.bg(rgba(c().lift))))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                let sel = &mut this.output_selection;
+                match e.modifiers.control || e.modifiers.platform {
+                    true => sel.toggle(i),
+                    false => sel.press(i, e.modifiers.shift),
+                }
+                cx.notify();
+            }),
+        )
+        .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+            if this.output_selection.hover(i, e.pressed_button == Some(MouseButton::Left)) {
+                cx.notify();
+            }
+        }))
+        // A plain click, not the end of a drag, unfolds the line.
+        .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+            let m = e.modifiers();
+            if m.control || m.platform || m.shift || this.output_selection.dragged() {
+                return;
+            }
+            if !this.output_lines.remove(&i) {
+                this.output_lines.insert(i);
+            }
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(rgb(c().faint))
+                .child(ago(line.at, now).trim_end_matches(" ago").to_string()),
+        )
+        .child(crate::places::output_text(view, agent, i, unfolded, color, cx))
+        .into_any_element()
+}
+
+/// The Output drawer's lines as its list draws them: `prepare_output` once per frame.
+#[derive(Default)]
+pub struct OutputRows {
+    /// Whose Output, at which level: another agent or filter starts over at the newest line.
+    of: Option<(AgentId, Option<Level>)>,
+    /// The lines shown, by index into the agent's Output.
+    lines: Vec<usize>,
+    /// Each one's time and a hash of its text, which outlast its index as old lines drop.
+    keys: Vec<(SystemTime, u64)>,
+}
+
+impl Hangar {
+    /// Brings the open agent's Output list up to date while its drawer shows. It keeps to the
+    /// newest line while scrolled to the bottom; scrolled up, the lines in view stay put as new
+    /// ones come and old ones drop.
+    pub fn prepare_output(&mut self) {
+        let Page::Agent(id) = self.page else { return };
+        let Some(agent) = self.workspace().agents.iter().find(|a| a.id == id) else { return };
+        if !self.output_open {
+            return;
+        }
+        let filter = self.output_filter;
+        let lines: Vec<usize> =
+            (0..agent.output.len()).filter(|&i| filter.is_none_or(|level| agent.output[i].level == level)).collect();
+        let key = |&i: &usize| {
+            let mut text = DefaultHasher::new();
+            agent.output[i].text.hash(&mut text);
+            (agent.output[i].at, text.finish())
+        };
+        let keys: Vec<(SystemTime, u64)> = lines.iter().map(key).collect();
+        let of = Some((id, filter));
+        if self.output_rows.of != of {
+            self.output_list.reset(lines.len());
+            self.output_list.set_follow_mode(FollowMode::Tail);
+        } else {
+            sync_list(&self.output_list, 0, &self.output_rows.keys, &keys);
+        }
+        self.output_rows = OutputRows { of, lines, keys };
+    }
+
+    /// Forgets the Output list, so it opens at the newest line next time.
+    pub fn forget_output(&mut self) {
+        self.output_rows = OutputRows::default();
+    }
+
+    /// Row `row` of the Output list of agent `index`.
+    fn output_item(&mut self, index: usize, row: usize, cx: &mut Context<Hangar>) -> AnyElement {
+        match self.output_rows.lines.get(row) {
+            Some(&i) => output_line(self, index, i, SystemTime::now(), cx),
+            None => div().into_any_element(),
+        }
+    }
+}
+
+/// The agent page's head: its title, goal, summary and Studio changes, then the timeline's heading.
+fn doc_head(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>) -> Div {
+    let agent = &view.workspace().agents[index];
+    div()
+        .flex()
+        .flex_col()
+        // Agents name their tasks, so a long title wraps under its orb's line.
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(12.))
+                .child(view.glyph(index, agent.status(), 32.))
+                .child(div().flex_1().min_w_0().child(h1(agent.title.clone()))),
+        )
+        .when(!agent.goal.is_empty(), |d| {
+            d.child(
+                div()
+                    .mt(px(8.))
+                    .text_size(px(14.))
+                    .line_height(px(22.))
+                    .text_color(rgb(c().text))
+                    .child(agent.goal.clone()),
+            )
+        })
+        .children(summary(agent, now))
+        .children(studio_changes(view, index, now, cx))
+        .child(h2("Activity"))
+}
+
+pub fn agent(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
     let agent = &view.workspace().agents[index];
     let status = agent.status();
     let order = view.visible_agents();
@@ -982,44 +1130,10 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
         .child(nav("prev-agent", "arrow-up", view.agent_after(-1).unwrap_or(here), "Previous agent", "["))
         .child(nav("next-agent", "arrow-down", view.agent_after(1).unwrap_or(here), "Next agent", "]"));
 
-    let doc = div()
-        .id("agent-doc")
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .overflow_y_scroll()
-        .pr(px(48.))
-        .pt(px(32.))
-        .pb(px(64.))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .max_w(px(620.))
-                // Agents name their tasks, so a long title wraps under its orb's line.
-                .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(12.))
-                        .child(view.glyph(index, status, 32.))
-                        .child(div().flex_1().min_w_0().child(h1(agent.title.clone()))),
-                )
-                .when(!agent.goal.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .mt(px(8.))
-                            .text_size(px(14.))
-                            .line_height(px(22.))
-                            .text_color(rgb(c().text))
-                            .child(agent.goal.clone()),
-                    )
-                })
-                .children(summary(agent, now))
-                .children(studio_changes(view, index, now, cx))
-                .child(h2("Activity"))
-                .child(timeline(view, index, now, cx)),
-        );
+    // The page's document: its head, then the timeline, of which only the entries in view are
+    // laid out (see `Hangar::prepare_timeline`).
+    let item = cx.processor(move |this, item, _, cx| this.timeline_item(index, item, cx));
+    let doc = list(view.timeline_list.clone(), item).flex_1().min_w_0().h_full().pr(px(48.)).pt(px(32.)).pb(px(64.));
     div()
         .flex()
         .flex_col()

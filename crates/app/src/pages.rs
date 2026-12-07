@@ -38,7 +38,7 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
     }
     match view.page {
         Page::Agent(id) => match view.agent_index(id) {
-            Some(index) => agent::agent(view, index, now, cx),
+            Some(index) => agent::agent(view, index, cx),
             None => overview::overview(view, now, cx),
         },
         Page::Overview => overview::overview(view, now, cx),

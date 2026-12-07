@@ -1147,18 +1147,11 @@ impl Hangar {
         // The rows, then "Show older" while some are left out.
         let items = rows.len() + usize::from(count > rows.len());
         let list = &self.activity_list;
-        let old = &self.activity_rows.keys;
-        if keys != *old {
-            let added = old.first().and_then(|first| keys.iter().position(|key| key == first));
-            match added.filter(|&added| keys[added..].iter().zip(old).all(|(new, old)| new == old)) {
-                Some(added) => {
-                    let top = list.logical_scroll_top() == ListOffset::default();
-                    list.splice(0..0, added);
-                    if top {
-                        list.scroll_to(ListOffset::default());
-                    }
-                }
-                None => list.reset(items),
+        if keys != self.activity_rows.keys {
+            let top = list.logical_scroll_top() == ListOffset::default();
+            sync_list(list, 0, &self.activity_rows.keys, &keys);
+            if top {
+                list.scroll_to(ListOffset::default());
             }
         }
         let had = list.item_count();
