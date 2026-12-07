@@ -1477,8 +1477,8 @@ impl Hangar {
         // Settled agents wait folded at the end, a click away.
         let settled = self.settled_agents();
         if !settled.is_empty() {
-            // It unfolds while one of its agents is open, so that one keeps its place.
-            let open = self.settled_open || settled.iter().any(|&(w, i)| self.is_open(w, self.agent_page(w, i)));
+            // Folded, it still lists the agent of it that is open, so that one keeps its place.
+            let open = self.settled_open;
             agents = agents.child(
                 div()
                     .id("nav-settled")
@@ -1497,10 +1497,8 @@ impl Hangar {
                     .child(format!("Settled {}", settled.len()))
                     .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., c().faint)),
             );
-            if open {
-                for found in settled {
-                    agents = agents.child(row(self, found, cx));
-                }
+            for found in settled.into_iter().filter(|&(w, i)| open || self.is_open(w, self.agent_page(w, i))) {
+                agents = agents.child(row(self, found, cx));
             }
         }
         let unfold = |group: Group, items: Div| {

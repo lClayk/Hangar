@@ -8,6 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use gpui_kit::component::input::CursorBlink;
+use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{Theme as ComponentTheme, ThemeMode};
 use gpui_kit::{App, Hsla, Pixels, Rgba, WindowAppearance, px, rgba};
 use hangar_core::{ColorMode, Settings, Theme};
@@ -679,6 +680,9 @@ pub fn apply(settings: &Settings, picture: Option<Picture>, cx: &mut App) {
     // border that lightens a shade on focus, never a glow ring.
     component.focus_ring = false;
     component.cursor_blink = CursorBlink::steady();
+    // Long lists (a timeline, Activity, Output) show their scrollbar while the pointer is over them,
+    // to drag, not only while they scroll.
+    component.scrollbar_mode = ScrollbarMode::Hover;
     let colors = &mut component.colors;
     colors.background = hsla(p.frame);
     colors.foreground = hsla(p.text);

@@ -5,6 +5,7 @@
 use std::ops::Range;
 use std::time::SystemTime;
 
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
@@ -1273,12 +1274,18 @@ pub fn activity(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         body("activity").child(column().max_w(px(960.)).child(empty(none, None))).into_any_element()
     } else {
         // As `body`, whose padding it keeps, but only the rows in view are laid out.
-        list(view.activity_list.clone(), cx.processor(|this, index, _, cx| this.activity_item(index, cx)))
+        div()
+            .relative()
             .flex_1()
             .min_h_0()
-            .px(px(72.))
-            .pt(px(32.))
-            .pb(px(64.))
+            .child(
+                list(view.activity_list.clone(), cx.processor(|this, index, _, cx| this.activity_item(index, cx)))
+                    .size_full()
+                    .px(px(72.))
+                    .pt(px(32.))
+                    .pb(px(64.)),
+            )
+            .vertical_scrollbar(&view.activity_list)
             .into_any_element()
     };
     div()

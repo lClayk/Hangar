@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::changes::{shown_value, summary as change_summary};
@@ -944,8 +945,18 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
             }),
         )
         .child(
-            list(view.output_list.clone(), cx.processor(move |this, row, _, cx| this.output_item(index, row, cx)))
-                .flex_1(),
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    list(
+                        view.output_list.clone(),
+                        cx.processor(move |this, row, _, cx| this.output_item(index, row, cx)),
+                    )
+                    .size_full(),
+                )
+                .vertical_scrollbar(&view.output_list),
         );
     drawer.flex_1().min_h_0().child(div().flex().child(filter)).child(log)
 }
@@ -1133,7 +1144,13 @@ pub fn agent(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElemen
     // The page's document: its head, then the timeline, of which only the entries in view are
     // laid out (see `Hangar::prepare_timeline`).
     let item = cx.processor(move |this, item, _, cx| this.timeline_item(index, item, cx));
-    let doc = list(view.timeline_list.clone(), item).flex_1().min_w_0().h_full().pr(px(48.)).pt(px(32.)).pb(px(64.));
+    let doc = div()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .child(list(view.timeline_list.clone(), item).size_full().pr(px(48.)).pt(px(32.)).pb(px(64.)))
+        .vertical_scrollbar(&view.timeline_list);
     div()
         .flex()
         .flex_col()
