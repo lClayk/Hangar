@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,9 +46,13 @@ pub enum Place {
 /// several Studios on the place (naming them to close), or the place was never saved.
 pub fn save(place: &Place, label: &str, notes: Option<&str>) -> Result<String, String> {
     // One at a time: a second StudioMCP of Hangar's would relay through the first, which ends with
-    // its own save.
+    // its own save. A second is refused at once: queued, it could outlive the call that asked.
     static SAVING: Mutex<()> = Mutex::new(());
-    let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let _saving = match SAVING.try_lock() {
+        Ok(saving) => saving,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return Err("Another save is running. Save again once it ends.".into()),
+    };
     let exe = exe().ok_or("This Roblox Studio has no Studio MCP. Update Roblox Studio, then save again.")?;
     let mut client = Client::start(&exe)?;
     let waited = Instant::now() + CONNECT;

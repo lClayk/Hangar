@@ -57,6 +57,6 @@ pub use engine::{
     RojoOffer, Route, SYNC_BRIDGE, SYNC_TIMEOUT, Server, Status, StudioWrite, TOOLS_BRIDGE, TargetId, WRITEBACK_BRIDGE,
     aimed, file_stem, place_file, project_file, short_hash, two_syncs,
 };
-pub use engine::{Edited, StudioOnly, Unsaved, UnsavedModel};
+pub use engine::{Edited, StudioOnly, Unchecked, Unsaved, UnsavedModel};
 pub use hangar_core::{Level, StudioSync, data_dir};
 pub use sourcemap::Sourcemap;

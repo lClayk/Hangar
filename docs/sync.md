@@ -819,18 +819,24 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   "unwritten", "cleared", "services" }`; `known` is false without a baseline (Rojo, Argon, or a
   reload that `shared` did not outlive), `changed` names a published lane's first edit,
   `accounted` says the record saw every edit since the Studio opened (a record an older bridge left
-  in `shared` lacks the unwritten edits or the services' state, and an older bridge's reply lacks
-  `accounted`, so Hangar cannot tell), `unwritten` names the first edit two-way sync did not
+  in `shared` lacks the unwritten edits or the services' state, so Hangar cannot tell),
+  `unwritten` names the first edit two-way sync did not
   write, `cleared` says Terrain lost every cell, and `services` lists each service property and
   attribute that differs from the state at open, as `{ "service", "property" }` or `{ "service",
   "attribute" }`, each an edit closing loses. The app
   writes each group to `.hangar/unsaved/<time>/<parent>.rbxm` and Terrain to `Terrain.rbxm` there,
   in the lane's folder (`crates/places/src/unsaved.rs`). When the bridge is older, does not answer,
-  answers `known` false, `changed`, no `accounted`, `unwritten`, a service edit, or the write fails, the
+  answers `known` false, `changed`, `accounted` false, `unwritten`, a service edit, or the write fails, the
   Studio stays open, unless the agent's `lane close` passed `discard` (which still saves the rest). No answer from a Studio that never
   reported closes it only when Hangar opened it hidden since it last started; studios.json keeps
   each lane's sync mode, so a Rojo or Argon lane says it cannot tell, after a restart too. A hidden
   Studio kept open that no session holds is shown.
+- **Older builds of 21.** A lane opened while a bridge update waits for every Studio to close runs
+  the previous build, whose reply lacks `accounted` (and `unwritten`; the oldest lack `services`
+  too). Closing then goes by what that build reports, as it did (`Unchecked`): its models, Terrain
+  and any services it lists, and in a published lane `changed`, where a reply without `tracked`
+  cannot tell (`Edited::Older`). The close reply says which checks it could not make. Idle close
+  leaves a hidden lane kept open that way hidden, since only the update would help.
 
 ## Attach
 
