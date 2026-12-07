@@ -64,18 +64,18 @@ mod tests {
     #[test]
     fn marks_what_other_plugins_print_and_keeps_the_bridge_and_the_game() {
         let lines = [
-            "HttpService permission denied on domain example.com for plugin 10366079803.",
+            "HttpService permission denied on domain example.com for plugin 1234567890.",
             "The current thread cannot read 'Plugin' (lacking capability RobloxScript)",
             "Stack Begin",
-            "Script 'cloud_6514761722.Tools.Main', Line 46",
+            "Script 'cloud_9876543210.Tools.Main', Line 46",
             "Stack End",
-            "cloud_6514761722.Tools.Main:12: attempt to index nil",
+            "cloud_9876543210.Tools.Main:12: attempt to index nil",
             "[Player1] user_Helper.rbxmx.Helper.Main:3: oops",
             "user_HangarBridge.rbxm.HangarBridge.Tools:9: a bridge error",
             "ServerScriptService.Shop:12: attempt to index nil",
             "Stack Begin",
             "Script 'ServerScriptService.Shop', Line 12",
-            "Script 'cloud_6514761722.Tools.Main', Line 5",
+            "Script 'cloud_9876543210.Tools.Main', Line 5",
             "Stack End",
             "[Data] user_ saved",
             "Stack Begin",
