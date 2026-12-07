@@ -39,6 +39,9 @@ pub(crate) struct Node {
     pub owner: Option<PathBuf>,
     /// The files that describe it, for the sourcemap.
     pub paths: Vec<PathBuf>,
+    /// Made by its directory's init file (`owner`), so its meta file and children are that
+    /// directory's.
+    pub init: bool,
     pub children: Vec<Arc<Node>>,
 }
 
@@ -164,12 +167,32 @@ impl Middleware {
 /// Maps file paths to a middleware. User rules match the path relative to their project's folder;
 /// the built-in ones match the file name.
 struct Rule {
-    glob: GlobMatcher,
+    /// None for an Argon rule with only a `childPattern`.
+    glob: Option<GlobMatcher>,
+    /// Argon's `childPattern`, matched against a file's name: that file in a directory makes the
+    /// directory this rule's instance. The built-in rules' inits are `INIT_FILES`.
+    child: Option<GlobMatcher>,
     exclude: Vec<GlobMatcher>,
     middleware: Middleware,
     /// Stripped from the file name to get the instance name; without it the last extension is.
     suffix: Option<String>,
     base: Option<PathBuf>,
+}
+
+impl Rule {
+    /// What its globs match `path` against: the path below its project's folder, or for a built-in
+    /// rule the file name.
+    fn subject<'p>(&self, path: &'p Path) -> &'p Path {
+        match &self.base {
+            Some(base) => path.strip_prefix(base).unwrap_or(path),
+            None => path.file_name().map_or(path, Path::new),
+        }
+    }
+
+    fn excluded(&self, path: &Path) -> bool {
+        let subject = self.subject(path);
+        self.exclude.iter().any(|e| e.is_match(subject))
+    }
 }
 
 pub(crate) const DEFAULT_RULES: &[(&str, Middleware, &str)] = {
@@ -246,7 +269,8 @@ impl Ctx {
         let rules = DEFAULT_RULES
             .iter()
             .map(|(pattern, middleware, suffix)| Rule {
-                glob: Glob::new(pattern).expect("built-in globs are valid").compile_matcher(),
+                glob: Some(Glob::new(pattern).expect("built-in globs are valid").compile_matcher()),
+                child: None,
                 exclude: Vec::new(),
                 middleware: *middleware,
                 suffix: Some(suffix.to_string()),
@@ -258,14 +282,22 @@ impl Ctx {
     }
 
     /// The context inside `project`, whose folder is `dir`, and why each sync rule it skips is
-    /// skipped (one Hangar has no middleware for); the others still apply.
+    /// skipped (one Hangar has no middleware for, or a `childPattern` for a model, which has no
+    /// directory form); the others still apply.
     fn enter(&self, project: &Project, dir: &Path) -> Result<(Ctx, Vec<String>), String> {
         let glob = |pattern: &str| Glob::new(pattern).map(|g| g.compile_matcher()).map_err(|e| e.to_string());
         let (mut rules, mut skipped) = (Vec::new(), Vec::new());
         for rule in &project.sync_rules {
+            let named = rule.pattern.as_ref().or(rule.child.as_ref()).map_or("", String::as_str);
             let middleware = rule.use_.clone().and_then(|name| {
-                let unknown = || format!("the sync rule for {} uses unknown {name}", rule.pattern);
-                Middleware::parse(&name).ok_or_else(unknown)
+                let unknown = || format!("the sync rule for {named} uses unknown {name}");
+                let middleware = Middleware::parse(&name).ok_or_else(unknown)?;
+                if rule.child.is_some() && !middleware.takes_meta() && middleware != Middleware::Project {
+                    return Err(format!(
+                        "the sync rule for {named} has a childPattern for {name}, which has no init file"
+                    ));
+                }
+                Ok(middleware)
             });
             let middleware = match middleware {
                 Ok(middleware) => middleware,
@@ -275,7 +307,8 @@ impl Ctx {
                 }
             };
             rules.push(Rule {
-                glob: glob(&rule.pattern)?,
+                glob: rule.pattern.as_deref().map(glob).transpose()?,
+                child: rule.child.as_deref().map(glob).transpose()?,
                 exclude: rule.exclude.iter().map(|pattern| glob(pattern)).collect::<Result<_, _>>()?,
                 middleware,
                 suffix: rule.suffix.clone(),
@@ -287,6 +320,7 @@ impl Ctx {
         } else {
             rules.extend(self.rules.iter().map(|r| Rule {
                 glob: r.glob.clone(),
+                child: r.child.clone(),
                 exclude: r.exclude.clone(),
                 middleware: r.middleware,
                 suffix: r.suffix.clone(),
@@ -328,13 +362,19 @@ impl Ctx {
     }
 
     fn rule(&self, path: &Path) -> Option<&Rule> {
-        let file_name = Path::new(path.file_name()?);
+        path.file_name()?;
         self.rules.iter().find(|rule| {
-            let subject = match &rule.base {
-                Some(base) => path.strip_prefix(base).unwrap_or(path),
-                None => file_name,
-            };
-            rule.glob.is_match(subject) && !rule.exclude.iter().any(|e| e.is_match(subject))
+            rule.glob.as_ref().is_some_and(|glob| glob.is_match(rule.subject(path))) && !rule.excluded(path)
+        })
+    }
+
+    /// The file in `dir` (one of `files`, by name) that a rule's `childPattern` makes the
+    /// directory's init, and its rule. Rules apply in order, as for files.
+    fn child_rule(&self, dir: &Path, files: &[&str]) -> Option<(PathBuf, &Rule)> {
+        self.rules.iter().find_map(|rule| {
+            let child = rule.child.as_ref()?;
+            let mut paths = files.iter().filter(|name| child.is_match(name)).map(|name| dir.join(name));
+            paths.find(|path| !rule.excluded(path) && !self.ignored(path)).map(|path| (path, rule))
         })
     }
 }
@@ -521,14 +561,30 @@ impl<'a> Builder<'a> {
             return self.project(ctx, &dir.join(project));
         }
         let name = dir.file_name()?.to_str()?.to_string();
-        let init = INIT_FILES
-            .iter()
-            .map(|f| dir.join(f))
-            .find(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(has) && !ctx.ignored(f));
+        // A project's childPattern (Argon's) first, then the built-in init files.
+        let files: Vec<&str> = list.iter().filter(|(_, k)| *k == Kind::File).map(|(n, _)| n.as_str()).collect();
+        let init = match ctx.child_rule(dir, &files) {
+            Some((file, rule)) if rule.middleware == Middleware::Project => return self.project(ctx, &file),
+            Some((file, rule)) => Some((file, rule.middleware)),
+            None => INIT_FILES
+                .iter()
+                .map(|f| dir.join(f))
+                .find(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(has) && !ctx.ignored(f))
+                .and_then(|file| ctx.rule(&file).map(|rule| rule.middleware).map(|middleware| (file, middleware))),
+        };
         let mut node = init
-            .and_then(|file| {
-                let middleware = ctx.rule(&file)?.middleware;
-                self.file(ctx, &file, middleware)
+            .as_ref()
+            .and_then(|(file, middleware)| {
+                let mut node = self.file(ctx, file, *middleware)?;
+                node.init = true;
+                // A directory's meta file is its init.meta.json, whatever its init file is named.
+                let meta = META_FILES.iter().map(|ext| dir.join(format!("init{ext}")));
+                if let Some(meta) = meta.find(|meta| self.vfs.kind(meta) == Some(Kind::File))
+                    && !node.paths.contains(&meta)
+                {
+                    self.apply_meta(&mut node, &meta, None);
+                }
+                Some(node)
             })
             .unwrap_or_else(|| {
                 let mut node = Node::new(&name, "Folder");
@@ -539,8 +595,12 @@ impl<'a> Builder<'a> {
                 node
             });
         node.name = name;
+        let init_file = init.as_ref().and_then(|(file, _)| file.file_name());
         for (entry, _) in list.iter() {
-            if INIT_FILES.contains(&entry.as_str()) || META_FILES.iter().any(|ext| *entry == format!("init{ext}")) {
+            if INIT_FILES.contains(&entry.as_str())
+                || META_FILES.iter().any(|ext| *entry == format!("init{ext}"))
+                || init_file.is_some_and(|file| file == entry.as_str())
+            {
                 continue;
             }
             if let Some(child) = self.path(ctx, &dir.join(entry)) {

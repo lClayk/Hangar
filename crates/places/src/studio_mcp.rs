@@ -274,10 +274,13 @@ enum Picked {
 
 /// The listed Studio with `place` open, matched only by what identifies it in both the bridge's
 /// report and the list: a place from Roblox by its place ID and universe ID, saved to Roblox and
-/// not to a file, or a place file by its `file`'s name (any case, as on Windows). An entry listed by
-/// name alone matches no place file. The list holds no path or process Hangar knows, so every match
-/// counts, in any mode, and only a single one in Edit mode is surely the bridge's Studio (`save`
-/// refuses a playtest's Studio before this, so one in Play mode is another).
+/// not to a file, or a place file by its `file`'s name (any case, as on Windows). Roblox lists a
+/// local place without a place ID by name alone, so an entry with no `file` and no place ID whose
+/// name is the place file's name counts as that file too. The list holds no path or process Hangar
+/// knows, so every match counts, in any mode, and only a single one in Edit mode is surely the
+/// bridge's Studio (`save` refuses a playtest's Studio before this, so one in Play mode is another).
+/// The caller makes sure Hangar's bridges report a single Studio with the place, so a match counts
+/// one Studio on each side.
 fn pick(listed: &[Listed], place: &Place) -> Picked {
     let editing = |studio: &Listed| studio.mode.as_deref().is_none_or(|mode| mode.eq_ignore_ascii_case("edit"));
     let has = |studio: &&Listed| match place {
@@ -290,7 +293,10 @@ fn pick(listed: &[Listed], place: &Place) -> Picked {
         }
         Place::File(name) => {
             studio.place_id.is_none()
-                && studio.file.as_deref().is_some_and(|file| file_name(file).eq_ignore_ascii_case(name))
+                && match studio.file.as_deref() {
+                    Some(file) => file_name(file).eq_ignore_ascii_case(name),
+                    None => saved_file(name) && studio.cloud != Some(true) && studio.name.eq_ignore_ascii_case(name),
+                }
         }
     };
     let found: Vec<&Listed> = listed.iter().filter(has).collect();
@@ -443,15 +449,16 @@ mod tests {
     }
 
     #[test]
-    fn a_place_file_is_matched_by_its_listed_file_alone() {
+    fn a_place_file_is_matched_by_its_file_or_a_single_name() {
         let payload = json!([
             { "id": "shop", "name": "Shop.rbxl", "mode": "Edit" },
             { "id": "arena", "name": "Arena", "mode": "Edit" },
             { "id": "lobby", "name": "Lobby", "mode": "Edit", "placeId": 123456, "persistedToCloud": true },
         ]);
         let studios = listed(&payload).unwrap();
-        // A name or its stem could be another copy's, so an entry without its file is never the one.
-        assert_eq!(pick(&studios, &Place::File("Shop.rbxl".into())), Picked::None);
+        // Listed by name alone, as Roblox lists a local place: the one entry of that file name.
+        assert_eq!(pick(&studios, &Place::File("shop.RBXL".into())), Picked::One("shop".into()));
+        // Its stem could be another place's, so it is never the file.
         assert_eq!(pick(&studios, &Place::File("Arena.rbxlx".into())), Picked::None);
         // A place from Roblox is not a file of its name, and a name without an extension is no file.
         assert_eq!(pick(&studios, &Place::File("Lobby.rbxl".into())), Picked::None);
@@ -463,6 +470,13 @@ mod tests {
         ]);
         let several = Picked::Several(vec!["C:/Games/Arena.rbxlx".into(), "D:/Games/Arena.rbxlx".into()]);
         assert_eq!(pick(&listed(&twice).unwrap(), &Place::File("Arena.rbxlx".into())), several);
+        // A name alone beside a file of that name, or a second name alone: either could be the one.
+        let mixed = json!([
+            { "id": "a", "name": "Arena.rbxlx", "file": "C:/Games/Arena.rbxlx" },
+            { "id": "b", "name": "Arena.rbxlx" },
+        ]);
+        let several = Picked::Several(vec!["C:/Games/Arena.rbxlx".into(), "Arena.rbxlx".into()]);
+        assert_eq!(pick(&listed(&mixed).unwrap(), &Place::File("Arena.rbxlx".into())), several);
     }
 
     #[test]

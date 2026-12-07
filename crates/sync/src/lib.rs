@@ -556,8 +556,7 @@ impl Tree {
     pub fn made_from(&self, path: &Path) -> Vec<Id> {
         fn walk(node: &Node, id: &str, path: &Path, out: &mut Vec<Id>) {
             let owner = node.owner.as_deref();
-            let init_of = owner
-                .filter(|o| o.file_name().and_then(|n| n.to_str()).is_some_and(|n| snapshot::INIT_FILES.contains(&n)));
+            let init_of = owner.filter(|_| node.init);
             if owner == Some(path) || init_of.and_then(Path::parent) == Some(path) {
                 out.push(id.to_string());
                 return;

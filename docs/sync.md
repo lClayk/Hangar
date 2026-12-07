@@ -668,8 +668,9 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   the place's sync status warns and names what goes without the tree. Argon's `syncRules` entries
   map their `type` to the Rojo middleware it matches (`ServerScript` to `serverScript`, `StringValue`
   to `text`, and so on), with `exclude` as a list; a rule Hangar has no middleware for
-  (`InstanceData`, `RichStringValue`, `MsgpackModule`) is skipped and logged, and `childPattern` is
-  not read. A Rojo or Argon server that had come up and stops by itself starts again, at most 3
+  (`InstanceData`, `RichStringValue`, `MsgpackModule`) is skipped and logged. A `childPattern` makes
+  the file in a folder whose name it matches that folder's init, as `init.server.luau` is; a model
+  type has no init file, so a rule with both is skipped the same way. A Rojo or Argon server that had come up and stops by itself starts again, at most 3
   times a minute.
 - The poll's `status.rojo` (`{"state", "port", "error"}`) says where Rojo stands: the place reads
   Connected, or says what to do (accept the first sync, disconnect it from another server).
