@@ -1631,9 +1631,15 @@ end
 -- scripts could too, as they could the Output remote: the client runs what it is sent.
 local CLIENT_REMOTE = "HangarClient"
 local CLIENT_ATTRIBUTE = "HangarBridge"
--- How long a command waits for a client to be ready, and for its answer.
+-- How long a command waits for a client to be ready, and for its answer when the command names no
+-- time of its own (see commandEnds).
 local CLIENT_WAIT = 10
 local CLIENT_TIMEOUT = 50
+-- When runWithin stops the command running now; a client's answer is waited for until CLIENT_MARGIN
+-- seconds before then, so a long run in a client gets the whole time the command has, and a client
+-- that takes longer is reported before the command is stopped. Nil while no command names a time.
+local commandEnds: number? = nil
+local CLIENT_MARGIN = 1
 
 local clientRemote: RemoteFunction? = nil
 
@@ -1696,12 +1702,19 @@ local function invokeClient(player: Player, action: string, args: any, timeout: 
 		end
 		done = true
 	end)
-	local deadline = os.clock() + (timeout or CLIENT_TIMEOUT)
+	local ends = commandEnds
+	local allowed = timeout or (if ends then math.max(1, ends - CLIENT_MARGIN - os.clock()) else CLIENT_TIMEOUT)
+	local deadline = os.clock() + allowed
 	while not done and os.clock() < deadline do
 		task.wait(0.05)
 	end
 	if not done then
-		error(`{player.Name}'s client did not answer within {timeout or CLIENT_TIMEOUT} seconds`, 0)
+		error(
+			`{player.Name}'s client did not answer within {math.floor(allowed)} seconds, so Hangar stopped waiting; `
+				.. "it may still run there. Split long work into shorter calls, or start it with task.spawn and read "
+				.. "how it goes in later calls.",
+			0
+		)
 	elseif not ok then
 		error(tostring(value), 0)
 	end
@@ -2055,10 +2068,11 @@ end
 -- nobody answers) then cannot hold up the poll loop. A stopped Studio tool's undo step is undone.
 local function runWithin(handlers, command)
 	local limit = tonumber(command.seconds)
-	if not limit then
+	local seconds = if limit then math.max(1, limit - COMMAND_MARGIN) else nil
+	commandEnds = if seconds then os.clock() + seconds else nil
+	if not seconds then
 		return run(handlers, command)
 	end
-	local seconds = math.max(1, limit - COMMAND_MARGIN)
 	local caller = coroutine.running()
 	local answer = nil
 	local worker = task.spawn(function()

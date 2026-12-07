@@ -205,8 +205,12 @@ fn a_picked_studio_reaches_its_own_playtest_and_output() {
     assert_eq!(texts(server.output(&lane, &read)), ["first"]);
     assert_eq!(texts(aimed(Some(2), || server.output(&lane, &read))), ["second"]);
 
-    // The first Studio's playtest ends: its server goes, and the second's plays on.
+    // Studio tells every Studio's Edit mode its test ended when any playtest ends, so that alone
+    // leaves a multiplayer playtest's server, a process of its own, in play.
     server.report_bridge(1, edit(None), None);
+    assert_eq!(server.server_bridge(&lane), Ok(3));
+    // The first Studio's playtest ends: its server goes, and the second's plays on.
+    server.forget_process(300, Exit::Closed);
     let ended = server.server_bridge(&lane).unwrap_err();
     assert!(ended.starts_with("No playtest is running"), "{ended}");
     assert_eq!(aimed(Some(2), || server.server_bridge(&lane)), Ok(4));
@@ -1416,7 +1420,8 @@ fn an_upload_belongs_to_the_command_its_bridge_runs() {
 
 #[test]
 fn pruning_waits_out_a_long_command_and_stops_with_the_server() {
-    let (_dir, server, _host, _lane) = hangar_lane();
+    let (_dir, server, host, _lane) = hangar_lane();
+    host.processes.lock().unwrap().insert(1, (100, 100));
     server.report_bridge(1, synced(None), None);
     // Its last poll was long ago, but it runs a command: it stays, and is looked at again later.
     server.lock().bridges.get_mut(&1).unwrap().seen -= BRIDGE_TTL * 2;
@@ -1426,8 +1431,9 @@ fn pruning_waits_out_a_long_command_and_stops_with_the_server() {
     };
     assert!(server.wait_until(Duration::from_secs(5), || server.busy(1)));
     assert_eq!(server.prune(), Some(BRIDGE_TTL));
-    server.link.abandon(1);
-    assert!(running.join().unwrap().is_err());
+    // Its Studio crashing fails the command at once, saying so.
+    server.forget_process(100, Exit::Crashed);
+    assert!(running.join().unwrap().unwrap_err().starts_with("Studio crashed"));
     assert_eq!(server.prune(), None, "then it goes");
 
     server.keep_pruning();

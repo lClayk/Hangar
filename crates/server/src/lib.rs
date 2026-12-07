@@ -54,9 +54,9 @@ pub use attach::{Attach, context, luau_result};
 pub use bridge::{BRIDGE_PORT, Context, OutputBatch, Poll, Removed, RojoLink, RojoState, SyncTool};
 pub use engine::{
     BATCH_BRIDGE, BRIDGE_TTL, CHOOSE_BRIDGE, CLIENT_BRIDGE, Capture, CaptureEntry, Connection, Divergence,
-    DivergenceKind, Event, Host, Keep, LogLine, MAX_PLACE_NAME, OutputLine, OutputPage, PLAYTEST_BRIDGE, Playtest,
-    RojoOffer, Route, SYNC_BRIDGE, SYNC_TIMEOUT, Server, Status, StudioWrite, TOOLS_BRIDGE, TargetId, WRITEBACK_BRIDGE,
-    aimed, dialect, file_stem, place_file, project_file, short_hash, two_syncs,
+    DivergenceKind, Event, Exit, Host, Keep, LogLine, MAX_PLACE_NAME, OutputLine, OutputPage, PLAYTEST_BRIDGE,
+    Playtest, RojoOffer, Route, SYNC_BRIDGE, SYNC_TIMEOUT, Server, Status, StudioWrite, TOOLS_BRIDGE, TargetId,
+    WRITEBACK_BRIDGE, aimed, dialect, file_stem, place_file, project_file, short_hash, two_syncs,
 };
 pub use engine::{Edited, NotWritten, StudioOnly, Unchecked, Unsaved, UnsavedModel};
 pub use hangar_core::{Level, StudioSync, data_dir};

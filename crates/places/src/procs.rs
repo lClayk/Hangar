@@ -72,9 +72,9 @@ mod platform {
         SetInformationJobObject, TerminateJobObject,
     };
     use windows::Win32::System::Threading::{
-        CREATE_SUSPENDED, INFINITE, OpenProcess, OpenThread, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread, THREAD_SUSPEND_RESUME,
-        TerminateProcess, WaitForSingleObject,
+        CREATE_SUSPENDED, GetExitCodeProcess, INFINITE, OpenProcess, OpenThread, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+        ResumeThread, THREAD_SUSPEND_RESUME, TerminateProcess, WaitForSingleObject,
     };
     use windows::core::PWSTR;
 
@@ -237,12 +237,17 @@ mod platform {
         Ok(ended?)
     }
 
-    /// Block until the process exits; returns at once when it cannot be opened (already gone).
-    pub fn wait_exit(pid: u32) {
-        // SAFETY: plain Win32 calls; the handle is closed below.
-        let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else { return };
+    /// Block until the process exits, answering its exit code; at once with None when it cannot be
+    /// opened (already gone).
+    pub fn wait_exit(pid: u32) -> Option<u32> {
+        // SAFETY: plain Win32 calls; `code` is a valid out pointer, and the handle is closed below.
+        let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+        let handle = unsafe { OpenProcess(access, false, pid) }.ok()?;
         unsafe { WaitForSingleObject(handle, INFINITE) };
+        let mut code = 0u32;
+        let read = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok();
         close(handle);
+        read.then_some(code)
     }
 
     fn close(handle: HANDLE) {

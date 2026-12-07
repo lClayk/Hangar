@@ -929,6 +929,36 @@ fn no_playtest(id: &TargetId) -> String {
     format!("No playtest is running in {id}'s Studio. Start one with playtest, then use its server.")
 }
 
+/// Why a command failed whose bridge left before it answered (see `Link::abandon`): its playtest
+/// ended, or its Studio's bridge disconnected (`Exit` says why a closed Studio's did).
+const PLAYTEST_ENDED: &str = "The playtest ended before it answered: it was stopped, or ended itself. playtest status \
+                              shows whether one runs.";
+const BRIDGE_LEFT: &str = "Hangar's bridge in that Studio disconnected before it answered: it was turned off in its \
+                           widget, or the plugin reloaded.";
+
+/// How a Studio process ended, which its unanswered commands report (see `Server::forget_process`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// Hangar closed it: lane close, or idle close.
+    Hangar,
+    /// It ended with an error code.
+    Crashed,
+    /// Anything else: the user closed it, or it crashed in a way its exit code does not show.
+    Closed,
+}
+
+impl Exit {
+    fn why(self) -> &'static str {
+        match self {
+            Exit::Hangar => "Hangar closed that Studio before it answered (lane close, or idle close).",
+            Exit::Crashed => "Studio crashed before it answered. lane open opens it again.",
+            Exit::Closed => {
+                "Studio closed before it answered: the user closed it, or it crashed. lane open opens it again."
+            }
+        }
+    }
+}
+
 /// A bridge polled recently, or is running a command it was handed.
 fn live(id: u64, bridge: &Bridge, link: &Link) -> bool {
     bridge.seen.elapsed() < BRIDGE_TTL || link.busy(id)
@@ -2951,7 +2981,11 @@ impl Server {
             let expired = state.bridges.len() < count;
             let mut changed: HashSet<TargetId> = events.iter().filter_map(event_target).collect();
             let before = state.bridges.get(&id);
-            let was_playing = before.is_some_and(|b| b.status.playtest.is_some());
+            // Only a solo playtest's end counts here. A multiplayer one's server is a Studio process
+            // of its own, which leaves as it ends (`forget_process`, `disconnect`), and Studio tells
+            // every Studio's Edit mode that its test ended whenever any playtest ends: from another
+            // lane's Studio, its server would go while it still runs, and a command there with it.
+            let was_playing = before.is_some_and(|b| b.status.playtest.as_deref().is_some_and(|p| p != "multi"));
             let synced = target.as_ref().and_then(|t| state.targets.get_mut(t)).filter(|t| t.hangar.is_some());
             let syncs = synced.is_some();
             let mut logs = Vec::new();
@@ -3055,7 +3089,7 @@ impl Server {
             (changed, target.map(|t| (t, logs)), events, left, joined || expired)
         };
         let moved = moved || !left.is_empty();
-        left.into_iter().for_each(|bridge| self.link.abandon(bridge));
+        left.into_iter().for_each(|bridge| self.link.abandon(bridge, PLAYTEST_ENDED));
         if let Some((target, logs)) = logs {
             for line in logs {
                 self.log(&target, &line);
@@ -3115,17 +3149,22 @@ impl Server {
         });
     }
 
-    /// A bridge whose Studio disconnected from its widget: forget it now.
+    /// A bridge whose Studio disconnected from its widget, or whose playtest ended: forget it now.
     pub(crate) fn disconnect(&self, bridge: u64) {
         let gone = self.lock().bridges.remove(&bridge);
-        self.link.abandon(bridge);
+        let why = match gone.as_ref().map(|b| b.context) {
+            Some(Context::Server) => PLAYTEST_ENDED,
+            _ => BRIDGE_LEFT,
+        };
+        self.link.abandon(bridge, why);
         let left = gone.is_some();
         self.after_leaving(gone.and_then(|b| b.studio_event(false)).into_iter().collect(), left);
     }
 
-    /// Forget the bridges of a Studio process that closed. `Host::bridges_changed` runs even when its
-    /// bridges had already timed out, now that its process is gone too.
-    pub fn forget_process(&self, pid: u32) {
+    /// Forget the bridges of a Studio process that closed as `exit` says, failing the commands they
+    /// had not answered with why. `Host::bridges_changed` runs even when its bridges had already
+    /// timed out, now that its process is gone too.
+    pub fn forget_process(&self, pid: u32, exit: Exit) {
         let (mut events, mut gone) = (Vec::new(), Vec::new());
         self.lock().bridges.retain(|id, b| {
             let closed = b.pid == Some(pid);
@@ -3135,7 +3174,7 @@ impl Server {
             }
             !closed
         });
-        gone.into_iter().for_each(|bridge| self.link.abandon(bridge));
+        gone.into_iter().for_each(|bridge| self.link.abandon(bridge, exit.why()));
         self.after_leaving(events, true);
     }
 

@@ -710,7 +710,8 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   client's bridge sets its `OnClientInvoke` and invokes it once with `"ready"`; the server marks that
   Player with the `HangarBridge` attribute. A `luau` or `tool` command with `client` (a player's name,
   or `true` for the first ready client) and the server-only `render` go through it: the server
-  invokes the client (50 s at most) and answers with what it returned; for `render` that is the
+  invokes the client (until a second before the command's own time ends, 50 s for one that names
+  none) and answers with what it returned; for `render` that is the
   client's captures, which Edit mode then reads (see Render). `Server::studio` and `run_luau` with `Context::Client` go to the server's bridge and
   need bridge 18; `args.player` becomes `client`. As the playtest stops, the server asks each client
   to `reset` what it simulated. Only the server can invoke a client, but in a local playtest the
