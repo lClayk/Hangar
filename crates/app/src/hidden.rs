@@ -11,11 +11,12 @@ use hangar_core::{LaneStudio, OpenStudio, PlaceStudio, Studio, SyncState, Worksp
 
 use crate::forms::{Confirm, Overlay, sheet_header};
 use crate::ipc::ToHost;
+use crate::overview::link;
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::tips::Tipped;
 use crate::ui::*;
-use crate::view::{Hangar, eid};
+use crate::view::{Hangar, Page, eid};
 
 /// One lane Studio, by game, place (its index in the game's places) and lane number, 0 for the
 /// place's own Studio; `Copy`, so a confirm can carry it.
@@ -139,24 +140,40 @@ pub fn eye(view: &Hangar, cx: &mut Context<Hangar>) -> Option<Stateful<Div>> {
     })
 }
 
-/// The Studio list: per lane Studio its game, place and lane, the agents in it and its memory, with
-/// Show or Hide and Close; then the user's own Studios with what each syncs, and Show or Hide and
-/// Close where Hangar opened them; Show all and Close all for the hidden lanes at the end.
+/// The Studio list: per lane Studio its game, place and lane, the agents in it (each opening its
+/// page) and its memory, with Show or Hide and Close; then the user's own Studios with what each
+/// syncs, and Show or Hide and Close where Hangar opened them; Show all and Close all for the hidden
+/// lanes at the end.
 pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let lanes = view.lane_studios();
     let hidden = view.hidden_studios().len();
     let several_games = lanes.iter().any(|s| s.workspace != lanes[0].workspace);
     let rows = lanes.iter().enumerate().filter_map(|(index, studio)| {
         let lane = view.lane_ref(studio)?;
-        let game = view.account.workspaces.iter().find(|w| w.id == studio.workspace)?;
-        let agents: Vec<String> = game
+        let w = view.account.workspaces.iter().position(|w| w.id == studio.workspace)?;
+        let game = &view.account.workspaces[w];
+        let agents = game
             .agents
             .iter()
             .filter(|a| (a.live() || a.connected) && a.place == studio.place && a.lane == studio.lane)
-            .map(|a| a.title.clone())
-            .collect();
+            .enumerate()
+            .map(|(n, a)| {
+                let id = a.id;
+                link(eid("hidden-agent", index * 1000 + n), a.title.clone())
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .truncate()
+                    .tip(tip(a.title.clone()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_overlay(window, cx);
+                        this.open_in(w, Page::Agent(id), cx);
+                    }))
+            })
+            .collect::<Vec<_>>();
         let memory = view.lane_memory.get(&(studio.workspace, studio.place.clone(), studio.lane)).copied();
+        // A game whose place shares its name says it once: "MyGame lane 2".
         let name = match several_games {
+            true if game.name == studio.place => format!("{} lane {}", studio.place, studio.lane),
             true => format!("{} · {} lane {}", game.name, studio.place, studio.lane),
             false => format!("{} lane {}", studio.place, studio.lane),
         };
@@ -171,7 +188,16 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
                 .px(px(20.))
                 .child(icon(if shown { "window" } else { "eye-off" }, 14., c().muted))
                 .child(div().flex_shrink_0().text_color(rgb(c().text)).child(name))
-                .child(meta(agents.join(", ")).flex_1().min_w_0().truncate())
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(10.))
+                        .overflow_hidden()
+                        .text_size(TEXT_SM)
+                        .children(agents),
+                )
                 .children(memory.map(|bytes| mono(memory_text(bytes)).text_color(rgb(c().muted))))
                 .child(match view.studio_pending(studio.workspace, &studio.place, studio.lane) {
                     true => button_sm(eid("hidden-show", index), toggle, Tone::Off),

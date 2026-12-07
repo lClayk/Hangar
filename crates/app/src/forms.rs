@@ -1736,7 +1736,7 @@ impl Hangar {
             Overlay::Pull(sheet) => self.pull_dialog(sheet, cx),
             Overlay::Backups(place) => self.backups_dialog(place, cx),
             Overlay::Shortcuts => self.floating(SMALL, shortcuts_sheet(cx), cx),
-            Overlay::Hidden => self.floating(560., crate::hidden::sheet(self, cx), cx),
+            Overlay::Hidden => self.floating(760., crate::hidden::sheet(self, cx), cx),
             Overlay::Group(form) => self.group_dialog(form, cx),
         })
     }
