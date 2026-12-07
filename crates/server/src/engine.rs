@@ -2577,6 +2577,9 @@ impl Server {
     /// `instance` (a path as the other tools take it, "Workspace/Map/Door") or what the camera sees,
     /// or what a playtest client's player sees. With `seconds`, a storyboard of that span.
     pub fn render(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
+        if call.video {
+            return Err("Only Hangar's app records video, as it reads Studio's window".into());
+        }
         let context = crate::context(call.context);
         // A storyboard's span and frames, each frame as wide as its column of the whole width.
         let storyboard = match (call.seconds, call.frames) {
@@ -2678,10 +2681,21 @@ impl Server {
         if storyboard.is_some() {
             let (image, board) =
                 crate::render::storyboard(&folder, &format!("{name}-{at}"), &upload, call.format, call.quality)?;
-            return Ok(Rendered { images: vec![image], files, storyboard: Some(board) });
+            return Ok(Rendered { images: vec![image], files, storyboard: Some(board), video: None });
         }
         let images = crate::render::save(&folder, &format!("{name}-{at}"), &upload, call.format, call.quality)?;
-        Ok(Rendered { images, files, storyboard: None })
+        Ok(Rendered { images, files, storyboard: None, video: None })
+    }
+
+    /// The viewport's size in pixels in the Studio a call uses (see `edit_bridge`), which a video
+    /// crops that Studio's window to; None when its bridge cannot say.
+    pub fn viewport(&self, id: &TargetId) -> Option<(u32, u32)> {
+        let size = self.command(id, "viewport", json!({}), COMMAND_TIMEOUT).ok()?;
+        let side = |key: &str| {
+            let side = size.get(key)?.as_f64().filter(|side| (1.0..=16384.0).contains(side))?;
+            Some(side.round() as u32)
+        };
+        Some((side("width")?, side("height")?))
     }
 
     /// Open the Luau file a bridge's synced script (`id`, its Hangar id) comes from in the user's

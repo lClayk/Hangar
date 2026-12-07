@@ -200,6 +200,7 @@ impl Handler for Fake {
             }],
             files: None,
             storyboard: None,
+            video: None,
         })
     }
 

@@ -1235,6 +1235,8 @@ pub struct SyncLog {
 /// each a device id or `{id, orientation, resolution, density, scaling, label}`) takes one image
 /// per simulated device and puts the device back after. `seconds` (bridge 21) makes it a storyboard:
 /// `frames` captures (9 by default) spread evenly over that long, tiled into one image `width` wide.
+/// `video` records Studio's window instead (Windows only): an MP4 of its viewport over `seconds`
+/// (5 by default), with a storyboard of `frames` of its frames.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Render {
     #[serde(default)]
@@ -1256,6 +1258,8 @@ pub struct Render {
     pub seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub video: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -1277,6 +1281,9 @@ pub struct Rendered {
     /// A storyboard's layout (its one image holds every frame).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storyboard: Option<Storyboard>,
+    /// The video a render with `video` recorded; `images` then holds its storyboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<Video>,
 }
 
 /// How a storyboard's frames sit in its image: `columns` across, left to right then top to bottom,
@@ -1287,6 +1294,22 @@ pub struct Storyboard {
     pub at: Vec<u32>,
     #[serde(default)]
     pub same: bool,
+}
+
+/// An MP4 a render recorded of Studio's window, in Hangar's data folder: `millis` long at `fps`
+/// frames a second, `bytes` in size. `drawn` is how many frames Studio drew meanwhile; fewer than
+/// the video holds means frames repeat. `viewport`: it shows the viewport alone; false when Hangar
+/// could not find the viewport in the window, so it shows all of Studio's window.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Video {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub millis: u32,
+    pub fps: u32,
+    pub drawn: u32,
+    pub bytes: u64,
+    pub viewport: bool,
 }
 
 /// Whether Studio had the latest file edits, as the sync barrier before a render found.

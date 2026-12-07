@@ -358,7 +358,7 @@ mod platform {
     }
 
     /// Studio's main window: the unowned one titled "<place> - Roblox Studio".
-    fn main_window(pid: u32) -> Option<HWND> {
+    pub fn main_window(pid: u32) -> Option<HWND> {
         windows_of(pid).into_iter().find(|window| !owned(*window) && title(*window).ends_with(" - Roblox Studio"))
     }
 
@@ -609,6 +609,12 @@ pub fn follow(pid: u32, hidden: bool) {
 
 #[cfg(windows)]
 pub(crate) use platform::muted;
+
+/// Studio's main window, as its raw handle, which a video records (see video); None while it has none.
+#[cfg(windows)]
+pub(crate) fn main_window(pid: u32) -> Option<isize> {
+    platform::main_window(pid).map(|window| window.0 as isize)
+}
 
 /// Whether this Studio's main window is hidden; None when it has none yet.
 pub fn hidden(pid: u32) -> Option<bool> {

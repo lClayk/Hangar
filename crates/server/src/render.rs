@@ -17,14 +17,15 @@ const QUALITY: u8 = 90;
 /// Black pixels between a storyboard's frames.
 const GAP: u32 = 4;
 
-/// One image of an upload, checked: its size, RGBA pixels, label (a device's) and, in a storyboard,
-/// when it was taken, in milliseconds after the first.
-struct Frame {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
-    label: Option<String>,
-    at: u32,
+/// One image: its size, RGBA pixels, label (a device's) and, in a storyboard, when it was taken, in
+/// milliseconds after the first. An upload's are checked as they are read; a video's frames are
+/// made here.
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub label: Option<String>,
+    pub at: u32,
 }
 
 /// Save a bridge's render upload as `<folder>/<name>.png` (or `.jpg`), then delete all but the
@@ -63,6 +64,21 @@ pub fn storyboard(
     quality: Option<u8>,
 ) -> Result<(RenderedImage, Storyboard), String> {
     let frames = images(upload)?.into_iter().map(frame).collect::<Result<Vec<_>, _>>()?;
+    tile(folder, name, &frames, format, quality)
+}
+
+/// Tile `frames` (a storyboard's, or a video's) into one image `<folder>/<name>.png` (or `.jpg`), as
+/// `storyboard` lays them out.
+pub fn tile(
+    folder: &Path,
+    name: &str,
+    frames: &[Frame],
+    format: ImageFormat,
+    quality: Option<u8>,
+) -> Result<(RenderedImage, Storyboard), String> {
+    if frames.is_empty() || frames.iter().any(|frame| frame.rgba.len() != (frame.width * frame.height * 4) as usize) {
+        return Err("A storyboard needs frames whose pixels match their size".into());
+    }
     let columns = columns(frames.len());
     let rows = frames.len().div_ceil(columns) as u32;
     let cell_width = frames.iter().map(|frame| frame.width).max().unwrap_or(1);

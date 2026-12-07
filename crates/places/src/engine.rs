@@ -2484,6 +2484,9 @@ impl Engine {
     /// renders (see `Server::render`).
     pub fn render(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
         self.touch(id);
+        if call.video {
+            return self.explain(id, self.record(id, call));
+        }
         let mut rendered = self.explain(id, self.server.render(id, call))?;
         // Rojo or Argon: the server had nothing to wait on.
         if call.context == LuauContext::Edit
@@ -2492,6 +2495,37 @@ impl Engine {
             rendered.files = Some(FilesSynced::Unverified(why));
         }
         Ok(rendered)
+    }
+
+    /// Record the window of the target's Studio (the one a call uses) for `render` with video (see
+    /// `Render::video`). A hidden Studio is refused, never shown.
+    #[cfg(windows)]
+    fn record(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
+        if call.instance.is_some() || call.devices.as_ref().is_some_and(|devices| !devices.is_empty()) {
+            return Err("A video records the viewport as it is; instance and devices are for still renders".into());
+        }
+        if call.context != LuauContext::Edit {
+            return Err("A video records the window of the Studio you work in, which shows a solo playtest too: \
+                        leave out context. A multiplayer client's own window is not recorded; render it with seconds \
+                        for a storyboard."
+                .into());
+        }
+        let bridge = self.server.edit_bridge(id)?;
+        let pid = self.lock().bridges.get(&bridge).and_then(|b| b.pid);
+        let pid = pid.ok_or("Hangar can't tell which process that Studio is, so it can't find its window")?;
+        if studio_process::hidden(pid) == Some(true) {
+            return Err("That Studio is hidden, and Windows records nothing of a hidden window. Show it (lane open \
+                        with hidden false), or render with seconds for a storyboard."
+                .into());
+        }
+        let window = studio_process::main_window(pid).ok_or("That Studio has no window to record yet")?;
+        crate::video::render(window, self.server.viewport(id), call, &self.data_dir)
+    }
+
+    /// Video needs Windows (see the Windows `record`).
+    #[cfg(not(windows))]
+    fn record(&self, _: &TargetId, _: &Render) -> Result<Rendered, String> {
+        Err("Video needs Windows; render with seconds for a storyboard instead.".into())
     }
 
     // ------------------------------------------------------------- the bridges, for the server

@@ -1820,6 +1820,11 @@ local actions = {
 	export = export,
 	select = selectIds,
 	render = render,
+	-- The viewport's size in pixels, which Hangar crops a video of Studio's window to.
+	viewport = function()
+		local view = workspace.CurrentCamera.ViewportSize
+		return { width = view.X, height = view.Y }
+	end,
 	-- Ask HangarRojo for args.ask: connect, disconnect, accept or abort.
 	rojo = function(args)
 		if type(args.ask) ~= "string" then
