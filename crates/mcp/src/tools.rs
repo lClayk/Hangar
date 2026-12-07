@@ -398,7 +398,9 @@ fn all() -> Vec<(Offered, Value)> {
                     TextBox. click, mouse_down, mouse_up: button at x, y. move: the mouse to x, y. scroll: wheel \
                     notches at x, y. x and y are pixels in this client's last render without devices; \
                     viewport pixels before one. walk: the character to [x, y, z], or along direction [x, z] for \
-                    seconds.",
+                    seconds, holding W, A, S and D as a player would, so the game's own movement applies. A press \
+                    of a key or button already down releases it first. Roblox's own UI keeps Escape, and the \
+                    number keys while the default Backpack hotbar is on; input cannot press those.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum":
                         ["key", "key_down", "key_up", "text", "click", "mouse_down", "mouse_up", "move", "scroll", "walk"]},
@@ -512,12 +514,14 @@ fn all() -> Vec<(Offered, Value)> {
                 "description": "Studio's Output (Edit, playtest server and clients) since your last read, oldest \
                     first; once a playtest prints, each run of lines starts with [edit], [server] or [client]. \
                     Warnings and errors are kept longer than other lines, so level error finds the first ones \
-                    even after a game printed a lot.",
+                    even after a game printed a lot. Lines other Studio plugins print (each Studio loads the \
+                    user's plugins) are left out and counted; plugins true keeps them.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "all": {"type": "boolean", "description": "Everything kept, not just new lines"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Default 200, the newest"},
                     "level": {"type": "string", "enum": ["output", "info", "warning", "error"], "description": "Only \
-                        lines at least this severe; default output, every line"}}},
+                        lines at least this severe; default output, every line"},
+                    "plugins": {"type": "boolean", "description": "Also lines other plugins printed"}}},
             }),
         ),
         (
@@ -836,6 +840,8 @@ struct OutputArgs {
     limit: Option<u32>,
     #[serde(default)]
     level: Option<Level>,
+    #[serde(default)]
+    plugins: bool,
 }
 
 #[derive(Deserialize)]
@@ -1006,8 +1012,8 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         "profile" => studio::profile(session, parse(args)?, value),
         "breakpoint" => studio::breakpoint(session, value),
         "studio_output" => {
-            let OutputArgs { all, limit, level } = parse(args)?;
-            studio::read_output(session, all, limit, level)
+            let OutputArgs { all, limit, level, plugins } = parse(args)?;
+            studio::read_output(session, all, limit, level, plugins)
         }
         "sync" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or_default();

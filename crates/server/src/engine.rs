@@ -31,6 +31,7 @@ use crate::bridge::{
     SyncTool,
 };
 use crate::link::Link;
+use crate::noise;
 
 /// Log lines kept per target, and shown in its status.
 const LOG_CAP: usize = 2000;
@@ -240,6 +241,8 @@ pub struct OutputLine {
     /// The Studio process whose Edit or playtest DataModel printed it (see `Route::studio`).
     #[serde(skip)]
     pub studio: Option<u32>,
+    /// Another Studio plugin printed it, not the game or Hangar (see `noise::other_plugins`).
+    pub plugin: bool,
 }
 
 impl OutputLine {
@@ -250,7 +253,7 @@ impl OutputLine {
             Context::Server => LuauContext::Server,
             Context::Client => LuauContext::Client,
         };
-        hangar_control::OutputLine { seq: self.seq, level: self.level, context, text: self.text }
+        hangar_control::OutputLine { seq: self.seq, level: self.level, context, text: self.text, plugin: self.plugin }
     }
 }
 
@@ -3115,7 +3118,9 @@ impl Server {
             let state = &mut *guard;
             let Some(target) = state.targets.get_mut(&id) else { return };
             let mut added = Vec::new();
-            for line in batch.lines {
+            let texts: Vec<&str> = batch.lines.iter().map(|line| line.text.as_str()).collect();
+            let marks = noise::other_plugins(&texts);
+            for (line, plugin) in batch.lines.into_iter().zip(marks) {
                 let mut text = line.text;
                 if let Some((end, _)) = text.char_indices().nth(OUTPUT_TEXT) {
                     text.truncate(end);
@@ -3128,6 +3133,7 @@ impl Server {
                     context: batch.context,
                     text,
                     studio,
+                    plugin,
                 };
                 if target.output.len() == OUTPUT_CAP {
                     let old = target.output.pop_front();
