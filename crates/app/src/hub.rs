@@ -3137,8 +3137,21 @@ impl Handler for Hub {
                 let bridge = pick_studio(&self.studio_choices(), place.as_deref()).map_err(ControlError::bad)?;
                 return self.studio_lane(session, bridge, keep_cursor);
             }
-            LaneCall::Open { place: None, .. } => {
-                return Err(ControlError::bad("Pass place, or studio with a Studio's number from sync status."));
+            // A game with one place needs no name; with several the error names them.
+            LaneCall::Open { place: None, hidden, keep_cursor, separate, studio: None } => {
+                let mut state = self.lock();
+                let workspace = self.in_game(&mut state, session)?;
+                match game(&state, workspace)?.places.as_slice() {
+                    [only] => (only.name.clone(), hidden, keep_cursor, separate),
+                    [] => return Err(ControlError::bad("The game has no places yet. See places.")),
+                    places => {
+                        let names: Vec<&str> = places.iter().map(|p| p.name.as_str()).collect();
+                        return Err(ControlError::bad(format!(
+                            "Pass place, one of {}, or studio with a Studio's number from sync status.",
+                            names.join(", ")
+                        )));
+                    }
+                }
             }
             LaneCall::Open { place: Some(place), hidden, keep_cursor, separate, studio: None } => {
                 (place, hidden, keep_cursor, separate)
@@ -6074,6 +6087,14 @@ mod tests {
         let inside = register(&hub, &game).unwrap().session;
         let expected = hub.lane(inside, open()).unwrap_err().message;
         assert_eq!(hub.lane(named.session, open()).unwrap_err().message, expected);
+        // Without place, a game of several places names them; a game of one opens it.
+        let unnamed =
+            || LaneCall::Open { place: None, hidden: Some(true), keep_cursor: None, separate: true, studio: None };
+        let error = hub.lane(named.session, unnamed()).unwrap_err().message;
+        assert!(error.starts_with("Pass place, one of ") && error.contains(&place), "{error}");
+        let others = hub.lock().account.workspaces[0].places.split_off(1);
+        assert_eq!(hub.lane(named.session, unnamed()).unwrap_err().message, expected);
+        hub.lock().account.workspaces[0].places.extend(others);
 
         // An agent in a game folder that names another game stays where its files are.
         let error = register_as(&hub, &game, inside, Some("Obby Rush")).unwrap_err();

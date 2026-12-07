@@ -927,7 +927,7 @@ pub struct SetupInfo {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LaneCall {
     Open {
-        /// One of the game's places; not needed with `studio`.
+        /// One of the game's places; not needed with `studio`, or when the game has one place.
         #[serde(default)]
         place: Option<String>,
         /// A lane only this session uses, a Studio of its own built from the files, even in the game

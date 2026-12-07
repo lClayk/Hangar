@@ -142,8 +142,8 @@ fn all() -> Vec<(Offered, Value)> {
                     nothing to save.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["open", "close", "save"]},
-                    "place": {"type": "string", "description": "For open: one of the game's places; outside every \
-                        game without game, a connected Studio's place name or ID"},
+                    "place": {"type": "string", "description": "For open: one of the game's places, not needed when it \
+                        has one; outside every game without game, a connected Studio's place name or ID"},
                     "separate": {"type": "boolean", "description": "For open: a lane only you use, a Studio of your \
                         own built from your files, even in the game folder"},
                     "studio": {"type": "integer", "minimum": 1, "description": "For open, instead of place: an open \
