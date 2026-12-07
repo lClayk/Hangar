@@ -170,7 +170,7 @@ pub struct Hangar {
     pub activity_shown: usize,
     /// How many of the open agent's newest timeline entries show (see `agent::TIMELINE_PAGE`).
     pub timeline_shown: usize,
-    /// Folded timeline runs the user opened, by (agent, first event).
+    /// Folded timeline runs and file lists the user opened, by (agent, first event).
     pub unfolded: HashSet<(AgentId, usize)>,
     /// The agent page's Output drawer is open, showing only `output_filter`'s level when set, with
     /// the lines in `output_lines` unfolded.

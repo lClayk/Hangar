@@ -386,8 +386,26 @@ fn entry(
             let card = approval_card(view, at, None, top == Some(at), false, now, cx);
             event_row("shield", c().orange, card.my(px(4.)), None)
         }
+        // The file names stay folded until the card is opened: a long run lists dozens.
         EventKind::Changed { files, added, removed } => {
             let line = line_of(agent, e);
+            let (id, open) = (agent.id, view.unfolded.contains(&(agent.id, event)));
+            let head = card_row()
+                .id(eid("changed", event))
+                .min_h(px(38.))
+                .py(px(8.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.unfolded.remove(&(id, event)) {
+                        this.unfolded.insert((id, event));
+                    }
+                    cx.notify();
+                }))
+                .child(row_title(plain(&line.parts)))
+                .child(div().text_color(rgb(c().green)).child(format!("+{added}")))
+                .child(div().text_color(rgb(c().red)).child(format!("-{removed}")))
+                .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint));
+            let mut rows = vec![head.into_any_element()];
             let names = files.iter().enumerate().map(|(i, file)| {
                 let files = files.clone();
                 link(eid("changed-file", event * 1000 + i), file.clone())
@@ -398,17 +416,12 @@ fn entry(
                         cx.listener(move |this, _, window, cx| this.open_diff(index, files.clone(), i, window, cx)),
                     )
             });
-            let card = card([
-                card_row()
-                    .min_h(px(38.))
-                    .py(px(8.))
-                    .child(row_title(plain(&line.parts)))
-                    .child(div().text_color(rgb(c().green)).child(format!("+{added}")))
-                    .child(div().text_color(rgb(c().red)).child(format!("-{removed}")))
-                    .into_any_element(),
-                card_row().flex_wrap().gap(px(12.)).min_h(px(38.)).py(px(8.)).children(names).into_any_element(),
-            ]);
-            event_row(line.icon, line.color, card.my(px(4.)), at)
+            if open {
+                rows.push(
+                    card_row().flex_wrap().gap(px(12.)).min_h(px(38.)).py(px(8.)).children(names).into_any_element(),
+                );
+            }
+            event_row(line.icon, line.color, card(rows).my(px(4.)), at)
         }
         EventKind::StudioWrote { files, skipped } => {
             let line = line_of(agent, e);
