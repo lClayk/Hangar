@@ -913,8 +913,8 @@ impl<'a> Plan<'a> {
                 self.rename(id, &file, renamed)?;
                 let meta = meta_for(node, &file);
                 if meta.is_file() {
-                    let ending = file_name(&meta).strip_prefix(node.name.as_str()).map(str::to_string);
-                    self.rename(id, &meta, format!("{new}{}", ending.as_deref().unwrap_or(".meta.json")))?;
+                    let ending = meta.file_name().and_then(|n| n.to_str()?.strip_prefix(node.name.as_str()));
+                    self.rename(id, &meta, format!("{new}{}", ending.unwrap_or(".meta.json")))?;
                 }
             }
             Where::Dir(dir) => self.rename(id, &dir, new.to_string())?,
