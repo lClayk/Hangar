@@ -322,7 +322,7 @@ pub struct CaptureEntry {
 /// What lives only in a Studio, which no file holds (see `Server::studio_only`).
 #[derive(Debug)]
 pub enum StudioOnly {
-    /// The Studio has no record of what it opened Hangar's build with (Rojo, Argon, or a reloaded
+    /// The Studio has no record of what it opened Hangar's build with (a published place, or a reloaded
     /// bridge that lost it), so it cannot tell.
     Unknown,
     Known(Unsaved),

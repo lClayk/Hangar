@@ -99,7 +99,7 @@ type ServiceState = { [string]: any }
 -- the rest against the files (see Sync.studioOnly). A record an older bridge left lacks
 -- `unwritten` or `services`, so an edit made before the update may have gone unseen: closing says
 -- it cannot tell. Kept in `shared` too, which a reloaded plugin (an updated bridge) finds again.
--- Nil when this Studio opened no such build (Rojo, Argon) or `shared` did not outlive a reload.
+-- Nil when this Studio opened no such build (a published place) or `shared` did not outlive a reload.
 type Opened = {
 	place: DataModel,
 	baseline: { [Instance]: boolean },
