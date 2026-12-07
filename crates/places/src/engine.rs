@@ -220,7 +220,10 @@ enum IdleClose {
     /// Closing failed when it had applied revision `synced` and was last `active`. It tries again
     /// once either moves (an edit written either way, a reconnect, someone using it), not each idle
     /// period.
-    Kept { synced: Option<u64>, active: Instant },
+    Kept {
+        synced: Option<u64>,
+        active: Instant,
+    },
 }
 
 impl IdleClose {
