@@ -536,15 +536,7 @@ fn state(node: &Node, keys: &[String]) -> Vec<u32> {
     let mut hashes = Vec::with_capacity(keys.len());
     for key in keys {
         if key != "@" {
-            let value = match (key.as_str(), pivot(node), node.props.get(key)) {
-                ("WorldPivot", Some(pivot), _) => canonical(&Variant::CFrame(pivot)),
-                // A float color the build stores as bytes, as rbx-dom turns it into them.
-                (_, _, Some(Variant::Color3(color))) if stores_bytes(&node.class, key) => {
-                    Some(bytes(Color3uint8::from(*color)))
-                }
-                (_, _, value) => value.and_then(canonical),
-            };
-            let value = value.unwrap_or_else(|| "!".into());
+            let value = written(node, key).unwrap_or_else(|| "!".into());
             hashes.push(source_hash(&format!("p{key}={value}")));
             continue;
         }
@@ -563,6 +555,17 @@ fn state(node: &Node, keys: &[String]) -> Vec<u32> {
         hashes.push(if entries.is_empty() { 0 } else { source_hash(&entries.join("\n")) });
     }
     hashes
+}
+
+/// The files' value of `key` of a node as [`state`] writes it: "WorldPivot" its saved pivot (see
+/// [`pivot`]), a float color the build stores as bytes as rbx-dom turns it into them. None where
+/// the files do not set it, or for a type [`canonical`] skips.
+fn written(node: &Node, key: &str) -> Option<String> {
+    match (key, pivot(node), node.props.get(key)) {
+        ("WorldPivot", Some(pivot), _) => canonical(&Variant::CFrame(pivot)),
+        (_, _, Some(Variant::Color3(c))) if stores_bytes(&node.class, key) => Some(bytes(Color3uint8::from(*c))),
+        (_, _, value) => value.and_then(canonical),
+    }
 }
 
 /// Whether Studio keeps `class.key` as a byte color (a part's `Color`), not a float one.
@@ -655,7 +658,70 @@ fn canonical(value: &Variant) -> Option<String> {
     })
 }
 
+/// A synced instance as its Studio has it while a lane closes, for checking that the files hold an
+/// edit it made there (see [`crate::Tree::holds`]). Read from what its bridge reports, untrusted.
+#[derive(Debug, Default, Clone)]
+pub struct StudioState {
+    pub name: Option<String>,
+    /// Its parent's id; None where that is not synced, or it was removed.
+    pub parent: Option<Id>,
+    /// Studio no longer has it in the place.
+    pub removed: bool,
+    /// Its Source's [`source_hash`], for a script.
+    pub source: Option<u32>,
+    /// The hash of each property Studio could read and of its attributes and tags ("@"), the way a
+    /// hydrate hashes them (see [`state`]). Empty when its bridge did not hash it.
+    pub hashes: HashMap<String, u32>,
+}
+
 impl crate::Tree {
+    /// Whether the files hold what `studio` has of the node `id` for the edit `key`, as the bridge
+    /// keys an unwritten edit: a property by name, attributes as "@" and tags as "#" and the name,
+    /// "Name", "Source" and "Parent". A property counts by what the files keep it in (`Position`
+    /// in `CFrame`, see `value::saved_as`); one a shared node does not set, the files do not hold,
+    /// and of any other node the files hold its default. Attributes and tags count as one set. A
+    /// removal counts once the files removed it too. References, and anything Studio could not hash,
+    /// never count. Closing a lane counts an edit as written only by this.
+    pub fn holds(&self, id: &str, key: &str, studio: &StudioState) -> bool {
+        let node = self.node(id);
+        if key == "Parent" {
+            let parent = studio.parent.as_deref();
+            return match node {
+                None => studio.removed,
+                Some(_) => !studio.removed && parent.is_some() && parent == self.parent_id(id),
+            };
+        }
+        let Some(node) = node.filter(|_| !studio.removed) else { return false };
+        let hash_of = |key: &str, value: Option<String>| value.map(|value| source_hash(&format!("p{key}={value}")));
+        match key {
+            "Name" => studio.name.as_deref() == Some(node.name.as_str()),
+            "Source" => match node.props.get("Source") {
+                Some(Variant::String(source)) => studio.source == Some(source_hash(source)),
+                _ => false,
+            },
+            _ if key.starts_with('@') || key.starts_with('#') => {
+                let owned = node.sets_attributes() || !node.shared();
+                owned && studio.hashes.get("@") == state(node, &["@".to_string()]).first()
+            }
+            _ => {
+                let Some((saved, same)) = crate::value::saved_as(&node.class, key) else { return false };
+                let files = |saved: &str| {
+                    let set = node.props.contains_key(saved) || (saved == "WorldPivot" && pivot(node).is_some());
+                    match set {
+                        true => written(node, saved),
+                        false if node.shared() => None,
+                        false => crate::writeback::default(&node.class, saved).and_then(canonical),
+                    }
+                };
+                saved.iter().all(|saved| match studio.hashes.get(saved.as_str()) {
+                    Some(hash) => hash_of(saved, files(saved)) == Some(*hash),
+                    // Kept under a name Luau cannot read (Health_XML): the same value as Studio's own.
+                    None => same && studio.hashes.get(key).is_some_and(|h| hash_of(key, files(saved)) == Some(*h)),
+                })
+            }
+        }
+    }
+
     /// The update that gives a Studio instance the files' version of the node `id`, as a patch's
     /// `updated` entry: its properties, attributes, tags and source, of a shared instance only what
     /// the files set (see `Node::shared`). Use files sends it where a hydrate found Studio and the

@@ -1,8 +1,9 @@
 -- SPDX-License-Identifier: MPL-2.0
 -- Drives Sync.luau's edit bookkeeping outside Studio, with just enough of Roblox stubbed for it:
 -- a batch where Hangar writes one edit and refuses another, file patches that write part of an
--- instance, all of it, or fail, and two-way sync off. Closing a lane trusts this record (see
--- `opened` in Sync.luau), and no Rust test reaches it. CI runs it: `lune run tests/bridge_sync`.
+-- instance, all of it, or fail, two-way sync off and on again, and a batch Hangar never answers.
+-- Closing a lane trusts this record (see `opened` in Sync.luau), and has Hangar check what it
+-- lists against the files (the Rust close test). CI runs it: `lune run tests/bridge_sync`.
 
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
@@ -230,21 +231,46 @@ local function check(ok: boolean, what: string)
 	end
 end
 
--- The edit closing names as not accounted for, nil when every one is.
-local function unwritten(): string?
+-- What closing lists for Hangar to check against the files (see UnwrittenOf in Sync.luau).
+local function listed(): { any }
 	local found = Sync.studioOnly({ "Workspace" })
 	check(found ~= nil and found.accounted, "the record sees every edit")
-	return found.unwritten
+	return found.unwrittenEdits
+end
+
+-- The edits closing lists, as it names each and why, sorted: "" when there are none.
+local function unwritten(): string
+	local out = {}
+	for _, of in listed() do
+		for _, edit in of.edits do
+			table.insert(out, `{edit.what} {edit.why}`)
+		end
+	end
+	table.sort(out)
+	return table.concat(out, ", ")
+end
+
+-- A text's hash, as Sync.luau's sourceHash and dom.rs's source_hash work it out.
+local function hash(text: string): number
+	local out = 5381
+	for index = 1, #text do
+		out = (out * 33 + string.byte(text, index)) % 4294967296
+	end
+	return out
 end
 
 Sync.collect(false, { "Workspace" })
 task.wait()
 Sync.setOwned({})
 
--- Hangar refuses every properties change and writes the rest.
-local batches = 0
-Sync.watch(function(changes)
+-- Hangar refuses every properties change and writes the rest, unless it is down: then it never
+-- answers.
+local batches, down = 0, false
+local function sender(changes)
 	batches += 1
+	if down then
+		return nil
+	end
 	local refused = {}
 	for index, change in changes do
 		if change.kind == "properties" then
@@ -252,37 +278,62 @@ Sync.watch(function(changes)
 		end
 	end
 	return { remap = {}, adopted = {}, skipped = {}, unwritten = refused }
-end)
+end
+Sync.watch(sender)
 
 -- One batch, one edit written and one refused: the refused one stays for close.
 a.Color = "blue"
 b.Name = "Lamp2"
 Sync.flushNow()
 check(batches == 1, "one batch went")
-check(unwritten() == "Workspace.Door (Color)", `the refused Color stays, got {unwritten()}`)
+check(unwritten() == "Workspace.Door (Color) refused", `the refused Color stays, got {unwritten()}`)
 
 -- A patch writing another property of the Door leaves its Color unwritten.
 Sync.apply({ revision = 1, updated = { { id = "1", model = "door", keys = { "Transparency" } } } })
 task.wait()
-check(unwritten() == "Workspace.Door (Color)", "a partial patch keeps the refused Color")
+check(unwritten() == "Workspace.Door (Color) refused", "a partial patch keeps the refused Color")
 
 -- A patch that fails is undone whole, and so is what it would clear.
 local applied = pcall(Sync.apply, { revision = 2, updated = { { id = "1", model = "door" }, { id = "gone" } } })
 task.wait()
 check(not applied, "the patch fails")
-check(unwritten() == "Workspace.Door (Color)", "a failed patch keeps the refused Color")
+check(unwritten() == "Workspace.Door (Color) refused", "a failed patch keeps the refused Color")
 
 -- The files writing all of the Door overwrite Studio's Color.
 Sync.apply({ revision = 3, updated = { { id = "1", model = "door" } } })
 task.wait()
-check(unwritten() == nil, "the whole Door came from the files")
+check(unwritten() == "", "the whole Door came from the files")
 
 -- Two-way sync off: an edit is noted, never sent.
 Sync.watch(nil)
 b.Name = "Lamp3"
 Sync.flushNow()
 check(batches == 1, "nothing is sent with two-way sync off")
-check(unwritten() == "Workspace.Lamp3 (Name)", "an edit with two-way sync off stays for close")
+check(unwritten() == "Workspace.Lamp3 (Name) unsent", "an edit with two-way sync off stays for close")
+
+-- Closing lists the Lamp as Studio has it now, hashed the way dom.rs hashes the files' state, so
+-- Hangar counts an edit as written once the files hold it, an undone one too.
+local lamp = listed()[1]
+check(lamp.id == "2" and lamp.name == "Lamp3" and not lamp.removed, "the Lamp as Studio has it")
+check(lamp.hashes.Color == hash("pColor=s5:white"), "a property hashed as the files' state is")
+check(lamp.hashes.Transparency == hash("pTransparency=n0"), "a number in thousandths")
+check(lamp.hashes["@"] ~= nil, "its attributes and tags")
+
+-- Two-way sync on again: what was noted while it was off goes to Hangar, which writes it.
+Sync.watch(sender)
+Sync.flushNow()
+check(batches == 2, "the noted edit is sent once two-way sync is on")
+check(unwritten() == "", "Hangar wrote the Lamp's name")
+
+-- Hangar never answers a batch: its edits count as not written, as far as this Studio can tell,
+-- until closing has Hangar check them against the files. This Studio then matches the files again.
+down = true
+b.Transparency = 1
+Sync.flushNow()
+check(batches == 3, "the batch went")
+check(unwritten() == "Workspace.Lamp3 (Transparency) unanswered", `an unanswered edit stays, got {unwritten()}`)
+check(listed()[1].hashes.Transparency == hash("pTransparency=n1000"), "with Studio's value now")
+check(Sync.takeRematch() ~= nil, "this Studio matches the files again")
 
 Sync.unwatch()
 check(#warnings == 0, `no warnings: {table.concat(warnings, "; ")}`)

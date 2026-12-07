@@ -114,8 +114,9 @@ file holds, made with instance, run_luau or by hand, as models in .hangar/unsave
 as TerrainRegions when it may have changed (after Luau naming Terrain or a Terrain tool). Its Studio closes only when \
 every edit there is accounted for: written to a file by two-way sync, saved that way, or overwritten by the files. \
 Anything else keeps it open, naming the first such edit: a service property or attribute changed in Studio (set \
-that value on the service in the project, $properties or $attributes, so it syncs), an edit two-way sync did not \
-write (make it in the files), or in a published lane an edit to the published place's own instances (keep it with \
+that value on the service in the project, $properties or $attributes, so it syncs), an edit the files do not hold \
+(make it in the files; one made while two-way sync was off goes once it is on), or in a published lane an edit to \
+the published place's own instances (keep it with \
 instance save or a copy, File > Save to File As, never by publishing a lane's Studio; Ctrl+S saves only Hangar's \
 copy, which the next lane open replaces). When Hangar cannot save or tell, the Studio stays open; lane close with \
 discard true closes it anyway, losing that. A lane's journal outlives it; when it keeps a file \

@@ -759,14 +759,15 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
     assert!(asking.join().unwrap().is_err());
 
     // In any lane, every edit is accounted for only where its bridge saw them all from the start:
-    // not through an older bridge's record. Nothing accounts for an edit two-way sync did not
-    // write, nor for a service's own edit (the bridge's state at open takes in Hangar's writes).
+    // not through an older bridge's record. Nothing accounts for an edit an earlier build names as
+    // unwritten, unchecked, nor for a service's own edit (the bridge's state at open takes in
+    // Hangar's writes).
     let services = json!([{ "service": 5 }, { "service": "Lighting", "attribute": "Mood" }]);
     let door = "Workspace.Door (properties)";
     for (accounted, unwritten, edited) in [
         (true, None, None),
         (false, None, Some(Edited::Untracked)),
-        (true, Some(door), Some(Edited::Unwritten(door.into()))),
+        (true, Some(door), Some(Edited::Unwritten(door.into(), NotWritten::Refused))),
         (true, None, Some(Edited::Service("Lighting (attribute Mood)".into()))),
     ] {
         let asking = ask();
@@ -778,6 +779,36 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
         let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
         assert_eq!(found.edited, edited, "accounted: {accounted}, unwritten: {unwritten:?}");
         assert_eq!(found.unchecked, None);
+    }
+
+    // Each edit the bridge lists as unwritten is checked against the files as the lane closes: one
+    // they hold now counts as written, however it got there (undone with two-way sync off, or sent
+    // in a batch Hangar did not answer), and an alias by what the files keep it in (Enabled in
+    // Disabled, a script's default here).
+    let (main, script) = (main_id(&server, &lane), "ServerScriptService.Main");
+    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+    let service = sync.tree().hydrate()["children"][0]["id"].clone();
+    let hash = hangar_sync::source_hash;
+    let unwritten = |why| Some(Edited::Unwritten(script.into(), why));
+    for (key, state, why, edited) in [
+        ("Source", json!({ "source": hash("print(1)") }), "refused", None),
+        ("Source", json!({ "source": hash("print(2)") }), "refused", unwritten(NotWritten::Refused)),
+        ("Enabled", json!({ "hashes": { "Disabled": hash("pDisabled=f") } }), "unsent", None),
+        ("Enabled", json!({ "hashes": { "Disabled": hash("pDisabled=t") } }), "unsent", unwritten(NotWritten::Unsent)),
+        ("Parent", json!({ "parent": service }), "unanswered", None),
+        ("Parent", json!({ "removed": true }), "unanswered", unwritten(NotWritten::Unanswered)),
+        ("@Mood", json!({ "hashes": { "@": 0 } }), "refused", None),
+        ("Name", json!({ "name": "Main2" }), "refused", unwritten(NotWritten::Refused)),
+    ] {
+        let asking = ask();
+        let unsaved = command();
+        let mut entry = json!({ "id": &main, "name": "Main", "edits": { key: { "what": script, "why": why } } });
+        entry.as_object_mut().unwrap().extend(state.as_object().unwrap().clone());
+        let known = json!({ "known": true, "groups": 0, "published": false, "accounted": true,
+            "unwrittenEdits": [entry], "services": [] });
+        server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+        let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+        assert_eq!(found.edited, edited, "{key} with {state}");
     }
 
     // An older build leaves out `accounted`, so closing goes by what it reports and names what it

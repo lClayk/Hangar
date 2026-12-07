@@ -2082,7 +2082,7 @@ impl Engine {
                          asked."
                     ),
                     Edited::Untracked | Edited::Older => LOST_UNTRACKED.to_string(),
-                    Edited::Unwritten(changed) => {
+                    Edited::Unwritten(changed, _) => {
                         format!("Its edits two-way sync did not write, first {changed}, are lost, as discard asked.")
                     }
                     Edited::Service(changed) => {
@@ -2611,10 +2611,23 @@ fn edited(changed: &Edited) -> String {
                     what matters with instance save, or make it in the files"
                 .to_string();
         }
-        Edited::Unwritten(changed) => {
+        Edited::Unwritten(changed, hangar_server::NotWritten::Refused) => {
             return format!(
                 "Its Studio made an edit two-way sync did not write to the files (first {changed}; the place's log \
                  says why). To keep it, make that change in the files, so Hangar writes it from there"
+            );
+        }
+        Edited::Unwritten(changed, hangar_server::NotWritten::Unsent) => {
+            return format!(
+                "Two-way sync was off when its Studio made an edit, so it never reached the files (first {changed}). \
+                 To keep it, turn two-way sync on, which sends it, or make that change in the files"
+            );
+        }
+        Edited::Unwritten(changed, hangar_server::NotWritten::Unanswered) => {
+            return format!(
+                "Its Studio made an edit Hangar did not answer for when it was sent, and the files do not hold it \
+                 (first {changed}). To keep it, make it again in Studio so two-way sync sends it, or make that \
+                 change in the files"
             );
         }
         Edited::Service(changed) => {

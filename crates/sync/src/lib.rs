@@ -47,7 +47,7 @@ use serde_json::{Value, json};
 use snapshot::{Builder, Node};
 use vfs::{Vfs, normalize};
 
-pub use dom::{ID_ATTRIBUTE, PIVOT_ATTRIBUTE, read_binary, source_hash};
+pub use dom::{ID_ATTRIBUTE, PIVOT_ATTRIBUTE, StudioState, read_binary, source_hash};
 pub use import::{ImportRoot, Imported, import};
 pub use journal::{JOURNAL_BYTES, JOURNAL_ENTRIES, journal_holds_deletion, keep_in_journal, stamp};
 pub use project::{PlaceRules, ProjectInfo, is_project_file, project_info};

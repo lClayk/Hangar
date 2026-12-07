@@ -127,6 +127,35 @@ fn unsaved(class: &str, property: &str) -> Option<Unsaved> {
     })
 }
 
+/// The properties the files keep Studio's `class.key` in, as builds and patches name them, and
+/// whether the one holds the same value under another name: itself when place files save it, or
+/// what an alias, an unsaved or a migrated property is kept as (`Position` in `CFrame`, `BrickColor`
+/// as `Color`, `Font` as `FontFace`). A Model's `WorldPivot` stays itself, as the hydrate compares
+/// its saved pivot. None for one kept nowhere. Closing a lane checks an edit by these (see
+/// `Tree::holds`).
+pub(crate) fn saved_as(class: &str, key: &str) -> Option<(Vec<String>, bool)> {
+    let (_, prop) = descriptor(class, key)?;
+    if let PropertyKind::Alias { alias_for } = &prop.kind {
+        return saved_as(class, alias_for);
+    }
+    let one = |name: &str, same: bool| Some((vec![name.to_string()], same));
+    match unsaved(class, key) {
+        Some(Unsaved::Position | Unsaved::Orientation | Unsaved::Rotation) => return one("CFrame", false),
+        Some(Unsaved::Pivot) => return one(key, true),
+        Some(Unsaved::Renamed(name)) => return one(name, true),
+        Some(Unsaved::Negated(name) | Unsaved::Color(name)) => return one(name, false),
+        Some(Unsaved::Dropped) => return None,
+        None => {}
+    }
+    match serialization(prop)? {
+        PropertySerialization::Migrate(migration) => {
+            Some((migration.new_property_names().iter().map(|name| name.to_string()).collect(), false))
+        }
+        PropertySerialization::DoesNotSerialize => None,
+        _ => one(key, true),
+    }
+}
+
 /// A rotation from degrees about X, Y and Z, turned in Y, X, Z order (`yxz`) or X, Y, Z order.
 fn rotation(degrees: Vector3, yxz: bool) -> Matrix3 {
     let [x, y, z] = [degrees.x, degrees.y, degrees.z].map(|d| f64::from(d).to_radians());

@@ -1049,7 +1049,7 @@ end
 -- terrainTiles and unsaved.rs), in as many posts as MAX_UNSAVED_BYTES takes. `groups` and `terrain`
 -- in the reply count what was posted, so Hangar can tell it all arrived. Edits on their way to the
 -- files go first, so nothing two-way sync takes is saved twice. `known` false: this Studio cannot
--- tell, and nothing is posted. `published`, `changed`, `accounted`, `unwritten`, `cleared`,
+-- tell, and nothing is posted. `published`, `changed`, `accounted`, `unwrittenEdits`, `cleared`,
 -- `terrainUnchecked` and `services`: see Sync.studioOnly.
 local function unsaved(_args)
 	Sync.flushNow()
@@ -1104,7 +1104,7 @@ local function unsaved(_args)
 		published = found.published,
 		changed = found.changed,
 		accounted = found.accounted,
-		unwritten = found.unwritten,
+		unwrittenEdits = found.unwrittenEdits,
 		cleared = found.cleared,
 		terrainUnchecked = found.terrainUnchecked,
 		services = found.services,
@@ -2040,8 +2040,9 @@ local syncProblem: string? = nil
 
 -- Post a batch of this Studio's edits to Hangar and answer its reply: new ids for what was renamed,
 -- moved and added, and what was not written. A batch too large to send goes edit by edit, each
--- reply counted back to its place in the batch. nil when Hangar's answer is lost, after which Sync
--- matches the files again.
+-- reply counted back to its place in the batch. nil when Hangar's answer is lost, even to part of
+-- the batch: Sync then matches the files again, and counts the batch's edits as not written until
+-- closing checks them against the files.
 local function sendChanges(changes: { any }): any?
 	local encoded, json = pcall(HttpService.JSONEncode, HttpService, { synced = synced, changes = changes })
 	if not encoded or #json > MAX_CHANGES_BYTES then

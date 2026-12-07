@@ -19,7 +19,9 @@ use hangar_control::{FilesSynced, LuauContext, ReadOutput, Render, Rendered, Run
 pub use hangar_core::discover::project_file;
 pub use hangar_core::{Divergence, DivergenceKind, Keep, StudioWrite};
 use hangar_core::{OpenStudio, Selected, StudioSync, SyncState, SyncStatus};
-use hangar_sync::{Added, Change, FileAction, FileError, Format, ImportRoot, Patch, SetRef, Tree, Watcher, WriteBack};
+use hangar_sync::{
+    Added, Change, FileAction, FileError, Format, ImportRoot, Patch, SetRef, StudioState, Tree, Watcher, WriteBack,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -366,13 +368,24 @@ pub enum Edited {
     /// In a published lane, its bridge is an older build that did not watch the place's own
     /// instances from the start, so it cannot tell.
     Older,
-    /// An edit to a synced instance that two-way sync did not write, as "<instance> (<kind>)",
-    /// until the files write that instance.
-    Unwritten(String),
+    /// An edit to a synced instance that the files do not hold, as "<instance> (<kind>)", and why
+    /// two-way sync did not write it.
+    Unwritten(String, NotWritten),
     /// A service property or attribute that Studio changed, as "<service> (<property>)" or
     /// "<service> (attribute <name>)": Studio cannot copy a service and two-way sync never writes
     /// its properties, so only Hangar's write from the files covers it.
     Service(String),
+}
+
+/// Why two-way sync did not write an edit (see `Edited::Unwritten`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotWritten {
+    /// Hangar refused it; the place's log says why.
+    Refused,
+    /// Two-way sync was off when Studio made it, so it was never sent. Turning it on sends it.
+    Unsent,
+    /// Hangar never answered the batch it went in, so it may not have been written.
+    Unanswered,
 }
 
 /// The children that live only in a Studio under one parent, as one binary model.
@@ -2445,8 +2458,12 @@ impl Server {
             (Some(what), _) if published => Some(Edited::First(what)),
             _ if older && published && !tracked => Some(Edited::Older),
             _ if !older && !accounted => Some(Edited::Untracked),
-            (_, Some(what)) => Some(Edited::Unwritten(what)),
-            _ => Self::service_edit(edits).map(|what| Edited::Service(clip(&what))),
+            // An older build names its first unwritten edit, unchecked.
+            (_, Some(what)) => Some(Edited::Unwritten(what, NotWritten::Refused)),
+            _ => match self.unwritten_edit(bridge, &reply) {
+                Some((what, why)) => Some(Edited::Unwritten(clip(&what), why)),
+                None => Self::service_edit(edits).map(|what| Edited::Service(clip(&what))),
+            },
         };
         let decode = |data: &str| base64::engine::general_purpose::STANDARD.decode(data);
         let (mut models, mut terrain) = (Vec::new(), Vec::new());
@@ -2480,6 +2497,36 @@ impl Server {
         }
         let known = Unsaved { models, terrain, cleared, terrain_unchecked, published, edited, unchecked };
         Ok(StudioOnly::Known(known))
+    }
+
+    /// The first edit a bridge's `unsaved` reply lists as unwritten (`unwrittenEdits`, see
+    /// UnwrittenOf in Sync.luau) that the files of its target do not hold now (see `Tree::holds`),
+    /// with why two-way sync did not write it. Every one counts where the target does not sync with
+    /// Hangar now. Checked once, as the lane closes. Untrusted: an entry with no id is skipped.
+    fn unwritten_edit(&self, bridge: u64, reply: &Value) -> Option<(String, NotWritten)> {
+        const MAX_INSTANCES: usize = 100_000;
+        let listed = reply.get("unwrittenEdits")?.as_array()?;
+        let sync = {
+            let state = self.lock();
+            let target = state.bridges.get(&bridge).and_then(|b| b.target.clone());
+            target.and_then(|id| state.targets.get(&id)?.hangar.clone())
+        };
+        // Taken once the server's lock is let go (see HangarSync).
+        let tree = sync.as_ref().map(|sync| sync.tree());
+        listed.iter().take(MAX_INSTANCES).find_map(|entry| {
+            let id = entry.get("id")?.as_str()?;
+            let studio = studio_state(entry);
+            entry.get("edits")?.as_object()?.iter().find_map(|(key, edit)| {
+                let held = tree.as_ref().is_some_and(|tree| tree.holds(id, key, &studio));
+                let why = match edit.get("why").and_then(Value::as_str) {
+                    Some("unsent") => NotWritten::Unsent,
+                    Some("unanswered") => NotWritten::Unanswered,
+                    _ => NotWritten::Refused,
+                };
+                let what = edit.get("what").and_then(Value::as_str).unwrap_or(key.as_str());
+                (!held).then(|| (what.to_string(), why))
+            })
+        })
     }
 
     /// The first of `edits`, the service edits a bridge's `unsaved` reply lists, as `Edited::Service`
@@ -3042,6 +3089,25 @@ impl Applied {
             self.capped = poll.diverged.as_ref().is_some_and(|d| d.capped);
         }
         self
+    }
+}
+
+/// What an `unwrittenEdits` entry of a bridge's `unsaved` reply says of its instance now (see
+/// `StudioState`). Untrusted: a value of the wrong type is left out, a hash outside 32 bits too.
+fn studio_state(entry: &Value) -> StudioState {
+    let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_string);
+    // Luau's numbers may arrive as floats.
+    let hash = |value: &Value| {
+        let n = value.as_f64().filter(|n| n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n))?;
+        Some(n as u32)
+    };
+    let hashes = entry.get("hashes").and_then(Value::as_object).into_iter().flatten();
+    StudioState {
+        name: text("name"),
+        parent: text("parent"),
+        removed: entry.get("removed") == Some(&Value::Bool(true)),
+        source: entry.get("source").and_then(hash),
+        hashes: hashes.filter_map(|(key, value)| Some((key.clone(), hash(value)?))).collect(),
     }
 }
 

@@ -92,12 +92,12 @@ type ServiceState = { [string]: any }
 -- `changed`: in a published lane, the first edit seen to the place's own
 -- instances, which closing cannot save (see watchOpened). `services`: the exported services' own
 -- state then, by name, which Hangar's writes from the files move along (see absorb). `unwritten`:
--- edits to synced instances two-way sync did not write (or, with it off, never sent; see
--- keepUnsent), by id and what changed (keyed as Dirty's `props`, or "Name", "Source", "Parent"),
--- each as Studio names it, until the files write that much of the instance (see noteWrites and
--- overwritten). A record an older bridge left lacks `unwritten` or `services`, so an edit made
--- before the update may have gone unseen: closing says it cannot tell. Kept in `shared` too, which
--- a reloaded plugin (an updated bridge) finds again.
+-- edits to synced instances two-way sync did not write (see Unwritten), by id and what changed
+-- (keyed as Dirty's `props`, or "Name", "Source", "Parent"), each as Studio names it, until the
+-- files write that much of the instance (see noteWrites and overwritten); closing has Hangar check
+-- the rest against the files (see Sync.studioOnly). A record an older bridge left lacks
+-- `unwritten` or `services`, so an edit made before the update may have gone unseen: closing says
+-- it cannot tell. Kept in `shared` too, which a reloaded plugin (an updated bridge) finds again.
 -- Nil when this Studio opened no such build (Rojo, Argon) or `shared` did not outlive a reload.
 type Opened = {
 	place: DataModel,
@@ -109,8 +109,14 @@ type Opened = {
 	ranLuau: boolean?,
 	changed: string?,
 	services: { [string]: ServiceState }?,
-	unwritten: { [string]: { [string]: string } }?,
+	unwritten: { [string]: { [string]: Unwritten } }?,
 }
+-- Why an edit two-way sync did not write is in the close record (see Opened): Hangar refused it,
+-- two-way sync was off so it was never sent (see keepUnsent, and sendUnsent once it is on), or
+-- Hangar did not answer the batch it went in, so it may or may not be in the files.
+export type Why = "refused" | "unsent" | "unanswered"
+-- An edit in the close record: how closing names it (see described), and why it is there.
+export type Unwritten = { what: string, why: Why }
 local OPENED_KEY = "HangarOpened"
 local opened: Opened? = nil
 -- Defined with the properties they read (see propertiesOf).
@@ -260,6 +266,14 @@ local function openedBefore(): Opened?
 	local editsKept = either(kept.changed, "string") and either(kept.unwritten, "table")
 	if not (terrainKept and editsKept and either(kept.services, "table")) then
 		return nil
+	end
+	-- An earlier build kept how closing names an edit alone, for one Hangar refused.
+	for _, kinds in kept.unwritten or {} do
+		for key, entry in if type(kinds) == "table" then kinds else {} do
+			if type(entry) == "string" then
+				kinds[key] = { what = entry, why = "refused" }
+			end
+		end
 	end
 	return kept :: Opened
 end
@@ -883,7 +897,7 @@ end
 
 -- Drop from `kinds`, an instance's unwritten edits (see Opened), what `written` covers. True when
 -- none are left.
-local function clear(kinds: { [string]: string }, written: Written, refs: { [string]: boolean }): boolean
+local function clear(kinds: { [string]: Unwritten }, written: Written, refs: { [string]: boolean }): boolean
 	for key in kinds do
 		if covers(written, key, refs) then
 			kinds[key] = nil
@@ -1148,7 +1162,7 @@ local function adopt(reply: any, instancesOf: { [number]: { Instance } }, additi
 		local moving: { [string]: Instance } = {}
 		-- Edits not written move with their instance's id (see noteWrites).
 		local unwritten = if opened then opened.unwritten else nil
-		local carried: { [string]: { [string]: string } } = {}
+		local carried: { [string]: { [string]: Unwritten } } = {}
 		for _, pair in reply.remap do
 			if type(pair) == "table" and type(pair[1]) == "string" and type(pair[2]) == "string" then
 				local instance = ids[pair[1]]
@@ -1225,8 +1239,8 @@ local function described(instance: Instance, key: string, kind: string): string
 end
 
 -- Note in the close record `keys` of `instance` (see Opened), changed in a change `kind`, as not
--- written. A service's own state is compared at close instead (see Sync.studioOnly).
-local function keepUnwritten(instance: Instance, keys: { [string]: boolean }, kind: string, id: string?)
+-- written, for `why`. A service's own state is compared at close instead (see Sync.studioOnly).
+local function keepUnwritten(instance: Instance, keys: { [string]: boolean }, kind: string, why: Why, id: string?)
 	local unwritten = if opened then opened.unwritten else nil
 	id = id or idOf[instance]
 	if not unwritten or not id or instance.Parent == game or next(keys) == nil then
@@ -1234,19 +1248,20 @@ local function keepUnwritten(instance: Instance, keys: { [string]: boolean }, ki
 	end
 	local kinds = unwritten[id] or {}
 	for key in keys do
-		kinds[key] = kinds[key] or described(instance, key, kind)
+		local entry = kinds[key]
+		kinds[key] = { what = if entry then entry.what else described(instance, key, kind), why = why }
 	end
 	unwritten[id] = kinds
 end
 
 -- Note which of `changes`, sent for `sent` by position, Hangar wrote, as its `reply` says
--- (`unwritten`, by position): what a change two-way sync did not write changed stays in the record
--- until the files write that much of its instance (see overwritten), or Studio's next change that
--- covers it is written. A service's own properties are never written: closing compares them (see
--- Sync.studioOnly), with attributes written taken into its state at open. Additions not written
--- stay Studio-only, saved as models at close, as is an instance that left sync. What the files
--- wrote while the batch waited is theirs already.
-local function noteWrites(reply: any, changes: { any }, sent: { [number]: Sent })
+-- (`unwritten`, by position, kept for `why`): what a change two-way sync did not write changed
+-- stays in the record until the files write that much of its instance (see overwritten), or
+-- Studio's next change that covers it is written. A service's own properties are never written:
+-- closing compares them (see Sync.studioOnly), with attributes written taken into its state at
+-- open. Additions not written stay Studio-only, saved as models at close, as is an instance that
+-- left sync. What the files wrote while the batch waited is theirs already.
+local function noteWrites(reply: any, changes: { any }, sent: { [number]: Sent }, why: Why)
 	local record = opened
 	local unwritten = if record then record.unwritten else nil
 	if not record or not unwritten then
@@ -1284,7 +1299,7 @@ local function noteWrites(reply: any, changes: { any }, sent: { [number]: Sent }
 					keys[key] = true
 				end
 			end
-			keepUnwritten(instance, keys, change.kind, id)
+			keepUnwritten(instance, keys, change.kind, why, id)
 		elseif unwritten[id] and clear(unwritten[id], entry.writes or entry.keys, refs) then
 			unwritten[id] = nil
 		end
@@ -1297,20 +1312,51 @@ end
 local function keepUnsent()
 	for instance, what in dirty do
 		if what.name then
-			keepUnwritten(instance, { Name = true }, "name")
+			keepUnwritten(instance, { Name = true }, "name", "unsent")
 		end
 		if what.source then
-			keepUnwritten(instance, { Source = true }, "source")
+			keepUnwritten(instance, { Source = true }, "source", "unsent")
 		end
-		keepUnwritten(instance, what.props or {}, "properties")
-		keepUnwritten(instance, what.refs or {}, "refs")
+		keepUnwritten(instance, what.props or {}, "properties", "unsent")
+		keepUnwritten(instance, what.refs or {}, "refs", "unsent")
 	end
 	for instance in relocated do
 		if instance.Parent ~= parentAt[instance] then
-			keepUnwritten(instance, { Parent = true }, if instance.Parent then "moved" else "removed")
+			keepUnwritten(instance, { Parent = true }, if instance.Parent then "moved" else "removed", "unsent")
 		end
 	end
 	dirty, relocated, added, refused = {}, {}, {}, {}
+end
+
+-- Two-way sync is on (again): what keepUnsent noted while it was off goes to Hangar as if just
+-- made, and stays in the record, as not answered yet, until Hangar answers for it (see noteWrites).
+-- Nothing to do in a lane that never had two-way sync off, so it costs nothing on every poll.
+local function sendUnsent()
+	local unwritten = if opened then opened.unwritten else nil
+	if applying > 0 or not watching then
+		return
+	end
+	for id, kinds in unwritten or {} do
+		local instance = ids[id]
+		if not instance then
+			continue
+		end
+		for key, entry in kinds do
+			if entry.why ~= "unsent" then
+				continue
+			end
+			entry.why = "unanswered"
+			if key == "Name" then
+				mark(instance, "name")
+			elseif key == "Source" then
+				mark(instance, "source")
+			elseif key == "Parent" then
+				moved(instance)
+			else
+				markKey(instance, if propertiesOf(instance.ClassName).refs[key] then "refs" else "props", key)
+			end
+		end
+	end
 end
 
 -- Whether a synced instance moved into a new one not sent yet: it moves once that has an id.
@@ -1480,12 +1526,18 @@ flush = function(): boolean
 	local answered, reply = pcall(sender, changes)
 	sending = false
 	if not answered or type(reply) ~= "table" then
-		-- Hangar may have written them and given ids this Studio never heard.
+		-- Hangar may have written them and given ids this Studio never heard. Whether it did, closing
+		-- has it check against the files (see Sync.studioOnly); until then each counts as not written.
+		local all = {}
+		for index in sent do
+			table.insert(all, index)
+		end
+		noteWrites({ unwritten = all }, changes, sent, "unanswered")
 		rematch("Hangar did not answer this Studio's last edits")
 		return false
 	end
 	adopt(reply, instancesOf, additions)
-	noteWrites(reply, changes, sent)
+	noteWrites(reply, changes, sent, "refused")
 	-- What waited on an id it now has, or on this batch, goes in the next one.
 	if waiting() then
 		schedule()
@@ -1533,9 +1585,15 @@ function Sync.watch(sender: ((changes: { any }) -> any?)?)
 	end
 	send = sender
 	if watching then
+		if sender then
+			sendUnsent()
+		end
 		return
 	end
 	watching = true
+	if sender then
+		sendUnsent()
+	end
 	for _, instance in ids do
 		watchOne(instance)
 	end
@@ -2637,7 +2695,8 @@ export type StudioOnly = { parent: Instance, children: { Instance } }
 -- copy, even where a file sets Terrain's properties. `cleared`: it changed to no cells at all.
 -- `terrainUnchecked`: Terrain has cells and is not saved, though agent Luau ran (see Sync.luauRan).
 -- `published` and `changed`: see opened. `accounted`: the record saw every edit since the place
--- opened (see opened). `unwritten`: an edit two-way sync did not write, as Studio names it.
+-- opened (see opened). `unwrittenEdits`: each instance with edits two-way sync did not write, for
+-- Hangar to check against the files (see UnwrittenOf).
 -- `services`: each service property and attribute that differs from its state at open, which
 -- Hangar's own writes from the files move along (see absorb): Studio cannot copy a service and two-way
 -- sync never writes its properties, so each is an edit closing loses.
@@ -2649,18 +2708,62 @@ export type Unsaved = {
 	published: boolean,
 	changed: string?,
 	accounted: boolean,
-	unwritten: string?,
+	unwrittenEdits: { UnwrittenOf },
 	services: { ServiceEdit },
 }
 -- A service's property or attribute that changed in this Studio (see Unsaved).
 export type ServiceEdit = { service: string, property: string?, attribute: string? }
 
+-- An instance with edits in the close record (see Opened), for Hangar to check against the files
+-- as the lane closes (see Unsaved), so an edit the files hold now counts as written however it got
+-- there: its id, its edits by key, and the instance as this Studio has it now. `parent`: its
+-- parent's id, nil where that is not synced; `removed`: it is out of the place. `source` and
+-- `hashes`: its Source's sourceHash, and the hash of each property it reads and of its attributes
+-- and tags ("@"), as a hydrate hashes them (see hashesOf); only for the first MAX_HASHED.
+export type UnwrittenOf = {
+	id: string,
+	edits: { [string]: Unwritten },
+	name: string?,
+	parent: string?,
+	removed: boolean,
+	source: number?,
+	hashes: { [string]: number }?,
+}
+-- Most instances closing hashes (see UnwrittenOf). Hangar cannot check the edits of the rest, so
+-- they stay unwritten.
+local MAX_HASHED = 500
+
+local function unwrittenOf(id: string, edits: { [string]: Unwritten }, hashed: boolean): UnwrittenOf
+	local instance = ids[id]
+	local found: UnwrittenOf = { id = id, edits = edits, removed = instance == nil or instance.Parent == nil }
+	if not instance then
+		return found
+	end
+	found.name = instance.Name
+	found.parent = if instance.Parent then idOf[instance.Parent] else nil
+	if hashed then
+		local keys = { "@" }
+		for key in propertiesOf(instance.ClassName).tracked do
+			table.insert(keys, key)
+		end
+		local hashes: { [string]: number } = {}
+		for index, hash in hashesOf(instance, keys) do
+			hashes[keys[index]] = hash
+		end
+		found.hashes = hashes
+		if instance:IsA("LuaSourceContainer") then
+			found.source = sourceHash((instance :: any).Source)
+		end
+	end
+	return found
+end
+
 -- What lives only in this Studio, which no file holds (bridge 21): under the services `containers`
 -- names, each instance neither in the map nor in the baseline, under the nearest one that is, by
 -- that parent, and Terrain when it changed. What cannot be saved (not Archivable) is left out. Nil
 -- when this Studio cannot tell (see opened). Edits to baseline instances are only noted, in a
--- published lane (`changed`), as are edits two-way sync did not write (`unwritten`), and services'
--- own edits listed (`services`).
+-- published lane (`changed`), edits two-way sync did not write listed for Hangar to check
+-- (`unwrittenEdits`), and services' own edits listed (`services`).
 function Sync.studioOnly(containers: { string }): Unsaved?
 	local record = opened
 	if not record then
@@ -2692,12 +2795,11 @@ function Sync.studioOnly(containers: { string }): Unsaved?
 	Sync.checkTerrain()
 	local cells = cellsOf(terrain)
 	local changed = record.terrainChanged == true or cells ~= record.cells
-	local unwrittenEdit: string? = nil
-	for _, kinds in record.unwritten or {} do
-		local _, what = next(kinds)
-		unwrittenEdit = what
-		break
+	local unwrittenEdits: { UnwrittenOf } = {}
+	for id, edits in record.unwritten or {} do
+		table.insert(unwrittenEdits, unwrittenOf(id, edits, #unwrittenEdits < MAX_HASHED))
 	end
+	table.clear(hashedTexts)
 	local edits: { ServiceEdit } = {}
 	local before, now = record.services or {}, stateOfServices(containers)
 	for _, name in containers do
@@ -2731,7 +2833,7 @@ function Sync.studioOnly(containers: { string }): Unsaved?
 		published = record.published,
 		changed = record.changed,
 		accounted = record.unwritten ~= nil and record.services ~= nil,
-		unwritten = unwrittenEdit,
+		unwrittenEdits = unwrittenEdits,
 		services = edits,
 	}
 end

@@ -207,7 +207,8 @@ Bridge 5 adds:
   false while the target does not sync, two-way sync is off, the Studio chooses a side, or Hangar
   has no target for the Studio (a removed place, a restarted Hangar). Off, the bridge sends
   nothing; in a Studio that opened Hangar's build it keeps watching synced instances and notes
-  each edit as unwritten for close (below), else it disconnects its watchers.
+  each edit as unwritten for close (below), and sends what it noted once it is true again; else it
+  disconnects its watchers.
 - `"diverged": { "differs": ["id"], "missing": ["id"], "extra": [{ "key": "x1", "parent": "id",
   "name": "Spare", "className": "Script" }] }` in the poll after a hydrate. `key` names a
   Studio-only instance until the next hydrate.
@@ -809,11 +810,16 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   `AttributeChanged` and CollectionService's tag signals, dropped at the first edit; not a Camera
   or what is in it, what is not Archivable, computed or world-space properties but a Model's
   `WorldPivot`, markers or Hangar's own changes) and records the first edit. In any lane the record
-  also keeps the edits to synced instances that two-way sync did not write (`unwritten` in the
-  reply to their batch, or every edit while two-way sync is off), by id and by what changed (each
-  property, attribute and tag, the name, Source, or the parent), until a patch or Use files writes
-  that much of the instance from the files, or Studio's next change covering it is written; a
-  patch that fails changes none of it; and the exported services' own state at open: each property a
+  also keeps the edits to synced instances that two-way sync did not write, by id and by what
+  changed (each property, attribute and tag, the name, Source, or the parent), with why: refused
+  (`unwritten` in the reply to their batch), unsent (made while two-way sync is off; sent once it
+  is on again), or unanswered (a batch Hangar did not answer, which it may have written). Each
+  stays until a patch or Use files writes that much of the instance from the files, or Studio's
+  next change covering it is written; a patch that fails changes none of it. At close Hangar checks
+  what is left against the files (`Tree::holds`), so an edit the files hold now counts as written
+  however it got there (set back with two-way sync off, a lost answer, an alias the files keep
+  under its saved name, such as `Position` in `CFrame`). The record also keeps the exported
+  services' own state at open: each property a
   service saves and a plugin can set, but aliases (Lighting's `ClockTime` counts as its
   `TimeOfDay`), references, world-space ones and `ShowDevelopmentGui` (View > UI toggles it), and
   each attribute but markers. Studio cannot copy a service and two-way sync never writes its
@@ -826,26 +832,30 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   noted, in Luau's `shared` table, which a reloaded bridge finds again. A place file built
   over the published place carries `HangarBase = "published"` on ServerStorage beside the token,
   which the bridge removes. It answers `{ "known", "groups", "terrain", "published", "changed",
-  "accounted", "unwritten", "cleared", "services" }`; `groups` and `terrain` count the models and
+  "accounted", "unwrittenEdits", "cleared", "services" }`; `groups` and `terrain` count the models and
   tiles it posted, and close stays open when fewer arrived;
   `known` is false without a baseline (Rojo, Argon, or a
   reload that `shared` did not outlive), `changed` names a published lane's first edit,
   `accounted` says the record saw every edit since the Studio opened (a record an older bridge left
   in `shared` lacks the unwritten edits or the services' state, so Hangar cannot tell),
-  `unwritten` names the first edit two-way sync did not
-  write, `cleared` says Terrain lost every cell, and `services` lists each service property and
+  `unwrittenEdits` lists each instance with edits two-way sync did not write as `{ "id", "edits":
+  { "<key>": { "what", "why" } }, "name", "parent", "removed", "source", "hashes" }`: its edits by
+  key, and the instance now (its parent's id, its Source's hash, and each property's hash and "@"
+  for its attributes and tags, as a hydrate hashes them; hashes for the first 500 only). Hangar
+  compares those with the files and names the first edit they do not hold, saying why it went
+  unwritten. `cleared` says Terrain lost every cell, and `services` lists each service property and
   attribute that differs from the state at open, as `{ "service", "property" }` or `{ "service",
   "attribute" }`, each an edit closing loses. The app
   writes each group to `.hangar/unsaved/<time>/<parent>.rbxm` and Terrain to `Terrain.rbxm` there
   (tiles to `Terrain 1.rbxm` and on),
   in the lane's folder (`crates/places/src/unsaved.rs`). When the bridge is older, does not answer,
-  answers `known` false, `changed`, `accounted` false, `unwritten`, a service edit, or the write fails, the
+  answers `known` false, `changed`, `accounted` false, an edit the files do not hold, a service edit, or the write fails, the
   Studio stays open, unless the agent's `lane close` passed `discard` (which still saves the rest). No answer from a Studio that never
   reported closes it only when Hangar opened it hidden since it last started; studios.json keeps
   each lane's sync mode, so a Rojo or Argon lane says it cannot tell, after a restart too. A hidden
   Studio kept open that no session holds is shown.
 - **Older builds of 21.** A lane opened while a bridge update waits for every Studio to close runs
-  the previous build, whose reply lacks `accounted` (and `unwritten`; the oldest lack `services`
+  the previous build, whose reply lacks `accounted` (and its unwritten edits; the oldest lack `services`
   too). Closing then goes by what that build reports, as it did (`Unchecked`): its models, Terrain
   and any services it lists, and in a published lane `changed`, where a reply without `tracked`
   cannot tell (`Edited::Older`). The close reply says which checks it could not make. Idle close
