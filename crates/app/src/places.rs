@@ -932,7 +932,7 @@ pub fn output_text(
     };
     let actionable = unfolded && line.level >= Level::Warning;
     div().flex().flex_col().flex_1().min_w_0().gap(px(4.)).child(text).when(actionable, |d| {
-        let prompt = fix_prompt(agent, index);
+        let id = agent.id;
         d.child(
             // The log is monospace; its buttons are not.
             div().flex().pb(px(4.)).font_family(FONT).child(
@@ -940,7 +940,11 @@ pub fn output_text(
                     .tip(tip("Copy a prompt with this error, its stack and the code around it"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));
+                        // Made on the click, not each frame: it reads the scripts it quotes.
+                        let agents = this.account.workspaces.iter().flat_map(|w| &w.agents);
+                        let agent = agents.filter(|a| a.id == id).find(|a| index < a.output.len());
+                        let Some(prompt) = agent.map(|agent| fix_prompt(agent, index)) else { return };
+                        cx.write_to_clipboard(ClipboardItem::new_string(prompt));
                         this.toast("Prompt copied", cx);
                     })),
             ),

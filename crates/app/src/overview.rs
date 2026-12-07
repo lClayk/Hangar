@@ -1086,14 +1086,22 @@ fn activity_row(
 /// How many Activity events show at first, and how many more each "Show older" adds.
 pub const ACTIVITY_PAGE: usize = 200;
 
-/// What agents did in the games in scope, newest first, filtered by kind, agent and errors.
-pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+/// Activity's filter as it applies: an agent filter whose agent left the games in view (removed,
+/// or another game picked) lapses.
+fn activity_filter(view: &Hangar) -> Filter {
     let games = &view.account.workspaces;
     let scope = view.scope();
-    // An agent filter whose agent left the games in view (removed, or another game picked) lapses.
     let agent = view.activity.agent.filter(|id| scope.iter().any(|&w| games[w].agents.iter().any(|a| a.id == *id)));
-    let filter = Filter { agent, ..view.activity };
-    let mut all: Vec<(usize, usize, usize)> = scope
+    Filter { agent, ..view.activity }
+}
+
+/// The events Activity shows, as (game, agent, event), newest first, and how many match in all.
+/// Only the newest `activity_shown` are sorted: weeks of agents add up to thousands.
+fn activity_rows(view: &Hangar) -> (Vec<(usize, usize, usize)>, usize) {
+    let games = &view.account.workspaces;
+    let filter = activity_filter(view);
+    let mut all: Vec<(usize, usize, usize)> = view
+        .scope()
         .into_iter()
         .flat_map(|w| games[w].agents.iter().enumerate().map(move |(agent, a)| (w, agent, a)))
         .filter(|(.., a)| filter.agent.is_none_or(|id| a.id == id))
@@ -1104,7 +1112,6 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
             })
         })
         .collect();
-    // Only the newest are sorted and laid out, a page at a time: weeks of agents add up to thousands.
     let count = all.len();
     let newest =
         |&(w, agent, event): &(usize, usize, usize)| std::cmp::Reverse(games[w].agents[agent].events[event].at);
@@ -1113,6 +1120,86 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
         all.truncate(view.activity_shown);
     }
     all.sort_by_key(newest);
+    (all, count)
+}
+
+/// Activity's rows as its list draws them: `activity_rows` once per frame, before the page draws.
+#[derive(Default)]
+pub struct ActivityRows {
+    pub rows: Vec<(usize, usize, usize)>,
+    /// The events that match, shown or not.
+    pub count: usize,
+    /// Each row's event as (agent, event), which outlast an agent's place in the list.
+    keys: Vec<(AgentId, usize)>,
+}
+
+impl Hangar {
+    /// Brings Activity's rows and its list up to date while it shows. New events come in on top:
+    /// the rows already there keep their place under the pointer, and at the top the new ones
+    /// show. Leaving the page (`forget_activity`) starts it at the top again.
+    pub fn prepare_activity(&mut self) {
+        if self.page != Page::Activity {
+            return;
+        }
+        let (rows, count) = activity_rows(self);
+        let games = &self.account.workspaces;
+        let keys: Vec<(AgentId, usize)> = rows.iter().map(|&(w, a, event)| (games[w].agents[a].id, event)).collect();
+        // The rows, then "Show older" while some are left out.
+        let items = rows.len() + usize::from(count > rows.len());
+        let list = &self.activity_list;
+        if keys != self.activity_rows.keys {
+            let top = list.logical_scroll_top() == ListOffset::default();
+            sync_list(list, 0, &self.activity_rows.keys, &keys);
+            if top {
+                list.scroll_to(ListOffset::default());
+            }
+        }
+        let had = list.item_count();
+        if had > items {
+            list.splice(items..had, 0);
+        } else if had < items {
+            list.splice(had..had, items - had);
+        }
+        self.activity_rows = ActivityRows { rows, count, keys };
+    }
+
+    /// Forgets Activity's rows, so it opens at the top next time.
+    pub fn forget_activity(&mut self) {
+        self.activity_rows = ActivityRows::default();
+        self.activity_list.reset(0);
+    }
+
+    /// Activity's row `index`, or "Show older" after the last.
+    fn activity_item(&mut self, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
+        let item = match self.activity_rows.rows.get(index) {
+            Some(&(w, agent, event)) => {
+                let id = self.account.workspaces[w].agents[agent].id;
+                let row = activity_row(self, (w, agent, event), SystemTime::now(), cx).into_any_element();
+                self.settle(id, event, row)
+            }
+            None => {
+                let older = self.activity_rows.count.saturating_sub(self.activity_rows.rows.len());
+                if older == 0 {
+                    return div().into_any_element();
+                }
+                link_row("activity-older")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.activity_shown += ACTIVITY_PAGE;
+                        cx.notify();
+                    }))
+                    .child(meta(format!("Show {} older of {older}", older.min(ACTIVITY_PAGE))))
+                    .into_any_element()
+            }
+        };
+        column().max_w(px(960.)).child(item).into_any_element()
+    }
+}
+
+/// What agents did in the games in scope, newest first, filtered by kind, agent and errors. Its
+/// list lays out only the rows in view (see `Hangar::prepare_activity`).
+pub fn activity(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
+    let games = &view.account.workspaces;
+    let filter = activity_filter(view);
 
     let on = Some(filter.kind.map_or(0, |kind| Kind::ALL.iter().position(|k| *k == kind).unwrap_or(0) + 1));
     let kinds = segmented(
@@ -1176,32 +1263,24 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
                 .child("Errors only"),
         );
 
-    let mut list = column().max_w(px(960.));
-    if all.is_empty() {
-        list = list.child(empty(
-            if filter == Filter::default() {
-                "Nothing yet. What agents do here shows up as they work."
-            } else {
-                "Nothing matches these filters."
-            },
-            None,
-        ));
-    }
-    for &(w, agent, event) in &all {
-        let id = games[w].agents[agent].id;
-        list = list.child(view.settle(id, event, activity_row(view, (w, agent, event), now, cx).into_any_element()));
-    }
-    if count > view.activity_shown {
-        let older = count - view.activity_shown;
-        list = list.child(
-            link_row("activity-older")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.activity_shown += ACTIVITY_PAGE;
-                    cx.notify();
-                }))
-                .child(meta(format!("Show {} older of {older}", older.min(ACTIVITY_PAGE)))),
-        );
-    }
+    let count = view.activity_rows.count;
+    let rows = if count == 0 {
+        let none = if filter == Filter::default() {
+            "Nothing yet. What agents do here shows up as they work."
+        } else {
+            "Nothing matches these filters."
+        };
+        body("activity").child(column().max_w(px(960.)).child(empty(none, None))).into_any_element()
+    } else {
+        // As `body`, whose padding it keeps, but only the rows in view are laid out.
+        list(view.activity_list.clone(), cx.processor(|this, index, _, cx| this.activity_item(index, cx)))
+            .flex_1()
+            .min_h_0()
+            .px(px(72.))
+            .pt(px(32.))
+            .pb(px(64.))
+            .into_any_element()
+    };
     div()
         .flex()
         .flex_col()
@@ -1212,7 +1291,7 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
             Some(if count == 1 { "1 event".into() } else { format!("{count} events") }),
         ))
         .child(filters)
-        .child(body("activity").child(list))
+        .child(rows)
         .into_any_element()
 }
 

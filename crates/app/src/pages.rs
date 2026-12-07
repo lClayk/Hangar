@@ -38,12 +38,12 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
     }
     match view.page {
         Page::Agent(id) => match view.agent_index(id) {
-            Some(index) => agent::agent(view, index, now, cx),
+            Some(index) => agent::agent(view, index, cx),
             None => overview::overview(view, now, cx),
         },
         Page::Overview => overview::overview(view, now, cx),
         Page::Inbox => overview::inbox(view, now, cx),
-        Page::Activity => overview::activity(view, now, cx),
+        Page::Activity => overview::activity(view, cx),
         Page::Places => crate::places::render(view, cx),
         Page::AllPlaces => crate::places::render_all(view, cx),
         Page::Keys => keys(view, now, cx),

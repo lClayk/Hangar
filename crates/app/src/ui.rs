@@ -816,3 +816,58 @@ pub fn toast(text: SharedString, seq: usize, leaving: bool) -> AnyElement {
     };
     div().absolute().bottom(px(20.)).left_0().right_0().flex().justify_center().child(note).into_any_element()
 }
+
+/// Brings a GPUI list's items from `old` to `new`, by key, from item `offset` on (the items
+/// before it are the caller's). Long lists draw through `list`, which lays out only the rows in
+/// view; this keeps its scroll place and measured heights across states. Rows that stay keep their
+/// place under the pointer, rows new above the first go in above it, rows that left the front
+/// go, and from the first row that differs after them the rest is measured anew.
+pub fn sync_list<K: PartialEq>(list: &ListState, offset: usize, old: &[K], new: &[K]) {
+    if old == new {
+        return;
+    }
+    let (dropped, added) = match old.first().and_then(|first| new.iter().position(|key| key == first)) {
+        Some(added) => (0, added),
+        None => match new.first().and_then(|first| old.iter().position(|key| key == first)) {
+            Some(dropped) => (dropped, 0),
+            // Nothing in common: in one splice, so a pointer on a row goes to the first new one.
+            None => return list.splice(offset..offset + old.len(), new.len()),
+        },
+    };
+    list.splice(offset..offset + dropped, added);
+    // The list holds new[..added], then old[dropped..].
+    let (old, new) = (&old[dropped..], &new[added..]);
+    let same = old.iter().zip(new).take_while(|(old, new)| old == new).count();
+    let at = offset + added + same;
+    list.splice(at..at + old.len() - same, new.len() - same);
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{ListAlignment, ListOffset, ListState, px};
+
+    use super::sync_list;
+
+    #[test]
+    fn synced_lists_keep_the_row_under_the_pointer() {
+        let at = |list: &ListState| list.logical_scroll_top().item_ix;
+        // A header item, then rows 0 to 9, scrolled to row 5.
+        let list = ListState::new(11, ListAlignment::Top, px(0.));
+        let old: Vec<u32> = (0..10).collect();
+        list.scroll_to(ListOffset { item_ix: 6, offset_in_item: px(0.) });
+
+        // Two rows left the front and one came at the end: row 5 is still the one in view.
+        let new: Vec<u32> = (2..11).collect();
+        sync_list(&list, 1, &old, &new);
+        assert_eq!((list.item_count(), at(&list)), (10, 4));
+
+        // Two come on top, as Activity's newest events do.
+        let newer: Vec<u32> = [20, 21].into_iter().chain(2..11).collect();
+        sync_list(&list, 1, &new, &newer);
+        assert_eq!((list.item_count(), at(&list)), (12, 6));
+
+        // Nothing in common: the rows start over, from the first.
+        sync_list(&list, 1, &newer, &[30, 31, 32]);
+        assert_eq!((list.item_count(), at(&list)), (4, 1));
+    }
+}

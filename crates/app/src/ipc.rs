@@ -5,6 +5,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use hangar_core::{AgentId, Command, Keep, RojoAction, RojoDone, WorkspaceId};
@@ -220,17 +221,27 @@ pub fn state_line(snapshot: &str) -> String {
 /// The window's way to the host: its stdout.
 pub struct Link {
     out: Mutex<std::io::Stdout>,
+    /// Something was sent since `take_sent` last asked.
+    sent: AtomicBool,
 }
 
 impl Link {
     pub fn new() -> Link {
-        Link { out: Mutex::new(std::io::stdout()) }
+        Link { out: Mutex::new(std::io::stdout()), sent: AtomicBool::new(false) }
     }
 
     pub fn send(&self, message: &ToHost) {
+        self.sent.store(true, Ordering::SeqCst);
         let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
         // A host that is gone ends this process through stdin; nothing to do here.
         let _ = writeln!(out, "{}", line(message)).and_then(|()| out.flush());
+    }
+
+    /// Whether the window sent anything since the last call. The window applies its commands to
+    /// its own copy first, so a state from the host after one is taken even when it is the same
+    /// as the last: it may undo a command the host refused.
+    pub fn take_sent(&self) -> bool {
+        self.sent.swap(false, Ordering::SeqCst)
     }
 }
 

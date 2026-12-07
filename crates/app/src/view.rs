@@ -168,6 +168,9 @@ pub struct Hangar {
     pub activity: Filter,
     /// How many of Activity's newest events show (see `overview::ACTIVITY_PAGE`).
     pub activity_shown: usize,
+    /// Activity's rows and its list, which lays out only the rows in view (`prepare_activity`).
+    pub activity_rows: overview::ActivityRows,
+    pub activity_list: ListState,
     /// How many of the open agent's newest timeline entries show (see `agent::TIMELINE_PAGE`).
     pub timeline_shown: usize,
     /// Folded timeline runs and file lists the user opened, by (agent, first event).
@@ -179,7 +182,12 @@ pub struct Hangar {
     pub output_lines: HashSet<usize>,
     /// The Output lines selected for copying.
     pub output_selection: crate::agent::LineSelection,
-    pub output_scroll: ScrollHandle,
+    /// The Output drawer's list, which lays out only the lines in view (`prepare_output`).
+    pub output_list: ListState,
+    /// The agent page's list: its head, then the timeline (`prepare_timeline`).
+    pub timeline_list: ListState,
+    pub timeline_rows: crate::agent::TimelineRows,
+    pub output_rows: crate::agent::OutputRows,
     /// G was pressed: the next key picks a page (see `on_key`).
     chord: bool,
     /// Numbers diff requests to the host (see `open_diff`).
@@ -411,13 +419,18 @@ impl Hangar {
             decided_open: false,
             activity: Filter::default(),
             activity_shown: overview::ACTIVITY_PAGE,
+            activity_rows: Default::default(),
+            activity_list: ListState::new(0, ListAlignment::Top, px(300.)),
             timeline_shown: crate::agent::TIMELINE_PAGE,
             unfolded: HashSet::new(),
             output_open: true,
             output_filter: None,
             output_lines: HashSet::new(),
             output_selection: Default::default(),
-            output_scroll: ScrollHandle::new(),
+            output_list: ListState::new(0, ListAlignment::Top, px(300.)),
+            timeline_list: ListState::new(0, ListAlignment::Top, px(300.)),
+            timeline_rows: Default::default(),
+            output_rows: Default::default(),
             chord: false,
             diff_seq: 0,
             menu: None,
@@ -563,6 +576,10 @@ impl Hangar {
         if !matches!(self.page, Page::Settings(_)) {
             self.back = self.page;
         }
+        if page != self.page {
+            self.forget_activity();
+            self.forget_timeline();
+        }
         if self.settings.usage_data && page != self.page {
             self.link.send(&ToHost::Track { event: crate::telemetry::Usage::PageViewed { page: page.into() } });
         }
@@ -571,7 +588,7 @@ impl Hangar {
         self.timeline_shown = crate::agent::TIMELINE_PAGE;
         self.output_lines.clear();
         self.output_selection.clear();
-        self.output_scroll.scroll_to_bottom();
+        self.forget_output();
         self.flipped = None;
         self.slid = None;
         self.copied = None;
@@ -826,16 +843,22 @@ impl Hangar {
         self.link.send(&ToHost::Command { command });
     }
 
+    /// A state from the host, decoded (see `window::Incoming`). Changes play their motion only while
+    /// the window is active: with the user in another app, they show in one frame.
+    pub fn on_state(&mut self, snapshot: serde_json::Result<Snapshot>, window: &mut Window, cx: &mut Context<Self>) {
+        match snapshot {
+            Ok(snapshot) => self.apply_snapshot(snapshot, window.is_window_active(), cx),
+            Err(error) => {
+                eprintln!("Unreadable state from Hangar: {error}");
+                self.link.send(&ToHost::Resync);
+            }
+        }
+    }
+
     /// A message from the host.
     pub fn on_message(&mut self, message: ToWindow, window: &mut Window, cx: &mut Context<Self>) {
         match message {
-            ToWindow::State { snapshot } => match Snapshot::decode(snapshot) {
-                Ok(snapshot) => self.apply_snapshot(snapshot, cx),
-                Err(error) => {
-                    eprintln!("Unreadable state from Hangar: {error}");
-                    self.link.send(&ToHost::Resync);
-                }
-            },
+            ToWindow::State { snapshot } => self.on_state(Snapshot::decode(snapshot), window, cx),
             ToWindow::KeyChecked { id, result } => self.key_checked(id, result, window, cx),
             ToWindow::Diff { id, result, path } => self.diff_answer(id, result, path, cx),
             ToWindow::Rojo { id, result } => self.rojo_answer(id, result, cx),
@@ -897,8 +920,8 @@ impl Hangar {
     /// Takes the host's state. The current workspace stays the same one; skills, which the host
     /// leaves out, are kept, or read for a workspace that is new or has a new folder. The events
     /// this copy already has move over from it (`Snapshot::merge`); when some are missing, the host
-    /// sends them all again.
-    fn apply_snapshot(&mut self, mut snapshot: Snapshot, cx: &mut Context<Self>) {
+    /// sends them all again. What changed plays its motion when `animate`.
+    fn apply_snapshot(&mut self, mut snapshot: Snapshot, animate: bool, cx: &mut Context<Self>) {
         let current: Option<WorkspaceId> = self.account.workspaces.get(self.current).map(|w| w.id);
         let before = Before::of(&self.account, &self.studios);
         if !snapshot.merge(&mut self.account) {
@@ -916,7 +939,7 @@ impl Hangar {
                 None => workspace.reload_skills(),
             }
         }
-        self.motion.add(diff(&before, &account, &snapshot.studios));
+        self.motion.add(diff(&before, &account, &snapshot.studios), animate);
         // The agent page's Output length and newest line, to tell new lines from old.
         let (len, last) = match self.page {
             Page::Agent(id) => {
@@ -925,9 +948,6 @@ impl Hangar {
             _ => None,
         }
         .unwrap_or_default();
-        // Someone scrolled up to read an older line keeps their place.
-        let (offset, max) = (self.output_scroll.offset(), self.output_scroll.max_offset());
-        let at_bottom = -offset.y >= max.y - px(4.);
         self.account = account;
         // A place stays starting or stopping until its sync is on or off.
         let account = &self.account;
@@ -960,10 +980,6 @@ impl Hangar {
             && let Some(output) = self.workspace().agents.iter().find(|a| a.id == id).map(|a| &a.output)
         {
             let same = |a: &OutputLine, b: &OutputLine| a.at == b.at && a.text == b.text;
-            let moved = match (&last, output.last()) {
-                (Some(old), Some(new)) => !same(old, new),
-                (old, new) => old.is_some() != new.is_some(),
-            };
             // Past its cap the host drops lines from the front: unfolded and selected lines keep
             // to theirs.
             let at = last.as_ref().and_then(|old| output.iter().rposition(|l| same(l, old)));
@@ -971,10 +987,6 @@ impl Hangar {
             if dropped > 0 {
                 self.output_lines = self.output_lines.iter().filter_map(|i| i.checked_sub(dropped)).collect();
                 self.output_selection.shift(dropped);
-            }
-            // The Output drawer keeps to the newest line while it is scrolled to the bottom.
-            if at_bottom && moved {
-                self.output_scroll.scroll_to_bottom();
             }
         }
         self.refresh_sync_log();
@@ -1751,6 +1763,9 @@ impl Render for Hangar {
         self.sync_skill_editor(window, cx);
         self.sync_game_fields(window, cx);
         self.sync_guidance_editor(window, cx);
+        self.prepare_activity();
+        self.prepare_output();
+        self.prepare_timeline();
         orb::begin_frame(window);
         self.width = window.viewport_size().width;
         self.height = window.viewport_size().height;
