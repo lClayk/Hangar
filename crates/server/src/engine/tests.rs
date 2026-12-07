@@ -1255,6 +1255,32 @@ fn a_bridge_hears_a_keep_cursor_change_at_once() {
     assert!(started.elapsed() < Duration::from_secs(1));
 }
 
+/// A bridge that says when its report changed is held long and ends its held poll itself; a
+/// playtest's server reads keepCursor from its answers.
+#[test]
+fn a_bridge_ends_its_held_poll_when_its_report_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new(dir.path().join("data"), Arc::new(TestHost::default()));
+    let playtest = || Poll {
+        keep_cursor: Some(false),
+        status: Reported { bridge: Some(WAKE_BRIDGE), ..Reported::default() },
+        ..poll(0, Some(FILE), Context::Server)
+    };
+    assert_eq!(server.poll_bridge(2, playtest(), None)["keepCursor"], false, "its first poll is answered at once");
+    let held = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.poll_bridge(2, playtest(), None))
+    };
+    while !server.link.holds(2) {
+        std::thread::yield_now();
+    }
+    let started = Instant::now();
+    server.wake(2);
+    let answer = held.join().unwrap();
+    assert_eq!((&answer["woken"], &answer["keepCursor"]), (&json!(true), &json!(false)));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
 #[test]
 fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote() {
     let (dir, server, _host, lane) = hangar_lane();

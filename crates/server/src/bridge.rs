@@ -7,6 +7,7 @@
 //! - POST /serves       whether an Edit Studio connects on its own as it loads (see `Host::connects_studios`),
 //!   or a playtest's server starts its bridge: when its Edit Studio's is connected here
 //! - POST /bridge/<id>  a bridge's poll; held until a command or a sync for it, or BRIDGE_HOLD
+//! - POST /wake/<id>    what a bridge reports changed: end its held poll now, so its next one says so
 //! - POST /output       new lines of Studio's Output
 //! - POST /changes/<id> edits made in a bridge's Studio, written back to files (see docs/sync.md)
 //! - POST /upload/<id>  a command's large result (an export, a render), kept until taken
@@ -16,12 +17,14 @@
 //! - POST /disconnect/<id> the widget's Disconnect: forget the bridge now
 //! - POST /open/<id>    a synced script the user opened in a bridge's Studio, opened in their editor
 //!   instead when the host does (see `Host::open_script`); 404 when it does not
-//! - GET  /keep-cursor  whether the playtest asking keeps the user's cursor (see `Host::keep_cursor`)
+//! - GET  /keep-cursor  whether the playtest asking keeps the user's cursor (see `Host::keep_cursor`), for
+//!   bridges before WAKE_BRIDGE; a newer playtest server reads it from its poll answers
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use serde::{Deserialize, Serialize};
@@ -38,10 +41,14 @@ const MAX_BODY: usize = 1024 * 1024;
 /// A poll can as well: a command's result, such as a long script's source or a find and replace
 /// across many scripts.
 const MAX_CHANGES_BODY: usize = 32 * 1024 * 1024;
-/// Each open Studio holds one worker with its poll, and its playtest another; once all are held,
-/// every other request waits for a poll to end (up to BRIDGE_HOLD). Enough for 32 Studios with
-/// playtests (lanes add up); an idle worker only waits on the listener.
-const WORKERS: usize = 64;
+/// Workers answer requests one at a time, and a held poll keeps its worker for up to BRIDGE_HOLD, so
+/// every polling bridge (each Edit Studio, and its playtest's server; clients never poll) holds one.
+/// The pool starts with SPARE_WORKERS, grows by one whenever the last waiting worker takes a request,
+/// and a worker that finishes while more than SPARE_WORKERS others wait stops: at rest, one per
+/// polling bridge and a few spare. Past MAX_WORKERS (32 Studios with playtests), other requests wait
+/// for a poll to end.
+const SPARE_WORKERS: usize = 4;
+const MAX_WORKERS: usize = 64;
 
 /// The DataModel a bridge runs in: Edit mode, a playtest's server, or a playtest's client. A client
 /// cannot make HTTP requests: it never polls, and its Output arrives through its server.
@@ -310,11 +317,59 @@ pub(crate) struct BridgePort {
 }
 
 impl Drop for BridgePort {
-    /// Idle workers stop at once and busy ones after their request, without waiting here.
+    /// Idle workers stop at once and busy ones after their request, without waiting here. Each
+    /// unblock stays queued until a worker takes it, so one started meanwhile stops too.
     fn drop(&mut self) {
-        for _ in 0..WORKERS {
+        for _ in 0..MAX_WORKERS {
             self.server.unblock();
         }
+    }
+}
+
+/// The bridge port's workers: how many run, and how many wait for a request.
+struct Pool {
+    server: Arc<tiny_http::Server>,
+    engine: Arc<Server>,
+    port: u16,
+    workers: AtomicUsize,
+    waiting: AtomicUsize,
+}
+
+impl Pool {
+    /// Start one more worker, unless MAX_WORKERS run.
+    fn grow(self: &Arc<Self>) -> io::Result<()> {
+        if self.workers.fetch_add(1, Ordering::SeqCst) >= MAX_WORKERS {
+            self.workers.fetch_sub(1, Ordering::SeqCst);
+            return Ok(());
+        }
+        let pool = Arc::clone(self);
+        match thread::Builder::new().name("bridge".into()).spawn(move || pool.work()) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.workers.fetch_sub(1, Ordering::SeqCst);
+                Err(error)
+            }
+        }
+    }
+
+    fn work(self: Arc<Self>) {
+        loop {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            let request = self.server.recv();
+            if self.waiting.fetch_sub(1, Ordering::SeqCst) == 1 && request.is_ok() {
+                // The last waiting worker took this one: another waits for the next.
+                let _ = self.grow();
+            }
+            let Ok(mut request) = request else { break };
+            // A panicking handler fails its request, not the worker.
+            let answered = panic::catch_unwind(AssertUnwindSafe(|| route(&self.engine, self.port, &mut request)));
+            let (status, body) = answered.unwrap_or_else(|_| (500, json!({ "error": "Internal error" })));
+            reply(request, status, &body);
+            if self.waiting.load(Ordering::SeqCst) > SPARE_WORKERS {
+                break;
+            }
+        }
+        self.workers.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -324,16 +379,15 @@ pub(crate) fn serve(engine: Arc<Server>, port: u16) -> io::Result<BridgePort> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let port = listener.local_addr()?.port();
     let server = Arc::new(tiny_http::Server::from_listener(listener, None).map_err(io::Error::other)?);
-    for _ in 0..WORKERS {
-        let (server, engine) = (server.clone(), engine.clone());
-        thread::Builder::new().name("bridge".into()).spawn(move || {
-            while let Ok(mut request) = server.recv() {
-                // A panicking handler fails its request, not the worker.
-                let answered = panic::catch_unwind(AssertUnwindSafe(|| route(&engine, port, &mut request)));
-                let (status, body) = answered.unwrap_or_else(|_| (500, json!({ "error": "Internal error" })));
-                reply(request, status, &body);
-            }
-        })?;
+    let pool = Arc::new(Pool {
+        server: Arc::clone(&server),
+        engine,
+        port,
+        workers: AtomicUsize::new(0),
+        waiting: AtomicUsize::new(0),
+    });
+    for _ in 0..SPARE_WORKERS {
+        pool.grow()?;
     }
     Ok(BridgePort { server })
 }
@@ -387,6 +441,10 @@ fn route(engine: &Arc<Server>, port: u16, request: &mut tiny_http::Request) -> (
         },
         (true, "disconnect", Some(id)) => {
             engine.disconnect(id);
+            (200, json!({}))
+        }
+        (true, "wake", Some(id)) => {
+            engine.wake(id);
             (200, json!({}))
         }
         (true, "open", Some(id)) => match parse::<OpenScript>(request, MAX_BODY) {
