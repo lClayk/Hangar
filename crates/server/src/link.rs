@@ -178,6 +178,16 @@ impl Link {
         inner.handed.get(&bridge).is_some_and(|(_, until)| Instant::now() < *until)
             || inner.results.values().any(|(waiting, result)| *waiting == bridge && result.is_none())
     }
+
+    /// How long `bridge` may take to get through the command it runs and those waiting their turn,
+    /// each until it stops at its caller's wait: zero when it has none. A command for it queued
+    /// now runs after them.
+    pub fn backlog(&self, bridge: u64) -> Duration {
+        let inner = self.lock();
+        let handed = inner.handed.get(&bridge).map(|(_, until)| until.saturating_duration_since(Instant::now()));
+        let queued = inner.queued.get(&bridge).into_iter().flatten().map(|c| Duration::from_secs(c.seconds));
+        handed.unwrap_or_default() + queued.sum::<Duration>()
+    }
 }
 
 #[cfg(test)]
@@ -211,9 +221,12 @@ mod tests {
         };
         let command = link.poll(7, None, Duration::from_secs(5)).unwrap();
         assert!(link.busy(7) && !link.busy(8));
+        // Up to its caller's wait and the grace after it, for a command queued behind it.
+        let backlog = link.backlog(7);
+        assert!(backlog > Duration::from_secs(15) && backlog <= Duration::from_secs(20), "{backlog:?}");
         link.poll(7, Some((command.id, Err("boom".into()))), Duration::ZERO);
         assert_eq!(caller.join().unwrap(), Err("boom".into()));
-        assert!(!link.busy(7));
+        assert!(!link.busy(7) && link.backlog(7).is_zero());
 
         // A command its caller gave up on keeps the bridge busy until it answers.
         let caller = {

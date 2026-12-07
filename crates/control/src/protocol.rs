@@ -48,6 +48,12 @@ pub trait Call: Serialize + DeserializeOwned {
     /// How long the client waits for the reply.
     const TIMEOUT: Duration;
     type Reply: Serialize + DeserializeOwned;
+
+    /// How long the client waits for this call's reply: `TIMEOUT`, unless the call names a time of
+    /// its own (`RunLuau::timeout`).
+    fn timeout(&self) -> Duration {
+        Self::TIMEOUT
+    }
 }
 
 /// The host's id for one agent session, given by `register`.
@@ -630,6 +636,27 @@ pub struct RunLuau {
     /// without plugin permissions (bridge 18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub game: bool,
+    /// Seconds it may run before the bridge stops it: `LUAU_SECONDS` when None, `MAX_LUAU_SECONDS`
+    /// at most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+}
+
+/// How long agent Luau may run in Studio by default, and at most when a call names its own time.
+pub const LUAU_SECONDS: u64 = 60;
+pub const MAX_LUAU_SECONDS: u64 = 600;
+
+impl RunLuau {
+    /// How long the Luau may run in Studio (see `timeout`).
+    pub fn limit(&self) -> Duration {
+        Duration::from_secs(self.timeout.unwrap_or(LUAU_SECONDS).clamp(1, MAX_LUAU_SECONDS))
+    }
+
+    /// How long a client waits: the Luau's limit, and 30 s more for the host's sync barrier (10 s)
+    /// and the reply.
+    fn wait(&self) -> Duration {
+        self.limit() + Duration::from_secs(30)
+    }
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -1150,9 +1177,12 @@ pub enum SyncReply {
         files: usize,
         skipped: Vec<String>,
     },
-    /// Every Studio has applied this revision.
+    /// Every Studio has applied this revision. `note`: what the Studio keeps as its own (see
+    /// `Server::kept_once`), said once a Studio.
     Synced {
         synced: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// A tool Hangar hears nothing from (Rojo, Argon) syncs the place: why the barrier cannot tell.
     Unverified {
@@ -1451,13 +1481,17 @@ impl Call for WaitApproval {
 }
 
 /// The calls that go straight to one `Handler` method each: `Call` type => method -> reply, client
-/// timeout in seconds. Generates the `Call` impls, the `Handler` trait and the server's dispatch.
+/// timeout in seconds, and optionally the function that gives a call's own (`Call::timeout`).
+/// Generates the `Call` impls, the `Handler` trait and the server's dispatch.
 macro_rules! calls {
-    ($($(#[$doc:meta])* $call:ty => $method:ident -> $reply:ty, $secs:expr;)*) => {
+    ($($(#[$doc:meta])* $call:ty => $method:ident -> $reply:ty, $secs:expr $(, $wait:path)?;)*) => {
         $(impl Call for $call {
             const OP: &'static str = stringify!($method);
             const TIMEOUT: Duration = Duration::from_secs($secs);
             type Reply = $reply;
+            $(fn timeout(&self) -> Duration {
+                $wait(self)
+            })?
         })*
 
         /// What the host implements: the Hangar app all of it, hangar-sync serve the Studio and
@@ -1502,7 +1536,8 @@ calls! {
     /// Applies the game's rule: starts an allowed action and answers `Running`, or `Denied`, or
     /// `Pending`.
     ActionRequest => request -> ActionReply, CLOUD_TIMEOUT;
-    RunLuau => run_luau -> LuauResult, 90;
+    /// Its own limit decides (`RunLuau::wait`), 90 s by default.
+    RunLuau => run_luau -> LuauResult, 90, RunLuau::wait;
     /// Generating a model can take Roblox two minutes, after the host's sync barrier (10 s).
     StudioCall => studio -> StudioReply, 200;
     /// Starting one can take the host 100 s: its barrier, the command and the server reporting.
@@ -1652,7 +1687,8 @@ mod tests {
             SyncReply::Resolved { resolved: "Resolved 2 in favor of Studio".into() },
             SyncReply::Selected { selected: vec!["Workspace/Door".into()] },
             SyncReply::Imported { imported: "C:/MyGame/Lobby".into(), files: 3, skipped: vec!["x: y".into()] },
-            SyncReply::Synced { synced: 7 },
+            SyncReply::Synced { synced: 7, note: None },
+            SyncReply::Synced { synced: 7, note: Some("Workspace.RejectCharacterDeletions".into()) },
             SyncReply::Unverified { unverified: "Rojo syncs this place".into() },
             SyncReply::Rojo { rojo: RojoDone { message: "Rojo is connected".into(), pulled: None } },
         ] {

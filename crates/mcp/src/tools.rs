@@ -165,8 +165,9 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "run_luau",
                 "description": "Run Luau in Studio with plugin permissions; returns what it returns (Roblox values \
-                    as text, an instance as its path) and prints. Hangar stops code still running near a minute in, \
-                    in a client too: start longer work with task.spawn and read how it goes in later calls. \
+                    as text, an instance as its path) and prints. Hangar stops code still running after timeout \
+                    seconds, in a client too. Code that never yields freezes Studio for as long as it runs; start \
+                    longer work with task.spawn and read how it goes in later calls. \
                     Where Hangar syncs the place with two-way sync on, edits to synced instances are written to \
                     their files; elsewhere they live only in Studio. In a playtest, game true runs it among the \
                     game's own scripts instead: require gives the modules they hold, with their current state, \
@@ -175,7 +176,9 @@ fn all() -> Vec<(Offered, Value)> {
                     "code": {"type": "string"},
                     "context": context,
                     "player": player,
-                    "game": {"type": "boolean", "description": "Server or client: run among the game's scripts"}}},
+                    "game": {"type": "boolean", "description": "Server or client: run among the game's scripts"},
+                    "timeout": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Seconds before \
+                        Hangar stops it; default 60"}}},
             }),
         ),
         (
@@ -380,6 +383,8 @@ fn all() -> Vec<(Offered, Value)> {
                     "client_code": {"type": "string", "description": "For run: Luau for each client"},
                     "game": {"type": "boolean", "description": "For run: run code and client_code among the game's \
                         scripts, as run_luau game does, so require gives the modules they hold"},
+                    "timeout": {"type": "integer", "minimum": 1, "maximum": 600, "description": "For run: seconds \
+                        code and client_code may each run, as run_luau's; default 60"},
                     "args": {"description": "For run and start"},
                     "value": {"description": "For run and stop"},
                     "player": {"type": "string", "description": "For leave and simulate: whose client; all for \

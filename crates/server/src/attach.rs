@@ -148,7 +148,7 @@ impl Handler for Attach {
             }
             SyncCall::Barrier => {
                 let synced = server.sync_barrier(target, SYNC_TIMEOUT).map_err(ControlError::bad)?;
-                Ok(SyncReply::Synced { synced })
+                Ok(SyncReply::Synced { synced, note: server.kept_once(target) })
             }
             SyncCall::Rojo(_) => Err(ControlError::bad("Only the Hangar app runs Rojo")),
             SyncCall::Resolve { keys, keep } => {

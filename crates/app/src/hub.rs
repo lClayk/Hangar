@@ -3376,10 +3376,11 @@ impl Handler for Hub {
                 Ok(SyncReply::Built { built: out })
             }
             SyncCall::Barrier => {
-                let barrier = self.lane_of(session)?.run(|target| self.engine.barrier(target));
+                let (lane, engine) = (self.lane_of(session)?, &self.engine);
+                let barrier = lane.run(|target| engine.barrier(target).map(|b| (b, engine.kept_once(target))));
                 Ok(match barrier.map_err(ControlError::bad)? {
-                    Barrier::Synced(synced) => SyncReply::Synced { synced },
-                    Barrier::Unverified(unverified) => SyncReply::Unverified { unverified },
+                    (Barrier::Synced(synced), note) => SyncReply::Synced { synced, note },
+                    (Barrier::Unverified(unverified), _) => SyncReply::Unverified { unverified },
                 })
             }
             // Only the session's own lane: a place's divergences are the user's to settle.

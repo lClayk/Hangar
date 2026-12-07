@@ -48,8 +48,8 @@ const OUTPUT_READ_MAX: u32 = 500;
 pub const BRIDGE_TTL: Duration = Duration::from_secs(15);
 /// How long a bridge's poll waits for a command or a sync before the bridge reports again.
 const BRIDGE_HOLD: Duration = Duration::from_secs(5);
-/// How long agent Luau may run in Studio.
-const LUAU_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long Studio tools may run: as long as agent Luau by default (a call to it may name its own).
+const LUAU_TIMEOUT: Duration = Duration::from_secs(hangar_control::LUAU_SECONDS);
 /// How long other bridge commands may take.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 /// How much longer Use files may take for each MB of models it hands Studio.
@@ -425,7 +425,7 @@ pub struct Route {
     /// runs in processes of its own). Calls aimed at an Edit Studio find its playtest by it.
     pub studio: Option<u32>,
     /// The host opened this Studio on the place file `build_for_studio` made, so a new bridge here
-    /// starts at that file's revision instead of matching the tree.
+    /// starts at that file's revision instead of matching the tree, and has what no sync reaches.
     pub opened: bool,
 }
 
@@ -545,6 +545,9 @@ struct Target {
     file_errors: Vec<String>,
     /// The tree's place rules, as of its last refresh: which Studios may sync it.
     places: hangar_sync::PlaceRules,
+    /// What the files set that scripts can neither read nor set (see `Tree::unscriptable`), as of
+    /// the tree's last refresh.
+    unscriptable: Vec<String>,
     /// Two-way sync: write edits made in its Studios to its files.
     writeback: bool,
     /// Never send file changes to its Studios (see `Status::protected`).
@@ -571,6 +574,7 @@ impl Target {
             patches: VecDeque::new(),
             file_errors: Vec::new(),
             places: hangar_sync::PlaceRules::default(),
+            unscriptable: Vec::new(),
             writeback: true,
             protected: false,
             playtest_sync: false,
@@ -650,6 +654,9 @@ struct Bridge {
     place_refused: Option<String>,
     /// What is selected in its Studio, as last reported.
     selection: Vec<Selected>,
+    /// The host opened its Studio on Hangar's build of the files (see `Route::opened`), so it has
+    /// every property they set, those no sync reaches too (see `kept_note`).
+    built: bool,
 }
 
 impl Bridge {
@@ -736,6 +743,8 @@ struct Applied {
     /// The refusals of its edits a project file causes that it was told of, each once a session
     /// (see `WriteBack::declared`).
     refused: HashSet<String>,
+    /// The sync barrier said what it keeps as its own (see `Server::kept_once`).
+    told_kept: bool,
 }
 
 thread_local! {
@@ -831,6 +840,7 @@ impl State {
         let outdated = edits.iter().filter(|(_, b)| b.sync.outdated).map(|(_, b)| &b.status);
         let outdated = outdated.min_by_key(|status| status.bridge).map(Reported::runs);
         let one_way = hangar && target.writeback && edits.iter().any(|(_, b)| b.syncs() && !b.writes());
+        let kept = kept_note(&target.unscriptable).filter(|_| edits.iter().any(|(_, b)| b.syncs() && !b.built));
         Some(Status {
             folder: target.folder.clone(),
             sync: SyncStatus {
@@ -857,6 +867,9 @@ impl State {
                              restart that Studio."
                         )
                     }))
+                    .into_iter()
+                    .chain(kept)
+                    .reduce(|first, then| format!("{first} {then}"))
                     .filter(|_| hangar),
                 rojo: None,
             },
@@ -889,6 +902,20 @@ impl State {
 /// The warning when `tool` lately wrote to a Studio that `syncing` syncs.
 pub fn two_syncs(tool: SyncTool, syncing: &str) -> String {
     format!("{tool:?} writes to this Studio too. Disconnect one of them, or {tool:?} and {syncing} undo each other.")
+}
+
+/// What a Studio that did not open Hangar's build of the files keeps as its own (see
+/// `Bridge::built`): `properties`, those the files set that scripts can neither read nor set
+/// (`Target::unscriptable`), which no sync reaches. None when the files set none.
+fn kept_note(properties: &[String]) -> Option<String> {
+    (!properties.is_empty()).then(|| {
+        format!(
+            "The files set {}, which scripts can neither read nor set: a Studio that did not open Hangar's build \
+             of the files keeps its own value, and no sync reaches it. sync build, or a lane built from the files, \
+             has the files' value.",
+            properties.join(", ")
+        )
+    })
 }
 
 /// One Studio's Hangar sync, as the host and agents see it.
@@ -1297,7 +1324,7 @@ impl Server {
             .map_err(|error| format!("Sync could not start: {error}"))
             .inspect_err(|error| self.log(id, error))?;
         let (roots, errors, map) = (tree.watched_roots(), tree.errors(), tree.sourcemap(true));
-        let places = tree.places().clone();
+        let (places, unscriptable) = (tree.places().clone(), tree.unscriptable());
         let sourcemap = folder.join("sourcemap.json");
         let written = std::fs::read_to_string(&sourcemap).unwrap_or_default();
         let sync = Arc::new(HangarSync {
@@ -1316,7 +1343,7 @@ impl Server {
             target.hangar = Some(Arc::clone(&sync));
             (target.revision, target.fresh) = (0, None);
             target.patches.clear();
-            (target.file_errors, target.places) = (errors.clone(), places);
+            (target.file_errors, target.places, target.unscriptable) = (errors.clone(), places, unscriptable);
             // Studios that synced an earlier tree match this one first.
             for bridge in state.bridges.values_mut().filter(|b| b.target.as_ref() == Some(id)) {
                 bridge.sync = Applied::default();
@@ -1434,7 +1461,10 @@ impl Server {
         let mut lines = Vec::new();
         let (roots, map) = rebuilt;
         // An edit to the project file may change them; each bridge's next poll goes by them.
-        let places = sync.tree().places().clone();
+        let (places, unscriptable) = {
+            let tree = sync.tree();
+            (tree.places().clone(), tree.unscriptable())
+        };
         let watching = sync.watcher.get().map_or(Ok(()), |watcher| watcher.set_roots(roots));
         lines.extend(watching.err());
         if let Some(map) = map {
@@ -1452,7 +1482,7 @@ impl Server {
             let fresh: Vec<String> = errors.iter().filter(|e| !target.file_errors.contains(e)).cloned().collect();
             let cleared = errors.is_empty() && !target.file_errors.is_empty();
             let changed = patch.is_some() || errors != target.file_errors;
-            (target.file_errors, target.places) = (errors, places);
+            (target.file_errors, target.places, target.unscriptable) = (errors, places, unscriptable);
             if let Some(patch) = &patch {
                 lines.push(format!(
                     "Revision {}: {} removed, {} added, {} updated",
@@ -2065,6 +2095,19 @@ impl Server {
         }
     }
 
+    /// What the Studio a call uses keeps as its own when it did not open Hangar's build of the files
+    /// (see `kept_note`), said once a Studio: for the sync barrier's reply.
+    pub fn kept_once(&self, id: &TargetId) -> Option<String> {
+        let bridge = self.call_bridge(id).ok().flatten()?;
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let target = state.targets.get(id).filter(|t| t.hangar.is_some())?;
+        let b = state.bridges.get_mut(&bridge).filter(|b| b.syncs() && !b.built && !b.sync.told_kept)?;
+        let note = kept_note(&target.unscriptable)?;
+        b.sync.told_kept = true;
+        Some(note)
+    }
+
     /// The Edit bridge a call uses (see `edit_bridge`); None when none reports and the call aims at
     /// none.
     fn call_bridge(&self, id: &TargetId) -> Result<Option<u64>, String> {
@@ -2116,8 +2159,9 @@ impl Server {
 
     /// Run Luau in the target's Studio with plugin permissions: in Edit mode, once every file change
     /// has synced (see `sync_barrier`), or in a running playtest's server or client, there among the
-    /// game's scripts with `game`. Answers {"success", "returnValue", "output"}: what it returned and
-    /// printed, and `wrote` (a `StudioWrite`) when two-way sync wrote files for its edits.
+    /// game's scripts with `game`, stopped once it runs past `call.limit()`. Answers {"success",
+    /// "returnValue", "output"}: what it returned and printed, and `wrote` (a `StudioWrite`) when
+    /// two-way sync wrote files for its edits.
     pub fn run_luau(&self, id: &TargetId, call: &RunLuau) -> Result<Value, String> {
         let context = crate::context(call.context);
         let mut args = json!({ "code": call.code });
@@ -2129,7 +2173,7 @@ impl Server {
         }
         let version = if call.game { CLIENT_BRIDGE } else { 0 };
         let (bridge, unsynced) = self.bridge_for(id, context, version, "Luau", false)?;
-        let (reply, wrote) = self.run_writing(bridge, "luau", args, LUAU_TIMEOUT);
+        let (reply, wrote) = self.run_writing(bridge, "luau", args, call.limit());
         let mut reply = reply?;
         if let Some(object) = reply.as_object_mut() {
             if let Some(wrote) = wrote {
@@ -2304,8 +2348,8 @@ impl Server {
     }
 
     /// End the playtest running in the target's Studio, through the bridge in its server. Returns
-    /// once its Studio reports the playtest over. A command the server is running goes first, and
-    /// a bridge stops one that runs past its time, so stop waits as long as that may take.
+    /// once its Studio reports the playtest over. Commands the server is running or has waiting go
+    /// first, and a bridge stops one that runs past its time, so stop waits as long as they may take.
     pub fn stop_playtest(&self, id: &TargetId) -> Result<(), String> {
         let edit = self.call_bridge(id)?;
         let server = self.server_bridge(id).map_err(|error| {
@@ -2318,8 +2362,7 @@ impl Server {
                 _ => error,
             }
         })?;
-        let timeout = if self.link.busy(server) { LUAU_TIMEOUT + COMMAND_TIMEOUT } else { COMMAND_TIMEOUT };
-        self.link.run(server, "stop", json!({}), timeout)?;
+        self.link.run(server, "stop", json!({}), COMMAND_TIMEOUT + self.link.backlog(server))?;
         // It is ending; a playtest started next must not find it while it still counts as live.
         self.lock().bridges.remove(&server);
         let stopped = self.wait_until(COMMAND_TIMEOUT, || self.lock().playtest(id, edit, &self.link).is_none());
@@ -3060,6 +3103,7 @@ impl Server {
                 locked_by,
                 place_refused,
                 selection,
+                built: poll.context == Context::Edit && route.opened,
             };
             let before = state.bridges.get(&id);
             if before.map(Bridge::shown) != Some(bridge.shown()) {

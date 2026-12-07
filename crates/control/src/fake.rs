@@ -180,7 +180,7 @@ impl Handler for Fake {
         self.record("sync", Some(session), &call);
         Ok(match call {
             SyncCall::Status => SyncReply::Status { targets: Vec::new(), studios: Vec::new() },
-            SyncCall::Barrier => SyncReply::Synced { synced: 3 },
+            SyncCall::Barrier => SyncReply::Synced { synced: 3, note: None },
             SyncCall::Rojo(_) => SyncReply::Rojo { rojo: RojoDone { message: "Done".into(), pulled: None } },
             SyncCall::Build { path, .. } => SyncReply::Built { built: path },
             SyncCall::Resolve { keys, .. } => SyncReply::Resolved { resolved: format!("Resolved {}", keys.len()) },

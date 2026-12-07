@@ -1709,10 +1709,10 @@ local function invokeClient(player: Player, action: string, args: any, timeout: 
 		task.wait(0.05)
 	end
 	if not done then
+		local longer = if action == "luau" then "Pass a longer timeout" else "Split long work into shorter calls"
 		error(
 			`{player.Name}'s client did not answer within {math.floor(allowed)} seconds, so Hangar stopped waiting; `
-				.. "it may still run there. Split long work into shorter calls, or start it with task.spawn and read "
-				.. "how it goes in later calls.",
+				.. `it may still run there. {longer}, or start it with task.spawn and read how it goes in later calls.`,
 			0
 		)
 	elseif not ok then
@@ -2092,7 +2092,12 @@ local function runWithin(handlers, command)
 			answer = {
 				id = command.id,
 				ok = false,
-				value = `It ran past {seconds} seconds, so Hangar stopped it. Split long work into shorter calls.`,
+				value = `It ran past {seconds} seconds, so Hangar stopped it. `
+					.. (
+						if command.action == "luau"
+							then "Pass a longer timeout, or start long work with task.spawn and read how it goes in later calls."
+							else "Split long work into shorter calls."
+					),
 			}
 			pcall(task.cancel, worker)
 			pcall(Tools.cancel)

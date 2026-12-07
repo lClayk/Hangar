@@ -644,6 +644,25 @@ impl Tree {
         &self.places
     }
 
+    /// The properties the files set that scripts can neither read nor set (see `value::unscriptable`),
+    /// as `Workspace.RejectCharacterDeletions`, on the instances they share with the place
+    /// (`Node::shared`) down from the services: a Studio that did not open a build of the files
+    /// keeps its own value of each, which no sync reaches. An instance the files own whole comes as
+    /// a model, which carries them.
+    pub fn unscriptable(&self) -> Vec<String> {
+        fn walk(node: &Node, path: &str, found: &mut Vec<String>) {
+            for child in node.children.iter().filter(|child| child.shared()) {
+                let path = if path.is_empty() { child.name.clone() } else { format!("{path}.{}", child.name) };
+                let keys = child.props.keys().filter(|key| value::unscriptable(&child.class, key));
+                found.extend(keys.map(|key| format!("{path}.{key}")));
+                walk(child, &path, found);
+            }
+        }
+        let mut found = Vec::new();
+        walk(&self.root, "", &mut found);
+        found
+    }
+
     /// Whether `path` is roblox-ts output, which rbxtsc overwrites: writeback leaves it alone, and
     /// agents are not pointed at it.
     pub fn is_compiled(&self, path: &Path) -> bool {

@@ -260,6 +260,12 @@ latest revision, else why not. With Rojo, Argon or a custom command syncing the 
 hears nothing back, so `sync barrier` answers `{ unverified }` with why, and Edit-mode Studio tools,
 run_luau and a playtest an agent starts say so too.
 
+A property scripts can neither read nor set (`Workspace.RejectCharacterDeletions`) that the files
+set on an instance they share with the place reaches a Studio only through Hangar's build of the
+files. A Studio that did not open one (on the published place, or the user's own) keeps its own
+value, so sync status warns, naming the properties, and `sync barrier` says so in its `note` once
+per Studio; `sync build` or a lane built from the files has the files' values.
+
 ## Studio to files (writeback)
 
 The bridge watches the synced trees in Edit mode: `Changed`, `AttributeChanged` and tag signals on
@@ -747,7 +753,9 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
 
 - **Deadlines.** A command carries `seconds`, how long the host waits for it. The bridge runs it in a
   thread of its own and stops it 3 s before then, answering why, so code that never returns cannot
-  hold up the poll loop; a stopped Studio tool's undo step is cancelled. The host counts a bridge busy
+  hold up the poll loop; a stopped Studio tool's undo step is cancelled. `run_luau` waits its own
+  `timeout` (60 s by default, 600 at most), and Luau a server passes on to a client gets the time its
+  command has left. The host counts a bridge busy
   while it runs a command it was handed, even after its caller gave up, so a long command never makes
   its Studio look closed.
 - **Playtests.** An Edit bridge reports `playtest: "studio"` while Studio runs a solo playtest the
@@ -950,8 +958,8 @@ base64; Hangar MCP refuses a larger model file before sending it. Start with
 
 | op | args | reply |
 | --- | --- | --- |
-| `run_luau` | `{ "code", "context": "edit" \| "server" }` | `{ ok, value, output }`; Edit Luau runs after the barrier |
-| `sync` | `{ "action": "barrier" }` | `{ synced }` once every Studio applied the latest file change (10 s at most) |
+| `run_luau` | `{ "code", "context": "edit" \| "server", "timeout" }` | `{ ok, value, output }`; Edit Luau runs after the barrier, stopped after `timeout` seconds (60 by default, 600 at most) |
+| `sync` | `{ "action": "barrier" }` | `{ synced, note }` once every Studio applied the latest file change (10 s at most); `note`, once per Studio, names properties it keeps as its own (see Sync barrier) |
 | `sync` | `{ "action": "status" }` | `{ targets: [{ state, revision, studios, diverged, journal, ... }], studios }` |
 | `sync` | `{ "action": "resolve", "keys": [], "keep": "files" \| "studio" }` | `{ resolved }`; no keys resolves every divergence |
 | `sync` | `import` (`studio`, `path`, `name`), `select` (`path`), `build` (`path`) | as in the app |
