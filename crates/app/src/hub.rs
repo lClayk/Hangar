@@ -5382,7 +5382,8 @@ mod tests {
         assert_eq!(current(&hub, session), (first, "Fix the shop door".into(), Phase::Running));
         assert_eq!(entry(first), (true, false));
         let listed = hub.task(session, task(None, None)).unwrap();
-        assert_eq!(listed, "Your task: Fix the shop door.\nNo other task runs in this game.");
+        assert!(listed.starts_with("Your task: Fix the shop door.\nOther tasks running in this game:"), "{listed}");
+        assert!(listed.contains("\n- Shop purchase fix (Codex)"), "{listed}");
         let reply = hub.task(session, task(None, Some(TaskOutcome::Done))).unwrap();
         assert_eq!(reply, "Marked Fix the shop door done.");
         assert!(
