@@ -582,6 +582,27 @@ enum Silent {
     Unheard,
 }
 
+/// How Hangar closes a Studio it opened (see `Engine::close`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// Save what lives only there, which no file holds (see `Engine::save_studio_only`), then end it
+    /// by force: a lane's Studio, and a place's own on a place file Hangar built for Hangar Sync.
+    Saved,
+    /// Ask Studio to close as its own close button does, so it asks to save what is unsaved: a
+    /// place's own Studio on its published place, whose edits only Studio saves, or syncing with
+    /// another tool, where Hangar cannot tell what lives only there.
+    Asked,
+}
+
+impl Ending {
+    fn of(id: &TargetId, place: &StudioPlace, mode: &SyncMode) -> Ending {
+        match (&id.lane, place, mode) {
+            (Some(_), _, _) | (None, StudioPlace::Local { .. }, SyncMode::Hangar) => Ending::Saved,
+            _ => Ending::Asked,
+        }
+    }
+}
+
 /// Why Hangar left a Studio open (see `Engine::close`), and until when.
 #[derive(Debug, PartialEq, Eq)]
 struct NotClosed {
@@ -1047,8 +1068,13 @@ impl Engine {
     }
 
     /// Stop the place's sync, close the Studio Hangar opened for it, and forget it. Its folder stays.
+    /// The user hears what closing that Studio did with what lived only there (see `close_studio`).
     pub fn remove_place(&self, place: &str) -> Result<(), String> {
-        self.forget(&TargetId::place(place)).map(drop)
+        let id = TargetId::place(place);
+        if let Some(said) = self.forget(&id)? {
+            self.notice(format!("{}: {said}", label(&id)));
+        }
+        Ok(())
     }
 
     /// Forget the place as `remove_place` does, but leave a Studio Hangar opened for it open: the
@@ -1985,10 +2011,11 @@ impl Engine {
         })
     }
 
-    /// Close the target's Studio by force. Only a Studio Hangar opened is closed. A lane's Studio
-    /// first saves what lives only there (see `save_studio_only`) and stays open when that fails,
-    /// unless `discard`, which an agent asks for on purpose: it then closes, saying what is lost.
-    /// Answers what that did, in a sentence. Anything else unsaved there is lost.
+    /// Close the target's Studio. Only a Studio Hangar opened is closed, as `Ending` says: one that
+    /// first saves what lives only there (see `save_studio_only`) is then ended by force, or stays
+    /// open when that fails, unless `discard`, which an agent asks for on purpose: it then closes,
+    /// saying what is lost. Any other is asked to close as its own close button does, so Studio asks
+    /// to save what is unsaved. Answers what that did, in a sentence.
     pub fn close_studio(&self, id: &TargetId, discard: bool) -> Result<Option<String>, String> {
         self.close(id, discard).map_err(|kept| kept.error)
     }
@@ -2013,40 +2040,65 @@ impl Engine {
         if self.server.status(id).is_some_and(|s| s.playtest.is_some()) {
             let _ = self.server.stop_playtest(id);
         }
-        let said = match id.lane.is_some() {
-            true => {
-                let found = self.lock().targets.get(id).map(|t| (t.folder.clone(), t.mode.clone(), t.opened));
-                let (folder, mode, opened) = found.unwrap_or_else(|| (self.data_dir.clone(), SyncMode::Hangar, None));
-                let (bridge, silent) = match bridge {
-                    Some(bridge) => (Some(bridge), Silent::Stopped),
-                    None => self.bridge_of(id, pid, opened),
-                };
-                match self.save_studio_only(&mode, bridge, silent, &folder, discard) {
-                    Ok(said) => said,
-                    Err(kept) if discard => Some(format!(
-                        "{}. Closed anyway, as discard asked, so what lived only in its Studio is lost: instances \
-                         there that no file holds, and Terrain edits.",
-                        kept.error.trim_end_matches('.')
-                    )),
-                    Err(kept) => return Err(NotClosed { error: kept_open(id, &kept.error), ..kept }),
-                }
-            }
-            false => None,
+        let found = self.lock().targets.get(id).map(|t| (t.folder.clone(), t.mode.clone(), t.opened, t.place.clone()));
+        let (folder, mode, opened, place) = found.ok_or_else(|| missing(id))?;
+        let (bridge, silent) = match bridge {
+            Some(bridge) => (Some(bridge), Silent::Stopped),
+            None => self.bridge_of(id, pid, opened),
+        };
+        let said = match Ending::of(id, &place, &mode) {
+            Ending::Saved => match self.save_studio_only(&mode, bridge, silent, &folder, discard) {
+                Ok(said) => said,
+                Err(kept) if discard => Some(format!(
+                    "{}. Closed anyway, as discard asked, so what lived only in its Studio is lost: instances there \
+                     that no file holds, and Terrain edits.",
+                    kept.error.trim_end_matches('.')
+                )),
+                Err(kept) => return Err(NotClosed { error: kept_open(id, &kept.error), ..kept }),
+            },
+            // Hidden, and no bridge ever reported from it: nothing was done there.
+            Ending::Asked if bridge.is_none() && silent == Silent::Unused => None,
+            Ending::Asked => return self.ask_to_close(id, pid, &place),
         };
         kill_studio(pid).map_err(|e| format!("Could not close Studio (process {pid}): {e}"))?;
         self.forget_studio(pid);
         Ok(said)
     }
 
-    /// Before Hangar closes a lane's Studio, which syncs in `mode`, saves what lives only
+    /// Ask the place's own Studio `pid` of `id`, shown first, to close as its own close button does,
+    /// so Studio asks to save what is unsaved there (see `Ending::Asked`). Its exit shows through
+    /// `watch_exit`; the user may keep it open. Fails, and it stays open, with no window to ask.
+    fn ask_to_close(&self, id: &TargetId, pid: u32, place: &StudioPlace) -> Result<Option<String>, NotClosed> {
+        if studio_process::hidden(pid) == Some(true) {
+            let _ = self.set_hidden(id, false);
+        }
+        if !studio_process::request_close(pid) {
+            let error = format!(
+                "{}'s Studio has no window to close yet (it may still be loading), so it stays open. Close it in \
+                 Studio.",
+                label(id)
+            );
+            return Err(error.into());
+        }
+        let why = match place {
+            StudioPlace::Published { .. } => "Hangar cannot save a published place's own edits",
+            StudioPlace::Local { .. } => "only Hangar sync tells Hangar what lives only in a Studio",
+        };
+        Ok(Some(format!(
+            "Studio closes as with its own close button, asking first to save anything unsaved there: {why}."
+        )))
+    }
+
+    /// Before Hangar ends a Studio that syncs in `mode` (see `Ending::Saved`), saves what lives only
     /// there, which no file holds, in `folder` (see `crate::unsaved`), as its Edit-mode `bridge` says
     /// it (bridge 21), or as `silent` tells without one. Answers what it did, in a sentence: what it
     /// saved where, or that a lane in another sync mode cannot tell. None when nothing lived only
     /// there. Fails, and the Studio must stay open, when Studio could not say (an older bridge, no
     /// answer from a Studio that may hold work, no record of what it opened with), an edit there is
-    /// accounted for by no file and no model (see `edited`), or the models could not be written.
-    /// `discard` lets those edits go, saving the rest. An older build of bridge 21 closes on what
-    /// it can tell, and the answer says what it could not check (see `Unchecked`).
+    /// accounted for by no file and no model (see `edited`), the models could not be written, or it
+    /// kept being edited while they were (see `CAPTURES`). `discard` lets those edits go, saving the
+    /// rest. An older build of bridge 21 closes on what it can tell, and the answer says what it
+    /// could not check (see `Unchecked`).
     fn save_studio_only(
         &self,
         mode: &SyncMode,
@@ -2068,43 +2120,52 @@ impl Engine {
                 Silent::Unheard => Err(UNHEARD.into()),
             };
         };
-        match self.server.studio_only(bridge)? {
-            StudioOnly::Unknown => Err(NO_RECORD.into()),
-            StudioOnly::Known(found) => {
-                if let Some(changed) = found.edited.as_ref().filter(|_| !discard) {
-                    let until = if *changed == Edited::Older { Until::Updated } else { Until::Acted };
-                    return Err(NotClosed { error: edited(changed), until });
-                }
-                let saved = unsaved::save(folder, &found, SystemTime::now())?;
-                let lost = found.edited.as_ref().map(|edited| match edited {
-                    Edited::First(changed) => format!(
-                        "Its edits to the published place's own instances, first {changed}, are lost, as discard \
-                         asked."
-                    ),
-                    Edited::Untracked | Edited::Older => LOST_UNTRACKED.to_string(),
-                    Edited::Unwritten(changed) => {
-                        format!("Its edits two-way sync did not write, first {changed}, are lost, as discard asked.")
-                    }
-                    Edited::Service(changed) => {
-                        format!("Its edits to services' own properties, first {changed}, are lost, as discard asked.")
-                    }
-                });
-                let unchecked = found.unchecked.map(|unchecked| {
-                    let what = match unchecked {
-                        Unchecked::Unwritten => "edits two-way sync could not write",
-                        Unchecked::UnwrittenAndServices => {
-                            "edits two-way sync could not write, and edits to services' own properties,"
-                        }
-                    };
-                    format!(
-                        "This Studio runs an older build of the Hangar bridge, so {what} were not checked; any such \
-                         edits are lost. The bridge updates once every Studio is closed."
-                    )
-                });
-                let said: Vec<String> = [saved, lost, unchecked].into_iter().flatten().collect();
-                Ok((!said.is_empty()).then(|| said.join(" ")))
+        // Asked again just before the Studio ends, with the stamp of the capture saved: an edit made
+        // while that capture serialized and uploaded brings a new one, saved too (see `studio_only`).
+        let (mut since, mut said) = (None, None);
+        for _ in 0..CAPTURES {
+            let found = match self.server.studio_only(bridge, since)? {
+                StudioOnly::Unknown => return Err(NO_RECORD.into()),
+                StudioOnly::Unchanged => return Ok(said),
+                StudioOnly::Known(found) => found,
+            };
+            if let Some(changed) = found.edited.as_ref().filter(|_| !discard) {
+                let until = if *changed == Edited::Older { Until::Updated } else { Until::Acted };
+                return Err(NotClosed { error: edited(changed), until });
             }
+            let saved = unsaved::save(folder, &found, SystemTime::now())?;
+            let lost = found.edited.as_ref().map(|edited| match edited {
+                Edited::First(changed) => format!(
+                    "Its edits to the published place's own instances, first {changed}, are lost, as discard \
+                     asked."
+                ),
+                Edited::Untracked | Edited::Older => LOST_UNTRACKED.to_string(),
+                Edited::Unwritten(changed) => {
+                    format!("Its edits two-way sync did not write, first {changed}, are lost, as discard asked.")
+                }
+                Edited::Service(changed) => {
+                    format!("Its edits to services' own properties, first {changed}, are lost, as discard asked.")
+                }
+            });
+            let unchecked = found.unchecked.map(|unchecked| {
+                let what = match unchecked {
+                    Unchecked::Unwritten => "edits two-way sync could not write",
+                    Unchecked::UnwrittenAndServices => {
+                        "edits two-way sync could not write, and edits to services' own properties,"
+                    }
+                };
+                format!(
+                    "This Studio runs an older build of the Hangar bridge, so {what} were not checked; any such \
+                     edits are lost. The bridge updates once every Studio is closed."
+                )
+            });
+            let parts: Vec<String> = [saved, lost, unchecked].into_iter().flatten().collect();
+            said = (!parts.is_empty()).then(|| parts.join(" "));
+            // An older build of bridge 21 reports no stamp, so its one capture is all there is.
+            let Some(stamp) = found.stamp else { return Ok(said) };
+            since = Some(stamp);
         }
+        Err(KEPT_EDITING.into())
     }
 
     /// The live Edit-mode bridge in Studio process `pid` of `id`, and why there is none (see
@@ -2599,6 +2660,14 @@ const UNHEARD: &str = "Its Hangar bridge has not answered yet (Studio may still 
 const NO_RECORD: &str = "Its Hangar bridge has no record of what the Studio opened with, so it cannot tell what \
                          lives only there; keep what matters with instance save first.";
 
+/// How many captures of what lives only in a Studio closing takes at most: each edit made while one
+/// was saved brings another (see `Engine::save_studio_only`).
+const CAPTURES: usize = 3;
+
+/// Why a Studio stays open: edits kept coming while Hangar saved what lives only there.
+const KEPT_EDITING: &str = "It kept being edited while Hangar saved what lives only there; close it again once nobody \
+                            edits it.";
+
 /// What closing a lane's Studio with discard says of edits its bridge cannot tell.
 const LOST_UNTRACKED: &str = "Any edits its Hangar bridge did not see, which no file or model holds, are lost, as discard \
                               asked.";
@@ -2884,6 +2953,17 @@ mod tests {
         assert_eq!(save(&SyncMode::Hangar, Silent::Unheard), Err(UNHEARD.into()), "it stays open");
         let rojo = save(&SyncMode::Rojo, Silent::Unheard).unwrap().unwrap();
         assert!(rojo.contains("synced with Rojo"), "a Rojo lane cannot tell, so it closes as before: {rojo}");
+    }
+
+    #[test]
+    fn a_places_own_studio_saves_first_only_where_hangar_can_tell_else_studio_asks() {
+        let (place, lane) = (TargetId::place("Lobby"), TargetId::lane("Lobby", "a1"));
+        let local = StudioPlace::Local { file: "Lobby.rbxl".into() };
+        let published = StudioPlace::Published { place_id: 123456, universe_id: 1 };
+        assert_eq!(Ending::of(&place, &local, &SyncMode::Hangar), Ending::Saved, "a file Hangar built");
+        assert_eq!(Ending::of(&place, &published, &SyncMode::Hangar), Ending::Asked, "only Studio saves it");
+        assert_eq!(Ending::of(&place, &local, &SyncMode::Rojo), Ending::Asked, "Hangar cannot tell");
+        assert_eq!(Ending::of(&lane, &published, &SyncMode::Rojo), Ending::Saved, "a lane saves or says why");
     }
 
     #[test]

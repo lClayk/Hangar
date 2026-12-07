@@ -304,6 +304,17 @@ Sync.flushNow()
 check(batches == 1, "nothing is sent with two-way sync off")
 check(unwritten() == "Workspace.Lamp3 (Name)", "an edit with two-way sync off stays for close")
 
+-- Closing's change stamp: a patch from the files and Hangar's own sync step leave it, an edit moves
+-- it, two-way sync on or off (see Sync.edits).
+local stamp = Sync.edits()
+Sync.apply({ revision = 4, updated = { { id = "1", model = "door", keys = { "Transparency" } } } })
+task.wait()
+Sync.edited("Hangar sync")
+check(Sync.edits() == stamp, "neither a patch nor Hangar's sync step is an edit")
+b.Transparency = 0.25
+Sync.flushNow()
+check(Sync.edits() > stamp, "an edit moves the stamp")
+
 Sync.unwatch()
 check(#warnings == 0, `no warnings: {table.concat(warnings, "; ")}`)
 print("Sync bookkeeping: ok")

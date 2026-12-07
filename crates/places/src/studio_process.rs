@@ -20,7 +20,7 @@ mod platform {
     use std::time::Instant;
 
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -40,9 +40,9 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::{
         CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_SHOW, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
         GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-        IsWindowVisible, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW, QS_ALLINPUT, SW_HIDE,
-        SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-        WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
+        IsWindowVisible, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW, PostMessageW,
+        QS_ALLINPUT, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
     };
     use windows::core::{BOOL, HSTRING, w};
 
@@ -487,6 +487,13 @@ mod platform {
         }
     }
 
+    /// Ask Studio's main window to close, as its close button does; whether it had one to ask.
+    pub fn request_close(pid: u32) -> bool {
+        let Some(window) = main_window(pid) else { return false };
+        // SAFETY: a plain call; a window closed meanwhile only makes it fail.
+        unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
+    }
+
     /// Whether the user is in one of this process's windows. A hidden window can stay the
     /// foreground one, such as a dialog of a Studio opened hidden, and nobody is in that.
     pub fn foreground(pid: u32) -> bool {
@@ -642,4 +649,11 @@ pub fn memory(pid: u32) -> Option<u64> {
 /// Whether the user is working in this Studio right now.
 pub fn foreground(pid: u32) -> bool {
     platform::foreground(pid)
+}
+
+/// Ask this Studio to close as its own close button (or Quit, on macOS) does, so it asks to save
+/// what is unsaved first and may stay open; it exits on its own. Whether it could be asked: a
+/// Studio still loading has no window yet.
+pub fn request_close(pid: u32) -> bool {
+    platform::request_close(pid)
 }
