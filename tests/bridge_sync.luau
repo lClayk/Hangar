@@ -2,7 +2,7 @@
 -- Drives Sync.luau's edit bookkeeping outside Studio, with just enough of Roblox stubbed for it:
 -- a batch where Hangar writes one edit and refuses another, file patches that write part of an
 -- instance, all of it, or fail, two-way sync off and on again, closing's change stamp, a batch
--- Hangar never answers, and Terrain's digest before and after agent Luau. Closing a lane trusts
+-- Hangar never answers, and Terrain's digest as the place opened. Closing a lane trusts
 -- this record (see `opened` in Sync.luau), and has Hangar check what it lists against the files
 -- (the Rust close test). CI runs it: `lune run tests/bridge_sync`.
 
@@ -236,6 +236,13 @@ local terrain = new("Terrain", "Terrain", {
 	MaxExtents = { Min = "0", Max = "9" },
 })
 terrain.Parent = workspace
+-- Terrain's digest (see Sync.Digest): what the stub says, counting each copy.
+local digest, copies, backgrounds = "before", 0, 0
+local function digestOf(_land, background: boolean): string?
+	copies += 1
+	backgrounds += if background then 1 else 0
+	return digest
+end
 a:SetAttribute("HangarId", "1")
 b:SetAttribute("HangarId", "2")
 models.door = function()
@@ -253,7 +260,7 @@ end
 
 -- What closing lists for Hangar to check against the files (see UnwrittenOf in Sync.luau).
 local function listed(): { any }
-	local found = Sync.studioOnly({ "Workspace" })
+	local found = Sync.studioOnly({ "Workspace" }, digestOf)
 	check(found ~= nil and found.accounted, "the record sees every edit")
 	return found.unwrittenEdits
 end
@@ -279,7 +286,7 @@ local function hash(text: string): number
 	return out
 end
 
-Sync.collect(false, { "Workspace" })
+Sync.collect(false, { "Workspace" }, digestOf)
 task.wait()
 Sync.setOwned({})
 
@@ -402,24 +409,54 @@ for _, lz4 in { false, true } do
 	check(sum(named) ~= sum(renamed), `other properties count (lz4 {lz4})`)
 end
 
--- Closing compares Terrain with how it was before agent Luau first ran: nothing is copied before
--- any runs, the copy is taken once, and only a different digest saves it.
-local digest, copies = "before", 0
-local function digestOf(_land): string?
-	copies += 1
-	return digest
-end
-local function saved(): boolean
-	local found = Sync.studioOnly({ "Workspace" }, digestOf)
+-- Closing compares Terrain with its digest as the place opened, taken once in the background, and
+-- only a different digest saves it.
+local function savedBy(sync): boolean
+	local found = sync.studioOnly({ "Workspace" }, digestOf)
 	return found ~= nil and found.terrain == terrain
 end
-check(not saved() and copies == 0, "no Luau ran: Terrain is neither copied nor saved")
-Sync.beforeLuau(digestOf)
-Sync.beforeLuau(digestOf)
-check(copies == 1, "Terrain is copied once, before the first Luau")
-check(not saved(), "Luau that left Terrain as it was saves nothing")
+check(backgrounds == 1, "Terrain is copied once in the background, as the place opens")
+Sync.beforeLuau()
+Sync.stepped("Move")
+local copied = copies
+check(not savedBy(Sync), "Luau and edits that left Terrain as it was save nothing")
+check(copies == copied + 1 and backgrounds == 1, "close copies it again, without yielding")
 digest = "repainted"
-check(saved(), "a repaint, however it was made, saves Terrain")
+check(savedBy(Sync), "a repaint, however it was made, saves Terrain")
 digest = "before"
-check(saved(), "a close tried again saves it without comparing")
+check(savedBy(Sync), "a close tried again saves it without comparing")
+
+-- Before the digest is ready, Luau, an undo step but Hangar's own tools' and a close count Terrain
+-- as changed: each may repaint cells not yet copied. Nothing waits for the digest.
+local function opening(meanwhile: (any) -> ())
+	local crate = new("Part", "Crate", { Color = "red", Transparency = 0 })
+	crate.Parent = workspace
+	crate:SetAttribute("HangarId", "9")
+	local fresh = table.clone(env)
+	fresh.shared = {}
+	local again = luau.load(fs.readFile(path), { debugName = path, environment = fresh })()
+	local taking = true
+	again.collect(false, { "Workspace" }, function(_land, _background)
+		task.wait()
+		taking = false
+		return digest
+	end)
+	meanwhile(again)
+	while taking do
+		task.wait()
+	end
+	return savedBy(again)
+end
+check(not opening(function(sync)
+	sync.stepped("Hangar MCP")
+end), "Hangar's own tools cannot repaint Terrain")
+check(opening(function(sync)
+	sync.beforeLuau()
+end), "Luau before the digest")
+check(opening(function(sync)
+	sync.stepped("Paint")
+end), "an undo step before the digest")
+check(opening(function(sync)
+	check(savedBy(sync), "a close before the digest")
+end), "and it stays changed")
 print("Terrain digest: ok")

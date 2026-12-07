@@ -815,14 +815,18 @@ plugin when `bridge.json` says Hangar wrote the file there (its size matches) an
   model. Models come to 22 MB at most and Terrain to 100 MB, past which close stays open and says so.
   Terrain changed after an undo step whose name holds "terrain" (Roblox's terrain tools name theirs
   after the tool), when its mark (`CountCells` and `MaxExtents`) differed from the one at open after
-  any other undo step that is not Hangar's sync, or at close, or when an Edit `run_luau` changed it.
-  Luau can repaint it without changing what is cheap to read, and no event tells, so before the
-  first Edit `run_luau` (`Sync.beforeLuau`), unless Terrain already counts as changed, the bridge
-  copies Terrain in the same tiles, with no 100 MB cap since nothing is posted, and keeps a Blake3
-  hash of each tile's model with its UniqueId properties left out (`Sync.modelSum`: each copy gets
-  new ones); close copies it again and compares. Nothing is copied while no Luau runs, and only the
-  hashes stay in memory. A Terrain that cannot be copied counts as changed. Files never hold voxels,
-  so this holds even where a file sets Terrain's properties. The baseline
+  any other undo step that is not Hangar's sync, or at close, or when its digest differs at close.
+  Luau (`run_luau`, the Command Bar, a plugin) can repaint it without changing what is cheap to read,
+  and no event tells, so once the bridge opens a build whose Terrain has cells (`Sync.collect`), it
+  copies Terrain once in the background, in cubes of 64 cells a side across `MaxExtents` (neighbours
+  share a layer), with a frame for Studio after each 10 ms of copying, and keeps a Blake3 hash of
+  each cube's model with its UniqueId properties left out (`Sync.modelSum`: each copy gets new
+  ones); close copies it again the same way, without yielding, and compares. Until that digest is
+  ready, an Edit `run_luau` (`Sync.beforeLuau`), any undo step but Hangar's own tools' (named
+  `Hangar`) and a close count Terrain as changed, since each may repaint cubes not yet copied;
+  `run_luau` never waits for it. Only the hashes stay in memory. A Terrain that cannot be copied
+  counts as changed, and so does one whose digest a reloaded bridge never finished. Files never hold
+  voxels, so this holds even where a file sets Terrain's properties. The baseline
   is what was outside the map in the exported services when the Studio opened Hangar's build: a
   Camera, Terrain, chat settings and, in a lane built over the published place, that place's own
   instances. Never other services: plugin widgets (Hangar's own in PluginGuiService) and CoreGui

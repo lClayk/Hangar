@@ -88,8 +88,8 @@ type ServiceState = { [string]: any }
 -- Studio makes itself (a Camera, Terrain, chat settings) and, `published`, the published place's own
 -- instances (a published lane), never taken for work done here. `cells`: Terrain's non-empty cells
 -- then, and `mark`, Terrain as markOf read it then, with `terrainChanged` once it may have changed
--- (see Sync.checkTerrain), and `terrainSum`, Terrain's digest before agent Luau first ran (see
--- Sync.beforeLuau).
+-- (see Sync.checkTerrain), and `terrainSum`, Terrain's digest as the place opened, taken in the
+-- background (see Sync.collect) and nil until then.
 -- `changed`: in a published lane, the first edit seen to the place's own
 -- instances, which closing cannot save (see watchOpened). `services`: the exported services' own
 -- state then, by name, which Hangar's writes from the files move along (see absorb). `unwritten`:
@@ -118,6 +118,9 @@ type Opened = {
 export type Why = "refused" | "unsent" | "unanswered"
 -- An edit in the close record: how closing names it (see described), and why it is there.
 export type Unwritten = { what: string, why: Why }
+-- Terrain's digest (see Opened): a string that two copies of the same voxels share, nil when Terrain
+-- cannot be copied. `background`: yield between tiles, so a large map is read without freezing Studio.
+export type Digest = (terrain: Terrain, background: boolean) -> string?
 local OPENED_KEY = "HangarOpened"
 local opened: Opened? = nil
 -- Defined with the properties they read (see propertiesOf).
@@ -293,35 +296,44 @@ end
 
 -- An undo step named `name` finished (or came first in the history): unless it is Hangar's sync, it
 -- may have changed Terrain. One whose name says Terrain counts as a change outright, since a repaint
--- keeps what markOf reads: Roblox's terrain tools name their steps Terrain and the tool.
+-- keeps what markOf reads: Roblox's terrain tools name their steps Terrain and the tool. So does any
+-- step but Hangar's own tools' (named Hangar) while Terrain's digest is being taken, since it may
+-- repaint cells not yet copied (see Sync.collect).
 function Sync.stepped(name: string?)
 	if name and SYNC_STEPS[name] then
 		return
 	end
 	local record = opened
-	if record and name and string.find(string.lower(name), "terrain", 1, true) then
-		record.terrainChanged = true
+	if record and name then
+		local named = string.find(string.lower(name), "terrain", 1, true) ~= nil
+		local taking = record.terrainSum == nil and string.sub(name, 1, 6) ~= "Hangar"
+		if named or taking then
+			record.terrainChanged = true
+		end
 	end
 	Sync.checkTerrain()
 end
 
 -- Agent Luau is about to run in Edit mode (run_luau). Luau that repaints Terrain records no undo
--- step and keeps what markOf reads, and no event tells, so before the first such run Terrain's
--- `digest` is kept ("" for no cells), and closing takes it again to compare (see Sync.studioOnly).
--- Nothing is copied while no Luau runs, or once Terrain counts as changed. A Terrain `digest` cannot
--- copy (nil) counts as changed.
-function Sync.beforeLuau(digest: (Terrain) -> string?)
+-- step and keeps what markOf reads, and no event tells, so closing compares Terrain's digest with
+-- the one taken as the place opened (see Sync.collect). Luau that runs before that digest is ready
+-- counts Terrain as changed, since it may repaint cells not yet copied. Never waits for the digest.
+function Sync.beforeLuau()
 	local record = opened
-	if not record or record.terrainSum ~= nil then
-		return
+	if record and record.terrainSum == nil then
+		record.terrainChanged = true
 	end
-	Sync.checkTerrain()
-	if record.terrainChanged then
-		return
-	end
+end
+
+-- Take Terrain's `digest` for `record` (see Opened) in the background, once, soon after the place
+-- opened. What may repaint Terrain meanwhile counts it as changed (see Sync.stepped and
+-- Sync.beforeLuau), and so does a Terrain that cannot be copied.
+local function takeDigest(record: Opened, digest: Digest)
 	local terrain = terrainOf()
-	local sum = if terrain and cellsOf(terrain) > 0 then digest(terrain) else ""
-	if sum then
+	local ok, sum = pcall(function()
+		return if terrain then digest(terrain, true) else nil
+	end)
+	if ok and type(sum) == "string" then
 		record.terrainSum = sum
 	else
 		record.terrainChanged = true
@@ -421,8 +433,9 @@ end
 -- Record the HangarIds of a place file Hangar built, and set its pivots; with any found, note what
 -- the place opened with (see opened), unless an earlier plugin of this place did. `published`: it
 -- was built over the published place, whose edits are then watched under the services `containers`
--- names (see watchOpened). Called whenever the bridge activates.
-function Sync.collect(published: boolean, containers: { string })
+-- names (see watchOpened). Terrain with cells has its `digest` taken in the background (see
+-- takeDigest). Called whenever the bridge activates.
+function Sync.collect(published: boolean, containers: { string }, digest: Digest)
 	local pivots: { [PVInstance]: CFrame } = {}
 	quietly(function()
 		for _, service in game:GetChildren() do
@@ -435,7 +448,14 @@ function Sync.collect(published: boolean, containers: { string })
 		end
 	end)
 	-- Taken again later, it would count what was made here since as what the place opened with.
+	local before = opened
 	opened = openedBefore()
+	local kept = opened
+	if kept and kept ~= before and kept.terrainSum == nil and not kept.terrainChanged and kept.cells > 0 then
+		-- An earlier plugin of this place (an updated bridge) never finished Terrain's digest, so a
+		-- repaint since may be in a new one.
+		kept.terrainChanged = true
+	end
 	if not opened and next(ids) ~= nil then
 		local found: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
 		-- Only the services `containers` names, the ones Sync.studioOnly saves from: elsewhere
@@ -454,19 +474,25 @@ function Sync.collect(published: boolean, containers: { string })
 			end
 		end
 		local terrain = terrainOf()
+		local cells = cellsOf(terrain)
 		local record: Opened = {
 			place = game,
 			baseline = found,
-			cells = cellsOf(terrain),
+			cells = cells,
 			published = published,
 			mark = markOf(terrain),
 			terrainChanged = false,
+			-- Without cells there is nothing to repaint, only cells to add, which markOf tells.
+			terrainSum = if cells == 0 then "" else nil,
 			services = stateOfServices(containers),
 			unwritten = {},
 		}
 		opened = record
 		local store: any = shared
 		store[OPENED_KEY] = record
+		if cells > 0 then
+			task.defer(takeDigest, record, digest)
+		end
 	end
 	if opened then
 		watchOpened(opened)
@@ -2814,7 +2840,7 @@ end
 
 export type StudioOnly = { parent: Instance, children: { Instance } }
 -- `terrain`: Terrain, when it changed since the place opened (see Sync.checkTerrain, Sync.stepped
--- and Sync.beforeLuau) and has cells. No file holds voxels, so this is the only
+-- and Sync.collect) and has cells. No file holds voxels, so this is the only
 -- copy, even where a file sets Terrain's properties. `cleared`: it changed to no cells at all.
 -- `published` and `changed`: see opened. `accounted`: the record saw every edit since the place
 -- opened (see opened). `unwrittenEdits`: each instance with edits two-way sync did not write, for
@@ -2884,9 +2910,9 @@ end
 -- that parent, and Terrain when it changed. What cannot be saved (not Archivable) is left out. Nil
 -- when this Studio cannot tell (see opened). Edits to baseline instances are only noted, in a
 -- published lane (`changed`), edits two-way sync did not write listed for Hangar to check
--- (`unwrittenEdits`), and services' own edits listed (`services`). `digest`: as Sync.beforeLuau
--- takes it, to tell whether Terrain changed since agent Luau first ran.
-function Sync.studioOnly(containers: { string }, digest: ((Terrain) -> string?)?): Unsaved?
+-- (`unwrittenEdits`), and services' own edits listed (`services`). `digest`: as Sync.collect takes
+-- it, to tell whether Terrain changed since the place opened.
+function Sync.studioOnly(containers: { string }, digest: Digest): Unsaved?
 	local record = opened
 	if not record then
 		return nil
@@ -2917,8 +2943,9 @@ function Sync.studioOnly(containers: { string }, digest: ((Terrain) -> string?)?
 	Sync.checkTerrain()
 	local cells = cellsOf(terrain)
 	local changed = record.terrainChanged == true or cells ~= record.cells
-	if not changed and terrain and cells > 0 and record.terrainSum ~= nil then
-		local now = if digest then digest(terrain) else nil
+	if not changed and terrain and cells > 0 then
+		-- Without a digest yet (still being taken, see Sync.collect), a repaint may be in it: changed.
+		local now = if record.terrainSum ~= nil then digest(terrain, false) else nil
 		changed = now == nil or now ~= record.terrainSum
 		-- Once changed, a later close (one that stayed open) saves it without comparing again.
 		record.terrainChanged = changed
