@@ -244,7 +244,8 @@ fn open_logs(cx: &mut App, file: bool) {
     }
 }
 
-/// Settings > About: the version and where updates stand, Check for updates, Beta updates, and
+/// Settings > About: the version and where updates stand, Check for updates, Automatic update
+/// checks, Beta updates, and
 /// the logs folder.
 pub fn settings_rows(view: &Hangar, cx: &mut Context<Hangar>) -> [AnyElement; 4] {
     let state = &view.updates.state;
