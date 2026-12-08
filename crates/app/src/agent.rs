@@ -150,6 +150,8 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
     let live = agent.connected;
     let reverting = view.reverting.contains(&id);
     let luau = agent.events.iter().filter(|e| matches!(e.kind, EventKind::RanLuau { error: None, .. })).count();
+    // While any row has Revert or Reverted, every row keeps that column, so the times line up.
+    let actions = live || changes.iter().any(|(.., c)| c.reverted);
 
     let head = div()
         .flex()
@@ -192,8 +194,8 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
         } else {
             div().into_any_element()
         };
-        let head = card_row()
-            .id(eid("studio-change", event))
+        let head = hover_fill(card_row().id(eid("studio-change", event)), c().lift, c().lift_press)
+            .rounded(px(8.))
             .min_h(px(38.))
             .py(px(6.))
             .cursor_pointer()
@@ -213,7 +215,7 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
                     .child(change_summary([change])),
             )
             .child(time(ago(at, now)))
-            .child(action);
+            .when(actions, |d| d.child(div().flex_shrink_0().min_w(px(64.)).flex().justify_end().child(action)));
         rows.push(head.into_any_element());
         if open {
             let mut ops = div().flex().flex_col().gap(px(4.)).px(px(16.)).pt(px(2.)).pb(px(10.)).pl(px(40.));
@@ -229,8 +231,8 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
     if changes.len() > shown {
         let older = changes.len() - shown;
         rows.push(
-            card_row()
-                .id("studio-changes-older")
+            hover_fill(card_row().id("studio-changes-older"), c().lift, c().lift_press)
+                .rounded(px(8.))
                 .min_h(px(34.))
                 .py(px(6.))
                 .cursor_pointer()
@@ -261,7 +263,8 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
     )
 }
 
-/// One thing a change did, as a line under it: what, where, and before and after for a value.
+/// One thing a change did, as a line under it: what, where, and before and after for a value. A
+/// long path or value wraps.
 fn op_line(op: &ChangeOp) -> Div {
     let (glyph, color, detail) = match op {
         ChangeOp::Created { class, count, .. } => {
@@ -281,8 +284,8 @@ fn op_line(op: &ChangeOp) -> Div {
             .flex_wrap()
             .min_w_0()
             .gap_x(px(8.))
-            .child(mono(op.path().to_string()).text_color(rgb(c().text)))
-            .child(meta(detail)),
+            .child(mono(op.path().to_string()).min_w_0().text_color(rgb(c().text)))
+            .child(meta(detail).min_w_0()),
     )
 }
 
@@ -416,6 +419,7 @@ fn timeline_entry(
         .flex()
         .gap(px(8.))
         .cursor_pointer()
+        .hover(|s| s.text_color(rgb(c().text)))
         .on_click(cx.listener(move |this, _, _, cx| {
             if !this.unfolded.remove(&(id, first)) {
                 this.unfolded.insert((id, first));
@@ -423,7 +427,7 @@ fn timeline_entry(
             cx.notify();
         }))
         .child(rich(&[(what.to_string(), true), (format!(" {count} times"), false)]))
-        .when(!tools.is_empty(), |d| d.child(meta(tools.join(", ")).text_color(rgb(c().faint)).truncate()))
+        .when(!tools.is_empty(), |d| d.child(meta(tools.join(", ")).text_color(rgb(c().faint)).min_w_0().truncate()))
         .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint).mt(px(3.)));
     let run = div().flex().flex_col().child(event_row(line.icon, line.color, head, Some(ago(last.at, now))));
     match open {
@@ -454,8 +458,8 @@ fn entry(
         EventKind::Changed { files, added, removed } => {
             let line = line_of(agent, e);
             let (id, open) = (agent.id, view.unfolded.contains(&(agent.id, event)));
-            let head = card_row()
-                .id(eid("changed", event))
+            let head = hover_fill(card_row().id(eid("changed", event)), c().lift, c().lift_press)
+                .rounded(px(8.))
                 .min_h(px(38.))
                 .py(px(8.))
                 .cursor_pointer()
@@ -470,9 +474,12 @@ fn entry(
                 .child(div().text_color(rgb(c().red)).child(format!("-{removed}")))
                 .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint));
             let mut rows = vec![head.into_any_element()];
+            // A path too long for the card wraps instead of running past its edge.
             let names = files.iter().enumerate().map(|(i, file)| {
                 let files = files.clone();
                 link(eid("changed-file", event * 1000 + i), file.clone())
+                    .flex_shrink(1.)
+                    .min_w_0()
                     .font_family(MONO)
                     .text_size(TEXT_SM)
                     .tip(tip("Show the diff"))
@@ -490,8 +497,8 @@ fn entry(
         EventKind::StudioWrote { files, skipped } => {
             let line = line_of(agent, e);
             let (id, open) = (agent.id, view.unfolded.contains(&(agent.id, event)));
-            let head = card_row()
-                .id(eid("wrote", event))
+            let head = hover_fill(card_row().id(eid("wrote", event)), c().lift, c().lift_press)
+                .rounded(px(8.))
                 .min_h(px(38.))
                 .py(px(8.))
                 .cursor_pointer()
@@ -501,14 +508,14 @@ fn entry(
                     }
                     cx.notify();
                 }))
-                .child(rich(&line.parts))
+                .child(div().min_w_0().child(rich(&line.parts)))
                 .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint));
             let mut rows = vec![head.into_any_element()];
             if open {
                 let lines = files
                     .iter()
-                    .map(|f| meta(f.clone()).font_family(MONO).text_color(rgb(c().text)))
-                    .chain(skipped.iter().map(|s| meta(s.clone()).text_color(rgb(c().orange))));
+                    .map(|f| meta(f.clone()).w_full().font_family(MONO).text_color(rgb(c().text)))
+                    .chain(skipped.iter().map(|s| meta(s.clone()).w_full().text_color(rgb(c().orange))));
                 rows.push(
                     card_row().flex_col().items_start().gap(px(4.)).py(px(8.)).children(lines).into_any_element(),
                 );
@@ -575,6 +582,8 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
             match agent.place.is_empty() {
                 true => meta("None yet").text_color(rgb(c().faint)).into_any_element(),
                 false => link("agent-place", place_label(agent))
+                    .flex_shrink(1.)
+                    .min_w_0()
                     .text_color(rgb(c().text))
                     .truncate()
                     .on_click(cx.listener(|this, _, _, cx| this.go(Page::Places, cx)))
@@ -630,12 +639,13 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     let skills = agent.skills.iter().enumerate().map(|(i, name)| {
         let found = workspace.skills.iter().position(|s| &s.name == name);
         let label = if i + 1 < agent.skills.len() { format!("{name},") } else { name.clone() };
-        let skill = link(eid("agent-skill", i), label).text_color(rgb(c().text));
+        // Only a skill of this game's opens; any other is plain text, with no hover.
         match found {
-            Some(skill_index) => skill
+            Some(skill_index) => link(eid("agent-skill", i), label)
+                .text_color(rgb(c().text))
                 .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Skill(skill_index), cx)))
                 .into_any_element(),
-            None => skill.cursor_default().into_any_element(),
+            None => div().flex_shrink_0().text_color(rgb(c().text)).child(label).into_any_element(),
         }
     });
     props = props.child(
@@ -672,7 +682,11 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                     .gap(px(8.))
                     .min_h(px(30.))
                     .child(icon("shield", 14., c().green))
-                    .child(div().flex_1().child(format!("{} · {}", action.label(), env.label().to_lowercase())))
+                    .child(div().flex_1().min_w_0().child(format!(
+                        "{} · {}",
+                        action.label(),
+                        env.label().to_lowercase()
+                    )))
                     .child(icon_button(eid("revoke-allow", i), "x", "Revoke").on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.run(Command::RevokeAllow { workspace: this.workspace_id(), agent: id, action, env });
@@ -1011,9 +1025,11 @@ fn output_line(view: &Hangar, index: usize, i: usize, now: SystemTime, cx: &mut 
             }
             cx.notify();
         }))
+        // Wide enough for "59 min", so the lines start in one column whatever their age.
         .child(
             div()
                 .flex_shrink_0()
+                .min_w(px(46.))
                 .text_color(rgb(c().faint))
                 .child(ago(line.at, now).trim_end_matches(" ago").to_string()),
         )
@@ -1189,29 +1205,29 @@ pub fn diff_lines(diff: &str) -> Div {
 
 /// The diff sheet's body: a switcher between the changed files, then the diff with added lines
 /// green and removed ones red, in a body `height` tall whatever the file, so switching files never
-/// resizes the sheet.
+/// resizes the sheet. The switcher scrolls past two rows, so hundreds of files keep the diff on
+/// screen.
 pub fn diff_sheet(sheet: &DiffSheet, height: f32, cx: &mut Context<Hangar>) -> Div {
     let file = sheet.files.get(sheet.selected).cloned().unwrap_or_default();
     let tabs = (sheet.files.len() > 1).then(|| {
-        div().flex().flex_wrap().gap(px(4.)).px(px(16.)).pb(px(12.)).children(sheet.files.iter().enumerate().map(
-            |(i, name)| {
-                let on = i == sheet.selected;
-                let tab = div()
-                    .id(eid("diff-file", i))
-                    .h(px(24.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.))
-                    .font_family(MONO)
-                    .text_size(TEXT_SM)
-                    .cursor_pointer()
-                    .text_color(rgb(if on { c().title } else { c().muted }))
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_diff(i, cx)))
-                    .child(name.clone());
-                if on { tab.bg(rgba(c().lift_hover)) } else { hover_fill(tab, c().lift, c().lift_press) }
-            },
-        ))
+        let tabs = div().id("diff-files").flex().flex_wrap().gap(px(4.)).max_h(px(64.)).overflow_y_scroll();
+        tabs.px(px(16.)).pb(px(12.)).children(sheet.files.iter().enumerate().map(|(i, name)| {
+            let on = i == sheet.selected;
+            let tab = div()
+                .id(eid("diff-file", i))
+                .h(px(24.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .font_family(MONO)
+                .text_size(TEXT_SM)
+                .cursor_pointer()
+                .text_color(rgb(if on { c().title } else { c().muted }))
+                .on_click(cx.listener(move |this, _, _, cx| this.select_diff(i, cx)))
+                .child(name.clone());
+            if on { tab.bg(rgba(c().lift_hover)) } else { hover_fill(tab, c().lift, c().lift_press) }
+        }))
     });
     let quiet = |text: SharedString, color: u32| meta(text).text_color(rgb(color)).px(px(16.)).py(px(14.));
     let body = match sheet.loaded.get(&sheet.shown).map(|(diff, _)| diff) {

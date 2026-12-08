@@ -187,8 +187,10 @@ pub fn expiry(key: &Key, days: u64, now: SystemTime) -> String {
     }
 }
 
-/// Widths of the Keys table's fixed columns; Reaches takes the rest.
+/// Widths of the Keys table's fixed columns; Reaches takes the rest. In a narrow window Name gives
+/// way first, so Reaches keeps `KEY_REACHES` at least.
 const KEY_NAME: f32 = 190.;
+const KEY_REACHES: f32 = 120.;
 const KEY_USED: f32 = 96.;
 const KEY_EXPIRES: f32 = 104.;
 const KEY_ACTIONS: f32 = 150.;
@@ -201,8 +203,8 @@ fn keys(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
         .text_size(TEXT_SM)
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(c().faint))
-        .child(div().w(px(KEY_NAME)).flex_shrink_0().child("Name"))
-        .child(div().flex_1().child("Reaches"))
+        .child(div().w(px(KEY_NAME)).min_w_0().child("Name"))
+        .child(div().flex_1().min_w(px(KEY_REACHES)).child("Reaches"))
         .child(div().w(px(KEY_USED)).flex_shrink_0().flex().justify_end().child("Last used"))
         .child(div().w(px(KEY_EXPIRES)).flex_shrink_0().flex().justify_end().child("Expires"))
         .child(div().w(px(KEY_ACTIONS)).flex_shrink_0());
@@ -307,7 +309,6 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
         .child(
             div()
                 .w(px(KEY_NAME))
-                .flex_shrink_0()
                 .min_w_0()
                 .flex()
                 .items_center()
@@ -315,7 +316,7 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
                 .child(icon("key", 14., c().muted))
                 .child(row_title(key.name.clone()).min_w_0().truncate()),
         )
-        .child(div().flex_1().min_w_0().child(reach_text(view, key)))
+        .child(div().flex_1().min_w(px(KEY_REACHES)).child(reach_text(view, key)))
         .child(time(used).w(px(KEY_USED)).flex().justify_end())
         .child(
             div().w(px(KEY_EXPIRES)).flex_shrink_0().flex().justify_end().text_color(rgb(expiry_color)).child(expires),
@@ -574,7 +575,8 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
                     .text_size(TEXT_SM)
                     .on_click(cx.listener(open_menu))
             });
-            Some(div().flex().flex_wrap().gap_x(px(12.)).pt(px(10.)).px(px(4.)).child(meta(text)).children(links))
+            let text = meta(text).min_w_0();
+            Some(div().flex().flex_wrap().gap_x(px(12.)).pt(px(10.)).px(px(4.)).child(text).children(links))
         }
     };
     page(top, body("rules").child(column().child(card(rows)).children(reach)))
@@ -711,7 +713,7 @@ fn skills(view: &Hangar, scope: SkillScope, cx: &mut Context<Hangar>) -> AnyElem
         .map(|(index, found)| {
             list_row(eid("found-skill", index))
                 .child(icon("book", 14., c().faint))
-                .child(row_title(found.skill.name.clone()))
+                .child(row_title(found.skill.name.clone()).min_w_0().truncate())
                 .child(meta(found.skill.summary.clone()).flex_1().min_w_0().truncate())
                 .child(meta(found.tool).text_color(rgb(c().faint)).flex_shrink_0())
                 .child(
@@ -742,7 +744,7 @@ fn skill_row(view: &Hangar, index: usize, skill: &Skill, cx: &mut Context<Hangar
     link_row(eid("skill", index))
         .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Skill(index), cx)))
         .child(icon("book", 14., c().muted))
-        .child(row_title(skill_name(skill)))
+        .child(row_title(skill_name(skill)).min_w_0().truncate())
         .child(meta(skill.summary.clone()).flex_1().min_w_0().truncate())
         .when(update, |row| row.child(meta("Update available").text_color(rgb(c().yellow))))
         .when(state.is_some(), |row| {
@@ -843,6 +845,8 @@ fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     let skill = &workspace.skills[index];
     let path = match skills::path(workspace.folder.as_deref(), skill) {
         Some(path) => link("skill-file", shown_path(workspace.folder.as_deref(), &path))
+            .flex_shrink(1.)
+            .min_w_0()
             .font_family(MONO)
             .text_size(TEXT_SM)
             .font_weight(FontWeight::NORMAL)
@@ -873,14 +877,20 @@ fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         .when(users.is_empty(), |d| d.child(meta(unused).text_color(rgb(c().faint))))
         .children(users.into_iter().enumerate().map(|(n, (agent, title))| {
             link(eid("skill-user", agent.0 as usize), if n < last { format!("{title},") } else { title })
+                .flex_shrink(1.)
+                .min_w_0()
+                .truncate()
                 .text_color(rgb(c().text))
                 .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(agent), cx)))
         }));
     let saved = match view.skill_save.as_ref() {
         Some((SkillSave::Pending, seq)) => fade(meta("Saving").text_color(rgb(c().faint)), *seq),
         Some((SkillSave::Saved, seq)) => fade(meta("Saved").text_color(rgb(c().muted)), *seq),
+        // Cut to the panel's width, so the whole error is on hover.
         Some((SkillSave::Failed(error), seq)) => {
-            fade(meta(format!("Not saved: {error}")).text_color(rgb(c().red)).truncate(), *seq)
+            let text = format!("Not saved: {error}");
+            let line = div().id("skill-save-error").min_w_0().truncate().text_size(TEXT_SM).text_color(rgb(c().red));
+            fade(div().min_w_0().child(line.tip(tip(text.clone())).child(text)), *seq)
         }
         None if skill.file.is_empty() => meta("Not yet").text_color(rgb(c().faint)).into_any_element(),
         None => meta("Saved").text_color(rgb(c().muted)).into_any_element(),
@@ -941,6 +951,7 @@ fn source_props(view: &Hangar, skill: &Skill, index: usize, cx: &mut Context<Han
     let state = view.source_state(skill)?;
     let url = source.url.clone();
     let from = link("skill-source", source_repo(&source.url))
+        .flex_shrink(1.)
         .min_w_0()
         .text_color(rgb(c().text))
         .truncate()
@@ -1117,7 +1128,8 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                         .gap(px(16.))
                         .child(
                             meta("Deleting the game takes its places, rules, skills and agents out of Hangar. Nothing changes on Roblox.")
-                                .flex_1(),
+                                .flex_1()
+                                .min_w_0(),
                         )
                         .child(delete),
                 ),
@@ -1392,7 +1404,7 @@ fn install_note(last: &Option<Result<String, String>>) -> Option<AnyElement> {
         Ok(done) => ("status-check", c().green, done),
         Err(error) => ("status-x", c().red, error),
     };
-    let text = muted(text.clone()).text_size(TEXT_SM);
+    let text = muted(text.clone()).flex_1().min_w_0().text_size(TEXT_SM);
     Some(card_row().child(icon(glyph, 14., color)).child(text).into_any_element())
 }
 
@@ -1521,7 +1533,8 @@ fn github(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
             .child(status_line(Some(("status-alert", c().yellow)), "Not signed in"))
             .child(button_sm("gh-sign-in", "Sign in", Tone::Secondary).on_click(cx.listener(|this, _, _, cx| {
                 if let Err(error) = crate::gh::sign_in() {
-                    this.toast(error, cx);
+                    this.show_notice(error);
+                    cx.notify();
                 }
             })))
             .child(check),
@@ -1585,7 +1598,7 @@ pub fn startup_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         .on_click(cx.listener(move |this, _, _, cx| {
             this.flipped = Some(id.into());
             if let Err(error) = crate::startup::set(!on) {
-                this.toast(format!("Could not change {}: {error}", crate::startup::LABEL), cx);
+                this.show_notice(format!("Could not change {}: {error}", crate::startup::LABEL));
             }
             this.startup = crate::startup::enabled();
             cx.notify();
@@ -1825,7 +1838,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
             let policy = setting(
                 "Privacy policy",
                 Some("What Hangar and its website process, why, and your rights."),
-                button("privacy-policy", "Open", Tone::Off, None)
+                button("privacy-policy", "Open", Tone::Secondary, None)
                     .on_click(|_, _, cx| cx.open_url(crate::setup::POLICY)),
             );
             let rows =

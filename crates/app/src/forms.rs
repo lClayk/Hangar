@@ -29,6 +29,7 @@ use crate::places::{SyncSheet, short_path, sync_sheet};
 use crate::rojo_view::PullSheet;
 use crate::theme::rgb;
 use crate::theme::*;
+use crate::tips::Tipped;
 use crate::ui::*;
 use crate::view::{Hangar, Page, Picked, Section, SkillSave, eid, skills_page};
 
@@ -1697,7 +1698,7 @@ impl Hangar {
                 };
                 let (title, submit) = if editing { ("Edit place", "Save") } else { ("Add place", "Add place") };
                 let description = if editing {
-                    format!("{} keeps its name; agents and lanes know it by it.", text(&form.name, cx))
+                    format!("{} keeps its name, since agents and lanes use it.", text(&form.name, cx))
                 } else {
                     "A Roblox place synced from a project folder.".into()
                 };
@@ -1719,8 +1720,9 @@ impl Hangar {
             }
             Overlay::Palette(palette) => self.palette(palette, cx),
             Overlay::Diff(sheet) => {
-                // The diff body keeps one height for every file: what fits under the sheet's top.
-                let height = (f32::from(self.height) - 110. - 56. - 36. - 48.).clamp(200., 560.);
+                // The diff body keeps one height for every file: what fits under the sheet's top, its
+                // header and its file switcher (at most 64px, see `diff_sheet`).
+                let height = (f32::from(self.height) - 110. - 56. - 64. - 48.).clamp(200., 560.);
                 self.floating(820., diff_sheet(sheet, height, cx), cx)
             }
             Overlay::Sync(sheet) => self.floating(640., sync_sheet(self, sheet, cx), cx),
@@ -1766,7 +1768,7 @@ impl Hangar {
                             }
                         }))
                         .child(check(checked))
-                        .child(div().text_color(rgb(c().text)).child(workspace.name.clone()))
+                        .child(div().min_w_0().truncate().text_color(rgb(c().text)).child(workspace.name.clone()))
                         .child(meta(experience.env.label()).text_color(rgb(c().faint)))
                         .child(div().flex_1())
                         .child(mono(universe.to_string()).text_color(rgb(c().faint))),
@@ -1817,9 +1819,10 @@ impl Hangar {
             )
             .child(section("Reaches", count))
             .child(if reach.is_empty() {
-                meta(empty).pb(px(12.))
+                meta(empty).pb(px(12.)).into_any_element()
             } else {
-                div().flex().flex_col().pb(px(12.)).children(reach)
+                // Many games' experiences scroll, so the footer stays in the window.
+                scroll_rows("reach", 7., reach).pb(px(12.)).into_any_element()
             })
     }
 
@@ -2278,6 +2281,13 @@ pub fn choice_row(id: impl Into<ElementId>) -> Stateful<Div> {
     link_row(id).mx(px(-12.))
 }
 
+/// `choice_row`s in a list that scrolls once taller than `rows` 36px rows, so a long one never
+/// pushes the dialog's footer out of the window. It is wide enough for the rows' hover fill, which
+/// reaches past the labels.
+pub fn scroll_rows(id: &'static str, rows: f32, children: impl IntoIterator<Item = impl IntoElement>) -> Stateful<Div> {
+    div().id(id).flex().flex_col().max_h(px(36. * rows)).overflow_y_scroll().mx(px(-12.)).px(px(12.)).children(children)
+}
+
 /// A dialog button with its shortcut as keycaps after the label, tinted to sit on `primary`'s
 /// light fill.
 fn with_keys(button: Stateful<Div>, combo: &str, primary: bool) -> Stateful<Div> {
@@ -2326,8 +2336,13 @@ pub fn folder_row(folder: Option<&PathBuf>, target: FolderFor, empty: &'static s
         .border_color(rgb(c().border_2))
         .bg(rgba(c().well))
         .child(match folder {
-            Some(folder) => mono(folder.display().to_string()).text_color(rgb(c().text)).min_w_0().truncate(),
-            None => div().text_color(rgb(c().faint)).child(empty),
+            // A long path is cut short; its tooltip has the whole of it.
+            Some(folder) => {
+                let path = folder.display().to_string();
+                let shown = mono(path.clone()).id(eid(id, 0)).text_color(rgb(c().text)).min_w_0().truncate();
+                shown.tip(tip(path)).into_any_element()
+            }
+            None => div().text_color(rgb(c().faint)).child(empty).into_any_element(),
         });
     div().flex().items_center().gap(px(8.)).min_w_0().child(well).child(
         tab_stop(button(id, "Choose", Tone::Secondary, Some("folder")))
@@ -2341,13 +2356,12 @@ fn studio_name(name: &str) -> String {
     name.trim_end_matches(".rbxlx").trim_end_matches(".rbxl").to_string()
 }
 
-/// New game's place folders found in the picked folder, each ticked to add: its name, where it is
-/// and the sync it suggests.
 /// New game's found places, each ticked to add, synced in the user's default tool `mode`; a
-/// toolchain file's tool shows as a hint, since the place's menu can switch it later.
-fn found_places(form: &WorkspaceForm, mode: SyncMode, cx: &mut Context<Hangar>) -> Div {
+/// toolchain file's tool shows as a hint, since the place's menu can switch it later. A long list
+/// scrolls.
+fn found_places(form: &WorkspaceForm, mode: SyncMode, cx: &mut Context<Hangar>) -> Stateful<Div> {
     let game = form.folder.as_deref();
-    div().flex().flex_col().children(form.found.iter().enumerate().map(|(i, place)| {
+    let rows = form.found.iter().enumerate().map(|(i, place)| {
         let path = match &place.project {
             Some(file) => short_path(game, &place.folder.join(file)),
             None => short_path(game, &place.folder),
@@ -2368,11 +2382,12 @@ fn found_places(form: &WorkspaceForm, mode: SyncMode, cx: &mut Context<Hangar>) 
                 }
             }))
             .child(check(place.on))
-            .child(div().text_color(rgb(c().text)).child(place.name()))
+            .child(div().min_w_0().truncate().text_color(rgb(c().text)).child(place.name()))
             .child(mono(path).flex_1().min_w_0().truncate().text_color(rgb(c().faint)))
             .children(hint.map(|hint| meta(hint).flex_shrink_0().text_color(rgb(c().faint))))
             .child(tag(mode.label()))
-    }))
+    });
+    scroll_rows("found-places", 6., rows)
 }
 
 /// The `?` cheat sheet: every shortcut, its keys as keycaps.

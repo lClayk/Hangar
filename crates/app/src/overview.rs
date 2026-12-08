@@ -456,6 +456,8 @@ pub fn approval_card(
             .children((!places).then(|| {
                 div().flex().gap(px(4.)).text_size(TEXT_SM).child("with").child(
                     link(eid("approval-key", key), approval.key.clone())
+                        .max_w(px(160.))
+                        .truncate()
                         .on_click(cx.listener(|this, _, _, cx| this.go(Page::Keys, cx))),
                 )
             }))
@@ -489,6 +491,9 @@ pub fn approval_card(
             )
             .into_any_element()]),
     )
+    // Cards have no border of their own: a clear one keeps the ring from moving the card.
+    .border_1()
+    .border_color(transparent_black())
     .when(focused, |d| d.border_color(rgb(c().focus)))
 }
 
@@ -561,7 +566,7 @@ fn expiring_rows(view: &Hangar, keys: &[usize], now: SystemTime, cx: &mut Contex
         let days = key.days_left(now).unwrap_or_default();
         card_row()
             .child(icon("key", 14., if days <= 3 { c().red } else { c().orange }))
-            .child(row_title(key.name.clone()))
+            .child(row_title(key.name.clone()).max_w(px(200.)).truncate())
             .child(meta(view.reach(key)).flex_1().min_w_0().truncate())
             .child(meta(expiry(key, days, now)))
             .child(
@@ -624,7 +629,7 @@ pub fn checklist(view: &Hangar, steps: [(Step, bool); 5], cx: &mut Context<Hanga
                 let button =
                     button("setup-bridge", if view.bridge.installed { "Update" } else { "Install" }, kind, None);
                 let button = if view.bridge.installing {
-                    button
+                    button.tip(tip("Installing the bridge"))
                 } else {
                     button.on_click(cx.listener(|this, _, _, cx| {
                         this.bridge.installing = true;
@@ -714,10 +719,12 @@ fn chips(steps: [(Step, bool); 5], cx: &mut Context<Hangar>) -> Div {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(c().muted))
                 .when(left, |d| {
-                    d.cursor_pointer().hover(|s| s.bg(rgb(c().input))).on_click(cx.listener(|this, _, _, cx| {
-                        let id = this.workspace_id();
-                        this.update_settings(|s| s.setup_hidden.retain(|w| *w != id), cx);
-                    }))
+                    d.cursor_pointer().hover(|s| s.bg(rgb(c().input))).tip(tip("Show the setup checklist")).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            let id = this.workspace_id();
+                            this.update_settings(|s| s.setup_hidden.retain(|w| *w != id), cx);
+                        }),
+                    )
                 })
                 .child(if done {
                     icon("check", 12., c().green).into_any_element()
@@ -746,7 +753,7 @@ fn agent_row(view: &Hangar, (w, index): (usize, usize), now: SystemTime, cx: &mu
         .child(view.glyph_in(w, index, agent.status(), 16.))
         .child(row_title(context(view, w, agent)).max_w(px(240.)).truncate())
         .child(meta(summary).flex_1().min_w_0().truncate())
-        .child(div().w(px(72.)).flex().justify_end().children(last.map(|e| time(ago(e.at, now)))))
+        .child(div().w(px(72.)).flex_shrink_0().flex().justify_end().children(last.map(|e| time(ago(e.at, now)))))
         .into_any_element()
 }
 
@@ -824,6 +831,7 @@ fn glance(view: &Hangar, steps: Option<[(Step, bool); 5]>, now: SystemTime, cx: 
         .when(w.places.is_empty(), |d| d.child(meta("None yet").text_color(rgb(c().faint))))
         .children(places)
         .child(heading("Keys"))
+        .when(keys.is_empty(), |d| d.child(meta("None yet").text_color(rgb(c().faint))))
         .children(keys)
 }
 
@@ -914,7 +922,7 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
             .child(main)
             .child(side.w(px(280.)).flex_shrink_0().pt(px(3.)))
     } else {
-        column().child(main).child(glance(view, (!show_list).then_some(steps), now, cx).mt(px(28.)))
+        column().child(main).child(glance(view, (!show_list).then_some(steps), now, cx).max_w(px(620.)).mt(px(28.)))
     };
     div()
         .flex()
@@ -997,7 +1005,7 @@ pub fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEle
                     cx.notify();
                 }))
                 .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint))
-                .child(div().text_size(TEXT_SM).child(format!("Recently decided ({})", decided.len()))),
+                .child(div().text_size(TEXT_SM).child(format!("Recently decided {}", decided.len()))),
         );
         if open {
             for (w, agent, event, _) in decided {
@@ -1236,7 +1244,9 @@ pub fn activity(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         .border_color(rgb(c().border))
         .child(kinds)
         .child(
+            // A long agent title truncates rather than widening the bar.
             menu_button(button("activity-agent", agent_name, Tone::Secondary, Some("bot")), "activity-agent")
+                .max_w(px(240.))
                 .pr(px(8.))
                 .child(icon("chevron-down", 14., c().muted))
                 .when(filter.agent.is_some(), |d| d.border_color(rgb(c().edge)))
@@ -1268,12 +1278,18 @@ pub fn activity(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
 
     let count = view.activity_rows.count;
     let rows = if count == 0 {
-        let none = if filter == Filter::default() {
-            "Nothing yet. What agents do here shows up as they work."
-        } else {
-            "Nothing matches these filters."
+        let filtered = filter != Filter::default();
+        let none = match filtered {
+            false => "Nothing yet. What agents do here shows up as they work.",
+            true => "Nothing matches these filters.",
         };
-        body("activity").child(column().max_w(px(960.)).child(empty(none, None))).into_any_element()
+        let clear = filtered.then(|| {
+            button("activity-clear", "Clear filters", Tone::Secondary, None).on_click(cx.listener(|this, _, _, cx| {
+                this.activity = Filter::default();
+                cx.notify();
+            }))
+        });
+        body("activity").child(column().max_w(px(960.)).child(empty(none, clear))).into_any_element()
     } else {
         // As `body`, whose padding it keeps, but only the rows in view are laid out. A list ignores
         // its side padding, so the box around it holds that.

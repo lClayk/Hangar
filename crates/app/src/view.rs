@@ -1326,10 +1326,11 @@ impl Hangar {
                 .pr(px(14.))
                 .gap(px(6.))
                 .child(
-                    // Clicks here are the app's, not the title bar's window drag.
-                    div()
-                        .id("games")
+                    // Clicks here are the app's, not the title bar's window drag. A long name
+                    // truncates, so the search button stays in the bar.
+                    hover_fill(div().id("games"), c().lift, c().lift_press)
                         .flex()
+                        .min_w_0()
                         .items_center()
                         .gap(px(8.))
                         .h(px(28.))
@@ -1362,13 +1363,21 @@ impl Hangar {
                                     )
                                 }),
                         )
-                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(c().title)).child(name))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(c().title))
+                                .child(name),
+                        )
                         .child(icon("chevron-down", 14., c().muted)),
                 )
                 .child(div().flex_1())
                 .child(
                     div()
                         .flex()
+                        .flex_shrink_0()
                         .gap(px(2.))
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1435,7 +1444,7 @@ impl Hangar {
         // The Inbox lists expiring keys beside approvals, and its badge counts both.
         let waiting = scope.iter().map(|&w| games[w].pending().count()).sum::<usize>()
             + overview::expiring(self, false, now).len();
-        let mut agents = div().flex().flex_col();
+        let mut agents = div().flex().flex_col().flex_shrink_0();
         if scope.iter().all(|&w| games[w].agents.is_empty()) {
             agents = agents.child(
                 div()
@@ -1542,10 +1551,16 @@ impl Hangar {
             top.child(self.group(Group::Agents, cx))
                 .children(unfold(Group::Agents, agents))
                 .child(self.group(Group::Games, cx))
-                .children(unfold(Group::Games, div().flex().flex_col().children(self.games_nav(&scope, cx))))
+                .children(unfold(
+                    Group::Games,
+                    div().flex().flex_col().flex_shrink_0().children(self.games_nav(&scope, cx)),
+                ))
         } else {
             top.child(self.group(Group::Workspace, cx))
-                .children(unfold(Group::Workspace, div().flex().flex_col().children(self.workspace_nav(cx))))
+                .children(unfold(
+                    Group::Workspace,
+                    div().flex().flex_col().flex_shrink_0().children(self.workspace_nav(cx)),
+                ))
                 .child(self.group(Group::Agents, cx))
                 .children(unfold(Group::Agents, agents))
         }
@@ -1789,11 +1804,13 @@ impl Render for Hangar {
             .text_size(TEXT_BASE)
             .text_color(rgb(c().text))
             .children(backdrop::layer(window));
-        // Under the setup there is nothing to draw until it leaves.
+        // Under the setup there is nothing to draw until it leaves. A toast rises above the notice
+        // banner while one floats at the foot of the page, so neither covers the other.
+        let toast_at = if self.notice.is_some() && !self.setting_up() { 80. } else { 20. };
         let root = if self.setting_up() { root } else { self.render_app(root, now, cx) }
             .children(crate::setup::layer(self, window, cx))
             .children(self.render_overlay(cx))
-            .children(self.toast.as_ref().map(|t| toast(t.text.clone(), t.seq, t.leaving)))
+            .children(self.toast.as_ref().map(|t| toast(t.text.clone(), t.seq, t.leaving, toast_at)))
             .child(self.tips.clone())
             .into_any_element();
         end_frame(window);

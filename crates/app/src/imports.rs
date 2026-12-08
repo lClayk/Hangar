@@ -20,7 +20,7 @@ use hangar_core::{Account, Choice, Command, Env, PlaceIds, Skill, SkillScope, Wo
 use serde::Deserialize;
 
 use crate::agent::diff_lines;
-use crate::forms::{DEFAULT, Dialog, Field, LARGE, Overlay, Problem, choice_row, section};
+use crate::forms::{DEFAULT, Dialog, Field, LARGE, Overlay, Problem, choice_row, scroll_rows, section};
 use crate::ipc::ToHost;
 use crate::sources::{Offered, SourceCheck};
 use crate::theme::rgb;
@@ -376,19 +376,7 @@ impl Hangar {
                 .flex()
                 .flex_col()
                 .child(section("Skills found", Some(format!("{ticked} of {}", form.offered.len()))))
-                .child(
-                    div()
-                        .id("offered")
-                        .flex()
-                        .flex_col()
-                        .max_h(px(36. * 8.))
-                        .overflow_y_scroll()
-                        // Wide enough for the rows' hover fill, which reaches past the labels.
-                        .mx(px(-12.))
-                        .px(px(12.))
-                        .pb(px(12.))
-                        .children(rows),
-                )
+                .child(scroll_rows("offered", 8., rows).pb(px(12.)))
         });
         let (label, tone): (SharedString, Tone) = match form.waiting.map(|(_, wait)| wait) {
             Some(Wait::Finding) => ("Finding skills".into(), Tone::Off),
@@ -845,8 +833,7 @@ impl Hangar {
             div().flex().flex_col().child(section("Projects", Some(format!("{on} of {total}")))).child(if total == 0 {
                 meta("Rojo Manager has no projects.").pb(px(12.)).into_any_element()
             } else {
-                let list = div().id("rm-list").flex().flex_col().max_h(px(360.)).overflow_y_scroll();
-                list.pb(px(12.)).children(rows).into_any_element()
+                scroll_rows("rm-list", 10., rows).pb(px(12.)).into_any_element()
             });
         let tool = self.settings.new_places.sync.label();
         let description = match live {

@@ -129,7 +129,9 @@ impl Hangar {
             && (!start || crate::connect::extracted())
         {
             if let Err(error) = crate::startup::set(start) {
-                self.toast(format!("Could not change Start with Windows: {error}"), cx);
+                self.show_notice(format!(
+                    "Could not change Start with Windows: {error}. Settings > About has its switch."
+                ));
             }
             self.startup = crate::startup::enabled();
         }

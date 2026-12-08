@@ -491,7 +491,8 @@ fn look(tone: Tone) -> Look {
 
 /// A button, 28 tall with radius 6, in `tone`, with an optional 14px leading icon. Hover lifts it
 /// and press dips it, each eased. Inside dialogs, `tab_stop` lets Tab reach it, and it shows
-/// keyboard focus with the `focus` border.
+/// keyboard focus with the `focus` border. It never shrinks; give one with a name in its label a
+/// `max_w` and the label truncates.
 pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -539,7 +540,7 @@ fn button_in(
         .when(tone != Tone::Off, |d| d.cursor_pointer())
         .focus_visible(move |s| s.border_color(focus))
         .children(lead)
-        .child(label.into())
+        .child(div().min_w_0().truncate().child(label.into()))
 }
 
 /// Makes a control reachable with Tab, for buttons in dialogs (see `Hangar::on_key`). Enter or
@@ -790,20 +791,23 @@ pub fn empty(line: impl Into<SharedString>, action: Option<Stateful<Div>>) -> Di
     div().flex().flex_col().items_start().gap(px(12.)).py(px(4.)).child(muted(line)).children(action)
 }
 
-/// The toast `Hangar::toast` shows: a one-line success note floating bottom center. It rises in
-/// once under `seq`, and fades out once `leaving` (its timer ran out); a new one replaces it.
-pub fn toast(text: SharedString, seq: usize, leaving: bool) -> AnyElement {
+/// The toast `Hangar::toast` shows: a short success note floating bottom center, `bottom` px up
+/// (clear of the notice banner while one shows). A long note wraps at 520 px. It rises in once
+/// under `seq`, and fades out once `leaving` (its timer ran out); a new one replaces it.
+pub fn toast(text: SharedString, seq: usize, leaving: bool, bottom: f32) -> AnyElement {
     let note = floating_surface(div())
         .relative()
         .flex()
         .items_center()
         .gap(px(8.))
-        .h(px(36.))
+        .min_h(px(36.))
+        .max_w(px(520.))
         .px(px(12.))
+        .py(px(8.))
         .rounded(px(10.))
         .text_color(rgb(c().text))
         .child(icon("check", 14., c().green))
-        .child(text);
+        .child(div().min_w_0().child(text));
     let note = if leaving {
         note.with_animation(ElementId::NamedInteger("toast-out".into(), seq as u64), ease(180), |el, t| {
             el.opacity(1. - t)
@@ -815,7 +819,16 @@ pub fn toast(text: SharedString, seq: usize, leaving: bool) -> AnyElement {
         })
         .into_any_element()
     };
-    div().absolute().bottom(px(20.)).left_0().right_0().flex().justify_center().child(note).into_any_element()
+    div()
+        .absolute()
+        .bottom(px(bottom))
+        .left_0()
+        .right_0()
+        .px(px(16.))
+        .flex()
+        .justify_center()
+        .child(note)
+        .into_any_element()
 }
 
 /// Brings a GPUI list's items from `old` to `new`, by key, from item `offset` on (the items

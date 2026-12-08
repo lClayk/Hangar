@@ -192,7 +192,7 @@ pub fn render_all(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     }
     let scope: Vec<usize> = view.scope().into_iter().filter(|&w| !games[w].places.is_empty()).collect();
     if scope.is_empty() {
-        list = list.child(empty("No places yet. A game's Places page adds them.", None));
+        list = list.child(empty("No places yet. Add them from a game's Places page.", None));
     }
     for (i, w) in scope.into_iter().enumerate() {
         let game = &games[w];
@@ -288,7 +288,7 @@ fn place_card(view: &Hangar, w: usize, index: usize, place: &Place, cx: &mut Con
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(row_title(place.name.clone()).text_color(rgb(c().title)))
+                            .child(row_title(place.name.clone()).min_w_0().truncate().text_color(rgb(c().title)))
                             .child(tag(place.mode.label()))
                             .when(protects, |d| {
                                 d.child(badge("lock", "Protected").id(eid("place-protected", key)).tip(tip(
@@ -438,6 +438,7 @@ fn health(view: &Hangar, w: usize, index: usize, place: &Place, old_bridge: bool
             .truncate()
             .cursor_pointer()
             .text_color(rgb(c().red))
+            .hover(|s| s.text_color(rgb(c().title)))
             .tip(tip(problem.clone()))
             .on_click(cx.listener(move |this, _, window, cx| open(this, window, cx)))
             .child(problem)
@@ -716,6 +717,8 @@ fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &m
         .child(
             sync_link(eid("lane-sync", key), &lane.sync, mode, place.clone(), number, cx)
                 .text_size(TEXT_SM)
+                .min_w_0()
+                .truncate()
                 .flex_shrink(1.),
         )
         .children(playtest.map(tag))
@@ -824,9 +827,10 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
         .iter()
         .position(|p| p.name == sheet.place)
         .filter(|_| sheet.lane == 0 && sync.state == SyncState::Off && mode != SyncMode::None)
-        .map(|place| {
-            button("sync-start", "Start sync", Tone::Secondary, Some("play"))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_sync(place, true, cx)))
+        .map(|place| match view.pending_sync(workspace.id, &sheet.place) {
+            Some(true) => button("sync-start", "Starting", Tone::Off, None),
+            _ => button("sync-start", "Start sync", Tone::Secondary, Some("play"))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_sync(place, true, cx))),
         });
     div()
         .pb(px(20.))
@@ -842,6 +846,7 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .text_size(px(15.))
                         .line_height(px(20.))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -863,12 +868,11 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
             })
         })
         .when(!sync.errors.is_empty(), |d| {
+            // Many errors scroll, so the log under them stays in the window.
             d.child(section(format!("File errors {}", sync.errors.len()))).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .children(sync.errors.iter().map(|e| mono(e.clone()).px(px(20.)).text_color(rgb(c().red)))),
+                div().id("sync-errors").flex().flex_col().gap(px(2.)).max_h(px(160.)).overflow_y_scroll().children(
+                    sync.errors.iter().map(|e| mono(e.clone()).flex_shrink_0().px(px(20.)).text_color(rgb(c().red))),
+                ),
             )
         })
         .child(section(if log.is_empty() { "Log".into() } else { format!("Log {}", log.len()) }))

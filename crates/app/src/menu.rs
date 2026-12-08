@@ -637,10 +637,14 @@ impl Hangar {
     /// The open menu over a scrim that closes it, or nothing.
     pub fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
+        // A long menu (Activity's agents, many games) scrolls inside the window instead of running
+        // off it; its rows are `flex_shrink_0`, so it scrolls rather than squeezing them.
         let mut panel = floating_surface(div())
             .id("menu")
             .relative()
             .w(px(menu.kind.width()))
+            .max_h(self.height - px(16.))
+            .overflow_y_scroll()
             .p(px(4.))
             .flex()
             .flex_col()
@@ -652,6 +656,7 @@ impl Hangar {
                 Row::Rule => panel.child(rule()),
                 Row::Label(text) => panel.child(
                     meta(text)
+                        .flex_shrink_0()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(c().faint))
                         .px(px(8.))
@@ -687,6 +692,7 @@ impl Hangar {
                             .when(badge > 0, |d| {
                                 d.child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_size(TEXT_SM)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(c().orange))
@@ -724,6 +730,7 @@ pub fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
+        .flex_shrink_0()
         .items_center()
         .gap(px(10.))
         .h(px(30.))
@@ -736,5 +743,5 @@ pub fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {
 
 /// A hairline between menu groups.
 pub fn rule() -> Div {
-    div().my(px(4.)).mx(px(-4.)).h(px(1.)).bg(rgb(c().border_2))
+    div().flex_shrink_0().my(px(4.)).mx(px(-4.)).h(px(1.)).bg(rgb(c().border_2))
 }

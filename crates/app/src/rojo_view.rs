@@ -128,9 +128,11 @@ impl Hangar {
                 let list = |label: &'static str, color: u32, files: &[String]| {
                     (!files.is_empty()).then(|| {
                         let rows = files.iter().map(|file| mono(file.clone()).truncate().text_color(rgb(color)));
+                        // In the scrolling list, a group keeps its height instead of being squeezed.
                         div()
                             .flex()
                             .flex_col()
+                            .flex_shrink_0()
                             .gap(px(2.))
                             .child(section(label, Some(files.len().to_string())))
                             .children(rows)
@@ -149,22 +151,21 @@ impl Hangar {
                     .into_any_element()
             }
         };
-        let (label, tone) = match (&sheet.found, sheet.ready()) {
-            (None, _) => ("Reading Studio", Tone::Off),
-            (Some(_), true) => ("Pull", Tone::Primary),
-            (Some(_), false) => ("Pull", Tone::Off),
-        };
-        let dialog = Dialog::new(format!("Pull {} from Studio", sheet.place), label)
+        // One label throughout, so Cancel beside it never moves while Studio is read.
+        let tone = if sheet.ready() { Tone::Primary } else { Tone::Off };
+        let dialog = Dialog::new(format!("Pull {} from Studio", sheet.place), "Pull")
             .describe("Writes what Studio has into the place's files. Studio wins, so commit first.")
             .width(DEFAULT)
             .body(body);
-        self.dialog(Dialog { submit: Some((label.into(), tone)), ..dialog }, cx)
+        self.dialog(Dialog { submit: Some(("Pull".into(), tone)), ..dialog }, cx)
     }
 
     /// The backups of `place`, each with Restore.
     pub fn backups_dialog(&self, place: &str, cx: &mut Context<Self>) -> AnyElement {
         let backups = self.sync_of(place, 0).and_then(|s| s.rojo.as_ref()).map(|r| r.backups.clone());
-        let rows = backups.unwrap_or_default().into_iter().enumerate().map(|(i, backup)| {
+        let backups = backups.unwrap_or_default();
+        let none = backups.is_empty().then(|| meta("No backups left to restore."));
+        let rows = backups.into_iter().enumerate().map(|(i, backup)| {
             let at = SystemTime::UNIX_EPOCH + Duration::from_secs(backup.time);
             let (place, id) = (place.to_string(), backup.id.clone());
             let restore = backup.restorable().then(|| {
@@ -177,6 +178,7 @@ impl Hangar {
             });
             div()
                 .flex()
+                .flex_shrink_0()
                 .items_center()
                 .gap(px(10.))
                 .min_h(px(34.))
@@ -191,7 +193,8 @@ impl Hangar {
                 )
                 .children(restore)
         });
-        let body = div().id("backups").flex().flex_col().max_h(px(360.)).overflow_y_scroll().children(rows);
+        let body =
+            div().id("backups").flex().flex_col().max_h(px(360.)).overflow_y_scroll().children(none).children(rows);
         let dialog = Dialog::new(format!("{place} backups"), "")
             .describe("Instances Rojo removed that were only in Studio. Restore puts them back in the open Studio.")
             .width(DEFAULT)

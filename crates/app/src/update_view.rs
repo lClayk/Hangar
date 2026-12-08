@@ -155,9 +155,11 @@ fn release(index: usize, offer: &Offer, now: SystemTime) -> Div {
                 .when_some(when, |d, when| d.child(time(format!("· {when}")))),
         )
         .child(notes)
+        // As wide as its text, so the empty space beside it opens nothing.
         .child(
             div()
                 .id(eid("update-compare", index))
+                .self_start()
                 .mt(px(8.))
                 .flex()
                 .items_center()
@@ -254,7 +256,7 @@ pub fn settings_rows(view: &Hangar, cx: &mut Context<Hangar>) -> [AnyElement; 3]
         (Phase::Restarting, ..) => "Restarting".into(),
         (Phase::Failed(error), ..) => error.clone(),
         (_, Some(newest), _) => format!("Hangar {} is ready to install.", newest.version),
-        (_, None, Some(problem)) => format!("{problem}. Updates are checked again later."),
+        (_, None, Some(problem)) => format!("{}. Updates are checked again later.", problem.trim_end_matches('.')),
         (_, None, None) => match state.checked {
             Some(secs) => format!("Up to date. Checked {}.", ago(UNIX_EPOCH + Duration::from_secs(secs), now)),
             None => "Up to date.".into(),
