@@ -9,7 +9,7 @@
 //! never an outline; borders are for fields, buttons and floating panels.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,13 +43,17 @@ pub fn span(ms: u64) -> Duration {
 // Eased hover and press. Each control the pointer is on, or just left, has a tween of its level
 // (0 at rest, 1 hovered, 2 pressed) keyed by its element id. Hover and press events retarget the
 // tween and refresh the window; while any tween moves, `end_frame` asks for one more frame, and once
-// all have settled nothing repaints. A control that stops rendering drops its tween.
+// all have settled nothing repaints. A control that stops rendering drops its tween. Controls in a
+// `list` render after `end_frame`, while the window lays out, so a tween lives until a whole frame
+// has passed without its control.
 
 /// One control's level, moving from `from` to `to` since `start`.
 struct Tween {
     from: f32,
     to: f32,
     start: Instant,
+    /// The last frame its control rendered in, or it was retargeted.
+    seen: u64,
 }
 
 impl Tween {
@@ -72,10 +76,8 @@ impl Tween {
 #[derive(Default)]
 struct Hot {
     tweens: HashMap<ElementId, Tween>,
-    /// Controls rendered this frame.
-    seen: HashSet<ElementId>,
-    /// Whether a tween read this frame is still moving.
-    moving: bool,
+    /// Counts `end_frame` calls.
+    frame: u64,
 }
 
 thread_local! {
@@ -89,7 +91,7 @@ fn retarget(key: &ElementId, to: f32) {
         let current = hot.tweens.get(key).map(|t| (t.at(now).0, t.to));
         if current.is_none_or(|(_, target)| target != to) {
             let from = current.map_or(0., |(at, _)| at);
-            hot.tweens.insert(key.clone(), Tween { from, to, start: now });
+            hot.tweens.insert(key.clone(), Tween { from, to, start: now, seen: hot.frame });
         }
     });
 }
@@ -97,11 +99,10 @@ fn retarget(key: &ElementId, to: f32) {
 /// The eased level of control `key` this frame: 0 at rest, 1 hovered, 2 pressed.
 fn level(key: &ElementId) -> f32 {
     HOT.with_borrow_mut(|hot| {
-        let Some(tween) = hot.tweens.get(key) else { return 0. };
-        let (level, moving) = tween.at(Instant::now());
-        hot.moving |= moving;
-        hot.seen.insert(key.clone());
-        level
+        let frame = hot.frame;
+        let Some(tween) = hot.tweens.get_mut(key) else { return 0. };
+        tween.seen = frame;
+        tween.at(Instant::now()).0
     })
 }
 
@@ -110,10 +111,10 @@ fn level(key: &ElementId) -> f32 {
 pub fn end_frame(window: &Window) {
     let moving = HOT.with_borrow_mut(|hot| {
         let now = Instant::now();
-        let Hot { tweens, seen, moving } = hot;
-        tweens.retain(|key, tween| seen.contains(key) && !(tween.to == 0. && !tween.at(now).1));
-        seen.clear();
-        std::mem::take(moving)
+        let frame = hot.frame;
+        hot.tweens.retain(|_, tween| tween.seen + 1 >= frame && !(tween.to == 0. && !tween.at(now).1));
+        hot.frame += 1;
+        hot.tweens.values().any(|tween| tween.at(now).1)
     });
     if moving {
         window.request_animation_frame();
