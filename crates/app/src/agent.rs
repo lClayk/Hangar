@@ -1081,7 +1081,7 @@ fn doc_head(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hanga
     div()
         .flex()
         .flex_col()
-        // Agents name their tasks, so a long title wraps under its orb's line.
+        // Agents name their tasks, so a long title wraps under its status icon's line.
         .child(
             div()
                 .flex()

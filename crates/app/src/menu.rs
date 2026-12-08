@@ -149,7 +149,7 @@ pub enum Lead {
     Avatar(String, Option<String>),
     /// All games' mark in the Workspaces switcher.
     AllGames,
-    /// An agent's status orb.
+    /// An agent's status icon.
     Status(hangar_core::Status),
 }
 
@@ -666,7 +666,7 @@ impl Hangar {
                         Lead::Icon(name) => icon(name, 14., color).into_any_element(),
                         Lead::Avatar(name, icon) => game_mark(&name, icon.as_deref(), 16.),
                         Lead::AllGames => all_games_mark(16.),
-                        Lead::Status(status) => crate::orb::orb(status, 14.).into_any_element(),
+                        Lead::Status(status) => crate::status_icon::icon(status, 14.).into_any_element(),
                     };
                     panel.child(
                         menu_item(eid("menu-item", at))

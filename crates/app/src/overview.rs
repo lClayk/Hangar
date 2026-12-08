@@ -730,7 +730,7 @@ fn chips(steps: [(Step, bool); 5], cx: &mut Context<Hangar>) -> Div {
     row
 }
 
-/// Agent `index` of game `w` as an Overview row: its orb and title (with its game in Workspaces
+/// Agent `index` of game `w` as an Overview row: its status icon and title (with its game in Workspaces
 /// mode), what it did last, and when.
 fn agent_row(view: &Hangar, (w, index): (usize, usize), now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
     let agent = &view.account.workspaces[w].agents[index];
@@ -1075,7 +1075,7 @@ fn activity_row(
         .text_color(rgb(c().muted))
         .hover(|s| s.text_color(rgb(c().title)))
         .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(agent_id), cx)))
-        .child(crate::orb::orb(agent.status(), 14.))
+        .child(crate::status_icon::icon(agent.status(), 14.))
         .child(div().min_w_0().truncate().child(context(view, w, agent)));
     div()
         .flex()

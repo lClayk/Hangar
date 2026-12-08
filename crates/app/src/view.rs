@@ -25,7 +25,7 @@ use crate::theme::rgb;
 use crate::theme::*;
 use crate::tips::Tipped;
 use crate::ui::*;
-use crate::{backdrop, orb, pages};
+use crate::{backdrop, pages, status_icon};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -1067,18 +1067,18 @@ impl Hangar {
         }
     }
 
-    /// The status orb of agent `agent` of the current game (see `glyph_in`).
+    /// The status icon of agent `agent` of the current game (see `glyph_in`).
     pub fn glyph(&self, agent: usize, status: Status, size: f32) -> AnyElement {
         self.glyph_in(self.current, agent, status, size)
     }
 
-    /// The status orb of agent `agent` of game `w`. When its status just changed, by the user or
-    /// not, the new orb arrives once (`orb::arrive`).
+    /// The status icon of agent `agent` of game `w`. When its status just changed, by the user or
+    /// not, the new icon arrives once (`status_icon::arrive`).
     pub fn glyph_in(&self, w: usize, agent: usize, status: Status, size: f32) -> AnyElement {
         let agent = self.account.workspaces.get(w).and_then(|g| g.agents.get(agent));
         match agent.and_then(|a| self.motion.status(a.id)) {
-            Some(seq) => orb::arrive(status, size, seq).into_any_element(),
-            None => orb::orb(status, size).into_any_element(),
+            Some(seq) => status_icon::arrive(status, size, seq).into_any_element(),
+            None => status_icon::icon(status, size).into_any_element(),
         }
     }
 
@@ -1764,7 +1764,6 @@ impl Render for Hangar {
         self.prepare_activity();
         self.prepare_output();
         self.prepare_timeline();
-        orb::begin_frame(window);
         self.width = window.viewport_size().width;
         self.height = window.viewport_size().height;
         let now = SystemTime::now();
@@ -1969,7 +1968,7 @@ enum Group {
     Games,
 }
 
-/// What leads a sidebar row: an icon the row colors, or an agent's status orb.
+/// What leads a sidebar row: an icon the row colors, or an agent's status icon.
 enum NavLead {
     Icon(&'static str),
     Glyph(AnyElement),
