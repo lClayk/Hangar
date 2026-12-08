@@ -1899,9 +1899,10 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
         Section::Advanced => page = page.child(crate::guidance_view::section(view, cx)),
         Section::About => {
             let data = hangar_core::data_dir().map_or("Unknown".to_string(), |dir| dir.display().to_string());
-            let [version, beta, logs] = crate::update_view::settings_rows(view, cx);
+            let [version, auto, beta, logs] = crate::update_view::settings_rows(view, cx);
             page = page.child(h2("Hangar").mt_0()).child(card([
                 version,
+                auto,
                 beta,
                 startup_row(view, cx).into_any_element(),
                 logs,
