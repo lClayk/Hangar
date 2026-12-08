@@ -1,5 +1,6 @@
 //! App updates, for the host: checks Hangar's GitHub releases on start and every few hours (a
-//! thread that sleeps in between, so nothing runs at idle), and installs the newest on request.
+//! thread that sleeps in between, so nothing runs at idle), unless Automatic update checks is off,
+//! and installs the newest on request.
 //!
 //! A release is tagged `vX.Y.Z` and carries `Hangar-X.Y.Z-windows-x64.zip`, which holds
 //! `Hangar.exe`, `HangarMCP.exe` and `hangar-sync.exe` at its root, `Hangar-X.Y.Z-macos.zip`, which
@@ -133,10 +134,17 @@ impl Updater {
             .spawn(move || {
                 let mut wait = FIRST;
                 loop {
+                    // The timer also sends the daily count, which keeps going with checks off.
                     match inbox.recv_timeout(wait) {
-                        Ok(Job::Check) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                        Ok(Job::Check) => {
                             crate::telemetry::count();
                             worker.check(changed)
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            crate::telemetry::count();
+                            if !hangar_core::Settings::load().update_checks_off {
+                                worker.check(changed)
+                            }
                         }
                         Ok(Job::Install) => {
                             if worker.install(&app_dir, changed) {
@@ -156,7 +164,8 @@ impl Updater {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).0.clone()
     }
 
-    /// Check now (Settings' Check for updates, or after Beta updates changed).
+    /// Check now (Settings' Check for updates, or after Beta updates or Automatic update checks
+    /// changed), whether or not automatic checks are on.
     pub fn check_now(&self) {
         let _ = self.jobs.send(Job::Check);
     }
