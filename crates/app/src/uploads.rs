@@ -11,6 +11,9 @@ use hangar_core::{Upload, UploadKind};
 /// The most of an mp4's `moov` box read for its length and pixels; it is usually a few KB.
 const MOOV_MAX: u64 = 16 << 20;
 
+/// A file's pixels and length in ms, as far as its header says.
+type Facts = (Option<(u32, u32)>, Option<u64>);
+
 /// `path` as it is now, for an approval to preview; None when it can't be read.
 pub fn read(path: &Path, kind: UploadKind) -> Option<Upload> {
     let (size, modified) = Upload::stamp(path)?;
@@ -74,7 +77,7 @@ fn flac_length(head: &[u8]) -> Option<u64> {
 
 /// An mp4's or mov's pixels and length, from its `moov` box: the length in `mvhd`, the pixels in
 /// the first track header with a picture.
-fn mp4_facts(path: &Path) -> Option<(Option<(u32, u32)>, Option<u64>)> {
+fn mp4_facts(path: &Path) -> Option<Facts> {
     let mut file = File::open(path).ok()?;
     let end = file.metadata().ok()?.len();
     let mut at = 0;
@@ -115,7 +118,7 @@ fn boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     })
 }
 
-fn moov_facts(moov: &[u8]) -> (Option<(u32, u32)>, Option<u64>) {
+fn moov_facts(moov: &[u8]) -> Facts {
     let (mut pixels, mut length) = (None, None);
     for (kind, body) in boxes(moov) {
         match kind {
