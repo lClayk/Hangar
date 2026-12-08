@@ -27,8 +27,8 @@ use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
     EventKind, Finish, IdleClose, Keep, Key, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds,
     PlaceStudio, RojoAction, RojoDone, RojoPlugin, RojoPluginState, Rule, Settings, SkillScope, Snapshot, Store,
-    Studio, StudioChange, SyncMode, SyncState, SyncStatus, Unanswered, Workspace, WorkspaceId, discover, pick_key,
-    pick_key_for, skills,
+    StudioChange, SyncMode, SyncState, SyncStatus, Unanswered, Upload, UploadKind, Workspace, WorkspaceId, discover,
+    pick_key, pick_key_for, skills,
 };
 use hangar_places::{
     Barrier, Engine, Event as EngineEvent, LANE_GRACE, StudioPlace, StudioState, TargetId, install, lanes,
@@ -304,6 +304,8 @@ struct Asked {
     job: Job,
     /// The session's working copy, which a publish builds from.
     copy: PathBuf,
+    /// The file it uploads, as it was when the agent asked (`Approval::upload`).
+    upload: Option<Upload>,
     at: Instant,
     run: Run,
 }
@@ -2467,10 +2469,10 @@ impl Hub {
         asked.run = Run::Running;
         let Some(hub) = self.me.upgrade() else { return };
         let (workspace, agent, env) = (asked.workspace, asked.agent, asked.env);
-        let (copy, job) = (asked.copy.clone(), asked.job.clone());
+        let (copy, job, upload) = (asked.copy.clone(), asked.job.clone(), asked.upload.clone());
         std::thread::spawn(move || {
             let result = match &job {
-                Job::Cloud(call) => hub.run_call(workspace, agent, env, &copy, call),
+                Job::Cloud(call) => hub.run_call(workspace, agent, env, &copy, call, upload.as_ref()),
                 Job::Places(edit) => hub.edit_places(workspace, edit),
             };
             if let Some(asked) = hub.lock().approvals.get_mut(&approval) {
@@ -2480,7 +2482,9 @@ impl Hub {
         });
     }
 
-    /// Runs an allowed cloud call with the key Hangar picks, and records how it went. Blocks.
+    /// Runs an allowed cloud call with the key Hangar picks, and records how it went. Blocks. With
+    /// Refuse changed uploads on, an upload whose file changed since the agent asked (`upload`) is
+    /// refused instead: the user saw another file.
     fn run_call(
         &self,
         workspace: WorkspaceId,
@@ -2488,8 +2492,14 @@ impl Hub {
         env: Env,
         cwd: &Path,
         call: &CloudCall,
+        upload: Option<&Upload>,
     ) -> Result<Value, ControlError> {
         let target = describe(call);
+        let refuse = self.lock().settings.refuse_changed_uploads;
+        let changed = upload.filter(|upload| refuse && upload.changed()).map(|upload| {
+            let file = upload.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            format!("{file} changed after the user was asked to upload it, so Hangar did not. Ask again to upload it as it is now.")
+        });
         let found = {
             let state = self.lock();
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);
@@ -2505,6 +2515,7 @@ impl Hub {
             })
         };
         let result = match found.clone() {
+            _ if changed.is_some() => Err(Fail::Other(changed.unwrap_or_default())),
             Some((_, _, Some(Err(missing)))) => Err(Fail::Other(missing)),
             Some(((key, user, group), universe, place)) => {
                 execute(&self.cloud, &key, user, group, universe, place.and_then(Result::ok), call)
@@ -3027,8 +3038,32 @@ impl Handler for Hub {
                 let approval = ApprovalId(state.next_approval);
                 // The approval just recorded, the user's to answer or already allowed by the rule.
                 let event = state.account.workspaces[w].agents[a].events.len() - 1;
+                // What the user is asked to upload, read now so the Inbox can preview it.
+                let upload = upload_of(&call.call).and_then(|(file, kind)| crate::uploads::read(file, kind));
+                let upload = upload.map(|mut upload| {
+                    if let CloudCall::UploadAsset { group, .. } = &call.call {
+                        // Uploads go to the group asked for, else the key's owner (`asset_creator`).
+                        let picked = match &state.account.workspaces[w].agents[a].events[event].kind {
+                            EventKind::Approval(approval) => approval.key.as_str(),
+                            _ => "",
+                        };
+                        let key = state.account.keys.iter().find(|k| k.name == picked);
+                        upload.to = Some(match (group, key) {
+                            (Some(group), _) => format!("group {group}"),
+                            (None, Some(key)) if key.group.is_some() || key.owner != "You" => key.owner.clone(),
+                            _ => "your account".into(),
+                        });
+                    }
+                    upload
+                });
+                if let Some(Event { kind: EventKind::Approval(approval), .. }) =
+                    state.account.workspaces[w].agents[a].events.get_mut(event)
+                {
+                    approval.upload = upload.clone();
+                }
                 let (job, at) = (Job::Cloud(call.call), Instant::now());
-                let mut asked = Asked { session, workspace, agent, event, env, job, copy, at, run: Run::Waiting };
+                let mut asked =
+                    Asked { session, workspace, agent, event, env, job, copy, upload, at, run: Run::Waiting };
                 let reply = match outcome {
                     hangar_core::Outcome::Allowed => {
                         self.start(&mut asked, approval);
@@ -3611,7 +3646,7 @@ impl Handler for Hub {
         let approval = ApprovalId(state.next_approval);
         let event = state.account.workspaces[w].agents[a].events.len() - 1;
         let (job, at) = (Job::Places(edit), Instant::now());
-        let mut asked = Asked { session, workspace, agent, event, env, job, copy, at, run: Run::Waiting };
+        let mut asked = Asked { session, workspace, agent, event, env, job, copy, upload: None, at, run: Run::Waiting };
         let reply = match outcome {
             hangar_core::Outcome::Allowed => {
                 self.start(&mut asked, approval);
@@ -4771,6 +4806,27 @@ fn item_changes(fields: &ItemFields) -> String {
 }
 
 /// What an approval shows, from the call's own parameters.
+/// The file `call` uploads, and as what: an asset, or a product's or pass's icon.
+fn upload_of(call: &CloudCall) -> Option<(&Path, UploadKind)> {
+    match call {
+        CloudCall::UploadAsset { file, asset_type, .. } => Some((
+            file,
+            match asset_type {
+                AssetType::Image | AssetType::Decal => UploadKind::Image,
+                AssetType::Audio => UploadKind::Audio,
+                AssetType::Video => UploadKind::Video,
+                AssetType::Model => UploadKind::Model,
+                AssetType::Animation => UploadKind::Animation,
+            },
+        )),
+        CloudCall::CreateProduct { fields }
+        | CloudCall::EditProduct { fields, .. }
+        | CloudCall::CreatePass { fields }
+        | CloudCall::EditPass { fields, .. } => Some((fields.icon.as_deref()?, UploadKind::Image)),
+        _ => None,
+    }
+}
+
 fn describe(call: &CloudCall) -> String {
     let entry = |store: &str, scope: &Option<String>, entry: &str| match scope.as_deref() {
         Some(scope) if scope != "global" => format!("{store}/{scope}/{entry}"),
@@ -4803,9 +4859,9 @@ fn describe(call: &CloudCall) -> String {
             let more = if short.len() < first.len() || code.trim().lines().count() > 1 { "..." } else { "" };
             format!("{place}: {short}{more}")
         }
-        CloudCall::UploadAsset { file, name, asset_type, .. } => {
-            let file = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-            format!("{name} ({}, {file})", format!("{asset_type:?}").to_lowercase())
+        // The approval shows the file beside it (`Approval::upload`).
+        CloudCall::UploadAsset { name, asset_type, .. } => {
+            format!("{name} ({})", format!("{asset_type:?}").to_lowercase())
         }
         CloudCall::ListProducts { .. } => "the list of products".into(),
         CloudCall::GetProduct { product } => format!("product {product}"),
@@ -5701,7 +5757,9 @@ mod tests {
             assert!(error.message.contains("inside your working directory"), "{}", error.message);
         }
 
-        // A relative file is the agent's, and the approval shows its full path.
+        // A relative file is the agent's, and the approval shows its full path and previews it.
+        std::fs::create_dir_all(game.join("art")).unwrap();
+        std::fs::write(game.join("art").join("icon.png"), b"icon").unwrap();
         let upload = json!({"file": "art/icon.png", "name": "Icon", "type": "image"});
         let ActionReply::Pending { .. } = hub.request(session, request("upload_asset", "live", upload)).unwrap() else {
             panic!()
@@ -5710,6 +5768,11 @@ mod tests {
         let agent = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == session.0).unwrap();
         let EventKind::Approval(approval) = &agent.events.last().unwrap().kind else { panic!() };
         assert_eq!(approval.detail.as_deref(), Some(normalize(&game).join("art").join("icon.png").to_str().unwrap()));
+        let upload = approval.upload.clone().expect("read for its preview");
+        assert_eq!((upload.kind, upload.size, upload.changed()), (UploadKind::Image, 4, false));
+        drop(state);
+        std::fs::write(&upload.path, b"other").unwrap();
+        assert!(upload.changed(), "written since the user was asked");
     }
 
     #[test]

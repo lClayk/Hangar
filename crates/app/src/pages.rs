@@ -1,5 +1,6 @@
 //! What the main panel shows for each page: a top bar, then the page body.
 
+use std::collections::HashSet;
 use std::collections::hash_map::{Entry, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -8,8 +9,8 @@ use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Action, AgentId, Choice, Command, Coverage, Editor, Env, Key, RojoPluginState, Rule, Settings, Skill, SkillScope,
-    SyncMode, ago, coverage, discover, instructions, pick_key, skills,
+    Action, AgentId, ApprovalState, Choice, Command, Coverage, Editor, Env, EventKind, Key, RojoPluginState, Rule,
+    Settings, Skill, SkillScope, SyncMode, Upload, ago, coverage, discover, instructions, pick_key, skills,
 };
 
 use crate::agent::prop_row;
@@ -1467,6 +1468,8 @@ pub struct DiskReads {
     rojo_listed: HashMap<PathBuf, Option<&'static str>>,
     /// The game's instruction files, for its Skills page.
     pub instructions: Vec<instructions::Listed>,
+    /// Waiting approvals, as (agent, event), whose file changed since the agent asked to upload it.
+    pub changed_uploads: HashSet<(AgentId, usize)>,
 }
 
 impl DiskReads {
@@ -1479,6 +1482,20 @@ impl DiskReads {
 impl Hangar {
     /// Reads what the page shows from disk again (see `DiskReads`); nothing on other pages.
     pub fn read_disk(&mut self) {
+        let agents = self.account.workspaces.iter().flat_map(|w| &w.agents);
+        self.disk.changed_uploads = agents
+            .flat_map(|agent| {
+                agent.events.iter().enumerate().filter_map(move |(index, event)| match &event.kind {
+                    EventKind::Approval(approval)
+                        if approval.state == ApprovalState::Pending
+                            && approval.upload.as_ref().is_some_and(Upload::changed) =>
+                    {
+                        Some((agent.id, index))
+                    }
+                    _ => None,
+                })
+            })
+            .collect();
         match self.page {
             Page::Settings(_) => {
                 self.disk.tools = crate::tools::global_tools();
@@ -1771,6 +1788,18 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                         "When nobody answers",
                         Some("An agent still waiting is denied after this long. One no agent waits on stays open."),
                         choice(view, "unanswered", s.unanswered, |s, v| s.unanswered = v, cx),
+                    )
+                    .into_any_element(),
+                    setting(
+                        "Refuse changed uploads",
+                        Some("Allow is off for a file changed after the agent asked to upload it. Off: the Inbox says so."),
+                        toggle(
+                            view,
+                            "refuse-changed-uploads",
+                            s.refuse_changed_uploads,
+                            |s, on| s.refuse_changed_uploads = on,
+                            cx,
+                        ),
                     )
                     .into_any_element(),
                     setting(

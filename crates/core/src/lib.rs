@@ -33,8 +33,8 @@ pub use store::{SetAside, Store, write_atomic};
 
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -289,7 +289,7 @@ impl Workspace {
         if state == ApprovalState::Pending {
             (agent.settled, agent.started) = (false, true);
         }
-        let approval = Approval { action, env, target, detail, key: key.unwrap_or_default(), state };
+        let approval = Approval { action, env, target, detail, key: key.unwrap_or_default(), state, upload: None };
         agent.events.push(Event { at: now, kind: EventKind::Approval(approval) });
         outcome
     }
@@ -315,7 +315,8 @@ impl Workspace {
                 (ApprovalState::Pending, Outcome::Asked(agent.events.len()))
             }
         };
-        let approval = Approval { action: Action::Places, env, target, detail, key: String::new(), state };
+        let approval =
+            Approval { action: Action::Places, env, target, detail, key: String::new(), state, upload: None };
         agent.events.push(Event { at: now, kind: EventKind::Approval(approval) });
         outcome
     }
@@ -1330,6 +1331,54 @@ pub struct Approval {
     /// The key Hangar picked, empty when none reaches the experience.
     pub key: String,
     pub state: ApprovalState,
+    /// The file it uploads, as it was when the agent asked, for the Inbox to preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<Upload>,
+}
+
+/// A file an approval uploads (an asset, or a product's or pass's icon) as it was when the agent
+/// asked: what the Inbox previews, and how it tells the file changed since (`changed`).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Upload {
+    pub path: PathBuf,
+    pub kind: UploadKind,
+    pub size: u64,
+    /// When it was last written, in ms since the Unix epoch.
+    pub modified: u64,
+    /// An image's or video's size in pixels, when its header says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixels: Option<(u32, u32)>,
+    /// A sound's or video's length in ms, when its header says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_ms: Option<u64>,
+    /// Whose it becomes on Roblox, as the approval says it: "your account", a group. None for an
+    /// icon, which goes to the experience.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadKind {
+    Image,
+    Audio,
+    Video,
+    Model,
+    Animation,
+}
+
+impl Upload {
+    /// `path`'s size and when it was last written, in ms; None when it can't be read.
+    pub fn stamp(path: &Path) -> Option<(u64, u64)> {
+        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+        let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+        Some((meta.len(), modified))
+    }
+
+    /// Whether the file is no longer what the agent asked to upload: written since, or gone.
+    pub fn changed(&self) -> bool {
+        Upload::stamp(&self.path) != Some((self.size, self.modified))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

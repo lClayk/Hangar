@@ -10,9 +10,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::instructions::Instructions;
 use hangar_core::{
-    Account, Action, AgentId, BridgeStatus, ColorMode, Command, Decision, Env, Key, LaneStudio, Level, OpenStudio,
-    OutputLine, PlaceStudio, Rule, Settings, SkillScope, Snapshot, Status, Studio, Switcher, SyncState, Workspace,
-    WorkspaceId,
+    Account, Action, AgentId, BridgeStatus, ColorMode, Command, Decision, Env, EventKind, Key, LaneStudio, Level,
+    OpenStudio, OutputLine, PlaceStudio, Rule, Settings, SkillScope, Snapshot, Status, Studio, Switcher, SyncState,
+    Upload, Workspace, WorkspaceId,
 };
 
 use crate::forms::{Field, GameFields, Overlay, SkillEditor};
@@ -1015,6 +1015,15 @@ impl Hangar {
     /// Answers approval `event` of agent `agent` of game `w`.
     pub fn decide_in(&mut self, w: usize, agent: usize, event: usize, decision: Decision, cx: &mut Context<Self>) {
         let Some(workspace) = self.account.workspaces.get(w) else { return };
+        // With Refuse changed uploads on, a file changed since the agent asked is only denied; the
+        // host refuses it too, should it change after this.
+        let upload = workspace.agents.get(agent).and_then(|a| match &a.events.get(event)?.kind {
+            EventKind::Approval(approval) => approval.upload.as_ref(),
+            _ => None,
+        });
+        if decision != Decision::Deny && self.settings.refuse_changed_uploads && upload.is_some_and(Upload::changed) {
+            return;
+        }
         if let Some(id) = workspace.agents.get(agent).map(|a| a.id) {
             self.run(Command::Decide { workspace: workspace.id, agent: id, event, decision });
             self.motion.decide(id, event);

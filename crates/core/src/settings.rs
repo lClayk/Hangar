@@ -260,6 +260,9 @@ pub struct Settings {
     /// Agents' place changes (`places add` and `link`) apply at once, shown in Activity. Off by
     /// default: each waits for the user's approval in the Inbox (Approve place changes).
     pub place_changes_direct: bool,
+    /// Allow is off for an upload whose file changed after the agent asked, so only what the user
+    /// saw is uploaded. Off by default: the approval only says it changed.
+    pub refuse_changed_uploads: bool,
     pub expiry_warning: ExpiryWarning,
     pub notify: Notify,
     pub new_places: NewPlaces,

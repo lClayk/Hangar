@@ -9,7 +9,8 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Account, Action, Agent, AgentId, ApprovalState, Decision, Event, EventKind, Finish, Rule, Status, ago, pick_key,
+    Account, Action, Agent, AgentId, ApprovalState, Decision, Event, EventKind, Finish, Rule, Status, Upload,
+    UploadKind, ago, pick_key,
 };
 
 use crate::forms::FolderFor;
@@ -425,6 +426,15 @@ pub fn approval_card(
             .child(mono(detail.replace('\t', "    ")))
             .into_any_element()
     });
+    // A file changed since the agent asked shows so; with Refuse changed uploads on, it can only be
+    // denied (`Hangar::decide_in`).
+    let changed = view.disk.changed_uploads.contains(&(agent_id, event));
+    let blocked = changed && view.settings.refuse_changed_uploads;
+    let preview = approval.upload.as_ref().map(|upload| upload_row(upload, key, changed, blocked));
+    let allow = |id, label, tone| match blocked {
+        true => button(id, label, Tone::Off, None),
+        false => button(id, label, tone, None),
+    };
     // A place change asks by the user's setting, not a rule, and needs no key.
     let places = approval.action == Action::Places;
     let rule = match places {
@@ -465,16 +475,17 @@ pub fn approval_card(
             .children(fold)
             .into_any_element()]
         .into_iter()
+        .chain(preview)
         .chain(detail)
         .chain([card_row()
             .gap(px(8.))
             .child(
-                hint(button(eid("allow", key), "Allow", Tone::Primary, None), "Ctrl Shift A")
-                    .on_click(decide(Decision::Allow)),
+                hint(allow(eid("allow", key), "Allow", Tone::Primary), "Ctrl Shift A")
+                    .when(!blocked, |b| b.on_click(decide(Decision::Allow))),
             )
             .child(
-                button(eid("allow-session", key), "Allow for session", Tone::Secondary, None)
-                    .on_click(decide(Decision::AllowForSession)),
+                allow(eid("allow-session", key), "Allow for session", Tone::Secondary)
+                    .when(!blocked, |b| b.on_click(decide(Decision::AllowForSession))),
             )
             .child(
                 hint(button(eid("deny", key), "Deny", Tone::Danger, None), "Ctrl Shift D")
@@ -495,6 +506,109 @@ pub fn approval_card(
     .border_1()
     .border_color(transparent_black())
     .when(focused, |d| d.border_color(rgb(c().focus)))
+}
+
+/// An approval's preview of the file it uploads: an image itself, else an icon for its kind,
+/// beside its name, pixels, length, size and whose it becomes, with Open (in the user's app) or,
+/// for a model or animation, which nothing opens, Show in folder. `changed` says the file was
+/// written since the agent asked; `blocked`, that Allow is off for it.
+fn upload_row(upload: &Upload, key: usize, changed: bool, blocked: bool) -> AnyElement {
+    let path = upload.path.clone();
+    let open_path = path.clone();
+    let lead = match (upload.kind, upload.pixels) {
+        // Its shape kept, from square to twice as wide as tall.
+        (UploadKind::Image, Some((w, h))) if h > 0 => {
+            let width = (88. * w as f32 / h as f32).clamp(88., 156.);
+            div()
+                .id(eid("upload-image", key))
+                .flex_shrink_0()
+                .w(px(width))
+                .h(px(88.))
+                .rounded(px(6.))
+                .overflow_hidden()
+                .bg(rgb(c().frame))
+                .border_1()
+                .border_color(rgb(c().border))
+                .cursor_pointer()
+                .child(img(path.clone()).size_full().object_fit(ObjectFit::Contain))
+                .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+                .into_any_element()
+        }
+        (kind, _) => {
+            let name = match kind {
+                UploadKind::Audio => "music",
+                UploadKind::Video => "video",
+                UploadKind::Model => "cube",
+                UploadKind::Animation => "figure",
+                UploadKind::Image => "file",
+            };
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .size(px(40.))
+                .rounded(px(6.))
+                .bg(rgb(c().frame))
+                .border_1()
+                .border_color(rgb(c().border))
+                .child(icon(name, 18., c().muted))
+                .into_any_element()
+        }
+    };
+    let mut facts = Vec::new();
+    if let Some((w, h)) = upload.pixels {
+        facts.push(format!("{w} × {h}"));
+    }
+    if let Some(ms) = upload.length_ms {
+        let seconds = ms.div_ceil(1000);
+        facts.push(format!("{}:{:02}", seconds / 60, seconds % 60));
+    }
+    facts.push(file_size(upload.size));
+    let file = upload.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let note = changed.then(|| match blocked {
+        true => {
+            meta("Changed since the agent asked. Deny, and it can ask again with this file.").text_color(rgb(c().red))
+        }
+        false => meta("Changed since the agent asked. Allow uploads it as it is now.").text_color(rgb(c().orange)),
+    });
+    let reveal = matches!(upload.kind, UploadKind::Model | UploadKind::Animation);
+    let open = match (reveal, upload.kind) {
+        (true, _) => "Show in folder",
+        (false, UploadKind::Audio) => "Play",
+        (false, _) => "Open",
+    };
+    card_row()
+        .items_start()
+        .gap(px(14.))
+        .py(px(12.))
+        .child(lead)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.))
+                .child(mono(file).text_color(rgb(c().text)).truncate())
+                .child(meta(facts.join(" · ")))
+                .children(upload.to.as_ref().map(|to| meta(format!("Uploads to {to}")).text_color(rgb(c().faint))))
+                .children(note.map(|note| note.mt(px(4.)))),
+        )
+        .child(button_sm(eid("upload-open", key), open, Tone::Ghost).on_click(move |_, _, cx| match reveal {
+            true => cx.reveal_path(&path),
+            false => cx.open_with_system(&path),
+        }))
+        .into_any_element()
+}
+
+/// A file's size as people read it: 48 KB, 1.4 MB.
+fn file_size(bytes: u64) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} B"),
+        1_000..1_000_000 => format!("{} KB", bytes.div_ceil(1_000)),
+        _ => format!("{:.1} MB", bytes as f64 / 1_000_000.),
+    }
 }
 
 /// Muted text that brightens on hover and goes somewhere on click: an agent, a key, a rule.

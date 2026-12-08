@@ -49,6 +49,7 @@ mod tray;
 mod ui;
 mod update_view;
 mod updates;
+mod uploads;
 mod view;
 mod window;
 

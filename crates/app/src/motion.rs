@@ -187,6 +187,7 @@ mod tests {
             detail: None,
             key: "Main key".into(),
             state: ApprovalState::Pending,
+            upload: None,
         };
         agent.events.push(Event { at: now, kind: EventKind::Approval(approval) });
         let asked = (agent.id, agent.events.len() - 1);
