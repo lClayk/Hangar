@@ -1236,6 +1236,7 @@ impl Hangar {
             .flex()
             .items_center()
             .gap(px(4.))
+            .flex_shrink_0()
             .mt(px(20.))
             .mb(px(2.))
             .px(px(8.))
@@ -1387,6 +1388,7 @@ impl Hangar {
         let mut sidebar = sidebar_frame().child(
             div()
                 .id("settings-back")
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(10.))
@@ -1435,8 +1437,15 @@ impl Hangar {
             + overview::expiring(self, false, now).len();
         let mut agents = div().flex().flex_col();
         if scope.iter().all(|&w| games[w].agents.is_empty()) {
-            agents =
-                agents.child(div().h(px(28.)).flex().items_center().text_color(rgb(c().faint)).child("No agents yet"));
+            agents = agents.child(
+                div()
+                    .flex_shrink_0()
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .text_color(rgb(c().faint))
+                    .child("No agents yet"),
+            );
         }
         let row = |this: &Self, (w, index): (usize, usize), cx: &mut Context<Self>| {
             let agent = &games[w].agents[index];
@@ -1482,6 +1491,7 @@ impl Hangar {
             agents = agents.child(
                 div()
                     .id("nav-settled")
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -1539,7 +1549,7 @@ impl Hangar {
                 .child(self.group(Group::Agents, cx))
                 .children(unfold(Group::Agents, agents))
         }
-        .child(div().h(px(12.)));
+        .child(div().flex_shrink_0().h(px(12.)));
         // Global skills and keys belong to the account, not the game, so they sit apart at the bottom.
         div().w(px(SIDEBAR)).flex_shrink_0().flex().flex_col().child(scroll).child(
             div()
@@ -1894,7 +1904,9 @@ pub fn all_games_mark(size: f32) -> AnyElement {
         .into_any_element()
 }
 
-/// The sidebar's scrolling column.
+/// The sidebar's scrolling column. Everything in it is `flex_shrink_0`: once it overflows, a
+/// column would first squeeze rows down to their text, moving everything when a group unfolds,
+/// before it scrolls.
 fn sidebar_frame() -> Stateful<Div> {
     div()
         .id("sidebar")
