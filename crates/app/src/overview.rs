@@ -1043,7 +1043,9 @@ fn activity_row(
     let e = &agent.events[event];
     let key = (w * 1000 + agent_index) * 10_000 + event;
     let line = line_of(agent, e);
-    let mut text = div().flex().flex_wrap().gap_x(px(8.)).child(rich(&line.parts));
+    // A text in a flex row keeps to one line unless its box may shrink (`min_w_0`), so the sentence
+    // wraps at the row's width rather than running under the time.
+    let mut text = div().flex().flex_wrap().gap_x(px(8.)).child(div().min_w_0().child(rich(&line.parts)));
     match &e.kind {
         EventKind::Changed { files, added, removed } => {
             text = text
