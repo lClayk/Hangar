@@ -27,8 +27,8 @@ use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
     EventKind, Finish, IdleClose, Keep, Key, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds,
     PlaceStudio, RojoAction, RojoDone, RojoPlugin, RojoPluginState, Rule, Settings, SkillScope, Snapshot, Store,
-    StudioChange, SyncMode, SyncState, SyncStatus, Unanswered, Upload, UploadKind, Workspace, WorkspaceId, discover,
-    pick_key, pick_key_for, skills,
+    Studio, StudioChange, SyncMode, SyncState, SyncStatus, Unanswered, Upload, UploadKind, Workspace, WorkspaceId,
+    discover, pick_key, pick_key_for, skills,
 };
 use hangar_places::{
     Barrier, Engine, Event as EngineEvent, LANE_GRACE, StudioPlace, StudioState, TargetId, install, lanes,
