@@ -244,9 +244,10 @@ fn open_logs(cx: &mut App, file: bool) {
     }
 }
 
-/// Settings > About: the version and where updates stand, Check for updates, Beta updates, and
+/// Settings > About: the version and where updates stand, Check for updates, Automatic update
+/// checks, Beta updates, and
 /// the logs folder.
-pub fn settings_rows(view: &Hangar, cx: &mut Context<Hangar>) -> [AnyElement; 3] {
+pub fn settings_rows(view: &Hangar, cx: &mut Context<Hangar>) -> [AnyElement; 4] {
     let state = &view.updates.state;
     let now = SystemTime::now();
     let checking = state.phase == Phase::Checking;
@@ -256,6 +257,7 @@ pub fn settings_rows(view: &Hangar, cx: &mut Context<Hangar>) -> [AnyElement; 3]
         (Phase::Restarting, ..) => "Restarting".into(),
         (Phase::Failed(error), ..) => error.clone(),
         (_, Some(newest), _) => format!("Hangar {} is ready to install.", newest.version),
+        (_, None, Some(problem)) if view.settings.update_checks_off => format!("{}.", problem.trim_end_matches('.')),
         (_, None, Some(problem)) => format!("{}. Updates are checked again later.", problem.trim_end_matches('.')),
         (_, None, None) => match state.checked {
             Some(secs) => format!("Up to date. Checked {}.", ago(UNIX_EPOCH + Duration::from_secs(secs), now)),
@@ -298,10 +300,29 @@ pub fn settings_rows(view: &Hangar, cx: &mut Context<Hangar>) -> [AnyElement; 3]
             }))
             .child(switch(beta, flipped.then(|| eid("switch-slide", beta as usize)))),
     );
+    let auto = !view.settings.update_checks_off;
+    let flipped = view.flipped.as_deref() == Some("auto-updates");
+    let auto_row = setting(
+        "Automatic update checks",
+        Some("Ask GitHub for a newer Hangar on start and every six hours. Off: only when you click Check for updates."),
+        div()
+            .id("auto-updates")
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.flipped = Some("auto-updates".into());
+                this.update_settings(|s| s.update_checks_off = auto, cx);
+                // Turned back on, it checks at once instead of in up to six hours.
+                if !auto {
+                    this.updates.state.phase = Phase::Checking;
+                    this.link.send(&ToHost::CheckUpdates);
+                }
+            }))
+            .child(switch(auto, flipped.then(|| eid("switch-slide", auto as usize)))),
+    );
     let logs = setting(
         "Logs",
         Some("Starts, exits and crashes, for when something goes wrong."),
         button("open-logs", "Open", Tone::Secondary, None).on_click(|_, _, cx| open_logs(cx, false)),
     );
-    [version.into_any_element(), beta_row.into_any_element(), logs.into_any_element()]
+    [version.into_any_element(), auto_row.into_any_element(), beta_row.into_any_element(), logs.into_any_element()]
 }

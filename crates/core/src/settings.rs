@@ -279,6 +279,9 @@ pub struct Settings {
     pub crash_reports: bool,
     /// App updates also offer pre-releases.
     pub beta_updates: bool,
+    /// Hangar asks GitHub for a newer release only when the user clicks Check for updates. Off by
+    /// default: it also asks on start and every six hours (Automatic update checks).
+    pub update_checks_off: bool,
     /// Games whose setup checklist on Overview the user put away.
     pub setup_hidden: Vec<crate::WorkspaceId>,
     /// The guidance blocks the user rewrote (Settings > Advanced).

@@ -6,7 +6,7 @@ This policy explains what personal data is processed when you use the Hangar des
 
 - The app sends nothing to us until you have finished its first setup, where you choose what it may send. Everything is off unless you turn it on.
 - Every event the app sends is listed in a log on your computer.
-- The app checks GitHub for updates, also before setup is finished.
+- The app checks GitHub for updates, also before setup is finished, unless you turn that off.
 - The site counts page views without cookies, without storing anything in your browser and without storing your IP address.
 - Hangar has no user accounts. You never sign up or sign in to use it.
 
@@ -56,9 +56,9 @@ The last step of the setup on first launch shows three options, and Settings > P
 
 ## 4. Connections the app makes for its features
 
-These connections go directly from your computer, from the app or its MCP server, to the service named. We do not receive the data. Update checks, for Hangar and for linked skills, run on their own; everything else happens only when you or a coding agent you connected start it.
+These connections go directly from your computer, from the app or its MCP server, to the service named. We do not receive the data. Update checks, for Hangar (unless you turn them off) and for linked skills, run on their own; everything else happens only when you or a coding agent you connected start it.
 
-- **Update checks.** Shortly after the app starts (also before setup is finished) and every six hours after that, it asks GitHub for the latest Hangar release. It downloads an update only when you choose to install it. Update checks cannot be turned off in the app. Like any request over the internet, this transmits your IP address and technical connection data to GitHub. The legal basis is our legitimate interest in providing secure, current software (Art. 6(1)(f) GDPR). GitHub, Inc. (USA) is certified under the EU-U.S. Data Privacy Framework.
+- **Update checks.** Shortly after the app starts (also before setup is finished) and every six hours after that, it asks GitHub for the latest Hangar release. It downloads an update only when you choose to install it. You can turn these checks off in Settings > About (Automatic update checks); the app then asks GitHub only when you click Check for updates. Like any request over the internet, this transmits your IP address and technical connection data to GitHub. The legal basis is our legitimate interest in providing secure, current software (Art. 6(1)(f) GDPR). GitHub, Inc. (USA) is certified under the EU-U.S. Data Privacy Framework.
 - **Rojo's plugin.** When you install the Rojo plugin in the settings, the app downloads Rojo's official plugin from GitHub. This transmits your IP address to GitHub.
 - **Tools.** When you choose to install Rojo or a project's tools, the app opens a console that runs Rokit and Wally, and downloads Rokit's install script from GitHub when Rokit is missing. They transmit your IP address to the servers they download from, such as GitHub.
 - **Type checks.** When a coding agent runs a type check, the app downloads Roblox's API definitions for luau-lsp from GitHub, at most once a week. This transmits your IP address to GitHub.
@@ -91,11 +91,11 @@ Hangar is a tool for developers and is not directed at children. We do not knowi
 
 Under the GDPR you have the right to access your personal data (Art. 15), to have it corrected (Art. 16) or deleted (Art. 17), to restrict its processing (Art. 18) and to receive it in a portable format (Art. 20). Where processing is based on your consent, you can withdraw it at any time without affecting the lawfulness of processing before the withdrawal (Art. 7(3)).
 
-**Right to object.** Where we rely on our legitimate interests (update checks, website hosting and its network, and page view statistics), you can object at any time on grounds relating to your particular situation (Art. 21). For the site, turn on Global Privacy Control or Do Not Track in your browser and the site will not count your visits, or write to us.
+**Right to object.** Where we rely on our legitimate interests (update checks, website hosting and its network, and page view statistics), you can object at any time on grounds relating to your particular situation (Art. 21). For update checks, turn off Automatic update checks in Settings > About. For the site, turn on Global Privacy Control or Do Not Track in your browser and the site will not count your visits, or write to us.
 
 You do not have to provide any data: Hangar works fully with all three options off. We do not use automated decision-making or profiling.
 
-Usage data and crash reports carry no name or contact detail, only the random install ID, so we can find the data that belongs to you only if you give us that ID, which you can find in `telemetry.json` in the app's data folder while usage data or crash reports are on. Daily counts carry no such ID, so we cannot find yours. Send requests to [contact@clayk.me](mailto:contact@clayk.me).
+Usage data and crash reports carry no name or contact detail, only the random install ID, so we cannot identify you from them. Under Art. 11(2) GDPR, the rights in Articles 15 to 20 then apply only if you give us that ID, which lets us find your data; you can find it in `telemetry.json` in the app's data folder while usage data or crash reports are on. Daily counts carry no ID at all, so we cannot find yours, and under Art. 11 GDPR those rights do not apply to them. Send requests to [contact@clayk.me](mailto:contact@clayk.me).
 
 You also have the right to lodge a complaint with a data protection supervisory authority, in particular in the EU member state where you live or work. The authority responsible for us is Die Landesbeauftragte für den Datenschutz Niedersachsen, Prinzenstraße 5, 30159 Hannover, Germany.
 
