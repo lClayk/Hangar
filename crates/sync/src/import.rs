@@ -36,6 +36,10 @@ pub fn import(folder: &Path, name: &str, roots: &[ImportRoot]) -> Result<Importe
     if std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some()) {
         return Err(format!("{} is not empty; import into an empty folder", folder.display()));
     }
+    // Untrusted: the names become project file keys and folders under src/.
+    if let Some(root) = roots.iter().find(|r| r.path.is_empty() || !r.path.iter().all(|name| plain(name))) {
+        return Err(format!("Studio named a container Hangar does not import: {}", root.path.join("/")));
+    }
     let mut doms = Vec::new();
     for root in roots.iter().filter(|r| !r.children.is_empty()) {
         let dom = crate::dom::read_binary(&root.children)
@@ -46,11 +50,15 @@ pub fn import(folder: &Path, name: &str, roots: &[ImportRoot]) -> Result<Importe
     tree.insert("$className".into(), json!("DataModel"));
     for root in roots {
         let has_children = doms.iter().any(|(r, _)| std::ptr::eq(*r, root));
-        let mut node = tree.entry(root.path[0].clone()).or_insert_with(|| json!({}));
-        for name in &root.path[1..] {
-            node = node.as_object_mut().expect("nodes are objects").entry(name.clone()).or_insert_with(|| json!({}));
+        // Names never start with `$`, so every node they reach is an object.
+        let mut node = &mut tree;
+        for name in &root.path {
+            node = node
+                .entry(name.clone())
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or("A container is not an object")?;
         }
-        let node = node.as_object_mut().expect("nodes are objects");
         node.insert("$className".into(), json!(root.class));
         if has_children {
             node.insert("$path".into(), json!(source_dir(root)));
@@ -80,7 +88,7 @@ pub fn import(folder: &Path, name: &str, roots: &[ImportRoot]) -> Result<Importe
         let children: Vec<Ref> = dom.root().children().to_vec();
         for child in children {
             match dom::write(dom, &[child]) {
-                Ok(model) => changes.push(Change::Added { parent: parent.clone(), model }),
+                Ok(model) => changes.push(Change::Added { parent: parent.clone(), model, holds: false }),
                 Err(error) => {
                     let name = dom.get_by_ref(child).map_or_else(String::new, |i| i.name.clone());
                     skipped.push(Skipped { instance: format!("{}/{name}", root.path.join("/")), reason: error });
@@ -89,10 +97,16 @@ pub fn import(folder: &Path, name: &str, roots: &[ImportRoot]) -> Result<Importe
         }
     }
     let done = tree.write_back(&changes, None, &|_| {});
-    skipped.extend(done.skipped);
+    skipped.extend(done.skipped.into_iter().chain(done.declared));
     let mut files = vec![FileChange { path: project_file.clone(), action: crate::FileAction::Created }];
     files.extend(done.files);
     Ok(Imported { project_file, files, skipped })
+}
+
+/// Whether `name` can name a container: not empty, no slashes, not `.` or `..` (it names a folder
+/// under src/), and not a `$` key of the project file.
+fn plain(name: &str) -> bool {
+    !name.is_empty() && !matches!(name, "." | "..") && !name.starts_with('$') && !name.contains(['/', '\\'])
 }
 
 /// Where a container's files go, relative to the project folder: `src/<its own name>`, so
@@ -185,5 +199,12 @@ mod tests {
 
         // A folder with anything in it is refused.
         assert!(import(&folder, "MyGame", &roots).unwrap_err().contains("not empty"));
+
+        // Names that would escape src/ or clash with the project file's keys are refused.
+        for bad in [vec!["Workspace", "$className"], vec![".."], vec!["Workspace", ""], vec![]] {
+            let bad = ImportRoot { path: bad.into_iter().map(String::from).collect(), ..roots[0].clone() };
+            let error = import(&dir.path().join("Other"), "Other", &[roots[3].clone(), bad]).unwrap_err();
+            assert!(error.contains("does not import"), "{error}");
+        }
     }
 }

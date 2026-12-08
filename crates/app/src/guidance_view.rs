@@ -1,7 +1,8 @@
 //! Settings > Advanced: the guidance agents read when they connect, a block each, rewritable.
-//! A block saves when its field loses focus; Hangar's own text drops the rewrite. When a newer
-//! Hangar changed a block the user rewrote, the block says so with what Hangar changed, and the
-//! user's text stays in use until they keep it or take Hangar's.
+//! A block saves when its field loses focus, the page changes or the window leaves or closes;
+//! Hangar's own text drops the rewrite. When a newer Hangar changed a block the user rewrote, the
+//! block says so with what Hangar changed, and the user's text stays in use until they keep it or
+//! take Hangar's.
 
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::*;
@@ -24,6 +25,9 @@ impl Hangar {
     /// Makes the guidance fields while Settings > Advanced shows, and drops them otherwise.
     pub fn sync_guidance_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != Page::Settings(Section::Advanced) {
+            // Its fields go with the page, so what they hold saves first: Escape or a click
+            // elsewhere leaves without a blur.
+            self.flush_guidance(cx);
             self.guidance_editor = None;
             return;
         }
@@ -42,6 +46,15 @@ impl Hangar {
             areas.push((block, area));
         }
         self.guidance_editor = Some(GuidanceEditor { areas, _events: events });
+    }
+
+    /// Saves every guidance field that differs from what agents read now.
+    pub fn flush_guidance(&mut self, cx: &mut Context<Self>) {
+        if self.guidance_editor.is_some() {
+            for block in Block::ALL {
+                self.save_guidance(block, cx);
+            }
+        }
     }
 
     fn guidance_area(&self, block: Block) -> Option<&Entity<TextareaState>> {

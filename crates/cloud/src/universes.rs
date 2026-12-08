@@ -1,6 +1,7 @@
-//! Experience settings, MessagingService, and which experience a place belongs to.
+//! Experience settings, MessagingService, server restarts, and which experience a place belongs to.
 //! Docs: create.roblox.com/docs/cloud/reference/features/universes (Cloud_GetUniverse,
-//! Cloud_UpdateUniverse, Cloud_PublishUniverseMessage), create.roblox.com/docs/cloud/reference/features/places
+//! Cloud_UpdateUniverse, Cloud_PublishUniverseMessage, Cloud_RestartUniverseServers),
+//! create.roblox.com/docs/cloud/reference/features/places
 //! (Cloud_GetPlace, Cloud_UpdatePlace).
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,17 @@ use crate::{ApiKey, Client};
 struct Message<'a> {
     topic: &'a str,
     message: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Restart {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    place_ids: Vec<u64>,
+    close_all_versions: bool,
+    bleed_off_servers: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bleed_off_duration_minutes: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +82,28 @@ impl Client {
         self.send_json(key, Method::PATCH, &path, &body)
     }
 
+    /// Restarts the servers of `places` (none: every place) that run an older version than the
+    /// latest published one, so players move to it. With `bleed_off`, matchmaking stops at once
+    /// but old servers stay up that many minutes (1 to 60).
+    pub fn restart_servers(
+        &self,
+        key: &ApiKey,
+        universe_id: u64,
+        places: &[u64],
+        bleed_off: Option<u32>,
+    ) -> Result<(), Error> {
+        let restart = Restart {
+            place_ids: places.to_vec(),
+            close_all_versions: false,
+            bleed_off_servers: bleed_off.is_some(),
+            bleed_off_duration_minutes: bleed_off.map(|minutes| minutes.clamp(1, 60)),
+        };
+        let body = serde_json::to_vec(&restart).map_err(|error| Error::InvalidResponse(error.to_string()))?;
+        let path = format!("/cloud/v2/universes/{universe_id}:restartServers");
+        self.send(key, Auth::Header, Method::POST, &path, Some(("application/json", &body)))?;
+        Ok(())
+    }
+
     /// Sends `message` (at most 1 kB) on `topic` to the experience's live servers, where
     /// MessagingService:SubscribeAsync hears it.
     pub fn publish_message(&self, key: &ApiKey, universe_id: u64, topic: &str, message: &str) -> Result<(), Error> {
@@ -86,6 +120,6 @@ impl Client {
         let body = self.send(&ApiKey::new(String::new()), Auth::Public, Method::GET, &path, None)?;
         let found: PlaceUniverse =
             serde_json::from_slice(&body).map_err(|error| Error::InvalidResponse(error.to_string()))?;
-        found.universe_id.ok_or(Error::NotFound)
+        found.universe_id.ok_or_else(|| Error::NotFound(String::new()))
     }
 }

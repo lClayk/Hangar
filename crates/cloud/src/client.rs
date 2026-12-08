@@ -22,16 +22,20 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
 /// Response bodies larger than this are refused (a DataStore entry is at most 4 MB).
 const MAX_BODY: u64 = 32 << 20;
 
+/// Why Roblox refuses a key. Roblox also expires a key nobody used for 60 days.
+const REFUSED: &str = "The key was refused (wrong, expired, turned off, unused for 60 days, or IP-restricted)";
+
 /// A failed Open Cloud call. No variant ever holds the key: messages from Roblox and from the
 /// network are scrubbed of it before they get here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// 401: the key is wrong, expired, disabled, or not allowed from this IP.
-    Unauthorized,
+    /// 401: the key is wrong, expired, disabled, or not allowed from this IP; with Roblox's
+    /// message, as each of these three carries when it sent one.
+    Unauthorized(String),
     /// 403: the key lacks the scope, or does not reach this experience.
-    Forbidden,
+    Forbidden(String),
     /// 404.
-    NotFound,
+    NotFound(String),
     /// 429 that outlasted the retries.
     RateLimited,
     /// Any other non-2xx status, with Roblox's message when it sent one.
@@ -48,10 +52,14 @@ pub enum Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let with = |f: &mut fmt::Formatter<'_>, text: &str, message: &str| match message.is_empty() {
+            true => f.write_str(text),
+            false => write!(f, "{text}: {message}"),
+        };
         match self {
-            Error::Unauthorized => f.write_str("The key was refused (wrong, expired, disabled or IP-restricted)"),
-            Error::Forbidden => f.write_str("The key lacks this permission or experience"),
-            Error::NotFound => f.write_str("Not found"),
+            Error::Unauthorized(message) => with(f, REFUSED, message),
+            Error::Forbidden(message) => with(f, "The key lacks this permission or experience", message),
+            Error::NotFound(message) => with(f, "Not found", message),
             Error::RateLimited => f.write_str("Rate limited by Roblox"),
             Error::Http { status, message } if message.is_empty() => write!(f, "HTTP {status}"),
             Error::Http { status, message } => write!(f, "HTTP {status}: {message}"),
@@ -128,7 +136,13 @@ impl Client {
             None => format!("https://{host}.roblox.com{path}"),
             Some(base) => format!("{base}/{host}{path}"),
         };
-        parse(&self.send_to(&ApiKey::new(String::new()), Auth::Public, Method::GET, &url, None)?)
+        parse(&self.send_to(&ApiKey::new(String::new()), Auth::Public, Method::GET, &url, None, MAX_BODY)?)
+    }
+
+    /// GET a whole URL Roblox handed out, such as an asset's CDN location, with no key and a body
+    /// of at most `limit` bytes.
+    pub(crate) fn download(&self, url: &str, limit: u64) -> Result<Vec<u8>, Error> {
+        self.send_to(&ApiKey::new(String::new()), Auth::Public, Method::GET, url, None, limit)
     }
 
     /// GET `path` (already encoded, with any query) and parse the JSON answer.
@@ -157,10 +171,10 @@ impl Client {
         path: &str,
         body: Option<(&str, &[u8])>,
     ) -> Result<Vec<u8>, Error> {
-        self.send_to(key, auth, method, &format!("{}{path}", self.base_url), body)
+        self.send_to(key, auth, method, &format!("{}{path}", self.base_url), body, MAX_BODY)
     }
 
-    /// `send` to a whole URL.
+    /// `send` to a whole URL, refusing an answer larger than `limit`.
     fn send_to(
         &self,
         key: &ApiKey,
@@ -168,13 +182,14 @@ impl Client {
         method: Method,
         url: &str,
         body: Option<(&str, &[u8])>,
+        limit: u64,
     ) -> Result<Vec<u8>, Error> {
         let mut attempt = 0;
         loop {
             let mut request = Request::builder().method(method.clone()).uri(url);
             if auth == Auth::Header {
                 // A key that can't be a header value can't be valid either.
-                let mut value = HeaderValue::from_str(key.expose()).map_err(|_| Error::Unauthorized)?;
+                let mut value = HeaderValue::from_str(key.expose()).map_err(|_| Error::Unauthorized(String::new()))?;
                 value.set_sensitive(true);
                 request = request.header("x-api-key", value);
             }
@@ -196,7 +211,7 @@ impl Client {
             let bytes = response
                 .body_mut()
                 .with_config()
-                .limit(MAX_BODY)
+                .limit(limit)
                 .read_to_vec()
                 .map_err(|error| Error::Network(scrub(&error.to_string(), key)))?;
             if (200..300).contains(&status) {
@@ -239,12 +254,13 @@ fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
 }
 
 fn status_error(status: u16, body: &[u8], key: &ApiKey) -> Error {
+    let message = scrub(&error_message(body), key);
     match status {
-        401 => Error::Unauthorized,
-        403 => Error::Forbidden,
-        404 => Error::NotFound,
+        401 => Error::Unauthorized(message),
+        403 => Error::Forbidden(message),
+        404 => Error::NotFound(message),
         429 => Error::RateLimited,
-        _ => Error::Http { status, message: scrub(&error_message(body), key) },
+        _ => Error::Http { status, message },
     }
 }
 

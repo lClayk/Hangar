@@ -5,10 +5,12 @@
 use std::ops::Range;
 use std::time::SystemTime;
 
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
-    Account, Agent, AgentId, ApprovalState, Decision, Event, EventKind, Finish, Rule, Status, ago, pick_key,
+    Account, Action, Agent, AgentId, ApprovalState, Decision, Event, EventKind, Finish, Rule, Status, Upload,
+    UploadKind, ago, pick_key,
 };
 
 use crate::forms::FolderFor;
@@ -85,6 +87,7 @@ pub fn line_of(agent: &Agent, event: &Event) -> Line {
         EventKind::Changed { files, .. } => line("file", p.muted, &[(&changed_files(files.len()), true)]),
         EventKind::Playtest { players, result } => {
             let players = match players {
+                0 => "Server-only playtest, ".to_string(),
                 1 => "Playtest with 1 player, ".to_string(),
                 n => format!("Playtest with {n} players, "),
             };
@@ -124,7 +127,11 @@ pub fn line_of(agent: &Agent, event: &Event) -> Line {
                         ApprovalState::AllowedForSession => ("Allowed for this session: ", p.green),
                         _ => ("Denied ", p.red),
                     };
-                    let by = if matches!(state, ApprovalState::ByRule(_)) { " by the game's rule" } else { "" };
+                    let by = match (state, approval.action) {
+                        (ApprovalState::ByRule(_), Action::Places) => " (Approve place changes is off)",
+                        (ApprovalState::ByRule(_), _) => " by the game's rule",
+                        _ => "",
+                    };
                     line(
                         "shield",
                         color,
@@ -188,12 +195,21 @@ pub fn line_of(agent: &Agent, event: &Event) -> Line {
                 ),
             }
         }
-        EventKind::Lane { place, lane, open } => {
+        EventKind::Lane { place, lane, open, saved } => {
             let lane = format!("{place}, lane {lane}");
-            line("cube", p.muted, &[(if *open { "Opened " } else { "Closed " }, false), (&lane, true)])
+            let verb = if *open { "Opened " } else { "Closed " };
+            match saved {
+                None => line("cube", p.muted, &[(verb, false), (&lane, true)]),
+                Some(saved) => line("cube", p.muted, &[(verb, false), (&lane, true), (". ", false), (saved, false)]),
+            }
         }
         EventKind::Ended => {
-            line("stop", p.muted, &[("You ended the session. Its tools are revoked and its Studio closed", false)])
+            // Lane 0 is the user's own Studio, which stays open.
+            let text = match agent.lane {
+                0 => "You ended the session. Its tools are revoked",
+                _ => "You ended the session. Its tools are revoked and its lane's Studio closed",
+            };
+            line("stop", p.muted, &[(text, false)])
         }
         EventKind::Finished { finish, summary } => {
             let summary = summary.as_deref().map(|s| format!(": {s}")).unwrap_or_default();
@@ -384,6 +400,7 @@ pub fn approval_card(
 ) -> Div {
     let workspace = &view.account.workspaces[w];
     let agent = &workspace.agents[agent_index];
+    let agent_id = agent.id;
     let Event { at, kind: EventKind::Approval(approval) } = &agent.events[event] else { return div() };
     let (at, id, shown) = (*at, agent.id, view.details.contains(&(agent.id, event)));
     let key = (w * 1000 + agent_index) * 1000 + event;
@@ -409,43 +426,66 @@ pub fn approval_card(
             .child(mono(detail.replace('\t', "    ")))
             .into_any_element()
     });
-    let rule = format!("{} on {env} is set to Ask", approval.action.label());
+    // A file changed since the agent asked shows so; with Refuse changed uploads on, it can only be
+    // denied (`Hangar::decide_in`).
+    let changed = view.disk.changed_uploads.contains(&(agent_id, event));
+    let blocked = changed && view.settings.refuse_changed_uploads;
+    let preview = approval.upload.as_ref().map(|upload| upload_row(upload, key, changed, blocked));
+    let allow = |id, label, tone| match blocked {
+        true => button(id, label, Tone::Off, None),
+        false => button(id, label, tone, None),
+    };
+    // A place change asks by the user's setting, not a rule, and needs no key.
+    let places = approval.action == Action::Places;
+    let rule = match places {
+        true => "Approve place changes is on".to_string(),
+        false => format!("{} on {env} is set to Ask", approval.action.label()),
+    };
     card(
         [card_row()
             .text_color(rgb(c().muted))
             .child(icon("shield", 14., c().orange))
+            // The agent goes above what it wants, so the sentence wraps across the card's width
+            // instead of a column squeezed beside the agent's name.
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(6.))
+                    .gap(px(2.))
                     .children(context.map(|context| {
                         link(eid("approval-agent", key), context)
-                            .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(agent_index), cx)))
+                            .max_w_full()
+                            .truncate()
+                            .text_size(TEXT_SM)
+                            .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(agent_id), cx)))
                     }))
-                    .child(div().min_w_0().child(rich(&wants.parts))),
+                    .child(div().w_full().child(rich(&wants.parts))),
             )
-            .child(
+            .children((!places).then(|| {
                 div().flex().gap(px(4.)).text_size(TEXT_SM).child("with").child(
                     link(eid("approval-key", key), approval.key.clone())
+                        .max_w(px(160.))
+                        .truncate()
                         .on_click(cx.listener(|this, _, _, cx| this.go(Page::Keys, cx))),
-                ),
-            )
+                )
+            }))
             .child(time(ago(at, now)))
             .children(fold)
             .into_any_element()]
         .into_iter()
+        .chain(preview)
         .chain(detail)
         .chain([card_row()
             .gap(px(8.))
             .child(
-                hint(button(eid("allow", key), "Allow", Tone::Primary, None), "Ctrl Shift A")
-                    .on_click(decide(Decision::Allow)),
+                hint(allow(eid("allow", key), "Allow", Tone::Primary), "Ctrl Shift A")
+                    .when(!blocked, |b| b.on_click(decide(Decision::Allow))),
             )
             .child(
-                button(eid("allow-session", key), "Allow for session", Tone::Secondary, None)
-                    .on_click(decide(Decision::AllowForSession)),
+                allow(eid("allow-session", key), "Allow for session", Tone::Secondary)
+                    .when(!blocked, |b| b.on_click(decide(Decision::AllowForSession))),
             )
             .child(
                 hint(button(eid("deny", key), "Deny", Tone::Danger, None), "Ctrl Shift D")
@@ -453,16 +493,122 @@ pub fn approval_card(
             )
             .child(div().flex_1())
             .child(
-                link(eid("approval-rule", key), rule)
-                    .flex_shrink(1.)
-                    .min_w_0()
-                    .truncate()
-                    .text_size(TEXT_SM)
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Rules, cx))),
+                link(eid("approval-rule", key), rule).flex_shrink(1.).min_w_0().truncate().text_size(TEXT_SM).on_click(
+                    cx.listener(move |this, _, _, cx| match places {
+                        true => this.go(Page::Settings(Section::Agents), cx),
+                        false => this.open_in(w, Page::Rules, cx),
+                    }),
+                ),
             )
             .into_any_element()]),
     )
+    // Cards have no border of their own: a clear one keeps the ring from moving the card.
+    .border_1()
+    .border_color(transparent_black())
     .when(focused, |d| d.border_color(rgb(c().focus)))
+}
+
+/// An approval's preview of the file it uploads: an image itself, else an icon for its kind,
+/// beside its name, pixels, length, size and whose it becomes, with Open (in the user's app) or,
+/// for a model or animation, which nothing opens, Show in folder. `changed` says the file was
+/// written since the agent asked; `blocked`, that Allow is off for it.
+fn upload_row(upload: &Upload, key: usize, changed: bool, blocked: bool) -> AnyElement {
+    let path = upload.path.clone();
+    let open_path = path.clone();
+    let lead = match (upload.kind, upload.pixels) {
+        // Its shape kept, from square to twice as wide as tall.
+        (UploadKind::Image, Some((w, h))) if h > 0 => {
+            let width = (88. * w as f32 / h as f32).clamp(88., 156.);
+            div()
+                .id(eid("upload-image", key))
+                .flex_shrink_0()
+                .w(px(width))
+                .h(px(88.))
+                .rounded(px(6.))
+                .overflow_hidden()
+                .bg(rgb(c().frame))
+                .border_1()
+                .border_color(rgb(c().border))
+                .cursor_pointer()
+                .child(img(path.clone()).size_full().object_fit(ObjectFit::Contain))
+                .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+                .into_any_element()
+        }
+        (kind, _) => {
+            let name = match kind {
+                UploadKind::Audio => "music",
+                UploadKind::Video => "video",
+                UploadKind::Model => "cube",
+                UploadKind::Animation => "figure",
+                UploadKind::Image => "file",
+            };
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .size(px(40.))
+                .rounded(px(6.))
+                .bg(rgb(c().frame))
+                .border_1()
+                .border_color(rgb(c().border))
+                .child(icon(name, 18., c().muted))
+                .into_any_element()
+        }
+    };
+    let mut facts = Vec::new();
+    if let Some((w, h)) = upload.pixels {
+        facts.push(format!("{w} × {h}"));
+    }
+    if let Some(ms) = upload.length_ms {
+        let seconds = ms.div_ceil(1000);
+        facts.push(format!("{}:{:02}", seconds / 60, seconds % 60));
+    }
+    facts.push(file_size(upload.size));
+    let file = upload.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let note = changed.then(|| match blocked {
+        true => {
+            meta("Changed since the agent asked. Deny, and it can ask again with this file.").text_color(rgb(c().red))
+        }
+        false => meta("Changed since the agent asked. Allow uploads it as it is now.").text_color(rgb(c().orange)),
+    });
+    let reveal = matches!(upload.kind, UploadKind::Model | UploadKind::Animation);
+    let open = match (reveal, upload.kind) {
+        (true, _) => "Show in folder",
+        (false, UploadKind::Audio) => "Play",
+        (false, _) => "Open",
+    };
+    card_row()
+        .items_start()
+        .gap(px(14.))
+        .py(px(12.))
+        .child(lead)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.))
+                .child(mono(file).text_color(rgb(c().text)).truncate())
+                .child(meta(facts.join(" · ")))
+                .children(upload.to.as_ref().map(|to| meta(format!("Uploads to {to}")).text_color(rgb(c().faint))))
+                .children(note.map(|note| note.mt(px(4.)))),
+        )
+        .child(button_sm(eid("upload-open", key), open, Tone::Ghost).on_click(move |_, _, cx| match reveal {
+            true => cx.reveal_path(&path),
+            false => cx.open_with_system(&path),
+        }))
+        .into_any_element()
+}
+
+/// A file's size as people read it: 48 KB, 1.4 MB.
+fn file_size(bytes: u64) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} B"),
+        1_000..1_000_000 => format!("{} KB", bytes.div_ceil(1_000)),
+        _ => format!("{:.1} MB", bytes as f64 / 1_000_000.),
+    }
 }
 
 /// Muted text that brightens on hover and goes somewhere on click: an agent, a key, a rule.
@@ -534,7 +680,7 @@ fn expiring_rows(view: &Hangar, keys: &[usize], now: SystemTime, cx: &mut Contex
         let days = key.days_left(now).unwrap_or_default();
         card_row()
             .child(icon("key", 14., if days <= 3 { c().red } else { c().orange }))
-            .child(row_title(key.name.clone()))
+            .child(row_title(key.name.clone()).max_w(px(200.)).truncate())
             .child(meta(view.reach(key)).flex_1().min_w_0().truncate())
             .child(meta(expiry(key, days, now)))
             .child(
@@ -597,7 +743,7 @@ pub fn checklist(view: &Hangar, steps: [(Step, bool); 5], cx: &mut Context<Hanga
                 let button =
                     button("setup-bridge", if view.bridge.installed { "Update" } else { "Install" }, kind, None);
                 let button = if view.bridge.installing {
-                    button
+                    button.tip(tip("Installing the bridge"))
                 } else {
                     button.on_click(cx.listener(|this, _, _, cx| {
                         this.bridge.installing = true;
@@ -687,10 +833,12 @@ fn chips(steps: [(Step, bool); 5], cx: &mut Context<Hangar>) -> Div {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(c().muted))
                 .when(left, |d| {
-                    d.cursor_pointer().hover(|s| s.bg(rgb(c().input))).on_click(cx.listener(|this, _, _, cx| {
-                        let id = this.workspace_id();
-                        this.update_settings(|s| s.setup_hidden.retain(|w| *w != id), cx);
-                    }))
+                    d.cursor_pointer().hover(|s| s.bg(rgb(c().input))).tip(tip("Show the setup checklist")).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            let id = this.workspace_id();
+                            this.update_settings(|s| s.setup_hidden.retain(|w| *w != id), cx);
+                        }),
+                    )
                 })
                 .child(if done {
                     icon("check", 12., c().green).into_any_element()
@@ -703,22 +851,23 @@ fn chips(steps: [(Step, bool); 5], cx: &mut Context<Hangar>) -> Div {
     row
 }
 
-/// Agent `index` of game `w` as an Overview row: its orb and title (with its game in Workspaces
+/// Agent `index` of game `w` as an Overview row: its status icon and title (with its game in Workspaces
 /// mode), what it did last, and when.
 fn agent_row(view: &Hangar, (w, index): (usize, usize), now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
     let agent = &view.account.workspaces[w].agents[index];
     let last = agent.events.last();
     let summary = last.map(|e| plain(&line_of(agent, e).parts)).unwrap_or_default();
+    let id = agent.id;
     link_row(eid("overview-agent", w * 1000 + index))
-        .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(index), cx)))
+        .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(id), cx)))
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |this, e: &MouseDownEvent, _, cx| this.menu_in(w, MenuKind::Agent(index), e.position, cx)),
+            cx.listener(move |this, e: &MouseDownEvent, _, cx| this.menu_in(w, MenuKind::Agent(id), e.position, cx)),
         )
         .child(view.glyph_in(w, index, agent.status(), 16.))
         .child(row_title(context(view, w, agent)).max_w(px(240.)).truncate())
         .child(meta(summary).flex_1().min_w_0().truncate())
-        .child(div().w(px(72.)).flex().justify_end().children(last.map(|e| time(ago(e.at, now)))))
+        .child(div().w(px(72.)).flex_shrink_0().flex().justify_end().children(last.map(|e| time(ago(e.at, now)))))
         .into_any_element()
 }
 
@@ -796,6 +945,7 @@ fn glance(view: &Hangar, steps: Option<[(Step, bool); 5]>, now: SystemTime, cx: 
         .when(w.places.is_empty(), |d| d.child(meta("None yet").text_color(rgb(c().faint))))
         .children(places)
         .child(heading("Keys"))
+        .when(keys.is_empty(), |d| d.child(meta("None yet").text_color(rgb(c().faint))))
         .children(keys)
 }
 
@@ -886,7 +1036,7 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
             .child(main)
             .child(side.w(px(280.)).flex_shrink_0().pt(px(3.)))
     } else {
-        column().child(main).child(glance(view, (!show_list).then_some(steps), now, cx).mt(px(28.)))
+        column().child(main).child(glance(view, (!show_list).then_some(steps), now, cx).max_w(px(620.)).mt(px(28.)))
     };
     div()
         .flex()
@@ -969,7 +1119,7 @@ pub fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEle
                     cx.notify();
                 }))
                 .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint))
-                .child(div().text_size(TEXT_SM).child(format!("Recently decided ({})", decided.len()))),
+                .child(div().text_size(TEXT_SM).child(format!("Recently decided {}", decided.len()))),
         );
         if open {
             for (w, agent, event, _) in decided {
@@ -1011,10 +1161,13 @@ fn activity_row(
     cx: &mut Context<Hangar>,
 ) -> Div {
     let agent = &view.account.workspaces[w].agents[agent_index];
+    let agent_id = agent.id;
     let e = &agent.events[event];
     let key = (w * 1000 + agent_index) * 10_000 + event;
     let line = line_of(agent, e);
-    let mut text = div().flex().flex_wrap().gap_x(px(8.)).child(rich(&line.parts));
+    // A text in a flex row keeps to one line unless its box may shrink (`min_w_0`), so the sentence
+    // wraps at the row's width rather than running under the time.
+    let mut text = div().flex().flex_wrap().gap_x(px(8.)).child(div().min_w_0().child(rich(&line.parts)));
     match &e.kind {
         EventKind::Changed { files, added, removed } => {
             text = text
@@ -1045,8 +1198,8 @@ fn activity_row(
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(c().muted))
         .hover(|s| s.text_color(rgb(c().title)))
-        .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(agent_index), cx)))
-        .child(crate::orb::orb(agent.status(), 14.))
+        .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(agent_id), cx)))
+        .child(crate::status_icon::icon(agent.status(), 14.))
         .child(div().min_w_0().truncate().child(context(view, w, agent)));
     div()
         .flex()
@@ -1055,10 +1208,23 @@ fn activity_row(
         .child(event_row(line.icon, line.color, text, Some(ago(e.at, now))).flex_1().min_w_0())
 }
 
-/// What agents did in the games in scope, newest first, filtered by kind, agent and errors.
-pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+/// How many Activity events show at first, and how many more each "Show older" adds.
+pub const ACTIVITY_PAGE: usize = 200;
+
+/// Activity's filter as it applies: an agent filter whose agent left the games in view (removed,
+/// or another game picked) lapses.
+fn activity_filter(view: &Hangar) -> Filter {
     let games = &view.account.workspaces;
-    let filter = view.activity;
+    let scope = view.scope();
+    let agent = view.activity.agent.filter(|id| scope.iter().any(|&w| games[w].agents.iter().any(|a| a.id == *id)));
+    Filter { agent, ..view.activity }
+}
+
+/// The events Activity shows, as (game, agent, event), newest first, and how many match in all.
+/// Only the newest `activity_shown` are sorted: weeks of agents add up to thousands.
+fn activity_rows(view: &Hangar) -> (Vec<(usize, usize, usize)>, usize) {
+    let games = &view.account.workspaces;
+    let filter = activity_filter(view);
     let mut all: Vec<(usize, usize, usize)> = view
         .scope()
         .into_iter()
@@ -1071,7 +1237,94 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
             })
         })
         .collect();
-    all.sort_by_key(|&(w, agent, event)| std::cmp::Reverse(games[w].agents[agent].events[event].at));
+    let count = all.len();
+    let newest =
+        |&(w, agent, event): &(usize, usize, usize)| std::cmp::Reverse(games[w].agents[agent].events[event].at);
+    if view.activity_shown < count {
+        all.select_nth_unstable_by_key(view.activity_shown, newest);
+        all.truncate(view.activity_shown);
+    }
+    all.sort_by_key(newest);
+    (all, count)
+}
+
+/// Activity's rows as its list draws them: `activity_rows` once per frame, before the page draws.
+#[derive(Default)]
+pub struct ActivityRows {
+    pub rows: Vec<(usize, usize, usize)>,
+    /// The events that match, shown or not.
+    pub count: usize,
+    /// Each row's event as (agent, event), which outlast an agent's place in the list.
+    keys: Vec<(AgentId, usize)>,
+}
+
+impl Hangar {
+    /// Brings Activity's rows and its list up to date while it shows. New events come in on top:
+    /// the rows already there keep their place under the pointer, and at the top the new ones
+    /// show. Leaving the page (`forget_activity`) starts it at the top again.
+    pub fn prepare_activity(&mut self) {
+        if self.page != Page::Activity {
+            return;
+        }
+        let (rows, count) = activity_rows(self);
+        let games = &self.account.workspaces;
+        let keys: Vec<(AgentId, usize)> = rows.iter().map(|&(w, a, event)| (games[w].agents[a].id, event)).collect();
+        // The rows, then "Show older" while some are left out.
+        let items = rows.len() + usize::from(count > rows.len());
+        let list = &self.activity_list;
+        if keys != self.activity_rows.keys {
+            let top = list.logical_scroll_top() == ListOffset::default();
+            sync_list(list, 0, &self.activity_rows.keys, &keys);
+            if top {
+                list.scroll_to(ListOffset::default());
+            }
+        }
+        let had = list.item_count();
+        if had > items {
+            list.splice(items..had, 0);
+        } else if had < items {
+            list.splice(had..had, items - had);
+        }
+        self.activity_rows = ActivityRows { rows, count, keys };
+    }
+
+    /// Forgets Activity's rows, so it opens at the top next time.
+    pub fn forget_activity(&mut self) {
+        self.activity_rows = ActivityRows::default();
+        self.activity_list.reset(0);
+    }
+
+    /// Activity's row `index`, or "Show older" after the last.
+    fn activity_item(&mut self, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
+        let item = match self.activity_rows.rows.get(index) {
+            Some(&(w, agent, event)) => {
+                let id = self.account.workspaces[w].agents[agent].id;
+                let row = activity_row(self, (w, agent, event), SystemTime::now(), cx).into_any_element();
+                self.settle(id, event, row)
+            }
+            None => {
+                let older = self.activity_rows.count.saturating_sub(self.activity_rows.rows.len());
+                if older == 0 {
+                    return div().into_any_element();
+                }
+                link_row("activity-older")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.activity_shown += ACTIVITY_PAGE;
+                        cx.notify();
+                    }))
+                    .child(meta(format!("Show {} older of {older}", older.min(ACTIVITY_PAGE))))
+                    .into_any_element()
+            }
+        };
+        column().max_w(px(960.)).child(item).into_any_element()
+    }
+}
+
+/// What agents did in the games in scope, newest first, filtered by kind, agent and errors. Its
+/// list lays out only the rows in view (see `Hangar::prepare_activity`).
+pub fn activity(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
+    let games = &view.account.workspaces;
+    let filter = activity_filter(view);
 
     let on = Some(filter.kind.map_or(0, |kind| Kind::ALL.iter().position(|k| *k == kind).unwrap_or(0) + 1));
     let kinds = segmented(
@@ -1105,7 +1358,9 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
         .border_color(rgb(c().border))
         .child(kinds)
         .child(
+            // A long agent title truncates rather than widening the bar.
             menu_button(button("activity-agent", agent_name, Tone::Secondary, Some("bot")), "activity-agent")
+                .max_w(px(240.))
                 .pr(px(8.))
                 .child(icon("chevron-down", 14., c().muted))
                 .when(filter.agent.is_some(), |d| d.border_color(rgb(c().edge)))
@@ -1135,22 +1390,37 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
                 .child("Errors only"),
         );
 
-    let mut list = column().max_w(px(960.));
-    if all.is_empty() {
-        list = list.child(empty(
-            if filter == Filter::default() {
-                "Nothing yet. What agents do here shows up as they work."
-            } else {
-                "Nothing matches these filters."
-            },
-            None,
-        ));
-    }
-    let count = all.len();
-    for (w, agent, event) in all {
-        let id = games[w].agents[agent].id;
-        list = list.child(view.settle(id, event, activity_row(view, (w, agent, event), now, cx).into_any_element()));
-    }
+    let count = view.activity_rows.count;
+    let rows = if count == 0 {
+        let filtered = filter != Filter::default();
+        let none = match filtered {
+            false => "Nothing yet. What agents do here shows up as they work.",
+            true => "Nothing matches these filters.",
+        };
+        let clear = filtered.then(|| {
+            button("activity-clear", "Clear filters", Tone::Secondary, None).on_click(cx.listener(|this, _, _, cx| {
+                this.activity = Filter::default();
+                cx.notify();
+            }))
+        });
+        body("activity").child(column().max_w(px(960.)).child(empty(none, clear))).into_any_element()
+    } else {
+        // As `body`, whose padding it keeps, but only the rows in view are laid out. A list ignores
+        // its side padding, so the box around it holds that.
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .px(px(72.))
+            .child(
+                list(view.activity_list.clone(), cx.processor(|this, index, _, cx| this.activity_item(index, cx)))
+                    .size_full()
+                    .pt(px(32.))
+                    .pb(px(64.)),
+            )
+            .vertical_scrollbar(&view.activity_list)
+            .into_any_element()
+    };
     div()
         .flex()
         .flex_col()
@@ -1161,7 +1431,7 @@ pub fn activity(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
             Some(if count == 1 { "1 event".into() } else { format!("{count} events") }),
         ))
         .child(filters)
-        .child(body("activity").child(list))
+        .child(rows)
         .into_any_element()
 }
 

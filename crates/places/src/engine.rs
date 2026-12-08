@@ -9,30 +9,32 @@
 //! Hangar's bridge still runs Luau and playtests.
 //! None syncs nothing.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use hangar_control::{Render, Rendered, RunLuau};
+use hangar_control::{FilesSynced, LuauContext, ReadOutput, Render, Rendered, RunLuau};
 use hangar_core::{
     KeepCursor, OpenStudio, Pulled, RojoAction, RojoBackup, RojoDone, RojoSync, ScriptRef, StudioWrite, SyncMode,
     SyncState, SyncStatus,
 };
-use hangar_server::rojo::ROJO_PLUGIN;
 use hangar_server::{
-    BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Event, Host, Keep, LogLine, MAX_PLACE_NAME, OutputBatch, OutputPage,
-    Playtest, Poll, Removed, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server, Sourcemap, SyncTool,
-    TargetId, file_stem, project_file, short_hash,
+    BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Edited, Event, Exit, Host, Keep, LogLine, MAX_PLACE_NAME,
+    OutputBatch, OutputPage, Playtest, Poll, Removed, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server,
+    Sourcemap, StudioOnly, SyncTool, TargetId, Unchecked, dialect, file_stem, project_file, short_hash,
 };
+use hangar_sync::Dialect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::procs::{self, Job};
-use crate::{backups, pull, studio_process};
+use crate::{backups, install, pull, studio_mcp, studio_process, unsaved};
 
 /// Tool servers take the first free port from here. Rojo Manager numbers its projects up from 34872.
 pub const FIRST_PORT: u16 = 34900;
@@ -42,13 +44,16 @@ pub const MAX_IDLE_CLOSE: u32 = 7 * 24 * 60;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a new Studio has to load and its bridge to report.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(180);
-/// How long open_studio then waits for a Hangar-synced Studio to catch up.
+/// How often, and how long into that wait, its log is read for Studio refusing to open it (see
+/// `studio_process::refused`), which it does within seconds.
+const REFUSAL_CHECK: Duration = Duration::from_secs(2);
+const REFUSAL_WINDOW: Duration = Duration::from_secs(30);
+/// How long a pull waits for Rojo to connect again once its server is back.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
-// Opening a Studio (starting its tool server, the bridge reporting, catching up) ends before the
-// agent's call gives up, so a bridge that never reports reaches the agent as open_studio's error.
+// Opening a Studio (starting its tool server, the bridge reporting) ends before the agent's call
+// gives up, so a bridge that never reports reaches the agent as open_studio's error.
 const _: () = assert!(
-    START_TIMEOUT.as_secs() + REPORT_TIMEOUT.as_secs() + BRIDGE_TTL.as_secs() + CONNECT_TIMEOUT.as_secs()
-        < hangar_control::STUDIO_OPEN_SECS
+    START_TIMEOUT.as_secs() + REPORT_TIMEOUT.as_secs() + BRIDGE_TTL.as_secs() < hangar_control::STUDIO_OPEN_SECS
 );
 /// A Rojo or Argon server that stops by itself is started again, at most this often in the window.
 const CRASH_RESTARTS: usize = 3;
@@ -79,6 +84,15 @@ impl StudioPlace {
             StudioPlace::Local { file } => place_id == 0 && place_name == Some(file.as_str()),
         }
     }
+}
+
+/// What the sync barrier found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Barrier {
+    /// Every Studio of the target applied this revision, or nothing is sent to them.
+    Synced(u64),
+    /// A tool Hangar hears nothing from syncs the target, so this says the result is unverified.
+    Unverified(String),
 }
 
 /// A running tool server's progress.
@@ -124,10 +138,13 @@ pub struct Status {
 }
 
 /// A Studio Hangar opened for a target; `pid` is None when the system did not name its process.
+/// `restored`: it was open before Hangar restarted, so what was done there then is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Opened {
     pid: Option<u32>,
     hidden: bool,
+    #[serde(default)]
+    restored: bool,
 }
 
 /// A tool's server process.
@@ -156,12 +173,17 @@ struct Target {
     folder: PathBuf,
     project_file: String,
     place: StudioPlace,
+    /// Another published place ID whose Studios this target serves too: a place's test place, while
+    /// its own Studio opens the live one (see `set_also`).
+    also: Option<u64>,
     mode: SyncMode,
-    /// The tool server's port, kept once picked.
+    /// The tool server's port, kept once picked; a place's is kept in ports.json too.
     port: Option<u16>,
     server: Option<ToolServer>,
-    /// Rojo mode: keeps sourcemap.json current while the server runs.
+    /// Rojo and Argon: the project's tree while the server runs (see `keep_sourcemap`).
     sourcemap: Option<Sourcemap>,
+    /// Rojo and Argon: why Hangar could not read that tree, while the server runs; its status warns.
+    unmapped: Option<String>,
     /// When its server lately stopped by itself.
     crashes: Vec<Instant>,
     /// Rojo mode: copies of what Rojo removed, newest first (see `backups`).
@@ -173,6 +195,12 @@ struct Target {
     /// did not say (see `KeepCursor`).
     keep_cursor: Option<bool>,
     opened: Option<Opened>,
+    /// The Studio process whose Edit-mode bridge last reported for it, until that process exits
+    /// (see `stalled`).
+    reported: Option<u32>,
+    /// Held while its Studio is opened, so a second open waits for the first instead of building
+    /// its place file again or launching a second Studio.
+    opening: Arc<Mutex<()>>,
 }
 
 /// What the app found of a bridge: its Studio process and window, and when it was last used.
@@ -184,8 +212,35 @@ struct Bridge {
     /// When something last happened in its Studio.
     active: Instant,
     hidden: bool,
+    /// The last revision it said it applied (see `Poll::synced`).
+    synced: Option<u64>,
+    closing: IdleClose,
+}
+
+/// Where idle close stands for a bridge's Studio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleClose {
+    Waiting,
     /// Being closed for being idle.
-    closing: bool,
+    Closing,
+    /// Closing failed when it had applied revision `synced` and was last `active`. It tries again
+    /// once either moves (an edit written either way, a reconnect, someone using it), not each idle
+    /// period.
+    Kept {
+        synced: Option<u64>,
+        active: Instant,
+    },
+}
+
+impl IdleClose {
+    /// This state as a poll finds it, from a bridge that applied revision `synced`, its Studio last
+    /// `active`.
+    fn polled(self, synced: Option<u64>, active: Instant) -> IdleClose {
+        match self {
+            IdleClose::Kept { synced: was, active: at } if was != synced || active > at => IdleClose::Waiting,
+            state => state,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -194,14 +249,26 @@ struct State {
     bridges: HashMap<u64, Bridge>,
     /// Studio processes a thread waits on to exit.
     watched: HashSet<u32>,
-    /// Studios opened before Hangar last restarted, until their target is added again.
-    restored: HashMap<TargetId, Opened>,
+    /// The parent process of each watched one, read once (see `Engine::owners`): reading it walks
+    /// every process, and a bridge or its Output asks on every poll and batch.
+    parents: HashMap<u32, Option<u32>>,
+    /// Studios opened before Hangar last restarted, until their target is added again, and lane
+    /// Studios Hangar could not close as what lives only there could not be saved.
+    restored: HashMap<TargetId, Restored>,
+    /// Places whose sync runs, kept in syncing.json: Hangar quitting leaves it as it was, so the
+    /// next start can sync them again (see `syncing`).
+    syncing: BTreeSet<TargetId>,
+    /// The tool server port each place last used, kept in ports.json, so a Studio plugin set to a
+    /// place's port (Argon's, a custom command's) reaches the same place after a restart.
+    ports: BTreeMap<TargetId, u16>,
     /// One-time tokens in the place files of Studios Hangar opens, by when they were issued.
     tokens: HashMap<String, Instant>,
     server_seq: u64,
     closing: bool,
     /// The user's keep cursor setting.
     keep_cursor: KeepCursor,
+    /// The user's setting to open synced scripts Studio opens in their editor (see `Host::open_script`).
+    open_scripts: bool,
 }
 
 impl State {
@@ -213,7 +280,8 @@ impl State {
 
     /// The target whose place a bridge reports; the one Hangar opened in that process first.
     fn resolve(&self, place_id: u64, place_name: Option<&str>, pid: Option<u32>) -> Option<TargetId> {
-        let mut matching = self.targets.iter().filter(|(_, t)| t.place.matches(place_id, place_name));
+        let serves = |t: &Target| t.place.matches(place_id, place_name) || (place_id > 0 && t.also == Some(place_id));
+        let mut matching = self.targets.iter().filter(|(_, t)| serves(t));
         let first = matching.clone().next().map(|(id, _)| id.clone());
         let opened = matching.find(|(_, t)| pid.is_some() && t.opened.is_some_and(|o| o.pid == pid));
         opened.map(|(id, _)| id.clone()).or(first)
@@ -246,14 +314,13 @@ impl State {
     }
 }
 
-/// The Studio processes whose Edit-mode bridge a DataModel in `pid` belongs to: its own (a solo
-/// playtest runs in its Studio's process), and for a multiplayer playtest's server or client, the
-/// Studio that started it. Looked up outside the engine's lock.
-fn owners(pid: Option<u32>) -> Vec<u32> {
-    let Some(pid) = pid else { return Vec::new() };
-    let mut owners = vec![pid, studio_process::root(pid)];
-    owners.extend(procs::parent_process(pid));
-    owners
+/// How a Studio process ended, by its exit code: one with an error code (an NTSTATUS error, such as
+/// an access violation) crashed.
+fn exit_of(code: Option<u32>) -> Exit {
+    match code {
+        Some(code) if code >= 0xC000_0000 => Exit::Crashed,
+        _ => Exit::Closed,
+    }
 }
 
 /// The Studio process at the other end of a bridge port connection.
@@ -276,6 +343,15 @@ pub(crate) fn pick_port(first: u16, taken: impl Fn(u16) -> bool) -> Option<u16> 
 fn local_file(name: &str, folder: &Path) -> String {
     let key = folder.to_string_lossy().to_lowercase().replace('/', "\\");
     format!("{}-{}.rbxl", file_stem(name), short_hash(key.trim_end_matches('\\')))
+}
+
+/// The project file a target syncs from: `saved` (a place's chosen one) when `folder` has it, else
+/// the one discovery finds.
+fn chosen_project(folder: &Path, saved: Option<&str>) -> Result<String, String> {
+    match saved.filter(|file| folder.join(file).is_file()) {
+        Some(file) => Ok(file.to_string()),
+        None => project_file(folder),
+    }
 }
 
 /// 128 random bits as hex, from the OS-seeded keys std's hash maps use.
@@ -376,21 +452,240 @@ fn backups_folder(data_dir: &Path, id: &TargetId) -> PathBuf {
     data_dir.join("backups").join(format!("{}-{}", file_stem(&id), short_hash(&id)))
 }
 
+/// Where the server journals a target's writeback (`Server::journal`): "journal/1_Lobby-1a2b3c4d",
+/// one per target folder.
+fn journal_folder(data_dir: &Path, id: &TargetId, folder: &Path) -> PathBuf {
+    let key = folder.to_string_lossy().to_lowercase().replace('/', "\\");
+    let name = format!("{}-{}", file_stem(&id.to_string()), short_hash(key.trim_end_matches('\\')));
+    data_dir.join("journal").join(name)
+}
+
+/// Where the lane journal at `journal` keeps files two-way sync deleted, in a sentence for when the
+/// lane closes; None when it keeps none. It outlives the lane (see `Engine::forget`) by KEPT_DAYS.
+fn journal_kept(journal: &Path) -> Option<String> {
+    if !hangar_sync::journal_holds_deletion(journal) {
+        return None;
+    }
+    Some(format!(
+        "Copies of the files two-way sync deleted or overwrote stay in its journal for {KEPT_DAYS} days: {}.",
+        journal.display()
+    ))
+}
+
+/// How many days the journal and Rojo backups of a place or lane Hangar no longer has stay after
+/// their last change (see `sweep`).
+const KEPT_DAYS: u64 = 30;
+
+/// The journal and backups folders the places and lanes in `state` use, which `sweep` never touches.
+fn held_folders(state: &State, data_dir: &Path) -> HashSet<PathBuf> {
+    let targets = state.targets.iter().map(|(id, t)| (id, Some(&t.folder)));
+    let restored = state.restored.iter().map(|(id, r)| (id, r.folder.as_ref()));
+    let folders = targets.chain(restored).flat_map(|(id, folder)| {
+        let journal = folder.map(|folder| journal_folder(data_dir, id, folder));
+        journal.into_iter().chain([backups_folder(data_dir, id)])
+    });
+    folders.collect()
+}
+
+/// Delete `path`, a folder no place or lane used when `sweep` looked, unless one took it up since:
+/// checked under the lock that adds targets, where the folder is also moved aside, so a lane added
+/// the moment after starts a journal of its own instead of losing this one half deleted. True when
+/// it is gone.
+fn release(state: &Mutex<State>, data_dir: &Path, path: &Path) -> bool {
+    let mut aside = path.as_os_str().to_owned();
+    aside.push("~");
+    {
+        let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if held_folders(&state, data_dir).contains(path) || std::fs::rename(path, &aside).is_err() {
+            return false;
+        }
+    }
+    std::fs::remove_dir_all(aside).is_ok()
+}
+
+/// Delete the folders in `parents` (the data folder's `journal` and `backups`) that `held` lacks,
+/// as no place or lane Hangar has uses them: each untouched for KEPT_DAYS before `now`, then the
+/// oldest while together they pass `budget` bytes. A folder `held` names is never touched, and
+/// `remove` (see `release`) deletes one only if it is still unused then, answering whether it did.
+fn sweep(parents: &[PathBuf], held: &HashSet<PathBuf>, now: SystemTime, budget: u64, remove: &dyn Fn(&Path) -> bool) {
+    let folders = parents.iter().flat_map(|parent| std::fs::read_dir(parent).into_iter().flatten().flatten());
+    let mut gone: Vec<(SystemTime, PathBuf)> = folders
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|entry| entry.path())
+        .filter(|path| !held.contains(path))
+        .map(|path| (touched(&path), path))
+        .collect();
+    gone.sort();
+    let cutoff = now.checked_sub(Duration::from_secs(KEPT_DAYS * 24 * 60 * 60)).unwrap_or(SystemTime::UNIX_EPOCH);
+    let (old, kept): (Vec<_>, Vec<_>) = gone.into_iter().partition(|(at, _)| *at < cutoff);
+    for (_, path) in old {
+        remove(&path);
+    }
+    let sized: Vec<(u64, PathBuf)> = kept.into_iter().map(|(_, path)| (folder_size(&path), path)).collect();
+    let mut total: u64 = sized.iter().map(|(size, _)| size).sum();
+    for (size, path) in sized {
+        if total <= budget {
+            break;
+        }
+        if remove(&path) {
+            total -= size;
+        }
+    }
+}
+
+/// When a folder or anything directly in it last changed: a journal adds an entry folder per batch,
+/// a backups folder a file per backup.
+fn touched(folder: &Path) -> SystemTime {
+    let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let inside = std::fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|entry| modified(&entry.path()));
+    inside.chain(modified(folder)).max().unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// The bytes of the files in a folder and everything in it.
+fn folder_size(path: &Path) -> u64 {
+    match std::fs::read_dir(path) {
+        Ok(entries) => entries.flatten().map(|entry| folder_size(&entry.path())).sum(),
+        Err(_) => std::fs::metadata(path).map_or(0, |m| m.len()),
+    }
+}
+
+/// How long after Hangar starts the lane Studios it opened before restarting wait for their sessions
+/// to come back (see `Engine::close_unclaimed_lanes`).
+pub const LANE_GRACE: Duration = Duration::from_secs(120);
+
 /// A Studio Hangar opened, kept in studios.json so a restart of Hangar can still close it.
 #[derive(Serialize, Deserialize)]
 struct SavedStudio {
     target: TargetId,
     pid: u32,
     hidden: bool,
+    /// A lane's folder, where what lives only in its Studio is saved before it closes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<PathBuf>,
+    /// Its target's sync mode, which decides whether its bridge can say what lives only there.
+    /// Absent from an older file: Hangar, so a Studio that cannot answer stays open.
+    #[serde(default)]
+    mode: SyncMode,
+}
+
+/// A Studio Hangar opened before it restarted, or one it could not close, until its target is added
+/// again (see `State::restored`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Restored {
+    opened: Opened,
+    /// A lane's folder (see `SavedStudio`).
+    folder: Option<PathBuf>,
+    mode: SyncMode,
+}
+
+/// Why no bridge answers for a lane Studio Hangar is closing (see `Engine::save_studio_only`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Silent {
+    /// A bridge reported from it, then stopped answering.
+    Stopped,
+    /// None has reported since Hangar opened it hidden, so nothing was done there.
+    Unused,
+    /// None has reported here: a shown Studio still loading, or one open before Hangar restarted,
+    /// where work may have been done.
+    Unheard,
+}
+
+/// How Hangar closes a Studio it opened (see `Engine::close`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// Save what lives only there, which no file holds (see `Engine::save_studio_only`), then end it
+    /// by force, or keep it open saying why: a lane's Studio, and a place's own on a place file
+    /// Hangar built, whatever syncs it (Hangar reads Rojo's and Argon's files as they do). A lane a
+    /// custom sync command syncs, whose files Hangar cannot read, ends saying nothing was saved.
+    Saved,
+    /// Ask Studio to close as its own close button does, so it asks to save what is unsaved: a
+    /// place's own Studio on its published place, whose edits only Studio saves, or on a place file
+    /// a custom sync command syncs.
+    Asked,
+}
+
+impl Ending {
+    fn of(id: &TargetId, place: &StudioPlace, mode: &SyncMode) -> Ending {
+        match (&id.lane, place, mode) {
+            (None, StudioPlace::Published { .. }, _) | (None, _, SyncMode::Custom { .. }) => Ending::Asked,
+            _ => Ending::Saved,
+        }
+    }
+}
+
+/// Why Hangar left a Studio open (see `Engine::close`), and until when.
+#[derive(Debug, PartialEq, Eq)]
+struct NotClosed {
+    error: String,
+    until: Until,
+}
+
+/// What a Studio Hangar left open waits on (see `NotClosed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Until {
+    /// Someone acting on what keeps it open: idle close shows a hidden one, and tries again once
+    /// something changes (see `IdleClose::Kept`).
+    Acted,
+    /// The bridge update, which waits for every Studio to close: an older build that cannot tell
+    /// (`Edited::Older`). Idle close leaves it hidden and does not try again.
+    Updated,
+    /// Closing it in Studio: Hangar did not open it. Idle close does not try again.
+    ClosedInStudio,
+}
+
+impl From<String> for NotClosed {
+    fn from(error: String) -> Self {
+        NotClosed { error, until: Until::Acted }
+    }
+}
+
+impl From<&str> for NotClosed {
+    fn from(error: &str) -> Self {
+        error.to_string().into()
+    }
 }
 
 pub struct Engine {
     data_dir: PathBuf,
+    /// Gives a lane the place file it builds on (see `on_lane_base`).
+    lane_base: OnceLock<BaseHook>,
     /// Hangar Sync, the bridge port and the Studio tools.
     server: Arc<Server>,
-    state: Mutex<State>,
+    /// Shared with the sweep of unused journals (see `release`).
+    state: Arc<Mutex<State>>,
+    /// Held while studios.json or syncing.json is written, so an older snapshot never lands last.
+    saving: Mutex<()>,
     emit: Box<dyn Fn(Event) + Send + Sync>,
+    /// Runs once Hangar closed a lane's Studio by itself (see `on_saved`).
+    saved: OnceLock<SavedHook>,
+    /// A bridge update waits until no Studio holds work its files do not (see `update_bridge`).
+    bridge_due: AtomicBool,
+    /// Set while a thread tries a waiting bridge update, and `bridge_again` when bridges came or went
+    /// since it began (see `try_bridge_update`).
+    bridge_trying: AtomicBool,
+    bridge_again: AtomicBool,
+    /// When the bridge port began serving (see `studios_at_rest`).
+    listening: OnceLock<Instant>,
 }
+
+/// What `Engine::update_bridge` did with an older bridge Hangar installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeUpdate {
+    /// Installed this build; the message says so.
+    Updated(String),
+    /// A Studio runs that is not at rest or holds work its files do not, so it waits (see
+    /// `Engine::update_bridge`).
+    Waits,
+    Failed(String),
+}
+
+/// What runs once Hangar closed a lane's Studio by itself, with its target and what closing it did
+/// with what lived only there.
+type SavedHook = Box<dyn Fn(&TargetId, &str) + Send + Sync>;
+
+/// What gives a lane, by its target, the place file its Studio's file is built on: None builds
+/// from its files alone, and an error keeps its Studio from opening.
+type BaseHook = Box<dyn Fn(&TargetId) -> Result<Option<Vec<u8>>, String> + Send + Sync>;
 
 /// The server's host: the app's engine, which it must not keep alive.
 struct AppHost(Weak<Engine>);
@@ -424,19 +719,24 @@ impl Host for AppHost {
         }
     }
 
-    fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Option<TargetId> {
-        self.0.upgrade()?.route_output(batch, connection)
+    fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Route {
+        self.0.upgrade().map(|engine| engine.route_output(batch, connection)).unwrap_or_default()
     }
 
     fn activate(&self, token: &str) -> bool {
         self.0.upgrade().is_some_and(|engine| engine.activate(token))
     }
 
+    /// Every Studio connects, so agents reach the user's Studio whether or not its place syncs.
+    fn connects_studios(&self) -> bool {
+        self.0.upgrade().is_some()
+    }
+
     fn keep_cursor(&self, connection: Option<Connection>) -> bool {
         let Some(engine) = self.0.upgrade() else { return false };
         let Some(pid) = connection_studio(connection) else { return false };
         // A multiplayer playtest's server is its own process; the Studio that started it decides.
-        let owners = owners(Some(pid));
+        let owners = engine.owners(Some(pid));
         let edit = engine.lock().edit_bridge_of(&owners).and_then(|b| Some((b.pid?, b.target.clone())));
         let (studio, target) = edit.unwrap_or_else(|| (studio_process::root(pid), None));
         let hidden = studio_process::hidden(studio) == Some(true);
@@ -448,6 +748,22 @@ impl Host for AppHost {
         let state = engine.lock();
         let Some(b) = state.bridges.get(&bridge) else { return false };
         state.keeps_cursor(b.target.as_ref(), b.hidden)
+    }
+
+    fn open_script(&self, file: &Path) -> bool {
+        let Some(engine) = self.0.upgrade() else { return false };
+        if !engine.lock().open_scripts {
+            return false;
+        }
+        (engine.emit)(Event::OpenScript(file.to_path_buf()));
+        true
+    }
+
+    /// A bridge update that waits is tried again as bridges come and go (see `update_bridge`).
+    fn bridges_changed(&self) {
+        if let Some(engine) = self.0.upgrade() {
+            engine.try_bridge_update();
+        }
     }
 }
 
@@ -464,27 +780,189 @@ impl Engine {
         let restored = saved
             .into_iter()
             .filter(|studio| procs::is_studio(studio.pid))
-            .map(|studio| (studio.target, Opened { pid: Some(studio.pid), hidden: studio.hidden }))
+            .map(|studio| {
+                let opened = Opened { pid: Some(studio.pid), hidden: studio.hidden, restored: true };
+                (studio.target, Restored { opened, folder: studio.folder, mode: studio.mode })
+            })
             .collect();
+        let syncing = std::fs::read(data_dir.join("syncing.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        let ports: Vec<(TargetId, u16)> = std::fs::read(data_dir.join("ports.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        let ports = ports.into_iter().collect();
         Arc::new_cyclic(|engine| Engine {
             server: Server::new(data_dir.clone(), AppHost(engine.clone())),
             data_dir,
-            state: Mutex::new(State { restored, ..State::default() }),
+            state: Arc::new(Mutex::new(State { restored, syncing, ports, ..State::default() })),
+            lane_base: OnceLock::new(),
+            saving: Mutex::new(()),
             emit: Box::new(emit),
+            saved: OnceLock::new(),
+            bridge_due: AtomicBool::new(false),
+            bridge_trying: AtomicBool::new(false),
+            bridge_again: AtomicBool::new(false),
+            listening: OnceLock::new(),
         })
     }
 
+    /// Install this build of the bridge over an older one Hangar installed (see `bridge_outdated`).
+    /// Studio reloads a plugin whose file changes, swapping the bridge under every open Studio, so
+    /// while Studios run it goes in only once each is at rest and holds nothing its files do not (see
+    /// `studios_at_rest`): the reloaded bridge then starts afresh with nothing lost. Until then it
+    /// waits, and is tried again as bridges come and go (`Host::bridges_changed`) or at the next
+    /// start. Hosts call it as they start, before opening any Studio. None when there is nothing to
+    /// update.
+    pub fn update_bridge(&self) -> Option<BridgeUpdate> {
+        let plugins = install::plugins_dir().filter(|plugins| install::bridge_outdated(plugins, &self.data_dir));
+        let Some(plugins) = plugins else {
+            self.bridge_due.store(false, Ordering::SeqCst);
+            return None;
+        };
+        let studios = procs::studio_pids();
+        if !studios.is_empty() && !self.studios_at_rest(&studios) {
+            self.bridge_due.store(true, Ordering::SeqCst);
+            return Some(BridgeUpdate::Waits);
+        }
+        self.bridge_due.store(false, Ordering::SeqCst);
+        Some(match install::install_bridge(&plugins, &self.data_dir) {
+            Ok(said) => BridgeUpdate::Updated(said),
+            Err(error) => BridgeUpdate::Failed(error),
+        })
+    }
+
+    /// Whether an update of the bridge waits (see `update_bridge`).
+    pub fn bridge_update_waits(&self) -> bool {
+        self.bridge_due.load(Ordering::SeqCst)
+    }
+
+    /// Whether each Studio process in `studios` runs a bridge at rest, a live Edit-mode one with no
+    /// playtest and no command running (see `Server::bridges_at_rest`), whose Studio holds nothing
+    /// its files do not (see `Server::holds_studio_only`). A Studio that cannot tell keeps a bridge
+    /// update waiting until it closes: one the user opened on a place no file holds, or one whose
+    /// bridge predates bridge 21 or is an older build of it. So does a Studio with no bridge, until
+    /// every bridge had BRIDGE_TTL to connect since the port began serving; after that only one
+    /// Hangar opened does, since another holds nothing of Hangar's (Studio's start page, its plugin
+    /// off, a place still loading, which loads the new bridge).
+    fn studios_at_rest(&self, studios: &[u32]) -> bool {
+        let Some(bridges) = self.server.bridges_at_rest() else { return false };
+        let settled = self.listening.get().is_some_and(|since| since.elapsed() >= BRIDGE_TTL);
+        let opened: HashSet<u32> = {
+            let state = self.lock();
+            let lanes = state.targets.values().filter_map(|t| t.opened?.pid);
+            lanes.chain(state.restored.values().filter_map(|r| r.opened.pid)).collect()
+        };
+        let reached = |pid: &u32| bridges.iter().any(|(_, studio)| studio == pid);
+        if !studios.iter().all(|pid| reached(pid) || (settled && !opened.contains(pid))) {
+            return false;
+        }
+        let rules = |bridge: u64| {
+            let state = self.lock();
+            let target = state.bridges.get(&bridge).and_then(|b| state.targets.get(b.target.as_ref()?));
+            target.map_or(Dialect::Rojo, |t| dialect(&t.mode))
+        };
+        let quiet = bridges.iter().all(|(id, _)| self.server.holds_studio_only(*id, rules(*id)) == Ok(false));
+        // A playtest or a command that began while they were asked keeps it waiting too.
+        quiet && self.server.bridges_at_rest().as_ref() == Some(&bridges)
+    }
+
+    /// Try a waiting bridge update (see `update_bridge`) on a thread of its own, since it asks each
+    /// Studio, telling the host once it went in or failed. One try runs at a time, and bridges that
+    /// come or go during it bring one more.
+    fn try_bridge_update(self: &Arc<Self>) {
+        if !self.bridge_due.load(Ordering::SeqCst) {
+            return;
+        }
+        self.bridge_again.store(true, Ordering::SeqCst);
+        if self.bridge_trying.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let engine = Arc::clone(self);
+        std::thread::spawn(move || {
+            while engine.bridge_again.swap(false, Ordering::SeqCst) {
+                match engine.update_bridge() {
+                    Some(BridgeUpdate::Updated(said)) => (engine.emit)(Event::BridgeUpdated(Ok(said))),
+                    Some(BridgeUpdate::Failed(error)) => (engine.emit)(Event::BridgeUpdated(Err(error))),
+                    Some(BridgeUpdate::Waits) | None => {}
+                }
+            }
+            engine.bridge_trying.store(false, Ordering::SeqCst);
+            // Bridges that changed between the last try and the line above.
+            if engine.bridge_again.load(Ordering::SeqCst) {
+                engine.try_bridge_update();
+            }
+        });
+    }
+
+    /// Sets what runs once Hangar closed a lane's Studio by itself (idle, unclaimed after a restart,
+    /// on quit) and said what that did with what lived only there (see `close_studio`), such as
+    /// noting it in the lane's activity. Set once; later calls are ignored.
+    pub fn on_saved(&self, hook: impl Fn(&TargetId, &str) + Send + Sync + 'static) {
+        let _ = self.saved.set(Box::new(hook));
+    }
+
+    /// The lane Studios Hangar opened before it restarted that no session has claimed yet (see
+    /// `add_lane`), by target.
+    pub fn restored_lanes(&self) -> Vec<TargetId> {
+        self.lock().restored.keys().filter(|id| id.lane.is_some()).cloned().collect()
+    }
+
     /// Serve the bridges on BRIDGE_PORT, or HANGAR_BRIDGE_PORT. Answers the port; fails when another
-    /// program holds it.
+    /// program holds it, naming that program. May be called again after a failure.
     pub fn listen(self: &Arc<Self>) -> std::io::Result<u16> {
         let port = bridge_port();
-        self.server.listen(port)?;
+        self.server.listen(port).map_err(|error| {
+            let holder = procs::listeners().ok().and_then(|listening| listening.get(&port).copied());
+            match holder.and_then(|pid| procs::process_name(pid).map(|name| (pid, name))) {
+                Some((pid, name)) => {
+                    std::io::Error::new(error.kind(), format!("port {port} is held by {name} (process {pid})"))
+                }
+                None => error,
+            }
+        })?;
+        // A bridge that stops reporting without its Studio closing (a closed place tab, a reloaded
+        // plugin) leaves once it times out, which shows in the window and fails what it was asked.
+        self.server.keep_pruning();
+        // Once every running Studio's bridge had time to connect, a waiting bridge update is tried
+        // again, once (see `studios_at_rest`).
+        if self.listening.set(Instant::now()).is_ok() {
+            let engine = Arc::downgrade(self);
+            std::thread::spawn(move || {
+                std::thread::sleep(BRIDGE_TTL);
+                if let Some(engine) = engine.upgrade() {
+                    engine.try_bridge_update();
+                }
+            });
+        }
         Ok(port)
     }
 
-    /// Stop serving the bridges and stop every sync. Studios stay open; studios.json lets the next
-    /// start close them.
-    pub fn shutdown(&self) {
+    /// Stop serving the bridges and stop every sync. For a restart (`quit` false) Studios stay as
+    /// they are, in studios.json, for their sessions to come back to (see `close_unclaimed_lanes`).
+    /// On quit none is left unseen: hidden Studios are unmuted first, so Windows does not start the
+    /// user's next Studio muted; the place Studios Hangar hid are shown; and the lane Studios it
+    /// opened close, each once what lives only there is saved (see `close_restored_lanes`).
+    pub fn shutdown(&self, quit: bool) {
+        // Before the bridges stop: saving what lives only in a lane's Studio asks its bridge.
+        let closed = match quit {
+            true => {
+                {
+                    let mut state = self.lock();
+                    let state = &mut *state;
+                    for (id, target) in state.targets.iter_mut().filter(|(id, _)| id.lane.is_some()) {
+                        if let Some(opened) = target.opened.take() {
+                            let (folder, mode) = (Some(target.folder.clone()), target.mode.clone());
+                            state.restored.insert(id.clone(), Restored { opened, folder, mode });
+                        }
+                    }
+                }
+                self.close_restored_lanes()
+            }
+            false => Vec::new(),
+        };
         let servers: Vec<ToolServer> = {
             let mut state = self.lock();
             state.closing = true;
@@ -492,6 +970,113 @@ impl Engine {
         };
         self.server.shutdown();
         servers.into_iter().for_each(ToolServer::end);
+        if !quit {
+            return;
+        }
+        #[cfg(windows)]
+        crate::studio_sound::release();
+        // A lane Studio left open, as what lives only there could not be saved, is shown too.
+        let hidden: Vec<u32> = {
+            let state = self.lock();
+            let ours = state.targets.values().filter_map(|t| t.opened);
+            let opened = ours.chain(state.restored.values().map(|r| r.opened));
+            let bridges = state.bridges.values().filter(|b| b.hidden).filter_map(|b| b.pid);
+            opened.filter(|o| o.hidden).filter_map(|o| o.pid).chain(bridges).collect()
+        };
+        for pid in hidden.into_iter().filter(|pid| !closed.contains(pid) && procs::is_studio(*pid)) {
+            studio_process::set_hidden(pid, false);
+        }
+        self.save_studios();
+    }
+
+    /// Close the lane Studios in `restored`, each once what lives only there is saved (see
+    /// `save_studio_only`), telling the user and the `on_saved` hook what that did. One whose save
+    /// failed stays open, shown (see `show_kept`), and in `restored`, so the next start or quit tries
+    /// again. Answers the Studio processes it closed.
+    fn close_restored_lanes(&self) -> Vec<u32> {
+        let lanes: Vec<(TargetId, Restored)> = {
+            let state = self.lock();
+            let lanes = state.restored.iter().filter(|(id, _)| id.lane.is_some());
+            lanes.map(|(id, restored)| (id.clone(), restored.clone())).collect()
+        };
+        let mut closed = Vec::new();
+        for (id, restored) in lanes {
+            let pid = restored.opened.pid.filter(|pid| procs::is_studio(*pid));
+            let said = match pid {
+                Some(pid) => {
+                    let (bridge, silent) = self.bridge_of(&id, pid, Some(restored.opened));
+                    let folder = restored.folder.as_deref().unwrap_or(&self.data_dir);
+                    match self.save_studio_only(&restored.mode, bridge, silent, folder, false) {
+                        Ok(said) => said,
+                        Err(kept) => {
+                            self.show_kept(&id);
+                            self.notice(kept_open(&id, &kept.error));
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
+            if let Some(pid) = pid {
+                let _ = kill_studio(pid);
+                closed.push(pid);
+            }
+            self.lock().restored.remove(&id);
+            if let Some(said) = said {
+                self.notice(format!("{}: closed its Studio. {said}", label(&id)));
+                self.tell_saved(&id, &said);
+            }
+        }
+        self.save_studios();
+        closed
+    }
+
+    /// Close the lane Studios Hangar opened before it restarted whose sessions did not come back to
+    /// them (see `add_lane`), each once what lives only there is saved (see `close_restored_lanes`),
+    /// then delete the place files and the tool ports of targets that are gone. Called once,
+    /// `LANE_GRACE` after Hangar starts and has added every place.
+    pub fn close_unclaimed_lanes(&self) {
+        self.close_restored_lanes();
+        let (used, ports) = {
+            let mut state = self.lock();
+            let used: HashSet<String> = state
+                .targets
+                .values()
+                .filter_map(|t| match &t.place {
+                    StudioPlace::Local { file } => Some(file.clone()),
+                    StudioPlace::Published { .. } => None,
+                })
+                .collect();
+            let targets: HashSet<TargetId> = state.targets.keys().cloned().collect();
+            let before = state.ports.len();
+            state.ports.retain(|id, _| targets.contains(id));
+            (used, state.ports.len() != before)
+        };
+        if ports {
+            self.save_ports();
+        }
+        // A Studio still open on a file holds it, so removing that one fails and it stays.
+        let places = std::fs::read_dir(self.data_dir.join("places")).into_iter().flatten().flatten();
+        for entry in places {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".rbxl") && !used.contains(&name) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        self.sweep_kept();
+    }
+
+    /// Delete, off this thread, the journals and Rojo backups of places and lanes Hangar no longer
+    /// has, by age and total size (see `sweep`). Runs `LANE_GRACE` after start, once every place is
+    /// added and the sessions still around took up their lanes again, and as a lane goes.
+    fn sweep_kept(&self) {
+        let held = held_folders(&self.lock(), &self.data_dir);
+        let parents = [self.data_dir.join("journal"), self.data_dir.join("backups")];
+        let (state, data_dir) = (self.state.clone(), self.data_dir.clone());
+        std::thread::spawn(move || {
+            let remove = |path: &Path| release(&state, &data_dir, path);
+            sweep(&parents, &held, SystemTime::now(), hangar_sync::JOURNAL_BYTES, &remove)
+        });
     }
 
     /// Mute hidden Studios, or stop muting them. On by default.
@@ -516,12 +1101,14 @@ impl Engine {
 
     // ------------------------------------------------------------- targets
 
-    /// Add a place syncing from the Rojo project in `folder` in `mode`. `published` is its (place ID,
-    /// universe ID) to open in Studio; without it Studio opens a place file built from `folder`.
+    /// Add a place syncing from the Rojo project in `folder` in `mode`: the file `project` names when
+    /// the folder has it, else the one discovery finds. `published` is its (place ID, universe ID) to
+    /// open in Studio; without it Studio opens a place file built from `folder`.
     pub fn add_place(
         &self,
         place: &str,
         folder: &Path,
+        project: Option<&str>,
         published: Option<(u64, u64)>,
         mode: SyncMode,
     ) -> Result<TargetId, String> {
@@ -529,7 +1116,7 @@ impl Engine {
             return Err("Name the place".into());
         }
         // A folder without a project still adds, so starting its sync can say why in its log.
-        let project_file = project_file(folder).unwrap_or_else(|_| "default.project.json".into());
+        let project_file = chosen_project(folder, project).unwrap_or_else(|_| "default.project.json".into());
         let id = TargetId::place(place);
         let studio_place = match published {
             Some((place_id, universe_id)) => StudioPlace::Published { place_id, universe_id },
@@ -540,7 +1127,7 @@ impl Engine {
             if state.targets.contains_key(&id) {
                 return Err(format!("{place} is already added"));
             }
-            let opened = state.restored.remove(&id);
+            let opened = state.restored.remove(&id).map(|restored| restored.opened);
             let mut target = Target::new(folder.to_path_buf(), project_file.clone(), studio_place, mode, opened);
             target.backups = backups::list(&backups_folder(&self.data_dir, &id));
             state.targets.insert(id.clone(), target);
@@ -549,24 +1136,80 @@ impl Engine {
         Ok(id)
     }
 
+    /// Add a target for a Studio open on a place no other target has (a baseplate, a place file, a
+    /// published place of no game), so the Studio tools reach it: a bridge reporting `place` routes
+    /// here. It syncs nothing, and its agent works in `folder`. One already added is kept;
+    /// `remove_place` forgets it and leaves the Studio open.
+    pub fn add_studio(&self, key: &str, place: StudioPlace, folder: &Path) -> Result<TargetId, String> {
+        let id = TargetId::place(key);
+        {
+            let mut state = self.lock();
+            if state.targets.contains_key(&id) {
+                return Ok(id);
+            }
+            let target = Target::new(folder.to_path_buf(), String::new(), place, SyncMode::None, None);
+            state.targets.insert(id.clone(), target);
+        }
+        self.server.add_target(&id, folder, None);
+        Ok(id)
+    }
+
+    /// Serve the Studios of another published place ID at the place too (None stops): its test
+    /// place, while its own Studio opens the live one.
+    pub fn set_also(&self, id: &TargetId, also: Option<u64>) -> Result<(), String> {
+        self.lock().target(id)?.also = also;
+        Ok(())
+    }
+
     /// Stop the place's sync, close the Studio Hangar opened for it, and forget it. Its folder stays.
+    /// The user hears what closing that Studio did with what lived only there (see `close_studio`).
     pub fn remove_place(&self, place: &str) -> Result<(), String> {
-        self.forget(&TargetId::place(place))
+        let id = TargetId::place(place);
+        if let Some(said) = self.forget(&id)? {
+            self.notice(format!("{}: {said}", label(&id)));
+        }
+        Ok(())
+    }
+
+    /// Forget the place as `remove_place` does, but leave a Studio Hangar opened for it open: the
+    /// place takes it back when it is added again, as after a restart. An edit of a place's folder
+    /// or IDs makes its target again this way, so it never closes Studio on unsaved work.
+    pub fn release_place(&self, place: &str) {
+        let id = TargetId::place(place);
+        {
+            let mut state = self.lock();
+            if let Some(target) = state.targets.get_mut(&id) {
+                let mode = target.mode.clone();
+                if let Some(opened) = target.opened.take() {
+                    state.restored.insert(id.clone(), Restored { opened, folder: None, mode });
+                }
+            }
+        }
+        // Nothing to close, so forgetting cannot fail.
+        let _ = self.forget(&id);
     }
 
     /// Add a lane of `place`: a target syncing from `folder`, the place's project folder inside an
     /// agent session's working copy, in its place's `mode`, with a place file of its own so it gets
-    /// a Studio of its own. A lane already added is kept. `serve` or `open_studio` start it.
-    pub fn add_lane(&self, place: &str, lane: &str, folder: &Path, mode: SyncMode) -> Result<TargetId, String> {
+    /// a Studio of its own, from its place's `project` file as `add_place` picks it. A lane already
+    /// added is kept. `serve` or `open_studio` start it.
+    pub fn add_lane(
+        &self,
+        place: &str,
+        lane: &str,
+        folder: &Path,
+        project: Option<&str>,
+        mode: SyncMode,
+    ) -> Result<TargetId, String> {
         let id = TargetId::lane(place, lane);
         if self.lock().targets.contains_key(&id) {
             return Ok(id);
         }
-        let project_file = project_file(folder)?;
+        let project_file = chosen_project(folder, project)?;
         let studio_place = StudioPlace::Local { file: local_file(&format!("{place}-{lane}"), folder) };
         {
             let mut state = self.lock();
-            let opened = state.restored.remove(&id);
+            let opened = state.restored.remove(&id).map(|restored| restored.opened);
             let target = Target::new(folder.into(), project_file.clone(), studio_place, mode, opened);
             state.targets.entry(id.clone()).or_insert(target);
         }
@@ -574,27 +1217,59 @@ impl Engine {
         Ok(id)
     }
 
+    /// Sets what gives a lane the place its Studio's file is built on, such as its place's published
+    /// one, asked each time a lane's file is built. Set once; later calls are ignored.
+    pub fn on_lane_base(&self, hook: impl Fn(&TargetId) -> Result<Option<Vec<u8>>, String> + Send + Sync + 'static) {
+        let _ = self.lane_base.set(Box::new(hook));
+    }
+
     /// Stop the lane's sync, close the Studio Hangar opened for it, and forget it. Its folder stays.
-    pub fn remove_lane(&self, place: &str, lane: &str) -> Result<(), String> {
+    /// Answers what closing its Studio did with what lived only there (see `close_studio`), and where
+    /// its journal keeps a file two-way sync deleted (see `forget`).
+    pub fn remove_lane(&self, place: &str, lane: &str) -> Result<Option<String>, String> {
         self.forget(&TargetId::lane(place, lane))
     }
 
-    /// Close the target's Studio and stop its sync, then drop it with its place file.
-    fn forget(&self, id: &TargetId) -> Result<(), String> {
-        self.close_studio(id).or_else(|error| if self.studio_open(id) { Err(error) } else { Ok(()) })?;
+    /// Stop the target's sync and drop it with its place file, always. A Studio Hangar opened for it
+    /// closes (see `close_studio`). Fails only when Hangar's Studio could not be closed: it is then
+    /// kept in studios.json, so the next start or quit can still close it, and shown (see
+    /// `show_kept`). A target the engine does not have is already forgotten. A lane's journal stays,
+    /// which the answer names when it keeps a deleted file (see `journal_kept`).
+    fn forget(&self, id: &TargetId) -> Result<Option<String>, String> {
+        let opened = self.lock().targets.get(id).is_some_and(|t| t.opened.is_some());
+        let closed = if opened { self.close_studio(id, false) } else { Ok(None) };
         self.stop(id);
-        let target = self.lock().targets.remove(id).ok_or_else(|| missing(id))?;
+        let Some(target) = self.lock().targets.remove(id) else { return closed };
+        if let Some(opened) = target.opened.filter(|_| closed.is_err()) {
+            let folder = id.lane.is_some().then(|| target.folder.clone());
+            self.lock().restored.insert(id.clone(), Restored { opened, folder, mode: target.mode.clone() });
+            self.show_kept(id);
+            self.save_studios();
+        }
         if let StudioPlace::Local { file } = &target.place {
             let path = self.data_dir.join("places").join(file);
             let _ = std::fs::remove_file(format!("{}.lock", path.display()));
             let _ = std::fs::remove_file(path);
         }
-        // A lane ends with its session; a place may be added again.
-        if id.lane.is_some() {
-            let _ = std::fs::remove_dir_all(backups_folder(&self.data_dir, id));
-        }
         self.server.remove_target(id);
-        Ok(())
+        // A lane ends with its session, but its journal and Rojo's backups stay, each within its own
+        // limits, for KEPT_DAYS: they may hold the only copy of a file or instance. The same lane
+        // takes them up again.
+        let kept = id.lane.as_ref().and_then(|_| journal_kept(&journal_folder(&self.data_dir, id, &target.folder)));
+        if id.lane.is_some() {
+            self.sweep_kept();
+        }
+        closed.map(|said| match (said, kept) {
+            (Some(said), Some(kept)) => Some(format!("{said} {kept}")),
+            (said, kept) => said.or(kept),
+        })
+    }
+
+    /// Where the lane `id`'s journal keeps files two-way sync deleted, in a sentence (see
+    /// `journal_kept`), for its close reply.
+    pub fn kept_journal(&self, id: &TargetId) -> Option<String> {
+        let folder = self.lock().targets.get(id)?.folder.clone();
+        journal_kept(&journal_folder(&self.data_dir, id, &folder))
     }
 
     /// Switch the target to another sync mode, restarting its sync if it ran.
@@ -653,6 +1328,10 @@ impl Engine {
         };
         let mut sync = synced.sync;
         sync.port = target.server.as_ref().and(target.port);
+        // The server names the journal only while it syncs; what two-way sync kept stays reachable.
+        if sync.journal.is_none() && target.mode == SyncMode::Hangar {
+            sync.journal = Some(journal_folder(&self.data_dir, id, &synced.folder)).filter(|j| j.is_dir());
+        }
         if target.mode == SyncMode::Rojo {
             let rojo = synced.rojo.as_ref().filter(|_| target.server.is_some());
             let rojo = rojo.map(|rojo| rojo_here(rojo, sync.port)).unwrap_or_default();
@@ -683,6 +1362,20 @@ impl Engine {
             SyncMode::Argon => Some(SyncTool::Argon),
             _ => None,
         };
+        // The agents' file tools there go by the tree Hangar reads itself (see `keep_sourcemap`).
+        if let Some(error) = target.unmapped.as_ref().filter(|_| target.server.is_some()) {
+            let sourcemap = if target.mode == SyncMode::Rojo { ", and sourcemap.json is not kept" } else { "" };
+            let unmapped = format!(
+                "Hangar can't read {}: {error}. Studio still syncs, but agents' Studio tools name no file for its \
+                 instances, so script edits Studio's source instead of the Luau file, which the next sync \
+                 overwrites{sourcemap}. Fix the project, then restart the sync.",
+                target.project_file
+            );
+            sync.warning = Some(match sync.warning.take() {
+                Some(warning) => format!("{warning} {unmapped}"),
+                None => unmapped,
+            });
+        }
         if let Some(tool) =
             synced.other_sync.filter(|tool| own.is_some_and(|own| own != *tool) && target.server.is_some())
         {
@@ -743,8 +1436,8 @@ impl Engine {
             let running = target.server.as_ref().zip(target.port).map(|(server, port)| (port, server.id));
             (target.mode.clone(), running)
         };
-        match (mode, running) {
-            (SyncMode::None, _) => Ok(None),
+        let served = match (&mode, running) {
+            (SyncMode::None, _) => return Ok(None),
             (SyncMode::Hangar, _) => self.server.start(id).map(|()| None),
             (_, Some((port, server))) => self.wait_listening(id, server, port).map(Some),
             (_, None) => {
@@ -754,6 +1447,38 @@ impl Engine {
                     false => Ok(Some(port)),
                 }
             }
+        };
+        if served.is_ok() {
+            self.note_syncing(id, true);
+        }
+        served
+    }
+
+    /// The places whose sync ran when Hangar last quit, to start again (see `State::syncing`).
+    pub fn syncing(&self) -> Vec<TargetId> {
+        self.lock().syncing.iter().cloned().collect()
+    }
+
+    /// Note that a place's sync runs or stopped, in syncing.json. Lanes end with their sessions, so
+    /// they are never noted.
+    fn note_syncing(&self, id: &TargetId, on: bool) {
+        if id.lane.is_some() {
+            return;
+        }
+        let _one = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let saved: Vec<TargetId> = {
+            let mut state = self.lock();
+            let changed = if on { state.syncing.insert(id.clone()) } else { state.syncing.remove(id) };
+            if !changed {
+                return;
+            }
+            state.syncing.iter().cloned().collect()
+        };
+        let written = serde_json::to_vec(&saved)
+            .map_err(std::io::Error::other)
+            .and_then(|data| hangar_core::write_atomic(&self.data_dir.join("syncing.json"), &data));
+        if let Err(error) = written {
+            self.server.log(id, &format!("[syncing.json not saved: {error}]"));
         }
     }
 
@@ -764,9 +1489,32 @@ impl Engine {
     }
 
     /// Wait (10 s at most) until every Studio of the target has applied its latest file change.
-    /// Answers that revision.
-    pub fn barrier(&self, id: &TargetId) -> Result<u64, String> {
-        self.server.sync_barrier(id, SYNC_TIMEOUT)
+    /// A tool Hangar hears nothing from (Rojo, Argon, a custom command) answers at once, unverified.
+    pub fn barrier(&self, id: &TargetId) -> Result<Barrier, String> {
+        match self.unverified(id)? {
+            Some(why) => Ok(Barrier::Unverified(why)),
+            None => self.server.sync_barrier(id, SYNC_TIMEOUT).map(Barrier::Synced),
+        }
+    }
+
+    /// What the Studio a call uses keeps as its own, once a Studio (see `Server::kept_once`).
+    pub fn kept_once(&self, id: &TargetId) -> Option<String> {
+        self.server.kept_once(id)
+    }
+
+    /// Why Hangar cannot tell whether the target's Studio has its latest files: a tool it hears
+    /// nothing from syncs it. None with Hangar sync or none.
+    pub fn unverified(&self, id: &TargetId) -> Result<Option<String>, String> {
+        let tool = match &self.lock().target(id)?.mode {
+            SyncMode::Rojo => "Rojo",
+            SyncMode::Argon => "Argon",
+            SyncMode::Custom { .. } => "Its custom sync command",
+            SyncMode::Hangar | SyncMode::None => return Ok(None),
+        };
+        Ok(Some(format!(
+            "{tool} syncs this place and Hangar cannot tell when it applies a change, so whether Studio has your \
+             latest file edits is unverified."
+        )))
     }
 
     /// Spawn the tool's server in a kill-on-close job and read its output on a thread of its own.
@@ -775,18 +1523,21 @@ impl Engine {
         // A missing folder or project says so, as in Hangar's mode, not as the spawn's OS error.
         let project = self.server.find_project(id)?;
         let listening = procs::listeners().unwrap_or_default();
-        let (port, server, reader, shown, listens, rojo) = {
+        let (port, server, reader, shown, listens, mapped, ports) = {
             let mut state = self.lock();
-            let taken: HashSet<u16> =
-                state.targets.iter().filter(|(other, _)| *other != id).filter_map(|(_, t)| t.port).collect();
+            // Other targets' ports, and the ports other places last used, so places keep theirs.
+            let others = state.targets.iter().filter(|(other, _)| *other != id).filter_map(|(_, t)| t.port);
+            let saved = state.ports.iter().filter(|(other, _)| *other != id).map(|(_, port)| *port);
+            let taken: HashSet<u16> = others.chain(saved).collect();
+            let last = state.ports.get(id).copied();
             state.server_seq += 1;
             let server_id = state.server_seq;
             let target = state.target(id)?;
             if let (Some(server), Some(port)) = (&target.server, target.port) {
                 return Ok((port, server.id, true)); // started by another caller meanwhile
             }
-            let port = match target.port {
-                Some(port) if !listening.contains_key(&port) => port,
+            let port = match target.port.or(last) {
+                Some(port) if !listening.contains_key(&port) && !taken.contains(&port) => port,
                 _ => pick_port(FIRST_PORT, |port| taken.contains(&port) || listening.contains_key(&port))
                     .ok_or("No free port for the sync server")?,
             };
@@ -803,13 +1554,23 @@ impl Engine {
             let phase = if listens { Phase::Starting } else { Phase::Listening };
             target.server = Some(ToolServer { child, job, phase, id: server_id });
             target.port = Some(port);
-            let rojo = (target.mode == SyncMode::Rojo).then(|| target.folder.join(&target.project_file));
-            (port, server_id, reader, shown, listens, rojo)
+            // Rojo and Argon: the project's tree, read by Hangar with that tool's rules.
+            let tool = matches!(target.mode, SyncMode::Rojo | SyncMode::Argon);
+            let mapped = tool.then(|| (target.folder.join(&target.project_file), dialect(&target.mode)));
+            // A place keeps its port across restarts; a lane ends with its session.
+            let ports = id.lane.is_none() && last != Some(port);
+            if ports {
+                state.ports.insert(id.clone(), port);
+            }
+            (port, server_id, reader, shown, listens, mapped, ports)
         };
+        if ports {
+            self.save_ports();
+        }
         self.server.log(id, &format!("$ {shown}"));
         self.changed(id);
-        if let Some(project) = rojo {
-            self.keep_sourcemap(id, server, project);
+        if let Some((project, tool)) = mapped {
+            self.keep_sourcemap(id, server, project, tool);
         }
         let engine = Arc::clone(self);
         let id = id.clone();
@@ -817,19 +1578,34 @@ impl Engine {
         Ok((port, server, listens))
     }
 
-    /// Keep the sourcemap of a Rojo place current while `server` runs. Loading the project can take a
-    /// while, so on a thread of its own.
-    fn keep_sourcemap(self: &Arc<Self>, id: &TargetId, server: u64, project: PathBuf) {
+    /// Keep the tree of a Rojo or Argon place current while `server` runs, read by Hangar itself
+    /// without running the tool, so the Studio tools name the file each instance comes from; for
+    /// Rojo, sourcemap.json beside it too. Argon writes its own when asked to. Loading the project
+    /// can take a while, so on a thread of its own.
+    fn keep_sourcemap(self: &Arc<Self>, id: &TargetId, server: u64, project: PathBuf, tool: Dialect) {
         let (engine, id) = (Arc::clone(self), id.clone());
-        std::thread::spawn(move || match Sourcemap::keep(&project) {
-            Ok(sourcemap) => {
+        let (log_to, target) = (Arc::downgrade(&self.server), id.clone());
+        let log = move |line: String| {
+            if let Some(log_to) = log_to.upgrade() {
+                log_to.log(&target, &line);
+            }
+        };
+        std::thread::spawn(move || {
+            let kept = Sourcemap::keep(&project, tool, log);
+            if let Err(error) = &kept {
+                let what = if tool == Dialect::Rojo { "sourcemap.json is not kept and the" } else { "The" };
+                engine.server.log(&id, &format!("{what} Studio tools name no files: {error}"));
+            }
+            {
                 let mut state = engine.lock();
                 let target = state.targets.get_mut(&id);
-                if let Some(target) = target.filter(|t| t.server.as_ref().is_some_and(|s| s.id == server)) {
-                    target.sourcemap = Some(sourcemap);
-                }
+                let Some(target) = target.filter(|t| t.server.as_ref().is_some_and(|s| s.id == server)) else { return };
+                (target.sourcemap, target.unmapped) = match kept {
+                    Ok(sourcemap) => (Some(sourcemap), None),
+                    Err(error) => (None, Some(error)),
+                };
             }
-            Err(error) => engine.server.log(&id, &format!("sourcemap.json is not kept: {error}")),
+            engine.changed(&id);
         });
     }
 
@@ -850,7 +1626,7 @@ impl Engine {
             let target = state.targets.get_mut(id);
             let ours = target.as_ref().is_some_and(|t| t.server.as_ref().is_some_and(|s| s.id == server));
             target.filter(|_| ours).and_then(|target| {
-                target.sourcemap = None;
+                (target.sourcemap, target.unmapped) = (None, None);
                 let server = target.server.take()?;
                 let tool = matches!(target.mode, SyncMode::Rojo | SyncMode::Argon);
                 let again = tool && server.phase == Phase::Listening && restarts(&mut target.crashes, Instant::now());
@@ -898,7 +1674,8 @@ impl Engine {
                 return Ok(port);
             }
             if Instant::now() >= deadline {
-                self.stop(id);
+                // Not noted as stopped: a slow cold start, as at login, still syncs on the next launch.
+                self.halt(id);
                 return Err(format!("The sync server did not start serving {id} within 30 seconds. See its log."));
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -906,9 +1683,16 @@ impl Engine {
     }
 
     /// Stop the target's sync: Hangar's watcher, or the tool's server and everything it started.
+    /// Hangar quitting stops them through `shutdown` instead, which leaves syncing.json as it was.
     pub fn stop(&self, id: &TargetId) {
+        self.note_syncing(id, false);
+        self.halt(id);
+    }
+
+    /// `stop`, leaving syncing.json as it is.
+    fn halt(&self, id: &TargetId) {
         let server = self.lock().targets.get_mut(id).and_then(|target| {
-            target.sourcemap = None;
+            (target.sourcemap, target.unmapped) = (None, None);
             target.server.take()
         });
         if let Some(server) = server {
@@ -1059,75 +1843,120 @@ impl Engine {
     // ------------------------------------------------------------- Studio
 
     /// Open the target's place in Studio, shown or hidden, starting its sync first. A Studio already
-    /// open (such as one that outlived a restart of Hangar) is only shown or hidden. Waits for the
-    /// bridge to report (3 minutes at most for a new Studio, 15 s for one already open), then, in
-    /// Hangar mode, for the Studio to catch up.
+    /// open (such as one that outlived a restart of Hangar) is only shown or hidden, unless it is
+    /// still loading: then it is only shown when asked, and otherwise stays as it is, as it may have
+    /// been shown for the user. Returns once its bridge reports, so the Studio tools reach it (see
+    /// `wait_studio`); never waits on sync, which the Studio tools wait for themselves.
     pub fn open_studio(self: &Arc<Self>, id: &TargetId, hidden: bool) -> Result<Status, String> {
         self.serve(id)?;
-        let reported = || self.server.edit_bridge(id).is_ok();
-        // Hangar sync's revision; in Rojo's mode, Rojo connected, failed, or waiting for the user.
-        let rojo = self.lock().target(id)?.mode == SyncMode::Rojo
-            && hangar_server::plugin::plugins_dir().is_some_and(|dir| dir.join(ROJO_PLUGIN).is_file());
-        let settled = |rojo: &RojoLink| !matches!(rojo.state, RojoState::NotConnected | RojoState::Connecting);
-        let caught_up = || match rojo {
-            true => self.server.status(id).is_none_or(|s| s.protected || s.rojo.as_ref().is_some_and(settled)),
-            false => !matches!(self.server.synced(id), Ok(false)),
-        };
-        let wait_caught_up = || {
-            // A plugin turned off in Studio never says where Rojo stands.
-            let says = || self.server.status(id).is_none_or(|s| s.protected || s.rojo.is_some());
-            if !rojo || self.server.wait_until(BRIDGE_TTL, says) {
-                self.server.wait_until(CONNECT_TIMEOUT, caught_up);
+        // One open at a time per target: a second waits for the first, then finds its Studio open.
+        let opening = Arc::clone(&self.lock().target(id)?.opening);
+        let _one = opening.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.studio_open(id) || self.stalled(id).is_some() {
+            if self.server.edit_bridge(id).is_ok() {
+                self.set_hidden(id, hidden)?;
+            } else if !hidden {
+                let _ = self.set_hidden(id, false);
             }
-        };
-        if self.studio_open(id) {
-            self.set_hidden(id, hidden)?;
-            // One that outlived a restart of Hangar reconnects within a few seconds of it.
-            self.server.wait_until(BRIDGE_TTL, reported);
-            wait_caught_up();
+            self.wait_studio(id)?;
             return self.status(id).ok_or_else(|| missing(id));
         }
-        // The bridge activates only in Studios Hangar opened: it finds this token in the place file.
-        let (place, pid) = self.launch(id, Some(&self.issue_token()), hidden)?;
-        if !self.server.wait_until(REPORT_TIMEOUT, reported) {
-            // Something there, such as a dialog, may need the user.
-            if let Some(pid) = pid.filter(|pid| hidden && procs::is_studio(*pid)) {
-                studio_process::set_hidden(pid, false);
-                if let Some(opened) = self.lock().targets.get_mut(id).and_then(|t| t.opened.as_mut()) {
-                    opened.hidden = false;
-                }
-                self.changed(id);
-            }
-            let fix = match place {
-                StudioPlace::Published { .. } => "Click Hangar in its toolbar, then Connect",
-                StudioPlace::Local { .. } => "Install the bridge, then try again",
-            };
-            return Err(format!(
-                "Studio opened for {id}, but Hangar's bridge did not report from it within 3 minutes. {fix}."
-            ));
-        }
-        wait_caught_up();
+        // The token tells the bridge which Hangar opened it, on which port.
+        self.launch(id, Some(&self.issue_token()), hidden)?;
+        self.wait_studio(id)?;
         self.status(id).ok_or_else(|| missing(id))
     }
 
+    /// Wait for the bridge in the target's Studio to report, so the Studio tools reach it: 3 minutes
+    /// at most for a Studio Hangar opened, which ends the wait early if it closes or Studio refused
+    /// to open it (past its limit of open Studios, see `close_refused`), and 15 s for one already
+    /// open. A Studio Hangar opened that does not report in time is left open as it is, never shown
+    /// unasked: something there, such as a sign-in or a dialog, may need the user. One whose bridge
+    /// stopped reporting (see `stalled`) fails at once, saying so.
+    pub fn wait_studio(&self, id: &TargetId) -> Result<(), String> {
+        if let Some(pid) = self.stalled(id) {
+            return Err(self.stalled_error(id, pid));
+        }
+        let reported = || self.server.edit_bridge(id).is_ok();
+        let opened = || self.lock().targets.get(id).and_then(|t| t.opened);
+        let launched = opened().is_some();
+        let timeout = if launched { REPORT_TIMEOUT } else { BRIDGE_TTL };
+        // Its log is read every REFUSAL_CHECK early in the wait, never later.
+        let pid = opened().and_then(|o| o.pid);
+        let started = Instant::now();
+        let (checked, refused) = (Cell::new(started), Cell::new(None));
+        let refusal = || {
+            let now = Instant::now();
+            let due = now.duration_since(checked.get()) >= REFUSAL_CHECK && started.elapsed() <= REFUSAL_WINDOW;
+            if let Some(pid) = pid.filter(|_| due) {
+                checked.set(now);
+                refused.set(studio_process::refused(pid));
+            }
+            refused.get().is_some()
+        };
+        let done = || reported() || (launched && opened().is_none()) || refusal();
+        if self.server.wait_until(timeout, done) && reported() {
+            return Ok(());
+        }
+        let name = label(id);
+        if let (Some(pid), Some(count)) = (pid, refused.get()) {
+            return Err(self.close_refused(id, pid, count));
+        }
+        if !launched {
+            return Err(format!("No Studio with Hangar's bridge reports for {name}."));
+        }
+        let Some(opened) = opened() else {
+            return Err(format!("{name}'s Studio closed before it finished loading."));
+        };
+        let look = match opened.hidden {
+            true => "It stays open, hidden: lane open with hidden false shows it for them",
+            false => "It stays open for them",
+        };
+        Err(format!(
+            "Studio opened for {name} but has not finished loading after 3 minutes: something there, such as a \
+             sign-in or a dialog, may need the user. {look} to look at, then open it again."
+        ))
+    }
+
+    /// End the Studio `pid` Hangar opened for `id` that Studio refused to open, as it does past its
+    /// limit of open Studios (see `studio_process::refused`), before its message is ever shown. Answers
+    /// why, with what to close; `count` is the Studios it counted, itself included.
+    fn close_refused(&self, id: &TargetId, pid: u32, count: u32) -> String {
+        if self.opened_by_us(id, pid) && studio_process::hidden(pid).is_none() && kill_studio(pid).is_ok() {
+            self.forget_studio(pid, Exit::Hangar);
+        }
+        format!(
+            "Studio would not open {}: {} other Studios already run on this computer, the most Studio allows \
+             here, so Hangar closed the one it started. Every Studio counts: each lane's, the user's own, and a \
+             multiplayer playtest's server and each of its clients; agents working side by side share the limit. \
+             Close a lane no one needs (lane close), or end a multiplayer playtest, then open again.",
+            label(id),
+            count.saturating_sub(1)
+        )
+    }
+
     /// Open the target's place in a shown Studio as it is, without starting its sync or waiting:
-    /// its published place, or a place file built from its folder with no token, so Hangar's bridge
-    /// stays dormant there until someone clicks Connect. A Studio already open is shown instead.
+    /// its published place, or a place file built from its folder with no token. Hangar's bridge
+    /// connects there on its own for the Studio tools (`wait_studio` waits for it). A Studio already
+    /// open is shown instead.
     pub fn launch_studio(self: &Arc<Self>, id: &TargetId) -> Result<(), String> {
+        let opening = Arc::clone(&self.lock().target(id)?.opening);
+        let _one = opening.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pid) = self.stalled(id) {
+            // Shown, so the user sees what holds it up.
+            studio_process::set_hidden(pid, false);
+            return Err(self.stalled_error(id, pid));
+        }
         if self.studio_open(id) {
             return self.set_hidden(id, false);
         }
-        self.launch(id, None, false).map(drop)
+        self.launch(id, None, false)
     }
 
     /// Launch Studio on the target's place and record it as opened. A local place's file is built
-    /// first, with `token` for its bridge to activate with when given.
-    fn launch(
-        self: &Arc<Self>,
-        id: &TargetId,
-        token: Option<&str>,
-        hidden: bool,
-    ) -> Result<(StudioPlace, Option<u32>), String> {
+    /// first, with `token` for its bridge to activate with when given. Callers hold the target's
+    /// `opening` lock.
+    fn launch(self: &Arc<Self>, id: &TargetId, token: Option<&str>, hidden: bool) -> Result<(), String> {
         let place = self.lock().target(id)?.place.clone();
         let link = match &place {
             StudioPlace::Published { place_id, universe_id } => launch_uri(*place_id, *universe_id),
@@ -1146,13 +1975,13 @@ impl Engine {
             }
             _ => format!("Could not open Roblox Studio: {e}"),
         })?;
-        self.lock().target(id)?.opened = Some(Opened { pid, hidden });
+        self.lock().target(id)?.opened = Some(Opened { pid, hidden, restored: false });
         self.save_studios();
         if let Some(pid) = pid {
             self.watch_exit(pid);
         }
         self.changed(id);
-        Ok((place, pid))
+        Ok(())
     }
 
     /// A new one-time token for a Studio about to open, good until it has had time to load.
@@ -1170,17 +1999,28 @@ impl Engine {
     }
 
     /// Build the target's place file at `path` in process, with the one-time token its bridge
-    /// activates with and the bridge port that confirms it, when given.
+    /// activates with and the bridge port that confirms it, when given. A lane's is built over the
+    /// place `on_lane_base` gives it, if any.
     fn build_place(&self, id: &TargetId, path: &Path, token: Option<&str>) -> Result<(), String> {
         let port = bridge_port().to_string();
-        let attributes = match token {
+        let base = match self.lane_base.get().filter(|_| id.lane.is_some()) {
+            Some(hook) => hook(id)?,
+            None => None,
+        };
+        let mut attributes = match token {
             Some(token) => vec![("HangarToken", token), ("HangarPort", port.as_str())],
             None => Vec::new(),
         };
-        let bytes = self.server.build_for_studio(id, &attributes)?;
+        // Tells the bridge its baseline holds the published place's own instances, which it watches
+        // for edits closing cannot save (see `edited`).
+        if base.is_some() {
+            attributes.push(("HangarBase", "published"));
+        }
+        let rules = dialect(&self.lock().target(id)?.mode);
+        let bytes = self.server.build_for_studio(id, &attributes, base.as_deref(), rules)?;
         let places = path.parent().ok_or("Invalid place folder")?;
         std::fs::create_dir_all(places).map_err(|e| format!("Could not make {}: {e}", places.display()))?;
-        std::fs::write(path, bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+        hangar_core::write_atomic(path, &bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
         let file = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         self.server.log(id, &format!("Built {file}"));
         Ok(())
@@ -1189,6 +2029,41 @@ impl Engine {
     /// Whether the target has a Studio: one whose bridge reports, or one Hangar opened that is loading.
     fn studio_open(&self, id: &TargetId) -> bool {
         self.server.edit_bridge(id).is_ok() || self.lock().targets.get(id).is_some_and(|t| t.opened.is_some())
+    }
+
+    /// The target's Studio process when its bridge reported and then went quiet while the process
+    /// runs on: the Hangar plugin was turned off or is out of date, or Studio is stuck. Opening
+    /// another Studio beside it would only make two.
+    fn stalled(&self, id: &TargetId) -> Option<u32> {
+        if self.server.edit_bridge(id).is_ok() {
+            return None;
+        }
+        let pid = self.lock().targets.get(id)?.reported?;
+        procs::is_studio(pid).then_some(pid)
+    }
+
+    /// What to do about a stalled Studio (see `stalled`).
+    fn stalled_error(&self, id: &TargetId, pid: u32) -> String {
+        let way_out = if id.lane.is_some() {
+            "or lane close with discard true, then lane open, for a new Studio (what lives only in it is lost)"
+        } else {
+            "or close that Studio and open the place again"
+        };
+        format!(
+            "{}'s Studio (process {pid}) is still open, but Hangar's bridge in it stopped answering: the Hangar \
+             plugin may be off or out of date, or Studio is stuck on a dialog, a breakpoint or a script that never \
+             ends. Ask the user to look at it, {way_out}.",
+            label(id)
+        )
+    }
+
+    /// `result`, saying so when it failed for want of a bridge in a Studio that is still open (see
+    /// `stalled`), rather than that no Studio is open.
+    fn explain<T>(&self, id: &TargetId, result: Result<T, String>) -> Result<T, String> {
+        result.map_err(|error| match self.stalled(id) {
+            Some(pid) if error.starts_with("No Studio with Hangar's bridge") => self.stalled_error(id, pid),
+            _ => error,
+        })
     }
 
     /// The target's Studio: its edit bridge, if one reports, and its process.
@@ -1210,6 +2085,12 @@ impl Engine {
     /// cannot be read. Read when asked, never polled.
     pub fn memory(&self, id: &TargetId) -> Option<u64> {
         studio_process::memory(self.studio(id).ok()?.1?)
+    }
+
+    /// Whether Hangar opened the target's open Studio, so it may hide and close it. A Studio the
+    /// user opened is theirs: hidden, it would be lost once Hangar quits.
+    pub fn opened_by_hangar(&self, id: &TargetId) -> bool {
+        self.studio(id).ok().and_then(|(_, pid)| pid).is_some_and(|pid| self.opened_by_us(id, pid))
     }
 
     /// Hide or show the target's Studio, with the playtest windows it started.
@@ -1239,6 +2120,12 @@ impl Engine {
         self.server.recheck_keep_cursor();
     }
 
+    /// Whether a synced script opened in Studio opens in the user's editor instead (an
+    /// `Event::OpenScript` for the app to open).
+    pub fn set_open_scripts(&self, on: bool) {
+        self.lock().open_scripts = on;
+    }
+
     /// Whether the target's agent wants playtests in its Studio to keep the user's cursor, hidden or
     /// shown; None leaves it to the setting. The user's setting still decides (see `KeepCursor`).
     pub fn set_agent_keep_cursor(&self, id: &TargetId, keep: Option<bool>) -> Result<(), String> {
@@ -1255,28 +2142,214 @@ impl Engine {
         })
     }
 
-    /// Close the target's Studio by force. Only a Studio Hangar opened is closed; unsaved changes
-    /// there are lost.
-    pub fn close_studio(&self, id: &TargetId) -> Result<(), String> {
-        let (_, pid) = self.studio(id)?;
+    /// Close the target's Studio. Only a Studio Hangar opened is closed, as `Ending` says: one that
+    /// first saves what lives only there (see `save_studio_only`) is then ended by force, or stays
+    /// open when that fails, unless `discard`, which an agent asks for on purpose: it then closes,
+    /// saying what is lost. Any other is asked to close as its own close button does, so Studio asks
+    /// to save what is unsaved. Answers what that did, in a sentence.
+    pub fn close_studio(&self, id: &TargetId, discard: bool) -> Result<Option<String>, String> {
+        self.close(id, discard).map_err(|kept| kept.error)
+    }
+
+    /// `close_studio`, saying why it stayed open.
+    fn close(&self, id: &TargetId, discard: bool) -> Result<Option<String>, NotClosed> {
+        let (bridge, pid) = self.studio(id)?;
         let Some(pid) = pid else {
             // Opened without a known process, and its bridge never reported: nothing to close.
             if let Some(target) = self.lock().targets.get_mut(id) {
                 target.opened = None;
             }
             self.changed(id);
-            return Ok(());
+            return Ok(None);
         };
         if !self.opened_by_us(id, pid) {
-            return Err(format!("{id}'s Studio was not opened by Hangar, so it stays open. Close it in Studio."));
+            let error = format!("{id}'s Studio was not opened by Hangar, so it stays open. Close it in Studio.");
+            return Err(NotClosed { error, until: Until::ClosedInStudio });
         }
-        procs::kill_process(pid).map_err(|e| format!("Could not close Studio (process {pid}): {e}"))?;
-        self.forget_studio(pid);
-        Ok(())
+        // A playtest stops first, so its server and client Studios end with it. One that cannot stop
+        // (its server is stuck) has them closed with the Studio below.
+        if self.server.status(id).is_some_and(|s| s.playtest.is_some()) {
+            let _ = self.server.stop_playtest(id);
+        }
+        let found = self.lock().targets.get(id).map(|t| (t.folder.clone(), t.mode.clone(), t.opened, t.place.clone()));
+        let (folder, mode, opened, place) = found.ok_or_else(|| missing(id))?;
+        let (bridge, silent) = match bridge {
+            Some(bridge) => (Some(bridge), Silent::Stopped),
+            None => self.bridge_of(id, pid, opened),
+        };
+        let said = match Ending::of(id, &place, &mode) {
+            Ending::Saved => match self.save_studio_only(&mode, bridge, silent, &folder, discard) {
+                Ok(said) => said,
+                Err(kept) if discard => Some(format!(
+                    "{}. Closed anyway, as discard asked, so what lived only in its Studio is lost: instances there \
+                     that no file holds, and Terrain edits.",
+                    kept.error.trim_end_matches('.')
+                )),
+                Err(kept) => return Err(NotClosed { error: kept_open(id, &kept.error), ..kept }),
+            },
+            // Hidden, and no bridge ever reported from it: nothing was done there.
+            Ending::Asked if bridge.is_none() && silent == Silent::Unused => None,
+            Ending::Asked => return self.ask_to_close(id, pid, &place),
+        };
+        kill_studio(pid).map_err(|e| format!("Could not close Studio (process {pid}): {e}"))?;
+        self.forget_studio(pid, Exit::Hangar);
+        Ok(said)
     }
 
-    /// Drop what is known of a Studio process that closed, and say so.
-    fn forget_studio(&self, pid: u32) {
+    /// Ask the place's own Studio `pid` of `id`, shown first, to close as its own close button does,
+    /// so Studio asks to save what is unsaved there (see `Ending::Asked`). Its exit shows through
+    /// `watch_exit`; the user may keep it open. Fails, and it stays open, with no window to ask.
+    fn ask_to_close(&self, id: &TargetId, pid: u32, place: &StudioPlace) -> Result<Option<String>, NotClosed> {
+        if studio_process::hidden(pid) == Some(true) {
+            let _ = self.set_hidden(id, false);
+        }
+        if !studio_process::request_close(pid) {
+            let error = format!(
+                "{}'s Studio has no window to close yet (it may still be loading), so it stays open. Close it in \
+                 Studio.",
+                label(id)
+            );
+            return Err(error.into());
+        }
+        let why = match place {
+            StudioPlace::Published { .. } => "Hangar cannot save a published place's own edits.",
+            StudioPlace::Local { .. } => {
+                "a custom sync command syncs it, so Hangar cannot tell what lives only there. Saving there keeps \
+                 only Hangar's copy of the place, which the next open builds again from the files: keep work in the \
+                 files, or use File > Save to File As."
+            }
+        };
+        Ok(Some(format!(
+            "Studio closes as with its own close button, asking first to save anything unsaved there: {why}"
+        )))
+    }
+
+    /// Before Hangar ends a Studio that syncs in `mode` (see `Ending::Saved`), saves what lives only
+    /// there, which no file holds, in `folder` (see `crate::unsaved`), as its Edit-mode `bridge` says
+    /// it (bridge 21), or as `silent` tells without one. Its files are read with `mode`'s rules (see
+    /// `Server::studio_only`). Answers what it did, in a sentence: what it saved where, or that a
+    /// custom sync command's lane cannot tell. None when nothing lived only
+    /// there. Fails, and the Studio must stay open, when Studio could not say (an older bridge, no
+    /// answer from a Studio that may hold work, no record of what it opened with), an edit there is
+    /// accounted for by no file and no model (see `edited`), the models could not be written, or it
+    /// kept being edited while they were (see `CAPTURES`). `discard` lets those edits go, saving the
+    /// rest. An older build of bridge 21 closes on what it can tell, and the answer says what it
+    /// could not check (see `Unchecked`).
+    fn save_studio_only(
+        &self,
+        mode: &SyncMode,
+        bridge: Option<u64>,
+        silent: Silent,
+        folder: &Path,
+        discard: bool,
+    ) -> Result<Option<String>, NotClosed> {
+        if let SyncMode::Custom { .. } = mode {
+            return Ok(Some(CUSTOM.into()));
+        }
+        let Some(bridge) = bridge else {
+            return match silent {
+                Silent::Unused => Ok(None),
+                Silent::Stopped => Err(STOPPED.into()),
+                Silent::Unheard => Err(UNHEARD.into()),
+            };
+        };
+        // Asked again just before the Studio ends, with the stamp of the capture saved: an edit made
+        // while that capture serialized and uploaded brings a new one, saved too (see `studio_only`),
+        // up to CAPTURES of them. The last is asked about like the rest.
+        let (mut since, mut said) = (None, None);
+        for capture in 0..=CAPTURES {
+            let found = match self.server.studio_only(bridge, since, dialect(mode))? {
+                StudioOnly::Unknown => return Err(NO_RECORD.into()),
+                StudioOnly::Unchanged => return Ok(said),
+                // Edited while the last one saved too: this capture is not saved.
+                StudioOnly::Known(_) if capture == CAPTURES => break,
+                StudioOnly::Known(found) => found,
+            };
+            if let Some(changed) = found.edited.as_ref().filter(|_| !discard) {
+                let until = if *changed == Edited::Older { Until::Updated } else { Until::Acted };
+                return Err(NotClosed { error: edited(changed, mode), until });
+            }
+            let saved = unsaved::save(folder, &found, SystemTime::now())?;
+            let lost = found.edited.as_ref().map(|edited| match edited {
+                Edited::First(changed) => format!(
+                    "Its edits to the published place's own instances, first {changed}, are lost, as discard \
+                     asked."
+                ),
+                Edited::Untracked | Edited::Older => LOST_UNTRACKED.to_string(),
+                Edited::Unwritten(changed, _) => {
+                    format!("Its edits the files do not hold, first {changed}, are lost, as discard asked.")
+                }
+                Edited::Service(changed) => {
+                    format!("Its edits to services' own properties, first {changed}, are lost, as discard asked.")
+                }
+            });
+            let unchecked = found.unchecked.map(|unchecked| {
+                let what = match unchecked {
+                    Unchecked::Unwritten => "edits two-way sync could not write",
+                    Unchecked::UnwrittenAndServices => {
+                        "edits two-way sync could not write, and edits to services' own properties,"
+                    }
+                };
+                format!(
+                    "This Studio runs an older build of the Hangar bridge, so {what} were not checked; any such \
+                     edits are lost. Hangar updates the bridge once no open Studio holds work its files do not."
+                )
+            });
+            let parts: Vec<String> = [saved, lost, unchecked].into_iter().flatten().collect();
+            said = (!parts.is_empty()).then(|| parts.join(" "));
+            // An older build of bridge 21 reports no stamp, so its one capture is all there is.
+            let Some(stamp) = found.stamp else { return Ok(said) };
+            since = Some(stamp);
+        }
+        Err(KEPT_EDITING.into())
+    }
+
+    /// The live Edit-mode bridge in Studio process `pid` of `id`, and why there is none (see
+    /// `Silent`): one reported from that process (see `stalled`), or none did since Hangar
+    /// `opened` it.
+    fn bridge_of(&self, id: &TargetId, pid: u32, opened: Option<Opened>) -> (Option<u64>, Silent) {
+        let live: Vec<u64> = self.server.studios().into_iter().map(|studio| studio.bridge).collect();
+        let state = self.lock();
+        let ours = state.bridges.iter().filter(|(_, b)| b.context == Context::Edit && b.pid == Some(pid));
+        let ours: Vec<u64> = ours.map(|(bridge, _)| *bridge).collect();
+        let reported = !ours.is_empty() || state.targets.get(id).is_some_and(|t| t.reported == Some(pid));
+        let silent = match opened {
+            _ if reported => Silent::Stopped,
+            Some(opened) if opened.hidden && !opened.restored => Silent::Unused,
+            _ => Silent::Unheard,
+        };
+        (ours.into_iter().find(|bridge| live.contains(bridge)), silent)
+    }
+
+    /// Show the hidden Studio of `id` that Hangar keeps open in `restored` (its work could not be
+    /// saved), so the user can see it and close it in Studio: no list in the window shows it.
+    fn show_kept(&self, id: &TargetId) {
+        let pid = {
+            let mut state = self.lock();
+            let state = &mut *state;
+            let Some(restored) = state.restored.get_mut(id).filter(|r| r.opened.hidden) else { return };
+            restored.opened.hidden = false;
+            let pid = restored.opened.pid;
+            for bridge in state.bridges.values_mut().filter(|b| pid.is_some() && b.pid == pid) {
+                bridge.hidden = false;
+            }
+            pid
+        };
+        if let Some(pid) = pid.filter(|pid| procs::is_studio(*pid)) {
+            studio_process::set_hidden(pid, false);
+        }
+        self.server.recheck_keep_cursor();
+    }
+
+    /// Tell the `on_saved` hook what closing the lane Studio of `id` did with what lived only there.
+    fn tell_saved(&self, id: &TargetId, said: &str) {
+        if let Some(hook) = self.saved.get() {
+            hook(id, said);
+        }
+    }
+
+    /// Drop what is known of a Studio process that closed as `exit` says, and say so.
+    fn forget_studio(&self, pid: u32, exit: Exit) {
         let affected: Vec<TargetId> = {
             let mut state = self.lock();
             let mut affected: Vec<TargetId> = Vec::new();
@@ -1292,10 +2365,13 @@ impl Engine {
                     target.opened = None;
                     affected.push(id.clone());
                 }
+                if target.reported == Some(pid) {
+                    target.reported = None;
+                }
             }
             affected
         };
-        self.server.forget_process(pid);
+        self.server.forget_process(pid, exit);
         self.save_studios();
         let unique: HashSet<TargetId> = affected.into_iter().collect();
         for id in unique {
@@ -1329,31 +2405,73 @@ impl Engine {
         }
         let engine = Arc::clone(self);
         std::thread::spawn(move || {
-            procs::wait_exit(pid);
+            let code = procs::wait_exit(pid);
             // A process the system would not let us wait on still runs; it stays watched, unchecked.
             if procs::is_studio(pid) {
                 return;
             }
-            engine.lock().watched.remove(&pid);
-            engine.forget_studio(pid);
+            let mut state = engine.lock();
+            state.watched.remove(&pid);
+            state.parents.remove(&pid);
+            drop(state);
+            if !engine.follow_launcher(pid) {
+                engine.forget_studio(pid, exit_of(code));
+            }
         });
     }
 
-    /// Write the Studios Hangar opened, so the next start can still close them.
+    /// The process Hangar opened may be Studio's launcher or updater, which starts the real Studio
+    /// and exits. When `pid` was one Hangar opened and it started a Studio, that one becomes the
+    /// opened Studio, watched (and hidden while it starts) in its place. Whether it did.
+    fn follow_launcher(self: &Arc<Self>, pid: u32) -> bool {
+        let opened = self.lock().targets.values().find_map(|t| t.opened.filter(|o| o.pid == Some(pid)));
+        let Some(opened) = opened else { return false };
+        let Some(studio) = procs::children(pid).into_iter().find(|child| procs::is_studio(*child)) else {
+            return false;
+        };
+        for target in self.lock().targets.values_mut() {
+            if let Some(o) = target.opened.as_mut().filter(|o| o.pid == Some(pid)) {
+                o.pid = Some(studio);
+            }
+        }
+        studio_process::follow(studio, opened.hidden);
+        self.save_studios();
+        self.watch_exit(studio);
+        true
+    }
+
+    /// Write the places' tool ports (see `State::ports`). Serialized like studios.json.
+    fn save_ports(&self) {
+        let _one = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let list: Vec<(TargetId, u16)> = self.lock().ports.iter().map(|(id, port)| (id.clone(), *port)).collect();
+        let _ = serde_json::to_vec(&list)
+            .map_err(std::io::Error::other)
+            .and_then(|data| hangar_core::write_atomic(&self.data_dir.join("ports.json"), &data));
+    }
+
+    /// Write the Studios Hangar opened, so the next start can still close them. Serialized, so the
+    /// newest snapshot is the one written last.
     fn save_studios(&self) {
+        let _one = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         let saved: Vec<SavedStudio> = {
             let state = self.lock();
-            let opened = state.targets.iter().filter_map(|(id, t)| Some((id, t.opened?)));
-            let all = opened.chain(state.restored.iter().map(|(id, opened)| (id, *opened)));
-            all.filter_map(|(id, o)| Some(SavedStudio { target: id.clone(), pid: o.pid?, hidden: o.hidden })).collect()
+            let ours = state.targets.iter().filter_map(|(id, t)| {
+                let folder = id.lane.is_some().then(|| t.folder.clone());
+                Some((id, Restored { opened: t.opened?, folder, mode: t.mode.clone() }))
+            });
+            let all = ours.chain(state.restored.iter().map(|(id, restored)| (id, restored.clone())));
+            let saved = |(id, r): (&TargetId, Restored)| {
+                let (pid, hidden) = (r.opened.pid?, r.opened.hidden);
+                Some(SavedStudio { target: id.clone(), pid, hidden, folder: r.folder, mode: r.mode })
+            };
+            all.filter_map(saved).collect()
         };
         let path = self.data_dir.join("studios.json");
         let _ = match saved.is_empty() {
             true => std::fs::remove_file(path),
-            false => serde_json::to_vec(&saved).map_err(std::io::Error::other).and_then(|data| {
-                std::fs::create_dir_all(&self.data_dir)?;
-                std::fs::write(path, data)
-            }),
+            false => serde_json::to_vec(&saved)
+                .map_err(std::io::Error::other)
+                .and_then(|data| hangar_core::write_atomic(&path, &data)),
         };
     }
 
@@ -1364,10 +2482,11 @@ impl Engine {
     /// "output"}.
     pub fn run_luau(&self, id: &TargetId, call: &RunLuau) -> Result<Value, String> {
         self.touch(id);
-        self.server.run_luau(id, call)
+        self.explain(id, self.server.run_luau(id, call))
     }
 
-    /// Run one of Hangar MCP's Studio tools in the target's Studio (see `Server::studio`).
+    /// Run one of Hangar MCP's Studio tools in the target's Studio (see `Server::studio`). In a Rojo
+    /// or Argon place, whose instances carry no Hangar id, the files they come from are found by path.
     pub fn studio_tool(
         &self,
         id: &TargetId,
@@ -1376,14 +2495,19 @@ impl Engine {
         context: Context,
     ) -> Result<(Value, Option<StudioWrite>), String> {
         self.touch(id);
-        self.server.studio(id, tool, args, context)
+        let (mut result, wrote) = self.explain(id, self.server.studio(id, tool, args, context))?;
+        let sourcemap = self.lock().targets.get(id).and_then(|t| t.sourcemap.clone());
+        if let Some(sourcemap) = sourcemap {
+            sourcemap.add_files(&mut result);
+        }
+        Ok((result, wrote))
     }
 
     /// Start a playtest in the target's Studio once every file change has synced. Returns once its
     /// server's bridge reports, so Luau can run there.
     pub fn start_playtest(&self, id: &TargetId, mode: Playtest) -> Result<(), String> {
         self.touch(id);
-        self.server.start_playtest(id, mode)
+        self.explain(id, self.server.start_playtest(id, mode))
     }
 
     /// End the playtest running in the target's Studio. Returns once its Studio reports it over.
@@ -1392,21 +2516,91 @@ impl Engine {
         self.server.stop_playtest(id)
     }
 
-    /// The target's Studio Output, oldest first: the newest `count` lines after `since` that are at
-    /// least as severe as `level`, and `next`, the `since` for the next read.
-    pub fn output(
-        &self,
-        id: &TargetId,
-        since: u64,
-        level: hangar_core::Level,
-        count: usize,
-    ) -> Result<OutputPage, String> {
-        self.server.output(id, since, level, count)
+    /// The playtest running in the Studio a call uses (see `Server::playtest`).
+    pub fn playtest(&self, id: &TargetId) -> Result<Option<Playtest>, String> {
+        self.server.playtest(id)
+    }
+
+    /// The target's Studio Output for a read, oldest first (see `Server::output`).
+    pub fn output(&self, id: &TargetId, read: &ReadOutput) -> Result<OutputPage, String> {
+        self.server.output(id, read)
     }
 
     /// Studios whose bridge is active, in Edit mode, the most recent first: what `import` reads.
     pub fn studios(&self) -> Vec<OpenStudio> {
         self.server.studios()
+    }
+
+    /// Save the place open in the target's Studio (the one a call aims at, see `aimed`) through
+    /// Roblox's Studio MCP, as File > Save does: a new version of a published place, never published,
+    /// or the place file it came from. Refused for a place file Hangar builds (a lane's, or a place's
+    /// that has no published place): the next open builds it again from the files. With Hangar sync
+    /// it saves once that Studio has the latest file edits (see `barrier`), and refuses when it can't
+    /// get them; with a sync tool Hangar hears nothing from, the reply says they are unverified.
+    pub fn save_studio(&self, id: &TargetId, notes: Option<&str>) -> Result<String, String> {
+        const BUILT: &str = "This Studio runs a place file Hangar builds from the files, which the next open builds \
+            again, so saving it would keep nothing. Keep work in files: instance save writes instances to model files.";
+        const PLAYING: &str = "A playtest runs in that Studio, and Studio saves only in Edit mode. Stop it (playtest \
+            action=stop), then save again.";
+        self.touch(id);
+        let bridge = self.server.edit_bridge(id)?;
+        let studios = self.studios();
+        let studio = studios.iter().find(|s| s.bridge == bridge);
+        let studio = studio.ok_or("That Studio's Hangar bridge is no longer connected.")?;
+        // The bridge names a place file by its file name, so a path in it is no file of Hangar's.
+        let built = !studio.name.contains(['/', '\\']) && self.data_dir.join("places").join(&studio.name).is_file();
+        // The bridge names a place from Roblox by its ID alone.
+        let label = if studio.name.is_empty() { id.to_string() } else { studio.name.clone() };
+        let place = match studio.place_id {
+            0 if built => return Err(BUILT.into()),
+            0 => studio_mcp::Place::File(studio.name.clone()),
+            _ if studio.universe_id == 0 => {
+                return Err(format!(
+                    "Studio names no experience for {label}, so Hangar can't tell Roblox's Studio MCP which Studio \
+                     to save. Save in Studio."
+                ));
+            }
+            place => studio_mcp::Place::Published { place, universe: studio.universe_id },
+        };
+        // Roblox's list holds nothing that tells apart Studios the bridges report alike (a place from
+        // Roblox by its IDs, a place file by its name), so while another is open, the one listed might
+        // be it. `studio_mcp::save` then needs a single match in its list too, from a Studio that is
+        // this one or runs a bridge too (see `studio_mcp::Studios`).
+        let alike = |s: &&OpenStudio| match studio.place_id {
+            0 => s.place_id == 0 && s.name.eq_ignore_ascii_case(&studio.name),
+            place => (s.place_id, s.universe_id) == (place, studio.universe_id),
+        };
+        let alike = studios.iter().filter(alike).count();
+        if alike > 1 {
+            return Err(format!(
+                "{alike} Studios connected to Hangar have {label} open, so Hangar can't tell Roblox's Studio MCP \
+                 which one to save. Close all but this one, or save in Studio."
+            ));
+        }
+        if self.playtest(id)?.is_some() {
+            return Err(PLAYING.into());
+        }
+        // The processes the bridges report from: the live Edit ones counted above, and playtests'.
+        let (this, bridged) = {
+            let state = self.lock();
+            let pid = |bridge: &u64| state.bridges.get(bridge).and_then(|b| b.pid);
+            let edit = studios.iter().filter_map(|s| pid(&s.bridge));
+            let playtests = state.bridges.values().filter(|b| b.context != Context::Edit).filter_map(|b| b.pid);
+            (pid(&bridge), edit.chain(playtests).collect::<Vec<u32>>())
+        };
+        let this = this.ok_or(
+            "Hangar can't find that Studio's process, so it can't tell which Studio Roblox's Studio MCP lists is \
+             this one. Save in Studio.",
+        )?;
+        let unverified = match self.barrier(id).map_err(|why| format!("Not saved: {why}"))? {
+            Barrier::Synced(_) => None,
+            Barrier::Unverified(why) => Some(why),
+        };
+        let saved = studio_mcp::save(&place, &label, notes, &studio_mcp::Studios { this, bridged: &bridged })?;
+        Ok(match unverified {
+            Some(why) => format!("{saved} {why}"),
+            None => saved,
+        })
     }
 
     /// Make a Rojo project named `name` in `folder` (missing or empty) from the place open in the
@@ -1425,7 +2619,54 @@ impl Engine {
     /// renders (see `Server::render`).
     pub fn render(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
         self.touch(id);
-        self.server.render(id, call)
+        if call.video {
+            return self.explain(id, self.record(id, call));
+        }
+        let mut rendered = self.explain(id, self.server.render(id, call))?;
+        // Rojo or Argon: the server had nothing to wait on.
+        if call.context == LuauContext::Edit
+            && let Some(why) = self.unverified(id)?
+        {
+            rendered.files = Some(FilesSynced::Unverified(why));
+        }
+        Ok(rendered)
+    }
+
+    /// Record the window of the target's Studio (the one a call uses) for `render` with video (see
+    /// `Render::video`), once file changes have synced as far as they can, as for an Edit-mode
+    /// still, with `files` saying how far. A hidden Studio is refused, never shown.
+    #[cfg(windows)]
+    fn record(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
+        if call.instance.is_some() || call.devices.as_ref().is_some_and(|devices| !devices.is_empty()) {
+            return Err("A video records the viewport as it is; instance and devices are for still renders".into());
+        }
+        if call.context != LuauContext::Edit {
+            return Err("A video records the window of the Studio you work in, which shows a solo playtest too: \
+                        leave out context. A multiplayer client's own window is not recorded; render it with seconds \
+                        for a storyboard."
+                .into());
+        }
+        let bridge = self.server.edit_bridge(id)?;
+        let pid = self.lock().bridges.get(&bridge).and_then(|b| b.pid);
+        let pid = pid.ok_or("Hangar can't tell which process that Studio is, so it can't find its window")?;
+        if studio_process::hidden(pid) == Some(true) {
+            return Err("That Studio is hidden, and Windows records nothing of a hidden window. Show it (lane open \
+                        with hidden false), or render with seconds for a storyboard."
+                .into());
+        }
+        let files = match self.unverified(id)? {
+            Some(why) => Some(FilesSynced::Unverified(why)),
+            None => self.server.files_synced(id),
+        };
+        let window = studio_process::main_window(pid).ok_or("That Studio has no window to record yet")?;
+        let rendered = crate::video::render(window, self.server.viewport(id), call, &self.data_dir)?;
+        Ok(Rendered { files, ..rendered })
+    }
+
+    /// Video needs Windows (see the Windows `record`).
+    #[cfg(not(windows))]
+    fn record(&self, _: &TargetId, _: &Render) -> Result<Rendered, String> {
+        Err("Video needs Windows; render with seconds for a storyboard instead.".into())
     }
 
     // ------------------------------------------------------------- the bridges, for the server
@@ -1440,7 +2681,7 @@ impl Engine {
             studio_process::watch(pid); // again after a restart of Hangar
         }
         let foreground = pid.is_some_and(studio_process::foreground);
-        let owners = if poll.context == Context::Edit { Vec::new() } else { owners(pid) };
+        let owners = if poll.context == Context::Edit { Vec::new() } else { self.owners(pid) };
         let place_name = poll.place_name.clone().filter(|name| poll.place_id == 0 && name.len() <= MAX_PLACE_NAME);
         let now = Instant::now();
         let busy = self.server.busy(bridge);
@@ -1453,6 +2694,10 @@ impl Engine {
                     state.target_of(&owners).or_else(|| state.resolve(poll.place_id, place_name.as_deref(), pid))
                 }
             };
+            let studio = match poll.context {
+                Context::Edit => pid,
+                Context::Server | Context::Client => state.edit_bridge_of(&owners).and_then(|b| b.pid),
+            };
             let before = state.bridges.get(&bridge);
             let reported = poll.idle.and_then(|idle| now.checked_sub(Duration::from_secs(idle)));
             let active = match (foreground, before.map(|b| b.active), reported) {
@@ -1460,16 +2705,21 @@ impl Engine {
                 (false, Some(before), Some(reported)) => before.max(reported),
                 (false, before, reported) => before.or(reported).unwrap_or(now),
             };
-            let closing = before.is_some_and(|b| b.closing);
+            let closing = before.map_or(IdleClose::Waiting, |b| b.closing.polled(poll.synced, active));
             let was_hidden = before.map(|b| b.hidden);
             let found = target.as_ref().and_then(|t| state.targets.get(t));
             let minutes = found.and_then(|t| t.idle_close);
-            let opened = found.is_some_and(|t| t.opened.is_some_and(|o| o.pid.is_none() || o.pid == pid));
-            // A Studio running a command is in use, however long ago its last one came.
+            // On a place file Hangar built, not a published place Studio downloads itself.
+            let built = found.is_some_and(|t| matches!(t.place, StudioPlace::Local { .. }));
+            let opened = built && found.is_some_and(|t| t.opened.is_some_and(|o| o.pid.is_none() || o.pid == pid));
+            // A Studio running a command is in use, however long ago its last one came, and so is one
+            // whose playtest's server runs one (a long soak in a client, say).
+            let running = state.bridges.iter().any(|(other, b)| b.target == target && self.server.busy(*other));
+            let busy = busy || (target.is_some() && running);
             let idle = minutes.filter(|minutes| {
                 poll.context == Context::Edit
                     && poll.idle.is_some()
-                    && !closing
+                    && closing == IdleClose::Waiting
                     && !busy
                     && active.elapsed() >= Duration::from_secs(u64::from(*minutes) * 60)
             });
@@ -1480,11 +2730,18 @@ impl Engine {
                 seen: now,
                 active,
                 hidden,
-                closing: closing || idle.is_some(),
+                synced: poll.synced,
+                closing: if idle.is_some() { IdleClose::Closing } else { closing },
             };
             state.bridges.insert(bridge, record);
+            if poll.context == Context::Edit
+                && let (Some(t), Some(pid)) = (&target, pid)
+                && let Some(reported) = state.targets.get_mut(t)
+            {
+                reported.reported = Some(pid);
+            }
             let shown = (was_hidden != Some(hidden)).then(|| target.clone()).flatten();
-            (Route { target: target.clone(), pid, opened }, idle.zip(target), shown)
+            (Route { target: target.clone(), pid, studio, opened }, idle.zip(target), shown)
         };
         if let Some(pid) = pid {
             self.watch_exit(pid);
@@ -1499,31 +2756,68 @@ impl Engine {
         route
     }
 
-    /// Close an idle Studio. One Hangar did not open stays, and stays marked so this runs once.
+    /// The Studio processes whose Edit-mode bridge a DataModel in `pid` belongs to: its own (a solo
+    /// playtest runs in its Studio's process), and for a multiplayer playtest's server or client, the
+    /// Studio that started it. Looked up outside the engine's lock.
+    fn owners(&self, pid: Option<u32>) -> Vec<u32> {
+        let Some(pid) = pid else { return Vec::new() };
+        let known = self.lock().parents.get(&pid).copied();
+        let parent = known.unwrap_or_else(|| {
+            let parent = procs::parent_process(pid);
+            let mut state = self.lock();
+            // Only while it is watched, which forgets it once it exits and its number may be reused.
+            if state.watched.contains(&pid) {
+                state.parents.insert(pid, parent);
+            }
+            parent
+        });
+        let mut owners = vec![pid, studio_process::root(pid)];
+        owners.extend(parent);
+        owners
+    }
+
+    /// Close an idle Studio. One that stays open is tried again only as `Until` says.
     fn close_idle(&self, id: &TargetId, bridge: u64, minutes: u32) {
-        match self.close_studio(id) {
-            Ok(()) => self.notice(format!("{}: closed its Studio after {minutes} min idle", label(id))),
-            Err(error) => {
-                if let Some(bridge) = self.lock().bridges.get_mut(&bridge) {
-                    bridge.active = Instant::now(); // try again after another idle period
-                    bridge.closing = false;
+        match self.close(id, false) {
+            Ok(said) => {
+                let closed = format!("{}: closed its Studio after {minutes} min idle", label(id));
+                match said {
+                    Some(said) => {
+                        self.notice(format!("{closed}. {said}"));
+                        self.tell_saved(id, &said);
+                    }
+                    None => self.notice(closed),
                 }
-                self.notice(format!("{}: its Studio is idle but was not closed: {error}", label(id)));
+            }
+            Err(kept) => {
+                // Otherwise the bridge stays `Closing`, so this runs once (see `Until`).
+                if kept.until == Until::Acted {
+                    if self.lock().bridges.get(&bridge).is_some_and(|b| b.hidden) {
+                        let _ = self.set_hidden(id, false);
+                    }
+                    if let Some(b) = self.lock().bridges.get_mut(&bridge) {
+                        b.closing = IdleClose::Kept { synced: b.synced, active: b.active };
+                    }
+                }
+                self.notice(format!("{}: its Studio is idle but was not closed: {}", label(id), kept.error));
             }
         }
     }
 
     /// The target whose Studio printed a batch of Output; a Studio that prints is in use.
-    fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Option<TargetId> {
+    fn route_output(&self, batch: &OutputBatch, connection: Option<Connection>) -> Route {
         let pid = connection_studio(connection);
-        let owners = owners(pid);
-        let id = {
+        let owners = self.owners(pid);
+        let (target, studio) = {
             let state = self.lock();
             let name = batch.place_name.as_deref().filter(|name| batch.place_id == 0 && name.len() <= MAX_PLACE_NAME);
-            state.target_of(&owners).or_else(|| state.resolve(batch.place_id, name, pid))?
+            let target = state.target_of(&owners).or_else(|| state.resolve(batch.place_id, name, pid));
+            (target, state.edit_bridge_of(&owners).and_then(|b| b.pid))
         };
-        self.touch(&id);
-        Some(id)
+        if let Some(id) = &target {
+            self.touch(id);
+        }
+        Route { target, pid, studio, opened: false }
     }
 }
 
@@ -1539,18 +2833,142 @@ impl Target {
             folder,
             project_file,
             place,
+            also: None,
             mode,
             port: None,
             server: None,
             sourcemap: None,
+            unmapped: None,
             crashes: Vec::new(),
             backups: Vec::new(),
             pulling: false,
             idle_close: None,
             keep_cursor: None,
             opened,
+            reported: None,
+            opening: Arc::default(),
         }
     }
+}
+
+/// Why a lane's Studio cannot say what lives only there: its bridge stopped answering.
+const STOPPED: &str = "Its Hangar bridge stopped answering, so it cannot say what lives only there.";
+
+/// Why a lane's Studio cannot say what lives only there: no bridge has answered from it, while it
+/// may hold work (see `Silent::Unheard`).
+const UNHEARD: &str = "Its Hangar bridge has not answered yet (Studio may still be loading, or Hangar restarted since \
+                       it opened), so it cannot say what lives only there.";
+
+/// What closing a lane a custom sync command syncs says: Hangar cannot read where that command puts
+/// files, so it ends the Studio as it is (see `Ending::Saved`).
+const CUSTOM: &str = "A custom sync command syncs it, so Hangar cannot tell what lived only in its Studio, and \
+                      nothing there was saved.";
+
+/// Why a lane's Studio cannot say what lives only there: its bridge has no record of what it opened
+/// with (see `opened` in Sync.luau), as after a bridge update that `shared` did not outlive.
+const NO_RECORD: &str = "Its Hangar bridge has no record of what the Studio opened with, so it cannot tell what \
+                         lives only there; keep what matters with instance save first.";
+
+/// How many captures of what lives only in a Studio closing saves at most: each edit made while one
+/// was saved brings another, and one made while the last was saved keeps the Studio open (see
+/// `Engine::save_studio_only`).
+const CAPTURES: usize = 3;
+
+/// Why a Studio stays open: edits kept coming while Hangar saved what lives only there.
+const KEPT_EDITING: &str = "It kept being edited while Hangar saved what lives only there; close it again once nobody \
+                            edits it.";
+
+/// What closing a lane's Studio with discard says of edits its bridge cannot tell.
+const LOST_UNTRACKED: &str = "Any edits its Hangar bridge did not see, which no file or model holds, are lost, as discard \
+                              asked.";
+
+/// Why a lane's Studio stays open: it made an edit no file or model accounts for, or its bridge
+/// cannot tell (see `Edited`). A published lane's place file is Hangar's copy, which the next lane
+/// open builds again, so saving it there keeps nothing. Never advises publishing: that Studio holds
+/// a working copy's unreviewed state. What two-way sync did not write, and a service's own
+/// property, last only in the files; in `mode`, the way to get them there.
+fn edited(changed: &Edited, mode: &SyncMode) -> String {
+    let what = match changed {
+        Edited::First(changed) => {
+            format!("its Studio changed that place's own instances, which closing cannot save (first {changed})")
+        }
+        Edited::Untracked => {
+            return "Its Hangar bridge was updated after the Studio opened, so it cannot tell whether every edit made \
+                    there reached the files. Keep what matters with instance save, or make it in the files"
+                .to_string();
+        }
+        Edited::Older => {
+            return "Its Studio runs an older build of the Hangar bridge, which cannot tell whether it saw every edit \
+                    to the published place's own instances (Hangar updates the bridge once it closes). Keep what \
+                    matters with instance save, or make it in the files"
+                .to_string();
+        }
+        Edited::Unwritten(changed, hangar_server::NotWritten::Refused) => {
+            return format!(
+                "Its Studio made an edit two-way sync did not write to the files (first {changed}; the place's log \
+                 says why). To keep it, make that change in the files, so Hangar writes it from there"
+            );
+        }
+        // Another tool's Studio (Rojo, Argon, none) sends Hangar no edit, so each is unsent.
+        Edited::Unwritten(changed, hangar_server::NotWritten::Unsent) => {
+            return match mode {
+                SyncMode::Hangar => format!(
+                    "Two-way sync was off when its Studio made an edit, so it never reached the files (first \
+                     {changed}). To keep it, turn two-way sync on, which sends it, or make that change in the files"
+                ),
+                SyncMode::Rojo => format!(
+                    "Its Studio made an edit the files do not hold, and Rojo writes no Studio edit to them (first \
+                     {changed}). To keep it, pull it into the files (Pull, or sync rojo pull), or make that change \
+                     in the files"
+                ),
+                SyncMode::Argon => format!(
+                    "Its Studio made an edit Argon has not written to the files (first {changed}). To keep it, let \
+                     Argon's two-way sync write it, or make that change in the files"
+                ),
+                SyncMode::Custom { .. } | SyncMode::None => format!(
+                    "Its Studio made an edit the files do not hold, and nothing writes Studio's edits to them \
+                     (first {changed}). To keep it, make that change in the files"
+                ),
+            };
+        }
+        Edited::Unwritten(changed, hangar_server::NotWritten::Unanswered) => {
+            return format!(
+                "Its Studio made an edit while Hangar did not answer its edits, and the files do not hold it \
+                 (first {changed}). To keep it, make it again in Studio so two-way sync sends it, or make that \
+                 change in the files"
+            );
+        }
+        Edited::Service(changed) => {
+            return format!(
+                "Its Studio changed a service's own property or attribute, which closing cannot save (first \
+                 {changed}). To keep it, set that value on the service in the project file ($properties or \
+                 $attributes) or its init.meta.json, so it syncs"
+            );
+        }
+    };
+    format!(
+        "It started from the published place, and {what}. To keep such edits, save the changed instances with \
+         instance save, or a copy of the place with File > Save to File As; Ctrl+S saves Hangar's copy, which the \
+         next lane open replaces"
+    )
+}
+
+/// Why Hangar left the lane Studio of `id` open: closing it would lose what lives only there.
+fn kept_open(id: &TargetId, error: &str) -> String {
+    format!(
+        "{}'s Studio stays open, so nothing in it is lost. {}. To let that go, close it in Studio.",
+        label(id),
+        error.trim_end_matches('.')
+    )
+}
+
+/// Force-end a Studio Hangar opened, with the playtest Studios it started (a multiplayer playtest's
+/// server and clients), which would otherwise run on unseen.
+fn kill_studio(pid: u32) -> std::io::Result<()> {
+    for child in procs::children(pid).into_iter().filter(|child| procs::is_studio(*child)) {
+        let _ = procs::kill_process(child);
+    }
+    procs::kill_process(pid)
 }
 
 /// Note a crash at `now`; whether the server should start again, or has crashed too often lately.
@@ -1631,24 +3049,37 @@ mod tests {
             std::fs::create_dir_all(folder).unwrap();
             std::fs::write(folder.join("default.project.json"), "{}").unwrap();
         }
+        // The place keeps its chosen project file; a lane whose folder lacks it finds its own.
+        std::fs::write(place.join("arena.project.json"), "{}").unwrap();
         let engine = Engine::new(dir.path().join("data"), |_| {});
-        let lobby = engine.add_place("Lobby", &place, Some((123456, 654321)), SyncMode::Rojo).unwrap();
-        let lane = engine.add_lane("Lobby", "fix-door", &lane_folder, SyncMode::Rojo).unwrap();
+        let arena = Some("arena.project.json");
+        let lobby = engine.add_place("Lobby", &place, arena, Some((123456, 654321)), SyncMode::Rojo).unwrap();
+        let lane = engine.add_lane("Lobby", "fix-door", &lane_folder, arena, SyncMode::Rojo).unwrap();
+        assert_eq!(engine.lock().targets[&lobby].project_file, "arena.project.json");
+        assert_eq!(engine.lock().targets[&lane].project_file, "default.project.json");
         let file = local_file("Lobby-fix-door", &lane_folder);
 
         assert_eq!(engine.route(1, &poll(0, Some(&file)), None).target, Some(lane.clone()));
         // A place file of the same name under a published ID, or another file, is not the lane's.
         assert_eq!(engine.route(2, &poll(0, Some("Other-00000000.rbxl")), None).target, None);
         assert_eq!(engine.route(3, &poll(123456, Some(&file)), None).target, Some(lobby.clone()));
+        // The place's test place, while its own Studio opens the live one.
+        assert_eq!(engine.route(4, &poll(777, None), None).target, None);
+        engine.set_also(&lobby, Some(777)).unwrap();
+        assert_eq!(engine.route(4, &poll(777, None), None).target, Some(lobby.clone()));
+        // A Studio on a place no target has gets one of its own for the Studio tools.
+        let baseplate = StudioPlace::Local { file: "Baseplate.rbxlx".into() };
+        let picked = engine.add_studio("studio:Baseplate.rbxlx", baseplate, dir.path()).unwrap();
+        assert_eq!(engine.route(5, &poll(0, Some("Baseplate.rbxlx")), None).target, Some(picked));
 
         let batch = |place_id: u64, place_name: Option<&str>| -> OutputBatch {
             serde_json::from_value(serde_json::json!({
                 "placeId": place_id, "placeName": place_name, "context": "edit", "lines": [] }))
             .unwrap()
         };
-        assert_eq!(engine.route_output(&batch(0, Some(&file)), None), Some(lane));
-        assert_eq!(engine.route_output(&batch(123456, None), None), Some(lobby));
-        assert_eq!(engine.route_output(&batch(0, Some("Other-00000000.rbxl")), None), None);
+        assert_eq!(engine.route_output(&batch(0, Some(&file)), None).target, Some(lane));
+        assert_eq!(engine.route_output(&batch(123456, None), None).target, Some(lobby));
+        assert_eq!(engine.route_output(&batch(0, Some("Other-00000000.rbxl")), None).target, None);
     }
 
     #[test]
@@ -1656,7 +3087,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("game.project.json"), "{}").unwrap();
         let engine = Engine::new(dir.path().join("data"), |_| {});
-        let id = engine.add_place("Lobby", dir.path(), None, SyncMode::None).unwrap();
+        let id = engine.add_place("Lobby", dir.path(), None, None, SyncMode::None).unwrap();
         assert!(engine.set_idle_close(&id, Some(0)).is_err());
         assert!(engine.set_idle_close(&id, Some(MAX_IDLE_CLOSE + 1)).is_err());
         engine.set_idle_close(&id, Some(30)).unwrap();
@@ -1665,15 +3096,156 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_close_that_failed_tries_again_once_something_changes() {
+        let at = Instant::now();
+        let kept = IdleClose::Kept { synced: Some(3), active: at };
+        assert_eq!(kept.polled(Some(3), at), kept, "nothing changed");
+        assert_eq!(kept.polled(Some(4), at), IdleClose::Waiting, "an edit was written");
+        assert_eq!(kept.polled(Some(3), at + Duration::from_secs(1)), IdleClose::Waiting, "someone used it");
+        assert_eq!(IdleClose::Closing.polled(Some(4), at), IdleClose::Closing, "one closing, or never tried again");
+    }
+
+    #[test]
     fn a_tool_mode_says_its_folder_is_missing_as_hangars_mode_does() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::new(dir.path().join("data"), |_| {});
         for mode in [SyncMode::Rojo, SyncMode::Argon, SyncMode::Hangar] {
-            let id = engine.add_place(&format!("Lobby {mode:?}"), &dir.path().join("gone"), None, mode).unwrap();
+            let tool = mode != SyncMode::Hangar;
+            let id = engine.add_place(&format!("Lobby {mode:?}"), &dir.path().join("gone"), None, None, mode).unwrap();
             let error = engine.serve(&id).unwrap_err();
             let plain = "the folder gone does not exist in";
             assert!(error.contains(plain) && error.contains("Create it or point the place"), "{error}");
+            // Hangar hears nothing from a tool, so its barrier never claims a synced revision.
+            let barrier = engine.barrier(&id).unwrap();
+            assert_eq!(matches!(barrier, Barrier::Unverified(_)), tool, "{barrier:?}");
         }
+    }
+
+    #[test]
+    fn removing_a_place_whose_studio_hangar_cannot_close_still_forgets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("default.project.json"), "{}").unwrap();
+        let engine = Engine::new(dir.path().join("data"), |_| {});
+        let id = engine.add_place("Lobby", dir.path(), None, Some((123456, 654321)), SyncMode::None).unwrap();
+        // A process that is no Studio of Hangar's: closing it is refused.
+        let opened = Opened { pid: Some(std::process::id()), hidden: false, restored: false };
+        engine.lock().targets.get_mut(&id).unwrap().opened = Some(opened);
+        assert!(engine.remove_place("Lobby").is_err());
+        assert!(engine.targets().is_empty());
+        let restored = engine.lock().restored.get(&id).map(|restored| restored.opened);
+        assert_eq!(restored, Some(opened), "kept, so a later start can close it");
+        engine.add_place("Lobby", dir.path(), None, Some((123456, 654321)), SyncMode::None).unwrap();
+        assert!(engine.remove_place("Lobby").is_err(), "added again, it finds that Studio");
+        assert!(engine.remove_place("Lobby").is_ok(), "one the engine does not have is already gone");
+    }
+
+    #[test]
+    fn a_released_place_keeps_its_studio_for_when_it_is_added_again() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("default.project.json"), "{}").unwrap();
+        let engine = Engine::new(dir.path().join("data"), |_| {});
+        let id = engine.add_place("Lobby", dir.path(), None, None, SyncMode::None).unwrap();
+        // This process stands in for its Studio: closing it would fail, so a close shows.
+        let opened = Opened { pid: Some(std::process::id()), hidden: false, restored: false };
+        engine.lock().targets.get_mut(&id).unwrap().opened = Some(opened);
+        engine.release_place("Lobby");
+        assert!(engine.targets().is_empty());
+        engine.add_place("Lobby", dir.path(), None, Some((123456, 654321)), SyncMode::None).unwrap();
+        assert_eq!(engine.lock().targets[&id].opened, Some(opened));
+    }
+
+    #[test]
+    fn a_places_sync_survives_quitting_but_not_stopping() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = r#"{"name":"Lobby","tree":{"$className":"DataModel"}}"#;
+        std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+        let data = dir.path().join("data");
+        let engine = Engine::new(data.clone(), |_| {});
+        let id = engine.add_place("Lobby", dir.path(), None, None, SyncMode::Hangar).unwrap();
+        engine.serve(&id).unwrap();
+        // The journal the server names while syncing stays reachable once it stops.
+        let journal = engine.status(&id).unwrap().sync.journal.unwrap();
+        assert_eq!(journal, journal_folder(&data, &id, dir.path()));
+        std::fs::create_dir_all(&journal).unwrap();
+        engine.shutdown(false);
+        assert_eq!(Engine::new(data.clone(), |_| {}).syncing(), std::slice::from_ref(&id));
+
+        let engine = Engine::new(data.clone(), |_| {});
+        engine.add_place("Lobby", dir.path(), None, None, SyncMode::Hangar).unwrap();
+        engine.stop(&id);
+        assert_eq!(engine.status(&id).unwrap().sync.journal, Some(journal));
+        assert!(Engine::new(data, |_| {}).syncing().is_empty());
+    }
+
+    #[test]
+    fn a_lane_studio_no_bridge_answers_for_closes_only_when_nothing_was_done_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(dir.path().join("data"), |_| {});
+        let (id, pid) = (TargetId::lane("Lobby", "a1"), std::process::id());
+        let hidden = |restored| Some(Opened { pid: Some(pid), hidden: true, restored });
+        assert_eq!(engine.bridge_of(&id, pid, hidden(false)), (None, Silent::Unused), "hidden, never reported");
+        assert_eq!(engine.bridge_of(&id, pid, hidden(true)).1, Silent::Unheard, "open before Hangar restarted");
+        let shown = Some(Opened { pid: Some(pid), hidden: false, restored: false });
+        assert_eq!(engine.bridge_of(&id, pid, shown).1, Silent::Unheard, "the user may have worked in it");
+        let save = |mode: &SyncMode, silent| engine.save_studio_only(mode, None, silent, dir.path(), false);
+        assert_eq!(save(&SyncMode::Hangar, Silent::Unused), Ok(None));
+        assert_eq!(save(&SyncMode::Hangar, Silent::Unheard), Err(UNHEARD.into()), "it stays open");
+        assert_eq!(save(&SyncMode::Rojo, Silent::Unheard), Err(UNHEARD.into()), "a Rojo lane tells as well");
+        let custom = SyncMode::Custom { command: "sync {project}".into() };
+        assert_eq!(save(&custom, Silent::Unheard), Ok(Some(CUSTOM.into())), "only a custom command cannot tell");
+    }
+
+    #[test]
+    fn a_places_own_studio_saves_first_only_where_hangar_can_tell_else_studio_asks() {
+        let (place, lane) = (TargetId::place("Lobby"), TargetId::lane("Lobby", "a1"));
+        let local = StudioPlace::Local { file: "Lobby.rbxl".into() };
+        let published = StudioPlace::Published { place_id: 123456, universe_id: 1 };
+        let custom = SyncMode::Custom { command: "sync {project}".into() };
+        for mode in [SyncMode::Hangar, SyncMode::Rojo, SyncMode::Argon, SyncMode::None] {
+            assert_eq!(Ending::of(&place, &local, &mode), Ending::Saved, "a file Hangar built, read as {mode:?}");
+        }
+        assert_eq!(Ending::of(&place, &published, &SyncMode::Hangar), Ending::Asked, "only Studio saves it");
+        assert_eq!(Ending::of(&place, &local, &custom), Ending::Asked, "Hangar cannot read a command's files");
+        assert_eq!(Ending::of(&lane, &published, &custom), Ending::Saved, "a lane saves or says why");
+    }
+
+    #[test]
+    fn a_lanes_journal_outlives_it_and_its_close_names_a_deleted_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("default.project.json"), "{}").unwrap();
+        let data = dir.path().join("data");
+        let engine = Engine::new(data.clone(), |_| {});
+        let id = engine.add_lane("Lobby", "fix-door", dir.path(), None, SyncMode::None).unwrap();
+        let journal = journal_folder(&data, &id, dir.path());
+        let entry = |name: &str, line: &str| {
+            std::fs::create_dir_all(journal.join(name)).unwrap();
+            std::fs::write(journal.join(name).join("changes.txt"), line).unwrap();
+        };
+        entry("20261130-142501-123", "wrote src/Door.luau\n");
+        assert_eq!(engine.kept_journal(&id), None, "only an overwritten file, which the working copy still has");
+        entry("20261130-142502-123", "deleted src/Main.server.luau\n");
+        let said = engine.remove_lane("Lobby", "fix-door").unwrap().expect("where the journal is");
+        assert!(said.contains(&journal.display().to_string()), "{said}");
+        assert!(journal.join("20261130-142502-123").is_dir(), "the only copy of the deleted file stays");
+        // Gone with its lane, the journal goes once untouched for KEPT_DAYS, or the oldest first past
+        // the budget; never while a lane holds it, even one that took it up after the sweep looked.
+        let parents = [data.join("journal"), data.join("backups")];
+        let remove = |path: &Path| release(&engine.state, &data, path);
+        let month = SystemTime::now() + Duration::from_secs((KEPT_DAYS + 1) * 24 * 60 * 60);
+        engine.add_lane("Lobby", "fix-door", dir.path(), None, SyncMode::None).unwrap();
+        sweep(&parents, &HashSet::new(), month, 0, &remove);
+        assert!(journal.join("20261130-142502-123").is_dir(), "the lane is back");
+        engine.remove_lane("Lobby", "fix-door").unwrap();
+        let other = data.join("backups").join("Lobby-other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("1.rbxm"), [0; 10]).unwrap();
+        sweep(&parents, &HashSet::from([journal.clone(), other.clone()]), month, 0, &remove);
+        sweep(&parents, &HashSet::new(), SystemTime::now(), u64::MAX, &remove);
+        assert!(journal.is_dir() && other.is_dir(), "held, or recent and within the budget");
+        sweep(&parents, &HashSet::from([other.clone()]), SystemTime::now(), 10, &remove);
+        assert!(!journal.exists() && other.is_dir(), "past the budget");
+        sweep(&parents, &HashSet::new(), month, u64::MAX, &remove);
+        assert!(!other.exists(), "untouched for KEPT_DAYS");
     }
 
     #[test]

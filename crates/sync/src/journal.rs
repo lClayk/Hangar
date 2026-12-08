@@ -2,13 +2,18 @@
 //! the old content here, so a bad writeback can be undone by hand. One entry per batch of Studio
 //! changes, a folder named for when it was written (UTC, `20261130-142501-123`), holding the old
 //! files at their paths inside the project folder and `changes.txt`, a line per file written.
-//! The newest [`JOURNAL_ENTRIES`] entries are kept.
+//! The newest [`JOURNAL_ENTRIES`] entries are kept, and older ones that hold a deleted file, up to
+//! [`JOURNAL_BYTES`] in all (the newest always). Use files keeps a copy of what it replaces in
+//! Studio here too ([`keep_in_journal`]).
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// How many entries a journal keeps.
+/// How many entries a journal keeps, besides older ones that hold a deleted file: a burst of edits
+/// must not push out the only copy of what was deleted, so those go by size alone.
 pub const JOURNAL_ENTRIES: usize = 200;
+/// How many bytes a journal keeps, so rewrites of a big model file cannot fill the disk.
+pub const JOURNAL_BYTES: u64 = 1024 * 1024 * 1024;
 
 pub(crate) struct Journal {
     /// The journal folder for one target.
@@ -55,7 +60,8 @@ impl Journal {
         self.lines.push(line);
     }
 
-    /// Write `changes.txt` and drop the oldest entries past [`JOURNAL_ENTRIES`].
+    /// Write `changes.txt` and drop the oldest entries past [`JOURNAL_ENTRIES`] (bar those holding
+    /// a deleted file) or [`JOURNAL_BYTES`].
     pub fn finish(mut self) {
         if self.lines.is_empty() && self.entry.is_none() {
             return;
@@ -73,10 +79,53 @@ impl Journal {
             .map(|e| e.path())
             .collect();
         entries.sort();
-        let extra = entries.len().saturating_sub(JOURNAL_ENTRIES);
-        for old in &entries[..extra] {
-            let _ = std::fs::remove_dir_all(old);
+        let mut extra = entries.len().saturating_sub(JOURNAL_ENTRIES);
+        entries.retain(|entry| {
+            if extra == 0 || holds_a_deletion(entry) {
+                return true;
+            }
+            extra -= 1;
+            let _ = std::fs::remove_dir_all(entry);
+            false
+        });
+        let mut total = 0;
+        for (newer, entry) in entries.iter().rev().enumerate() {
+            total += size(entry);
+            if newer > 0 && total > JOURNAL_BYTES {
+                let _ = std::fs::remove_dir_all(entry);
+            }
         }
+    }
+}
+
+/// Keep `bytes` as the file `name` in a new entry of the journal at `root`, with `changes` as its
+/// `changes.txt`. Answers the file's path.
+pub fn keep_in_journal(root: &Path, name: &str, bytes: &[u8], changes: &[String]) -> std::io::Result<PathBuf> {
+    let mut journal = Journal::new(root, root);
+    let path = journal.entry()?.join(name);
+    std::fs::write(&path, bytes)?;
+    journal.lines = changes.to_vec();
+    journal.finish();
+    Ok(path)
+}
+
+/// Whether the journal at `root` keeps a file writeback deleted, which may be the only copy of it.
+pub fn journal_holds_deletion(root: &Path) -> bool {
+    let mut entries = std::fs::read_dir(root).into_iter().flatten().flatten();
+    entries.any(|entry| holds_a_deletion(&entry.path()))
+}
+
+/// Whether a journal entry keeps a file writeback deleted (a "deleted" line in its `changes.txt`).
+fn holds_a_deletion(entry: &Path) -> bool {
+    let changes = std::fs::read_to_string(entry.join("changes.txt")).unwrap_or_default();
+    changes.lines().any(|line| line.starts_with("deleted "))
+}
+
+/// The bytes of a file, or of a directory and everything in it.
+fn size(path: &Path) -> u64 {
+    match std::fs::read_dir(path) {
+        Ok(entries) => entries.flatten().map(|entry| size(&entry.path())).sum(),
+        Err(_) => std::fs::metadata(path).map_or(0, |m| m.len()),
     }
 }
 
@@ -94,8 +143,8 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::copy(from, to).map(|_| ())
 }
 
-/// `YYYYMMDD-HHMMSS-mmm` in UTC, so entries sort by time.
-fn stamp(at: SystemTime) -> String {
+/// `YYYYMMDD-HHMMSS-mmm` in UTC, so entries and folders named by it sort by time.
+pub fn stamp(at: SystemTime) -> String {
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     let (secs, millis) = (since.as_secs(), since.subsec_millis());
     let (days, rest) = (secs / 86_400, secs % 86_400);
@@ -122,5 +171,25 @@ mod tests {
         let at = UNIX_EPOCH + Duration::from_millis(1_764_512_701_123);
         assert_eq!(stamp(at), "20251130-142501-123");
         assert_eq!(stamp(UNIX_EPOCH), "19700101-000000-000");
+    }
+
+    #[test]
+    fn a_burst_of_edits_never_pushes_out_a_deletion() {
+        let root = tempfile::tempdir().unwrap();
+        let entry = |name: &str, line: &str| {
+            let dir = root.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("changes.txt"), format!("{line}\n")).unwrap();
+        };
+        entry("20000101-000000-000", "deleted src/Shop.luau");
+        entry("20000101-000000-001", "wrote src/Old.luau");
+        for i in 0..JOURNAL_ENTRIES {
+            entry(&format!("20000102-000000-{i:03}"), "wrote src/Main.luau");
+        }
+        let mut journal = Journal::new(root.path(), root.path());
+        journal.note("wrote src/New.luau".into());
+        journal.finish();
+        assert!(root.path().join("20000101-000000-000").is_dir(), "the deletion stays");
+        assert!(!root.path().join("20000101-000000-001").exists(), "the oldest edit goes");
     }
 }

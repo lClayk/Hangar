@@ -6,31 +6,55 @@
 //! Hangar Sync then brings Studio up to date. Everything else changes in Studio, and the host
 //! writes edits to synced instances back to their files (two-way sync).
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hangar_control::{
-    HostKind, LuauContext, LuauResult, OutputLine, Playtest, ReadOutput, RunLuau, StudioCall, StudioReply, StudioTool,
-    StudioWrite, SyncCall, SyncReply,
+    FilesSynced, HostKind, Level, LuauContext, LuauResult, OutputLine, Playtest, ReadOutput, Render, Rendered, RunLuau,
+    StudioCall, StudioReply, StudioTool, StudioWrite, SyncCall, SyncReply, Video,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::session::Session;
+use crate::session::{OUTSIDE, Session};
 use crate::tools::Reply;
 
 /// Lines `script read` shows at most.
 const MAX_READ_LINES: usize = 400;
+/// A render's width when none is asked for, and the most asked for (as the bridge has them).
+const RENDER_WIDTH: u32 = 768;
+const MAX_RENDER_WIDTH: u32 = 1600;
 /// Output lines a read shows at most, the newest.
 pub const OUTPUT_LINES: u32 = 200;
+/// The first warnings and errors a playtest run shows when its newest lines leave them out.
+const FIRST_PROBLEMS: u32 = 20;
 /// How long a playtest run lets its last Output reach Hangar before stopping (the bridge sends it
 /// every half second).
 const OUTPUT_SETTLE: Duration = Duration::from_millis(700);
 
+thread_local! {
+    /// Why a Studio call on this thread could not confirm Studio had the latest file edits (Rojo or
+    /// Argon syncs the place, or a tool that only reads ran while Hangar sync could not finish).
+    /// Each tool call runs on a thread of its own; `tools::run` adds the note to that tool's reply
+    /// once.
+    static UNVERIFIED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Takes the note this thread's Studio calls left (see `UNVERIFIED`).
+pub fn take_unverified() -> Option<String> {
+    UNVERIFIED.take()
+}
+
 /// Runs a Studio tool. A missing Studio, outside the app, gets how to connect one.
 pub fn call(session: &Session, tool: StudioTool, args: Value, context: LuauContext) -> Result<StudioReply, String> {
-    session.call(&StudioCall { tool, args, context }).map_err(|error| hint(session, error))
+    let reply = session.call(&StudioCall { tool, args, context }).map_err(|error| hint(session, error))?;
+    let unsynced = reply.result.get("unsynced").and_then(Value::as_str).map(str::to_string);
+    if let Some(note) = reply.unverified.clone().or(unsynced) {
+        UNVERIFIED.set(Some(note));
+    }
+    Ok(reply)
 }
 
 /// `error`, saying what to do when no Studio is connected: in the app, open the lane again (its
@@ -68,7 +92,7 @@ fn text(value: &Value) -> &str {
 fn line(cwd: &Path, name: &str, item: &Value) -> String {
     let mut out = name.to_string();
     let class = text(&item["class"]);
-    if !class.is_empty() && class != name.rsplit('/').next().unwrap_or(name) {
+    if !class.is_empty() && hangar_core::path_names(name).last().is_none_or(|last| class != last.as_str()) {
         let _ = write!(out, " [{class}]");
     }
     if let Some(file) = item["file"].as_str() {
@@ -89,10 +113,15 @@ fn wrote(out: &mut String, wrote: Option<&StudioWrite>, only_studio: bool) {
                 let _ = write!(out, "\nNot written: {skipped}");
             }
         }
-        None if only_studio => out.push_str("\nIt lives only in Studio, not in the files."),
+        None if only_studio => out.push_str(ONLY_STUDIO),
         None => {}
     }
 }
+
+/// What becomes of a change two-way sync did not write (see `wrote`).
+const ONLY_STUDIO: &str = "\nIt lives only in Studio. As a lane's Studio closes, Hangar saves the instances no file \
+                           holds to .hangar/unsaved; an edit nothing saves (a service's property, a published \
+                           lane's own instances) keeps it open instead.";
 
 /// Whether the host syncs files, so a change to something without a file is worth a note.
 fn syncs(session: &Session) -> bool {
@@ -102,16 +131,41 @@ fn syncs(session: &Session) -> bool {
 pub fn luau(session: &Session, result: LuauResult) -> Result<String, String> {
     let mut out = match (&result.ok, &result.value) {
         (true, Value::Null) => "Returned nothing.".to_string(),
+        // Text of several lines reads as it is, not as one escaped JSON string.
+        (true, Value::String(text)) if text.contains('\n') => format!("Returned:\n{text}"),
         (true, value) => format!("Returned {value}"),
         (false, Value::String(error)) => error.clone(),
         (false, value) => value.to_string(),
     };
     output_lines(&mut out, &result.output);
     wrote(&mut out, result.wrote.as_ref(), false);
+    if let Some(unverified) = &result.unverified {
+        let _ = write!(out, "\n{unverified}");
+    }
     match result.ok {
         true => Ok(out),
-        false => Err(hint(session, out)),
+        false => {
+            out.push_str(&unscriptable(&out));
+            Err(hint(session, out))
+        }
     }
+}
+
+/// What sync does with a property scripts cannot read, for Luau that failed reading one: Roblox
+/// says only "RejectCharacterDeletions is not a valid member of Workspace "Workspace"". Empty
+/// for any other error.
+fn unscriptable(error: &str) -> String {
+    let Some((head, rest)) = error.split_once(" is not a valid member of ") else { return String::new() };
+    let property = head.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or_default();
+    let class = rest.split([' ', '"']).next().unwrap_or_default();
+    if !hangar_sync::unscriptable(class, property) {
+        return String::new();
+    }
+    format!(
+        "\n{class}.{property} is a property scripts can neither read nor set, so no Studio tool or sync reaches it \
+         in an open Studio. Place files hold it: a lane built from the files has the project file's value, and sync \
+         build makes a place with it."
+    )
 }
 
 fn output_lines(out: &mut String, lines: &[OutputLine]) {
@@ -124,17 +178,37 @@ fn output_lines(out: &mut String, lines: &[OutputLine]) {
 }
 
 /// Studio's Output lines, oldest first, a run of the same line once with how many times it came.
-/// `cut` says older lines were left out.
-pub fn output(lines: &[OutputLine], cut: bool) -> String {
+/// Where a playtest printed some, each run of lines from one context (edit, server, client) starts
+/// with its name in brackets. `cut` says older lines were left out. Lines other Studio plugins
+/// printed are left out and counted at the end, unless `plugins`.
+pub fn output(lines: &[OutputLine], cut: bool, plugins: bool) -> String {
+    let theirs = lines.iter().filter(|line| line.plugin && !plugins && !in_stack(&line.text)).count();
+    let lines: Vec<&OutputLine> = lines.iter().filter(|line| plugins || !line.plugin).collect();
+    let left_out = match theirs {
+        0 => String::new(),
+        1 => "1 line from another plugin".into(),
+        n => format!("{n} lines from other plugins"),
+    };
+    let how = "studio_output with all and plugins true shows them";
     if lines.is_empty() {
-        return "No new output.".into();
+        return match theirs {
+            0 => "No new output.".into(),
+            _ => format!("No new output besides {left_out}; {how}."),
+        };
     }
     let mut out = String::new();
     if cut {
         let _ = writeln!(out, "(Only the newest {} lines.)", lines.len());
     }
-    let mut rest = lines;
+    let tagged = lines.iter().any(|line| line.context != LuauContext::Edit);
+    let mut context = None;
+    let mut rest = lines.as_slice();
     while let Some(line) = rest.first() {
+        if tagged && context != Some(line.context) {
+            context = Some(line.context);
+            let name = serde_json::to_value(line.context).ok();
+            let _ = writeln!(out, "[{}]", name.as_ref().and_then(Value::as_str).unwrap_or_default());
+        }
         // Studio prints an error's stack as lines between Stack Begin and Stack End: one line here.
         if line.text == "Stack Begin" {
             let frames: Vec<String> =
@@ -143,7 +217,8 @@ pub fn output(lines: &[OutputLine], cut: bool) -> String {
             rest = &rest[(frames.len() + 2).min(rest.len())..];
             continue;
         }
-        let run = rest.iter().take_while(|next| next.level == line.level && next.text == line.text).count();
+        let key = (line.level, &line.text, line.context);
+        let run = rest.iter().take_while(|next| (next.level, &next.text, next.context) == key).count();
         let level = serde_json::to_value(line.level).ok();
         if let Some(level) = level.as_ref().and_then(Value::as_str).filter(|level| *level != "output") {
             let _ = write!(out, "{level}: ");
@@ -155,7 +230,15 @@ pub fn output(lines: &[OutputLine], cut: bool) -> String {
         out.push('\n');
         rest = &rest[run..];
     }
+    if theirs > 0 {
+        let _ = write!(out, "({left_out} left out; {how}.)");
+    }
     out.trim_end().to_string()
+}
+
+/// Whether `text` is a line of an error's stack, which shows with the error as one line.
+fn in_stack(text: &str) -> bool {
+    text == "Stack Begin" || text == "Stack End" || text.starts_with("Script '")
 }
 
 /// "Script 'ServerScriptService.Main', Line 3" as "ServerScriptService.Main:3".
@@ -165,15 +248,37 @@ fn frame(text: &str) -> String {
 }
 
 /// Studio's Output since the session last read it (or all Hangar keeps, with `all`), at most
-/// `limit` lines, the newest.
-pub fn read_output(session: &Session, all: bool, limit: Option<u32>) -> Result<String, String> {
-    let limit = limit.unwrap_or(OUTPUT_LINES);
+/// `limit` lines, the newest, only those at least as severe as `level` when given, and those
+/// other plugins printed only with `plugins`.
+pub fn read_output(
+    session: &Session,
+    all: bool,
+    limit: Option<u32>,
+    level: Option<Level>,
+    plugins: bool,
+) -> Result<String, String> {
     let after = if all { None } else { Some(session.output_seen()) };
-    let lines = session.call(&ReadOutput { after, limit: Some(limit) })?.lines;
+    let (lines, cut) = newest(session, after, limit.unwrap_or(OUTPUT_LINES), level)?;
     if let Some(last) = lines.last() {
         session.saw_output(last.seq);
     }
-    Ok(output(&lines, lines.len() as u32 >= limit))
+    Ok(output(&lines, cut, plugins))
+}
+
+/// The newest `limit` Output lines after `after` (at least as severe as `level`), and whether older
+/// ones were left out: one more is asked for, to tell.
+fn newest(
+    session: &Session,
+    after: Option<u64>,
+    limit: u32,
+    level: Option<Level>,
+) -> Result<(Vec<OutputLine>, bool), String> {
+    let mut lines = session.call(&ReadOutput { after, limit: Some(limit + 1), level, oldest: false })?.lines;
+    let cut = lines.len() > limit as usize;
+    if cut {
+        lines = lines.split_off(lines.len() - limit as usize);
+    }
+    Ok((lines, cut))
 }
 
 /// The `playtest` tool's actions.
@@ -200,6 +305,12 @@ pub struct PlaytestArgs {
     code: Option<String>,
     #[serde(default)]
     client_code: Option<String>,
+    /// Run `code` and `client_code` among the game's scripts, as `run_luau` game does.
+    #[serde(default)]
+    game: bool,
+    /// Seconds `code` and `client_code` may each run, as `run_luau` timeout.
+    #[serde(default)]
+    timeout: Option<u64>,
     /// Test args the playtest starts with.
     #[serde(default)]
     args: Option<Value>,
@@ -237,14 +348,16 @@ pub fn playtest(session: &Session, args: PlaytestArgs) -> Result<String, String>
                 call(session, StudioTool::Test, json!({ "args": test_args }), LuauContext::Edit)?;
             }
             let players = args.players.unwrap_or(1);
-            session.call(&Playtest::Start { players }).map_err(|error| hint(session, error))?;
-            Ok(match players {
+            let (_, note) = start(session, players).inspect_err(|_| forget_args(session, &args))?;
+            let running = match players {
+                0 => "Playtest running, the server only. It takes context server.".to_string(),
                 1 => "Playtest running, solo. Its server takes context server, its client context client.".into(),
                 players => format!(
                     "Playtest running: a server and {players} clients. Its server takes context server, a client \
                      context client with player."
                 ),
-            })
+            };
+            Ok(format!("{running} {note}").trim_end().to_string())
         }
         PlaytestAction::Stop => {
             if let Some(value) = &args.value {
@@ -257,7 +370,7 @@ pub fn playtest(session: &Session, args: PlaytestArgs) -> Result<String, String>
         }
         PlaytestAction::Status => match call(session, StudioTool::Players, json!({}), LuauContext::Server) {
             Ok(reply) => Ok(format!("Playtest running. {}", players_line(&reply.result["players"]))),
-            Err(error) if error.starts_with("No playtest is running") => Ok("No playtest is running.".into()),
+            Err(error) if ended(&error) => Ok("No playtest is running.".into()),
             Err(error) => Err(error),
         },
         PlaytestAction::Add => {
@@ -270,6 +383,18 @@ pub fn playtest(session: &Session, args: PlaytestArgs) -> Result<String, String>
             Ok(format!("{}'s client leaves the playtest.", text(&reply.result["leaving"])))
         }
         PlaytestAction::Simulate => simulate(session, &args),
+    }
+}
+
+/// Whether a playtest call failed because no playtest runs (any more).
+fn ended(error: &str) -> bool {
+    error.starts_with("No playtest is running")
+}
+
+/// Drop the test args set for a playtest that did not start, so the next one does not take them.
+fn forget_args(session: &Session, args: &PlaytestArgs) {
+    if args.args.is_some() {
+        let _ = call(session, StudioTool::Test, json!({ "args": {} }), LuauContext::Edit);
     }
 }
 
@@ -377,6 +502,7 @@ fn ran(out: &mut String, who: &str, ran: Result<LuauResult, String>) {
         Ok(result) => {
             match (result.ok, &result.value) {
                 (true, Value::Null) => _ = write!(out, "\n{who} returned nothing."),
+                (true, Value::String(text)) if text.contains('\n') => _ = write!(out, "\n{who} returned:\n{text}"),
                 (true, value) => _ = write!(out, "\n{who} returned {value}"),
                 (false, value) => {
                     let _ = write!(out, "\n{who} failed: {}", value.as_str().map_or(value.to_string(), str::to_string));
@@ -394,20 +520,23 @@ fn ran(out: &mut String, who: &str, ran: Result<LuauResult, String>) {
     }
 }
 
-/// Start a playtest, wait until its players have joined and spawned, then `seconds` more, run
-/// `code` in its server and `client_code` in each client, stop it whatever happened, and answer
-/// with each result and what the playtest printed.
-fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String> {
-    let players = args.players.unwrap_or(1);
-    let seconds = args.seconds.unwrap_or(0).min(MAX_RUN_SECONDS);
-    if let Some(test_args) = &args.args {
-        call(session, StudioTool::Test, json!({ "args": test_args }), LuauContext::Edit)?;
+/// Start a playtest with `players` (0: the server only) and wait until they have joined and spawned,
+/// PLAYER_WAIT at most. Answers their names and a note on how loading went, and on whether the
+/// playtest has the latest file edits when Hangar cannot tell (empty with nothing to say).
+fn start(session: &Session, players: u8) -> Result<(Vec<String>, String), String> {
+    let started = session.call(&Playtest::Start { players }).map_err(|error| hint(session, error))?;
+    let (names, loaded) = wait_for_players(session, players);
+    let note = [loaded, started.unverified.unwrap_or_default()].join(" ");
+    Ok((names, note.trim().to_string()))
+}
+
+/// The names of a starting playtest's `players` once they joined and spawned, and how that went.
+fn wait_for_players(session: &Session, players: u8) -> (Vec<String>, String) {
+    if players == 0 {
+        return (Vec::new(), String::new());
     }
-    let before = session.call(&ReadOutput { after: None, limit: Some(1) })?.lines;
-    let mark = before.last().map_or(0, |line| line.seq).max(session.output_seen());
-    session.call(&Playtest::Start { players }).map_err(|error| hint(session, error))?;
     let wait = json!({ "count": players, "timeout": PLAYER_WAIT });
-    let (names, loaded) = match call(session, StudioTool::Players, wait, LuauContext::Server) {
+    match call(session, StudioTool::Players, wait, LuauContext::Server) {
         Ok(reply) => {
             let list = &reply.result["players"];
             let names: Vec<String> =
@@ -423,33 +552,75 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
             (Vec::new(), format!("Waited {OLD_BRIDGE_WAIT} s; this Studio's bridge cannot say when players load."))
         }
         Err(error) => (Vec::new(), format!("Could not tell whether players loaded: {error}")),
-    };
+    }
+}
+
+/// How a playtest run ended.
+enum Ended {
+    /// Hangar stopped it.
+    Stopped,
+    /// The game ended it (StudioTestService:EndTest), as a test runner does.
+    Itself,
+    /// Stopping it failed, with why.
+    Failed(String),
+}
+
+/// Start a playtest, wait until its players have joined and spawned, then `seconds` more, run
+/// `code` in its server and `client_code` in each client, stop it whatever happened, and answer
+/// with each result, what the playtest returned and what it printed. A game that ends the playtest
+/// itself skips what is left, and its result is answered.
+fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String> {
+    let players = args.players.unwrap_or(1);
+    let seconds = args.seconds.unwrap_or(0).min(MAX_RUN_SECONDS);
+    if let Some(test_args) = &args.args {
+        call(session, StudioTool::Test, json!({ "args": test_args }), LuauContext::Edit)?;
+    }
+    let before = session.call(&ReadOutput { after: None, limit: Some(1), level: None, oldest: false })?.lines;
+    let mark = before.last().map_or(0, |line| line.seq).max(session.output_seen());
+    let (names, loaded) = start(session, players).inspect_err(|_| {
+        // One that got going after all ends too.
+        let _ = session.call(&Playtest::Stop);
+        forget_args(session, args);
+    })?;
     std::thread::sleep(Duration::from_secs(seconds));
-    let server = args
-        .code
-        .clone()
-        .map(|code| session.call(&RunLuau { code, context: LuauContext::Server, player: None, game: false }));
+    let over = || call(session, StudioTool::Players, json!({}), LuauContext::Server).is_err_and(|e| ended(&e));
+    let mut itself = over();
+    let server = args.code.clone().filter(|_| !itself);
+    let (game, timeout) = (args.game, args.timeout);
+    let luau = |code: String, context, player: Option<String>| RunLuau { code, context, player, game, timeout };
+    let server = server.map(|code| session.call(&luau(code, LuauContext::Server, None)));
     let mut clients = Vec::new();
-    if let Some(code) = &args.client_code {
+    if let Some(code) = args.client_code.as_ref().filter(|_| !itself) {
         let targets: Vec<Option<String>> =
             if names.is_empty() { vec![None] } else { names.iter().cloned().map(Some).collect() };
         for player in targets {
-            let call =
-                RunLuau { code: code.clone(), context: LuauContext::Client, player: player.clone(), game: false };
+            let call = luau(code.clone(), LuauContext::Client, player.clone());
             let who = player.map_or("The client".to_string(), |name| format!("{name}'s client"));
             clients.push((who, session.call(&call)));
         }
     }
-    let ended = args
-        .value
-        .as_ref()
-        .map(|value| call(session, StudioTool::Test, json!({ "value": value }), LuauContext::Server));
+    // The end value is the playtest's only when Hangar ends it.
+    let value = args.value.as_ref().filter(|_| !itself);
+    let value = value.map(|value| call(session, StudioTool::Test, json!({ "value": value }), LuauContext::Server));
     std::thread::sleep(OUTPUT_SETTLE);
-    let stopped = session.call(&Playtest::Stop);
-    let who = if players == 1 { "solo".to_string() } else { format!("with {players} players") };
-    let mut out = match &stopped {
-        Ok(_) => format!("Played {who}, then stopped. {loaded}"),
-        Err(error) => format!("Played {who}, but it did not stop: {error}. {loaded}"),
+    itself = itself || over();
+    let end = match itself {
+        true => Ended::Itself,
+        false => match session.call(&Playtest::Stop) {
+            Ok(_) => Ended::Stopped,
+            Err(error) if ended(&error) => Ended::Itself,
+            Err(error) => Ended::Failed(error),
+        },
+    };
+    let who = match players {
+        0 => "the server only".to_string(),
+        1 => "solo".into(),
+        players => format!("with {players} players"),
+    };
+    let mut out = match &end {
+        Ended::Stopped => format!("Played {who}, then stopped. {loaded}"),
+        Ended::Itself => format!("Played {who}; the game ended the playtest itself. {loaded}"),
+        Ended::Failed(error) => format!("Played {who}, but it did not stop: {error}. {loaded}"),
     };
     if seconds > 0 {
         let _ = write!(out, " Ran {seconds} s more before the code.");
@@ -460,19 +631,32 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
     for (who, result) in clients {
         ran(&mut out, &who, result);
     }
-    match ended {
-        Some(Err(error)) => _ = write!(out, "\nThe end value was not set: {error}"),
-        Some(Ok(_)) if stopped.is_ok() => returned(session, &mut out),
-        _ => {}
+    if let Some(Err(error)) = value {
+        let _ = write!(out, "\nThe end value was not set: {error}");
     }
-    let lines = session.call(&ReadOutput { after: Some(mark), limit: Some(OUTPUT_LINES) })?.lines;
+    if !matches!(end, Ended::Failed(_)) {
+        returned(session, &mut out);
+    }
+    let (lines, cut) = newest(session, Some(mark), OUTPUT_LINES, None)?;
     if let Some(last) = lines.last() {
         session.saw_output(last.seq);
+    }
+    // A game that prints a lot pushes its first warnings and errors, often the ones that matter,
+    // out of the newest lines, so those come first.
+    if cut {
+        let shown = lines.first().map_or(u64::MAX, |line| line.seq);
+        let read =
+            ReadOutput { after: Some(mark), limit: Some(FIRST_PROBLEMS), level: Some(Level::Warning), oldest: true };
+        let first = session.call(&read)?.lines.into_iter().filter(|line| line.seq < shown && !line.plugin);
+        let first: Vec<OutputLine> = first.collect();
+        if !first.is_empty() {
+            let _ = write!(out, "\nFirst warnings and errors:\n{}", output(&first, false, false));
+        }
     }
     match lines.is_empty() {
         true => out.push_str("\nNo output."),
         false => {
-            let _ = write!(out, "\nOutput:\n{}", output(&lines, lines.len() as u32 >= OUTPUT_LINES));
+            let _ = write!(out, "\nOutput:\n{}", output(&lines, cut, false));
         }
     }
     Ok(out)
@@ -494,6 +678,7 @@ pub enum ProfileAction {
     Script,
     Memory,
     Scene,
+    Microprofiler,
 }
 
 #[derive(Deserialize)]
@@ -503,11 +688,14 @@ pub struct ProfileArgs {
     context: LuauContext,
     #[serde(default)]
     file: Option<String>,
+    #[serde(default)]
+    dump: Option<String>,
 }
 
-/// The `profile` tool: the script profiler, memory by tag, or the scene's cost.
+/// The `profile` tool: the script profiler, memory by tag, the scene's cost, or MicroProfiler.
 pub fn profile(session: &Session, args: ProfileArgs, mut raw: Value) -> Result<String, String> {
     match args.action {
+        ProfileAction::Microprofiler => microprofiler(session, &args, raw),
         ProfileAction::Script => {
             if args.file.is_some() {
                 raw["raw"] = json!(true);
@@ -526,10 +714,10 @@ pub fn profile(session: &Session, args: ProfileArgs, mut raw: Value) -> Result<S
                 let _ = write!(out, "\n{:>9} us  {}{at}", f["us"].as_f64().unwrap_or(0.0).round(), text(&f["name"]));
             }
             if let Some(file) = &args.file {
-                let path = session.cwd().join(file);
+                let path = session.file(file).ok_or_else(|| format!("file {OUTSIDE}"))?;
                 std::fs::write(&path, text(&result["raw"]))
                     .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
-                let _ = write!(out, "\nRaw profile: {}", shown(session.cwd(), &path.to_string_lossy()));
+                let _ = write!(out, "\nRaw profile: {}", shown(&session.folder(), &path.to_string_lossy()));
             }
             Ok(out)
         }
@@ -553,6 +741,152 @@ pub fn profile(session: &Session, args: ProfileArgs, mut raw: Value) -> Result<S
             Ok(scene_text(&result))
         }
     }
+}
+
+/// MicroProfiler captures kept in the data folder's `microprofiler`; older ones are deleted as new
+/// ones are saved.
+const KEPT_CAPTURES: usize = 10;
+
+/// `profile action microprofiler`: record the engine's frame timings (Edit mode, or a playtest's
+/// server or client) or read a dump (`dump`, a file in the working directory or a capture saved
+/// before, read in Edit mode), and sum them up. A recording, a client's too, is saved as a .gprx in
+/// the data folder's `microprofiler`, the newest KEPT_CAPTURES kept.
+fn microprofiler(session: &Session, args: &ProfileArgs, mut raw: Value) -> Result<String, String> {
+    use base64::Engine as _;
+    let captures = hangar_core::data_dir().map(|dir| dir.join("microprofiler"));
+    let mut context = args.context;
+    let mut source = None;
+    if let Some(dump) = &args.dump {
+        let folder = session.folder();
+        let saved = captures.as_deref().and_then(|captures| hangar_sync::inside(captures, Path::new(dump)));
+        let path = [session.file(dump), saved]
+            .into_iter()
+            .flatten()
+            .find(|path| path.is_file())
+            .ok_or("dump names no file in your working directory, the system's temp folder or Hangar's captures")?;
+        let bytes = std::fs::read(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        if bytes.len() > hangar_control::MAX_MODEL {
+            return Err(format!("dump takes files up to {} MB", hangar_control::MAX_MODEL / (1024 * 1024)));
+        }
+        raw["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
+        // Read in Edit mode, whatever runs: the dump holds what it measured.
+        context = LuauContext::Edit;
+        source = Some(shown(&folder, &path.to_string_lossy()));
+    }
+    if let Some(object) = raw.as_object_mut() {
+        object.remove("dump");
+    }
+    let result = call(session, StudioTool::Microprofiler, raw, context)?.result;
+    let mut out = microprofiler_text(&result, source.as_deref(), context);
+    if let Some(data) = result["data"].as_str() {
+        let captures = captures.ok_or("No data folder found; set HANGAR_DATA_DIR")?;
+        let capture = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| format!("Studio sent a damaged capture: {e}"))?;
+        let path = save_capture(&captures, &capture, context)?;
+        let _ = write!(
+            out,
+            "\nCapture: {} (the newest {KEPT_CAPTURES} are kept; dump reads it again).",
+            shown(&session.folder(), &path.to_string_lossy())
+        );
+    } else if let Some(unsaved) = result["unsaved"].as_str() {
+        let _ = write!(out, "\nNot saved: {unsaved}.");
+    }
+    Ok(out)
+}
+
+/// Save a capture as `<folder>/<milliseconds>-<context>.gprx`, then delete all but the newest
+/// KEPT_CAPTURES there.
+fn save_capture(folder: &Path, capture: &[u8], context: LuauContext) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+    let peer = match context {
+        LuauContext::Edit => "edit",
+        LuauContext::Server => "server",
+        LuauContext::Client => "client",
+    };
+    let path = folder.join(format!("{at}-{peer}.gprx"));
+    std::fs::write(&path, capture).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    let mut kept: Vec<PathBuf> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "gprx"))
+        .collect();
+    // Named by the time they were saved, so the newest sort last.
+    kept.sort_by_key(|path| {
+        let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+        stem.split('-').next().and_then(|at| at.parse::<u128>().ok()).unwrap_or(0)
+    });
+    for old in kept.iter().rev().skip(KEPT_CAPTURES) {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(path)
+}
+
+/// A MicroProfiler summary (see MicroProfiler.luau) as text: what was read, frame times, then the
+/// scopes by self time, one per line.
+fn microprofiler_text(result: &Value, dump: Option<&str>, context: LuauContext) -> String {
+    let number = |key: &str| result[key].as_f64().unwrap_or(0.0);
+    let frames = result["frames"].as_u64().unwrap_or(0);
+    let peer = match context {
+        LuauContext::Edit => "Studio",
+        LuauContext::Server => "the playtest's server",
+        LuauContext::Client => "a client",
+    };
+    let mut out = match dump {
+        Some(dump) => format!("Read {dump}: {frames} frames ({} s).", number("seconds")),
+        None => format!("Recorded {} s in {peer}: {frames} frames ({} s).", number("recorded"), number("seconds")),
+    };
+    let _ = write!(
+        out,
+        " Frame time: {} ms mean, {} median, {} p95, {} max (absolute frame {}).",
+        number("mean"),
+        number("median"),
+        number("p95"),
+        number("max"),
+        result["worst"]
+    );
+    // Studio draws about 15 frames a second while its window is not in front.
+    if frames >= 5 && (63.0..=70.0).contains(&number("median")) {
+        out.push_str(
+            " About 15 frames a second is how fast Studio draws while its window is not in front (a hidden lane's \
+             never is), so the frame time says little here; the scopes still count.",
+        );
+    }
+    let read = result["read"].as_u64().unwrap_or(frames);
+    if read < frames {
+        let _ = write!(out, "\nReading stopped after {read} of the {frames} frames, so the scopes cover those.");
+    }
+    if let Some(note) = result["note"].as_str() {
+        let _ = write!(out, "\n{note}");
+    }
+    let scopes = result["scopes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if scopes.is_empty() {
+        out.push_str("\nNo scopes matched.");
+        return out;
+    }
+    let per = read.max(1) as f64;
+    out.push_str(
+        "\nScopes by self time (without the scopes they entered), over every CPU thread: ms in all, ms a frame, \
+         calls:",
+    );
+    for scope in scopes {
+        let own = scope["self"].as_f64().unwrap_or(0.0);
+        let name = match text(&scope["group"]) {
+            "" => text(&scope["name"]).to_string(),
+            group => format!("{group}/{}", text(&scope["name"])),
+        };
+        let calls = scope["count"].as_u64().unwrap_or(0);
+        let _ = write!(out, "\n{own:>9.2} {:>7.2} {calls:>7}  {name}", own / per);
+    }
+    let left = result["listed"].as_u64().unwrap_or(0).saturating_sub(scopes.len() as u64);
+    let skipped = result["skipped"].as_u64().unwrap_or(0);
+    if left + skipped > 0 {
+        let _ = write!(out, "\n{left} more, and {skipped} idle or filtered out.");
+    }
+    out
 }
 
 /// SceneAnalysisService's reports as indented lines: each node's name and size (or sizes).
@@ -588,10 +922,15 @@ fn scene_text(result: &Value) -> String {
     out
 }
 
-/// The `breakpoint` tool.
-pub fn breakpoint(session: &Session, args: Value) -> Result<String, String> {
+/// The `breakpoint` tool. A breakpoint goes on unless `pause` is true: one that pauses holds the
+/// playtest until someone resumes it in Studio. Sent explicitly, so older bridges agree.
+pub fn breakpoint(session: &Session, mut args: Value) -> Result<String, String> {
     let context: LuauContext =
         args.get("context").cloned().map(serde_json::from_value).transpose().map_err(invalid)?.unwrap_or_default();
+    if let Some(args) = args.as_object_mut() {
+        let pause = args.get("pause").and_then(Value::as_bool).unwrap_or(false);
+        args.insert("pause".into(), json!(pause));
+    }
     let result = call(session, StudioTool::Breakpoint, args, context)?.result;
     let point = |b: &Value| {
         let kind = if b["log"].is_string() { "Logpoint" } else { "Breakpoint" };
@@ -601,6 +940,9 @@ pub fn breakpoint(session: &Session, args: Value) -> Result<String, String> {
         }
         if let Some(log) = b["log"].as_str() {
             let _ = write!(line, ", logs {log}");
+        }
+        if b["pause"].as_bool() == Some(true) {
+            line.push_str(", pauses (resume it in Studio)");
         }
         if b["verified"].as_bool() == Some(false) {
             let _ = write!(line, " (not verified: {})", text(&b["message"]));
@@ -657,7 +999,7 @@ pub fn asset(session: &Session, args: AssetArgs, mut raw: Value) -> Result<Reply
         AssetAction::Preview => {
             need()?;
             let result = call(session, StudioTool::Preview, raw, LuauContext::Edit)?.result;
-            let shown = tree(session.cwd(), &result)
+            let shown = tree(&session.folder(), &result)
                 .replace("Pass a deeper path, or a larger depth or limit,", "Pass a larger depth (at most 10)");
             let mut out = format!("{} instances:\n{shown}", result["total"]);
             let scripts = result["scripts"].as_array().cloned().unwrap_or_default();
@@ -676,7 +1018,7 @@ pub fn asset(session: &Session, args: AssetArgs, mut raw: Value) -> Result<Reply
             let result = &reply.result;
             let inserted = result["inserted"].as_array().cloned().unwrap_or_default();
             let lines: Vec<String> =
-                inserted.iter().map(|item| line(session.cwd(), text(&item["path"]), item)).collect();
+                inserted.iter().map(|item| line(&session.folder(), text(&item["path"]), item)).collect();
             let mut out = format!("Inserted {}", lines.join(", "));
             if let Some(stripped) = result["stripped"].as_array() {
                 let _ = write!(out, "\nTook out {} scripts (pass keep to insert them):", stripped.len());
@@ -694,7 +1036,7 @@ pub fn asset(session: &Session, args: AssetArgs, mut raw: Value) -> Result<Reply
                 raw["size"] = studs;
             }
             let reply = call(session, StudioTool::Generate, raw, args.context)?;
-            let mut out = format!("Generated {}", line(session.cwd(), text(&reply.result["path"]), &reply.result));
+            let mut out = format!("Generated {}", line(&session.folder(), text(&reply.result["path"]), &reply.result));
             wrote(&mut out, reply.wrote.as_ref(), syncs(session));
             out
         }
@@ -714,15 +1056,23 @@ fn script_lines(scripts: &[Value]) -> String {
 
 pub fn tree(cwd: &Path, result: &Value) -> String {
     fn node(out: &mut String, cwd: &Path, item: &Value, depth: usize, parent: Option<&str>, cut: &mut bool) {
-        let name = text(&item["name"]);
+        let base = text(&item["name"]);
+        // Where siblings of other classes share its name, the index a path takes (bridge 20).
+        let name = match item["nth"].as_u64() {
+            Some(nth) => format!("{base}[{nth}]"),
+            None => base.to_string(),
+        };
         let mut entry = Value::Object(item.as_object().cloned().unwrap_or_default());
         // A file shows where it starts, not on everything inside it.
         if item["file"].as_str().is_some_and(|file| Some(file) == parent) {
             entry["file"] = Value::Null;
         }
-        let _ = write!(out, "{}{}", "  ".repeat(depth), line(cwd, name, &entry));
+        let _ = write!(out, "{}{}", "  ".repeat(depth), line(cwd, &name, &entry));
         if let Some(count) = item["count"].as_u64() {
             let _ = write!(out, "  x{count}");
+            if let Some(named) = item["named"].as_u64() {
+                let _ = write!(out, " ({base}[1] to {base}[{named}])");
+            }
         }
         if let Some(more) = item["more"].as_u64() {
             *cut = true;
@@ -873,63 +1223,129 @@ struct Op {
     action: InstanceAction,
 }
 
-/// A change to instances in Studio, or several (`ops`) in one undo step.
+/// A change to instances in Studio, or several (`ops`) in one undo step. A save in ops runs on its
+/// own, in its turn, between the undo steps of the ops around it.
 pub fn instance(session: &Session, mut args: Value) -> Result<String, String> {
     // Beside ops, a top-level action means nothing; agents send "set" or "ops" there.
     if let Some(args) = args.as_object_mut().filter(|args| args.contains_key("ops")) {
         args.remove("action");
     }
     let InstanceArgs { action, ops, context } = serde_json::from_value(args.clone()).map_err(invalid)?;
-    match action {
-        Some(InstanceAction::Save) if ops.is_none() => return save_model(session, args, context),
-        Some(InstanceAction::Load) if ops.is_none() => return load_model(session, args, context),
-        _ => {}
+    match (action, ops) {
+        (Some(InstanceAction::Save), None) => save_model(session, args, context),
+        (Some(InstanceAction::Load), None) => load_model(session, args, context),
+        (_, Some(ops)) if ops.is_empty() => Err("ops is empty".into()),
+        (_, Some(ops)) if ops.iter().any(|op| matches!(op.action, InstanceAction::Save)) => {
+            in_turn(session, &args, &ops, context)
+        }
+        (_, Some(ops)) => {
+            let actions = ops.iter().map(|op| op.action).collect();
+            change_with(session, StudioTool::Batch, actions, loaded_ops(session, args)?, context)
+        }
+        (Some(action), None) => change_with(session, action.tool(), vec![action], args, context),
+        (None, None) => Err("instance needs action, or ops".into()),
     }
-    if ops
-        .as_ref()
-        .is_some_and(|ops| ops.iter().any(|op| matches!(op.action, InstanceAction::Save | InstanceAction::Load)))
-    {
-        return Err("save and load run on their own, not in ops".into());
+}
+
+/// `ops` with a save among them: each save on its own, and each run of other ops between them as
+/// one batch, in order. Stops at the first that fails, saying what was done before it.
+fn in_turn(session: &Session, args: &Value, ops: &[Op], context: LuauContext) -> Result<String, String> {
+    let raw = args["ops"].as_array().cloned().unwrap_or_default();
+    let mut done: Vec<String> = Vec::new();
+    let mut start = 0;
+    while start < ops.len() {
+        let saving = matches!(ops[start].action, InstanceAction::Save);
+        let next_save = ops[start + 1..].iter().position(|op| matches!(op.action, InstanceAction::Save));
+        let end = if saving { start + 1 } else { next_save.map_or(ops.len(), |at| start + 1 + at) };
+        let step = match saving {
+            true => save_model(session, raw[start].clone(), context),
+            false => {
+                let actions = ops[start..end].iter().map(|op| op.action).collect();
+                loaded_ops(session, json!({ "ops": raw[start..end] }))
+                    .and_then(|batch| change_with(session, StudioTool::Batch, actions, batch, context))
+            }
+        };
+        match step {
+            Ok(text) => done.push(text),
+            Err(error) if done.is_empty() => return Err(error),
+            Err(error) => return Err(format!("{}\nThen op {} failed: {error}", done.join("\n"), start + 1)),
+        }
+        start = end;
     }
-    let (tool, actions) = match (action, ops) {
-        (_, Some(ops)) if ops.is_empty() => return Err("ops is empty".into()),
-        (_, Some(ops)) => (StudioTool::Batch, ops.iter().map(|op| op.action).collect()),
-        (Some(action), None) => (action.tool(), vec![action]),
-        (None, None) => return Err("instance needs action, or ops".into()),
-    };
+    Ok(done.join("\n"))
+}
+
+/// A batch's ops with each load's model file read into its `data`, as the bridge takes it.
+fn loaded_ops(session: &Session, mut args: Value) -> Result<Value, String> {
+    let mut total = 0;
+    for op in args["ops"].as_array_mut().into_iter().flatten() {
+        if op["action"] == "load" {
+            let (data, size) = model_data(session, op)?;
+            total += size;
+            op["data"] = json!(data);
+            if let Some(op) = op.as_object_mut() {
+                op.remove("file");
+            }
+        }
+    }
+    if total > hangar_control::MAX_MODEL {
+        return Err(format!(
+            "The model files come to {} MB; one call loads up to {} MB. Load them over several calls.",
+            total.div_ceil(1024 * 1024),
+            hangar_control::MAX_MODEL / (1024 * 1024)
+        ));
+    }
+    Ok(args)
+}
+
+/// Run a change (`tool`, the `actions` it holds) and say what it did and wrote.
+fn change_with(
+    session: &Session,
+    tool: StudioTool,
+    actions: Vec<InstanceAction>,
+    mut args: Value,
+    context: LuauContext,
+) -> Result<String, String> {
     unset_nulls(&mut args);
     let reply = call(session, tool, args, context)?;
     let results = match tool {
         StudioTool::Batch => reply.result["results"].as_array().cloned().unwrap_or_default(),
         _ => vec![reply.result.clone()],
     };
-    let cwd = session.cwd();
+    let cwd = &session.folder();
     let changes: Vec<String> =
         actions.iter().zip(&results).map(|(action, result)| change(cwd, *action, result)).collect();
     let mut out = changes.join("\n");
-    if context == LuauContext::Server {
+    if context != LuauContext::Edit {
         out.push_str("\nIn the running playtest only; it ends with the playtest.");
     } else {
         // A change to one instance that has no file lives only in Studio.
         let unfiled = results.iter().any(|result| result["path"].is_string() && result["file"].is_null());
         let single = actions.iter().any(|action| !matches!(action, InstanceAction::Delete));
         wrote(&mut out, reply.wrote.as_ref(), syncs(session) && single && unfiled);
+        // Rojo and Argon (whose results come unverified) never write Studio's changes to files.
+        let filed = results.iter().any(|result| result["file"].is_string());
+        if filed && reply.wrote.is_none() && reply.unverified.is_some() {
+            out.push_str("\nIts file was not changed, so its next sync can undo this; edit the file instead.");
+        }
     }
     Ok(out)
 }
 
-/// Attributes set to null, which removes them, travel as `unset` (their names): a Luau table drops
-/// JSON nulls.
+/// Attributes set to null, which removes them, travel as `unset` (their names), and properties set
+/// to null (a PrimaryPart cleared) as `clear` (bridge 20): a Luau table drops JSON nulls.
 fn unset_nulls(args: &mut Value) {
     if let Some(ops) = args.get_mut("ops").and_then(Value::as_array_mut) {
         ops.iter_mut().for_each(unset_nulls);
     }
-    let Some(attributes) = args.get_mut("attributes").and_then(Value::as_object_mut) else { return };
-    let removed: Vec<String> =
-        attributes.iter().filter(|(_, value)| value.is_null()).map(|(name, _)| name.clone()).collect();
-    if !removed.is_empty() {
-        attributes.retain(|_, value| !value.is_null());
-        args["unset"] = json!(removed);
+    for (values, names) in [("attributes", "unset"), ("properties", "clear")] {
+        let Some(map) = args.get_mut(values).and_then(Value::as_object_mut) else { continue };
+        let nulls: Vec<String> =
+            map.iter().filter(|(_, value)| value.is_null()).map(|(name, _)| name.clone()).collect();
+        if !nulls.is_empty() {
+            map.retain(|_, value| !value.is_null());
+            args[names] = json!(nulls);
+        }
     }
 }
 
@@ -959,14 +1375,23 @@ fn change(cwd: &Path, action: InstanceAction, result: &Value) -> String {
             let them = if removed.len() == 1 { "it" } else { "them" };
             format!("Removed {}. Undo in Studio brings {them} back.", removed.join(", "))
         }
-        InstanceAction::Save | InstanceAction::Load => String::new(),
+        InstanceAction::Load => {
+            let loaded: Vec<String> = result["loaded"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| line(cwd, text(&item["path"]), item))
+                .collect();
+            format!("Loaded {}", loaded.join(", "))
+        }
+        InstanceAction::Save => String::new(),
     }
 }
 
 /// The model file an agent names, in its working directory, and whether it is XML (.rbxmx).
 fn model_file(session: &Session, args: &Value) -> Result<(std::path::PathBuf, bool), String> {
     let file = args["file"].as_str().ok_or("Give file, a .rbxm or .rbxmx")?;
-    let path = session.cwd().join(file);
+    let path = session.file(file).ok_or_else(|| format!("file {OUTSIDE}"))?;
     match path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase).as_deref() {
         Some("rbxm") => Ok((path, false)),
         Some("rbxmx") => Ok((path, true)),
@@ -993,21 +1418,37 @@ fn save_model(session: &Session, args: Value, context: LuauContext) -> Result<St
     }
     std::fs::write(&path, &bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
     let count = saved["count"].as_u64().unwrap_or(0);
-    Ok(format!("Saved {count} instances (with all they hold) to {}.", shown(session.cwd(), &path.to_string_lossy())))
+    Ok(format!(
+        "Saved {count} instances (with all they hold) to {}.",
+        shown(&session.folder(), &path.to_string_lossy())
+    ))
+}
+
+/// The model file a load names (`file`), as the bridge takes it: binary, base64. Answers its size too.
+fn model_data(session: &Session, args: &Value) -> Result<(String, usize), String> {
+    use base64::Engine as _;
+    let (path, xml) = model_file(session, args)?;
+    if !args["parent"].is_string() {
+        return Err("load needs parent".into());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let model = if xml { to_binary(&bytes)? } else { bytes };
+    if model.len() > hangar_control::MAX_MODEL {
+        return Err(format!(
+            "{} is {} MB; instance load takes models up to {} MB. Split it into smaller model files.",
+            shown(&session.folder(), &path.to_string_lossy()),
+            model.len().div_ceil(1024 * 1024),
+            hangar_control::MAX_MODEL / (1024 * 1024)
+        ));
+    }
+    Ok((base64::engine::general_purpose::STANDARD.encode(&model), model.len()))
 }
 
 /// Put a model file's instances under `parent`, one undo step; synced ones are written to files.
 fn load_model(session: &Session, args: Value, context: LuauContext) -> Result<String, String> {
-    use base64::Engine as _;
-    let (path, xml) = model_file(session, &args)?;
-    let parent = args["parent"].as_str().ok_or("load needs parent")?;
-    let bytes = std::fs::read(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-    let model = if xml { to_binary(&bytes)? } else { bytes };
-    let data = base64::engine::general_purpose::STANDARD.encode(model);
-    let reply = call(session, StudioTool::Load, json!({ "parent": parent, "data": data }), context)?;
-    let loaded = reply.result["loaded"].as_array().cloned().unwrap_or_default();
-    let lines: Vec<String> = loaded.iter().map(|item| line(session.cwd(), text(&item["path"]), item)).collect();
-    let mut out = format!("Loaded {}", lines.join(", "));
+    let (data, _) = model_data(session, &args)?;
+    let reply = call(session, StudioTool::Load, json!({ "parent": args["parent"], "data": data }), context)?;
+    let mut out = change(&session.folder(), InstanceAction::Load, &reply.result);
     if context == LuauContext::Edit {
         wrote(&mut out, reply.wrote.as_ref(), syncs(session));
     }
@@ -1111,25 +1552,38 @@ impl ScriptCall {
 struct Script {
     head: String,
     source: String,
-    file: Option<std::path::PathBuf>,
+    file: Option<PathBuf>,
+    /// A Luau file it syncs from outside the session's folders (another game's, say), which
+    /// `script` never reads or writes: it reads Studio's source and refuses edits.
+    outside: Option<PathBuf>,
     /// Whether it comes from some file, a Luau one or not.
     synced: bool,
 }
 
 impl Script {
-    fn read(session: &Session, path: &str) -> Result<Script, String> {
-        let reply = call(session, StudioTool::Source, json!({ "path": path }), LuauContext::Edit)?;
-        Ok(Script::from(session.cwd(), &reply.result))
+    /// The script at `path`; `strict` (bridge 20) refuses a path several same-named siblings share,
+    /// as for an edit.
+    fn read(session: &Session, path: &str, strict: bool) -> Result<Script, String> {
+        let reply = call(session, StudioTool::Source, json!({ "path": path, "strict": strict }), LuauContext::Edit)?;
+        Ok(Script::from(&session.folder(), &folders(session), &reply.result))
     }
 
-    fn from(cwd: &Path, result: &Value) -> Script {
+    /// `result` from the bridge's source tool; `folders` are where its file may be read and written.
+    fn from(cwd: &Path, folders: &[PathBuf], result: &Value) -> Script {
         let file = result["file"].as_str().map(Path::new).filter(|file| {
             file.is_file() && file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("luau") || ext == "lua")
         });
+        let (file, outside) = match file {
+            Some(file) if folders.iter().any(|folder| hangar_sync::inside(folder, file).is_some()) => {
+                (Some(file.to_path_buf()), None)
+            }
+            file => (None, file.map(Path::to_path_buf)),
+        };
         Script {
             head: line(cwd, text(&result["path"]), result),
             source: text(&result["source"]).to_string(),
-            file: file.map(Path::to_path_buf),
+            file,
+            outside,
             synced: result["file"].is_string(),
         }
     }
@@ -1141,33 +1595,185 @@ impl Script {
             None => Ok(self.source.clone()),
         }
     }
+
+    /// Fails for a script whose file is outside the session's folders: an edit in Studio would only
+    /// reach that file through two-way sync.
+    fn editable(&self) -> Result<(), String> {
+        match &self.outside {
+            Some(file) => Err(format!(
+                "{} syncs from {}, outside your working folder, so script does not change it. Work on it from \
+                 that game's folder.",
+                self.head,
+                file.display()
+            )),
+            None => Ok(()),
+        }
+    }
 }
 
-pub fn script(session: &Session, call: ScriptCall) -> Result<String, String> {
+/// Where `script` may read and write files directly: the session's working directory and its
+/// game's place folders in its working copy.
+fn folders(session: &Session) -> Vec<PathBuf> {
+    let places = session.registered().map(|registered| registered.places).unwrap_or_default();
+    std::iter::once(session.folder()).chain(places.into_iter().map(|place| place.folder)).collect()
+}
+
+/// Writes each `(file, before, after)` only if every file still holds its `before`, so an edit made
+/// meanwhile (another session's, an editor's) is never overwritten. Hangar's own script edits take
+/// turns through one lock file, as each session runs a HangarMCP of its own, so two never pass the
+/// check before either writes.
+fn swap(cwd: &Path, edits: &[(&Path, &str, &str)]) -> Result<(), String> {
+    let lock = hangar_core::data_dir().and_then(|dir| {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("script.lock"));
+        file.ok()
+    });
+    if let Some(lock) = &lock {
+        lock.lock().map_err(|e| format!("Could not take the script edit lock: {e}"))?;
+    }
+    for (file, before, _) in edits {
+        let now = std::fs::read_to_string(file).map_err(|e| format!("Could not read {}: {e}", file.display()))?;
+        if now != *before {
+            return Err(format!(
+                "{} changed while this edit was made, so nothing was written. Read it again, then edit.",
+                shown(cwd, &file.to_string_lossy())
+            ));
+        }
+    }
+    for (file, _, after) in edits {
+        std::fs::write(file, after).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
+    }
+    Ok(())
+}
+
+/// The `script` tool. A read shows the text edits apply to (a synced script's file) and its version;
+/// an edit given a `version` is refused when that text has changed since, so it never lands on lines
+/// that moved.
+pub fn script(session: &Session, call: ScriptCall, version: Option<&str>) -> Result<String, String> {
     if let ScriptCall::FindReplace(find) = call {
         return find_replace(session, find);
     }
-    let cwd = session.cwd();
-    let script = Script::read(session, call.path())?;
+    let cwd = &session.folder();
+    let reading = matches!(call, ScriptCall::Read { .. });
+    let script = Script::read(session, call.path(), !reading)?;
+    let before = script.before()?;
+    let current = hangar_server::short_hash(&before.replace("\r\n", "\n"));
     if let ScriptCall::Read { from, to, .. } = &call {
-        return Ok(format!("{}\n{}", script.head, numbered(&script.source, *from, *to)));
+        return Ok(format!("{} version {current}\n{}", script.head, numbered(&before, *from, *to)));
     }
-    let after = edited(&script.before()?, &call)?;
+    if let Some(version) = version.filter(|version| *version != current) {
+        return Err(format!(
+            "{} changed since the read of version {version} (it is {current} now). Read it again, then edit.",
+            script.head
+        ));
+    }
+    script.editable()?;
+    let after = edited(&before, &call)?;
     let Some(file) = &script.file else {
-        let reply =
-            self::call(session, StudioTool::Write, json!({ "path": call.path(), "source": after }), LuauContext::Edit)?;
+        // The bridge refuses it when the source is no longer what the edit started from.
+        let write = json!({ "path": call.path(), "source": after, "expect": before });
+        let reply = self::call(session, StudioTool::Write, write, LuauContext::Edit)?;
         let mut out = format!("Edited {} in Studio.", script.head);
         wrote(&mut out, reply.wrote.as_ref(), syncs(session) && !script.synced);
         return Ok(out);
     };
     // A script file is the truth: edit it there, and Hangar Sync brings Studio up to date.
-    std::fs::write(file, &after).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
+    swap(cwd, &[(file.as_path(), before.as_str(), after.as_str())])?;
     let name = shown(cwd, &file.to_string_lossy());
     Ok(match session.call(&SyncCall::Barrier) {
-        Ok(SyncReply::Synced { synced }) => format!("Edited {name}; Studio has it (revision {synced})."),
+        Ok(SyncReply::Synced { synced, note }) => {
+            let note = note.map(|note| format!(" {note}")).unwrap_or_default();
+            format!("Edited {name}; Studio has it (revision {synced}).{note}")
+        }
+        Ok(SyncReply::Unverified { unverified }) => format!("Edited {name}. {unverified}"),
         Ok(_) => format!("Edited {name}."),
         Err(error) => format!("Edited {name}, but Studio has not applied it yet: {error}"),
     })
+}
+
+/// The `render` tool: the images and where they went, said in text too.
+pub fn render(session: &Session, call: Render) -> Result<Reply, String> {
+    // The width as the bridge reads it. With devices each image takes its device's shape instead,
+    // and a storyboard's frames (a video's too) share it.
+    let asked = call.width.unwrap_or(RENDER_WIDTH).clamp(16, MAX_RENDER_WIDTH);
+    let still = call.devices.as_ref().is_none_or(Vec::is_empty) && call.seconds.is_none() && !call.video;
+    let asked = still.then_some(asked);
+    let rendered = session.call(&call).map_err(|error| hint(session, error))?;
+    let text = rendered_text(&rendered, asked);
+    Ok(Reply { text, images: rendered.images.into_iter().map(|image| image.path).collect() })
+}
+
+/// What a render saved: a video first, then one line per image; how a storyboard's frames sit in
+/// its image; when it is narrower than `asked` (a render without devices), why; and whether Studio
+/// had the latest file edits.
+fn rendered_text(rendered: &Rendered, asked: Option<u32>) -> String {
+    let mut lines: Vec<String> = rendered
+        .images
+        .iter()
+        .map(|image| {
+            let label = image.label.as_ref().map(|label| format!("{label}: ")).unwrap_or_default();
+            format!("{label}saved {} ({}x{}).", image.path.display(), image.width, image.height)
+        })
+        .collect();
+    if let Some(video) = &rendered.video {
+        lines = video_text(video).into_iter().chain(lines).collect();
+    }
+    if let Some(board) = &rendered.storyboard {
+        let at: Vec<String> = board.at.iter().map(|ms| format!("{:.2}", f64::from(*ms) / 1000.0)).collect();
+        lines.push(format!(
+            "A storyboard of {} frames, {} across, left to right then top to bottom, taken at {} s.",
+            board.at.len(),
+            board.columns,
+            at.join(", ")
+        ));
+        if board.same {
+            lines.push(
+                "Every frame came out the same: nothing moved, or Studio is not redrawing (a hidden Studio can stop \
+                 after a playtest; lane open with hidden false shows it)."
+                    .into(),
+            );
+        }
+    }
+    // The bridge only shrinks a capture, rounding down, so a pixel short is not a cap.
+    if let (Some(asked), [image]) = (asked, rendered.images.as_slice())
+        && image.width + 1 < asked
+    {
+        lines.push(format!(
+            "Capped at {} wide, not the {asked} asked: a render is no wider than Studio's viewport, which a larger \
+             Studio window makes wider.",
+            image.width
+        ));
+    }
+    match &rendered.files {
+        Some(FilesSynced::Synced) => lines.push("Studio had your latest file edits.".into()),
+        Some(FilesSynced::Unverified(why)) => lines.push(why.clone()),
+        Some(FilesSynced::Failed(why)) => {
+            lines.push(format!("Studio may lack your latest file edits, so this can show older files: {why}"))
+        }
+        None => {}
+    }
+    lines.join("\n")
+}
+
+/// What a video holds, and when it shows more than the viewport or Studio drew too few frames for
+/// it, so that some repeat.
+fn video_text(video: &Video) -> Vec<String> {
+    let seconds = f64::from(video.millis) / 1000.0;
+    let megabytes = video.bytes as f64 / 1_000_000.0;
+    let (path, width, height, fps) = (video.path.display(), video.width, video.height, video.fps);
+    let held = format!("{width}x{height}, {seconds:.1} s at {fps} fps, {megabytes:.1} MB");
+    let mut lines = vec![format!("Recorded {path} ({held}), with a storyboard:")];
+    if !video.viewport {
+        lines.push("It shows all of Studio's window, as Hangar could not find the viewport in it.".to_string());
+    }
+    if f64::from(video.drawn) < seconds * f64::from(fps) * 0.8 {
+        let rate = f64::from(video.drawn) / seconds.max(0.001);
+        lines.push(format!(
+            "Studio drew {} new frames ({rate:.0} a second), so some repeat: Studio draws slower behind other \
+             windows.",
+            video.drawn
+        ));
+    }
+    lines
 }
 
 /// The most scripts one find_replace changes.
@@ -1177,7 +1783,7 @@ const MAX_REPLACED_SCRIPTS: u64 = 200;
 /// and does the replacing (Lua's gsub, so patterns mean what they mean in Luau); each script is then
 /// changed where it lives, as `script` changes one: its Luau file, or Studio.
 fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> {
-    let cwd = session.cwd();
+    let cwd = &session.folder();
     let mut search = json!({ "source": args.find, "match": args.mode, "limit": MAX_REPLACED_SCRIPTS });
     if let Some(under) = &args.under {
         search["under"] = json!(under);
@@ -1194,7 +1800,11 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
     let mut scripts = Vec::new();
     let mut paths = Vec::new();
     for hit in found["results"].as_array().into_iter().flatten() {
-        scripts.push(Script::read(session, text(&hit["path"]))?);
+        let script = Script::read(session, text(&hit["path"]), true)?;
+        if !args.preview {
+            script.editable()?;
+        }
+        scripts.push(script);
         paths.push(text(&hit["path"]).to_string());
     }
     let befores = scripts.iter().map(Script::before).collect::<Result<Vec<_>, _>>()?;
@@ -1204,7 +1814,10 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
     let replaced = call(session, StudioTool::Gsub, gsub, LuauContext::Edit)?.result;
     let results = replaced["results"].as_array().cloned().unwrap_or_default();
     let mut lines = Vec::new();
-    let (mut files, mut count) = (0, 0);
+    let mut count = 0;
+    // Files first, all at once and only if none changed meanwhile; then Studio's scripts, each
+    // refused by the bridge when its source changed.
+    let (mut in_files, mut in_studio) = (Vec::new(), Vec::new());
     for (((script, path), before), result) in scripts.iter().zip(&paths).zip(&befores).zip(&results) {
         let hits = result["count"].as_u64().unwrap_or(0);
         if hits == 0 {
@@ -1216,24 +1829,30 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
         let after = if crlf { after.replace('\n', "\r\n") } else { after.to_string() };
         let name = script.file.as_ref().map_or_else(|| script.head.clone(), |f| shown(cwd, &f.to_string_lossy()));
         lines.push(format!("{name}: {hits}"));
-        if args.preview {
-            continue;
-        }
         match &script.file {
-            Some(file) => {
-                std::fs::write(file, &after).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
-                files += 1;
-            }
-            None => {
-                call(session, StudioTool::Write, json!({ "path": path, "source": after }), LuauContext::Edit)?;
-            }
+            Some(file) => in_files.push((file.as_path(), before.as_str(), after)),
+            None => in_studio.push((path, before, after)),
+        }
+    }
+    let files = if args.preview { 0 } else { in_files.len() };
+    if !args.preview {
+        let edits: Vec<(&Path, &str, &str)> =
+            in_files.iter().map(|(file, before, after)| (*file, *before, after.as_str())).collect();
+        swap(cwd, &edits)?;
+        for (path, before, after) in in_studio {
+            let write = json!({ "path": path, "source": after, "expect": before });
+            call(session, StudioTool::Write, write, LuauContext::Edit)?;
         }
     }
     let verb = if args.preview { "Would replace" } else { "Replaced" };
     let mut out = format!("{verb} {count} in {} scripts:\n{}", lines.len(), lines.join("\n"));
     if files > 0 {
         match session.call(&SyncCall::Barrier) {
-            Ok(SyncReply::Synced { synced }) => _ = write!(out, "\nStudio has the file edits (revision {synced})."),
+            Ok(SyncReply::Synced { synced, note }) => {
+                let _ = write!(out, "\nStudio has the file edits (revision {synced}).");
+                out.extend(note.map(|note| format!(" {note}")));
+            }
+            Ok(SyncReply::Unverified { unverified }) => _ = write!(out, "\n{unverified}"),
             Ok(_) => {}
             Err(error) => _ = write!(out, "\nStudio has not applied the file edits yet: {error}"),
         }
@@ -1255,6 +1874,8 @@ fn numbered(source: &str, from: Option<usize>, to: Option<usize>) -> String {
     }
     if lines.is_empty() {
         out.push_str("(empty)");
+    } else if from > lines.len() {
+        let _ = write!(out, "(The script has {} lines.)", lines.len());
     }
     out.trim_end().to_string()
 }
@@ -1337,8 +1958,6 @@ fn invalid(error: serde_json::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use hangar_control::Level;
-
     use super::*;
 
     #[test]
@@ -1383,6 +2002,74 @@ mod tests {
     }
 
     #[test]
+    fn a_render_says_when_the_viewport_capped_it_whether_studio_had_the_files_and_what_a_video_holds() {
+        let image = |width| hangar_control::RenderedImage { path: "a.png".into(), width, height: 473, label: None };
+        let failed = Some(FilesSynced::Failed("Lobby's Studio has not applied revision 3".into()));
+        let rendered = Rendered { images: vec![image(841)], files: failed, storyboard: None, video: None };
+        assert_eq!(
+            rendered_text(&rendered, Some(1280)),
+            "saved a.png (841x473).\nCapped at 841 wide, not the 1280 asked: a render is no wider than Studio's \
+             viewport, which a larger Studio window makes wider.\nStudio may lack your latest file edits, so this can \
+             show older files: Lobby's Studio has not applied revision 3"
+        );
+        let rendered =
+            Rendered { images: vec![image(1279)], files: Some(FilesSynced::Synced), storyboard: None, video: None };
+        assert_eq!(rendered_text(&rendered, Some(1280)), "saved a.png (1279x473).\nStudio had your latest file edits.");
+        let board = hangar_control::Storyboard { columns: 2, at: vec![0, 1500, 3020], same: true };
+        let rendered = Rendered { images: vec![image(1200)], files: None, storyboard: Some(board), video: None };
+        assert_eq!(
+            rendered_text(&rendered, None),
+            "saved a.png (1200x473).\nA storyboard of 3 frames, 2 across, left to right then top to bottom, taken at \
+             0.00, 1.50, 3.02 s.\nEvery frame came out the same: nothing moved, or Studio is not redrawing (a hidden \
+             Studio can stop after a playtest; lane open with hidden false shows it)."
+        );
+        let video = Video {
+            path: "v.mp4".into(),
+            width: 1280,
+            height: 720,
+            millis: 2000,
+            fps: 30,
+            drawn: 30,
+            bytes: 1_500_000,
+            viewport: false,
+        };
+        assert_eq!(
+            video_text(&video),
+            [
+                "Recorded v.mp4 (1280x720, 2.0 s at 30 fps, 1.5 MB), with a storyboard:",
+                "It shows all of Studio's window, as Hangar could not find the viewport in it.",
+                "Studio drew 30 new frames (15 a second), so some repeat: Studio draws slower behind other windows.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_microprofiler_summary_lists_scopes_per_frame_and_keeps_the_newest_captures() {
+        let result = json!({"recorded": 1, "frames": 6, "read": 2, "seconds": 0.27, "mean": 66.7, "median": 66.5,
+            "p95": 70.0, "max": 70.0, "worst": 812, "listed": 3, "skipped": 5,
+            "scopes": [{"name": "stepContacts", "group": "Physics", "self": 12.5, "count": 40},
+                {"name": "Render", "group": "", "self": 3.0, "count": 2}]});
+        let text = microprofiler_text(&result, None, LuauContext::Server);
+        assert!(text.starts_with("Recorded 1 s in the playtest's server: 6 frames (0.27 s). Frame time: 66.7 ms mean"));
+        assert!(text.contains("(absolute frame 812). About 15 frames a second"), "{text}");
+        assert!(text.contains("\nReading stopped after 2 of the 6 frames"), "{text}");
+        assert!(
+            text.contains("\n    12.50    6.25      40  Physics/stepContacts\n     3.00    1.50       2  Render\n")
+        );
+        assert!(text.ends_with("\n1 more, and 5 idle or filtered out."), "{text}");
+
+        let dir = tempfile::tempdir().unwrap();
+        for _ in 0..KEPT_CAPTURES + 2 {
+            save_capture(dir.path(), b"capture", LuauContext::Edit).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let newest = save_capture(dir.path(), b"newest", LuauContext::Client).unwrap();
+        assert!(newest.to_string_lossy().ends_with("-client.gprx"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), KEPT_CAPTURES);
+        assert!(newest.is_file(), "the newest stays");
+    }
+
+    #[test]
     fn a_replace_must_match_once_unless_all() {
         let source = "x = 1\nx = 1\n";
         assert!(edited(source, &replace("x = 1", "y", false)).unwrap_err().starts_with("old matches 2 places"));
@@ -1395,10 +2082,13 @@ mod tests {
         let result = json!({"roots": [{"name": "ServerScriptService", "class": "ServerScriptService", "children": [
             {"name": "Main", "class": "Script", "file": "/game/src/Main", "children": [
                 {"name": "Util", "class": "ModuleScript", "file": "/game/src/Main"}]},
-            {"name": "Map", "class": "Model", "more": 12}]}]});
+            {"name": "Map", "class": "Model", "more": 12},
+            {"name": "Door", "class": "Model", "nth": 1}, {"name": "Door", "class": "Part", "nth": 2},
+            {"name": "Crate", "class": "Part", "count": 3, "named": 3}]}]});
         assert_eq!(
             tree(Path::new("/game"), &result),
-            "ServerScriptService\n  Main [Script]  src/Main\n    Util [ModuleScript]\n  Map [Model]  +12 more\n\
+            "ServerScriptService\n  Main [Script]  src/Main\n    Util [ModuleScript]\n  Map [Model]  +12 more\n  \
+             Door[1] [Model]\n  Door[2] [Part]\n  Crate [Part]  x3 (Crate[1] to Crate[3])\n\
              (Pass a deeper path, or a larger depth or limit, to see more.)"
         );
         let empty = json!({"roots": [{"name": "StarterGui", "class": "StarterGui", "file": "/game/src/gui"}]});
@@ -1419,16 +2109,24 @@ mod tests {
     #[test]
     fn attributes_set_to_null_travel_as_unset_in_ops_too() {
         let mut args = json!({"ops": [{"action": "set", "path": "A", "attributes": {"Gone": null, "Kept": 1}}],
-            "attributes": {"Kept": true}});
+            "attributes": {"Kept": true}, "properties": {"PrimaryPart": null, "Anchored": true}});
         unset_nulls(&mut args);
         assert_eq!(args["ops"][0]["attributes"], json!({"Kept": 1}));
         assert_eq!(args["ops"][0]["unset"], json!(["Gone"]));
         assert!(args.get("unset").is_none(), "nothing to remove at the top");
+        // A property set to null is cleared.
+        assert_eq!((&args["properties"], &args["clear"]), (&json!({"Anchored": true}), &json!(["PrimaryPart"])));
     }
 
     #[test]
     fn output_folds_repeats_and_stacks() {
-        let line = |seq, level, text: &str| OutputLine { seq, level, text: text.into() };
+        let line = |seq, level, text: &str| OutputLine {
+            seq,
+            level,
+            context: LuauContext::Edit,
+            text: text.into(),
+            plugin: false,
+        };
         let lines = [
             line(1, Level::Error, "attempt to index nil"),
             line(2, Level::Info, "Stack Begin"),
@@ -1439,10 +2137,22 @@ mod tests {
             line(7, Level::Output, "tick"),
             line(8, Level::Warning, "tick"),
         ];
-        assert_eq!(
-            output(&lines, false),
-            "error: attempt to index nil\n  at ServerScriptService.Main:3, ReplicatedStorage.Util:10\ntick (x2)\nwarning: tick"
+        let folded = concat!(
+            "error: attempt to index nil\n  at ServerScriptService.Main:3, ReplicatedStorage.Util:10\n",
+            "tick (x2)\nwarning: tick"
         );
+        assert_eq!(output(&lines, false, false), folded);
+        // Another plugin's lines are left out, an error with its stack counted as one, unless asked for.
+        let plugin = |line: OutputLine| OutputLine { plugin: true, ..line };
+        let theirs = lines.clone().map(plugin);
+        let left = "(4 lines from other plugins left out; studio_output with all and plugins true shows them.)";
+        assert_eq!(output(&[lines.as_slice(), theirs.as_slice()].concat(), false, false), format!("{folded}\n{left}"));
+        assert!(output(&theirs[..5], false, false).starts_with("No new output besides 1 line from another plugin;"));
+        assert_eq!(output(&theirs, false, true), folded);
+        // Once a playtest prints too, each context's lines say where they come from.
+        let server = |seq, text: &str| OutputLine { context: LuauContext::Server, ..line(seq, Level::Error, text) };
+        let mixed = [line(1, Level::Error, "boom"), server(2, "boom"), server(3, "boom"), line(4, Level::Output, "hi")];
+        assert_eq!(output(&mixed, false, false), "[edit]\nerror: boom\n[server]\nerror: boom (x2)\n[edit]\nhi");
     }
 
     #[test]
@@ -1452,5 +2162,13 @@ mod tests {
         assert!(read.starts_with("  10  line 10\n"));
         assert!(read.ends_with(" 409  line 409\n... 41 more lines; pass from=410 to read on."));
         assert_eq!(numbered("a\nb", Some(2), Some(2)), "   2  b");
+        assert_eq!(numbered("a\nb", Some(5), None), "(The script has 2 lines.)");
+    }
+
+    #[test]
+    fn reading_a_property_scripts_cannot_read_says_what_sync_does_with_it() {
+        let error = "Hangar:1: RejectCharacterDeletions is not a valid member of Workspace \"Workspace\"";
+        assert!(unscriptable(error).starts_with("\nWorkspace.RejectCharacterDeletions is a property scripts can"));
+        assert_eq!(unscriptable("Gravity2 is not a valid member of Workspace \"Workspace\""), "", "a typo");
     }
 }

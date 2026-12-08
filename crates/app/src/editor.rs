@@ -1,11 +1,11 @@
-//! Opening a script at a line in the user's editor, for Output lines that name a synced script.
-//! Settings > Agents picks the editor ("Open files in"); Detect takes the first one on PATH, and
-//! with none, the system opens the file without its line.
+//! Opening a script at a line in the user's editor: from Output lines that name a synced script, in
+//! the window, and from Studio when the user opens a synced script there ("Open synced scripts in
+//! your editor"), in the host. Settings > Agents picks the editor ("Open files in"); Detect takes
+//! the first one on PATH, and with none, the system opens the file without its line.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use gpui_kit::App;
 use hangar_core::Editor;
 
 use crate::cli::{self, on_path};
@@ -54,13 +54,17 @@ pub fn status(editor: Editor) -> Status {
 }
 
 /// Opens `file` at `line` in `editor`, or as the system opens it when that editor is not found.
-pub fn open(editor: Editor, file: &Path, line: u32, cx: &App) {
+/// Needs no window, so the host opens files too.
+pub fn open(editor: Editor, file: &Path, line: u32) {
+    let system = || {
+        let _ = crate::platform::open_link(&file.to_string_lossy());
+    };
     let launch = match editor {
         Editor::Detect => detected().map(|(editor, path)| (editor, path.to_path_buf())),
         Editor::System => None,
         editor => command(editor).and_then(on_path).map(|path| (editor, path)),
     };
-    let Some((editor, program)) = launch else { return cx.open_with_system(file) };
+    let Some((editor, program)) = launch else { return system() };
     let at = format!("{}:{line}", file.display());
     let mut run = std::process::Command::new(program);
     match editor {
@@ -68,6 +72,6 @@ pub fn open(editor: Editor, file: &Path, line: u32, cx: &App) {
         _ => run.arg("-g").arg(at),
     };
     if cli::hidden(&mut run).spawn().is_err() {
-        cx.open_with_system(file);
+        system();
     }
 }

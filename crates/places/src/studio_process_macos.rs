@@ -375,6 +375,15 @@ pub fn show(pid: u32) {
     });
 }
 
+/// Ask a Studio to quit as Cmd+Q does, so it asks to save what is unsaved; whether it was asked.
+pub fn request_close(pid: u32) -> bool {
+    // Safe in recent objc2-app-kit releases, unsafe in older ones.
+    // SAFETY: a plain request to a running app, which answers it in its own time.
+    #[allow(unused_unsafe)]
+    let asked = with_app(pid, |app| unsafe { app.terminate() });
+    asked.unwrap_or(false)
+}
+
 /// Whether the user is in this Studio: the active app, and not hidden.
 pub fn foreground(pid: u32) -> bool {
     with_app(pid, |app| app.isActive() && !app.isHidden()).unwrap_or(false)

@@ -14,7 +14,7 @@ Download the latest [release](https://github.com/lClayk/Hangar/releases), extrac
 - **Sync:** two-way sync for Rojo projects. Rojo and Argon work too.
 - **Lanes:** a Studio per agent working copy, so agents work in parallel.
 - **Keys and rules:** Open Cloud keys stay in Hangar. Each game sets Allow, Ask or Deny per action.
-- **Skills:** the game's agent instructions, handed to every agent.
+- **Skills:** the game's skills and its AGENTS.md or CLAUDE.md, edited in place.
 
 ## Docs
 

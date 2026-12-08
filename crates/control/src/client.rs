@@ -68,7 +68,8 @@ impl Client {
         (info.get("bridge").and_then(Value::as_u64) == Some(u64::from(port))).then(|| Client::new(app))
     }
 
-    /// Sends `call` for `session` (None only for `register`) and waits up to `C::TIMEOUT`.
+    /// Sends `call` for `session` (None only for `register`), as the owner this thread runs as
+    /// (`crate::owner`), and waits up to its `Call::timeout`.
     pub fn call<C: Call>(&self, session: Option<SessionId>, call: &C) -> Result<C::Reply, ClientError> {
         let path = self.path.as_ref().ok_or(ClientError::NotRunning)?;
         let data = match std::fs::read(path) {
@@ -81,13 +82,17 @@ impl Client {
         let (Some(port), Some(token)) = (port, info.get("token").and_then(Value::as_str)) else {
             return Err(ClientError::Unreachable("control.json has no port and token".into()));
         };
-        let body = json!({ "op": C::OP, "session": session, "args": call }).to_string();
+        let mut body = json!({ "op": C::OP, "session": session, "args": call });
+        if let Some(owner) = crate::owner() {
+            body["owner"] = json!(owner);
+        }
+        let body = body.to_string();
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(|error| match error.kind() {
             io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut => ClientError::NotRunning,
             _ => ClientError::Unreachable(error.to_string()),
         })?;
-        let (status, reply) = post(stream, port, token, body.as_bytes(), C::TIMEOUT)
+        let (status, reply) = post(stream, port, token, body.as_bytes(), call.timeout())
             .map_err(|error| ClientError::Unreachable(error.to_string()))?;
         if (200..300).contains(&status) {
             return serde_json::from_slice(&reply).map_err(|error| ClientError::Unreachable(error.to_string()));

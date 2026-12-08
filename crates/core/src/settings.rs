@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::command::Command;
-use crate::store::{SetAside, set_aside};
+use crate::store::{SetAside, set_aside, write_atomic};
 use crate::{PlaceIds, SyncMode, WorkspaceId};
 
 /// A setting with a few named options, shown as a segmented control.
@@ -199,10 +199,18 @@ impl NewPlaces {
         name: String,
         ids: PlaceIds,
         folder: PathBuf,
+        project: Option<String>,
         mode: Option<SyncMode>,
     ) -> Command {
         let mode = mode.unwrap_or_else(|| self.mode());
-        Command::AddPlace { workspace, name, ids, folder, mode, two_way: self.two_way, protected: self.protected }
+        let (two_way, protected) = (self.two_way, self.protected);
+        Command::AddPlace { workspace, name, ids, folder, project, mode, two_way, protected }
+    }
+
+    /// The command adding game `name` for the live experience `live`, with `places` (name, live place
+    /// ID, folder, chosen project file) synced by the default tool with these switches.
+    pub fn add_game(self, name: String, live: u64, places: Vec<(String, u64, PathBuf, Option<String>)>) -> Command {
+        Command::AddGame { name, live, places, mode: self.mode(), two_way: self.two_way, protected: self.protected }
     }
 }
 
@@ -242,8 +250,19 @@ pub struct Settings {
     pub new_studios: NewStudios,
     pub idle_close: IdleClose,
     pub keep_cursor: KeepCursor,
+    /// Hidden Studios make sound. Off by default: Hangar mutes them (Windows only).
+    pub hidden_sound: bool,
     pub editor: Editor,
+    /// A synced script opened in Studio opens in `editor` instead, as Rojo's "Open Scripts
+    /// Externally" does. Off by default.
+    pub open_scripts: bool,
     pub unanswered: Unanswered,
+    /// Agents' place changes (`places add` and `link`) apply at once, shown in Activity. Off by
+    /// default: each waits for the user's approval in the Inbox (Approve place changes).
+    pub place_changes_direct: bool,
+    /// Allow is off for an upload whose file changed after the agent asked, so only what the user
+    /// saw is uploaded. Off by default: the approval only says it changed.
+    pub refuse_changed_uploads: bool,
     pub expiry_warning: ExpiryWarning,
     pub notify: Notify,
     pub new_places: NewPlaces,
@@ -315,12 +334,7 @@ impl Settings {
     /// Writes the settings, replacing the file whole so a crash never leaves half of it.
     pub fn save(&self) -> io::Result<()> {
         let path = file().ok_or_else(|| io::Error::other("no data folder"))?;
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let temp = path.with_extension("json.tmp");
-        fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(temp, path)
+        write_atomic(&path, &serde_json::to_vec_pretty(self)?)
     }
 }
 

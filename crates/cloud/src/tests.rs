@@ -30,8 +30,14 @@ type Canned = (u16, Vec<(&'static str, &'static str)>, String);
 /// Serves `responses` in order, one per request, and reports each request it saw.
 /// Returns a client pointed at it.
 fn serve(responses: Vec<Canned>) -> (Client, mpsc::Receiver<Seen>) {
+    serve_at(|_| responses)
+}
+
+/// `serve`, with responses made from the server's port, for answers that name its URL.
+fn serve_at(responses: impl FnOnce(u16) -> Vec<Canned>) -> (Client, mpsc::Receiver<Seen>) {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let port = server.server_addr().to_ip().unwrap().port();
+    let responses = responses(port);
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         for (status, headers, body) in responses {
@@ -94,8 +100,8 @@ fn set_entry_sends_the_documented_request() {
     let (client, seen) = serve(vec![(200, vec![], answer.to_string())]);
     let store = Store::new(123456, "Player Data").scope("global");
 
-    let entry =
-        client.set_entry(&ApiKey::new(FAKE_KEY), &store, "Player_1", &json!({ "coins": 5 }), &[1], None).unwrap();
+    let key = ApiKey::new(FAKE_KEY);
+    let entry = client.set_entry(&key, &store, "Player_1", &json!({ "coins": 5 }), &[1], None, Some("e0")).unwrap();
     assert_eq!(entry.value, json!({ "coins": 5 }));
 
     let request = seen.recv().unwrap();
@@ -108,7 +114,7 @@ fn set_entry_sends_the_documented_request() {
     assert_eq!(request.header("content-type"), Some("application/json"));
     assert_eq!(
         serde_json::from_slice::<Value>(&request.body).unwrap(),
-        json!({ "value": { "coins": 5 }, "users": ["users/1"] })
+        json!({ "etag": "e0", "value": { "coins": 5 }, "users": ["users/1"] })
     );
 }
 
@@ -229,7 +235,8 @@ fn rate_limit_retries_then_succeeds() {
 fn errors_never_carry_the_key() {
     // A server that echoes the key back in its error message.
     let echo = json!({ "code": "INVALID_ARGUMENT", "message": format!("bad key {FAKE_KEY}") }).to_string();
-    let (client, _seen) = serve(vec![(400, vec![], echo)]);
+    let denied = json!({ "code": "PERMISSION_DENIED", "message": format!("no access for {FAKE_KEY}") }).to_string();
+    let (client, _seen) = serve(vec![(400, vec![], echo), (403, vec![], denied)]);
     let key = ApiKey::new(FAKE_KEY);
 
     let error = client.get_entry(&key, &Store::new(123456, "PlayerData"), "Player_1").unwrap_err();
@@ -237,20 +244,25 @@ fn errors_never_carry_the_key() {
     for text in [error.to_string(), format!("{error:?}"), format!("{key:?}")] {
         assert!(!text.contains(FAKE_KEY), "{text}");
     }
+    // A 403 keeps what Roblox said failed, scrubbed the same way.
+    let forbidden = client.get_entry(&key, &Store::new(123456, "PlayerData"), "Player_1").unwrap_err();
+    assert_eq!(forbidden.to_string(), "The key lacks this permission or experience: no access for [key]");
 }
 
 #[test]
 fn upload_asset_sends_a_multipart_form_and_polls_the_operation() {
+    let done = json!({ "operationId": "op1", "done": true,
+        "response": { "assetId": "777", "moderationResult": { "moderationState": "Reviewing" } } });
     let (mut client, seen) = serve(vec![
         (200, vec![], json!({ "path": "operations/op1", "operationId": "op1", "done": false }).to_string()),
-        (200, vec![], json!({ "operationId": "op1", "done": true, "response": { "assetId": "777" } }).to_string()),
+        (200, vec![], done.to_string()),
     ]);
     client.poll_interval = std::time::Duration::ZERO;
     let asset =
         NewAsset { asset_type: AssetType::Decal, display_name: "Logo", description: "", creator: Creator::Group(42) };
 
-    let id = client.upload_asset(&ApiKey::new(FAKE_KEY), &asset, "logo.png", "image/png", b"PNGDATA").unwrap();
-    assert_eq!(id, 777);
+    let uploaded = client.upload_asset(&ApiKey::new(FAKE_KEY), &asset, "logo.png", "image/png", b"PNGDATA").unwrap();
+    assert_eq!((uploaded.id, uploaded.moderation.as_deref()), (777, Some("Reviewing")));
 
     let create = seen.recv().unwrap();
     assert_eq!((create.method.as_str(), create.url.as_str()), ("POST", "/assets/v1/assets"));
@@ -287,7 +299,7 @@ fn experiences_and_names_come_from_the_public_apis_without_a_key() {
     assert_eq!(found.keys().copied().collect::<Vec<_>>(), [123456], "nameless and unasked entries are skipped");
     assert_eq!(found[&123456].creator, Some((crate::Owner::Group(7), Some("Studio Group".into()))));
     assert_eq!(client.user_name(234).unwrap(), "Builder");
-    assert_eq!(client.group_name(7), Err(Error::NotFound));
+    assert_eq!(client.group_name(7), Err(Error::NotFound(String::new())));
 
     let urls: Vec<_> = seen.try_iter().map(|s| (s.url.clone(), s.header("x-api-key").map(String::from))).collect();
     assert_eq!(
@@ -298,4 +310,28 @@ fn experiences_and_names_come_from_the_public_apis_without_a_key() {
             ("/groups/v1/groups/7".into(), None)
         ]
     );
+}
+
+#[test]
+fn download_place_follows_the_location_without_the_key() {
+    let (client, seen) = serve_at(|port| {
+        let location = json!({ "location": format!("http://127.0.0.1:{port}/cdn/abc") });
+        vec![(200, vec![], location.to_string()), (200, vec![], "<roblox!place".into())]
+    });
+
+    let place = client.download_place(&ApiKey::new(FAKE_KEY), 123456, Some(7)).unwrap();
+    assert_eq!(place, b"<roblox!place");
+    let urls: Vec<_> = seen.try_iter().map(|s| (s.url.clone(), s.header("x-api-key").map(String::from))).collect();
+    assert_eq!(
+        urls,
+        [
+            ("/asset-delivery-api/v1/assetId/123456/version/7".to_string(), Some(FAKE_KEY.to_string())),
+            ("/cdn/abc".into(), None)
+        ]
+    );
+
+    // The CDN may send it gzipped.
+    let mut zipped = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut zipped, b"<roblox!place").unwrap();
+    assert_eq!(crate::places::gunzip(zipped.finish().unwrap()).unwrap(), b"<roblox!place");
 }

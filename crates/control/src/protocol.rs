@@ -1,17 +1,19 @@
 //! The calls HangarMCP makes and the replies the host gives, one typed pair per call.
 //!
-//! On the wire every call is one `POST /call` with `{"op": Call::OP, "session": id, "args": call}`;
-//! the reply body is `Call::Reply` as JSON, or `{"error": message}` with an error status.
-//! `register` is the only call without a session.
+//! On the wire every call is one `POST /call` with `{"op": Call::OP, "session": id, "args": call}`,
+//! and `"owner"` when the agent named one (see [`owner`]); the reply body is `Call::Reply` as JSON,
+//! or `{"error": message}` with an error status. `register` is the only call without a session.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use hangar_core::Scopes;
 use hangar_core::guidance::Block;
 pub use hangar_core::{
-    Action, Divergence, DivergenceKind, Env, Keep, Level, OpenStudio, PlaceIds, RojoAction, RojoDone, RojoSync, Rule,
-    Studio, StudioWrite, SyncMode, SyncState,
+    Action, Divergence, DivergenceKind, Env, Keep, Level, OpenStudio, PlaceIds, RojoAction, RojoDone, RojoPluginState,
+    RojoSync, Rule, Studio, StudioWrite, SyncMode, SyncState,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -46,6 +48,12 @@ pub trait Call: Serialize + DeserializeOwned {
     /// How long the client waits for the reply.
     const TIMEOUT: Duration;
     type Reply: Serialize + DeserializeOwned;
+
+    /// How long the client waits for this call's reply: `TIMEOUT`, unless the call names a time of
+    /// its own (`RunLuau::timeout`).
+    fn timeout(&self) -> Duration {
+        Self::TIMEOUT
+    }
 }
 
 /// The host's id for one agent session, given by `register`.
@@ -56,6 +64,34 @@ pub struct SessionId(pub u64);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ApprovalId(pub u64);
+
+thread_local! {
+    static OWNER: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The longest owner an agent may pass.
+pub const MAX_OWNER: usize = 32;
+
+/// Whether `owner` may name a caller within a session: 1 to 32 letters, digits, - and _.
+pub fn valid_owner(owner: &str) -> bool {
+    (1..=MAX_OWNER).contains(&owner.len()) && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Runs `call` as `owner`: a key an agent picks for one caller within its session, such as each of
+/// several subagents that share one MCP connection, so `lane open` with `separate` gives each a lane
+/// of its own and Studio calls go to it. HangarMCP sends the owner of the tool call it runs (see
+/// `Client::call_as`); the host's control server runs the call as the owner it got.
+pub fn with_owner<R>(owner: Option<String>, call: impl FnOnce() -> R) -> R {
+    let before = OWNER.with(|cell| cell.replace(owner));
+    let result = call();
+    OWNER.with(|cell| *cell.borrow_mut() = before);
+    result
+}
+
+/// The owner this thread runs as (see `with_owner`); None for the session itself.
+pub fn owner() -> Option<String> {
+    OWNER.with(|cell| cell.borrow().clone())
+}
 
 /// The MCP client running the agent, from MCP `initialize`'s clientInfo.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -75,6 +111,11 @@ pub struct Register {
     /// The session HangarMCP had before the host restarted, so it carries on with its entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<SessionId>,
+    /// The game a session outside every game folder names, by its name: it works in that game as if
+    /// from the game's folder (`Registered::folder`). HangarMCP names it again whenever it registers
+    /// anew, so a host that restarted keeps it. A session in a game folder naming another is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -97,6 +138,15 @@ pub struct Registered {
     /// The guidance blocks the user rewrote; the rest read Hangar's text (`Block::default_text`).
     #[serde(default)]
     pub guidance: BTreeMap<Block, String>,
+    /// The session's folder is in no game: no places, tasks or Open Cloud, only the Studio tools on
+    /// the Studios connected to the app (`ListStudios`). `workspace` is empty then, or names the
+    /// game whose Studio it works in, which records what it does there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_game: bool,
+    /// For a session outside every game folder that works in a game it named (`Register::game`), or
+    /// got as the only game: that game's folder, where its file edits go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
 }
 
 /// One of the game's experiences, as an agent learns of it at registration.
@@ -203,6 +253,9 @@ pub enum CloudCall {
         users: Option<Vec<u64>>,
         #[serde(default)]
         attributes: Option<Value>,
+        /// The etag a read gave: the write fails if the entry changed since.
+        #[serde(default)]
+        etag: Option<String>,
     },
     /// Deletes one entry (`delete_entry`).
     DeleteEntry {
@@ -211,11 +264,24 @@ pub enum CloudCall {
         #[serde(default)]
         scope: Option<String>,
     },
-    /// Builds the place from its project folder and uploads it as a new version (`publish_place`).
+    /// Builds the place from its project folder alone and uploads it as a new version
+    /// (`publish_place`), so it replaces the whole place: the host refuses it without `replace`.
     Publish {
         place: String,
         #[serde(default)]
         version_type: VersionType,
+        /// The agent confirms the place becomes only what the files hold.
+        #[serde(default)]
+        replace: bool,
+    },
+    /// Restarts the experience's servers that run an older version of one of the game's places,
+    /// else of every place, so players get the latest publish (`restart_servers`).
+    RestartServers {
+        #[serde(default)]
+        place: Option<String>,
+        /// Matchmaking stops at once but old servers stay up this long, 1 to 60.
+        #[serde(default)]
+        bleed_off_minutes: Option<u32>,
     },
     /// Runs Luau in the place on Roblox's servers and waits for it (`run_luau`).
     ExecuteLuau {
@@ -302,7 +368,7 @@ impl CloudCall {
         match self {
             CloudCall::ReadDatastore { .. } => Action::ReadData,
             CloudCall::WriteDatastore { .. } | CloudCall::DeleteEntry { .. } => Action::WriteData,
-            CloudCall::Publish { .. } => Action::Publish,
+            CloudCall::Publish { .. } | CloudCall::RestartServers { .. } => Action::Publish,
             CloudCall::ExecuteLuau { .. } => Action::ExecuteLuau,
             CloudCall::UploadAsset { .. } => Action::Assets,
             CloudCall::ListProducts { .. }
@@ -316,6 +382,42 @@ impl CloudCall {
             | CloudCall::EditPass { .. } => Action::Products,
             CloudCall::EditSettings { .. } => Action::Settings,
             CloudCall::PublishMessage { .. } => Action::Message,
+        }
+    }
+
+    /// The Open Cloud scopes the call needs, every one, from each endpoint's reference. The host
+    /// picks the key by them (`pick_key_for`).
+    pub fn scopes(&self) -> Scopes {
+        match self {
+            CloudCall::ReadDatastore { datastore: None, .. } => &[("universe-datastores.control", "list")],
+            CloudCall::ReadDatastore { entry: None, .. } => &[("universe-datastores.objects", "list")],
+            CloudCall::ReadDatastore { revisions: true, .. } => &[("universe-datastores.versions", "list")],
+            CloudCall::ReadDatastore { revision: Some(_), .. } => &[("universe-datastores.versions", "read")],
+            CloudCall::ReadDatastore { .. } => &[("universe-datastores.objects", "read")],
+            CloudCall::WriteDatastore { users: Some(_), attributes: Some(_), .. } => {
+                &[("universe-datastores.objects", "update")]
+            }
+            // The host reads the entry first to keep its users and attributes.
+            CloudCall::WriteDatastore { .. } => {
+                &[("universe-datastores.objects", "read"), ("universe-datastores.objects", "update")]
+            }
+            CloudCall::DeleteEntry { .. } => &[("universe-datastores.objects", "delete")],
+            CloudCall::Publish { .. } => &[("universe-places", "write")],
+            CloudCall::RestartServers { .. } => &[("universe", "write")],
+            CloudCall::ExecuteLuau { .. } => &[("universe.place.luau-execution-session", "write")],
+            CloudCall::UploadAsset { .. } => &[("asset", "write")],
+            CloudCall::ListProducts { .. } | CloudCall::GetProduct { .. } => &[("developer-product", "read")],
+            CloudCall::CreateProduct { .. } | CloudCall::EditProduct { .. } => &[("developer-product", "write")],
+            CloudCall::ListPasses { .. } | CloudCall::GetPass { .. } => &[("game-pass", "read")],
+            CloudCall::CreatePass { .. } | CloudCall::EditPass { .. } => &[("game-pass", "write")],
+            // Reading an experience's and a place's settings takes no scope.
+            CloudCall::ReadSettings { .. } => &[],
+            CloudCall::EditSettings { settings, .. } => match (settings.of_experience(), settings.of_place()) {
+                (true, true) => &[("universe", "write"), ("universe.place", "write")],
+                (false, true) => &[("universe.place", "write")],
+                _ => &[("universe", "write")],
+            },
+            CloudCall::PublishMessage { .. } => &[("universe-messaging-service", "publish")],
         }
     }
 }
@@ -363,6 +465,22 @@ pub struct SettingsChange {
     /// Social links to set; null removes one.
     #[serde(default)]
     pub social_links: BTreeMap<SocialLink, Option<Link>>,
+}
+
+impl SettingsChange {
+    /// Whether it changes the place's settings: name, description, server size.
+    pub fn of_place(&self) -> bool {
+        self.name.is_some() || self.description.is_some() || self.server_size.is_some()
+    }
+
+    /// Whether it changes the experience's settings: everything else.
+    pub fn of_experience(&self) -> bool {
+        self.voice_chat.is_some()
+            || self.private_server_price.is_some()
+            || self.private_servers.is_some()
+            || !self.devices.is_empty()
+            || !self.social_links.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
@@ -444,7 +562,8 @@ pub enum VersionType {
     Published,
 }
 
-/// The asset types Open Cloud takes uploads for. hangar-cloud has its own, named as Roblox wants.
+/// The asset types Open Cloud takes uploads of an agent's files for (Roblox takes meshes only as
+/// Asset Delivery data). hangar-cloud has its own, named as Roblox wants.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetType {
@@ -452,9 +571,21 @@ pub enum AssetType {
     Audio,
     Decal,
     Image,
-    Mesh,
     Model,
     Video,
+}
+
+impl AssetType {
+    /// The file extensions Roblox takes for it.
+    pub fn extensions(self) -> &'static [&'static str] {
+        match self {
+            AssetType::Animation => &["rbxm", "rbxmx"],
+            AssetType::Audio => &["mp3", "ogg", "wav", "flac"],
+            AssetType::Decal | AssetType::Image => &["png", "jpg", "jpeg", "bmp", "tga"],
+            AssetType::Model => &["fbx", "gltf", "glb", "rbxm", "rbxmx"],
+            AssetType::Video => &["mp4", "mov"],
+        }
+    }
 }
 
 /// Where a gated action stands.
@@ -467,6 +598,9 @@ pub enum ActionReply {
     Denied { reason: String },
     /// Waiting on the user. From `wait`, it means still waiting: call again.
     Pending { approval: ApprovalId },
+    /// Allowed and running on Roblox; `wait` answers `Done` once it finishes. Waiting again never
+    /// runs it twice.
+    Running { approval: ApprovalId },
 }
 
 /// Waits for an approval to settle. The server holds it up to its wait limit (about 45 s), then
@@ -502,6 +636,27 @@ pub struct RunLuau {
     /// without plugin permissions (bridge 18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub game: bool,
+    /// Seconds it may run before the bridge stops it: `LUAU_SECONDS` when None, `MAX_LUAU_SECONDS`
+    /// at most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+}
+
+/// How long agent Luau may run in Studio by default, and at most when a call names its own time.
+pub const LUAU_SECONDS: u64 = 60;
+pub const MAX_LUAU_SECONDS: u64 = 600;
+
+impl RunLuau {
+    /// How long the Luau may run in Studio (see `timeout`).
+    pub fn limit(&self) -> Duration {
+        Duration::from_secs(self.timeout.unwrap_or(LUAU_SECONDS).clamp(1, MAX_LUAU_SECONDS))
+    }
+
+    /// How long a client waits: the Luau's limit, and 30 s more for the host's sync barrier (10 s)
+    /// and the reply.
+    fn wait(&self) -> Duration {
+        self.limit() + Duration::from_secs(30)
+    }
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -514,6 +669,10 @@ pub struct LuauResult {
     /// What two-way sync wrote to files for the edits it made in Studio.
     #[serde(default)]
     pub wrote: Option<StudioWrite>,
+    /// A tool Hangar hears nothing from (Rojo, Argon) syncs the place: why it cannot tell whether
+    /// this Edit-mode call saw the latest file edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified: Option<String>,
 }
 
 /// Runs one of the bridge's Studio tools (bridge 8, batch from 9, `Tools.luau`) in the session's Studio, in Edit
@@ -575,6 +734,10 @@ pub enum StudioTool {
     Breakpoint,
     /// A model from a prompt, through GenerationService.
     Generate,
+    // Bridge 21:
+    /// A MicroProfiler capture (or a dump, `data`) summed up; Edit mode and a server also post the
+    /// capture to /upload.
+    Microprofiler,
 }
 
 impl StudioTool {
@@ -609,6 +772,7 @@ impl StudioTool {
             StudioTool::Scene => "scene",
             StudioTool::Breakpoint => "breakpoint",
             StudioTool::Generate => "generate",
+            StudioTool::Microprofiler => "microprofiler",
         }
     }
 }
@@ -620,6 +784,10 @@ pub struct StudioReply {
     /// What two-way sync wrote to files for the edits it made.
     #[serde(default)]
     pub wrote: Option<StudioWrite>,
+    /// A tool Hangar hears nothing from (Rojo, Argon) syncs the place: why it cannot tell whether
+    /// this Edit-mode call saw the latest file edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified: Option<String>,
 }
 
 /// Starts or stops a playtest in the session's Studio.
@@ -641,15 +809,25 @@ fn one() -> u8 {
 pub struct PlaytestStatus {
     pub running: bool,
     pub players: u8,
+    /// A started playtest's place syncs through a tool Hangar hears nothing from (Rojo, Argon): why
+    /// it cannot tell whether the playtest has the latest file edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified: Option<String>,
 }
 
-/// Reads the session's Studio Output, oldest first: lines after `after`, at most `limit`.
+/// Reads the session's Studio Output, oldest first: lines after `after`, at most `limit`, the
+/// newest unless `oldest`, and only those at least as severe as `level` when given. Warnings and
+/// errors stay longer than other lines, so a chatty game never pushes out its first errors.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ReadOutput {
     #[serde(default)]
     pub after: Option<u64>,
     #[serde(default)]
     pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<Level>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oldest: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -662,7 +840,13 @@ pub struct OutputLine {
     /// Increases by one per line, so `after` can resume.
     pub seq: u64,
     pub level: Level,
+    /// Where it was printed: Edit mode, or a playtest's server or client.
+    #[serde(default)]
+    pub context: LuauContext,
     pub text: String,
+    /// Another Studio plugin printed it, not the game or Hangar, as far as its text tells.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plugin: bool,
 }
 
 /// The game's places.
@@ -681,13 +865,17 @@ pub struct PlaceInfo {
     pub sync: SyncState,
     /// Lanes in use.
     pub lanes: u8,
+    /// Its lanes start from its published place, with the files served into it, rather than from
+    /// the files alone. The user's switch, in the place's menu.
+    #[serde(default)]
+    pub published_lanes: bool,
 }
 
 /// Opens a place in a shown Studio, replying with what happens next, in a sentence. One of the
-/// game's places by name opens as the window's Open in Studio does: while it syncs, Studio syncs as
-/// usual (a published place's from its Hangar button); otherwise Studio opens it as it is. Any
+/// game's places by name opens as the window's Open in Studio does, and replies once that Studio
+/// connects for the Studio tools; it syncs while the place's sync runs. Any
 /// published place by `place_id`, or a saved `version` of either, opens as it is on Roblox, synced
-/// by nothing.
+/// by nothing; so do a new temporary `baseplate` and a place `file` in the agent's working directory.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct OpenPlace {
     #[serde(default)]
@@ -697,15 +885,59 @@ pub struct OpenPlace {
     /// A saved version, as numbered in the place's version history.
     #[serde(default)]
     pub version: Option<u64>,
+    #[serde(default)]
+    pub baseplate: bool,
+    /// An .rbxl or .rbxlx, relative to the agent's working directory.
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+}
+
+/// What Hangar needs on this computer, for the setup tool. With `install`, the bridge plugin is
+/// installed or updated first, as the window's Update bridge does.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct Setup {
+    #[serde(default)]
+    pub install: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SetupInfo {
+    /// HangarBridge.rbxm is in Studio's Plugins folder.
+    pub bridge_installed: bool,
+    /// The installed bridge's version, when Hangar recorded it.
+    pub bridge_version: Option<u32>,
+    /// That bridge is another build of `bridge_bundled`, which `bridge_version` counts as one older.
+    #[serde(default)]
+    pub bridge_older_build: bool,
+    /// The bridge version this Hangar carries.
+    pub bridge_bundled: u32,
+    /// Hangar's Rojo plugin, which places that sync with Rojo connect with.
+    pub rojo: RojoPluginState,
+    /// Roblox Studio is installed.
+    pub studio: bool,
+    /// What the install did, when asked for one; an install that failed is the call's error.
+    pub installed: Option<String>,
 }
 
 /// Opens the session's lane on a place (the place's folder in the session's working copy, synced
-/// into a Studio of its own), or closes it. Replies with the lane, None once closed.
+/// into a Studio of its own), or closes it; the owner's lane when the call has one (see `owner`).
+/// Replies with the lane, None once closed, or the closed lane (studio `Closed`) with `saved` when
+/// closing said what it did with work that lived only in its Studio.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LaneCall {
     Open {
-        place: String,
+        /// One of the game's places; not needed with `studio`, or when the game has one place.
+        #[serde(default)]
+        place: Option<String>,
+        /// A lane only this session uses, a Studio of its own built from the files, even in the game
+        /// folder or beside other sessions in the same working copy.
+        #[serde(default)]
+        separate: bool,
+        /// Work in an open Studio instead, by the number sync status lists it under: a baseplate, a
+        /// place file, or a place of no game. Nothing syncs into one that syncs no place.
+        #[serde(default)]
+        studio: Option<u64>,
         /// Studio without a window; None leaves it to the user's setting.
         #[serde(default)]
         hidden: Option<bool>,
@@ -714,7 +946,12 @@ pub enum LaneCall {
         #[serde(default)]
         keep_cursor: Option<bool>,
     },
-    Close,
+    Close {
+        /// Close the lane's Studio even when Hangar cannot save what lives only there, losing it
+        /// (see `Engine::close_studio`). Without it, that Studio stays open.
+        #[serde(default)]
+        discard: bool,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -724,6 +961,160 @@ pub struct Lane {
     /// Where the agent edits files; they sync into the lane's Studio.
     pub folder: PathBuf,
     pub studio: Studio,
+    /// Whether file edits sync into its Studio. A place's own Studio (lane 0) may not.
+    #[serde(default)]
+    pub syncs: bool,
+    /// Why the session got a lane though the user has the place's own Studio open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead: Option<String>,
+    /// An open Studio picked by number (`LaneCall::Open::studio`), not a place's own or a lane's.
+    #[serde(default)]
+    pub picked: bool,
+    /// How many other sessions work in the same Studio.
+    #[serde(default)]
+    pub shared: usize,
+    /// Another owner in this session, or the session itself, already works in this lane: callers
+    /// sharing the agent's MCP connection (subagents) share it unless each passes its own owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+    /// Where closing it saved what the session changed only in its Studio, and where its journal
+    /// keeps files two-way sync deleted, in a sentence or two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<String>,
+    /// Files the lane's project could not load, such as a gitignored folder a fresh working copy lacks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+/// The Studios connected to the app that a session outside every game can work in, by
+/// `lane open` with their number or place (see `pick_studio`).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ListStudios;
+
+/// Saves the place open in the Studio the session works in, as File > Save does, through Roblox's
+/// Studio MCP: a new version of a published place (never published), or its place file. Replies
+/// with what happened, in a sentence.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SaveStudio {
+    /// The version's title in the place's version history.
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+/// The games in the app with a folder, which a session outside every game folder can name
+/// (`Register::game`).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ListGames;
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct GameInfo {
+    pub name: String,
+    /// Its places' names.
+    pub places: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct StudioChoice {
+    /// Its number, as `lane open studio` and sync status take it.
+    pub studio: u64,
+    /// Its PlaceId; 0 for a place file or a new baseplate.
+    pub place_id: u64,
+    /// The place's name in Studio.
+    pub name: String,
+    /// The lane it is, as "Lobby lane 2"; None for one of the user's own Studios.
+    #[serde(default)]
+    pub lane: Option<String>,
+}
+
+/// The connected Studios as an agent reads them, a line each: "- 3: Lobby, place 123456, the
+/// user's Studio".
+pub fn studio_lines(studios: &[StudioChoice]) -> String {
+    let line = |s: &StudioChoice| {
+        let place = match s.place_id {
+            0 => "a place file".to_string(),
+            id => format!("place {id}"),
+        };
+        let whose = match &s.lane {
+            Some(lane) => format!("{lane}'s Studio"),
+            None => "the user's Studio".to_string(),
+        };
+        format!("- {}: {}, {place}, {whose}", s.studio, s.name)
+    };
+    studios.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// How a session outside every game picks a Studio, for `pick_studio`'s errors.
+const PICK_STUDIO: &str =
+    "Pick one with lane open: studio takes its number, place its name or place ID. You stay in it until it closes.";
+
+/// `pick_studio`'s error when no Studio is connected.
+const NO_STUDIO: &str = "No Studio is connected to Hangar for you to work in. Ask the user to open one, or open a \
+                         published place, a baseplate or a place file with places open.";
+
+/// The Studio a session outside every game works in: the one whose place name or ID is `place`,
+/// else the only one connected. Never a guess between several, which the error lists.
+pub fn pick_studio(studios: &[StudioChoice], place: Option<&str>) -> Result<u64, String> {
+    let lines = studio_lines(studios);
+    let Some(place) = place.map(str::trim) else {
+        return match studios {
+            [] => Err(NO_STUDIO.to_string()),
+            [only] => Ok(only.studio),
+            several => Err(format!("{} Studios are connected to Hangar. {PICK_STUDIO}\n{lines}", several.len())),
+        };
+    };
+    let named = |s: &&StudioChoice| s.name.eq_ignore_ascii_case(place) || s.place_id.to_string() == place;
+    let found: Vec<&StudioChoice> = studios.iter().filter(named).collect();
+    match found.as_slice() {
+        [only] => Ok(only.studio),
+        // A place file opens in Studio first, as no Studio has it until then.
+        [] if [".rbxl", ".rbxlx"].iter().any(|ext| place.to_lowercase().ends_with(ext)) => Err(format!(
+            "No connected Studio has the place file {place}: places open file opens it. {PICK_STUDIO}\n{lines}"
+        )),
+        [] => Err(format!("No connected Studio has the place {place}. {PICK_STUDIO}\n{lines}")),
+        several => Err(format!(
+            "{} connected Studios have the place {place}; pick one by its number with lane open studio.\n{lines}",
+            several.len()
+        )),
+    }
+}
+
+/// Adds a place to the session's game (`Add`), or links IDs to one it has (`Link`). Replies as a
+/// cloud call does: `Pending` while it waits in the user's Inbox (Settings > Agents > Approve
+/// place changes), `Running` once allowed, and `Done` with what changed in a sentence. It touches
+/// only place entries and their IDs, never a place's sync or Protected switch.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PlaceChange {
+    Add {
+        /// Unique within the game.
+        name: String,
+        /// Its project folder, inside the agent's working directory; the game folder when absent.
+        #[serde(default)]
+        folder: Option<PathBuf>,
+        #[serde(flatten)]
+        link: PlaceLink,
+    },
+    Link {
+        /// One of the game's places.
+        place: String,
+        #[serde(flatten)]
+        link: PlaceLink,
+    },
+}
+
+/// The IDs a place change sets: the place's ID in the `env` experience, and the game's
+/// experiences (universe IDs), each only where the game has none yet.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct PlaceLink {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place_id: Option<u64>,
+    /// The experience `place_id` belongs to; needed with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<Env>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_universe: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_universe: Option<u64>,
 }
 
 /// Hangar sync for the session. `status`: its lane and the game's syncing places, and the Studios
@@ -786,9 +1177,16 @@ pub enum SyncReply {
         files: usize,
         skipped: Vec<String>,
     },
-    /// Every Studio has applied this revision.
+    /// Every Studio has applied this revision. `note`: what the Studio keeps as its own (see
+    /// `Server::kept_once`), said once a Studio.
     Synced {
         synced: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// A tool Hangar hears nothing from (Rojo, Argon) syncs the place: why the barrier cannot tell.
+    Unverified {
+        unverified: String,
     },
     Rojo {
         rojo: RojoDone,
@@ -845,6 +1243,16 @@ pub struct TargetSync {
     pub rojo: Option<RojoSync>,
 }
 
+/// Starts (`on`) or stops one of the game's places' own sync, as the tray's Sync menu does: `place`,
+/// else the session's lane's place, else the game's only place. Replies with what happened, in a
+/// sentence. A protected place's sync is the user's alone.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct PlaceSync {
+    #[serde(default)]
+    pub place: Option<String>,
+    pub on: bool,
+}
+
 /// A sync's whole log, oldest first, as far as Hangar keeps it (2000 lines): a tool server's own
 /// output (Rojo, Argon, a custom command) with its start and exit, or Hangar sync's. `place`: that
 /// place's own sync; else the session's lane. At most `limit` of the newest lines (default 200).
@@ -859,10 +1267,13 @@ pub struct SyncLog {
 /// An image of the viewport of the Studio the session works in (its lane's, or in the game folder
 /// the place's own, the user's): in Edit mode, framed on the part or model at `instance` (its path
 /// in the place, "Workspace/Map/Door") or what the camera sees; with context `Client`, what a
-/// solo playtest's player sees (bridge 18; Edit mode reads the client's capture, which a
-/// multiplayer client's separate Studio cannot hand over). `width` in pixels. `devices` (bridge 18, at most 6,
+/// playtest's player sees (bridge 18 in a solo playtest, where Edit mode reads the client's capture;
+/// bridge 21 in multiplayer, where the client reads its own). `width` in pixels. `devices` (bridge 18, at most 6,
 /// each a device id or `{id, orientation, resolution, density, scaling, label}`) takes one image
-/// per simulated device and puts the device back after.
+/// per simulated device and puts the device back after. `seconds` (bridge 21) makes it a storyboard:
+/// `frames` captures (9 by default) spread evenly over that long, tiled into one image `width` wide.
+/// `video` records Studio's window instead (Windows only): an MP4 of its viewport over `seconds`
+/// (5 by default), with a storyboard of `frames` of its frames.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Render {
     #[serde(default)]
@@ -880,6 +1291,12 @@ pub struct Render {
     pub quality: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devices: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub video: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -894,6 +1311,54 @@ pub enum ImageFormat {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Rendered {
     pub images: Vec<RenderedImage>,
+    /// In Edit mode with a sync, whether Studio had the latest file edits when it captured; None in
+    /// a client, or where nothing syncs the place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<FilesSynced>,
+    /// A storyboard's layout (its one image holds every frame).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storyboard: Option<Storyboard>,
+    /// The video a render with `video` recorded; `images` then holds its storyboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<Video>,
+}
+
+/// How a storyboard's frames sit in its image: `columns` across, left to right then top to bottom,
+/// each taken `at` milliseconds after the first. `same` when every frame came out identical.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Storyboard {
+    pub columns: u32,
+    pub at: Vec<u32>,
+    #[serde(default)]
+    pub same: bool,
+}
+
+/// An MP4 a render recorded of Studio's window, in Hangar's data folder: `millis` long at `fps`
+/// frames a second, `bytes` in size. `drawn` is how many frames Studio drew meanwhile; fewer than
+/// the video holds means frames repeat. `viewport`: it shows the viewport alone; false when Hangar
+/// could not find the viewport in the window, so it shows all of Studio's window.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Video {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub millis: u32,
+    pub fps: u32,
+    pub drawn: u32,
+    pub bytes: u64,
+    pub viewport: bool,
+}
+
+/// Whether Studio had the latest file edits, as the sync barrier before a render found.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesSynced {
+    /// It had applied every file edit.
+    Synced,
+    /// A tool Hangar hears nothing from (Rojo, Argon) syncs the place: why it cannot tell.
+    Unverified(String),
+    /// Sync could not finish: why. The image may show older files.
+    Failed(String),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -948,16 +1413,62 @@ pub struct Skill {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct EndSession;
 
+/// hangar-sync import: makes a Rojo project in `folder`, absolute and empty or new, from the place
+/// open in the Studio `studio` names, else the one connected (see `pick`). Needs no session, like
+/// `register`, since the folder need not be in any game. Answers `SyncReply::Imported`; a host
+/// without it answers 404.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ImportFolder {
+    pub folder: PathBuf,
+    pub name: String,
+    /// A connected Studio's bridge id or place name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio: Option<String>,
+}
+
+impl ImportFolder {
+    /// The bridge of the Studio to import from: the one `studio` names, else the only one
+    /// connected. Never a guess between several, since which connected last says nothing.
+    pub fn pick(&self, studios: &[OpenStudio]) -> Result<u64, String> {
+        let Some(named) = self.studio.as_deref().map(str::trim) else {
+            return match studios {
+                [] => Err("No Studio is connected. Connect one first.".into()),
+                [only] => Ok(only.bridge),
+                several => Err(format!(
+                    "{} Studios are connected, so which place to import is unclear. Name one with --studio (its \
+                     place name or bridge id), or use Import place in Hangar, which asks.",
+                    several.len()
+                )),
+            };
+        };
+        let found: Vec<&OpenStudio> =
+            studios.iter().filter(|s| s.name == named || s.bridge.to_string() == named).collect();
+        match found.as_slice() {
+            [only] => Ok(only.bridge),
+            [] => {
+                let open: Vec<String> = studios.iter().map(|s| format!("{} (bridge {})", s.name, s.bridge)).collect();
+                Err(format!("No connected Studio has the place or bridge id {named}. Open: {}.", open.join(", ")))
+            }
+            several => Err(format!("{} Studios have the place {named}; name one by its bridge id.", several.len())),
+        }
+    }
+}
+
 impl Call for Register {
     const OP: &'static str = "register";
     const TIMEOUT: Duration = Duration::from_secs(15);
     type Reply = Registered;
 }
 
-/// How long a client waits on a call that may run an Open Cloud action: longer than the slowest
-/// (Luau: a 5 min script plus 2 min queued; uploads: 5 min processing) plus a held wait, so a
-/// retry never runs it twice.
-const CLOUD_TIMEOUT: u64 = 600;
+impl Call for ImportFolder {
+    const OP: &'static str = "import";
+    const TIMEOUT: Duration = Duration::from_secs(120);
+    type Reply = SyncReply;
+}
+
+/// How long a client waits on a cloud call: the host answers within a held wait (about 45 s),
+/// since allowed actions run in the background (`ActionReply::Running`); this is a backstop.
+const CLOUD_TIMEOUT: u64 = 120;
 /// How long a call that opens a Studio waits: longer than the host waits for the Studio and its
 /// bridge (hangar-places checks it), so a bridge that never reports reaches the agent as the host's
 /// own error rather than a timeout.
@@ -970,13 +1481,17 @@ impl Call for WaitApproval {
 }
 
 /// The calls that go straight to one `Handler` method each: `Call` type => method -> reply, client
-/// timeout in seconds. Generates the `Call` impls, the `Handler` trait and the server's dispatch.
+/// timeout in seconds, and optionally the function that gives a call's own (`Call::timeout`).
+/// Generates the `Call` impls, the `Handler` trait and the server's dispatch.
 macro_rules! calls {
-    ($($(#[$doc:meta])* $call:ty => $method:ident -> $reply:ty, $secs:expr;)*) => {
+    ($($(#[$doc:meta])* $call:ty => $method:ident -> $reply:ty, $secs:expr $(, $wait:path)?;)*) => {
         $(impl Call for $call {
             const OP: &'static str = stringify!($method);
             const TIMEOUT: Duration = Duration::from_secs($secs);
             type Reply = $reply;
+            $(fn timeout(&self) -> Duration {
+                $wait(self)
+            })?
         })*
 
         /// What the host implements: the Hangar app all of it, hangar-sync serve the Studio and
@@ -986,11 +1501,15 @@ macro_rules! calls {
         pub trait Handler: Send + Sync + 'static {
             /// Opens a session for an agent (see `Register`).
             fn register(&self, call: Register) -> Result<Registered, ControlError>;
-            /// Where an approval stands right now. It must not wait for the user: the server holds
-            /// waits and asks again after each `Notifier::notify`. It may run the action once the user
-            /// allowed it, answering `Done`.
+            /// Where an approval stands right now. It must not wait for the user or for Roblox: the
+            /// server holds waits and asks again after each `Notifier::notify`. It answers `Running`
+            /// while an allowed action runs, and `Done` once it finished.
             fn approval(&self, _session: SessionId, _approval: ApprovalId) -> Result<ActionReply, ControlError> {
                 Err(unoffered(WaitApproval::OP))
+            }
+            /// Makes a project from a Studio's place (see `ImportFolder`).
+            fn import(&self, _call: ImportFolder) -> Result<SyncReply, ControlError> {
+                Err(unoffered(ImportFolder::OP))
             }
             $($(#[$doc])* fn $method(&self, _session: SessionId, _call: $call) -> Result<$reply, ControlError> {
                 Err(unoffered(stringify!($method)))
@@ -1014,11 +1533,13 @@ macro_rules! calls {
 
 calls! {
     SetTask => task -> String, 15;
-    /// Applies the game's rule: runs an allowed action and answers `Done`, or `Denied`, or `Pending`.
+    /// Applies the game's rule: starts an allowed action and answers `Running`, or `Denied`, or
+    /// `Pending`.
     ActionRequest => request -> ActionReply, CLOUD_TIMEOUT;
-    RunLuau => run_luau -> LuauResult, 90;
-    /// Generating a model can take Roblox two minutes.
-    StudioCall => studio -> StudioReply, 180;
+    /// Its own limit decides (`RunLuau::wait`), 90 s by default.
+    RunLuau => run_luau -> LuauResult, 90, RunLuau::wait;
+    /// Generating a model can take Roblox two minutes, after the host's sync barrier (10 s).
+    StudioCall => studio -> StudioReply, 200;
     /// Starting one can take the host 100 s: its barrier, the command and the server reporting.
     Playtest => playtest -> PlaytestStatus, 120;
     ReadOutput => output -> Output, 15;
@@ -1030,11 +1551,23 @@ calls! {
     /// Import and resolve may wait on Studio for a minute.
     SyncCall => sync -> SyncReply, 120;
     SyncLog => log -> Vec<String>, 15;
-    Render => render -> Rendered, 90;
+    /// Starting waits for a Rojo, Argon or custom server to listen.
+    PlaceSync => place_sync -> String, 120;
+    /// A client's render is captured in its playtest, then read in Edit mode: a minute each at most,
+    /// after the host's sync barrier.
+    Render => render -> Rendered, 150;
     ListSkills => skills -> Vec<SkillSummary>, 15;
     GetSkill => skill -> Skill, 15;
+    Setup => setup -> SetupInfo, 30;
     /// Anything still waiting is denied. Ending an ended session is fine.
     EndSession => end -> (), 15;
+    ListStudios => studios -> Vec<StudioChoice>, 15;
+    /// Waits like a cloud call: `wait` takes a pending one.
+    PlaceChange => place_change -> ActionReply, CLOUD_TIMEOUT;
+    ListGames => games -> Vec<GameInfo>, 15;
+    /// The host's sync barrier, then starting Roblox's Studio MCP, waiting for Studio to join it and a
+    /// save to Roblox.
+    SaveStudio => save_place -> String, 165;
 }
 
 /// The error for a call this host does not offer.
@@ -1075,16 +1608,20 @@ mod tests {
             panic!()
         };
         assert_eq!(users, Some(vec![5, 7]));
+        // Without users, the host reads the entry first to keep them, so the key needs both.
+        let both = [("universe-datastores.objects", "read"), ("universe-datastores.objects", "update")];
+        assert_eq!(request.call.scopes(), both);
         let mut back = serde_json::to_value(&request).unwrap();
         back["params"].as_object_mut().unwrap().retain(|_, value| !value.is_null() && value != &json!([]));
         assert_eq!(back, wire);
 
         let publish = json!({"action": "publish", "env": "test", "target": "Lobby", "params": {"place": "Lobby"}});
-        let CloudCall::Publish { version_type, .. } = serde_json::from_value::<ActionRequest>(publish).unwrap().call
+        let CloudCall::Publish { version_type, replace, .. } =
+            serde_json::from_value::<ActionRequest>(publish).unwrap().call
         else {
             panic!()
         };
-        assert_eq!(version_type, VersionType::Published);
+        assert_eq!((version_type, replace), (VersionType::Published, false), "nothing is replaced unless asked");
         // Products, passes and settings take their fields beside the id, and null removes a link.
         let edit = json!({"action": "edit_pass", "params": {"pass": 9, "price": 50, "icon": "vip.png"}});
         let CloudCall::EditPass { pass, fields } = serde_json::from_value::<ActionRequest>(edit).unwrap().call else {
@@ -1132,6 +1669,7 @@ mod tests {
             mode: SyncMode::Custom { command: "tool serve {project}".into() },
             sync: SyncState::Serving,
             lanes: 0,
+            published_lanes: false,
         };
         let place = serde_json::to_value(place).unwrap();
         assert_eq!(
@@ -1149,13 +1687,56 @@ mod tests {
             SyncReply::Resolved { resolved: "Resolved 2 in favor of Studio".into() },
             SyncReply::Selected { selected: vec!["Workspace/Door".into()] },
             SyncReply::Imported { imported: "C:/MyGame/Lobby".into(), files: 3, skipped: vec!["x: y".into()] },
-            SyncReply::Synced { synced: 7 },
+            SyncReply::Synced { synced: 7, note: None },
+            SyncReply::Synced { synced: 7, note: Some("Workspace.RejectCharacterDeletions".into()) },
+            SyncReply::Unverified { unverified: "Rojo syncs this place".into() },
             SyncReply::Rojo { rojo: RojoDone { message: "Rojo is connected".into(), pulled: None } },
         ] {
             assert_eq!(serde_json::from_value::<SyncReply>(serde_json::to_value(&reply).unwrap()).unwrap(), reply);
         }
-        let line = OutputLine { seq: 1, level: Level::Output, text: "hi".into() };
-        assert_eq!(serde_json::to_value(line).unwrap()["level"], "output");
+        let line =
+            OutputLine { seq: 1, level: Level::Output, context: LuauContext::Server, text: "hi".into(), plugin: false };
+        assert_eq!(serde_json::to_value(&line).unwrap()["level"], "output");
+        assert_eq!(serde_json::to_value(line).unwrap()["context"], "server");
         assert_eq!(serde_json::to_value(Studio::Hidden).unwrap(), "hidden");
+    }
+
+    #[test]
+    fn import_takes_the_named_studio_and_never_guesses() {
+        let studio =
+            |bridge, name: &str| OpenStudio { bridge, place_id: 0, universe_id: 0, name: name.into(), syncs: None };
+        let studios = [studio(3, "Lobby"), studio(4, "Shop"), studio(5, "Shop")];
+        let import = |named: Option<&str>| ImportFolder {
+            folder: "C:/MyGame/Lobby".into(),
+            name: "Lobby".into(),
+            studio: named.map(Into::into),
+        };
+        assert_eq!(import(None).pick(&studios[..1]), Ok(3));
+        assert!(import(None).pick(&studios).unwrap_err().contains("--studio"));
+        assert_eq!(import(Some("Lobby")).pick(&studios), Ok(3));
+        assert_eq!(import(Some("5")).pick(&studios), Ok(5));
+        assert!(import(Some("Shop")).pick(&studios).unwrap_err().contains("bridge id"));
+        assert!(import(Some("Arena")).pick(&studios).unwrap_err().contains("Lobby (bridge 3)"));
+    }
+
+    #[test]
+    fn a_session_outside_every_game_takes_the_only_studio_or_picks_by_number_or_place() {
+        let studio = |studio, place_id, name: &str| StudioChoice { studio, place_id, name: name.into(), lane: None };
+        let arena = StudioChoice { lane: Some("Arena lane 1".into()), ..studio(7, 0, "Arena") };
+        let studios = [studio(3, 123456, "Lobby"), arena];
+        assert_eq!(pick_studio(&studios[..1], None), Ok(3));
+        assert_eq!(
+            pick_studio(&studios, None).unwrap_err(),
+            "2 Studios are connected to Hangar. Pick one with lane open: studio takes its number, place its name or \
+             place ID. You stay in it until it closes.\n\
+             - 3: Lobby, place 123456, the user's Studio\n\
+             - 7: Arena, a place file, Arena lane 1's Studio"
+        );
+        assert_eq!(pick_studio(&studios, Some("arena")), Ok(7));
+        assert_eq!(pick_studio(&studios, Some("123456")), Ok(3));
+        assert!(pick_studio(&studios, Some("Shop")).unwrap_err().starts_with("No connected Studio has the place Shop"));
+        let file = pick_studio(&studios, Some("Shop.rbxl")).unwrap_err();
+        assert!(file.contains("places open file opens it"), "{file}");
+        assert!(pick_studio(&[], None).unwrap_err().starts_with("No Studio is connected"));
     }
 }

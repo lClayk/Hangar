@@ -54,7 +54,11 @@ fn main() -> ExitCode {
     };
     let cwd = std::env::current_dir().unwrap_or_default();
     let session = session::Session::new(port, cwd);
-    rpc::serve(std::io::stdin().lock(), std::io::stdout(), &session);
+    rpc::serve(std::io::stdin().lock(), std::io::stdout(), &session, || {
+        // Ending the session drops a bridge this process hosts, which removes its control file.
+        let _ = session.end();
+        std::process::exit(0);
+    });
     ExitCode::SUCCESS
 }
 

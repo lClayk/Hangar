@@ -11,6 +11,14 @@ struct TestHost {
     events: Mutex<Vec<Event>>,
     rojo: Mutex<Option<RojoOffer>>,
     keep_cursor: std::sync::atomic::AtomicBool,
+    /// The files `open_script` was asked to open.
+    opened: Mutex<Vec<PathBuf>>,
+    /// Each bridge's Studio process and the Edit Studio's it belongs to (see `Route::studio`), and
+    /// the Edit Studio's process Output comes from.
+    processes: Mutex<HashMap<u64, (u32, u32)>>,
+    output_studio: Mutex<Option<u32>>,
+    /// How often bridges came or went (see `Host::bridges_changed`).
+    bridges_changed: std::sync::atomic::AtomicUsize,
 }
 
 impl TestHost {
@@ -28,18 +36,27 @@ impl Host for Arc<TestHost> {
     fn emit(&self, event: Event) {
         self.events.lock().unwrap().push(event);
     }
-    fn route(&self, _: u64, poll: &Poll, _: Option<Connection>) -> Route {
+    fn route(&self, bridge: u64, poll: &Poll, _: Option<Connection>) -> Route {
         let target = self.find(poll.place_id, poll.place_name.as_deref());
-        Route { target, pid: None, opened: poll.place_id == 0 }
+        let (pid, studio) = self.processes.lock().unwrap().get(&bridge).copied().unzip();
+        Route { target, pid, studio, opened: poll.place_id == 0 }
     }
     fn rojo_offer(&self, _: u64) -> Option<RojoOffer> {
         self.rojo.lock().unwrap().clone()
     }
-    fn route_output(&self, batch: &OutputBatch, _: Option<Connection>) -> Option<TargetId> {
-        self.find(batch.place_id, batch.place_name.as_deref())
+    fn route_output(&self, batch: &OutputBatch, _: Option<Connection>) -> Route {
+        let target = self.find(batch.place_id, batch.place_name.as_deref());
+        Route { target, studio: *self.output_studio.lock().unwrap(), ..Route::default() }
     }
     fn bridge_keeps_cursor(&self, _: u64) -> bool {
         self.keep_cursor.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn open_script(&self, file: &Path) -> bool {
+        self.opened.lock().unwrap().push(file.to_path_buf());
+        true
+    }
+    fn bridges_changed(&self) {
+        self.bridges_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -70,7 +87,7 @@ fn hangar_lane() -> (tempfile::TempDir, Arc<Server>, Arc<TestHost>, TargetId) {
     host.places.lock().unwrap().push((0, Some(FILE.into()), lane.clone()));
     server.add_target(&lane, &folder, Some("default.project.json".into()));
     server.start(&lane).unwrap();
-    server.build_for_studio(&lane, &[]).unwrap();
+    server.build_for_studio(&lane, &[], None, Dialect::Rojo).unwrap();
     (dir, server, host, lane)
 }
 
@@ -102,11 +119,20 @@ fn output_and_playtests_reach_the_target_of_their_studio() {
         lines: lines.iter().map(|(text, kind)| ReportedLine { text: text.to_string(), kind: *kind }).collect(),
     };
     server.report_output(batch(&[("hello", Level::Output), ("oops", Level::Error)]), None);
-    let page = server.output(&lane, 0, Level::Output, 10).unwrap();
-    assert_eq!(page.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["hello", "oops"]);
-    let errors = server.output(&lane, 0, Level::Warning, 10).unwrap();
-    assert_eq!(errors.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["oops"]);
-    assert!(server.output(&lane, page.next, Level::Output, 10).unwrap().lines.is_empty());
+    let read = |after: u64, level: Level, oldest: bool| {
+        let read = ReadOutput { after: Some(after), limit: Some(10), level: Some(level), oldest };
+        let page = server.output(&lane, &read).unwrap();
+        (page.lines.into_iter().map(|l| l.text).collect::<Vec<_>>(), page.next)
+    };
+    let (lines, next) = read(0, Level::Output, false);
+    assert_eq!(lines, ["hello", "oops"]);
+    assert_eq!(read(0, Level::Warning, false).0, ["oops"]);
+    assert!(read(next, Level::Output, false).0.is_empty());
+    // A game printing every frame pushes the first error out of the newest lines, never out of reach.
+    let spam: Vec<(&str, Level)> = vec![("tick", Level::Output); OUTPUT_CAP];
+    server.report_output(batch(&spam), None);
+    assert_eq!(read(0, Level::Output, true).0[0], "oops");
+    assert_eq!(read(0, Level::Warning, true).0, ["oops"]);
 
     // A multiplayer playtest and the bridge version show in the status; bridges before 4 report
     // them as `rojo`.
@@ -116,6 +142,88 @@ fn output_and_playtests_reach_the_target_of_their_studio() {
     server.report_bridge(1, old, None);
     let status = server.status(&lane).unwrap();
     assert_eq!((status.playtest, status.bridge), (Some(Playtest::Multiplayer(3)), Some(3)));
+
+    // One the user started in Studio shows through its server, with the players it has now, and its
+    // server goes as soon as its Edit Studio says it is over.
+    let studio = |playtest: Option<&str>| Poll {
+        status: Reported { bridge: Some(20), playtest: playtest.map(str::to_string), ..Reported::default() },
+        ..poll(0, Some(FILE), Context::Edit)
+    };
+    server.report_bridge(1, studio(Some("studio")), None);
+    assert_eq!(server.status(&lane).unwrap().playtest, None, "not before its server reports");
+    let status = Reported { bridge: Some(20), players: Some(2), ..Reported::default() };
+    server.report_bridge(2, Poll { status, ..poll(0, Some(FILE), Context::Server) }, None);
+    assert_eq!(server.status(&lane).unwrap().playtest, Some(Playtest::Multiplayer(2)));
+    // Its clients render their own view only from bridge 21; a bridge 20 is never asked to.
+    let client = Render { context: LuauContext::Client, ..Render::default() };
+    assert!(server.render(&lane, &client).unwrap_err().contains("needs Hangar bridge 21"));
+    server.report_bridge(1, studio(None), None);
+    assert_eq!(server.status(&lane).unwrap().playtest, None);
+    assert!(server.server_bridge(&lane).is_err(), "its server is gone");
+}
+
+#[test]
+fn a_picked_studio_reaches_its_own_playtest_and_output() {
+    let (_dir, server, host, lane) = hangar_lane();
+    // Two Studios on the lane run a multiplayer playtest each, whose servers are processes of their own.
+    host.processes.lock().unwrap().extend([(1, (100, 100)), (2, (200, 200)), (3, (300, 100)), (4, (400, 200))]);
+    let edit = |playtest: Option<&str>| Poll {
+        status: Reported {
+            bridge: Some(CAPTURE_BRIDGE),
+            playtest: playtest.map(str::to_string),
+            ..Reported::default()
+        },
+        ..poll(0, Some(FILE), Context::Edit)
+    };
+    // Servers run a bridge too old to render, so a render shows which path it took by what it refuses.
+    let playing = |players: u64| Poll {
+        status: Reported { bridge: Some(CLIENT_BRIDGE), players: Some(players), ..Reported::default() },
+        ..poll(0, Some(FILE), Context::Server)
+    };
+    server.report_bridge(1, edit(Some("multi")), None);
+    server.report_bridge(2, edit(Some("multi")), None);
+    server.report_bridge(3, playing(2), None);
+    server.report_bridge(4, playing(3), None);
+    assert_eq!(server.server_bridge(&lane), Ok(3), "the first Studio's, though the other's reported last");
+    assert_eq!(aimed(Some(2), || server.server_bridge(&lane)), Ok(4));
+    assert_eq!(server.status(&lane).unwrap().playtest, Some(Playtest::Multiplayer(2)));
+    assert_eq!(aimed(Some(2), || server.playtest(&lane)), Ok(Some(Playtest::Multiplayer(3))));
+
+    // Each reads its own Studio's Output and its playtest's.
+    let batch = |text: &str| OutputBatch {
+        place_id: 0,
+        place_name: Some(FILE.into()),
+        context: Context::Server,
+        lines: vec![ReportedLine { text: text.into(), kind: Level::Output }],
+    };
+    for (studio, text) in [(100, "first"), (200, "second")] {
+        *host.output_studio.lock().unwrap() = Some(studio);
+        server.report_output(batch(text), None);
+    }
+    let read = ReadOutput { after: None, limit: None, level: None, oldest: false };
+    let texts = |page: Result<OutputPage, String>| page.unwrap().lines.into_iter().map(|l| l.text).collect::<Vec<_>>();
+    assert_eq!(texts(server.output(&lane, &read)), ["first"]);
+    assert_eq!(texts(aimed(Some(2), || server.output(&lane, &read))), ["second"]);
+
+    // Studio tells every Studio's Edit mode its test ended when any playtest ends, so that alone
+    // leaves a multiplayer playtest's server, a process of its own, in play.
+    server.report_bridge(1, edit(None), None);
+    assert_eq!(server.server_bridge(&lane), Ok(3));
+    // The first Studio's playtest ends: its server goes, and the second's plays on.
+    server.forget_process(300, Exit::Closed);
+    let ended = server.server_bridge(&lane).unwrap_err();
+    assert!(ended.starts_with("No playtest is running"), "{ended}");
+    assert_eq!(aimed(Some(2), || server.server_bridge(&lane)), Ok(4));
+
+    // The first Studio plays solo while the second plays multiplayer: each renders its client the
+    // way its own playtest needs, a solo client read back through Edit mode, a multiplayer one never.
+    server.report_bridge(1, edit(Some("play")), None);
+    server.report_bridge(3, playing(1), None);
+    let storyboard = Render { context: LuauContext::Client, seconds: Some(1.0), ..Render::default() };
+    let solo = server.render(&lane, &storyboard).unwrap_err();
+    assert!(solo.starts_with("A storyboard needs Hangar bridge 21"), "{solo}");
+    let multi = aimed(Some(2), || server.render(&lane, &storyboard)).unwrap_err();
+    assert!(multi.starts_with("A storyboard needs a solo playtest's client"), "{multi}");
 }
 
 #[test]
@@ -145,7 +253,13 @@ fn patches_queue_for_every_studio_until_each_applies_them() {
 
     server.report_bridge(1, synced(Some(1)), None);
     assert_eq!(next(&server, 1), None);
+    // A call in that Studio waits for the poll that says how the hydrate went: it may have to choose
+    // a side. The first Studio's calls do not wait on it.
     assert_eq!(server.synced(&lane), Ok(true));
+    assert_eq!(aimed(Some(2), || server.synced(&lane)), Ok(false));
+    let hydrated = Poll { hydrated: Some(Hydrated { matched: 2, missing: 0, extra: 0 }), ..synced(None) };
+    server.report_bridge(2, hydrated, None);
+    assert_eq!(aimed(Some(2), || server.synced(&lane)), Ok(true));
     assert_eq!(server.status(&lane).unwrap().sync.state, SyncState::Connected);
 
     // A patch the Studio failed to apply is reported, and the Studio matches the tree again.
@@ -172,7 +286,7 @@ fn patches_queue_for_every_studio_until_each_applies_them() {
 fn a_studio_whose_bridge_skips_service_properties_is_told_to_update() {
     // A service's properties need bridge 11; its attributes and tags, sent apart, need 12.
     let cases = [
-        (r#""$properties": {"LoadStringEnabled": true}"#, "properties", PROPERTIES_BRIDGE),
+        (r#""$properties": {"Sandboxed": true}"#, "properties", PROPERTIES_BRIDGE),
         (r#""$attributes": {"Round": 1}"#, "attributes", SERVICE_ATTRIBUTES_BRIDGE),
     ];
     for (set, field, needs) in cases {
@@ -193,16 +307,51 @@ fn a_studio_whose_bridge_skips_service_properties_is_told_to_update() {
             let (_, patch) = next(&server, bridge).unwrap();
             assert!(patch["updated"][0].get(field).is_some(), "{patch}");
         }
-        let studios = server.status(&lane).unwrap().sync.studios;
-        let problems: Vec<_> = studios.iter().map(|s| s.problem.as_deref()).collect();
-        assert_eq!(problems.iter().flatten().count(), 1, "{field}: {problems:?}");
-        let problem = problems.into_iter().flatten().next().unwrap();
-        assert!(problem.contains("attributes and tags from files. Update the Hangar plugin"), "{problem}");
+        // A warning, not a sync problem: the rest of each patch applies, so the barrier still passes.
+        let status = server.status(&lane).unwrap();
+        let warning = status.sync.warning.unwrap_or_default();
+        assert!(warning.contains(&format!("bridge {}, which misses", needs - 1)), "{field}: {warning}");
+        assert!(status.sync.studios.iter().all(|s| s.problem.is_none()), "{field}");
+        server.report_bridge(1, writer(Some(1), needs - 1), None);
+        server.report_bridge(2, writer(Some(1), needs), None);
+        assert_eq!(server.synced(&lane), Ok(true), "{field}");
     }
 }
 
 #[test]
-fn the_barrier_waits_for_every_studio_and_names_why_one_cannot_sync() {
+fn an_older_bridge_never_gets_an_update_meant_for_one_the_files_share() {
+    // Bridge 21 takes only the files' properties onto a shared instance (`keys`); an older one
+    // would copy the whole model over it and wipe what only Studio set, so it skips the update.
+    let (_dir, server, _host, lane) = hangar_lane();
+    server.report_bridge(1, writer(None, SHARED_BRIDGE - 1), None);
+    server.report_bridge(2, writer(None, SHARED_BRIDGE), None);
+    assert_eq!(next(&server, 2).unwrap().0, "hydrate");
+    let project = std::path::absolute(server.status(&lane).unwrap().folder.join("default.project.json")).unwrap();
+    let text = std::fs::read_to_string(&project).unwrap();
+    let set = |reset: bool| {
+        let gui = format!(
+            r#""Gui": {{"$className": "ScreenGui", "$ignoreUnknownInstances": true,
+                "$properties": {{"ResetOnSpawn": {reset}}}}}, "Main""#
+        );
+        std::fs::write(&project, text.replace(r#""Main""#, &gui)).unwrap();
+        let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+        server.on_files(&lane, &sync, vec![project.clone()]);
+    };
+    set(false);
+    for bridge in [1, 2] {
+        assert_eq!(next(&server, bridge).unwrap().1["added"].as_array().map(Vec::len), Some(1));
+    }
+    server.report_bridge(1, writer(Some(1), SHARED_BRIDGE - 1), None);
+    server.report_bridge(2, writer(Some(1), SHARED_BRIDGE), None);
+    set(true);
+    assert_eq!(next(&server, 2).unwrap().1["updated"][0]["keys"], json!(["ResetOnSpawn"]));
+    assert_eq!(next(&server, 1).unwrap().1["updated"], json!([]));
+    let warning = server.status(&lane).unwrap().sync.warning.unwrap_or_default();
+    assert!(warning.contains(&format!("bridge {}, which misses", SHARED_BRIDGE - 1)), "{warning}");
+}
+
+#[test]
+fn the_barrier_waits_for_the_studio_a_call_uses_and_names_why_it_cannot_sync() {
     let (_dir, server, _host, lane) = hangar_lane();
     server.report_bridge(1, synced(None), None);
     assert_eq!(server.sync_barrier(&lane, Duration::ZERO), Ok(0));
@@ -222,13 +371,34 @@ fn the_barrier_waits_for_every_studio_and_names_why_one_cannot_sync() {
     assert_eq!(server.sync_barrier(&lane, Duration::from_secs(5)), Ok(1));
     studio.join().unwrap();
 
-    // A Studio whose bridge cannot sync fails at once, not after the timeout.
+    // A Studio whose bridge cannot sync fails at once, not after the timeout; another Studio's
+    // calls do not wait on it.
     let old = Poll { status: Reported { bridge: Some(3), ..Reported::default() }, ..synced(None) };
     server.report_bridge(2, old, None);
+    assert_eq!(server.sync_barrier(&lane, Duration::ZERO), Ok(1));
     let started = Instant::now();
-    let error = server.sync_barrier(&lane, Duration::from_secs(5)).unwrap_err();
+    let error = aimed(Some(2), || server.sync_barrier(&lane, Duration::from_secs(5))).unwrap_err();
     assert!(error.contains("runs Hangar bridge 3"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_tool_that_only_reads_runs_while_sync_is_stuck_and_says_so() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    server.report_bridge(1, writer(None, LOAD_OPS_BRIDGE), None);
+    let failed = Poll { sync_error: Some("Hydrate failed: boom".into()), ..writer(None, LOAD_OPS_BRIDGE) };
+    server.report_bridge(1, failed, None);
+    let refused = server.studio(&lane, "set", json!({ "path": "Workspace" }), Context::Edit).unwrap_err();
+    assert!(refused.contains("Hydrate failed: boom"), "{refused}");
+
+    let reading = {
+        let (server, lane) = (Arc::clone(&server), lane.clone());
+        std::thread::spawn(move || server.studio(&lane, "tree", json!({}), Context::Edit))
+    };
+    let command = server.link.poll(1, None, Duration::from_secs(5)).unwrap();
+    server.link.poll(1, Some((command.id, Ok(json!({ "roots": [] })))), Duration::ZERO);
+    let (result, _) = reading.join().unwrap().unwrap();
+    assert!(result["unsynced"].as_str().is_some_and(|note| note.contains("Hydrate failed: boom")), "{result}");
 }
 
 /// The lane's Main script id, from its tree.
@@ -258,12 +428,13 @@ fn studio_edits_are_written_and_reach_the_other_studios_without_echoing_back() {
     assert!(first.contains_key("owned") && !first.contains_key("sync"), "{first:?}");
     assert!(server.sync_answer(1).is_empty(), "owned goes once");
     let other = server.sync_answer(2);
-    assert!(other.contains_key("hydrate") && !other.contains_key("owned"));
+    assert!(other.contains_key("hydrate") && other.contains_key("hydrateKeys") && !other.contains_key("owned"));
     assert_eq!(server.writeback_for(1), Some(true));
+    assert_eq!(server.writeback_for(2), Some(false), "no edits are sent back while a Studio hydrates");
 
     let main = main_id(&server, &lane);
     let reply = server.studio_changes(1, source_change(&main, "print('studio')", None));
-    assert_eq!(reply["skipped"], json!([]));
+    assert_eq!((&reply["skipped"], &reply["unwritten"]), (&json!([]), &json!([])));
     assert_eq!(std::fs::read_to_string(&script).unwrap(), "print('studio')");
     // The Studio that made the edit gets only its revision; the other gets the change.
     assert_eq!(
@@ -286,6 +457,7 @@ fn studio_edits_are_written_and_reach_the_other_studios_without_echoing_back() {
     edit(&server, &lane, "print('agent')");
     let reply = server.studio_changes(1, source_change(&main, "print('stale')", Some(1)));
     assert!(reply["skipped"][0].as_str().unwrap().contains("its file changed meanwhile"), "{reply}");
+    assert_eq!(reply["unwritten"], json!([1]), "Studio holds it as unwritten until the file's version arrives");
     assert_eq!(std::fs::read_to_string(&script).unwrap(), "print('agent')");
 }
 
@@ -302,6 +474,9 @@ fn two_way_sync_can_be_off_and_lanes_follow_their_place() {
     let reply = server.studio_changes(1, source_change(&main_id(&server, &lane), "print(9)", None));
     assert!(reply["skipped"][0].as_str().unwrap().contains("Two-way sync is off"));
     assert_eq!(std::fs::read_to_string(folder.join("src/main.server.luau")).unwrap(), "print(1)");
+    // A Studio whose place Hangar does not know (removed, or a restarted host) stops watching.
+    server.report_bridge(9, Poll { place_name: Some("Other.rbxl".into()), ..writer(None, WRITEBACK_BRIDGE) }, None);
+    assert_eq!(server.writeback_for(9), Some(false));
     // A new lane of a place with it off starts off.
     let other = TargetId::lane("Lobby", "b2");
     server.add_target(&other, &folder, Some("default.project.json".into()));
@@ -318,17 +493,30 @@ fn diverged_hydrate(server: &Arc<Server>, lane: &TargetId, bridge: u32) -> Poll 
             differs: vec![main_id(server, lane)],
             missing: Vec::new(),
             extra: vec![Extra { key: "x1".into(), parent, name: "Spare".into(), class_name: "Script".into() }],
+            capped: false,
         }),
         ..writer(None, bridge)
     }
+}
+
+/// The resolve command bridge 1 gets, past the copy of Studio's differing scripts Use files takes
+/// first (bridge 15).
+fn resolve_command(server: &Arc<Server>) -> crate::link::Command {
+    let command = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a command");
+    if command.action != "capture" {
+        return command;
+    }
+    server.upload(1, json!({ "entries": [{ "path": ["ServerScriptService", "Main"], "count": 1 }], "data": "AAEC" }));
+    let done = Some((command.id, Ok(json!({ "entries": 1 }))));
+    server.link.poll(1, done, Duration::from_secs(5)).expect("a resolve")
 }
 
 #[test]
 fn a_divergence_is_listed_and_holds_back_studio_edits_there() {
     let (dir, server, _host, lane) = hangar_lane();
     let main = main_id(&server, &lane);
-    server.report_bridge(1, writer(None, WRITEBACK_BRIDGE), None);
-    server.report_bridge(1, diverged_hydrate(&server, &lane, WRITEBACK_BRIDGE), None);
+    server.report_bridge(1, writer(None, STATE_BRIDGE), None);
+    server.report_bridge(1, diverged_hydrate(&server, &lane, STATE_BRIDGE), None);
     let diverged = server.status(&lane).unwrap().sync.diverged;
     assert_eq!(
         diverged,
@@ -348,18 +536,141 @@ fn a_divergence_is_listed_and_holds_back_studio_edits_there() {
         ]
     );
     let reply = server.studio_changes(1, source_change(&main, "print('studio')", None));
-    assert!(reply["skipped"][0].as_str().unwrap().contains("resolve it first"), "{reply}");
+    // Held back: this bridge has the widget, so it waits for a side to be picked.
+    assert!(reply["skipped"][0].as_str().unwrap().contains("Use files or Keep Studio"), "{reply}");
     assert_eq!(std::fs::read_to_string(dir.path().join("game/src/main.server.luau")).unwrap(), "print(1)");
     assert!(server.resolve(&lane, &["1:nope".into()], Keep::Files).is_err());
+
+    // Use files hands Studio the files' whole version of what differs: its source and the rest
+    // (properties, attributes and tags, in a model).
+    let resolving = {
+        let (server, lane) = (Arc::clone(&server), lane.clone());
+        std::thread::spawn(move || server.resolve(&lane, &[format!("1:{main}")], Keep::Files))
+    };
+    let command = resolve_command(&server);
+    let updated = &command.args["updated"][0];
+    assert!(updated["source"] == "print(1)" && updated["model"].is_string(), "{updated}");
+    server.link.poll(1, Some((command.id, Ok(json!({ "kept": "files" })))), Duration::ZERO);
+    assert!(resolving.join().unwrap().is_ok());
+}
+
+#[test]
+fn an_older_build_of_21_still_saves_its_lane_but_takes_nothing_only_this_build_takes() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    // As a poll reads another build of BRIDGE_VERSION (see effective_version).
+    let older = Reported { bridge: Some(STATE_BRIDGE - 1), older_build: true, ..Reported::default() };
+    server.report_bridge(1, Poll { status: older, ..writer(Some(0), 0) }, None);
+    let checked = json!({ "path": "x", "source": "", "expect": "" });
+    let refused = server.studio(&lane, "write", checked, Context::Edit).unwrap_err();
+    let needed = "This Studio tool needs Hangar bridge 21; this Studio runs an older build of bridge 21.";
+    assert!(refused.starts_with(needed), "{refused}");
+    // Its lane, open across a Hangar update, is still asked what lives only in its Studio.
+    let asking = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.studio_only(1, None, Dialect::Rojo))
+    };
+    let unsaved = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("unsaved");
+    assert_eq!(unsaved.action, "unsaved");
+    server.link.poll(1, Some((unsaved.id, Ok(json!({ "known": false })))), Duration::ZERO);
+    assert!(matches!(asking.join().unwrap(), Ok(StudioOnly::Unknown)));
+}
+
+#[test]
+fn a_bridge_update_waits_for_studios_at_rest_that_hold_nothing_the_files_do_not() {
+    let (_dir, server, host, _lane) = hangar_lane();
+    let changes = || host.bridges_changed.load(std::sync::atomic::Ordering::SeqCst);
+    host.processes.lock().unwrap().insert(1, (100, 100));
+    server.report_bridge(1, writer(None, UNSAVED_BRIDGE), None);
+    server.report_bridge(1, writer(None, UNSAVED_BRIDGE), None);
+    assert_eq!(changes(), 1, "a bridge connecting tells the host, which tries a waiting update");
+    assert_eq!(server.bridges_at_rest(), Some(vec![(1, 100)]));
+    let command = || (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("unsaved");
+    let accounted = json!({ "known": true, "groups": 0, "terrain": 0, "accounted": true, "services": [] });
+    let with = |key: &str, value: Value| {
+        let mut reply = accounted.clone();
+        reply[key] = value;
+        reply
+    };
+    for (reply, holds) in [
+        (accounted.clone(), false),
+        // Counted, never sent: models and Terrain only this Studio has.
+        (with("groups", json!(1)), true),
+        (with("terrain", json!(1)), true),
+        (with("cleared", json!(true)), true),
+        (with("accounted", json!(false)), true),
+        // An older build of 21 cannot check everything, and one with no record cannot tell.
+        (json!({ "known": true, "groups": 0, "terrain": 0 }), true),
+        (json!({ "known": false }), true),
+    ] {
+        let asking = {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || server.holds_studio_only(1, Dialect::Rojo))
+        };
+        let unsaved = command();
+        assert_eq!((unsaved.action.as_str(), &unsaved.args["check"]), ("unsaved", &json!(true)));
+        assert_eq!(server.bridges_at_rest(), None, "a command runs");
+        server.link.poll(1, Some((unsaved.id, Ok(reply.clone()))), Duration::ZERO);
+        assert_eq!(asking.join().unwrap(), Ok(holds), "{reply}");
+    }
+    // A playtest's bridge keeps it waiting until it leaves.
+    host.processes.lock().unwrap().insert(2, (100, 100));
+    server.report_bridge(2, poll(0, Some(FILE), Context::Server), None);
+    assert_eq!(server.bridges_at_rest(), None);
+    server.disconnect(2);
+    assert_eq!(changes(), 3);
+    assert_eq!(server.bridges_at_rest(), Some(vec![(1, 100)]));
+    // A bridge before 21 cannot say, so its Studio holds what it may.
+    server.report_bridge(1, writer(None, UNSAVED_BRIDGE - 1), None);
+    assert!(server.holds_studio_only(1, Dialect::Rojo).is_err());
+}
+
+#[test]
+fn a_bridge_before_21_is_matched_without_states_and_cannot_resolve() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    server.report_bridge(1, writer(None, STATE_BRIDGE), None);
+    server.sync_answer(1); // owned
+    server.report_bridge(2, writer(None, STATE_BRIDGE), None);
+    server.report_bridge(3, writer(None, LOAD_OPS_BRIDGE), None);
+    let (current, old) = (server.sync_answer(2), server.sync_answer(3));
+    assert!(current["hydrate"].to_string().contains(r#""state""#), "{current:?}");
+    // Bridges 20 read states two ways, so one gets none to misread.
+    assert!(!old["hydrate"].to_string().contains(r#""state""#), "{old:?}");
+    assert_eq!(old["hydrateKeys"], json!([]));
+    assert!(server.status(&lane).unwrap().sync.warning.unwrap_or_default().contains("bridge 20, which misses"));
+    // Its resolve would neither set references nor fail when Studio's side went unwritten.
+    server.report_bridge(3, diverged_hydrate(&server, &lane, LOAD_OPS_BRIDGE), None);
+    let refused = server.resolve(&lane, &[], Keep::Files).unwrap_err();
+    assert!(refused.starts_with("Resolving needs Hangar bridge 21; this Studio runs bridge 20."), "{refused}");
+}
+
+#[test]
+fn a_capped_hydrate_lists_the_rest_once_the_listed_are_resolved() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    let main = main_id(&server, &lane);
+    server.report_bridge(1, writer(None, STATE_BRIDGE), None);
+    server.sync_answer(1); // owned
+    let mut hydrate = diverged_hydrate(&server, &lane, STATE_BRIDGE);
+    hydrate.diverged = Some(Diverged { differs: vec![main.clone()], capped: true, ..Diverged::default() });
+    server.report_bridge(1, hydrate, None);
+    assert!(!server.sync_answer(1).contains_key("hydrate"));
+    let resolving = {
+        let (server, lane) = (Arc::clone(&server), lane.clone());
+        std::thread::spawn(move || server.resolve(&lane, &[format!("1:{main}")], Keep::Files))
+    };
+    let command = resolve_command(&server);
+    server.link.poll(1, Some((command.id, Ok(json!({ "kept": "files" })))), Duration::ZERO);
+    assert!(resolving.join().unwrap().is_ok());
+    // The bridge listed only the first divergences: matching again lists the rest.
+    assert!(server.sync_answer(1).contains_key("hydrate"));
 }
 
 #[test]
 fn a_studio_with_the_widget_holds_sync_until_a_side_is_picked() {
     let (_dir, server, _host, lane) = hangar_lane();
-    server.report_bridge(1, writer(None, CHOOSE_BRIDGE), None);
+    server.report_bridge(1, writer(None, STATE_BRIDGE), None);
     server.sync_answer(1); // owned
     let started = Instant::now();
-    let answer = server.poll_bridge(1, diverged_hydrate(&server, &lane, CHOOSE_BRIDGE), None);
+    let answer = server.poll_bridge(1, diverged_hydrate(&server, &lane, STATE_BRIDGE), None);
     assert!(started.elapsed() < Duration::from_secs(1), "the widget hears at once, not after a held poll");
     assert_eq!(answer["pending"], json!({ "differs": 1, "filesOnly": 0, "studioOnly": 1 }));
     assert_eq!((answer["host"].as_str(), answer["project"].as_str()), (Some("test"), Some("Lobby/a1")));
@@ -384,6 +695,283 @@ fn a_studio_with_the_widget_holds_sync_until_a_side_is_picked() {
     assert_eq!(server.writeback_for(1), Some(true));
     server.link.poll(1, Some((command.id, Ok(json!(null)))), Duration::ZERO);
     assert!(resolving.join().unwrap().is_ok());
+}
+
+#[test]
+fn keeping_studio_touches_the_files_only_once_studio_has_kept_its_side() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    // A file Studio lacks would go; Main's is declared in the project file, so the attempt is logged.
+    let tried = || server.logs(&lane).iter().any(|line| line.text.contains("ServerScriptService/Main"));
+    server.report_bridge(1, writer(None, STATE_BRIDGE), None);
+    server.sync_answer(1); // owned
+    // Studio lacks Main and has a script of its own.
+    let mut hydrate = diverged_hydrate(&server, &lane, STATE_BRIDGE);
+    let diverged = hydrate.diverged.as_mut().unwrap();
+    diverged.missing = std::mem::take(&mut diverged.differs);
+    server.report_bridge(1, hydrate, None);
+    let keep_studio = |answer: Result<Value, String>| {
+        let resolving = {
+            let (server, lane) = (Arc::clone(&server), lane.clone());
+            std::thread::spawn(move || server.resolve(&lane, &[], Keep::Studio))
+        };
+        let command = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a resolve");
+        assert_eq!(server.writeback_for(1), Some(true), "Studio watches as it sends its side");
+        server.link.poll(1, Some((command.id, answer)), Duration::ZERO);
+        resolving.join().unwrap()
+    };
+
+    // Studio fails: the files, the list and the choice stay.
+    assert!(keep_studio(Err("Two-way sync is not running in this Studio".into())).is_err());
+    assert!(!tried());
+    let status = server.status(&lane).unwrap();
+    assert_eq!(status.sync.diverged.len(), 2);
+    assert!(status.sync.studios[0].problem.as_deref().unwrap().contains("Use files or Keep Studio"));
+
+    // With two-way sync off, Studio's side has nowhere to go.
+    server.set_writeback(&lane, false).unwrap();
+    assert!(server.resolve(&lane, &[], Keep::Studio).unwrap_err().contains("Two-way sync is off"));
+    server.set_writeback(&lane, true).unwrap();
+
+    // Keeping Studio for all leaves what only the files have: deleting it takes picking it.
+    let kept = keep_studio(Ok(json!({ "kept": "studio" }))).unwrap();
+    assert!(kept.contains("1 only in files stay listed"), "{kept}");
+    assert!(!tried());
+    let left = server.status(&lane).unwrap().sync.diverged;
+    assert_eq!(left.iter().map(|d| d.kind).collect::<Vec<_>>(), [DivergenceKind::FilesOnly]);
+    assert_eq!(server.writeback_for(1), Some(true), "Studio stopped choosing");
+    assert!(server.resolve(&lane, &[left[0].key.clone()], Keep::Studio).is_ok());
+    assert!(tried());
+    assert!(server.status(&lane).unwrap().sync.diverged.is_empty());
+}
+
+#[test]
+fn use_files_keeps_the_scripts_it_replaces_in_the_journal() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    let main = main_id(&server, &lane);
+    server.report_bridge(1, writer(None, STATE_BRIDGE), None);
+    server.report_bridge(1, diverged_hydrate(&server, &lane, STATE_BRIDGE), None);
+    let resolving = {
+        let (server, lane) = (Arc::clone(&server), lane.clone());
+        std::thread::spawn(move || server.resolve(&lane, &[format!("1:{main}")], Keep::Files))
+    };
+    let capture = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a capture");
+    let roots = json!([["ServerScriptService", "Main"]]);
+    assert_eq!((capture.action.as_str(), &capture.args["roots"]), ("capture", &roots));
+    server.upload(1, json!({ "entries": [{ "path": ["ServerScriptService", "Main"], "count": 1 }], "data": "AAEC" }));
+    let done = Some((capture.id, Ok(json!({ "entries": 1 }))));
+    let command = server.link.poll(1, done, Duration::from_secs(5)).expect("a resolve");
+    assert_eq!(command.action, "resolve");
+    server.link.poll(1, Some((command.id, Ok(json!({ "kept": "files" })))), Duration::ZERO);
+    let message = resolving.join().unwrap().unwrap();
+    let copy = message.split("the scripts Studio had are in ").nth(1).expect("where the copy is");
+    assert_eq!(std::fs::read(copy).unwrap(), [0, 1, 2]);
+}
+
+#[test]
+fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    server.report_bridge(1, writer(None, UNSAVED_BRIDGE), None);
+    let ask = || {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.studio_only(1, None, Dialect::Rojo))
+    };
+    let command = || (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("unsaved");
+
+    // A bridge with no record of what its Studio opened with cannot tell.
+    let asking = ask();
+    let unsaved = command();
+    assert_eq!(unsaved.action, "unsaved");
+    server.link.poll(1, Some((unsaved.id, Ok(json!({ "known": false })))), Duration::ZERO);
+    assert!(matches!(asking.join().unwrap(), Ok(StudioOnly::Unknown)));
+
+    let asking = ask();
+    let unsaved = command();
+    // A large Terrain comes in tiles, over as many posts as it takes.
+    server.upload(1, json!({ "groups": [{ "parent": "Workspace", "count": 2, "data": "AAEC" }], "terrain": ["AwQ="] }));
+    server.upload(1, json!({ "groups": [], "terrain": ["BQ=="] }));
+    let changed = "Workspace.Map.Door (CFrame)";
+    let known = json!({ "known": true, "groups": 1, "terrain": 2, "published": true, "changed": changed, "stamp": 7 });
+    server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+    let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+    let models: Vec<_> = found.models.iter().map(|m| (m.parent.as_str(), m.count, m.model.as_slice())).collect();
+    assert_eq!(models, [("Workspace", 2, &[0, 1, 2][..])]);
+    assert_eq!((found.terrain, found.cleared, found.published), (vec![vec![3, 4], vec![5]], false, true));
+    assert_eq!(found.edited, Some(Edited::First(changed.into())), "an edit to the published place's own instances");
+
+    // Asked again with its stamp just before the Studio ends: no edit came since.
+    let asking = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.studio_only(1, found.stamp, Dialect::Rojo))
+    };
+    let again = command();
+    assert_eq!(again.args["since"], 7);
+    let unchanged = json!({ "known": true, "unchanged": true, "stamp": 7 });
+    server.link.poll(1, Some((again.id, Ok(unchanged))), Duration::ZERO);
+    assert!(matches!(asking.join().unwrap(), Ok(StudioOnly::Unchanged)));
+
+    // A cleared Terrain uploads nothing, and a name past its limit is cut.
+    let asking = ask();
+    let unsaved = command();
+    let long = "a".repeat(1000);
+    let known = json!({ "known": true, "groups": 0, "published": true, "cleared": true, "changed": long });
+    server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+    let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+    assert!(found.cleared && found.terrain.is_empty());
+    assert!(matches!(found.edited, Some(Edited::First(changed)) if changed.len() < long.len()));
+
+    // A tile the reply counts that never arrived saves nothing.
+    let asking = ask();
+    let unsaved = command();
+    server.upload(1, json!({ "terrain": ["AwQ="] }));
+    let known = json!({ "known": true, "groups": 0, "terrain": 2, "accounted": true });
+    server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+    assert!(asking.join().unwrap().is_err());
+
+    // In any lane, every edit is accounted for only where its bridge saw them all from the start:
+    // not through an older bridge's record. Nothing accounts for an edit an earlier build names as
+    // unwritten, unchecked, nor for a service's own edit (the bridge's state at open takes in
+    // Hangar's writes).
+    let services = json!([{ "service": 5 }, { "service": "Lighting", "attribute": "Mood" }]);
+    let door = "Workspace.Door (properties)";
+    for (accounted, unwritten, edited) in [
+        (true, None, None),
+        (false, None, Some(Edited::Untracked)),
+        (true, Some(door), Some(Edited::Unwritten(door.into(), NotWritten::Refused))),
+        (true, None, Some(Edited::Service("Lighting (attribute Mood)".into()))),
+    ] {
+        let asking = ask();
+        let unsaved = command();
+        let services = if edited.is_some() { services.clone() } else { json!([]) };
+        let known = json!({ "known": true, "groups": 0, "published": false, "accounted": accounted,
+            "unwritten": unwritten, "services": services });
+        server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+        let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+        assert_eq!(found.edited, edited, "accounted: {accounted}, unwritten: {unwritten:?}");
+        assert_eq!(found.unchecked, None);
+    }
+
+    // Each edit the bridge lists as unwritten is checked against the files as the lane closes: one
+    // they hold now counts as written, however it got there (undone with two-way sync off, or sent
+    // in a batch Hangar did not answer), and an alias by what the files keep it in (Enabled in
+    // Disabled, a script's default here).
+    let (main, script) = (main_id(&server, &lane), "ServerScriptService.Main");
+    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+    let service = sync.tree().hydrate()["children"][0]["id"].clone();
+    let hash = hangar_sync::source_hash;
+    let unwritten = |why| Some(Edited::Unwritten(script.into(), why));
+    for (key, state, why, edited) in [
+        ("Source", json!({ "source": hash("print(1)") }), "refused", None),
+        ("Source", json!({ "source": hash("print(2)") }), "refused", unwritten(NotWritten::Refused)),
+        ("Enabled", json!({ "hashes": { "Disabled": hash("pDisabled=f") } }), "unsent", None),
+        ("Enabled", json!({ "hashes": { "Disabled": hash("pDisabled=t") } }), "unsent", unwritten(NotWritten::Unsent)),
+        ("Parent", json!({ "parent": service }), "unanswered", None),
+        ("Parent", json!({ "removed": true }), "unanswered", unwritten(NotWritten::Unanswered)),
+        ("@Mood", json!({ "hashes": { "@": 0 } }), "refused", None),
+        ("Name", json!({ "name": "Main2" }), "refused", unwritten(NotWritten::Refused)),
+    ] {
+        let asking = ask();
+        let unsaved = command();
+        let mut entry = json!({ "id": &main, "name": "Main", "edits": { key: { "what": script, "why": why } } });
+        entry.as_object_mut().unwrap().extend(state.as_object().unwrap().clone());
+        let known = json!({ "known": true, "groups": 0, "published": false, "accounted": true,
+            "unwrittenEdits": [entry], "services": [] });
+        server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+        let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+        assert_eq!(found.edited, edited, "{key} with {state}");
+    }
+    // An instance past those one reply hashes is asked for, hashed, in a page of its own; one Studio
+    // does not answer for stays unwritten.
+    let state = json!({ "id": &main, "name": "Main", "hashes": { "Disabled": hash("pDisabled=f") } });
+    let gone = unwritten(NotWritten::Unanswered);
+    for (answer, edited) in [(Ok(json!({ "entries": [state] })), None), (Err("gone".to_string()), gone)] {
+        let asking = ask();
+        let unsaved = command();
+        let edits = json!({ "Enabled": { "what": script, "why": "unanswered" } });
+        let entry = json!({ "id": &main, "name": "Main", "unhashed": true, "edits": edits });
+        let known = json!({ "known": true, "groups": 0, "published": false, "accounted": true,
+            "unwrittenEdits": [entry], "services": [] });
+        server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+        let page = command();
+        assert_eq!((page.action.as_str(), &page.args["ids"]), ("unwrittenOf", &json!([&main])));
+        server.link.poll(1, Some((page.id, answer)), Duration::ZERO);
+        let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+        assert_eq!(found.edited, edited);
+    }
+    // A capture taken again because the stamp moved is checked the same way.
+    let asking = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.studio_only(1, Some(7), Dialect::Rojo))
+    };
+    let unsaved = command();
+    let entry = json!({ "id": &main, "name": "Main2", "edits": { "Name": { "what": script, "why": "refused" } } });
+    let known = json!({ "known": true, "groups": 0, "published": false, "accounted": true,
+        "unwrittenEdits": [entry], "services": [], "stamp": 8 });
+    server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+    let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+    assert_eq!((found.edited, found.stamp), (unwritten(NotWritten::Refused), Some(8)));
+
+    // An older build leaves out `accounted`, so closing goes by what it reports and names what it
+    // cannot check. In a published lane it tells only with `tracked`; the oldest lists no services.
+    let lighting = Some(Edited::Service("Lighting (attribute Mood)".into()));
+    for (published, tracked, services, edited, unchecked) in [
+        (false, false, None, None, Unchecked::UnwrittenAndServices),
+        (false, true, Some(services.clone()), lighting, Unchecked::Unwritten),
+        (true, false, None, Some(Edited::Older), Unchecked::UnwrittenAndServices),
+        (true, true, Some(json!([])), None, Unchecked::Unwritten),
+    ] {
+        let asking = ask();
+        let unsaved = command();
+        let mut known = json!({ "known": true, "groups": 0, "published": published, "tracked": tracked });
+        if let Some(services) = services {
+            known["services"] = services;
+        }
+        server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+        let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+        assert_eq!((found.edited, found.unchecked), (edited, Some(unchecked)), "published: {published}");
+    }
+}
+
+#[test]
+fn a_studio_hangar_does_not_sync_is_checked_against_its_files_read_as_it_closes() {
+    let (dir, server, _host, lane) = hangar_lane();
+    // As a Rojo or Argon lane: its files are read with its place's rules as it closes, as they are then.
+    server.stop(&lane);
+    let project = dir.path().join("game/default.project.json");
+    let text = r#"{"name": "Game", "tree": {"$className": "DataModel",
+        "Lighting": {"$className": "Lighting", "$properties": {"Brightness": 2}},
+        "ServerScriptService": {"$className": "ServerScriptService", "Main": {"$path": "src/main.server.luau"}}}}"#;
+    std::fs::write(&project, text).unwrap();
+    server.report_bridge(1, writer(None, UNSAVED_BRIDGE), None);
+    let tree = Tree::open_as(&project, Dialect::Rojo).unwrap().hydrate();
+    let service = |name: &str| tree["children"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap();
+    let (lighting, main) = (&service("Lighting")["id"], &service("ServerScriptService")["children"][0]["id"]);
+    let hash = hangar_sync::source_hash;
+    let script = "ServerScriptService.Main";
+    // An edit another tool wrote from the files (Rojo sets what a file says) counts as written, of
+    // a service too; one they do not hold keeps the Studio open.
+    for (source, brightness, edited) in [
+        ("print(1)", "pBrightness=n2000", None),
+        ("print(2)", "pBrightness=n2000", Some(Edited::Unwritten(script.into(), NotWritten::Unsent))),
+        ("print(1)", "pBrightness=n3000", Some(Edited::Service("Lighting (Brightness)".into()))),
+    ] {
+        let asking = {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || server.studio_only(1, None, Dialect::Rojo))
+        };
+        let unsaved = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("unsaved");
+        // The bridge tells what lives only there by the files' paths and classes.
+        let scripts = json!(["ServerScriptService", "ServerScriptService", [["Main", "Script", []]]]);
+        assert!(unsaved.args["mapped"].as_array().unwrap().contains(&scripts), "{}", unsaved.args);
+        let edits = json!({ "Source": { "what": script, "why": "unsent" } });
+        let entry = json!({ "id": main, "name": "Main", "source": hash(source), "edits": edits });
+        let hashes = json!({ "Brightness": hash(brightness) });
+        let services = json!([{ "service": "Lighting", "property": "Brightness", "id": lighting, "hashes": hashes }]);
+        let known = json!({ "known": true, "groups": 0, "published": false, "accounted": true,
+            "unwrittenEdits": [entry], "services": services });
+        server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
+        let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+        assert_eq!(found.edited, edited, "{source}, {brightness}");
+    }
 }
 
 /// A poll from a bridge 6 in `context`.
@@ -463,11 +1051,18 @@ fn a_client_call_goes_to_the_playtest_server_naming_the_player() {
     let call = std::thread::spawn(move || {
         calling.run_luau(
             &lane,
-            &RunLuau { code: "return 1".into(), context: LuauContext::Client, player: None, game: false },
+            &RunLuau {
+                code: "return 1".into(),
+                context: LuauContext::Client,
+                player: None,
+                game: false,
+                timeout: Some(300),
+            },
         )
     });
     let command = server.link.poll(2, None, Duration::from_secs(5)).unwrap();
     assert_eq!((command.action.as_str(), &command.args["client"]), ("luau", &json!(true)));
+    assert_eq!(command.seconds, 300, "the call's own limit, which the bridge stops it at");
     server.link.poll(2, Some((command.id, Ok(json!({ "returnValue": 1 })))), Duration::ZERO);
     call.join().unwrap().unwrap();
 }
@@ -481,11 +1076,73 @@ fn in_team_create_a_studio_locked_out_does_not_sync() {
     let status = server.status(&lane).unwrap();
     assert_eq!(status.sync.locked_by.as_deref(), Some("Alex Rivera"));
     assert!(status.sync.studios.is_empty(), "it is not one of the lane's syncing Studios");
-    assert_eq!(server.synced(&lane), Ok(true));
+    let synced = server.synced(&lane).unwrap_err();
+    assert!(synced.ends_with("does not sync: in Team Create, Alex Rivera's Studio holds the sync lock"), "{synced}");
     // Once it holds the lock, it syncs.
     server.report_bridge(1, bridge6(0, Some(FILE), Context::Edit), None);
     assert_eq!(server.status(&lane).unwrap().sync.locked_by, None);
     assert_eq!(server.status(&lane).unwrap().sync.studios.len(), 1);
+}
+
+#[test]
+fn a_studio_on_a_place_the_project_refuses_takes_tools_but_does_not_sync() {
+    let (dir, server, host, lane) = hangar_lane();
+    let folder = dir.path().join("game");
+    let project = r#"{"name": "Game", "servePlaceIds": [111], "blockedPlaceIds": [123456],
+        "tree": {"$className": "DataModel", "ServerScriptService": {"$className": "ServerScriptService",
+        "Main": {"$path": "src/main.server.luau"}}}}"#;
+    std::fs::write(folder.join("default.project.json"), project).unwrap();
+    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+    server.on_files(&lane, &sync, vec![std::path::absolute(folder.join("default.project.json")).unwrap()]);
+    // The lane's Studio opened a place file Hangar built (PlaceId 0): it still syncs.
+    server.report_bridge(1, writer(None, WRITEBACK_BRIDGE), None);
+    assert_eq!(server.writeback_for(1), Some(true));
+
+    let place = TargetId::place("Lobby");
+    host.places.lock().unwrap().push((123456, None, place.clone()));
+    server.add_target(&place, &folder, Some("default.project.json".into()));
+    server.start(&place).unwrap();
+    let published = || Poll { place_id: 123456, place_name: None, ..writer(None, WRITEBACK_BRIDGE) };
+    server.report_bridge(2, published(), None);
+    server.report_bridge(2, published(), None);
+    assert!(server.sync_answer(2).is_empty(), "it is never matched");
+    assert_eq!(server.writeback_for(2), Some(false), "nor sends edits");
+    let status = server.status(&place).unwrap();
+    assert!(status.sync.studios.is_empty(), "it is not one of the place's syncing Studios");
+    assert_eq!(status.edit_bridge, Some(2), "tools still reach it");
+    // A call there, such as a render, hears that it does not sync instead of that it synced.
+    let synced = server.synced(&place).unwrap_err();
+    assert!(synced.contains("does not sync: the project's blockedPlaceIds lists place 123456"), "{synced}");
+    let refused = "Not syncing this Studio: the project's blockedPlaceIds lists place 123456";
+    assert_eq!(server.logs(&place).iter().filter(|l| l.text == refused).count(), 1, "said once");
+}
+
+#[test]
+fn a_studio_not_built_from_the_files_hears_it_keeps_what_scripts_cannot_set() {
+    let (dir, server, host, lane) = hangar_lane();
+    let folder = dir.path().join("game");
+    let project = r#"{"name": "Game", "tree": {"$className": "DataModel",
+        "Workspace": {"$className": "Workspace", "$properties": {"RejectCharacterDeletions": 2, "Gravity": 100}}, "ServerScriptService": {"$className": "ServerScriptService",
+        "Main": {"$path": "src/main.server.luau"}}}}"#;
+    std::fs::write(folder.join("default.project.json"), project).unwrap();
+    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+    server.on_files(&lane, &sync, vec![std::path::absolute(folder.join("default.project.json")).unwrap()]);
+    // The lane's Studio opened Hangar's build (PlaceId 0), which has the files' value.
+    server.report_bridge(1, writer(None, SHARED_BRIDGE), None);
+    assert_eq!(server.status(&lane).unwrap().sync.warning, None);
+    assert_eq!(server.kept_once(&lane), None);
+
+    // One on the published place keeps its own: status says so, and the barrier once.
+    let place = TargetId::place("Lobby");
+    host.places.lock().unwrap().push((123456, None, place.clone()));
+    server.add_target(&place, &folder, Some("default.project.json".into()));
+    server.start(&place).unwrap();
+    server.report_bridge(2, Poll { place_id: 123456, place_name: None, ..writer(None, SHARED_BRIDGE) }, None);
+    let warning = server.status(&place).unwrap().sync.warning.unwrap_or_default();
+    assert!(warning.starts_with("The files set Workspace.RejectCharacterDeletions, which scripts"), "{warning}");
+    assert!(!warning.contains("Gravity"), "scripts set it, so it syncs");
+    assert_eq!(server.kept_once(&place), Some(warning));
+    assert_eq!(server.kept_once(&place), None, "once a Studio");
 }
 
 #[test]
@@ -560,6 +1217,11 @@ fn a_studio_only_target_takes_studios_without_syncing() {
     assert!(started.elapsed() < Duration::from_secs(1), "a first poll is answered at once");
     assert_eq!(answer["host"], "test");
     assert_eq!(server.edit_bridge(&studio), Ok(1), "its Studio can run Luau");
+    // A second Studio there leaves the tools in the first, however the two take turns polling.
+    for bridge in [2, 1, 2] {
+        server.report_bridge(bridge, writer(None, CHOOSE_BRIDGE), None);
+    }
+    assert_eq!(server.edit_bridge(&studio), Ok(1), "tools keep to the Studio there first");
     assert!(server.sync_answer(1).is_empty());
     assert_eq!(server.writeback_for(1), Some(false), "it never watches Studio");
     assert_eq!(server.sync_barrier(&studio, Duration::from_secs(5)), Ok(0), "the barrier passes at once");
@@ -593,27 +1255,57 @@ fn a_bridge_hears_a_keep_cursor_change_at_once() {
     assert!(started.elapsed() < Duration::from_secs(1));
 }
 
+/// A bridge that says when its report changed is held long and ends its held poll itself; a
+/// playtest's server reads keepCursor from its answers.
+#[test]
+fn a_bridge_ends_its_held_poll_when_its_report_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new(dir.path().join("data"), Arc::new(TestHost::default()));
+    let playtest = || Poll {
+        keep_cursor: Some(false),
+        status: Reported { bridge: Some(WAKE_BRIDGE), ..Reported::default() },
+        ..poll(0, Some(FILE), Context::Server)
+    };
+    assert_eq!(server.poll_bridge(2, playtest(), None)["keepCursor"], false, "its first poll is answered at once");
+    let held = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.poll_bridge(2, playtest(), None))
+    };
+    while !server.link.holds(2) {
+        std::thread::yield_now();
+    }
+    let started = Instant::now();
+    server.wake(2);
+    let answer = held.join().unwrap();
+    assert_eq!((&answer["woken"], &answer["keepCursor"]), (&json!(true), &json!(false)));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
 #[test]
 fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote() {
     let (dir, server, _host, lane) = hangar_lane();
     let main = main_id(&server, &lane);
     server.report_bridge(1, writer(Some(0), SYNC_BRIDGE), None);
     let refused = server.studio(&lane, "tree", json!({}), Context::Edit).unwrap_err();
-    assert!(refused.starts_with("This Studio tool needs Hangar bridge 8; this Studio runs 4."), "{refused}");
+    assert!(refused.starts_with("This Studio tool needs Hangar bridge 8; this Studio runs bridge 4."), "{refused}");
 
-    server.report_bridge(1, writer(Some(0), TOOLS_BRIDGE), None);
-    // A bridge 8 would make only part of a batch, a subtree or a change to several paths.
-    for (tool, args) in
-        [("batch", json!({ "ops": [] })), ("create", json!({ "children": [] })), ("set", json!({ "paths": [] }))]
-    {
+    server.report_bridge(1, writer(Some(0), CLIENT_BRIDGE), None);
+    // An older bridge would change an arbitrary one of same-named siblings, or a script edited
+    // meanwhile (bridge 20 too); and it would leave out a search's tag.
+    let checked = json!({ "path": "x", "source": "", "expect": "" });
+    for (tool, args, needs) in [
+        ("set", json!({ "path": "Workspace/Door" }), LOAD_OPS_BRIDGE),
+        ("write", checked.clone(), STATE_BRIDGE),
+        ("source", json!({ "path": "x", "strict": true }), LOAD_OPS_BRIDGE),
+        ("search", json!({ "tag": "Lava" }), LOAD_OPS_BRIDGE),
+    ] {
         let refused = server.studio(&lane, tool, args, Context::Edit).unwrap_err();
-        assert!(refused.starts_with("This Studio tool needs Hangar bridge 9; this Studio runs 8."), "{refused}");
+        let needed = format!("This Studio tool needs Hangar bridge {needs}; this Studio runs bridge 18.");
+        assert!(refused.starts_with(&needed), "{refused}");
     }
-    // An older bridge would insert an asset with its scripts, in a batch too.
-    for (tool, args) in [("insert", json!({ "asset": 1 })), ("batch", json!({ "ops": [{ "action": "insert" }] }))] {
-        let refused = server.studio(&lane, tool, args, Context::Edit).unwrap_err();
-        assert!(refused.starts_with("This Studio tool needs Hangar bridge 18; this Studio runs 8."), "{refused}");
-    }
+    server.report_bridge(1, writer(Some(0), LOAD_OPS_BRIDGE), None);
+    let refused = server.studio(&lane, "write", checked, Context::Edit).unwrap_err();
+    assert!(refused.starts_with("This Studio tool needs Hangar bridge 21; this Studio runs bridge 20."), "{refused}");
     server.sync_answer(1); // owned
     let write = |path: &'static str| {
         let (calling, target) = (Arc::clone(&server), lane.clone());
@@ -627,7 +1319,7 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
     let next = write("y");
     std::thread::sleep(SETTLE * 5);
     server.studio_changes(1, source_change(&main, "print(2)", Some(0)));
-    server.report_bridge(1, writer(Some(1), TOOLS_BRIDGE), None);
+    server.report_bridge(1, writer(Some(1), LOAD_OPS_BRIDGE), None);
     let answer = json!({ "path": "ServerScriptService/Main", "hangarId": main });
     // Polls end early on a nudge (the revision the edit made); the bridge polls again.
     let mut result = Some((command.id, Ok(answer.clone())));
@@ -645,6 +1337,61 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
     server.link.poll(1, Some((second.id, Ok(answer))), Duration::ZERO);
     let (_, wrote) = next.join().unwrap().unwrap();
     assert_eq!(wrote.expect("the second call's writes").files, ["wrote src/main.server.luau"]);
+}
+
+#[test]
+fn a_script_opened_in_studio_opens_only_the_luau_file_its_tree_maps_it_to() {
+    let (dir, server, host, lane) = hangar_lane();
+    let main = main_id(&server, &lane);
+    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+    let service = sync.tree().hydrate()["children"][0]["id"].as_str().unwrap().to_string();
+    server.report_bridge(1, writer(None, LOAD_OPS_BRIDGE), None);
+    assert!(server.open_script(1, &main));
+    assert!(!server.open_script(1, r"C:\Windows\notepad.exe"), "an id is not a path");
+    assert!(!server.open_script(1, &service), "its project file is no script's");
+    assert!(!server.open_script(2, &main), "only the bridge's own tree");
+    let file = dir.path().join("game").join("src").join("main.server.luau");
+    assert_eq!(*host.opened.lock().unwrap(), [file]);
+}
+
+#[test]
+fn roblox_ts_output_is_refused_to_every_call_and_never_named_as_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("game");
+    std::fs::create_dir_all(folder.join("out/server")).unwrap();
+    let project = r#"{"name": "Game", "tree": {"$className": "DataModel",
+        "ServerScriptService": {"$path": "out/server"}}}"#;
+    std::fs::write(folder.join("default.project.json"), project).unwrap();
+    std::fs::write(folder.join("tsconfig.json"), r#"{"compilerOptions": {"outDir": "out"}}"#).unwrap();
+    std::fs::write(folder.join("package.json"), r#"{"devDependencies": {"roblox-ts": "^3.0.0"}}"#).unwrap();
+    std::fs::write(folder.join("out/server/main.server.luau"), "print(1)").unwrap();
+    let host = Arc::new(TestHost::default());
+    let server = Server::new(dir.path().join("data"), Arc::clone(&host));
+    let lane = TargetId::lane("Lobby", "a1");
+    host.places.lock().unwrap().push((0, Some(FILE.into()), lane.clone()));
+    server.add_target(&lane, &folder, Some("default.project.json".into()));
+    server.start(&lane).unwrap();
+    server.build_for_studio(&lane, &[], None, Dialect::Rojo).unwrap();
+    let main = main_id(&server, &lane);
+    // Its instances name no file, so an agent edits the .ts sources instead.
+    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+    let mut result = json!({ "path": "ServerScriptService/main", "hangarId": main });
+    files_for_ids(&mut result, Some(&*sync.tree()));
+    assert_eq!(result, json!({ "path": "ServerScriptService/main" }));
+
+    server.report_bridge(1, writer(None, WRITEBACK_BRIDGE), None);
+    server.sync_answer(1); // owned
+    server.lock().writes.insert(1, (1, StudioWrite::default()));
+    let refused = "out: roblox-ts compiles this folder";
+    let first = server.studio_changes(1, source_change(&main, "print(2)", None));
+    assert!(first["skipped"][0].as_str().unwrap().starts_with(refused), "{first}");
+    let second = server.studio_changes(1, source_change(&main, "print(3)", None));
+    assert_eq!(second["skipped"], json!([]), "the Studio hears it once a session");
+    // A call collecting what its edits wrote hears it every time, so it never takes the edit for written.
+    let collected = server.lock().writes[&1].1.skipped.clone();
+    assert_eq!(collected.len(), 2, "{collected:?}");
+    assert!(collected.iter().all(|line| line.starts_with(refused)), "{collected:?}");
+    assert_eq!(std::fs::read_to_string(folder.join("out/server/main.server.luau")).unwrap(), "print(1)");
 }
 
 /// Waits up to 5 s for the target's file errors to satisfy `done`.
@@ -709,20 +1456,50 @@ fn a_sync_that_cannot_start_says_why_in_its_log() {
 }
 
 #[test]
-fn an_upload_is_kept_only_for_a_command_waiting_on_it() {
+fn an_upload_belongs_to_the_command_its_bridge_runs() {
     let (_dir, server, _host, _lane) = hangar_lane();
     // A late one (its command timed out), or anything a local program posts, is dropped.
-    server.upload(9, json!({ "rgba": "late" }));
-    assert!(server.lock().uploads.is_empty());
+    assert!(!server.link.upload(9, json!({ "rgba": "late" })));
 
-    let waiting = {
+    // Two agents render in one Studio at once; its bridge runs one command at a time, posting each
+    // result before it answers, and the next command comes with that answer's poll.
+    let render = |name: &'static str| {
         let server = Arc::clone(&server);
-        std::thread::spawn(move || server.run_for_upload(1, "render", json!({})))
+        std::thread::spawn(move || server.run_for_upload(1, "render", json!({ "name": name })))
     };
-    let command = server.link.poll(1, None, Duration::from_secs(5)).unwrap();
-    server.upload(1, json!({ "rgba": "image" }));
-    server.link.poll(1, Some((command.id, Ok(json!({})))), Duration::ZERO);
-    assert_eq!(waiting.join().unwrap(), Ok(json!({ "rgba": "image" })));
+    let (first, second) = (render("a"), render("b"));
+    let mut result = None;
+    for _ in 0..2 {
+        let command = server.link.poll(1, result.take(), Duration::from_secs(5)).unwrap();
+        server.upload(1, json!({ "rgba": command.args["name"] }));
+        result = Some((command.id, Ok(json!({}))));
+    }
+    server.link.poll(1, result, Duration::ZERO);
+    assert_eq!(first.join().unwrap(), Ok(json!({ "rgba": "a" })));
+    assert_eq!(second.join().unwrap(), Ok(json!({ "rgba": "b" })));
+}
+
+#[test]
+fn pruning_waits_out_a_long_command_and_stops_with_the_server() {
+    let (_dir, server, host, _lane) = hangar_lane();
+    host.processes.lock().unwrap().insert(1, (100, 100));
+    server.report_bridge(1, synced(None), None);
+    // Its last poll was long ago, but it runs a command: it stays, and is looked at again later.
+    server.lock().bridges.get_mut(&1).unwrap().seen -= BRIDGE_TTL * 2;
+    let running = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.link.run(1, "tool", json!({}), Duration::from_secs(5)))
+    };
+    assert!(server.wait_until(Duration::from_secs(5), || server.busy(1)));
+    assert_eq!(server.prune(), Some(BRIDGE_TTL));
+    // Its Studio crashing fails the command at once, saying so.
+    server.forget_process(100, Exit::Crashed);
+    assert!(running.join().unwrap().unwrap_err().starts_with("Studio crashed"));
+    assert_eq!(server.prune(), None, "then it goes");
+
+    server.keep_pruning();
+    server.shutdown();
+    assert!(server.wait_until(Duration::from_secs(5), || Arc::strong_count(&server) == 1), "its thread ends");
 }
 
 #[test]

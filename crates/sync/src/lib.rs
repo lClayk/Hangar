@@ -3,13 +3,13 @@
 //! [`Patch`] for the bridge, and builds place files, model files and sourcemaps. No networking.
 //!
 //! ```text
-//! let mut tree = Tree::open(&project_file)?;           // *.project.json (jsonc allowed)
+//! let mut tree = Tree::open(&project_file)?;           // *.project.json(c), comments allowed
 //! let place = tree.place_file(&[("HangarToken", token)])?;  // rbxl, HangarId on every instance
 //! let watcher = Watcher::new(tree.watched_roots(), move |paths| { /* tree.refresh(&paths) */ })?;
 //! if let Some(patch) = tree.refresh(&changed) {         // None when nothing changed
 //!     send(patch.to_json());                            // the bridge's `sync` message
 //! }
-//! tree.sourcemap(false);  tree.hydrate();  tree.errors();  tree.owner(&id);
+//! tree.sourcemap(true);  tree.hydrate();  tree.errors();  tree.owner(&id);
 //! tree.build(Format::Rbxl)?;                            // what `rojo build` writes, without ids
 //!
 //! // Studio to files: write a Studio's changes where each instance's content lives.
@@ -21,7 +21,8 @@
 //! ```
 //!
 //! It follows Rojo 7's rules, including `emitLegacyScripts` defaulting to true (`.client.luau` is a
-//! LocalScript unless a project sets it to false). See `docs/sync.md` for the design.
+//! LocalScript unless a project sets it to false), or Argon's with [`Tree::open_as`]. See
+//! `docs/sync.md` for the design.
 
 mod diff;
 mod dom;
@@ -29,13 +30,14 @@ mod import;
 mod journal;
 mod lua;
 mod project;
+mod props;
 mod snapshot;
 mod value;
 mod vfs;
 mod watch;
 mod writeback;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -47,11 +49,15 @@ use serde_json::{Value, json};
 use snapshot::{Builder, Node};
 use vfs::{Vfs, normalize};
 
-pub use dom::{ID_ATTRIBUTE, read_binary, source_hash};
+pub use dom::{ID_ATTRIBUTE, PIVOT_ATTRIBUTE, StudioState, read_binary, source_hash};
 pub use import::{ImportRoot, Imported, import};
-pub use journal::JOURNAL_ENTRIES;
+pub use journal::{JOURNAL_BYTES, JOURNAL_ENTRIES, journal_holds_deletion, keep_in_journal, stamp};
+pub use project::{PlaceRules, ProjectInfo, is_project_file, project_info};
+pub use snapshot::Dialect;
+pub use value::unscriptable;
+pub use vfs::inside;
 pub use watch::Watcher;
-pub use writeback::{Change, FileAction, FileChange, Skipped, WriteBack};
+pub use writeback::{Change, FileAction, FileChange, RefTarget, Skipped, WriteBack};
 
 /// A node's id: unique within a tree, stable while the node exists, and the same for the same
 /// project in every run. It follows from the node's parent, name and class (see `diff`).
@@ -65,15 +71,45 @@ pub struct Patch {
     /// Whole new subtrees, parents before children.
     pub added: Vec<Added>,
     pub updated: Vec<Updated>,
+    /// Reference properties to set once the rest is applied (bridge 20): those that changed, those
+    /// an added subtree points at outside itself, and those of and into an instance whose model was
+    /// sent, which Studio may have replaced. A model carries no references out of itself.
+    pub refs: Vec<SetRef>,
+}
+
+/// One reference to set in Studio: `id`'s `property` to the instance `target`, or to nil.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SetRef {
+    pub id: Id,
+    pub property: String,
+    pub target: Option<Id>,
+}
+
+impl SetRef {
+    /// As a patch's `refs` hold it: `{ id, property, target }`, target null for nil.
+    pub fn to_json(&self) -> Value {
+        json!({ "id": self.id, "property": self.property, "target": self.target })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Added {
     pub parent: Id,
-    /// rbxm of the new subtree, with a `HangarId` attribute on every instance.
-    pub model: Vec<u8>,
+    pub addition: Addition,
     /// Ids in the subtree whose Studio-only children Studio owns (`$ignoreUnknownInstances`).
     pub owned: Vec<Id>,
+}
+
+/// What an [`Added`] brings.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Addition {
+    /// rbxm of the new subtree, with a `HangarId` attribute on every instance.
+    Model(Vec<u8>),
+    /// A service under the root, which Studio cannot load from a model: the bridge takes it with
+    /// `GetService` as the node `id` (bridge 20) and sets the files' properties (JSON, as an update's
+    /// `properties`) and attributes and tags (as an update's `attributes`) on it. Its children follow
+    /// as additions of their own.
+    Service { id: Id, class: String, properties: Option<Value>, attributes: Option<Vec<u8>> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,29 +122,57 @@ pub struct Updated {
     /// rbxm of the instance alone (no children, no `HangarId`), when properties other than its name
     /// and source changed: attributes and tags included.
     pub model: Option<Vec<u8>>,
-    /// A service's changed properties as `{"Name": json}`, in place of `model`: Studio cannot load
-    /// a service from a model. Values are written the way a project file holds them.
+    /// For an instance the files share with the place (`$ignoreUnknownInstances`, see
+    /// `Node::shared`), the properties the bridge takes from `model`, whose files' value changed
+    /// (none when only its saved pivot did, which travels on the model). It keeps the instance and
+    /// the rest of it, and fails the patch when Studio does not take one (bridge 21).
+    pub keys: Option<Vec<String>>,
+    /// A service's or Terrain's changed properties as `{"Name": json}`, in place of `model`: Studio
+    /// cannot load a service from a model. Values are written the way a project file holds them.
     pub properties: Option<Value>,
-    /// A service's attributes and tags, the whole set, when they changed: rbxm of a Folder holding
-    /// them, which the bridge copies onto the service (bridge 12).
+    /// A shared instance's attributes and tags, the whole set, when the files set and changed them:
+    /// rbxm of a Folder holding them, which the bridge copies onto the instance (bridge 12).
     pub attributes: Option<Vec<u8>>,
-    /// Terrain's `MaterialColors`, every material's color as `{"Grass": [r, g, b], ...}`, when it
-    /// changed. Studio has no property for them (only `Terrain:SetMaterialColor`), so they travel
+    /// Terrain's `MaterialColors`, every material's color as `{"Grass": [r, g, b], ...}`, when the
+    /// files set it and it changed. Studio has no property for them (only `Terrain:SetMaterialColor`), so they travel
     /// apart from `model`.
     pub material_colors: Option<Value>,
+    /// The model must replace the instance rather than be copied onto it: a saved property Luau
+    /// cannot write differs, such as a union's geometry (bridge 20).
+    pub replace: bool,
 }
 
 impl Added {
-    /// An addition as the bridge's `sync` message holds it; the model is base64.
+    /// An addition as the bridge's `sync` message holds it; models are base64.
     pub fn to_json(&self) -> Value {
-        let model = base64::engine::general_purpose::STANDARD.encode(&self.model);
-        json!({ "parent": self.parent, "model": model, "owned": self.owned })
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        match &self.addition {
+            Addition::Model(model) => json!({ "parent": self.parent, "model": b64(model), "owned": self.owned }),
+            Addition::Service { id, class, properties, attributes } => {
+                let mut message = json!({ "parent": self.parent, "service": class, "id": id, "owned": self.owned });
+                if let Some(properties) = properties {
+                    message["properties"] = properties.clone();
+                }
+                if let Some(attributes) = attributes {
+                    message["attributes"] = json!(b64(attributes));
+                }
+                message
+            }
+        }
+    }
+
+    /// How many bytes of models it carries.
+    pub fn size(&self) -> usize {
+        match &self.addition {
+            Addition::Model(model) => model.len(),
+            Addition::Service { attributes, .. } => attributes.as_ref().map_or(0, Vec::len),
+        }
     }
 }
 
 impl Patch {
     fn is_empty(&self) -> bool {
-        self.removed.is_empty() && self.added.is_empty() && self.updated.is_empty()
+        self.removed.is_empty() && self.added.is_empty() && self.updated.is_empty() && self.refs.is_empty()
     }
 
     /// The bridge's `sync` message (see docs/sync.md); models are base64.
@@ -129,6 +193,9 @@ impl Patch {
                 if let Some(model) = &u.model {
                     map.insert("model".into(), json!(b64(model)));
                 }
+                if let Some(keys) = &u.keys {
+                    map.insert("keys".into(), json!(keys));
+                }
                 if let Some(properties) = &u.properties {
                     map.insert("properties".into(), properties.clone());
                 }
@@ -138,15 +205,22 @@ impl Patch {
                 if let Some(colors) = &u.material_colors {
                     map.insert("materialColors".into(), colors.clone());
                 }
+                if u.replace {
+                    map.insert("replace".into(), json!(true));
+                }
                 Value::Object(map)
             })
             .collect();
-        json!({
+        let mut message = json!({
             "revision": self.revision,
             "removed": self.removed,
             "added": self.added.iter().map(Added::to_json).collect::<Vec<_>>(),
             "updated": updated,
-        })
+        });
+        if !self.refs.is_empty() {
+            message["refs"] = Value::Array(self.refs.iter().map(SetRef::to_json).collect());
+        }
+        message
     }
 }
 
@@ -187,6 +261,7 @@ impl Format {
 /// A loaded Rojo project and the instance tree it describes.
 pub struct Tree {
     project_file: PathBuf,
+    dialect: Dialect,
     vfs: Vfs,
     root: Node,
     revision: u64,
@@ -194,24 +269,44 @@ pub struct Tree {
     roots: Vec<PathBuf>,
     /// The root project's `emitLegacyScripts`.
     legacy: bool,
+    /// The root project's `servePlaceIds` and `blockedPlaceIds`.
+    places: PlaceRules,
+    /// The folder roblox-ts compiles the project into, when it is a roblox-ts project: writeback
+    /// leaves it alone (see `project::roblox_ts_out`).
+    compiled: Option<PathBuf>,
     /// Each id's position (child indexes from the root) and its parent, built when first asked for.
     index: OnceLock<Index>,
+    /// Big files writeback wrote last, by a hash of what it wrote: one rewritten again is not
+    /// journaled again, so the journal keeps it as it was before writeback first wrote it.
+    rewritten: HashMap<PathBuf, u64>,
+    /// How instances writeback deleted were laid out, oldest first (see `writeback::Former`).
+    formers: VecDeque<writeback::Former>,
 }
 
 impl Tree {
     /// Loads a Rojo project. Fails only when the project file itself cannot be read or parsed; any
     /// other bad file is left out and listed in [`Tree::errors`].
     pub fn open(project_file: &Path) -> Result<Tree, String> {
+        Tree::open_as(project_file, Dialect::Rojo)
+    }
+
+    /// Loads a project as `dialect` reads it: Argon's for a place Argon syncs, else Rojo's.
+    pub fn open_as(project_file: &Path, dialect: Dialect) -> Result<Tree, String> {
         let project_file = normalize(project_file);
         let mut tree = Tree {
             project_file,
+            dialect,
             vfs: Vfs::default(),
             root: Node::default(),
             revision: 0,
             build_errors: Vec::new(),
             roots: Vec::new(),
             legacy: true,
+            places: PlaceRules::default(),
+            compiled: None,
             index: OnceLock::new(),
+            rewritten: HashMap::new(),
+            formers: VecDeque::new(),
         };
         let Some(root) = tree.snapshot() else {
             let reason = tree
@@ -229,13 +324,14 @@ impl Tree {
 
     fn snapshot(&mut self) -> Option<Node> {
         self.vfs.begin();
-        let mut builder = Builder::new(&mut self.vfs);
+        let mut builder = Builder::new(&mut self.vfs, self.dialect);
         let root = builder.build(&self.project_file);
         let (errors, roots) = (std::mem::take(&mut builder.errors), std::mem::take(&mut builder.roots));
-        let legacy = builder.legacy;
+        let (legacy, places) = (builder.legacy, std::mem::take(&mut builder.places));
         // A failed root project loads nothing, so pruning would drop its own error too.
         if root.is_some() {
-            self.legacy = legacy;
+            (self.legacy, self.places) = (legacy, places);
+            self.compiled = self.project_file.parent().and_then(project::roblox_ts_out);
             self.vfs.prune();
             self.build_errors = errors.into_iter().map(|(path, message)| FileError { path, message }).collect();
             self.roots = roots;
@@ -323,18 +419,30 @@ impl Tree {
         Some(patch)
     }
 
-    /// An rbxl of the whole DataModel, `HangarId` on every synced instance, and the given string
-    /// attributes on ServerStorage (added if the project has none and there are attributes).
+    /// An rbxl of the whole DataModel for Studio: `HangarId` on every synced instance, saved pivots
+    /// stamped, and the given string attributes on ServerStorage (added if the project has none and
+    /// there are attributes).
     pub fn place_file(&self, server_storage_attributes: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+        self.place_file_over(None, server_storage_attributes)
+    }
+
+    /// `place_file`, built over `base`, a place file (a lane's published place), as Rojo serves into
+    /// an open place: the files go into the instances they name, and the rest of the place stays as
+    /// it is (see `DomBuilder::overlay`). So what Studio loads matches the tree, and needs no hydrate.
+    pub fn place_file_over(
+        &self,
+        base: Option<&[u8]>,
+        server_storage_attributes: &[(&str, &str)],
+    ) -> Result<Vec<u8>, String> {
         if self.root.class != "DataModel" {
             return Err(format!("{} is not a place: its root is a {}", self.root.name, self.root.class));
         }
-        let mut builder = dom::DomBuilder::new(InstanceBuilder::new("DataModel"));
+        let mut builder = match base {
+            Some(bytes) => dom::DomBuilder::for_studio_on(dom::read_base(bytes)?),
+            None => dom::DomBuilder::for_studio(InstanceBuilder::new("DataModel")),
+        };
         let root = builder.dom.root_ref();
-        let ids = diff::child_ids(diff::ROOT_ID, &self.root.children);
-        for (child, id) in self.root.children.iter().zip(&ids) {
-            builder.insert(root, child, Some(id), true);
-        }
+        builder.overlay(root, &self.root, diff::ROOT_ID);
         let mut dom = builder.resolve_refs();
         if server_storage_attributes.is_empty() {
             return dom::write(&dom, dom.root().children());
@@ -365,7 +473,7 @@ impl Tree {
         if self.root.class == "DataModel" {
             return Err(format!("{} is a place; build a place file instead", self.root.name));
         }
-        dom::model(&self.root, None, true)
+        self.build(Format::Rbxm)
     }
 
     /// The project as a file, as `rojo build` writes it: a place (.rbxl, .rbxlx) of a project whose
@@ -408,6 +516,16 @@ impl Tree {
         dom::hydrate(&self.root, diff::ROOT_ID)
     }
 
+    /// The tree by name and class alone, each node `[name, className, [children]]`, from the
+    /// services down: what a closing Studio that another tool syncs matches to tell what lives only
+    /// there (`mapped` in the bridge's `unsaved`).
+    pub fn shape(&self) -> Value {
+        fn of(node: &Node) -> Value {
+            json!([node.name, node.class, node.children.iter().map(|child| of(child)).collect::<Vec<_>>()])
+        }
+        Value::Array(self.root.children.iter().map(|child| of(child)).collect())
+    }
+
     /// Files that failed to load, and problems in project and meta files.
     pub fn errors(&self) -> Vec<FileError> {
         let mut errors: Vec<FileError> = self
@@ -438,14 +556,28 @@ impl Tree {
         self.node(id)?.owner.as_deref()
     }
 
+    /// The file (or directory) behind the instance at `names` from the root, for a place another
+    /// tool syncs, whose instances carry no Hangar id. None where a name is shared by siblings, so
+    /// it never names the wrong one.
+    pub fn owner_of_names(&self, names: &[String]) -> Option<&Path> {
+        let mut node = &self.root;
+        for name in names {
+            let mut found = node.children.iter().filter(|child| child.name == *name);
+            node = found.next()?.as_ref();
+            if found.next().is_some() {
+                return None;
+            }
+        }
+        node.owner.as_deref()
+    }
+
     /// The instances `path` makes (a script or model file, or a directory), outermost only: a
     /// model file's root, not everything inside it. A directory with an init file counts as that
     /// file's.
     pub fn made_from(&self, path: &Path) -> Vec<Id> {
         fn walk(node: &Node, id: &str, path: &Path, out: &mut Vec<Id>) {
             let owner = node.owner.as_deref();
-            let init_of = owner
-                .filter(|o| o.file_name().and_then(|n| n.to_str()).is_some_and(|n| snapshot::INIT_FILES.contains(&n)));
+            let init_of = owner.filter(|_| node.init);
             if owner == Some(path) || init_of.and_then(Path::parent) == Some(path) {
                 out.push(id.to_string());
                 return;
@@ -460,13 +592,14 @@ impl Tree {
     }
 
     /// A node's path in the place, names joined by `/` from below the root:
-    /// "ReplicatedStorage/Shared/Util".
+    /// "ReplicatedStorage/Shared/Util". A "/" or "\" in a name is escaped by "\", as the Studio
+    /// tools write paths (hangar_core::path_name).
     pub fn instance_path(&self, id: &str) -> Option<String> {
         self.entry(id)?;
         let mut names = Vec::new();
         let mut current = id;
         while let Some(parent) = self.parent_id(current) {
-            names.push(self.node(current)?.name.as_str());
+            names.push(self.node(current)?.name.replace('\\', "\\\\").replace('/', "\\/"));
             current = parent;
         }
         names.reverse();
@@ -489,15 +622,52 @@ impl Tree {
         out
     }
 
-    /// A node's subtree as the bridge adds it: its parent's id, an rbxm with `HangarId` on every
-    /// instance, and the owned ids in it (see [`Tree::owned`]). None for the root.
-    pub fn subtree(&self, id: &str) -> Option<Added> {
-        let parent = self.parent_id(id)?.to_string();
-        let node = self.node(id)?;
-        let model = dom::model(node, Some(id), true).ok()?;
-        let mut owned = Vec::new();
-        diff::owned_ids(node, id, &mut owned);
-        Some(Added { parent, model, owned })
+    /// A node's subtree as the bridge adds it, in order: an rbxm with `HangarId` on every instance
+    /// and the owned ids in it (see [`Tree::owned`]), or for a service, the service and then its
+    /// children (see [`Addition::Service`]). Nothing for the root.
+    pub fn subtree(&self, id: &str) -> Vec<Added> {
+        let mut out = Vec::new();
+        if let (Some(parent), Some(node)) = (self.parent_id(id), self.node(id)) {
+            diff::additions(node, id, parent, &mut out, &mut Vec::new());
+        }
+        out
+    }
+
+    /// The references Use files sets in Studio after giving the nodes `updated` the files' version
+    /// and adding the subtrees `added` (see [`Tree::subtree`]): those of and into what it updated,
+    /// and those into and out of what it added, each as a build resolves it.
+    pub fn use_files_refs(&self, updated: &[Id], added: &[Id]) -> Vec<SetRef> {
+        diff::use_files_refs(&self.root, updated, added)
+    }
+
+    /// The root project's place rules: which Studios may sync it.
+    pub fn places(&self) -> &PlaceRules {
+        &self.places
+    }
+
+    /// The properties the files set that scripts can neither read nor set (see `value::unscriptable`),
+    /// as `Workspace.RejectCharacterDeletions`, on the instances they share with the place
+    /// (`Node::shared`) down from the services: a Studio that did not open a build of the files
+    /// keeps its own value of each, which no sync reaches. An instance the files own whole comes as
+    /// a model, which carries them.
+    pub fn unscriptable(&self) -> Vec<String> {
+        fn walk(node: &Node, path: &str, found: &mut Vec<String>) {
+            for child in node.children.iter().filter(|child| child.shared()) {
+                let path = if path.is_empty() { child.name.clone() } else { format!("{path}.{}", child.name) };
+                let keys = child.props.keys().filter(|key| value::unscriptable(&child.class, key));
+                found.extend(keys.map(|key| format!("{path}.{key}")));
+                walk(child, &path, found);
+            }
+        }
+        let mut found = Vec::new();
+        walk(&self.root, "", &mut found);
+        found
+    }
+
+    /// Whether `path` is roblox-ts output, which rbxtsc overwrites: writeback leaves it alone, and
+    /// agents are not pointed at it.
+    pub fn is_compiled(&self, path: &Path) -> bool {
+        self.compiled.as_deref().is_some_and(|out| path.starts_with(out))
     }
 
     /// Whether Studio-only children of the node are left alone (`$ignoreUnknownInstances`).

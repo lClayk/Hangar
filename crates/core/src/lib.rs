@@ -14,6 +14,7 @@ mod command;
 pub mod demo;
 pub mod discover;
 pub mod guidance;
+pub mod instructions;
 pub mod rojo;
 mod settings;
 pub mod skills;
@@ -27,13 +28,13 @@ pub use settings::{
     Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, NewStudios, Notify, Settings, Switcher,
     SyncTool, Theme, Unanswered, custom_background, data_dir,
 };
-pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, RojoPlugin, RojoPluginState, Snapshot};
-pub use store::{SetAside, Store};
+pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, PlaceStudio, RojoPlugin, RojoPluginState, Sent, Snapshot};
+pub use store::{SetAside, Store, write_atomic};
 
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -85,16 +86,6 @@ impl Account {
         groups.sort_by_key(|g| g.to_lowercase());
         groups.dedup();
         groups
-    }
-
-    /// Removes workspace `index` and returns where `current` points now. The last workspace stays:
-    /// returns None and changes nothing.
-    pub fn remove_workspace(&mut self, index: usize, current: usize) -> Option<usize> {
-        if self.workspaces.len() < 2 || index >= self.workspaces.len() {
-            return None;
-        }
-        self.workspaces.remove(index);
-        Some(after_removal(index, current).unwrap_or(index.min(self.workspaces.len() - 1)))
     }
 }
 
@@ -233,9 +224,10 @@ impl Workspace {
         let place = self.places.iter().find(|p| p.name == name);
         let place = place.ok_or_else(|| format!("No place named {name}. See places."))?;
         let env_name = env.label().to_lowercase();
-        let id = place.ids.get(env).ok_or_else(|| {
-            format!("{name} has no {env_name} place ID in Hangar. Ask the user to set it under Places.")
-        })?;
+        let id = place
+            .ids
+            .get(env)
+            .ok_or_else(|| format!("{name} has no {env_name} place ID in Hangar. places link sets it."))?;
         Ok((place, id))
     }
 
@@ -259,7 +251,7 @@ impl Workspace {
 
     /// Whether `key` reaches any of this game's experiences.
     pub fn uses(&self, key: &Key) -> bool {
-        self.experiences.iter().any(|e| key.universes.contains(&e.universe_id))
+        self.experiences.iter().any(|e| key.reaches(e.universe_id))
     }
 
     /// The actions agents may try on the `env` experience (rule Allow or Ask) that no key can do
@@ -280,8 +272,8 @@ impl Workspace {
     /// then Deny rules refuse, session approvals and Allow rules pass, and Ask rules wait for
     /// `Agent::decide`. A Deny set after "Allow for session" still wins.
     pub fn request(&mut self, agent: usize, keys: &[Key], ask: Ask, now: SystemTime) -> Outcome {
-        let Ask { action, env, target, detail } = ask;
-        let key = self.experience(env).and_then(|e| pick_key_for(keys, e.universe_id, action, now));
+        let Ask { action, scopes, env, target, detail } = ask;
+        let key = self.experience(env).and_then(|e| pick_key_for(keys, e.universe_id, action, scopes, now));
         let key = key.map(|k| k.name.clone());
         let rule = self.rules.get(env, action);
         let agent = &mut self.agents[agent];
@@ -297,7 +289,34 @@ impl Workspace {
         if state == ApprovalState::Pending {
             (agent.settled, agent.started) = (false, true);
         }
-        let approval = Approval { action, env, target, detail, key: key.unwrap_or_default(), state };
+        let approval = Approval { action, env, target, detail, key: key.unwrap_or_default(), state, upload: None };
+        agent.events.push(Event { at: now, kind: EventKind::Approval(approval) });
+        outcome
+    }
+
+    /// Agent `agent` asks to change the game's places (`Action::Places`) as `target` and `detail`
+    /// say, touching IDs of the `env` experience. It waits for `Agent::decide` while `approve` (the
+    /// user's Approve place changes) and no "Allow for session" covers it; else it passes. No key
+    /// is needed.
+    pub fn request_places(
+        &mut self,
+        agent: usize,
+        env: Env,
+        target: String,
+        detail: Option<String>,
+        approve: bool,
+        now: SystemTime,
+    ) -> Outcome {
+        let agent = &mut self.agents[agent];
+        let (state, outcome) = match approve && !agent.session_allows.contains(&(Action::Places, env)) {
+            false => (ApprovalState::ByRule(Rule::Allow), Outcome::Allowed),
+            true => {
+                (agent.settled, agent.started) = (false, true);
+                (ApprovalState::Pending, Outcome::Asked(agent.events.len()))
+            }
+        };
+        let approval =
+            Approval { action: Action::Places, env, target, detail, key: String::new(), state, upload: None };
         agent.events.push(Event { at: now, kind: EventKind::Approval(approval) });
         outcome
     }
@@ -306,6 +325,8 @@ impl Workspace {
 /// What an agent asks to do, for `Workspace::request`.
 pub struct Ask {
     pub action: Action,
+    /// What the call needs of a key, every one (see `pick_key_for`).
+    pub scopes: Scopes,
     pub env: Env,
     /// A short line naming what it touches.
     pub target: String,
@@ -313,23 +334,48 @@ pub struct Ask {
     pub detail: Option<String>,
 }
 
+/// Open Cloud scopes as (name, operation), such as `("universe-places", "write")`.
+pub type Scopes = &'static [(&'static str, &'static str)];
+
 /// The first key that reaches the universe and has not expired.
 pub fn pick_key(keys: &[Key], universe_id: u64, now: SystemTime) -> Option<&Key> {
-    keys.iter().find(|key| key.universes.contains(&universe_id) && !key.expired(now))
+    keys.iter().find(|key| key.reaches(universe_id) && !key.expired(now))
 }
 
-/// The key for `action` in the universe: one whose scopes cover it there, else one whose scopes
-/// Hangar does not know, else any that reaches it (Roblox then says what it lacks). Among several,
-/// the one that lasts longest, so keys from different accounts mix per action by themselves.
-pub fn pick_key_for(keys: &[Key], universe_id: u64, action: Action, now: SystemTime) -> Option<&Key> {
-    let usable = || keys.iter().filter(|key| key.universes.contains(&universe_id) && !key.expired(now));
+/// The key for a call of `action` in the universe that needs `scopes`, every one: one whose scopes
+/// grant them all there, else one whose scopes Hangar does not know, else any that reaches it
+/// (Roblox then says what it lacks). Among several, the one that lasts longest, so keys from
+/// different accounts mix per call by themselves. An experience-free action (an upload) takes a
+/// key with its scopes even when it reaches no experience of the game.
+pub fn pick_key_for<'a>(
+    keys: &'a [Key],
+    universe_id: u64,
+    action: Action,
+    scopes: &[(&str, &str)],
+    now: SystemTime,
+) -> Option<&'a Key> {
+    pick(keys, universe_id, action.experience_free(), now, |key| key.has(scopes, universe_id))
+}
+
+/// The key `pick_key_for` and `coverage` pick, by how `check` says it can do the call.
+fn pick(
+    keys: &[Key],
+    universe_id: u64,
+    anywhere: bool,
+    now: SystemTime,
+    check: impl Fn(&Key) -> Option<bool>,
+) -> Option<&Key> {
+    let usable = || keys.iter().filter(|key| !key.expired(now));
     // A key that never expires lasts longest; ties keep the first.
-    let longest = |found: Option<bool>| {
+    let longest = |found: Option<bool>, reaching: bool| {
         usable()
-            .filter(|key| key.can(action, universe_id) == found)
+            .filter(|&key| check(key) == found && key.reaches(universe_id) == reaching)
             .min_by_key(|key| std::cmp::Reverse((key.expires.is_none(), key.expires)))
     };
-    longest(Some(true)).or_else(|| longest(None)).or_else(|| usable().next())
+    longest(Some(true), true)
+        .or_else(|| longest(Some(true), false).filter(|_| anywhere))
+        .or_else(|| longest(None, true))
+        .or_else(|| usable().find(|key| key.reaches(universe_id)))
 }
 
 /// Where an experience stands for one action: the key Hangar uses there, and whether it can.
@@ -360,9 +406,10 @@ impl<'a> Coverage<'a> {
     }
 }
 
-/// How `action` stands in the universe, with the key `pick_key_for` picks.
+/// How `action` stands in the universe: the key Hangar would try for it, and whether any of the
+/// action's scopes (`Action::scopes`) lets that key do it there.
 pub fn coverage(keys: &[Key], universe_id: u64, action: Action, now: SystemTime) -> Coverage<'_> {
-    match pick_key_for(keys, universe_id, action, now) {
+    match pick(keys, universe_id, action.experience_free(), now, |key| key.can(action, universe_id)) {
         None => Coverage::NoKey,
         Some(key) => match key.can(action, universe_id) {
             Some(true) => Coverage::Covered(key),
@@ -372,8 +419,9 @@ pub fn coverage(keys: &[Key], universe_id: u64, action: Action, now: SystemTime)
     }
 }
 
-/// A game's rule for every action, in each environment. New games ask before touching live and
-/// allow everything on test. Saved by action name, so reordering actions keeps the rules.
+/// A game's rule for every action, in each environment. New games allow reads on live, ask before
+/// the rest there (Luau on Roblox's servers can write), and allow everything on test. Saved by
+/// action name, so reordering actions keeps the rules.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(from = "SavedRules", into = "SavedRules")]
 pub struct Rules {
@@ -385,24 +433,29 @@ impl Default for Rules {
     fn default() -> Self {
         let mut live = [Rule::Ask; Action::ALL.len()];
         live[Action::ReadData as usize] = Rule::Allow;
-        live[Action::ExecuteLuau as usize] = Rule::Allow;
         live[Action::ReadConfig as usize] = Rule::Allow;
         Rules { live, test: [Rule::Allow; Action::ALL.len()] }
     }
 }
 
 impl Rules {
+    /// The rule for `action` on `env`; Ask for an action no rule covers (`Action::Places`).
     pub fn get(&self, env: Env, action: Action) -> Rule {
-        match env {
-            Env::Live => self.live[action as usize],
-            Env::Test => self.test[action as usize],
-        }
+        let rules = match env {
+            Env::Live => &self.live,
+            Env::Test => &self.test,
+        };
+        rules.get(action as usize).copied().unwrap_or(Rule::Ask)
     }
 
+    /// Sets the rule for `action` on `env`; an action no rule covers keeps none.
     pub fn set(&mut self, env: Env, action: Action, rule: Rule) {
-        match env {
-            Env::Live => self.live[action as usize] = rule,
-            Env::Test => self.test[action as usize] = rule,
+        let rules = match env {
+            Env::Live => &mut self.live,
+            Env::Test => &mut self.test,
+        };
+        if let Some(slot) = rules.get_mut(action as usize) {
+            *slot = rule;
         }
     }
 
@@ -487,6 +540,10 @@ pub struct Place {
     legacy_id: Option<u64>,
     /// The project folder the place syncs from.
     pub folder: PathBuf,
+    /// The project file in `folder` to sync from, when one was chosen (an import from Rojo Manager
+    /// keeps its project's); else, or when the folder lacks it, Hangar finds the project file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// How its files reach Studio; its lanes sync the same way.
     #[serde(default)]
     pub mode: SyncMode,
@@ -501,6 +558,10 @@ pub struct Place {
     /// File edits also reach the server of a playtest running in its Studio, and its lanes'.
     #[serde(default)]
     pub playtest_sync: bool,
+    /// Its lanes start from its published place, downloaded with Open Cloud, with the files served
+    /// into it as Rojo does, rather than from the files alone. Off by default.
+    #[serde(default)]
+    pub published_lanes: bool,
     /// Runtime state from the places engine, never saved: every place starts off.
     #[serde(skip)]
     pub sync: SyncStatus,
@@ -513,10 +574,12 @@ impl Place {
             ids,
             legacy_id: None,
             folder,
+            project: None,
             mode,
             two_way: true,
             protected: false,
             playtest_sync: false,
+            published_lanes: false,
             sync: SyncStatus::default(),
         }
     }
@@ -526,6 +589,7 @@ impl Place {
             PlaceFlag::TwoWay => self.two_way,
             PlaceFlag::Protected => self.protected,
             PlaceFlag::PlaytestSync => self.playtest_sync,
+            PlaceFlag::PublishedLanes => self.published_lanes,
         }
     }
 
@@ -534,6 +598,7 @@ impl Place {
             PlaceFlag::TwoWay => self.two_way = on,
             PlaceFlag::Protected => self.protected = on,
             PlaceFlag::PlaytestSync => self.playtest_sync = on,
+            PlaceFlag::PublishedLanes => self.published_lanes = on,
         }
     }
 }
@@ -549,6 +614,7 @@ pub enum PlaceFlag {
     TwoWay,
     Protected,
     PlaytestSync,
+    PublishedLanes,
 }
 
 /// A place's ID in the game's live and test experience; either may be unset.
@@ -652,6 +718,10 @@ pub struct SyncStatus {
     /// bridge too old to report one.
     #[serde(default)]
     pub bridge: Option<u32>,
+    /// That bridge said this Hangar's version but is another build of it, so `bridge` counts it as
+    /// one older, and the window names it as an older build of this version.
+    #[serde(default)]
+    pub older_build: bool,
     /// What the user should know or do, in a sentence: Rojo waits for an answer in Studio, or a
     /// second tool writes to it.
     #[serde(default)]
@@ -783,6 +853,11 @@ pub enum Action {
     Settings,
     #[serde(rename = "publish_message")]
     Message,
+    /// Adding places to a game and linking their IDs and experiences (`places add` and `link`). No
+    /// Open Cloud call and no rule: the user's Approve place changes setting asks, so it is in no
+    /// rule table (`Action::ALL`).
+    #[serde(rename = "edit_places")]
+    Places,
 }
 
 impl Action {
@@ -803,18 +878,20 @@ impl Action {
         match self {
             Action::ReadData => &["read_datastore"],
             Action::WriteData => &["write_datastore", "delete_entry"],
-            Action::Publish => &["publish"],
+            Action::Publish => &["publish", "restart_servers"],
             Action::ExecuteLuau => &["execute_luau"],
             Action::Assets => &["upload_asset"],
             Action::ReadConfig => &["list_products", "get_product", "list_passes", "get_pass", "read_settings"],
             Action::Products => &["create_product", "edit_product", "create_pass", "edit_pass"],
             Action::Settings => &["edit_settings"],
             Action::Message => &["publish_message"],
+            Action::Places => &[],
         }
     }
 
-    /// The Open Cloud scopes, as (name, operation), any one of which lets a key do the action.
-    pub fn scopes(self) -> &'static [(&'static str, &'static str)] {
+    /// The Open Cloud scopes, any one of which lets a key do some of the action's calls: what the
+    /// Rules and Keys pages show. Each call picks its key by the scopes it needs itself.
+    pub fn scopes(self) -> Scopes {
         match self {
             Action::ReadData => &[
                 ("universe-datastores.objects", "read"),
@@ -835,7 +912,19 @@ impl Action {
             Action::Products => &[("developer-product", "write"), ("game-pass", "write")],
             Action::Settings => &[("universe", "write"), ("universe.place", "write")],
             Action::Message => &[("universe-messaging-service", "publish")],
+            Action::Places => &[],
         }
+    }
+
+    /// Whether it can change the experience: everything but reads and uploads.
+    pub fn writes(self) -> bool {
+        !matches!(self, Action::ReadData | Action::ReadConfig | Action::Assets)
+    }
+
+    /// Whether it acts on no experience: an asset belongs to a user or group, so a key whose scopes
+    /// allow uploads does, whatever experiences it reaches.
+    pub fn experience_free(self) -> bool {
+        self == Action::Assets
     }
 
     pub fn label(self) -> &'static str {
@@ -849,6 +938,7 @@ impl Action {
             Action::Products => "Edit products and passes",
             Action::Settings => "Edit experience settings",
             Action::Message => "Message live servers",
+            Action::Places => "Edit places",
         }
     }
 }
@@ -884,12 +974,19 @@ pub struct Key {
     /// Who the key belongs to on Roblox: "You", a user ("@name") or a group, as Roblox named it
     /// when the key was last checked; the user can rename it.
     pub owner: String,
-    /// The Roblox user whose key it is, from introspection. Uploads without a group go to them.
-    /// Keys saved before it was kept have none.
+    /// The Roblox user whose key it is, from introspection. Uploads without a group go to them,
+    /// unless the key is a group's. Keys saved before it was kept have none.
     #[serde(default)]
     pub user: Option<u64>,
-    /// The universes the key reaches.
+    /// The group that owns the key, from introspection: uploads without a group go to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
+    /// The universes the key reaches. For a key that reaches every experience (`all_universes`),
+    /// the games' experiences when it was last checked, for showing.
     pub universes: Vec<u64>,
+    /// Roblox says the key reaches every experience of its owner, so games added later too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_universes: bool,
     /// What Roblox lets the key do, from introspection; empty when not known.
     #[serde(default)]
     pub scopes: Vec<Scope>,
@@ -939,28 +1036,40 @@ impl Key {
         self.expires.is_some_and(|at| at <= now)
     }
 
+    /// Whether the key reaches `universe`.
+    pub fn reaches(&self, universe: u64) -> bool {
+        self.all_universes || self.universes.contains(&universe)
+    }
+
     /// Whether the key's scopes on Roblox let it do `action` in some experience; None when Hangar
     /// does not know them. A scope listed without operations counts as having all of them.
     pub fn covers(&self, action: Action) -> Option<bool> {
-        self.scoped(action, |_| true)
+        self.known().then(|| action.scopes().iter().any(|&scope| self.grants(scope, None)))
     }
 
     /// Whether the key's scopes let it do `action` in `universe`, as `covers` does. Whether the
-    /// key reaches `universe` at all is `universes`.
+    /// key reaches `universe` at all is `reaches`.
     pub fn can(&self, action: Action, universe: u64) -> Option<bool> {
-        self.scoped(action, |scope| scope.universes.as_ref().is_none_or(|ids| ids.contains(&universe)))
+        self.known().then(|| action.scopes().iter().any(|&scope| self.grants(scope, Some(universe))))
     }
 
-    fn scoped(&self, action: Action, applies: impl Fn(&Scope) -> bool) -> Option<bool> {
-        if self.scopes.is_empty() {
-            return None;
-        }
-        let has = |&(name, operation): &(&str, &str)| {
-            self.scopes.iter().any(|s| {
-                s.name == name && (s.operations.is_empty() || s.operations.iter().any(|o| o == operation)) && applies(s)
-            })
-        };
-        Some(action.scopes().iter().any(has))
+    /// Whether the key's scopes grant every one of `scopes` in `universe`; None when Hangar does
+    /// not know them.
+    pub fn has(&self, scopes: &[(&str, &str)], universe: u64) -> Option<bool> {
+        self.known().then(|| scopes.iter().all(|&scope| self.grants(scope, Some(universe))))
+    }
+
+    fn known(&self) -> bool {
+        !self.scopes.is_empty()
+    }
+
+    /// Whether one of the key's scopes grants `(name, operation)`, in `universe` when given.
+    fn grants(&self, (name, operation): (&str, &str), universe: Option<u64>) -> bool {
+        self.scopes.iter().any(|s| {
+            s.name == name
+                && (s.operations.is_empty() || s.operations.iter().any(|o| o == operation))
+                && universe.is_none_or(|universe| s.universes.as_ref().is_none_or(|ids| ids.contains(&universe)))
+        })
     }
 
     /// The universes it reaches that are none of `account`'s games' experiences.
@@ -1017,13 +1126,18 @@ pub struct Agent {
     /// Actions the user allowed for the rest of this session, per environment.
     #[serde(default)]
     pub session_allows: Vec<(Action, Env)>,
-    /// The folder its session worked in (its MCP client's working directory); the diff sheet reads
-    /// its changes there.
+    /// The folder its session worked in (its MCP client's working directory, or the folder of the
+    /// game it named from outside every game folder); the diff sheet reads its changes there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
-    /// Studio's Output from the agent's lane, oldest first. Runtime only, never saved.
+    /// Studio's Output from the agent's lane, oldest first. Runtime only, never saved. Lines are
+    /// added with `print`.
     #[serde(skip)]
     pub output: Vec<OutputLine>,
+    /// How many lines `output` ever took, the ones it let go included, so a snapshot sends the
+    /// window only the lines printed since its last one. Runtime only.
+    #[serde(skip)]
+    pub printed: u64,
     /// The user settled it: it leaves the sidebar and Overview until it asks for an approval, and
     /// its events stay in Activity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1037,6 +1151,10 @@ pub struct Agent {
     /// after Hangar restarted finds its entries again. None in files from before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<AgentId>,
+    /// Its session is still open, so its Studio changes can be reverted and the session ended even
+    /// after the task finished. Runtime only: the host sets it for each snapshot.
+    #[serde(skip)]
+    pub connected: bool,
 }
 
 /// Entries saved before `Agent::started` existed were all listed.
@@ -1116,14 +1234,14 @@ pub enum Status {
 }
 
 /// One entry of an agent's activity, and one line of its jsonl file.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Event {
     pub at: SystemTime,
     #[serde(flatten)]
     pub kind: EventKind,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
     /// The session started, or started this task after finishing another.
@@ -1173,11 +1291,14 @@ pub enum EventKind {
         #[serde(default)]
         skipped: Vec<String>,
     },
-    /// The agent opened (`open`) or closed its lane `lane` of `place`.
+    /// The agent opened (`open`) or closed its lane `lane` of `place`; `saved` says where closing it
+    /// saved what was changed only in its Studio.
     Lane {
         place: String,
         lane: u8,
         open: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved: Option<String>,
     },
     /// The user ended the session.
     Ended,
@@ -1199,7 +1320,7 @@ pub enum Finish {
     Disconnected,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Approval {
     pub action: Action,
     pub env: Env,
@@ -1210,6 +1331,54 @@ pub struct Approval {
     /// The key Hangar picked, empty when none reaches the experience.
     pub key: String,
     pub state: ApprovalState,
+    /// The file it uploads, as it was when the agent asked, for the Inbox to preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<Upload>,
+}
+
+/// A file an approval uploads (an asset, or a product's or pass's icon) as it was when the agent
+/// asked: what the Inbox previews, and how it tells the file changed since (`changed`).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Upload {
+    pub path: PathBuf,
+    pub kind: UploadKind,
+    pub size: u64,
+    /// When it was last written, in ms since the Unix epoch.
+    pub modified: u64,
+    /// An image's or video's size in pixels, when its header says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixels: Option<(u32, u32)>,
+    /// A sound's or video's length in ms, when its header says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_ms: Option<u64>,
+    /// Whose it becomes on Roblox, as the approval says it: "your account", a group. None for an
+    /// icon, which goes to the experience.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadKind {
+    Image,
+    Audio,
+    Video,
+    Model,
+    Animation,
+}
+
+impl Upload {
+    /// `path`'s size and when it was last written, in ms; None when it can't be read.
+    pub fn stamp(path: &Path) -> Option<(u64, u64)> {
+        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+        let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+        Some((meta.len(), modified))
+    }
+
+    /// Whether the file is no longer what the agent asked to upload: written since, or gone.
+    pub fn changed(&self) -> bool {
+        Upload::stamp(&self.path) != Some((self.size, self.modified))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -1270,7 +1439,18 @@ impl Agent {
             session: Some(id),
             cwd: Some(cwd),
             output: Vec::new(),
+            printed: 0,
+            connected: false,
         }
+    }
+
+    /// Adds a line of its lane's Studio Output, keeping the newest `kept`.
+    pub fn print(&mut self, line: OutputLine, kept: usize) {
+        self.output.push(line);
+        if self.output.len() > kept {
+            self.output.drain(..self.output.len() - kept);
+        }
+        self.printed += 1;
     }
 
     /// Whether the entry recorded nothing but its start.
@@ -1403,13 +1583,62 @@ pub fn ago(at: SystemTime, now: SystemTime) -> String {
     }
 }
 
+/// An instance's name as the Studio tools write it in a path: "/" and "\" escaped by "\", so the
+/// path "StarterGui/Hud/HP\/MP" names "HP/MP" inside Hud.
+pub fn path_name(name: &str) -> String {
+    name.replace('\\', "\\\\").replace('/', "\\/")
+}
+
+/// The parts of an instance path as the Studio tools write it, split at each "/" no "\" escapes,
+/// escapes kept: what to compare, or join again with "/". Empty parts are left out.
+pub fn path_parts(path: &str) -> Vec<&str> {
+    let (mut parts, mut start, mut escaped) = (Vec::new(), 0, false);
+    for (at, c) in path.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '/' => {
+                parts.push(&path[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&path[start..]);
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+/// The instance names an instance path holds (see `path_parts`), escapes undone.
+pub fn path_names(path: &str) -> Vec<String> {
+    let unescape = |part: &str| {
+        let mut name = String::with_capacity(part.len());
+        let mut chars = part.chars();
+        while let Some(c) = chars.next() {
+            name.push(if c == '\\' { chars.next().unwrap_or(c) } else { c });
+        }
+        name
+    };
+    path_parts(path).into_iter().map(unescape).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn instance_paths_round_trip_names_with_slashes() {
+        let names = ["StarterGui", "HP/MP", "a\\b", "1/2\\"];
+        let path = names.map(path_name).join("/");
+        assert_eq!(path, "StarterGui/HP\\/MP/a\\\\b/1\\/2\\\\");
+        assert_eq!(path_parts(&path), ["StarterGui", "HP\\/MP", "a\\\\b", "1\\/2\\\\"]);
+        assert_eq!(path_names(&path), names);
+    }
+
+    #[test]
     fn live_presets_leave_test_rules_alone() {
         let mut rules = Rules::default();
+        assert_eq!(rules.get(Env::Live, Action::ExecuteLuau), Rule::Ask, "Luau on live can write");
         rules.set(Env::Test, Action::Publish, Rule::Deny);
         rules.apply(RulePreset::ReadOnlyLive);
         assert_eq!(rules.get(Env::Live, Action::ReadData), Rule::Allow);
@@ -1499,12 +1728,14 @@ mod tests {
                 session: None,
                 cwd: None,
                 output: vec![],
+                printed: 0,
+                connected: false,
             }],
         }
     }
 
     fn ask(action: Action, env: Env, target: &str) -> Ask {
-        Ask { action, env, target: target.into(), detail: None }
+        Ask { action, scopes: &action.scopes()[..1], env, target: target.into(), detail: None }
     }
 
     fn key(universes: &[u64]) -> Key {
@@ -1513,7 +1744,9 @@ mod tests {
             name: "Main".into(),
             owner: "You".into(),
             user: None,
+            group: None,
             universes: universes.to_vec(),
+            all_universes: false,
             scopes: vec![],
             expires: None,
             last_used: None,
@@ -1555,7 +1788,10 @@ mod tests {
     }
 
     #[test]
-    fn keys_are_picked_by_scope_and_expire_at_their_time() {
+    fn keys_are_picked_by_the_scopes_a_call_needs_and_expire_at_their_time() {
+        const PUBLISH: Scopes = &[("universe-places", "write")];
+        const UPDATE: Scopes = &[("universe-datastores.objects", "update")];
+        const UPLOAD: Scopes = &[("asset", "write")];
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let scoped = |name: &str, s: &str, operations: &[&str]| Key {
             name: name.into(),
@@ -1566,11 +1802,34 @@ mod tests {
         let places = scoped("Places", "universe-places", &["write"]);
         let unknown = Key { name: "Unknown".into(), ..key(&[1]) };
         let keys = vec![data.clone(), unknown.clone(), places.clone()];
-        let pick = |keys: &[Key], action| pick_key_for(keys, 1, action, now).map(|k| k.name.clone());
-        assert_eq!(pick(&keys, Action::Publish).as_deref(), Some("Places"), "the key whose scopes cover it");
-        assert_eq!(pick(&keys, Action::WriteData).as_deref(), Some("Data"));
-        assert_eq!(pick(&keys, Action::Assets).as_deref(), Some("Unknown"), "then one whose scopes are unknown");
-        assert_eq!(pick(&[data, places.clone()], Action::Assets).as_deref(), Some("Data"), "then any that reaches it");
+        let pick =
+            |keys: &[Key], action, scopes: Scopes| pick_key_for(keys, 1, action, scopes, now).map(|k| k.name.clone());
+        assert_eq!(pick(&keys, Action::Publish, PUBLISH).as_deref(), Some("Places"), "the key whose scopes grant it");
+        assert_eq!(pick(&keys, Action::WriteData, UPDATE).as_deref(), Some("Data"));
+        assert_eq!(
+            pick(&keys, Action::Assets, UPLOAD).as_deref(),
+            Some("Unknown"),
+            "then one whose scopes are unknown"
+        );
+        let reaching = [data.clone(), places.clone()];
+        assert_eq!(pick(&reaching, Action::Assets, UPLOAD).as_deref(), Some("Data"), "then any that reaches it");
+
+        // One rule gates products and passes, but each call takes the key for its own system.
+        let products = Key {
+            expires: Some(now + Duration::from_secs(90 * 86_400)),
+            ..scoped("Products", "developer-product", &["read", "write"])
+        };
+        let both = [products, scoped("Passes", "game-pass", &["read", "write"])];
+        assert_eq!(pick(&both, Action::Products, &[("developer-product", "write")]).as_deref(), Some("Products"));
+        assert_eq!(pick(&both, Action::Products, &[("game-pass", "write")]).as_deref(), Some("Passes"));
+
+        // An asset key reaches no experience yet uploads for every game; a key Roblox says reaches
+        // every experience also reaches games added after it was checked.
+        let assets = Key { name: "Assets".into(), scopes: vec![scope("asset", &["read", "write"], None)], ..key(&[]) };
+        assert_eq!(pick(&[data.clone(), assets.clone()], Action::Assets, UPLOAD).as_deref(), Some("Assets"));
+        assert_eq!(pick(&[assets], Action::Publish, PUBLISH), None, "it reaches no experience");
+        let everywhere = Key { all_universes: true, ..places.clone() };
+        assert!(pick_key_for(&[everywhere], 9, Action::Publish, PUBLISH, now).is_some());
 
         // A key works until its expiry, even within its last day.
         let expiring = |secs| Key { expires: Some(now + Duration::from_secs(secs)), ..unknown.clone() };
@@ -1585,8 +1844,8 @@ mod tests {
             ..places.clone()
         };
         let (soon, later) = (lasting("Soon", 86_400), lasting("Later", 90 * 86_400));
-        assert_eq!(pick(&[soon.clone(), later.clone()], Action::Publish).as_deref(), Some("Later"));
-        assert_eq!(pick(&[soon, later, places.clone()], Action::Publish).as_deref(), Some("Places"));
+        assert_eq!(pick(&[soon.clone(), later.clone()], Action::Publish, PUBLISH).as_deref(), Some("Later"));
+        assert_eq!(pick(&[soon, later, places.clone()], Action::Publish, PUBLISH).as_deref(), Some("Places"));
     }
 
     #[test]
@@ -1648,13 +1907,6 @@ mod tests {
         assert_eq!(after_removal(1, 0), Some(0));
         assert_eq!(after_removal(1, 1), None);
         assert_eq!(after_removal(1, 2), Some(1));
-
-        let workspaces = vec![game("A", 1, 2), game("B", 3, 4), game("C", 5, 6)];
-        let mut account = Account { keys: vec![], workspaces, next_id: 0 };
-        assert_eq!(account.remove_workspace(0, 2), Some(1), "the current workspace keeps pointing at C");
-        assert_eq!(account.remove_workspace(1, 1), Some(0), "removing the current one falls back to a neighbor");
-        assert_eq!(account.remove_workspace(0, 0), None, "the last workspace stays");
-        assert_eq!(account.workspaces[0].name, "B");
     }
 
     #[test]

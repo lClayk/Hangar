@@ -1,6 +1,82 @@
 //! Rojo's file formats that describe instances: project files, `.meta.json` and `.model.json`.
 
+use std::path::{Path, PathBuf};
+
 use serde_json::{Map, Value};
+
+use crate::vfs::normalize;
+
+/// The files that make their folder a project, in Rojo's order of preference.
+pub(crate) const DEFAULT_PROJECTS: [&str; 2] = ["default.project.json", "default.project.jsonc"];
+
+/// Whether a file name is a Rojo project file's: `*.project.json` or `*.project.jsonc`.
+pub fn is_project_file(name: &str) -> bool {
+    name.ends_with(".project.json") || name.ends_with(".project.jsonc")
+}
+
+/// A project's name when its file gives none, as Rojo makes one up: a default project takes its
+/// folder's name, any other its file's name without the extension.
+fn fallback_name(file: &Path) -> Option<String> {
+    let name = file.file_name()?.to_str()?;
+    if DEFAULT_PROJECTS.contains(&name) {
+        return Some(file.parent()?.file_name()?.to_str()?.to_string());
+    }
+    let stem = name.strip_suffix(".project.json").or_else(|| name.strip_suffix(".project.jsonc"))?;
+    Some(stem.to_string())
+}
+
+/// What a host reads from a project file before serving it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectInfo {
+    pub name: String,
+    pub places: PlaceRules,
+}
+
+/// Which places a project syncs with, as Rojo restricts serving it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaceRules {
+    /// `servePlaceIds`: when set, only Studios open on these places sync.
+    pub serve: Option<Vec<u64>>,
+    /// `blockedPlaceIds`: Studios open on these places never sync.
+    pub blocked: Vec<u64>,
+}
+
+impl PlaceRules {
+    /// Why a Studio open on `place_id` does not sync; None when it may. An unpublished place
+    /// (PlaceId 0) always may: it is a place file, most often one built from the project itself.
+    pub fn refusal(&self, place_id: u64) -> Option<String> {
+        if place_id == 0 {
+            return None;
+        }
+        if self.blocked.contains(&place_id) {
+            return Some(format!("the project's blockedPlaceIds lists place {place_id}"));
+        }
+        let listed = self.serve.as_ref().is_none_or(|ids| ids.contains(&place_id));
+        (!listed).then(|| format!("the project's servePlaceIds leaves place {place_id} out"))
+    }
+}
+
+/// Reads a project file's name (made up as Rojo does when it has none) and place rules.
+pub fn project_info(file: &Path) -> Result<ProjectInfo, String> {
+    let shown = file.display();
+    let bytes = std::fs::read(file).map_err(|e| format!("Could not read {shown}: {e}"))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| format!("{shown} is not valid UTF-8"))?;
+    let absolute = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    let project = Project::parse(text, &absolute).map_err(|e| format!("{shown}: {e}"))?;
+    Ok(ProjectInfo { name: project.name, places: project.places })
+}
+
+/// The folder roblox-ts compiles TypeScript into (`compilerOptions.outDir` of a tsconfig.json),
+/// when `dir` holds a roblox-ts project: its package.json names roblox-ts or `@rbxts/` packages, or
+/// it has rbxtsc installed. What is there is rbxtsc's to write.
+pub(crate) fn roblox_ts_out(dir: &Path) -> Option<PathBuf> {
+    let read = |name: &str| std::fs::read(dir.join(name)).ok().and_then(|bytes| String::from_utf8(bytes).ok());
+    let tsconfig = parse_json(&read("tsconfig.json")?).ok()?;
+    let out = tsconfig.get("compilerOptions")?.get("outDir")?.as_str()?;
+    let package = read("package.json").is_some_and(|text| text.contains("\"roblox-ts\"") || text.contains("\"@rbxts/"));
+    let installed = dir.join("node_modules").join(".bin").join("rbxtsc").exists();
+    (package || installed).then(|| normalize(&dir.join(out)))
+}
 
 /// Parses JSON the way Rojo does: comments and trailing commas allowed.
 pub(crate) fn parse_json(text: &str) -> Result<Value, String> {
@@ -9,22 +85,54 @@ pub(crate) fn parse_json(text: &str) -> Result<Value, String> {
     value.ok_or_else(|| "file contains no JSON value".to_string())
 }
 
-/// A `*.project.json` file.
+/// A `*.project.json` (or `.jsonc`) file.
 #[derive(Debug)]
 pub(crate) struct Project {
     pub name: String,
+    pub places: PlaceRules,
     pub tree: ProjectNode,
     pub glob_ignore_paths: Vec<String>,
     pub sync_rules: Vec<SyncRule>,
     pub emit_legacy_scripts: Option<bool>,
 }
 
+/// One of a project's `syncRules`: Rojo's (`use`) or Argon's (`type`, `childPattern`, and `exclude`
+/// as a list). It has a `pattern`, a `childPattern` or both.
 #[derive(Debug)]
 pub(crate) struct SyncRule {
-    pub pattern: String,
-    pub exclude: Option<String>,
-    pub use_: String,
+    pub pattern: Option<String>,
+    /// Argon's `childPattern`: a glob on a file's name that makes the file its directory's init
+    /// (`main.server.luau` as `init.server.luau` is).
+    pub child: Option<String>,
+    pub exclude: Vec<String>,
+    /// The Rojo middleware it uses; Err says why Hangar skips the rule, which the tree lists as an
+    /// error of the project file rather than failing the project.
+    pub use_: Result<String, String>,
     pub suffix: Option<String>,
+}
+
+/// The middleware an Argon sync rule `type` stands for, by its Rojo `use` name. Argon's types Rojo
+/// lacks get Hangar's own names: `instanceData`, `richText` and `msgpack`. None for a type Hangar
+/// does not know.
+fn argon_type(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Project" => "project",
+        "InstanceData" => "instanceData",
+        "ServerScript" => "serverScript",
+        "ClientScript" => "clientScript",
+        "ModuleScript" => "moduleScript",
+        "StringValue" => "text",
+        "RichStringValue" => "richText",
+        "LocalizationTable" => "csv",
+        "JsonModule" => "json",
+        "TomlModule" => "toml",
+        "YamlModule" => "yaml",
+        "MsgpackModule" => "msgpack",
+        "JsonModel" => "jsonModel",
+        "RbxmModel" => "rbxm",
+        "RbxmxModel" => "rbxmx",
+        _ => return None,
+    })
 }
 
 /// One node of a project's `tree`. Children are sorted by name, as Rojo orders them.
@@ -35,6 +143,9 @@ pub(crate) struct ProjectNode {
     pub path: Option<(String, bool)>,
     pub properties: Map<String, Value>,
     pub attributes: Map<String, Value>,
+    /// Argon's `$tags`.
+    pub tags: Option<Vec<String>>,
+    /// `$ignoreUnknownInstances`, or Argon's `$keepUnknowns`.
     pub ignore_unknown_instances: Option<bool>,
     pub id: Option<String>,
     pub children: Vec<(String, ProjectNode)>,
@@ -44,41 +155,80 @@ fn string(value: &Value, what: &str) -> Result<String, String> {
     value.as_str().map(str::to_string).ok_or_else(|| format!("{what} must be a string"))
 }
 
+fn strings(value: &Value, what: &str) -> Result<Vec<String>, String> {
+    let items = value.as_array().ok_or_else(|| format!("{what} must be an array"))?;
+    items.iter().map(|v| string(v, &format!("{what} entries"))).collect()
+}
+
 fn object(value: &Value, what: &str) -> Result<Map<String, Value>, String> {
     value.as_object().cloned().ok_or_else(|| format!("{what} must be an object"))
 }
 
 impl Project {
-    pub fn parse(text: &str) -> Result<Project, String> {
+    /// Parses the project file `file` holding `text`.
+    pub fn parse(text: &str, file: &Path) -> Result<Project, String> {
         let value = parse_json(text)?;
         let map = value.as_object().ok_or("a project must be a JSON object")?;
-        let name = string(map.get("name").ok_or("the project has no \"name\"")?, "name")?;
-        let tree = ProjectNode::parse(map.get("tree").ok_or("the project has no \"tree\"")?, "tree")?;
-        let glob_ignore_paths = match map.get("globIgnorePaths") {
-            Some(Value::Array(items)) => {
-                items.iter().map(|v| string(v, "globIgnorePaths entries")).collect::<Result<_, _>>()?
-            }
-            Some(_) => return Err("globIgnorePaths must be an array".into()),
-            None => Vec::new(),
+        let name = match map.get("name") {
+            Some(name) => string(name, "name")?,
+            None => fallback_name(file).ok_or("the project has no \"name\"")?,
         };
+        let place_ids = |key: &str| match map.get(key) {
+            Some(Value::Array(ids)) => {
+                let id = |id: &Value| id.as_u64().ok_or_else(|| format!("{key} entries must be place IDs"));
+                ids.iter().map(id).collect::<Result<Vec<u64>, _>>().map(Some)
+            }
+            Some(Value::Null) | None => Ok(None),
+            Some(_) => Err(format!("{key} must be an array")),
+        };
+        let places = PlaceRules {
+            serve: place_ids("servePlaceIds")?,
+            blocked: place_ids("blockedPlaceIds")?.unwrap_or_default(),
+        };
+        let tree = ProjectNode::parse(map.get("tree").ok_or("the project has no \"tree\"")?, "tree")?;
+        // Argon calls globIgnorePaths ignoreGlobs, and emitLegacyScripts legacyScripts. Rojo refuses a
+        // project with keys it does not know, so only an Argon project has these, and both are read.
+        let mut glob_ignore_paths = Vec::new();
+        for key in ["globIgnorePaths", "ignoreGlobs"] {
+            match map.get(key) {
+                Some(Value::Array(items)) => {
+                    let entries = items.iter().map(|v| string(v, &format!("{key} entries")));
+                    glob_ignore_paths.extend(entries.collect::<Result<Vec<_>, _>>()?);
+                }
+                Some(_) => return Err(format!("{key} must be an array")),
+                None => {}
+            }
+        }
         let sync_rules = match map.get("syncRules") {
             Some(Value::Array(items)) => items
                 .iter()
                 .map(|rule| {
                     let field = |key: &str| rule.get(key).map(|v| string(v, &format!("syncRules {key}"))).transpose();
-                    Ok(SyncRule {
-                        pattern: field("pattern")?.ok_or("a sync rule has no \"pattern\"")?,
-                        exclude: field("exclude")?,
-                        use_: field("use")?.ok_or("a sync rule has no \"use\"")?,
-                        suffix: field("suffix")?,
-                    })
+                    let (pattern, child) = (field("pattern")?, field("childPattern")?);
+                    let named = pattern.clone().or_else(|| child.clone()).ok_or("a sync rule has no \"pattern\"")?;
+                    let exclude = match rule.get("exclude") {
+                        Some(Value::Array(items)) => {
+                            items.iter().map(|v| string(v, "syncRules exclude entries")).collect::<Result<_, _>>()?
+                        }
+                        Some(other) => vec![string(other, "syncRules exclude")?],
+                        None => Vec::new(),
+                    };
+                    let use_ = match (field("use")?, field("type")?) {
+                        (Some(name), _) => Ok(name),
+                        (None, Some(kind)) => argon_type(&kind).map(str::to_string).ok_or_else(|| {
+                            format!("the sync rule for {named} has type {kind}, which Hangar has no middleware for")
+                        }),
+                        (None, None) => Err(format!("the sync rule for {named} has no \"use\" or \"type\"")),
+                    };
+                    Ok(SyncRule { pattern, child, exclude, use_, suffix: field("suffix")? })
                 })
                 .collect::<Result<_, String>>()?,
             Some(_) => return Err("syncRules must be an array".into()),
             None => Vec::new(),
         };
-        let emit_legacy_scripts = map.get("emitLegacyScripts").and_then(Value::as_bool);
-        Ok(Project { name, tree, glob_ignore_paths, sync_rules, emit_legacy_scripts })
+        let legacy = map.get("emitLegacyScripts").or_else(|| map.get("legacyScripts"));
+        let emit_legacy_scripts = legacy.and_then(Value::as_bool);
+        Ok(Project { name, places, tree, glob_ignore_paths, sync_rules, emit_legacy_scripts })
     }
 }
 
@@ -100,7 +250,8 @@ impl ProjectNode {
                 }
                 "$properties" => node.properties = object(value, &format!("{at}.$properties"))?,
                 "$attributes" => node.attributes = object(value, &format!("{at}.$attributes"))?,
-                "$ignoreUnknownInstances" => node.ignore_unknown_instances = value.as_bool(),
+                "$ignoreUnknownInstances" | "$keepUnknowns" => node.ignore_unknown_instances = value.as_bool(),
+                "$tags" => node.tags = Some(strings(value, &format!("{at}.$tags"))?),
                 "$id" => node.id = Some(string(value, &format!("{at}.$id"))?),
                 key if key.starts_with('$') => {} // Rojo ignores unknown `$` keys too
                 name => node.children.push((name.to_string(), ProjectNode::parse(value, &format!("{at}.{name}"))?)),
@@ -111,14 +262,18 @@ impl ProjectNode {
     }
 }
 
-/// An `X.meta.json` or `init.meta.json` file.
+/// An `X.meta.json` or `init.meta.json` file, or an Argon InstanceData file (`X.data.json`), which
+/// also takes `tags` and `originalName` and calls ignoreUnknownInstances `keepUnknowns`.
 #[derive(Debug, Default)]
 pub(crate) struct Meta {
     pub class_name: Option<String>,
     pub properties: Map<String, Value>,
     pub attributes: Map<String, Value>,
+    pub tags: Option<Vec<String>>,
     pub ignore_unknown_instances: Option<bool>,
     pub id: Option<String>,
+    /// Argon's `originalName`: the instance's name, where its file's name can't hold it.
+    pub original_name: Option<String>,
 }
 
 impl Meta {
@@ -129,8 +284,13 @@ impl Meta {
             class_name: map.get("className").map(|v| string(v, "className")).transpose()?,
             properties: map.get("properties").map(|v| object(v, "properties")).transpose()?.unwrap_or_default(),
             attributes: map.get("attributes").map(|v| object(v, "attributes")).transpose()?.unwrap_or_default(),
-            ignore_unknown_instances: map.get("ignoreUnknownInstances").and_then(Value::as_bool),
+            tags: map.get("tags").map(|v| strings(v, "tags")).transpose()?,
+            ignore_unknown_instances: map
+                .get("ignoreUnknownInstances")
+                .or_else(|| map.get("keepUnknowns"))
+                .and_then(Value::as_bool),
             id: map.get("id").map(|v| string(v, "id")).transpose()?,
+            original_name: map.get("originalName").map(|v| string(v, "originalName")).transpose()?,
         })
     }
 }

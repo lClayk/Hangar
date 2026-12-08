@@ -2,7 +2,7 @@ name: Check
 
 # Pull requests are checked before they merge, so main runs again only when the dependencies change,
 # which keeps the build cache that pull requests start from current. Docs alone check nothing.
-# Windows only: macOS runners bill tenfold, so macOS is checked in release.yml instead.
+# Rust on Windows only: macOS runners bill tenfold, so macOS is checked in release.yml instead.
 on:
   push:
     branches: [main]
@@ -36,3 +36,19 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+
+  # The bridge's Luau never runs in CI otherwise. Its edit bookkeeping, which closing a lane trusts,
+  # runs here under Lune with Roblox stubbed (tests/bridge_sync.luau).
+  bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Lune
+        run: |
+          curl -fsSL -o lune.zip https://github.com/lune-org/lune/releases/download/v0.10.5/lune-0.10.5-linux-x86_64.zip
+          echo "1fb5dee6a1afa1d300092805c6e660fe06144d29dd68c45cf6956f040667f791  lune.zip" | sha256sum -c
+          unzip -q lune.zip -d "$HOME/.lune"
+          echo "$HOME/.lune" >> "$GITHUB_PATH"
+      - name: Sync bookkeeping
+        run: lune run tests/bridge_sync

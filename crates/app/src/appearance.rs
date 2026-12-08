@@ -100,19 +100,22 @@ fn tile(view: &Hangar, theme: Theme, cx: &mut Context<Hangar>) -> AnyElement {
         }
         Look::Custom => preview(div()),
     };
+    let group = SharedString::from(format!("theme-{}", theme as usize));
     div()
         .id(eid("theme", theme as usize))
+        .group(group.clone())
         .flex()
         .flex_col()
         .gap(px(8.))
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| this.update_settings(|s| s.theme = theme, cx)))
-        .child(ring(on, preview))
+        .child(ring(on, group.clone(), preview))
         .child(
             div()
                 .px(px(3.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(if on { c().title } else { c().nav }))
+                .group_hover(group, |s| s.text_color(rgb(c().title)))
                 .child(theme.label()),
         )
         .into_any_element()
@@ -142,14 +145,14 @@ fn picture_tile(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyEle
     let preview = preview(div().absolute().inset_0().children(thumb.map(cover))).child(over_backdrop());
     div()
         .id(eid("picture", index))
-        .group(group)
+        .group(group.clone())
         .relative()
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| {
             let name = name.clone();
             this.update_settings(|s| (s.theme, s.background) = (Theme::Custom, Some(name)), cx)
         }))
-        .child(ring(on, preview))
+        .child(ring(on, group, preview))
         .child(remove)
         .into_any_element()
 }
@@ -169,9 +172,10 @@ fn add_tile(cx: &mut Context<Hangar>) -> AnyElement {
         .child("Add");
     div()
         .id("add-pictures")
+        .group("add-pictures")
         .cursor_pointer()
         .on_click(cx.listener(|this, _, window, cx| this.add_pictures(window, cx)))
-        .child(ring(false, preview(plus)))
+        .child(ring(false, "add-pictures".into(), preview(plus)))
         .into_any_element()
 }
 
@@ -210,14 +214,15 @@ fn over_backdrop() -> Div {
     mini_window(rgb(alpha(0x000000, 0.55)), rgb(alpha(0xffffff, 0.14)), 0xffffff)
 }
 
-/// The picked tile's ring sits outside its edge, so the preview never shifts.
-fn ring(on: bool, preview: Div) -> Div {
+/// The picked tile's ring sits outside its edge, so the preview never shifts. It shows while the
+/// pointer is anywhere on its tile, the hover group `group`, name included.
+fn ring(on: bool, group: SharedString, preview: Div) -> Div {
     div()
         .p(px(2.))
         .rounded(px(10.))
         .border_1()
         .border_color(rgb(if on { c().title } else { alpha(0xffffff, 0.) }))
-        .hover(|s| if on { s } else { s.border_color(rgb(c().edge)) })
+        .group_hover(group, move |s| if on { s } else { s.border_color(rgb(c().edge)) })
         .child(preview)
 }
 
@@ -251,10 +256,10 @@ impl Hangar {
         for result in imported {
             match result {
                 Ok(name) => added.push(name),
-                Err(error) => self.toast(error, cx),
+                Err(error) => self.show_notice(error),
             }
         }
-        let Some(last) = added.last().cloned() else { return };
+        let Some(last) = added.last().cloned() else { return cx.notify() };
         self.update_settings(
             |s| {
                 s.pictures.extend(added);
@@ -279,7 +284,10 @@ impl Hangar {
             let imported = cx.background_spawn(async move { backdrop::import_icon(&path) }).await;
             this.update(cx, |this, cx| match imported {
                 Ok(icon) => this.set_icon(workspace, Some(icon), cx),
-                Err(error) => this.toast(error, cx),
+                Err(error) => {
+                    this.show_notice(error);
+                    cx.notify();
+                }
             })
             .ok();
         })

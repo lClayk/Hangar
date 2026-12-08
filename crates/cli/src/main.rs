@@ -8,9 +8,10 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use hangar_control::{Client, ClientError, ClientInfo, ControlServer, Register, SyncCall, SyncReply};
+use hangar_control::{Client, ClientError, ClientInfo, ControlServer, ImportFolder, Register, SyncCall, SyncReply};
+use hangar_core::discover::project_file;
 use hangar_server::{Attach, BRIDGE_PORT, Connection, Event, Host, OutputBatch, Poll, Route, Server, TargetId, plugin};
-use hangar_sync::{Format, Tree, Watcher};
+use hangar_sync::{Format, PlaceRules, ProjectInfo, Tree, Watcher, is_project_file, project_info};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -26,7 +27,7 @@ Commands:
   sourcemap [project] [-o FILE] [--watch] [--include-non-scripts]
                                    Write Rojo's sourcemap.json shape (stdout without -o)
   init [folder]                    Make a new Rojo project
-  import [folder] [--port N] [--name NAME]
+  import [folder] [--port N] [--name NAME] [--studio PLACE]
                                    Make a project from the place open in Studio
   plugin install                   Install the Hangar bridge plugin into Studio
 
@@ -59,7 +60,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "build" => build(Args::parse(rest, &["--output"], &[])?),
         "sourcemap" => sourcemap(Args::parse(rest, &["--output"], &["--watch", "--include-non-scripts"])?),
         "init" => init(Args::parse(rest, &[], &[])?.folder()?),
-        "import" => import(Args::parse(rest, &["--port", "--name"], &[])?),
+        "import" => import(Args::parse(rest, &["--port", "--name", "--studio"], &[])?),
         "plugin" if rest.first().is_some_and(|sub| sub == "install") => install_plugin(),
         "plugin" => Err("Usage: hangar-sync plugin install".into()),
         "-h" | "--help" | "help" => {
@@ -114,13 +115,13 @@ impl Args {
         let path = self.folder()?;
         if path.is_file() {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if !name.ends_with(".project.json") {
+            if !is_project_file(&name) {
                 return Err(format!("{} is not a Rojo project file", path.display()));
             }
             let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
             return Ok((folder, name));
         }
-        let file = hangar_server::project_file(&path)?;
+        let file = project_file(&path)?;
         Ok((path, file))
     }
 
@@ -132,24 +133,26 @@ impl Args {
     }
 }
 
-/// The project's name, from its file; else the folder's.
-fn project_name(folder: &Path, file: &str) -> String {
-    let named = std::fs::read(folder.join(file))
-        .ok()
-        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
-        .and_then(|project| Some(project.get("name")?.as_str()?.to_string()));
-    named.unwrap_or_else(|| folder.file_name().map_or_else(|| "project".into(), |n| n.to_string_lossy().into_owned()))
-}
-
 fn data_dir() -> Result<PathBuf, String> {
     hangar_core::data_dir().ok_or_else(|| "No data folder found; set HANGAR_DATA_DIR".into())
 }
 
-/// Every Studio that connects syncs the one project served; without one, Studios still connect
-/// (for import).
+/// Where this CLI's servers keep their journals and renders: `cli` in the data folder, which the
+/// app's sweep of journals no place or lane of its own uses never reads.
+fn server_dir() -> Result<PathBuf, String> {
+    Ok(data_dir()?.join("cli"))
+}
+
+/// Every Studio that connects syncs the one project served, unless its `servePlaceIds` leaves the
+/// Studio's published place out or its `blockedPlaceIds` lists it; such Studios still connect (for
+/// import).
 struct Cli {
     target: Option<TargetId>,
     name: String,
+    /// The project's `servePlaceIds` and `blockedPlaceIds`.
+    places: PlaceRules,
+    /// Places refused so far, each said once.
+    refused: Mutex<HashSet<u64>>,
 }
 
 /// Log lines too routine to print; everything else the server logs (errors, Studio edits written
@@ -179,12 +182,18 @@ impl Host for Cli {
         }
     }
 
-    fn route(&self, _: u64, _: &Poll, _: Option<Connection>) -> Route {
-        Route { target: self.target.clone(), ..Route::default() }
+    fn route(&self, _: u64, poll: &Poll, _: Option<Connection>) -> Route {
+        let refusal = self.places.refusal(poll.place_id);
+        if let Some(why) = &refusal
+            && self.refused.lock().unwrap_or_else(|p| p.into_inner()).insert(poll.place_id)
+        {
+            println!("Not syncing place {}: {why}", poll.place_id);
+        }
+        Route { target: self.target.clone().filter(|_| refusal.is_none()), ..Route::default() }
     }
 
-    fn route_output(&self, _: &OutputBatch, _: Option<Connection>) -> Option<TargetId> {
-        self.target.clone()
+    fn route_output(&self, _: &OutputBatch, _: Option<Connection>) -> Route {
+        Route { target: self.target.clone(), ..Route::default() }
     }
 }
 
@@ -197,9 +206,10 @@ fn in_use(port: u16, error: std::io::Error) -> String {
 fn serve(args: Args) -> Result<(), String> {
     let (folder, file) = args.project()?;
     let port = args.port()?;
-    let name = project_name(&folder, &file);
+    let ProjectInfo { name, places } = project_info(&folder.join(&file))?;
     let id = TargetId::place(&name);
-    let server = Server::new(data_dir()?, Cli { target: Some(id.clone()), name: name.clone() });
+    let cli = Cli { target: Some(id.clone()), name: name.clone(), places, refused: Mutex::default() };
+    let server = Server::new(server_dir()?, cli);
     server.listen(port).map_err(|e| in_use(port, e))?;
     server.add_target(&id, &folder, Some(file.clone()));
     server.start(&id)?;
@@ -308,7 +318,7 @@ const PROJECT_TEMPLATE: &str = r#"{
 /// Make a Rojo project in `folder`: a project file and a script each for the server, the client
 /// and shared code. Refuses a folder that already has a project.
 fn init(folder: PathBuf) -> Result<(), String> {
-    if hangar_server::project_file(&folder).is_ok() {
+    if project_file(&folder).is_ok() {
         return Err(format!("{} already has a Rojo project", folder.display()));
     }
     let name = folder.file_name().map_or_else(|| "MyGame".into(), |n| n.to_string_lossy().into_owned());
@@ -333,14 +343,17 @@ fn init(folder: PathBuf) -> Result<(), String> {
 }
 
 /// Import the place open in Studio as a project in `folder`: through whatever serves the port, or
-/// by hosting the bridge until a Studio connects.
+/// by hosting the bridge until a Studio connects. `--studio` names which (a place name or bridge id)
+/// when several are connected.
 fn import(args: Args) -> Result<(), String> {
     let folder = args.folder()?;
     let named = folder.file_name().map(|n| n.to_string_lossy().into_owned());
     let name = args.values.get("--name").cloned().or(named).unwrap_or_else(|| "MyGame".into());
+    let call = ImportFolder { folder, name, studio: args.values.get("--studio").cloned() };
+    let (folder, name) = (&call.folder, &call.name);
     let port = args.port()?;
     if let Some(client) = Client::for_bridge(port) {
-        match import_through(&client, &folder, &name) {
+        match import_through(&client, &call) {
             Err(ClientError::NotRunning) => {} // a control file left by a host that crashed
             Ok(message) => {
                 println!("{message}");
@@ -349,12 +362,13 @@ fn import(args: Args) -> Result<(), String> {
             Err(error) => return Err(error.to_string()),
         }
     }
-    let server = Server::new(data_dir()?, Cli { target: None, name: name.clone() });
+    let cli = Cli { target: None, name: name.clone(), places: PlaceRules::default(), refused: Mutex::default() };
+    let server = Server::new(server_dir()?, cli);
     server.listen(port).map_err(|e| in_use(port, e))?;
     println!("Waiting for Studio: click Hangar in its toolbar, then Connect on port {port}.");
-    server.wait_until(Duration::from_secs(24 * 3600), || !server.studios().is_empty());
-    let studio = server.studios().first().ok_or("No Studio connected")?.bridge;
-    let imported = server.import(studio, &folder, &name)?;
+    server.wait_until(Duration::from_secs(24 * 3600), || call.pick(&server.studios()).is_ok());
+    let studio = call.pick(&server.studios())?;
+    let imported = server.import(studio, folder, name)?;
     server.shutdown();
     println!("Imported {name} into {}: {} files", folder.display(), imported.files.len());
     for skipped in &imported.skipped {
@@ -363,26 +377,36 @@ fn import(args: Args) -> Result<(), String> {
     Ok(())
 }
 
-/// Import from the most recent Studio of the host that owns the port.
-fn import_through(client: &Client, folder: &Path, name: &str) -> Result<String, ClientError> {
-    let client_info = ClientInfo { name: "hangar-sync".into(), version: VERSION.into() };
-    let register = Register { client: client_info, cwd: folder.to_path_buf(), pid: std::process::id(), resume: None };
-    let session = client.call(None, &register)?.session;
-    let SyncReply::Status { studios, .. } = client.call(Some(session), &SyncCall::Status)? else {
-        return Err(ClientError::Unreachable("an unexpected reply".into()));
+/// Import through the host that owns the port, from the Studio `call` picks: the app imports into
+/// any folder; hangar-sync serve, without `import`, through a session.
+fn import_through(client: &Client, call: &ImportFolder) -> Result<String, ClientError> {
+    let reply = match client.call(None, call) {
+        Err(ClientError::Refused(error)) if error.status == 404 => import_in_session(client, call)?,
+        reply => reply?,
     };
-    let studio = studios.first().ok_or_else(|| {
-        ClientError::Refused(hangar_control::ControlError::bad("No Studio is connected. Connect one first."))
-    })?;
-    let call = SyncCall::Import { studio: studio.bridge, path: folder.to_path_buf(), name: Some(name.into()) };
-    match client.call(Some(session), &call)? {
+    match reply {
         SyncReply::Imported { imported, files, skipped } => {
-            let mut message = format!("Imported {name} into {}: {files} files", imported.display());
+            let mut message = format!("Imported {} into {}: {files} files", call.name, imported.display());
             skipped.iter().for_each(|line| message.push_str(&format!("\nSkipped {line}")));
             Ok(message)
         }
         _ => Err(ClientError::Unreachable("an unexpected reply".into())),
     }
+}
+
+/// Imports through a session of a host without `ImportFolder` (`hangar-sync serve`). The session
+/// works in the folder's parent, since an import must land strictly inside its working directory.
+fn import_in_session(client: &Client, call: &ImportFolder) -> Result<SyncReply, ClientError> {
+    let client_info = ClientInfo { name: "hangar-sync".into(), version: VERSION.into() };
+    let cwd = call.folder.parent().unwrap_or(&call.folder).to_path_buf();
+    let register = Register { client: client_info, cwd, pid: std::process::id(), resume: None, game: None };
+    let session = client.call(None, &register)?.session;
+    let SyncReply::Status { studios, .. } = client.call(Some(session), &SyncCall::Status)? else {
+        return Err(ClientError::Unreachable("an unexpected reply".into()));
+    };
+    let studio = call.pick(&studios).map_err(|error| ClientError::Refused(hangar_control::ControlError::bad(error)))?;
+    let import = SyncCall::Import { studio, path: call.folder.clone(), name: Some(call.name.clone()) };
+    client.call(Some(session), &import)
 }
 
 fn install_plugin() -> Result<(), String> {
@@ -403,7 +427,7 @@ mod tests {
         let tree = Tree::open(&folder.join("default.project.json")).unwrap();
         assert!(tree.errors().is_empty());
         assert!(!tree.build(Format::Rbxl).unwrap().is_empty());
-        assert_eq!(project_name(&folder, "default.project.json"), "MyGame");
+        assert_eq!(project_info(&folder.join("default.project.json")).unwrap().name, "MyGame");
         assert!(init(folder).is_err());
     }
 

@@ -4,8 +4,8 @@ mod common;
 
 use std::path::Path;
 
-use hangar_sync::{Change, FileAction, Tree, WriteBack};
-use rbx_dom_weak::types::{Attributes, Color3, Ref, Tags, UDim, UDim2, Variant};
+use hangar_sync::{Change, FileAction, PIVOT_ATTRIBUTE, RefTarget, Tree, WriteBack};
+use rbx_dom_weak::types::{Attributes, CFrame, Color3, Matrix3, Ref, Tags, UDim, UDim2, Variant, Vector3};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use serde_json::{Value, json};
 
@@ -31,6 +31,11 @@ fn model(instance: InstanceBuilder) -> Vec<u8> {
     let mut out = Vec::new();
     rbx_binary::to_writer(&mut out, &dom, &[r]).unwrap();
     out
+}
+
+/// A new subtree under `parent`, as the bridge sends one.
+fn added(parent: String, model: Vec<u8>) -> Change {
+    Change::Added { parent, model, holds: false }
 }
 
 fn attributes(pairs: &[(&str, Variant)]) -> Attributes {
@@ -132,10 +137,11 @@ fn files_keep_their_line_endings() {
 fn properties_go_to_the_meta_file_and_keep_its_other_keys() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());
-    // Version 3 -> 4 and a new tag; HangarId never reaches a file.
+    // Version 3 -> 4 and a new tag; markers (HangarId, other tools' `__` names) never reach a file.
+    let marked = [("Version", Variant::Float64(4.0)), ("HangarId", "x".into()), ("__MCPTopologyMode", "x".into())];
     let copy = InstanceBuilder::new("ModuleScript")
         .with_name("Util")
-        .with_property("Attributes", attributes(&[("Version", Variant::Float64(4.0)), ("HangarId", "x".into())]))
+        .with_property("Attributes", attributes(&marked))
         .with_property("Tags", Tags::from(vec!["Core".to_string(), "Shared".into(), "New".into()]));
     let done =
         write_back(dir.path(), &mut tree, |t| vec![Change::Properties { id: id(t, UTIL), model: Some(model(copy)) }]);
@@ -178,6 +184,35 @@ fn properties_go_to_the_meta_file_and_keep_its_other_keys() {
         .with_property("Tags", Tags::new());
     write_back(dir.path(), &mut tree, |t| vec![Change::Properties { id: id(t, UTIL), model: Some(model(cleared)) }]);
     assert_eq!(json(dir.path(), "src/shared/Util.meta.json"), json!({ "attributes": { "Version": 4 } }));
+}
+
+#[test]
+fn properties_go_to_the_meta_file_the_tree_read() {
+    // An Argon InstanceData file holds the instance's properties, so they are edited there rather
+    // than in a new Door.meta.json, which it would hide.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    let rules = r#"[{ "type": "InstanceData", "pattern": "*.data.json" }]"#;
+    let project = format!(r#"{{ "name": "MyGame", "syncRules": {rules}, "tree": {{ "$path": "src" }} }}"#);
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    std::fs::write(dir.path().join("src/Door.luau"), "return 1").unwrap();
+    let data = r#"{ "tags": ["Old"], "attributes": { "Open": false } }"#;
+    std::fs::write(dir.path().join("src/Door.data.json"), data).unwrap();
+    let mut tree = open(dir.path());
+    let copy = InstanceBuilder::new("ModuleScript")
+        .with_name("Door")
+        .with_property("Attributes", attributes(&[("Open", Variant::Bool(true))]))
+        .with_property("Tags", Tags::from(vec!["New".to_string()]));
+    let done =
+        write_back(dir.path(), &mut tree, |t| vec![Change::Properties { id: id(t, "Door"), model: Some(model(copy)) }]);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let expected = json!({ "attributes": { "Open": true }, "properties": { "Tags": ["New"] } });
+    assert_eq!(json(dir.path(), "src/Door.data.json"), expected);
+    assert!(!dir.path().join("src/Door.meta.json").exists());
+    // A rename keeps its ending.
+    let done = write_back(dir.path(), &mut tree, |t| vec![Change::Name { id: id(t, "Door"), name: "Gate".into() }]);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert!(dir.path().join("src/Gate.luau").is_file() && dir.path().join("src/Gate.data.json").is_file());
 }
 
 #[test]
@@ -230,17 +265,14 @@ fn new_instances_become_files() {
                 .with_property("Size", UDim2::new(UDim::new(0.5, 0), UDim::new(0.0, 40))),
         );
     let done = write_back(dir.path(), &mut tree, |_| {
-        vec![
-            Change::Added { parent: shared.clone(), model: model(module) },
-            Change::Added { parent: shared.clone(), model: model(ui) },
-        ]
+        vec![added(shared.clone(), model(module)), added(shared.clone(), model(ui))]
     });
     assert!(done.skipped.is_empty(), "{:?}", done.skipped);
     assert_eq!(text(dir.path(), "src/shared/Signal.luau"), "return 1\n");
     assert_eq!(text(dir.path(), "src/shared/Ui/Hud.client.luau"), "print('hud')");
     assert_eq!(
         json(dir.path(), "src/shared/Ui/Panel.model.json"),
-        json!({ "className": "Frame", "properties": { "Size": [[0.5, 0], [0, 40]] } })
+        json!({ "className": "Frame", "properties": { "Size": { "UDim2": [[0.5, 0], [0.0, 40]] } } })
     );
     assert_eq!(done.patch.unwrap().added.len(), 2, "the other Studios get both subtrees");
     let ids = |path: &str| Some(id(&tree, &format!("ReplicatedStorage/Shared/{path}")));
@@ -255,7 +287,7 @@ fn new_instances_become_files() {
     dom.insert(car, InstanceBuilder::new("WeldConstraint").with_property("Part0", a).with_property("Part1", b));
     let mut bytes = Vec::new();
     rbx_binary::to_writer(&mut bytes, &dom, &[car]).unwrap();
-    let done = write_back(dir.path(), &mut tree, |_| vec![Change::Added { parent: shared, model: bytes }]);
+    let done = write_back(dir.path(), &mut tree, |_| vec![added(shared, bytes)]);
     assert!(done.skipped.is_empty(), "{:?}", done.skipped);
     let written =
         rbx_binary::from_reader(std::fs::File::open(dir.path().join("src/shared/Car.rbxm")).unwrap()).unwrap();
@@ -268,7 +300,7 @@ fn a_child_added_to_a_script_file_turns_it_into_a_folder() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());
     let child = InstanceBuilder::new("ModuleScript").with_name("Inner").with_property("Source", "return 2");
-    let done = write_back(dir.path(), &mut tree, |t| vec![Change::Added { parent: id(t, UTIL), model: model(child) }]);
+    let done = write_back(dir.path(), &mut tree, |t| vec![added(id(t, UTIL), model(child))]);
     assert!(done.skipped.is_empty(), "{:?}", done.skipped);
     assert_eq!(text(dir.path(), "src/shared/Util/init.luau"), "local M = {}\nreturn M\n");
     assert!(dir.path().join("src/shared/Util/init.meta.json").is_file());
@@ -291,6 +323,27 @@ fn removals_delete_what_owned_the_instance() {
     let [entry] = &journal_entries(dir.path())[..] else { panic!("one journal entry") };
     assert!(entry.join("src/shared/Module/Child.luau").is_file(), "a deleted folder is kept whole");
     assert_eq!(done.patch.unwrap().removed.len(), 2);
+}
+
+#[test]
+fn an_instance_added_back_takes_the_form_its_deleted_files_had() {
+    // An undo or a cut and paste removes an instance and adds it back: its files come back as they were.
+    let dir = common::scratch("place");
+    std::fs::write(dir.path().join("src/shared/Old.lua"), "return 3").unwrap();
+    let mut tree = open(dir.path());
+    let shared = id(&tree, "ReplicatedStorage/Shared");
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let gone = |name: &str| Change::Removed { id: id(t, &format!("ReplicatedStorage/Shared/{name}")) };
+        vec![gone("Old"), gone("Module")]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let script = |name: &str| InstanceBuilder::new("ModuleScript").with_name(name).with_property("Source", "return 4");
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![added(shared.clone(), model(script("Old"))), added(shared, model(script("Module")))]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/shared/Old.lua"), "return 4", ".lua stays .lua");
+    assert_eq!(text(dir.path(), "src/shared/Module/init.luau"), "return 4", "a directory stays one");
 }
 
 #[test]
@@ -351,19 +404,276 @@ fn declared_and_generated_instances_are_not_written() {
         vec![
             Change::Properties { id: id(t, "Workspace/Baseplate"), model: Some(model(part)) },
             // Workspace is the project's and Studio owns what is added there.
-            Change::Added { parent: id(t, "Workspace"), model: model(InstanceBuilder::new("Part").with_name("Wall")) },
+            added(id(t, "Workspace"), model(InstanceBuilder::new("Part").with_name("Wall"))),
             // Data.json makes a ModuleScript; its source is not a script file's.
             Change::Source { id: id(t, "ReplicatedStorage/Shared/Data"), source: "return 1".into() },
+            Change::Source { id: id(t, UTIL), source: "return 42\n".into() },
         ]
     });
     assert_eq!(text(dir.path(), "default.project.json"), project);
-    assert!(done.files.is_empty() && done.patch.is_none());
+    assert_eq!(done.files.len(), 1, "only Util is written: {:?}", done.files);
+    // Studio keeps the edits not written until the files write those instances.
+    assert_eq!(done.unwritten, [0, 1, 2]);
     let skipped: Vec<(&str, &str)> = done.skipped.iter().map(|s| (s.instance.as_str(), s.reason.as_str())).collect();
-    assert_eq!(skipped.len(), 3, "{skipped:?}");
-    assert_eq!(skipped[0].0, "Workspace/Baseplate");
-    assert!(skipped[0].1.contains("default.project.json"));
-    assert_eq!(skipped[1].0, "Workspace/Wall");
-    assert!(skipped[2].1.contains("Data.json"), "{}", skipped[2].1);
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert_eq!(skipped[0].0, "Workspace/Wall");
+    assert!(skipped[1].1.contains("Data.json"), "{}", skipped[1].1);
+    // A refusal the project file holds is apart, so the host lists it once a session.
+    let [declared] = &done.declared[..] else { panic!("{:?}", done.declared) };
+    assert_eq!(declared.instance, "Workspace/Baseplate");
+    assert!(declared.reason.contains("default.project.json"), "{}", declared.reason);
+}
+
+#[test]
+fn refs_outside_a_binary_model_go_as_rojo_attributes_naming_a_rojo_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel", "ReplicatedStorage": {"$path": "src"}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    std::fs::create_dir_all(dir.path().join("src/Gate")).unwrap();
+    std::fs::write(dir.path().join("src/Gate/Lock.luau"), "return true\n").unwrap();
+    let door = json!({
+        "className": "Model",
+        "attributes": { "Rojo_Target_PrimaryPart": "door-frame" },
+        "children": [{ "name": "Frame", "className": "Part", "attributes": { "Rojo_Id": "door-frame" } }]
+    });
+    std::fs::write(dir.path().join("src/Door.model.json"), door.to_string()).unwrap();
+    let value = |name: &str| json!({ "name": name, "className": "ObjectValue" });
+    let keys = json!({ "className": "Folder", "children": [value("Key"), value("Spare")] });
+    std::fs::write(dir.path().join("src/Keys.model.json"), keys.to_string()).unwrap();
+    let mut tree = open(dir.path());
+    let at = |path: &str| id(&tree, &format!("ReplicatedStorage/{path}"));
+    let (gate, frame, door, key, spare) = (at("Gate"), at("Door/Frame"), at("Door"), at("Keys/Key"), at("Keys/Spare"));
+    let opened = InstanceBuilder::new("Folder")
+        .with_name("Gate")
+        .with_property("Attributes", attributes(&[("Open", true.into())]));
+
+    // The Gate gets a new Rojo_Id, in the meta file this batch also writes its own edit to, and
+    // both references name it.
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![
+            Change::Properties { id: gate.clone(), model: Some(model(opened)) },
+            Change::Refs { id: key.clone(), refs: vec![("Value".into(), RefTarget::Synced(gate.clone()))] },
+            Change::Refs { id: spare.clone(), refs: vec![("Value".into(), RefTarget::Synced(gate.clone()))] },
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let meta = json(dir.path(), "src/Gate/init.meta.json");
+    let rojo_id = meta["attributes"]["Rojo_Id"].as_str().unwrap().to_string();
+    assert_eq!(meta["attributes"], json!({ "Open": true, "Rojo_Id": rojo_id }));
+    let keys = json(dir.path(), "src/Keys.model.json");
+    let named = json!({ "Rojo_Target_Value": rojo_id });
+    assert_eq!((&keys["children"][0]["attributes"], &keys["children"][1]["attributes"]), (&named, &named));
+    // The files now resolve them as Studio has them.
+    let refs = tree.use_files_refs(&[key.clone(), spare.clone()], &[]);
+    let refs: Vec<_> = refs.into_iter().map(|r| (r.id, r.property, r.target)).collect();
+    assert_eq!(refs.len(), 2, "{refs:?}");
+    assert!(refs.contains(&(key.clone(), "Value".into(), Some(gate.clone()))), "{refs:?}");
+    assert!(refs.contains(&(spare.clone(), "Value".into(), Some(gate))), "{refs:?}");
+
+    // An instance's own id is named as it is, and a reference set to nil takes its attribute away.
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![
+            Change::Refs { id: key, refs: vec![("Value".into(), RefTarget::Nil)] },
+            Change::Refs { id: spare, refs: vec![("Value".into(), RefTarget::Synced(frame))] },
+            Change::Refs { id: door, refs: vec![("PrimaryPart".into(), RefTarget::Nil)] },
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let keys = json(dir.path(), "src/Keys.model.json");
+    assert_eq!(keys["children"][0].get("attributes"), None);
+    assert_eq!(keys["children"][1]["attributes"], json!({ "Rojo_Target_Value": "door-frame" }));
+    assert_eq!(json(dir.path(), "src/Door.model.json").get("attributes"), None);
+}
+
+#[test]
+fn roblox_ts_output_is_never_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel",
+        "ReplicatedStorage": {"TS": {"$path": "out/shared"}}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    let tsconfig = r#"{"compilerOptions": {"outDir": "out", "rootDir": "src"}}"#;
+    std::fs::write(dir.path().join("tsconfig.json"), tsconfig).unwrap();
+    std::fs::write(dir.path().join("package.json"), r#"{"devDependencies": {"roblox-ts": "^3.0.0"}}"#).unwrap();
+    std::fs::create_dir_all(dir.path().join("out/shared")).unwrap();
+    std::fs::write(dir.path().join("out/shared/util.luau"), "return nil\n").unwrap();
+    let mut tree = open(dir.path());
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let util = id(t, "ReplicatedStorage/TS/util");
+        vec![Change::Source { id: util.clone(), source: "return 1".into() }, Change::Removed { id: util }]
+    });
+    assert_eq!(text(dir.path(), "out/shared/util.luau"), "return nil\n");
+    assert!(done.files.is_empty() && done.skipped.is_empty(), "{:?}", done.skipped);
+    // Refused with every edit there, so the host tells an agent each time: named as the folder.
+    let lines: Vec<String> = done.declared.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().all(|line| line.starts_with("out: roblox-ts compiles this folder")), "{lines:?}");
+}
+
+#[test]
+fn unsynced_refs_and_instances_leaving_sync_are_reported_as_not_written() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let refs = json!({ "kind": "refs", "id": id(t, UTIL), "refs": [{ "name": "Value", "unsynced": true }] });
+        let left = json!({ "kind": "left", "id": id(t, "ReplicatedStorage/Shared/Module") });
+        vec![Change::from_json(&refs).unwrap(), Change::from_json(&left).unwrap()]
+    });
+    assert!(done.files.is_empty() && done.patch.is_none());
+    let skipped: Vec<String> = done.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert!(skipped[0].starts_with(&format!("{UTIL}: Value points at an instance that is not synced")), "{skipped:?}");
+    assert!(skipped[1].contains("stays in Studio only, as in Rojo, and its files stay"), "{skipped:?}");
+    assert!(dir.path().join("src/shared/Module").is_dir());
+}
+
+/// The children of the instance at `path` as (name, id), in order.
+fn children(tree: &Tree, path: &str) -> Vec<(String, String)> {
+    let mut node = tree.hydrate();
+    for name in path.split('/') {
+        node = node["children"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap().clone();
+    }
+    let list = node["children"].as_array().unwrap();
+    list.iter().map(|c| (c["name"].as_str().unwrap().to_string(), c["id"].as_str().unwrap().to_string())).collect()
+}
+
+#[test]
+fn renaming_or_removing_one_of_same_named_siblings_renumbers_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel", "StarterGui": {"$path": "gui"}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    std::fs::create_dir(dir.path().join("gui")).unwrap();
+    let label = |text: &str| json!({ "name": "Label", "className": "TextLabel", "properties": { "Text": text } });
+    let shop = json!({ "className": "ScreenGui", "children": [label("a"), label("b"), label("c")] });
+    std::fs::write(dir.path().join("gui/Shop.model.json"), shop.to_string()).unwrap();
+    let mut tree = open(dir.path());
+    let ids: Vec<String> = children(&tree, "StarterGui/Shop").into_iter().map(|(_, id)| id).collect();
+    let [a, b, c] = <[String; 3]>::try_from(ids).unwrap();
+
+    // Renaming the first: the other two move down a place, and Studio hears their new ids.
+    let done = write_back(dir.path(), &mut tree, |_| vec![Change::Name { id: a.clone(), name: "Title".into() }]);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let now = children(&tree, "StarterGui/Shop");
+    assert_eq!(now.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Title", "Label", "Label"]);
+    assert_eq!((now[1].1.as_str(), now[2].1.as_str()), (a.as_str(), b.as_str()), "ids count same-named siblings");
+    let mut remap = done.remap.clone();
+    remap.sort();
+    let mut expected = vec![(a.clone(), now[0].1.clone()), (b.clone(), a.clone()), (c, b.clone())];
+    expected.sort();
+    assert_eq!(remap, expected);
+    assert_eq!(json(dir.path(), "gui/Shop.model.json")["children"][1]["properties"]["Text"], "b");
+
+    // Removing the label now named `a`: the last one takes its id.
+    let done = write_back(dir.path(), &mut tree, |_| vec![Change::Removed { id: a.clone() }]);
+    assert_eq!(done.remap, vec![(b, a)]);
+    assert_eq!(json(dir.path(), "gui/Shop.model.json")["children"][1]["properties"]["Text"], "c");
+}
+
+#[test]
+fn a_binary_model_is_rewritten_as_it_was_and_keeps_refs_between_its_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel", "ServerStorage": {"$path": "assets"}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    std::fs::create_dir(dir.path().join("assets")).unwrap();
+    let pivot = CFrame::new(Vector3::new(0.0, 5.0, 0.0), Matrix3::identity());
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let car = InstanceBuilder::new("Model").with_name("Car");
+    let car = dom.insert(root, car.with_property("WorldPivotData", Variant::OptionalCFrame(Some(pivot))));
+    let body = dom.insert(car, InstanceBuilder::new("Folder").with_name("Body"));
+    let a = dom.insert(body, InstanceBuilder::new("Part").with_name("A"));
+    dom.insert(body, InstanceBuilder::new("Part").with_name("B"));
+    dom.insert(car, InstanceBuilder::new("WeldConstraint").with_name("Weld").with_property("Part0", a));
+    let mut bytes = Vec::new();
+    rbx_binary::to_writer(&mut bytes, &dom, &[car]).unwrap();
+    std::fs::write(dir.path().join("assets/Car.rbxm"), bytes).unwrap();
+    let mut tree = open(dir.path());
+    let at = |path: &str| id(&tree, &format!("ServerStorage/Car{path}"));
+    let (car_id, weld, part_a, part_b) = (at(""), at("/Weld"), at("/Body/A"), at("/Body/B"));
+    let anchored = model(InstanceBuilder::new("Part").with_name("B").with_property("Anchored", true));
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![
+            // The weld's Part1 now points at B, and A moves out of Body: the weld keeps it.
+            Change::Refs { id: weld, refs: vec![("Part1".into(), RefTarget::Synced(part_b.clone()))] },
+            Change::Moved { id: part_a.clone(), parent: car_id, model: Vec::new() },
+            Change::Properties { id: part_b, model: Some(anchored) },
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert!(done.remap.iter().any(|(old, _)| *old == part_a), "{:?}", done.remap);
+    let written = rbx_binary::from_reader(std::fs::File::open(dir.path().join("assets/Car.rbxm")).unwrap()).unwrap();
+    let find = |name: &str| written.descendants().find(|i| i.name == name).unwrap();
+    let (car, a, b, weld) = (find("Car"), find("A"), find("B"), find("Weld"));
+    // As the file had it, with nothing Hangar adds for Studio.
+    assert_eq!(car.properties.get(&"WorldPivotData".into()), Some(&Variant::OptionalCFrame(Some(pivot))));
+    let stamped = |i: &rbx_dom_weak::Instance| match i.properties.get(&"Attributes".into()) {
+        Some(Variant::Attributes(attributes)) => attributes.get(PIVOT_ATTRIBUTE).is_some(),
+        _ => false,
+    };
+    assert!(!stamped(car), "no saved pivot is stamped into the file");
+    assert_eq!(a.parent(), car.referent());
+    assert_eq!(weld.properties.get(&"Part0".into()), Some(&Variant::Ref(a.referent())));
+    assert_eq!(weld.properties.get(&"Part1".into()), Some(&Variant::Ref(b.referent())));
+    assert_eq!(b.properties.get(&"Anchored".into()), Some(&Variant::Bool(true)));
+}
+
+#[test]
+fn a_new_instance_is_written_whole_or_not_at_all() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let shared = id(&tree, "ReplicatedStorage/Shared");
+    let tree_model = || InstanceBuilder::new("Model").with_name("Tree");
+    let trees = InstanceBuilder::new("Folder").with_name("Trees").with_child(tree_model()).with_child(tree_model());
+    // One child's name cannot be a file: nothing of the folder is written.
+    let half = InstanceBuilder::new("Folder")
+        .with_name("Half")
+        .with_child(InstanceBuilder::new("ModuleScript").with_name("Fine"))
+        .with_child(InstanceBuilder::new("ModuleScript").with_name("Bad:Name"));
+    // A copy (Ctrl+D) named as its original.
+    let copy = InstanceBuilder::new("ModuleScript").with_name("Util");
+    let changes =
+        vec![added(shared.clone(), model(trees)), added(shared.clone(), model(half)), added(shared, model(copy))];
+    let done = write_back(dir.path(), &mut tree, |_| changes);
+    // Children that would share a file keep their folder in one model file, as Rojo's syncback does.
+    let trees = json(dir.path(), "src/shared/Trees.model.json");
+    assert_eq!((&trees["className"], trees["children"].as_array().unwrap().len()), (&json!("Folder"), 2));
+    assert!(!dir.path().join("src/shared/Half").exists(), "nothing of a failed addition is written");
+    let skipped: Vec<&str> = done.skipped.iter().map(|s| s.instance.as_str()).collect();
+    assert_eq!(skipped, ["ReplicatedStorage/Shared/Half", "ReplicatedStorage/Shared/Util"]);
+    assert!(done.skipped[1].reason.contains("rename one to write it"), "{:?}", done.skipped);
+    assert_eq!(done.adopted.len(), 1);
+}
+
+#[test]
+fn a_new_container_of_scripts_becomes_a_directory_its_scripts_are_files_in() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let shared = id(&tree, "ReplicatedStorage/Shared");
+    let sword = InstanceBuilder::new("Tool")
+        .with_name("Sword")
+        .with_child(InstanceBuilder::new("Script").with_name("Swing").with_property("Source", "print('swing')"))
+        .with_child(InstanceBuilder::new("Part").with_name("Handle"));
+    // Grouped in Studio (Ctrl+G): what moves into it moves on its own once it has an id.
+    let group = model(InstanceBuilder::new("Model").with_name("Group"));
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![added(shared.clone(), model(sword)), Change::Added { parent: shared, model: group, holds: true }]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(json(dir.path(), "src/shared/Sword/init.meta.json"), json!({ "className": "Tool" }));
+    assert_eq!(text(dir.path(), "src/shared/Sword/Swing.server.luau"), "print('swing')");
+    assert!(dir.path().join("src/shared/Sword/Handle.model.json").is_file());
+    assert_eq!(json(dir.path(), "src/shared/Group/init.meta.json"), json!({ "className": "Model" }));
+    let ids = |path: &str| Some(id(&tree, &format!("ReplicatedStorage/Shared/{path}")));
+    assert_eq!(done.adopted[0], (0, vec![ids("Sword"), ids("Sword/Swing"), ids("Sword/Handle")]));
+}
+
+#[test]
+fn a_rename_that_would_read_back_as_another_class_is_not_written() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let util = id(&tree, UTIL);
+    let done = write_back(dir.path(), &mut tree, |_| vec![Change::Name { id: util, name: "Main.server".into() }]);
+    assert!(done.files.is_empty(), "{:?}", done.files);
+    assert!(done.skipped[0].reason.contains("would not read back"), "{:?}", done.skipped);
 }
 
 #[test]
@@ -393,8 +703,7 @@ fn a_missing_path_folder_is_named_as_missing() {
     std::fs::write(dir.path().join("default.project.json"), project).unwrap();
     let mut tree = open(dir.path());
     let gui = InstanceBuilder::new("ScreenGui").with_name("ShopGui");
-    let done =
-        write_back(dir.path(), &mut tree, |t| vec![Change::Added { parent: id(t, "StarterGui"), model: model(gui) }]);
+    let done = write_back(dir.path(), &mut tree, |t| vec![added(id(t, "StarterGui"), model(gui))]);
     let skipped: Vec<String> = done.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
     assert_eq!(
         skipped,
@@ -414,12 +723,13 @@ fn a_service_studio_cannot_copy_says_where_its_properties_go() {
             Change::Properties { id: id(t, "ServerScriptService"), model: None },
         ]
     });
-    let skipped: Vec<String> = done.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
+    let lines = |list: &[hangar_sync::Skipped]| list.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
+    let skipped: Vec<String> = lines(&done.skipped);
     assert_eq!(
         skipped,
-        [
-            "ReplicatedStorage: it is declared in default.project.json; change it there",
-            "ServerScriptService: Studio cannot copy a service's properties; set them in src/server/init.meta.json",
-        ]
+        ["ServerScriptService: Studio cannot copy a service's properties; set them in src/server/init.meta.json"]
     );
+    // A project file's refusal comes back with every edit there, so the host shows it once a session.
+    let declared: Vec<String> = lines(&done.declared);
+    assert_eq!(declared, ["ReplicatedStorage: it is declared in default.project.json; change it there"]);
 }

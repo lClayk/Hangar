@@ -8,16 +8,17 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use hangar_core::instructions::Instructions;
 use hangar_core::{
-    Account, Action, AgentId, BridgeStatus, ColorMode, Command, Decision, Env, Key, LaneStudio, Level, OpenStudio,
-    OutputLine, Rule, Settings, SkillScope, Snapshot, Status, Studio, Switcher, SyncState, Workspace, WorkspaceId,
-    after_removal,
+    Account, Action, AgentId, BridgeStatus, ColorMode, Command, Decision, Env, EventKind, Key, LaneStudio, Level,
+    OpenStudio, OutputLine, PlaceStudio, Rule, Settings, SkillScope, Snapshot, Status, Studio, Switcher, SyncState,
+    Upload, Workspace, WorkspaceId,
 };
 
 use crate::forms::{Field, GameFields, Overlay, SkillEditor};
-use crate::ipc::{Link, ToHost, ToWindow};
+use crate::ipc::{Link, Open, ToHost, ToWindow};
 use crate::menu::{MenuKind, OpenMenu};
-use crate::motion::{Motion, SyncKey, diff};
+use crate::motion::{Before, Motion, SyncKey, diff};
 use crate::overview::{self, Filter, by_attention_in, finished};
 use crate::sources::SourceCheck;
 use crate::theme;
@@ -25,7 +26,7 @@ use crate::theme::rgb;
 use crate::theme::*;
 use crate::tips::Tipped;
 use crate::ui::*;
-use crate::{backdrop, orb, pages};
+use crate::{backdrop, pages, status_icon};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -44,12 +45,15 @@ pub enum Page {
     /// One skill, edited in place: an index into the current game's skills, which include the
     /// global ones (see `skills_page`).
     Skill(usize),
+    /// One of the game's instruction files, edited in place; listed on its Skills page.
+    Instructions(Instructions),
     /// The game itself: its experiences and folder.
     Game,
     /// The keys, shared by every workspace.
     Keys,
     Settings(Section),
-    Agent(usize),
+    /// An agent's page, by its id: entries move in the list as others start or are removed.
+    Agent(AgentId),
 }
 
 /// A part of Settings, each with its own page.
@@ -60,18 +64,21 @@ pub enum Section {
     Places,
     Notifications,
     Privacy,
+    /// Rokit's global tools: Rojo, Lune, Wally and the like.
+    Tools,
     /// Agent guidance, rewritable: last before About, as few need it.
     Advanced,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 8] = [
         Section::Appearance,
         Section::Agents,
         Section::Places,
         Section::Notifications,
         Section::Privacy,
+        Section::Tools,
         Section::Advanced,
         Section::About,
     ];
@@ -83,6 +90,7 @@ impl Section {
             Section::Places => "Places",
             Section::Notifications => "Notifications",
             Section::Privacy => "Privacy",
+            Section::Tools => "Tools",
             Section::Advanced => "Advanced",
             Section::About => "About",
         }
@@ -95,6 +103,7 @@ impl Section {
             Section::Places => "cube",
             Section::Notifications => "bell",
             Section::Privacy => "lock",
+            Section::Tools => "wrench",
             Section::Advanced => "terminal",
             Section::About => "info",
         }
@@ -130,6 +139,8 @@ pub struct Hangar {
     pub studios: Vec<LaneStudio>,
     /// Studios with an active Hangar bridge in Edit mode, which Import place reads from.
     pub open: Vec<OpenStudio>,
+    /// The ones of `open` that sync a place themselves.
+    pub place_studios: Vec<PlaceStudio>,
     /// The last thing that went wrong, in the host or here; a banner until dismissed.
     pub notice: Option<String>,
     /// Approvals whose whole call the user unfolded, as (agent, event).
@@ -158,7 +169,14 @@ pub struct Hangar {
     /// The Inbox shows its recently decided approvals.
     pub decided_open: bool,
     pub activity: Filter,
-    /// Folded timeline runs the user opened, by (agent, first event).
+    /// How many of Activity's newest events show (see `overview::ACTIVITY_PAGE`).
+    pub activity_shown: usize,
+    /// Activity's rows and its list, which lays out only the rows in view (`prepare_activity`).
+    pub activity_rows: overview::ActivityRows,
+    pub activity_list: ListState,
+    /// How many of the open agent's newest timeline entries show (see `agent::TIMELINE_PAGE`).
+    pub timeline_shown: usize,
+    /// Folded timeline runs and file lists the user opened, by (agent, first event).
     pub unfolded: HashSet<(AgentId, usize)>,
     /// The agent page's Output drawer is open, showing only `output_filter`'s level when set, with
     /// the lines in `output_lines` unfolded.
@@ -167,7 +185,12 @@ pub struct Hangar {
     pub output_lines: HashSet<usize>,
     /// The Output lines selected for copying.
     pub output_selection: crate::agent::LineSelection,
-    pub output_scroll: ScrollHandle,
+    /// The Output drawer's list, which lays out only the lines in view (`prepare_output`).
+    pub output_list: ListState,
+    /// The agent page's list: its head, then the timeline (`prepare_timeline`).
+    pub timeline_list: ListState,
+    pub timeline_rows: crate::agent::TimelineRows,
+    pub output_rows: crate::agent::OutputRows,
     /// G was pressed: the next key picks a page (see `on_key`).
     chord: bool,
     /// Numbers diff requests to the host (see `open_diff`).
@@ -184,12 +207,17 @@ pub struct Hangar {
     pub form_error: Option<(Field, SharedString)>,
     /// Counts failed submits, so each one's problem fades in.
     pub form_error_seq: usize,
+    /// What Roblox said about the open form's IDs (`forms::IdCheck`).
+    pub id_lookup: crate::forms::IdLookup,
     pub skill_editor: Option<SkillEditor>,
     pub game_fields: Option<GameFields>,
+    /// What Settings shows from disk and PATH, read when it opens (`read_disk`).
+    pub disk: pages::DiskReads,
     /// What each lane Studio used when the Studio list last opened, and that request's number.
     pub lane_memory: crate::hidden::LaneMemory,
     pub memory_seq: u64,
     pub guidance_editor: Option<crate::guidance_view::GuidanceEditor>,
+    pub instructions_editor: Option<crate::instructions::InstructionsEditor>,
     /// Numbers Add from GitHub's requests to the host, so a late answer is ignored.
     pub github_seq: u64,
     /// What the last checks of linked skills found, by source URL.
@@ -197,6 +225,17 @@ pub struct Hangar {
     /// Places whose sync the user just started (true) or stopped (false), by game and place name,
     /// until a snapshot shows it (see `set_sync`). Starting a sync can take a few seconds.
     pub sync_pending: HashMap<(WorkspaceId, String), bool>,
+    /// Studios the user just showed, hid or closed, by game, place and lane, until a snapshot shows
+    /// it (see `set_studio`). Opening one can take minutes.
+    pub studio_pending: HashMap<(WorkspaceId, String, u8), Studio>,
+    /// Agents whose Studio changes are being reverted, until the host answers.
+    pub reverting: HashSet<AgentId>,
+    /// Rojo's Accept, Abort or Connect on their way, by request id, as (game, place, lane), until
+    /// the host answers (see `rojo_view::buttons`).
+    pub rojo_busy: HashMap<u64, (WorkspaceId, String, u8)>,
+    /// Keep files or Keep Studio on its way, by request id, as (game, place, lane), until the host
+    /// answers (see `places::divergences`).
+    pub resolving: HashMap<u64, (WorkspaceId, String, Option<u8>)>,
     /// Skills Claude Code and Codex keep that the current game's list lacks (`skills::find`).
     pub found: Vec<hangar_core::skills::Found>,
     /// A Check for updates is on its way.
@@ -214,7 +253,8 @@ pub struct Hangar {
     pub copy_seq: usize,
     /// Keys being checked with Roblox again, by id (see `recheck_key`).
     pub rechecking: HashSet<String>,
-    /// Where writing the open skill's file stands, and the change's number for its fade.
+    /// Where writing the open skill's or instruction file's edits stands, and the change's number
+    /// for its fade.
     pub skill_save: Option<(SkillSave, usize)>,
     pub skill_save_seq: usize,
     /// What the user, agents and the host just changed, settling in once; cleared on navigation.
@@ -254,7 +294,7 @@ pub struct Hangar {
     _appearance: Subscription,
 }
 
-/// Where writing the open skill's file stands, shown in its top bar.
+/// Where writing the open skill's or instruction file's edits stands, shown in its panel.
 #[derive(Clone, PartialEq)]
 pub enum SkillSave {
     /// An edit waits to be written.
@@ -272,6 +312,8 @@ struct Toast {
 
 /// How long a toast stays before it fades.
 const TOAST: Duration = Duration::from_millis(2000);
+/// How long a Studio shows as on its way at most: as long as Hangar waits for one to open.
+const STUDIO_PENDING: Duration = Duration::from_secs(180);
 
 const SIDEBAR: f32 = 242.;
 pub const TITLE_BAR: f32 = 40.;
@@ -300,7 +342,9 @@ impl Hangar {
         }
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                this.read_disk();
                 this.reload_skills(cx);
+                this.reload_instructions();
                 this.check_skills(false, cx);
                 // Back from signing in to GitHub or installing a CLI, Settings > Agents shows it.
                 let connecting = this.setup.as_ref().is_some_and(|s| s.step == crate::setup::Step::Connect);
@@ -309,6 +353,8 @@ impl Hangar {
                 }
             } else {
                 this.flush_skill();
+                this.flush_guidance(cx);
+                this.flush_instructions();
             }
         });
         let appearance = cx.observe_window_appearance(window, |this, _, cx| {
@@ -345,6 +391,7 @@ impl Hangar {
             link,
             studios: snapshot.studios,
             open: snapshot.open,
+            place_studios: snapshot.places,
             notice: snapshot.notice,
             details: HashSet::new(),
             bridge: snapshot.bridge,
@@ -378,12 +425,19 @@ impl Hangar {
             inbox_focus: 0,
             decided_open: false,
             activity: Filter::default(),
+            activity_shown: overview::ACTIVITY_PAGE,
+            activity_rows: Default::default(),
+            activity_list: ListState::new(0, ListAlignment::Top, px(300.)),
+            timeline_shown: crate::agent::TIMELINE_PAGE,
             unfolded: HashSet::new(),
             output_open: true,
             output_filter: None,
             output_lines: HashSet::new(),
             output_selection: Default::default(),
-            output_scroll: ScrollHandle::new(),
+            output_list: ListState::new(0, ListAlignment::Top, px(300.)),
+            timeline_list: ListState::new(0, ListAlignment::Top, px(300.)),
+            timeline_rows: Default::default(),
+            output_rows: Default::default(),
             chord: false,
             diff_seq: 0,
             menu: None,
@@ -391,14 +445,21 @@ impl Hangar {
             overlay_seq: 0,
             form_error: None,
             form_error_seq: 0,
+            id_lookup: Default::default(),
             skill_editor: None,
             game_fields: None,
+            disk: Default::default(),
             lane_memory: Default::default(),
             memory_seq: 0,
             guidance_editor: None,
+            instructions_editor: None,
             github_seq: 0,
             skill_checks: HashMap::new(),
             sync_pending: HashMap::new(),
+            studio_pending: HashMap::new(),
+            reverting: HashSet::new(),
+            rojo_busy: HashMap::new(),
+            resolving: HashMap::new(),
             found: Vec::new(),
             checking: false,
             gh: None,
@@ -447,6 +508,10 @@ impl Hangar {
             "escape" if self.overlay.is_some() => self.close_overlay(window, cx),
             "escape" if self.menu.is_some() => self.close_menu(cx),
             "escape" if self.updates.open => self.close_updates(cx),
+            // A field with the caret lets go of it first (which saves it); the next Escape leaves.
+            "escape" if matches!(self.page, Page::Settings(_)) && self.typing(window, cx) => {
+                window.focus(&self.focus, cx)
+            }
             "escape" if matches!(self.page, Page::Settings(_)) => self.go(self.back, cx),
             "escape" if free && self.output_selection.any() => {
                 self.output_selection.clear();
@@ -469,7 +534,10 @@ impl Hangar {
             "down" if palette => self.palette_step(1, cx),
             "k" if ctrl && !self.setting_up() => self.open_palette(window, cx),
             "c" if ctrl && bare && self.output_selection.any() => match self.page {
-                Page::Agent(index) => self.copy_output(index, cx),
+                Page::Agent(id) => match self.agent_index(id) {
+                    Some(index) => self.copy_output(index, cx),
+                    None => return,
+                },
                 _ => return,
             },
             "," if ctrl && !self.setting_up() => self.go(Page::Settings(Section::Appearance), cx),
@@ -500,10 +568,11 @@ impl Hangar {
         self.account.workspaces.get_mut(self.current).unwrap_or(&mut self.no_game)
     }
 
-    /// The page the sidebar marks as open: for a skill, the list it sits on.
+    /// The page the sidebar marks as open: for a skill or instruction file, the list it sits on.
     fn nav_page(&self) -> Page {
         match self.page {
             Page::Skill(index) => self.workspace().skills.get(index).map_or(Page::Skills, |s| skills_page(s.scope)),
+            Page::Instructions(_) => Page::Skills,
             page => page,
         }
     }
@@ -516,14 +585,19 @@ impl Hangar {
         if !matches!(self.page, Page::Settings(_)) {
             self.back = self.page;
         }
+        if page != self.page {
+            self.forget_activity();
+            self.forget_timeline();
+        }
         if self.settings.usage_data && page != self.page {
             self.link.send(&ToHost::Track { event: crate::telemetry::Usage::PageViewed { page: page.into() } });
         }
         self.page = page;
         self.motion.clear();
+        self.timeline_shown = crate::agent::TIMELINE_PAGE;
         self.output_lines.clear();
         self.output_selection.clear();
-        self.output_scroll.scroll_to_bottom();
+        self.forget_output();
         self.flipped = None;
         self.slid = None;
         self.copied = None;
@@ -537,6 +611,7 @@ impl Hangar {
         if page == Page::Settings(Section::Agents) {
             self.read_agent_setup(cx);
         }
+        self.read_disk();
         cx.notify();
     }
 
@@ -583,7 +658,7 @@ impl Hangar {
             .filter(|&(w, i)| {
                 let agent = &games[w].agents[i];
                 // A settled one lists under Settled, even while open.
-                !agent.settled && (!(hide && finished(agent.status())) || self.is_open(w, Page::Agent(i)))
+                !agent.settled && (!(hide && finished(agent.status())) || self.is_open(w, Page::Agent(agent.id)))
             })
             .collect()
     }
@@ -683,7 +758,10 @@ impl Hangar {
         let visible = self.visible_agents();
         let count = visible.len() as isize;
         let at = match self.page {
-            Page::Agent(index) => visible.iter().position(|&(w, i)| w == self.current && i == index),
+            Page::Agent(id) => {
+                let games = &self.account.workspaces;
+                visible.iter().position(|&(w, i)| w == self.current && games[w].agents[i].id == id)
+            }
             _ => None,
         };
         let next = match at {
@@ -696,7 +774,8 @@ impl Hangar {
 
     fn step_agent(&mut self, step: isize, cx: &mut Context<Self>) {
         if let Some((w, agent)) = self.agent_after(step) {
-            self.open_in(w, Page::Agent(agent), cx);
+            let id = self.account.workspaces[w].agents[agent].id;
+            self.open_in(w, Page::Agent(id), cx);
         }
     }
 
@@ -711,7 +790,7 @@ impl Hangar {
                 let items = overview::pending(self);
                 items.get(self.inbox_focus.min(items.len().saturating_sub(1))).copied()
             }
-            Page::Agent(agent) => pending.find(|&(w, a, _)| w == self.current && a == agent),
+            Page::Agent(id) => pending.find(|&(w, a, _)| w == self.current && games[w].agents[a].id == id),
             _ => pending.next(),
         }
     }
@@ -737,6 +816,7 @@ impl Hangar {
         self.flush_skill();
         self.current = index;
         self.workspace_mut().reload_skills();
+        self.read_disk();
     }
 
     /// Switches to game `index` and its Overview; in Workspaces mode the switcher keeps it picked.
@@ -749,17 +829,19 @@ impl Hangar {
         cx.notify();
     }
 
-    /// Opens menu `kind` of game `w` (an agent's) at `at`. Another game's menu opens only while
-    /// no page of the current game shows, since its rows act on the current game.
+    /// Opens menu `kind` of game `w` (an agent's) at `at`. Its rows act on the current game, so
+    /// another game's becomes current: in place on pages that cover several games, else switching
+    /// to it as a click on the row would.
     pub fn menu_in(&mut self, w: usize, kind: MenuKind, at: Point<Pixels>, cx: &mut Context<Self>) {
         if w != self.current {
-            if !matches!(
+            let shared = matches!(
                 self.page,
                 Page::Overview | Page::Inbox | Page::Activity | Page::AllPlaces | Page::Keys | Page::GlobalSkills
-            ) {
-                return;
+            );
+            match shared {
+                true => self.select_game(w),
+                false => self.switch_workspace(w, cx),
             }
-            self.select_game(w);
         }
         self.open_menu(kind, at, Anchor::TopLeft, cx);
     }
@@ -771,22 +853,37 @@ impl Hangar {
         self.link.send(&ToHost::Command { command });
     }
 
+    /// A state from the host, decoded (see `window::Incoming`). Changes play their motion only while
+    /// the window is active: with the user in another app, they show in one frame.
+    pub fn on_state(&mut self, snapshot: serde_json::Result<Snapshot>, window: &mut Window, cx: &mut Context<Self>) {
+        match snapshot {
+            Ok(snapshot) => self.apply_snapshot(snapshot, window.is_window_active(), cx),
+            Err(error) => {
+                eprintln!("Unreadable state from Hangar: {error}");
+                self.link.send(&ToHost::Resync);
+            }
+        }
+    }
+
     /// A message from the host.
     pub fn on_message(&mut self, message: ToWindow, window: &mut Window, cx: &mut Context<Self>) {
         match message {
-            ToWindow::State { snapshot } => match Snapshot::decode(snapshot) {
-                Ok(snapshot) => self.apply_snapshot(snapshot, cx),
-                Err(error) => eprintln!("Unreadable state from Hangar: {error}"),
-            },
+            ToWindow::State { snapshot } => self.on_state(Snapshot::decode(snapshot), window, cx),
             ToWindow::KeyChecked { id, result } => self.key_checked(id, result, window, cx),
             ToWindow::Diff { id, result, path } => self.diff_answer(id, result, path, cx),
             ToWindow::Rojo { id, result } => self.rojo_answer(id, result, cx),
+            ToWindow::Resolved { id, result } => self.resolve_answer(id, result, cx),
             ToWindow::SyncLog { id, lines } => self.sync_log_answer(id, lines, cx),
             ToWindow::LaneMemory { id, memory } => self.lane_memory_answer(id, memory, cx),
-            ToWindow::Reverted { result: Ok(done) } => self.toast(done, cx),
-            ToWindow::Reverted { result: Err(why) } => {
-                self.show_notice(why);
-                cx.notify();
+            ToWindow::Reverted { result } => {
+                self.reverting.clear();
+                match result {
+                    Ok(done) => self.toast(done, cx),
+                    Err(why) => {
+                        self.show_notice(why);
+                        cx.notify();
+                    }
+                }
             }
             ToWindow::KeyRechecked { key, result } => self.key_rechecked(key, result, cx),
             ToWindow::SkillChecks { checks } => self.skill_checks_answer(checks, cx),
@@ -800,27 +897,47 @@ impl Hangar {
                 self.updates.unclean = Some(what);
                 cx.notify();
             }
-            ToWindow::Show { inbox } => {
+            ToWindow::Show { open } => {
                 // macOS brings a window forward only with its app.
                 #[cfg(target_os = "macos")]
                 cx.activate(true);
                 window.activate_window();
-                if let Some(index) = inbox.and_then(|id| self.account.workspaces.iter().position(|w| w.id == id)) {
-                    if self.grouped() {
-                        self.reveal(index);
-                    } else if index != self.current {
-                        self.switch_workspace(index, cx);
+                let games = &self.account.workspaces;
+                match open {
+                    Some(Open::Inbox(id)) => {
+                        if let Some(index) = games.iter().position(|w| w.id == id) {
+                            if self.grouped() {
+                                self.reveal(index);
+                            } else if index != self.current {
+                                self.switch_workspace(index, cx);
+                            }
+                            self.go(Page::Inbox, cx);
+                        }
                     }
-                    self.go(Page::Inbox, cx);
+                    Some(Open::Agent(id)) => {
+                        if let Some(index) = games.iter().position(|w| w.agents.iter().any(|a| a.id == id)) {
+                            self.reveal(index);
+                            self.open_in(index, Page::Agent(id), cx);
+                        }
+                    }
+                    Some(Open::Keys) => self.go(Page::Keys, cx),
+                    None => {}
                 }
             }
         }
     }
 
     /// Takes the host's state. The current workspace stays the same one; skills, which the host
-    /// leaves out, are kept, or read for a workspace that is new or has a new folder.
-    fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+    /// leaves out, are kept, or read for a workspace that is new or has a new folder. The events
+    /// this copy already has move over from it (`Snapshot::merge`); when some are missing, the host
+    /// sends them all again. What changed plays its motion when `animate`.
+    fn apply_snapshot(&mut self, mut snapshot: Snapshot, animate: bool, cx: &mut Context<Self>) {
         let current: Option<WorkspaceId> = self.account.workspaces.get(self.current).map(|w| w.id);
+        let before = Before::of(&self.account, &self.studios);
+        if !snapshot.merge(&mut self.account) {
+            self.link.send(&ToHost::Resync);
+            return;
+        }
         let mut account = snapshot.account;
         // The last game left: `no_game` stands in again, with the global skills as they are now.
         if account.workspaces.is_empty() && !self.account.workspaces.is_empty() {
@@ -832,18 +949,15 @@ impl Hangar {
                 None => workspace.reload_skills(),
             }
         }
-        self.motion.add(diff(&self.account, &self.studios, &account, &snapshot.studios));
+        self.motion.add(diff(&before, &account, &snapshot.studios), animate);
         // The agent page's Output length and newest line, to tell new lines from old.
         let (len, last) = match self.page {
-            Page::Agent(index) => {
-                self.workspace().agents.get(index).map(|a| (a.output.len(), a.output.last().cloned()))
+            Page::Agent(id) => {
+                self.workspace().agents.iter().find(|a| a.id == id).map(|a| (a.output.len(), a.output.last().cloned()))
             }
             _ => None,
         }
         .unwrap_or_default();
-        // Someone scrolled up to read an older line keeps their place.
-        let (offset, max) = (self.output_scroll.offset(), self.output_scroll.max_offset());
-        let at_bottom = -offset.y >= max.y - px(4.);
         self.account = account;
         // A place stays starting or stopping until its sync is on or off.
         let account = &self.account;
@@ -854,6 +968,14 @@ impl Hangar {
         });
         self.studios = snapshot.studios;
         self.open = snapshot.open;
+        self.place_studios = snapshot.places;
+        // A lane's Studio stays pending until it is as asked, or a new notice says why it is not.
+        let failed = snapshot.notice.is_some() && snapshot.notice != self.notice;
+        let studios = &self.studios;
+        self.studio_pending.retain(|(id, place, lane), asked| {
+            let lane = studios.iter().find(|s| s.workspace == *id && &s.place == place && s.lane == *lane);
+            !failed && lane.map_or(Studio::Closed, |s| s.studio) != *asked
+        });
         self.notice = snapshot.notice;
         self.bridge = snapshot.bridge;
         let found = current.and_then(|id| self.account.workspaces.iter().position(|w| w.id == id));
@@ -864,14 +986,10 @@ impl Hangar {
         {
             self.picked = Picked::All;
         }
-        if let Page::Agent(index) = self.page
-            && let Some(output) = self.workspace().agents.get(index).map(|a| &a.output)
+        if let Page::Agent(id) = self.page
+            && let Some(output) = self.workspace().agents.iter().find(|a| a.id == id).map(|a| &a.output)
         {
             let same = |a: &OutputLine, b: &OutputLine| a.at == b.at && a.text == b.text;
-            let moved = match (&last, output.last()) {
-                (Some(old), Some(new)) => !same(old, new),
-                (old, new) => old.is_some() != new.is_some(),
-            };
             // Past its cap the host drops lines from the front: unfolded and selected lines keep
             // to theirs.
             let at = last.as_ref().and_then(|old| output.iter().rposition(|l| same(l, old)));
@@ -880,12 +998,12 @@ impl Hangar {
                 self.output_lines = self.output_lines.iter().filter_map(|i| i.checked_sub(dropped)).collect();
                 self.output_selection.shift(dropped);
             }
-            // The Output drawer keeps to the newest line while it is scrolled to the bottom.
-            if at_bottom && moved {
-                self.output_scroll.scroll_to_bottom();
-            }
         }
         self.refresh_sync_log();
+        // A place new since the Places page opened gets its toolchain note.
+        if matches!(self.page, Page::Places | Page::AllPlaces) {
+            self.read_toolchains();
+        }
         cx.notify();
     }
 
@@ -897,6 +1015,15 @@ impl Hangar {
     /// Answers approval `event` of agent `agent` of game `w`.
     pub fn decide_in(&mut self, w: usize, agent: usize, event: usize, decision: Decision, cx: &mut Context<Self>) {
         let Some(workspace) = self.account.workspaces.get(w) else { return };
+        // With Refuse changed uploads on, a file changed since the agent asked is only denied; the
+        // host refuses it too, should it change after this.
+        let upload = workspace.agents.get(agent).and_then(|a| match &a.events.get(event)?.kind {
+            EventKind::Approval(approval) => approval.upload.as_ref(),
+            _ => None,
+        });
+        if decision != Decision::Deny && self.settings.refuse_changed_uploads && upload.is_some_and(Upload::changed) {
+            return;
+        }
         if let Some(id) = workspace.agents.get(agent).map(|a| a.id) {
             self.run(Command::Decide { workspace: workspace.id, agent: id, event, decision });
             self.motion.decide(id, event);
@@ -924,21 +1051,28 @@ impl Hangar {
         cx.notify();
     }
 
-    pub fn end_session(&mut self, agent: usize, cx: &mut Context<Self>) {
-        if let Some(id) = self.workspace().agents.get(agent).map(|a| a.id) {
-            self.run(Command::EndSession { workspace: self.workspace_id(), agent: id });
-            let last = self.workspace().agents[agent].events.len() - 1;
-            self.mark_fresh(agent, last);
+    pub fn end_session(&mut self, agent: AgentId, cx: &mut Context<Self>) {
+        self.run(Command::EndSession { workspace: self.workspace_id(), agent });
+        if let Some(index) = self.agent_index(agent) {
+            let last = self.workspace().agents[index].events.len().saturating_sub(1);
+            self.mark_fresh(index, last);
         }
         cx.notify();
     }
 
-    /// Points pages past agent `removed`, which was just taken out, and closes its menu.
-    pub fn agent_removed(&mut self, removed: usize) {
-        let fix = |page: Page| match page {
-            Page::Agent(index) => after_removal(removed, index).map_or(Page::Overview, Page::Agent),
-            page => page,
-        };
+    /// The page of agent `index` of game `w`.
+    pub fn agent_page(&self, w: usize, index: usize) -> Page {
+        Page::Agent(self.account.workspaces[w].agents[index].id)
+    }
+
+    /// Where agent `id` sits in the current game's list, which shifts as entries start or go.
+    pub fn agent_index(&self, id: AgentId) -> Option<usize> {
+        self.workspace().agents.iter().position(|a| a.id == id)
+    }
+
+    /// Leaves the page of agent `removed`, which was just taken out, and closes its menu.
+    pub fn agent_removed(&mut self, removed: AgentId) {
+        let fix = |page: Page| if page == Page::Agent(removed) { Page::Overview } else { page };
         self.page = fix(self.page);
         self.back = fix(self.back);
         self.menu = None;
@@ -952,18 +1086,18 @@ impl Hangar {
         }
     }
 
-    /// The status orb of agent `agent` of the current game (see `glyph_in`).
+    /// The status icon of agent `agent` of the current game (see `glyph_in`).
     pub fn glyph(&self, agent: usize, status: Status, size: f32) -> AnyElement {
         self.glyph_in(self.current, agent, status, size)
     }
 
-    /// The status orb of agent `agent` of game `w`. When its status just changed, by the user or
-    /// not, the new orb arrives once (`orb::arrive`).
+    /// The status icon of agent `agent` of game `w`. When its status just changed, by the user or
+    /// not, the new icon arrives once (`status_icon::arrive`).
     pub fn glyph_in(&self, w: usize, agent: usize, status: Status, size: f32) -> AnyElement {
         let agent = self.account.workspaces.get(w).and_then(|g| g.agents.get(agent));
         match agent.and_then(|a| self.motion.status(a.id)) {
-            Some(seq) => orb::arrive(status, size, seq).into_any_element(),
-            None => orb::orb(status, size).into_any_element(),
+            Some(seq) => status_icon::arrive(status, size, seq).into_any_element(),
+            None => status_icon::icon(status, size).into_any_element(),
         }
     }
 
@@ -1037,11 +1171,45 @@ impl Hangar {
         cx.notify();
     }
 
-    /// Shows, hides or closes the Studio of lane `lane` of `place` in this workspace. The host's
-    /// engine does it, and the change comes back in a snapshot.
+    /// Shows, hides or closes the Studio of lane `lane` of `place` in this game (see `studio_to`).
     pub fn set_studio(&mut self, place: String, lane: u8, studio: Studio, cx: &mut Context<Self>) {
-        self.run(Command::Studio { workspace: self.workspace_id(), place, lane, studio });
+        self.studio_to(self.workspace_id(), place, lane, studio, cx);
+    }
+
+    /// Shows, hides or closes a Studio of game `workspace`; the host's engine does it, and the
+    /// change comes back in a snapshot. A lane's buttons wait until one shows it so (or
+    /// `STUDIO_PENDING` passes); lane 0 is the user's own Studio, which may never report back.
+    pub fn studio_to(
+        &mut self,
+        workspace: WorkspaceId,
+        place: String,
+        lane: u8,
+        studio: Studio,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (workspace, place.clone(), lane);
+        self.run(Command::Studio { workspace, place, lane, studio });
         cx.notify();
+        if lane == 0 {
+            return;
+        }
+        self.studio_pending.insert(key.clone(), studio);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STUDIO_PENDING).await;
+            this.update(cx, |this, cx| {
+                if this.studio_pending.get(&key) == Some(&studio) {
+                    this.studio_pending.remove(&key);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Whether a Studio's show, hide or close is on its way (see `studio_to`).
+    pub fn studio_pending(&self, workspace: WorkspaceId, place: &str, lane: u8) -> bool {
+        self.studio_pending.contains_key(&(workspace, place.to_string(), lane))
     }
 
     pub fn set_rule(&mut self, env: Env, action: Action, rule: Rule, cx: &mut Context<Self>) {
@@ -1058,7 +1226,7 @@ impl Hangar {
             .flat_map(|w| {
                 w.experiences
                     .iter()
-                    .filter(|e| key.universes.contains(&e.universe_id))
+                    .filter(|e| key.reaches(e.universe_id))
                     .map(move |e| format!("{} {}", w.name, e.env.label().to_lowercase()))
             })
             .collect();
@@ -1087,6 +1255,7 @@ impl Hangar {
             .flex()
             .items_center()
             .gap(px(4.))
+            .flex_shrink_0()
             .mt(px(20.))
             .mb(px(2.))
             .px(px(8.))
@@ -1125,6 +1294,7 @@ impl Hangar {
     pub fn update_settings(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
         let look = (self.settings.theme, self.settings.mode, self.settings.background.clone());
         change(&mut self.settings);
+        self.read_disk();
         if (self.settings.theme, self.settings.mode, self.settings.background.clone()) != look {
             self.apply_theme(cx);
         }
@@ -1175,10 +1345,11 @@ impl Hangar {
                 .pr(px(14.))
                 .gap(px(6.))
                 .child(
-                    // Clicks here are the app's, not the title bar's window drag.
-                    div()
-                        .id("games")
+                    // Clicks here are the app's, not the title bar's window drag. A long name
+                    // truncates, so the search button stays in the bar.
+                    hover_fill(div().id("games"), c().lift, c().lift_press)
                         .flex()
+                        .min_w_0()
                         .items_center()
                         .gap(px(8.))
                         .h(px(28.))
@@ -1211,13 +1382,21 @@ impl Hangar {
                                     )
                                 }),
                         )
-                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(c().title)).child(name))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(c().title))
+                                .child(name),
+                        )
                         .child(icon("chevron-down", 14., c().muted)),
                 )
                 .child(div().flex_1())
                 .child(
                     div()
                         .flex()
+                        .flex_shrink_0()
                         .gap(px(2.))
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1237,6 +1416,7 @@ impl Hangar {
         let mut sidebar = sidebar_frame().child(
             div()
                 .id("settings-back")
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(10.))
@@ -1283,10 +1463,17 @@ impl Hangar {
         // The Inbox lists expiring keys beside approvals, and its badge counts both.
         let waiting = scope.iter().map(|&w| games[w].pending().count()).sum::<usize>()
             + overview::expiring(self, false, now).len();
-        let mut agents = div().flex().flex_col();
+        let mut agents = div().flex().flex_col().flex_shrink_0();
         if scope.iter().all(|&w| games[w].agents.is_empty()) {
-            agents =
-                agents.child(div().h(px(28.)).flex().items_center().text_color(rgb(c().faint)).child("No agents yet"));
+            agents = agents.child(
+                div()
+                    .flex_shrink_0()
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .text_color(rgb(c().faint))
+                    .child("No agents yet"),
+            );
         }
         let row = |this: &Self, (w, index): (usize, usize), cx: &mut Context<Self>| {
             let agent = &games[w].agents[index];
@@ -1314,10 +1501,10 @@ impl Hangar {
                 format!("nav-agent-{w}-{index}"),
                 NavLead::Glyph(this.glyph_in(w, index, agent.status(), 16.)),
                 label,
-                (w, Page::Agent(index)),
+                (w, Page::Agent(agent.id)),
                 None,
                 agent.events.last().map(|e| time(short_ago(e.at, now)).into_any_element()),
-                Some(MenuKind::Agent(index)),
+                Some(MenuKind::Agent(agent.id)),
                 cx,
             )
         };
@@ -1327,11 +1514,12 @@ impl Hangar {
         // Settled agents wait folded at the end, a click away.
         let settled = self.settled_agents();
         if !settled.is_empty() {
-            // It unfolds while one of its agents is open, so that one keeps its place.
-            let open = self.settled_open || settled.iter().any(|&(w, i)| self.is_open(w, Page::Agent(i)));
+            // Folded, it still lists the agent of it that is open, so that one keeps its place.
+            let open = self.settled_open;
             agents = agents.child(
                 div()
                     .id("nav-settled")
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -1347,10 +1535,8 @@ impl Hangar {
                     .child(format!("Settled {}", settled.len()))
                     .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., c().faint)),
             );
-            if open {
-                for found in settled {
-                    agents = agents.child(row(self, found, cx));
-                }
+            for found in settled.into_iter().filter(|&(w, i)| open || self.is_open(w, self.agent_page(w, i))) {
+                agents = agents.child(row(self, found, cx));
             }
         }
         let unfold = |group: Group, items: Div| {
@@ -1384,14 +1570,20 @@ impl Hangar {
             top.child(self.group(Group::Agents, cx))
                 .children(unfold(Group::Agents, agents))
                 .child(self.group(Group::Games, cx))
-                .children(unfold(Group::Games, div().flex().flex_col().children(self.games_nav(&scope, cx))))
+                .children(unfold(
+                    Group::Games,
+                    div().flex().flex_col().flex_shrink_0().children(self.games_nav(&scope, cx)),
+                ))
         } else {
             top.child(self.group(Group::Workspace, cx))
-                .children(unfold(Group::Workspace, div().flex().flex_col().children(self.workspace_nav(cx))))
+                .children(unfold(
+                    Group::Workspace,
+                    div().flex().flex_col().flex_shrink_0().children(self.workspace_nav(cx)),
+                ))
                 .child(self.group(Group::Agents, cx))
                 .children(unfold(Group::Agents, agents))
         }
-        .child(div().h(px(12.)));
+        .child(div().flex_shrink_0().h(px(12.)));
         // Global skills and keys belong to the account, not the game, so they sit apart at the bottom.
         div().w(px(SIDEBAR)).flex_shrink_0().flex().flex_col().child(scroll).child(
             div()
@@ -1613,7 +1805,10 @@ impl Render for Hangar {
         self.sync_skill_editor(window, cx);
         self.sync_game_fields(window, cx);
         self.sync_guidance_editor(window, cx);
-        orb::begin_frame(window);
+        self.sync_instructions_editor(window, cx);
+        self.prepare_activity();
+        self.prepare_output();
+        self.prepare_timeline();
         self.width = window.viewport_size().width;
         self.height = window.viewport_size().height;
         let now = SystemTime::now();
@@ -1629,11 +1824,13 @@ impl Render for Hangar {
             .text_size(TEXT_BASE)
             .text_color(rgb(c().text))
             .children(backdrop::layer(window));
-        // Under the setup there is nothing to draw until it leaves.
+        // Under the setup there is nothing to draw until it leaves. A toast rises above the notice
+        // banner while one floats at the foot of the page, so neither covers the other.
+        let toast_at = if self.notice.is_some() && !self.setting_up() { 80. } else { 20. };
         let root = if self.setting_up() { root } else { self.render_app(root, now, cx) }
             .children(crate::setup::layer(self, window, cx))
             .children(self.render_overlay(cx))
-            .children(self.toast.as_ref().map(|t| toast(t.text.clone(), t.seq, t.leaving)))
+            .children(self.toast.as_ref().map(|t| toast(t.text.clone(), t.seq, t.leaving, toast_at)))
             .child(self.tips.clone())
             .into_any_element();
         end_frame(window);
@@ -1659,8 +1856,8 @@ impl Hangar {
                         .bg(rgb(c().panel))
                         .overflow_hidden()
                         .children(crate::update_view::unclean_banner(self, cx))
-                        .children(pages::notice_banner(self, cx))
-                        .child(pages::render(self, now, cx)),
+                        .child(pages::render(self, now, cx))
+                        .children(pages::notice_banner(self, cx)),
                 ),
             )
             .children(self.render_menu(cx))
@@ -1744,7 +1941,9 @@ pub fn all_games_mark(size: f32) -> AnyElement {
         .into_any_element()
 }
 
-/// The sidebar's scrolling column.
+/// The sidebar's scrolling column. Everything in it is `flex_shrink_0`: once it overflows, a
+/// column would first squeeze rows down to their text, moving everything when a group unfolds,
+/// before it scrolls.
 fn sidebar_frame() -> Stateful<Div> {
     div()
         .id("sidebar")
@@ -1818,7 +2017,7 @@ enum Group {
     Games,
 }
 
-/// What leads a sidebar row: an icon the row colors, or an agent's status orb.
+/// What leads a sidebar row: an icon the row colors, or an agent's status icon.
 enum NavLead {
     Icon(&'static str),
     Glyph(AnyElement),

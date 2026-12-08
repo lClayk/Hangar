@@ -5,9 +5,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use hangar_core::Diagnostic;
+use hangar_core::{Diagnostic, SyncMode};
 
 /// Where luau-lsp publishes Roblox's API as a definitions file.
 const DEFINITIONS_URL: &str =
@@ -59,8 +60,8 @@ pub fn runs_in(folder: &Path) -> bool {
 
 /// Check `files` (relative to `folder`; none checks all of it but Wally packages) in the project
 /// folder `folder`. `syncing`: Hangar Sync keeps its sourcemap.json current; otherwise one is built
-/// into the data folder now. Blocks while luau-lsp runs.
-pub fn check(folder: &Path, syncing: bool, data: &Path, files: &[PathBuf]) -> Result<Checked, String> {
+/// into the data folder now, read with the rules of `mode`'s tool. Blocks while luau-lsp runs.
+pub fn check(folder: &Path, syncing: bool, mode: &SyncMode, data: &Path, files: &[PathBuf]) -> Result<Checked, String> {
     let exe = luau_lsp().ok_or(
         "luau-lsp is not installed. Install it with Rokit (rokit add JohnnyMorganz/luau-lsp in the game's folder), \
          then check again.",
@@ -69,7 +70,7 @@ pub fn check(folder: &Path, syncing: bool, data: &Path, files: &[PathBuf]) -> Re
         true => folder.join("sourcemap.json"),
         false => {
             let project = folder.join(hangar_server::project_file(folder)?);
-            let map = hangar_sync::Tree::open(&project)?.sourcemap(false);
+            let map = hangar_sync::Tree::open_as(&project, hangar_server::dialect(mode))?.sourcemap(true);
             let key = folder.to_string_lossy().to_lowercase();
             let name = format!("{}-sourcemap.json", hangar_server::short_hash(&key));
             let path = data.join("luau-lsp").join(name);
@@ -133,7 +134,11 @@ fn definitions(data: &Path) -> Result<PathBuf, String> {
         return Ok(path);
     }
     std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| e.to_string())?;
-    let partial = path.with_extension("partial");
+    // Checks run side by side, and other sessions share the folder: each fetch writes its own partial
+    // file, as docs does, and the last rename wins.
+    static FETCHES: AtomicU64 = AtomicU64::new(0);
+    let fetch = FETCHES.fetch_add(1, Ordering::Relaxed);
+    let partial = path.with_extension(format!("{}-{fetch}.partial", std::process::id()));
     let fetched = Command::new("curl")
         .args(["--fail", "--silent", "--show-error", "--location", "--max-time", "60", "--output"])
         .arg(&partial)
@@ -145,6 +150,7 @@ fn definitions(data: &Path) -> Result<PathBuf, String> {
         Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_string()),
         Err(error) => Err(error.to_string()),
     };
+    let _ = std::fs::remove_file(&partial);
     match fetched {
         Ok(()) => Ok(path),
         Err(_) if age.is_some() => Ok(path),

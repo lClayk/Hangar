@@ -3,9 +3,12 @@
 //! allowances and Studio's Output; and the read-only diff sheet its changed files open.
 
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::changes::{shown_value, summary as change_summary};
@@ -143,8 +146,12 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
     }
     let id = agent.id;
     let standing: Vec<String> = changes.iter().filter(|(.., c)| !c.reverted).map(|(.., c)| c.id.clone()).collect();
-    let live = agent.live();
+    // Its session's Studio reverts them, after the task finished too; one revert at a time.
+    let live = agent.connected;
+    let reverting = view.reverting.contains(&id);
     let luau = agent.events.iter().filter(|e| matches!(e.kind, EventKind::RanLuau { error: None, .. })).count();
+    // While any row has Revert or Reverted, every row keeps that column, so the times line up.
+    let actions = live || changes.iter().any(|(.., c)| c.reverted);
 
     let head = div()
         .flex()
@@ -155,11 +162,12 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
         .child(div().flex_1())
         .when(live && standing.len() > 1, |d| {
             let ids = standing.clone();
-            d.child(
-                button_sm("revert-all", "Revert all", Tone::Secondary)
+            d.child(match reverting {
+                true => button_sm("revert-all", "Reverting", Tone::Off),
+                false => button_sm("revert-all", "Revert all", Tone::Secondary)
                     .tip(tip("Take back every change below in one undo step in Studio"))
-                    .on_click(cx.listener(move |this, _, _, _| this.revert_studio(id, ids.clone()))),
-            )
+                    .on_click(cx.listener(move |this, _, _, cx| this.revert_studio(id, ids.clone(), cx))),
+            })
         });
     let line = match standing.len() {
         0 => "All reverted".to_string(),
@@ -173,19 +181,21 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
         let open = view.unfolded.contains(&(id, event));
         let action = if change.reverted {
             tag("Reverted").into_any_element()
+        } else if live && reverting {
+            button_sm(eid("revert", event), "Revert", Tone::Off).into_any_element()
         } else if live {
             let ids = vec![change.id.clone()];
             button_sm(eid("revert", event), "Revert", Tone::Ghost)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.revert_studio(id, ids.clone());
+                    this.revert_studio(id, ids.clone(), cx);
                 }))
                 .into_any_element()
         } else {
             div().into_any_element()
         };
-        let head = card_row()
-            .id(eid("studio-change", event))
+        let head = hover_fill(card_row().id(eid("studio-change", event)), c().lift, c().lift_press)
+            .rounded(px(8.))
             .min_h(px(38.))
             .py(px(6.))
             .cursor_pointer()
@@ -205,7 +215,7 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
                     .child(change_summary([change])),
             )
             .child(time(ago(at, now)))
-            .child(action);
+            .when(actions, |d| d.child(div().flex_shrink_0().min_w(px(64.)).flex().justify_end().child(action)));
         rows.push(head.into_any_element());
         if open {
             let mut ops = div().flex().flex_col().gap(px(4.)).px(px(16.)).pt(px(2.)).pb(px(10.)).pl(px(40.));
@@ -221,8 +231,8 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
     if changes.len() > shown {
         let older = changes.len() - shown;
         rows.push(
-            card_row()
-                .id("studio-changes-older")
+            hover_fill(card_row().id("studio-changes-older"), c().lift, c().lift_press)
+                .rounded(px(8.))
                 .min_h(px(34.))
                 .py(px(6.))
                 .cursor_pointer()
@@ -236,7 +246,7 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
     }
     let mut notes = Vec::new();
     if !live && !standing.is_empty() {
-        notes.push("Its Studio closed, so these can no longer be reverted from Hangar.".to_string());
+        notes.push("Its session ended, so these can no longer be reverted from Hangar.".to_string());
     }
     if luau > 0 {
         let times = if luau == 1 { "once".to_string() } else { format!("{luau} times") };
@@ -253,7 +263,8 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
     )
 }
 
-/// One thing a change did, as a line under it: what, where, and before and after for a value.
+/// One thing a change did, as a line under it: what, where, and before and after for a value. A
+/// long path or value wraps.
 fn op_line(op: &ChangeOp) -> Div {
     let (glyph, color, detail) = match op {
         ChangeOp::Created { class, count, .. } => {
@@ -273,74 +284,156 @@ fn op_line(op: &ChangeOp) -> Div {
             .flex_wrap()
             .min_w_0()
             .gap_x(px(8.))
-            .child(mono(op.path().to_string()).text_color(rgb(c().text)))
-            .child(meta(detail)),
+            .child(mono(op.path().to_string()).min_w_0().text_color(rgb(c().text)))
+            .child(meta(detail).min_w_0()),
     )
 }
 
 impl Hangar {
     /// Asks the host to revert the agent's Studio changes `ids`; its answer is a toast, or the
-    /// notice banner saying why nothing was reverted.
-    pub fn revert_studio(&mut self, agent: AgentId, ids: Vec<String>) {
+    /// notice banner saying why nothing was reverted. Its buttons wait for that answer.
+    pub fn revert_studio(&mut self, agent: AgentId, ids: Vec<String>, cx: &mut Context<Hangar>) {
         let workspace = self.workspace_id();
+        self.reverting.insert(agent);
         self.link.send(&ToHost::Revert { workspace, agent, changes: ids });
+        cx.notify();
     }
 }
 
-/// The agent's timeline: each entry on one rail, cards indented to the text, runs of repetitive
-/// events folded until clicked open.
-fn timeline(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>) -> Div {
-    let agent = &view.workspace().agents[index];
-    let top = view.top_approval();
-    let mut rows = div()
-        .relative()
-        .flex()
-        .flex_col()
-        .child(div().absolute().left(px(6.5)).top(px(15.)).bottom(px(15.)).w(px(1.)).bg(rgb(c().border_2)));
-    for range in entries(&agent.events) {
-        let first = range.start;
-        if range.len() > 1 {
-            let open = view.unfolded.contains(&(agent.id, first));
-            let last = &agent.events[range.end - 1];
-            let line = line_of(agent, &agent.events[first]);
-            let what = match &agent.events[first].kind {
-                EventKind::StudioTool { .. } => "Used Studio tools",
-                _ => "Ran Luau in Studio",
-            };
-            let mut tools: Vec<&str> = Vec::new();
-            for event in &agent.events[range.clone()] {
-                if let EventKind::StudioTool { tool, .. } = &event.kind
-                    && !tools.contains(&tool.as_str())
-                {
-                    tools.push(tool);
-                }
-            }
-            let (id, count) = (agent.id, range.len());
-            let head = div()
-                .id(eid("run", first))
-                .flex()
-                .gap(px(8.))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.unfolded.remove(&(id, first)) {
-                        this.unfolded.insert((id, first));
-                    }
-                    cx.notify();
-                }))
-                .child(rich(&[(what.to_string(), true), (format!(" {count} times"), false)]))
-                .when(!tools.is_empty(), |d| d.child(meta(tools.join(", ")).text_color(rgb(c().faint)).truncate()))
-                .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint).mt(px(3.)));
-            rows = rows.child(event_row(line.icon, line.color, head, Some(ago(last.at, now))));
-            if open {
-                for event in range {
-                    rows = rows.child(entry(view, index, event, top, now, cx));
-                }
-            }
+/// How many of the timeline's newest entries show at first, and how many more each "Show earlier"
+/// adds.
+pub const TIMELINE_PAGE: usize = 200;
+
+/// The agent page's timeline as its list draws it: `prepare_timeline` once per frame. The list's
+/// first item is the page's head (title, goal, summary, Studio changes), then "Show earlier" while
+/// entries are left out, then the entries.
+#[derive(Default)]
+pub struct TimelineRows {
+    agent: Option<AgentId>,
+    /// Entries left out before the first shown.
+    earlier: usize,
+    /// The entries shown, newest last, each a range of the agent's events (see `entries`).
+    entries: Vec<Range<usize>>,
+    /// The approval Ctrl+Shift+A and D answer (`Hangar::top_approval`).
+    top: Option<(usize, usize, usize)>,
+}
+
+impl Hangar {
+    /// Brings the open agent's timeline list up to date. Another agent starts at the top; for the
+    /// same one, the entries in view stay put as new ones come and old ones leave the page.
+    pub fn prepare_timeline(&mut self) {
+        let Page::Agent(id) = self.page else { return };
+        let Some(agent) = self.workspace().agents.iter().find(|a| a.id == id) else { return };
+        let all = entries(&agent.events);
+        let earlier = all.len().saturating_sub(self.timeline_shown);
+        let shown: Vec<Range<usize>> = all.into_iter().skip(earlier).collect();
+        let (list, old) = (&self.timeline_list, &self.timeline_rows);
+        let (had, has) = (usize::from(old.earlier > 0), usize::from(earlier > 0));
+        if old.agent != Some(id) {
+            list.reset(1 + has + shown.len());
         } else {
-            rows = rows.child(entry(view, index, first, top, now, cx));
+            list.splice(1..1 + had, has);
+            sync_list(list, 1 + has, &old.entries, &shown);
+        }
+        self.timeline_rows = TimelineRows { agent: Some(id), earlier, entries: shown, top: self.top_approval() };
+    }
+
+    /// Forgets the timeline list, so the agent page opens at the top next time.
+    pub fn forget_timeline(&mut self) {
+        self.timeline_rows = TimelineRows::default();
+    }
+
+    /// Item `item` of the timeline list of agent `index`: the head, "Show earlier", or an entry on
+    /// the rail, a run of repetitive events folded until clicked open.
+    fn timeline_item(&mut self, index: usize, item: usize, cx: &mut Context<Hangar>) -> AnyElement {
+        let now = SystemTime::now();
+        let Some(row) = item.checked_sub(1) else {
+            return div().flex().flex_col().max_w(px(620.)).child(doc_head(self, index, now, cx)).into_any_element();
+        };
+        // The rows on the rail: "Show earlier" while entries are left out, then the entries.
+        let rows = &self.timeline_rows;
+        let (earlier, link) = (rows.earlier, usize::from(rows.earlier > 0));
+        let content = match row.checked_sub(link) {
+            Some(at) => match rows.entries.get(at) {
+                Some(range) => timeline_entry(self, index, range.clone(), rows.top, now, cx),
+                None => return div().into_any_element(),
+            },
+            None => {
+                let more = div()
+                    .id("timeline-earlier")
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(c().text)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.timeline_shown += TIMELINE_PAGE;
+                        cx.notify();
+                    }))
+                    .child(format!("Show {} earlier of {earlier}", earlier.min(TIMELINE_PAGE)));
+                event_row("chevron-up", c().faint, more, None).into_any_element()
+            }
+        };
+        // The rail runs behind the rows, from the first row's icon to the last's.
+        let last = (link + rows.entries.len()).saturating_sub(1);
+        let rail = div()
+            .absolute()
+            .left(px(6.5))
+            .top(px(if row == 0 { 15. } else { 0. }))
+            .bottom(px(if row == last { 15. } else { 0. }))
+            .w(px(1.))
+            .bg(rgb(c().border_2));
+        div().relative().max_w(px(620.)).child(rail).child(content).into_any_element()
+    }
+}
+
+/// One timeline entry of agent `index`: an event, or a folded run of them.
+fn timeline_entry(
+    view: &Hangar,
+    index: usize,
+    range: Range<usize>,
+    top: Option<(usize, usize, usize)>,
+    now: SystemTime,
+    cx: &mut Context<Hangar>,
+) -> AnyElement {
+    let agent = &view.workspace().agents[index];
+    let first = range.start;
+    if range.len() == 1 {
+        return entry(view, index, first, top, now, cx);
+    }
+    let open = view.unfolded.contains(&(agent.id, first));
+    let last = &agent.events[range.end - 1];
+    let line = line_of(agent, &agent.events[first]);
+    let what = match &agent.events[first].kind {
+        EventKind::StudioTool { .. } => "Used Studio tools",
+        _ => "Ran Luau in Studio",
+    };
+    let mut tools: Vec<&str> = Vec::new();
+    for event in &agent.events[range.clone()] {
+        if let EventKind::StudioTool { tool, .. } = &event.kind
+            && !tools.contains(&tool.as_str())
+        {
+            tools.push(tool);
         }
     }
-    rows
+    let (id, count) = (agent.id, range.len());
+    let head = div()
+        .id(eid("run", first))
+        .flex()
+        .gap(px(8.))
+        .cursor_pointer()
+        .hover(|s| s.text_color(rgb(c().text)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if !this.unfolded.remove(&(id, first)) {
+                this.unfolded.insert((id, first));
+            }
+            cx.notify();
+        }))
+        .child(rich(&[(what.to_string(), true), (format!(" {count} times"), false)]))
+        .when(!tools.is_empty(), |d| d.child(meta(tools.join(", ")).text_color(rgb(c().faint)).min_w_0().truncate()))
+        .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint).mt(px(3.)));
+    let run = div().flex().flex_col().child(event_row(line.icon, line.color, head, Some(ago(last.at, now))));
+    match open {
+        true => run.children(range.map(|event| entry(view, index, event, top, now, cx))).into_any_element(),
+        false => run.into_any_element(),
+    }
 }
 
 /// One event in the timeline, settling in when it just arrived.
@@ -361,35 +454,12 @@ fn entry(
             let card = approval_card(view, at, None, top == Some(at), false, now, cx);
             event_row("shield", c().orange, card.my(px(4.)), None)
         }
+        // The file names stay folded until the card is opened: a long run lists dozens.
         EventKind::Changed { files, added, removed } => {
             let line = line_of(agent, e);
-            let names = files.iter().enumerate().map(|(i, file)| {
-                let files = files.clone();
-                link(eid("changed-file", event * 1000 + i), file.clone())
-                    .font_family(MONO)
-                    .text_size(TEXT_SM)
-                    .tip(tip("Show the diff"))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.open_diff(index, files.clone(), i, window, cx)),
-                    )
-            });
-            let card = card([
-                card_row()
-                    .min_h(px(38.))
-                    .py(px(8.))
-                    .child(row_title(plain(&line.parts)))
-                    .child(div().text_color(rgb(c().green)).child(format!("+{added}")))
-                    .child(div().text_color(rgb(c().red)).child(format!("-{removed}")))
-                    .into_any_element(),
-                card_row().flex_wrap().gap(px(12.)).min_h(px(38.)).py(px(8.)).children(names).into_any_element(),
-            ]);
-            event_row(line.icon, line.color, card.my(px(4.)), at)
-        }
-        EventKind::StudioWrote { files, skipped } => {
-            let line = line_of(agent, e);
             let (id, open) = (agent.id, view.unfolded.contains(&(agent.id, event)));
-            let head = card_row()
-                .id(eid("wrote", event))
+            let head = hover_fill(card_row().id(eid("changed", event)), c().lift, c().lift_press)
+                .rounded(px(8.))
                 .min_h(px(38.))
                 .py(px(8.))
                 .cursor_pointer()
@@ -399,14 +469,53 @@ fn entry(
                     }
                     cx.notify();
                 }))
-                .child(rich(&line.parts))
+                .child(row_title(plain(&line.parts)))
+                .child(div().text_color(rgb(c().green)).child(format!("+{added}")))
+                .child(div().text_color(rgb(c().red)).child(format!("-{removed}")))
+                .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint));
+            let mut rows = vec![head.into_any_element()];
+            // A path too long for the card wraps instead of running past its edge.
+            let names = files.iter().enumerate().map(|(i, file)| {
+                let files = files.clone();
+                link(eid("changed-file", event * 1000 + i), file.clone())
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .font_family(MONO)
+                    .text_size(TEXT_SM)
+                    .tip(tip("Show the diff"))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.open_diff(index, files.clone(), i, window, cx)),
+                    )
+            });
+            if open {
+                rows.push(
+                    card_row().flex_wrap().gap(px(12.)).min_h(px(38.)).py(px(8.)).children(names).into_any_element(),
+                );
+            }
+            event_row(line.icon, line.color, card(rows).my(px(4.)), at)
+        }
+        EventKind::StudioWrote { files, skipped } => {
+            let line = line_of(agent, e);
+            let (id, open) = (agent.id, view.unfolded.contains(&(agent.id, event)));
+            let head = hover_fill(card_row().id(eid("wrote", event)), c().lift, c().lift_press)
+                .rounded(px(8.))
+                .min_h(px(38.))
+                .py(px(8.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.unfolded.remove(&(id, event)) {
+                        this.unfolded.insert((id, event));
+                    }
+                    cx.notify();
+                }))
+                .child(div().min_w_0().child(rich(&line.parts)))
                 .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint));
             let mut rows = vec![head.into_any_element()];
             if open {
                 let lines = files
                     .iter()
-                    .map(|f| meta(f.clone()).font_family(MONO).text_color(rgb(c().text)))
-                    .chain(skipped.iter().map(|s| meta(s.clone()).text_color(rgb(c().orange))));
+                    .map(|f| meta(f.clone()).w_full().font_family(MONO).text_color(rgb(c().text)))
+                    .chain(skipped.iter().map(|s| meta(s.clone()).w_full().text_color(rgb(c().orange))));
                 rows.push(
                     card_row().flex_col().items_start().gap(px(4.)).py(px(8.)).children(lines).into_any_element(),
                 );
@@ -443,6 +552,8 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     let agent = &workspace.agents[index];
     let status = agent.status();
     let live = agent.live();
+    // Its session goes on after a finished task, with its lane's Studio and allowances.
+    let connected = agent.connected;
     // A lane syncs on its own, in its place's mode.
     let place = workspace.places.iter().find(|p| p.name == agent.place);
     let sync = match agent.lane {
@@ -471,6 +582,8 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
             match agent.place.is_empty() {
                 true => meta("None yet").text_color(rgb(c().faint)).into_any_element(),
                 false => link("agent-place", place_label(agent))
+                    .flex_shrink(1.)
+                    .min_w_0()
                     .text_color(rgb(c().text))
                     .truncate()
                     .on_click(cx.listener(|this, _, _, cx| this.go(Page::Places, cx)))
@@ -490,7 +603,17 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                 .child(div().min_w_0().truncate().child(label)),
         ));
     }
-    let (studio, lane, place_name) = (agent.studio, agent.lane, agent.place.clone());
+    // Lane 0 is the place's own Studio, the user's, which Hangar knows by the place it syncs.
+    let studio = match agent.lane {
+        0 => view
+            .place_studios
+            .iter()
+            .find(|s| s.workspace == workspace.id && s.place == agent.place)
+            .map_or(Studio::Closed, |s| s.studio),
+        _ => agent.studio,
+    };
+    let (lane, place_name) = (agent.lane, agent.place.clone());
+    let pending = view.studio_pending(workspace.id, &agent.place, lane);
     props = props.child(prop_row(
         "Studio",
         div()
@@ -502,25 +625,27 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                 Studio::Hidden => "Hidden",
                 Studio::Shown => "Shown",
             }))
-            // Only a working lane has a Studio of its own to show.
-            .when(live && lane > 0, |d| {
-                d.child(
-                    button_sm("toggle-studio", if studio == Studio::Shown { "Hide" } else { "Show" }, Tone::Secondary)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_studio(place_name.clone(), lane, studio.toggled(), cx)
-                        })),
-                )
+            // Only an open session's lane has a Studio of its own to show.
+            .when(connected && lane > 0, |d| {
+                let label = if studio == Studio::Shown { "Hide" } else { "Show" };
+                d.child(match pending {
+                    true => button_sm("toggle-studio", label, Tone::Off),
+                    false => button_sm("toggle-studio", label, Tone::Secondary).on_click(cx.listener(
+                        move |this, _, _, cx| this.set_studio(place_name.clone(), lane, studio.toggled(), cx),
+                    )),
+                })
             }),
     ));
     let skills = agent.skills.iter().enumerate().map(|(i, name)| {
         let found = workspace.skills.iter().position(|s| &s.name == name);
         let label = if i + 1 < agent.skills.len() { format!("{name},") } else { name.clone() };
-        let skill = link(eid("agent-skill", i), label).text_color(rgb(c().text));
+        // Only a skill of this game's opens; any other is plain text, with no hover.
         match found {
-            Some(skill_index) => skill
+            Some(skill_index) => link(eid("agent-skill", i), label)
+                .text_color(rgb(c().text))
                 .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Skill(skill_index), cx)))
                 .into_any_element(),
-            None => skill.cursor_default().into_any_element(),
+            None => div().flex_shrink_0().text_color(rgb(c().text)).child(label).into_any_element(),
         }
     });
     props = props.child(
@@ -544,7 +669,7 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
 
     // What the user allowed for the rest of the session, each pair revocable.
     let id = agent.id;
-    let allows = (live && !agent.session_allows.is_empty()).then(|| {
+    let allows = ((live || connected) && !agent.session_allows.is_empty()).then(|| {
         div()
             .flex()
             .flex_col()
@@ -557,7 +682,11 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                     .gap(px(8.))
                     .min_h(px(30.))
                     .child(icon("shield", 14., c().green))
-                    .child(div().flex_1().child(format!("{} · {}", action.label(), env.label().to_lowercase())))
+                    .child(div().flex_1().min_w_0().child(format!(
+                        "{} · {}",
+                        action.label(),
+                        env.label().to_lowercase()
+                    )))
                     .child(icon_button(eid("revoke-allow", i), "x", "Revoke").on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.run(Command::RevokeAllow { workspace: this.workspace_id(), agent: id, action, env });
@@ -569,13 +698,14 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
 
     let output = (!agent.output.is_empty()).then(|| output(view, index, cx));
     let open = output.is_some() && view.output_open;
-    let end = if live {
+    let end = if live || connected {
+        let closes = if lane > 0 { "Revoke its tools and close its lane's Studio" } else { "Revoke its tools" };
         button("end-session", "End session", Tone::Danger, Some("stop"))
-            .tip(tip("Revoke its tools and close its Studio"))
-            .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::EndSession(index), window, cx)))
+            .tip(tip(closes))
+            .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::EndSession(id), window, cx)))
     } else {
         button("remove-agent", "Remove", Tone::Danger, Some("trash"))
-            .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemoveAgent(index), window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemoveAgent(id), window, cx)))
     };
     // Settle sits beside End session or Remove: the way to clear an agent off the sidebar.
     let (id, settled) = (agent.id, agent.settled);
@@ -771,7 +901,7 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         .on_click(cx.listener(|this, _, _, cx| {
             this.output_open = !this.output_open;
             if this.output_open {
-                this.output_scroll.scroll_to_bottom();
+                this.forget_output();
             }
             cx.notify();
         }))
@@ -802,7 +932,6 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                 move |this, _, _, cx| {
                     this.slide_from("output-filter", on);
                     this.output_filter = level;
-                    this.output_scroll.scroll_to_bottom();
                     cx.notify();
                 },
             ))
@@ -810,16 +939,14 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         on,
         view.slid("output-filter"),
     );
-    let now = SystemTime::now();
-    let mut log = div()
-        .id("output-log")
+    // Only the lines in view are laid out (see `Hangar::prepare_output`). The list's own text
+    // style does not reach its rows, so the box around it sets theirs.
+    let log = div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .mt(px(8.))
-        .overflow_y_scroll()
-        .track_scroll(&view.output_scroll)
         .font_family(MONO)
         .text_size(TEXT_SM)
         .line_height(px(19.))
@@ -830,71 +957,171 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                 this.output_selection.clear();
                 cx.notify();
             }),
-        );
-    for (i, line) in agent.output.iter().enumerate() {
-        if view.output_filter.is_some_and(|level| line.level != level) {
-            continue;
-        }
-        let color = match line.level {
-            Level::Output | Level::Info => c().text,
-            Level::Warning => c().yellow,
-            Level::Error => c().red,
-        };
-        let unfolded = view.output_lines.contains(&i);
-        let selected = view.output_selection.contains(i);
-        log = log.child(
+        )
+        .child(
             div()
-                .id(eid("output-line", i))
-                .flex()
-                .gap(px(8.))
-                .py(px(1.))
-                .px(px(4.))
-                .mx(px(-4.))
-                .cursor_pointer()
-                .rounded(px(4.))
-                .when(selected, |d| d.bg(rgba(c().selection)))
-                .when(!selected, |d| d.hover(|s| s.bg(rgba(c().lift))))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        let sel = &mut this.output_selection;
-                        match e.modifiers.control || e.modifiers.platform {
-                            true => sel.toggle(i),
-                            false => sel.press(i, e.modifiers.shift),
-                        }
-                        cx.notify();
-                    }),
-                )
-                .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
-                    if this.output_selection.hover(i, e.pressed_button == Some(MouseButton::Left)) {
-                        cx.notify();
-                    }
-                }))
-                // A plain click, not the end of a drag, unfolds the line.
-                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                    let m = e.modifiers();
-                    if m.control || m.platform || m.shift || this.output_selection.dragged() {
-                        return;
-                    }
-                    if !this.output_lines.remove(&i) {
-                        this.output_lines.insert(i);
-                    }
-                    cx.notify();
-                }))
+                .relative()
+                .flex_1()
+                .min_h_0()
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(rgb(c().faint))
-                        .child(ago(line.at, now).trim_end_matches(" ago").to_string()),
+                    list(
+                        view.output_list.clone(),
+                        cx.processor(move |this, row, _, cx| this.output_item(index, row, cx)),
+                    )
+                    .size_full(),
                 )
-                .child(crate::places::output_text(view, agent, i, unfolded, color, cx)),
+                .vertical_scrollbar(&view.output_list),
         );
-    }
     drawer.flex_1().min_h_0().child(div().flex().child(filter)).child(log)
 }
 
-pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+/// Output line `i` of agent `index` of the current game, to select or unfold.
+fn output_line(view: &Hangar, index: usize, i: usize, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
+    let agent = &view.workspace().agents[index];
+    let Some(line) = agent.output.get(i) else { return div().into_any_element() };
+    let color = match line.level {
+        Level::Output | Level::Info => c().text,
+        Level::Warning => c().yellow,
+        Level::Error => c().red,
+    };
+    let unfolded = view.output_lines.contains(&i);
+    let selected = view.output_selection.contains(i);
+    div()
+        .id(eid("output-line", i))
+        .flex()
+        .gap(px(8.))
+        .py(px(1.))
+        .px(px(4.))
+        .mx(px(-4.))
+        .cursor_pointer()
+        .rounded(px(4.))
+        .when(selected, |d| d.bg(rgba(c().selection)))
+        .when(!selected, |d| d.hover(|s| s.bg(rgba(c().lift))))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                let sel = &mut this.output_selection;
+                match e.modifiers.control || e.modifiers.platform {
+                    true => sel.toggle(i),
+                    false => sel.press(i, e.modifiers.shift),
+                }
+                cx.notify();
+            }),
+        )
+        .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+            if this.output_selection.hover(i, e.pressed_button == Some(MouseButton::Left)) {
+                cx.notify();
+            }
+        }))
+        // A plain click, not the end of a drag, unfolds the line.
+        .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+            let m = e.modifiers();
+            if m.control || m.platform || m.shift || this.output_selection.dragged() {
+                return;
+            }
+            if !this.output_lines.remove(&i) {
+                this.output_lines.insert(i);
+            }
+            cx.notify();
+        }))
+        // Wide enough for "59 min", so the lines start in one column whatever their age.
+        .child(
+            div()
+                .flex_shrink_0()
+                .min_w(px(46.))
+                .text_color(rgb(c().faint))
+                .child(ago(line.at, now).trim_end_matches(" ago").to_string()),
+        )
+        .child(crate::places::output_text(view, agent, i, unfolded, color, cx))
+        .into_any_element()
+}
+
+/// The Output drawer's lines as its list draws them: `prepare_output` once per frame.
+#[derive(Default)]
+pub struct OutputRows {
+    /// Whose Output, at which level: another agent or filter starts over at the newest line.
+    of: Option<(AgentId, Option<Level>)>,
+    /// The lines shown, by index into the agent's Output.
+    lines: Vec<usize>,
+    /// Each one's time and a hash of its text, which outlast its index as old lines drop.
+    keys: Vec<(SystemTime, u64)>,
+}
+
+impl Hangar {
+    /// Brings the open agent's Output list up to date while its drawer shows. It keeps to the
+    /// newest line while scrolled to the bottom; scrolled up, the lines in view stay put as new
+    /// ones come and old ones drop.
+    pub fn prepare_output(&mut self) {
+        let Page::Agent(id) = self.page else { return };
+        let Some(agent) = self.workspace().agents.iter().find(|a| a.id == id) else { return };
+        if !self.output_open {
+            return;
+        }
+        let filter = self.output_filter;
+        let lines: Vec<usize> =
+            (0..agent.output.len()).filter(|&i| filter.is_none_or(|level| agent.output[i].level == level)).collect();
+        let key = |&i: &usize| {
+            let mut text = DefaultHasher::new();
+            agent.output[i].text.hash(&mut text);
+            (agent.output[i].at, text.finish())
+        };
+        let keys: Vec<(SystemTime, u64)> = lines.iter().map(key).collect();
+        let of = Some((id, filter));
+        if self.output_rows.of != of {
+            self.output_list.reset(lines.len());
+            self.output_list.set_follow_mode(FollowMode::Tail);
+        } else {
+            sync_list(&self.output_list, 0, &self.output_rows.keys, &keys);
+        }
+        self.output_rows = OutputRows { of, lines, keys };
+    }
+
+    /// Forgets the Output list, so it opens at the newest line next time.
+    pub fn forget_output(&mut self) {
+        self.output_rows = OutputRows::default();
+    }
+
+    /// Row `row` of the Output list of agent `index`.
+    fn output_item(&mut self, index: usize, row: usize, cx: &mut Context<Hangar>) -> AnyElement {
+        match self.output_rows.lines.get(row) {
+            Some(&i) => output_line(self, index, i, SystemTime::now(), cx),
+            None => div().into_any_element(),
+        }
+    }
+}
+
+/// The agent page's head: its title, goal, summary and Studio changes, then the timeline's heading.
+fn doc_head(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>) -> Div {
+    let agent = &view.workspace().agents[index];
+    div()
+        .flex()
+        .flex_col()
+        // Agents name their tasks, so a long title wraps under its status icon's line.
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(12.))
+                .child(view.glyph(index, agent.status(), 32.))
+                .child(div().flex_1().min_w_0().child(h1(agent.title.clone()))),
+        )
+        .when(!agent.goal.is_empty(), |d| {
+            d.child(
+                div()
+                    .mt(px(8.))
+                    .text_size(px(14.))
+                    .line_height(px(22.))
+                    .text_color(rgb(c().text))
+                    .child(agent.goal.clone()),
+            )
+        })
+        .children(summary(agent, now))
+        .children(studio_changes(view, index, now, cx))
+        .child(h2("Activity"))
+}
+
+pub fn agent(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
     let agent = &view.workspace().agents[index];
     let status = agent.status();
     let order = view.visible_agents();
@@ -903,11 +1130,15 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
 
     let nav =
         |id: &'static str, name: &'static str, (w, to): (usize, usize), hint: &'static str, keys: &'static str| {
-            tool_button(id, name)
-                .tip(tip_keys(hint, keys))
-                .on_click(cx.listener(move |this, _, _, cx| this.open_in(w, Page::Agent(to), cx)))
+            tool_button(id, name).tip(tip_keys(hint, keys)).on_click(cx.listener(move |this, _, _, cx| {
+                let id = this.account.workspaces.get(w).and_then(|g| g.agents.get(to)).map(|a| a.id);
+                if let Some(id) = id {
+                    this.open_in(w, Page::Agent(id), cx);
+                }
+            }))
         };
-    let open = view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Agent(index));
+    let id = agent.id;
+    let open = view.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Agent(id));
     // In Workspaces mode agents of several games sit side by side, so the bar names the game.
     let game = view.grouped().then(|| view.workspace().name.clone());
     let top = top_bar(view.glyph(index, status, 16.), agent.title.clone(), game)
@@ -919,51 +1150,25 @@ pub fn agent(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hang
                 .when(!open, |d| d.tip(tip("More")))
                 .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                     let at = under("agent-more", Anchor::TopRight, e.position());
-                    this.open_menu(MenuKind::Agent(index), at, Anchor::TopRight, cx);
+                    this.open_menu(MenuKind::Agent(id), at, Anchor::TopRight, cx);
                 })),
         )
         .child(div().mx(px(8.)).child(time(format!("{} / {}", position + 1, order.len()))))
         .child(nav("prev-agent", "arrow-up", view.agent_after(-1).unwrap_or(here), "Previous agent", "["))
         .child(nav("next-agent", "arrow-down", view.agent_after(1).unwrap_or(here), "Next agent", "]"));
 
+    // The page's document: its head, then the timeline, of which only the entries in view are
+    // laid out (see `Hangar::prepare_timeline`). A list lays its rows out across its whole width,
+    // whatever its side padding, so the box around it keeps them off the panel's edge.
+    let item = cx.processor(move |this, item, _, cx| this.timeline_item(index, item, cx));
     let doc = div()
-        .id("agent-doc")
+        .relative()
         .flex_1()
         .min_w_0()
         .h_full()
-        .overflow_y_scroll()
         .pr(px(48.))
-        .pt(px(32.))
-        .pb(px(64.))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .max_w(px(620.))
-                // Agents name their tasks, so a long title wraps under its orb's line.
-                .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(12.))
-                        .child(view.glyph(index, status, 32.))
-                        .child(div().flex_1().min_w_0().child(h1(agent.title.clone()))),
-                )
-                .when(!agent.goal.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .mt(px(8.))
-                            .text_size(px(14.))
-                            .line_height(px(22.))
-                            .text_color(rgb(c().text))
-                            .child(agent.goal.clone()),
-                    )
-                })
-                .children(summary(agent, now))
-                .children(studio_changes(view, index, now, cx))
-                .child(h2("Activity"))
-                .child(timeline(view, index, now, cx)),
-        );
+        .child(list(view.timeline_list.clone(), item).size_full().pt(px(32.)).pb(px(64.)))
+        .vertical_scrollbar(&view.timeline_list);
     div()
         .flex()
         .flex_col()
@@ -1000,29 +1205,29 @@ pub fn diff_lines(diff: &str) -> Div {
 
 /// The diff sheet's body: a switcher between the changed files, then the diff with added lines
 /// green and removed ones red, in a body `height` tall whatever the file, so switching files never
-/// resizes the sheet.
+/// resizes the sheet. The switcher scrolls past two rows, so hundreds of files keep the diff on
+/// screen.
 pub fn diff_sheet(sheet: &DiffSheet, height: f32, cx: &mut Context<Hangar>) -> Div {
     let file = sheet.files.get(sheet.selected).cloned().unwrap_or_default();
     let tabs = (sheet.files.len() > 1).then(|| {
-        div().flex().flex_wrap().gap(px(4.)).px(px(16.)).pb(px(12.)).children(sheet.files.iter().enumerate().map(
-            |(i, name)| {
-                let on = i == sheet.selected;
-                let tab = div()
-                    .id(eid("diff-file", i))
-                    .h(px(24.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.))
-                    .font_family(MONO)
-                    .text_size(TEXT_SM)
-                    .cursor_pointer()
-                    .text_color(rgb(if on { c().title } else { c().muted }))
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_diff(i, cx)))
-                    .child(name.clone());
-                if on { tab.bg(rgba(c().lift_hover)) } else { hover_fill(tab, c().lift, c().lift_press) }
-            },
-        ))
+        let tabs = div().id("diff-files").flex().flex_wrap().gap(px(4.)).max_h(px(64.)).overflow_y_scroll();
+        tabs.px(px(16.)).pb(px(12.)).children(sheet.files.iter().enumerate().map(|(i, name)| {
+            let on = i == sheet.selected;
+            let tab = div()
+                .id(eid("diff-file", i))
+                .h(px(24.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .font_family(MONO)
+                .text_size(TEXT_SM)
+                .cursor_pointer()
+                .text_color(rgb(if on { c().title } else { c().muted }))
+                .on_click(cx.listener(move |this, _, _, cx| this.select_diff(i, cx)))
+                .child(name.clone());
+            if on { tab.bg(rgba(c().lift_hover)) } else { hover_fill(tab, c().lift, c().lift_press) }
+        }))
     });
     let quiet = |text: SharedString, color: u32| meta(text).text_color(rgb(color)).px(px(16.)).py(px(14.));
     let body = match sheet.loaded.get(&sheet.shown).map(|(diff, _)| diff) {

@@ -10,14 +10,16 @@
 //! written to the skill's file a moment after the last edit.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use hangar_core::instructions::Instructions;
 use hangar_core::{
-    Command, Env, Key, PlaceIds, Secret, Skill, SkillScope, SyncMode, WorkspaceId, after_removal, discover, skills,
+    AgentId, Command, Env, Key, PlaceIds, Secret, Skill, SkillScope, SyncMode, WorkspaceId, after_removal, discover,
+    skills,
 };
 
 use crate::agent::{DiffSheet, FileDiff, diff_sheet};
@@ -28,6 +30,7 @@ use crate::places::{SyncSheet, short_path, sync_sheet};
 use crate::rojo_view::PullSheet;
 use crate::theme::rgb;
 use crate::theme::*;
+use crate::tips::Tipped;
 use crate::ui::*;
 use crate::view::{Hangar, Page, Picked, Section, SkillSave, eid, skills_page};
 
@@ -36,7 +39,7 @@ pub enum Overlay {
     Workspace(WorkspaceForm),
     Place(PlaceForm),
     Rename {
-        agent: usize,
+        agent: AgentId,
         title: Entity<InputState>,
     },
     Confirm(Confirm),
@@ -95,8 +98,11 @@ pub struct KeyForm {
     name: Entity<InputState>,
     secret: Entity<InputState>,
     owner: Entity<InputState>,
-    /// The key's Roblox user, from the last check or the saved key.
+    /// The key's Roblox user, and its group for a group's key, from the last check or the saved key.
     user: Option<u64>,
+    group: Option<u64>,
+    /// Roblox says it reaches every experience, so games added later too; unchecking one ends it.
+    all: bool,
     /// Days until the key expires, empty for never.
     expires: Entity<InputState>,
     /// What `expires` was last set to, so an untouched field keeps the exact expiry, `expires_at`.
@@ -116,6 +122,9 @@ pub struct KeyForm {
     check_id: u64,
     /// The pending check; a new secret replaces it, which cancels it.
     check_task: Option<Task<()>>,
+    /// The user submitted while the check ran: the form saves once its answer fills in the key's
+    /// reach and scopes.
+    submitted: bool,
     _secret_changes: Subscription,
 }
 
@@ -144,9 +153,46 @@ pub struct WorkspaceForm {
     live: Entity<InputState>,
     test: Entity<InputState>,
     folder: Option<PathBuf>,
-    /// A new game's place folders found in its folder, with what each suggests and whether the
-    /// user keeps it ticked to add.
-    found: Vec<(PathBuf, discover::Found, bool)>,
+    /// The places found in a new game's folder.
+    found: Vec<FoundPlace>,
+}
+
+/// A place found in a game folder: its folder, the project file when the folder holds several (a
+/// place each), what it suggests, and whether the user keeps it ticked to add.
+pub struct FoundPlace {
+    folder: PathBuf,
+    project: Option<String>,
+    found: discover::Found,
+    on: bool,
+}
+
+impl FoundPlace {
+    /// Its name: its project's, else its folder's.
+    fn name(&self) -> String {
+        let folder = || self.folder.file_name().map(|n| n.to_string_lossy().into_owned());
+        self.found.name.clone().or_else(folder).unwrap_or_default()
+    }
+}
+
+/// The places in game folder `game`: one per project folder, or one per project file in a folder
+/// that holds several. Each takes the user's default sync tool; `Found::mode` is only a hint.
+pub fn find_places(game: &Path) -> Vec<FoundPlace> {
+    let mut places = Vec::new();
+    for folder in discover::place_folders(game) {
+        let found = discover::project(&folder, Some(game));
+        let files = discover::project_files(&folder);
+        if files.len() < 2 {
+            places.push(FoundPlace { folder, project: None, found, on: true });
+            continue;
+        }
+        for file in files {
+            let stem = file.split('.').next().map(str::to_string);
+            let name = discover::project_name(&folder, &file).or(stem);
+            let found = discover::Found { name, mode: found.mode.clone() };
+            places.push(FoundPlace { folder: folder.clone(), project: Some(file), found, on: true });
+        }
+    }
+    places
 }
 
 /// Makes a project in an empty folder from a place open in Studio, then adds it as a place.
@@ -171,15 +217,20 @@ pub enum FolderFor {
 pub struct PlaceForm {
     index: Option<usize>,
     name: Entity<InputState>,
-    /// The place's ID in the live and the test experience; at least one.
+    /// The place's ID in the live and the test experience. Without one, Studio opens a place built
+    /// from its files.
     live: Entity<InputState>,
     test: Entity<InputState>,
     folder: Option<PathBuf>,
+    /// The project file it syncs from, picked when `folder` holds several (`projects`); None lets
+    /// discovery pick.
+    project: Option<String>,
+    projects: Vec<String>,
     /// The picked sync mode; a Custom one takes its command from `command` on submit.
     mode: SyncMode,
     command: Entity<InputState>,
-    /// The toolchain file the mode was suggested from, when the picked folder had one.
-    suggested: Option<&'static str>,
+    /// The tool the picked folder's toolchain file lists, and that file's name, when it has one.
+    suggested: Option<(SyncMode, &'static str)>,
 }
 
 /// The sync modes a place can pick, in the order the form shows them.
@@ -192,8 +243,8 @@ pub enum Confirm {
     RemoveKey(usize),
     DeleteWorkspace(usize),
     RemovePlace(usize),
-    RemoveAgent(usize),
-    EndSession(usize),
+    RemoveAgent(AgentId),
+    EndSession(AgentId),
     DeleteSkill(usize),
     ReplaceRojoManager,
     RemovePicture(usize),
@@ -253,6 +304,10 @@ pub struct GameFields {
     pub live: Entity<InputState>,
     pub test: Entity<InputState>,
     pub group: Entity<InputState>,
+    /// What is wrong with a universe ID the user typed, beside its field until the next save.
+    pub problem: Option<(Env, SharedString)>,
+    /// Roblox's answers on the typed universe IDs (`IdCheck`).
+    ids: IdLookup,
     _events: Vec<Subscription>,
 }
 
@@ -270,7 +325,7 @@ const HIT: f32 = 36.;
 /// Shorter than any Open Cloud key, so typing the first characters never asks Roblox.
 const MIN_SECRET: usize = 20;
 /// How long after the last edit a skill is written, or a typed secret checked.
-const SETTLE: Duration = Duration::from_millis(500);
+pub const SETTLE: Duration = Duration::from_millis(500);
 
 fn input(
     placeholder: &'static str,
@@ -288,11 +343,108 @@ fn text(state: &Entity<InputState>, cx: &App) -> String {
 }
 
 /// An optional number field: empty is None, anything but a whole number is `problem`.
+/// The ID a field holds: None when it is empty, `problem` unless it is a whole number from 1.
 fn number(state: &Entity<InputState>, problem: Problem, cx: &App) -> Result<Option<u64>, Problem> {
     match text(state, cx) {
         value if value.is_empty() => Ok(None),
-        value => value.parse().map(Some).map_err(|_| problem),
+        value => value.parse().ok().filter(|id| *id > 0).map(Some).ok_or(problem),
     }
+}
+
+/// An ID a form holds that Roblox's public lookups check without a key: a universe ID must be an
+/// experience's, not a place's, and a place ID a place of the experience its env names. The form
+/// saves once Roblox has answered (`IdLookup`); a lookup that fails says nothing, so being offline
+/// never stops a save.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum IdCheck {
+    Universe {
+        field: Field,
+        id: u64,
+    },
+    /// Place `id` must be in `universe`, the game's `env` experience; `other` is the game's other
+    /// experience. `place` names it when it is a place of the game checked from a universe field.
+    Place {
+        field: Field,
+        place: Option<String>,
+        id: u64,
+        env: Env,
+        universe: u64,
+        other: Option<u64>,
+    },
+}
+
+/// The experience an ID is a place of, as Roblox's lookup said.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PlaceOf {
+    Universe(u64),
+    /// Roblox knows no place by the ID.
+    Nothing,
+    /// The lookup failed.
+    Unknown,
+}
+
+impl IdCheck {
+    fn field(&self) -> Field {
+        match self {
+            IdCheck::Universe { field, .. } | IdCheck::Place { field, .. } => *field,
+        }
+    }
+
+    /// What is wrong with the ID, from what Roblox said: `experience`, whether games.roblox.com
+    /// knows it as an experience (None: not asked, or it failed), and `place_of`.
+    fn problem(&self, experience: Option<bool>, place_of: PlaceOf) -> Option<String> {
+        match (self, place_of) {
+            (IdCheck::Universe { id, .. }, PlaceOf::Universe(universe)) => {
+                let place = experience != Some(true) && universe != *id;
+                place.then(|| format!("{id} is a place ID. Its universe ID is {universe}."))
+            }
+            (IdCheck::Place { id, place: None, .. }, PlaceOf::Nothing) => Some(format!("Roblox has no place {id}.")),
+            (IdCheck::Place { id, place, env, universe, other, .. }, PlaceOf::Universe(found)) => {
+                if found == *universe {
+                    return None;
+                }
+                let whose = match place {
+                    Some(place) => format!("{place}'s {} place {id}", env.label().to_lowercase()),
+                    None => format!("Place {id}"),
+                };
+                let other_env = if *env == Env::Live { Env::Test } else { Env::Live };
+                Some(match other {
+                    Some(other) if *other == found => {
+                        format!("{whose} is in this game's {} experience.", other_env.label().to_lowercase())
+                    }
+                    _ => format!("{whose} is in universe {found}, not {universe}."),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Asks Roblox's public APIs about `checks`, in order, blocking: the first problem, by field.
+fn look_up(checks: &[IdCheck]) -> Option<(Field, String)> {
+    let cloud = hangar_cloud::Client::new();
+    checks.iter().find_map(|check| {
+        let (id, experience) = match check {
+            IdCheck::Universe { id, .. } => (*id, cloud.experiences(&[*id]).ok().map(|found| found.contains_key(id))),
+            IdCheck::Place { id, .. } => (*id, None),
+        };
+        if experience == Some(true) {
+            return None;
+        }
+        let place_of = match cloud.place_universe(id) {
+            Ok(universe) => PlaceOf::Universe(universe),
+            Err(hangar_cloud::Error::NotFound(_)) => PlaceOf::Nothing,
+            Err(_) => PlaceOf::Unknown,
+        };
+        check.problem(experience, place_of).map(|problem| (check.field(), problem))
+    })
+}
+
+/// Roblox's answers on a form's IDs (`IdCheck`): the checks that passed, and the lookup on its way.
+#[derive(Default)]
+pub struct IdLookup {
+    passed: Vec<IdCheck>,
+    running: Option<(Vec<IdCheck>, Task<()>)>,
 }
 
 /// A Game page field saves on Enter, which hands focus back to the window, or when it loses focus.
@@ -364,6 +516,7 @@ impl Hangar {
         self.overlay = Some(overlay);
         self.overlay_seq += 1;
         self.form_error = None;
+        self.id_lookup = IdLookup::default();
         self.menu = None;
         window.focus(&focus.unwrap_or_else(|| self.focus.clone()), cx);
         cx.notify();
@@ -372,6 +525,7 @@ impl Hangar {
     pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = None;
         self.form_error = None;
+        self.id_lookup = IdLookup::default();
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -385,6 +539,7 @@ impl Hangar {
             .map_or((String::new(), String::new(), None, Vec::new(), Vec::new(), None), |k| {
                 (k.name.clone(), k.owner.clone(), k.user, k.universes.clone(), k.scopes.clone(), k.expires)
             });
+        let (group, all) = key.map_or((None, false), |k| (k.group, k.all_universes));
         let experience_names = key.map(|k| k.experience_names.clone()).unwrap_or_default();
         let hint = if index.is_some() {
             "Secret set. Paste a new one to replace it"
@@ -400,6 +555,8 @@ impl Hangar {
             secret,
             owner: input("Filled in from the key", owner, window, cx),
             user,
+            group,
+            all,
             expires: input("Filled in from the key", expires_was.clone(), window, cx),
             expires_was,
             expires_at,
@@ -411,6 +568,7 @@ impl Hangar {
             check_seq: 0,
             check_id: 0,
             check_task: None,
+            submitted: false,
             _secret_changes: secret_changes,
         };
         // A new key starts at its secret, which fills in the rest.
@@ -444,21 +602,12 @@ impl Hangar {
         let Some(key) = self.account.keys.iter().find(|k| k.id == id).cloned() else { return };
         match info {
             Ok(info) => {
-                let all = self.account.workspaces.iter().flat_map(|w| w.experiences.iter().map(|e| e.universe_id));
-                let universes = info.reach.unwrap_or_else(|| all.collect());
-                let key = Key {
-                    user: info.user,
-                    owner: info.owner.unwrap_or(key.owner.clone()),
-                    universes,
-                    scopes: info.scopes,
-                    expires: info.expires,
-                    experience_names: info.experience_names,
-                    ..key
-                };
+                let expired = info.expired;
+                let key = info.update(key, &self.account);
                 let name = key.name.clone();
                 self.run(Command::SaveKey { key, secret: None });
-                if info.expired {
-                    self.show_notice(format!("Roblox says {name} has expired. Rotate it under Keys."));
+                if expired {
+                    self.show_notice(format!("Roblox says {name} has expired or is turned off. Rotate it under Keys."));
                 } else {
                     self.toast(format!("{name} checked with Roblox"), cx);
                 }
@@ -482,7 +631,7 @@ impl Hangar {
     }
 
     /// Makes the Game page's fields for the current game while its page shows, and drops them
-    /// otherwise. Universe IDs take digits only, so there is nothing to reject on save.
+    /// otherwise. Universe IDs take digits only; Roblox checks them before they save.
     pub fn sync_game_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != Page::Game {
             self.game_fields = None;
@@ -502,7 +651,8 @@ impl Hangar {
         let (live, test) = (universe(live), universe(test));
         let group = input("None", workspace.group.clone().unwrap_or_default(), window, cx);
         let events = [&name, &live, &test, &group].map(|state| cx.subscribe_in(state, window, on_game_field)).into();
-        self.game_fields = Some(GameFields { workspace: id, name, live, test, group, _events: events });
+        let (problem, ids) = (None, IdLookup::default());
+        self.game_fields = Some(GameFields { workspace: id, name, live, test, group, problem, ids, _events: events });
     }
 
     /// Shows the current game's workspace, as saved, in the Game page's Workspace field.
@@ -515,7 +665,8 @@ impl Hangar {
 
     /// Saves the Game page's fields when they differ from the game. An emptied name goes back to
     /// the saved one; an emptied universe ID unlinks that experience; an emptied workspace leaves
-    /// it.
+    /// it. A new universe ID saves once Roblox has checked it, and one of the game's places with an
+    /// ID in that experience (`IdCheck`).
     fn save_game_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(fields) = &self.game_fields else { return };
         let group = Some(text(&fields.group, cx)).filter(|g| !g.is_empty());
@@ -535,12 +686,68 @@ impl Hangar {
         let id = |state: &Entity<InputState>| text(state, cx).parse::<u64>().ok();
         let (live, test) = (id(&fields.live), id(&fields.test));
         let saved = |env| workspace.experience(env).map(|e| e.universe_id);
-        if name == workspace.name && live == saved(Env::Live) && test == saved(Env::Test) {
-            return;
+        let mut problem: Option<(Env, SharedString)> = None;
+        let mut checks = Vec::new();
+        for (field, env, typed) in [(Field::Live, Env::Live, live), (Field::Test, Env::Test, test)] {
+            let Some(id) = typed else { continue };
+            if typed == saved(env) || problem.is_some() {
+                continue;
+            }
+            if id == 0 {
+                problem = Some((env, "Universe IDs are numbers from 1.".into()));
+                continue;
+            }
+            checks.push(IdCheck::Universe { field, id });
+            let other = if env == Env::Live { test } else { live };
+            let place = workspace.places.iter().find_map(|p| Some((p.name.clone(), p.ids.get(env)?)));
+            if let Some((place, place_id)) = place {
+                checks.push(IdCheck::Place { field, place: Some(place), id: place_id, env, universe: id, other });
+            }
         }
+        let unchanged = name == workspace.name && live == saved(Env::Live) && test == saved(Env::Test);
+        let looked_up = checks.is_empty() || checks == fields.ids.passed;
         let (workspace, folder) = (Some(workspace.id), workspace.folder.clone());
+        if !looked_up && problem.is_none() {
+            return self.look_up_game_ids(checks, window, cx);
+        }
+        if let Some(fields) = &mut self.game_fields {
+            fields.problem = problem.clone();
+        }
+        if unchanged || problem.is_some() {
+            return cx.notify();
+        }
         self.run(Command::SaveWorkspace { workspace, name, live, test, folder });
         cx.notify();
+    }
+
+    /// Asks Roblox about universe IDs typed on the Game page, off the window's thread: they save
+    /// once they pass, or their field says what is wrong.
+    fn look_up_game_ids(&mut self, checks: Vec<IdCheck>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fields) = &mut self.game_fields else { return };
+        if fields.ids.running.as_ref().is_some_and(|(running, _)| *running == checks) {
+            return;
+        }
+        let asked = checks.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let problem = cx.background_spawn(async move { look_up(&asked) }).await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(fields) = &mut this.game_fields else { return };
+                let Some((checks, _)) = fields.ids.running.take() else { return };
+                match problem {
+                    Some((field, problem)) => {
+                        let env = if field == Field::Test { Env::Test } else { Env::Live };
+                        fields.problem = Some((env, problem.into()));
+                        cx.notify();
+                    }
+                    None => {
+                        fields.ids.passed = checks;
+                        this.save_game_fields(window, cx);
+                    }
+                }
+            })
+            .ok();
+        });
+        fields.ids.running = Some((checks, task));
     }
 
     /// Opens Import place, with the Studio picked when only one is open.
@@ -558,6 +765,8 @@ impl Hangar {
         let id = |env| place.and_then(|p| p.ids.get(env)).map(|id| id.to_string()).unwrap_or_default();
         let mode = place.map_or_else(|| self.settings.new_places.mode(), |p| p.mode.clone());
         let folder = place.map(|p| p.folder.clone());
+        let projects = folder.as_deref().map(discover::project_files).unwrap_or_default();
+        let project = place.and_then(|p| p.project.clone());
         let command = match &mode {
             SyncMode::Custom { command } => command.clone(),
             _ => String::new(),
@@ -565,9 +774,11 @@ impl Hangar {
         let form = PlaceForm {
             index,
             name: input("Lobby", name, window, cx),
-            live: input("123456", id(Env::Live), window, cx),
+            live: input("Optional", id(Env::Live), window, cx),
             test: input("Optional", id(Env::Test), window, cx),
             folder,
+            project,
+            projects,
             mode,
             command: input("tool serve {project} --port {port}", command, window, cx),
             suggested: None,
@@ -629,8 +840,9 @@ impl Hangar {
         self.show(Overlay::Shortcuts, None, window, cx);
     }
 
-    pub fn open_rename(&mut self, agent: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.workspace().agents.get(agent).map(|a| a.title.clone()).unwrap_or_default();
+    pub fn open_rename(&mut self, agent: AgentId, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.agent_index(agent).map(|i| self.workspace().agents[i].title.clone());
+        let current = found.unwrap_or_default();
         let title = input("Title", current, window, cx);
         let focus = title.focus_handle(cx);
         self.show(Overlay::Rename { agent, title }, Some(focus), window, cx);
@@ -718,6 +930,21 @@ impl Hangar {
         if matches!(self.overlay, Some(Overlay::Pull(_))) {
             return self.submit_pull(window, cx);
         }
+        // A key saved before Roblox answers would reach nothing: it saves with the answer.
+        if let Some(Overlay::Key(form)) = &mut self.overlay
+            && form.check == Check::Checking
+        {
+            form.submitted = true;
+            self.form_error = Some((Field::Secret, "Checking with Roblox. It saves once that is done.".into()));
+            self.form_error_seq += 1;
+            return cx.notify();
+        }
+        // IDs Roblox can check without a key save once it has answered.
+        if let Some(checks) = self.id_checks(cx)
+            && checks != self.id_lookup.passed
+        {
+            return self.look_up_ids(checks, window, cx);
+        }
         if let Some(Overlay::Palette(palette)) = &self.overlay {
             let target = self.hits(&text(&palette.query, cx)).get(palette.selected).map(|hit| hit.target);
             self.close_overlay(window, cx);
@@ -738,6 +965,69 @@ impl Hangar {
         }
     }
 
+    /// What Roblox should check in the open New game or place form before it saves: universe IDs,
+    /// and place IDs where the game has that env's experience. None when there is nothing.
+    fn id_checks(&self, cx: &App) -> Option<Vec<IdCheck>> {
+        let id = |state: &Entity<InputState>| text(state, cx).parse::<u64>().ok().filter(|id| *id > 0);
+        let fields = [(Field::Live, Env::Live), (Field::Test, Env::Test)];
+        let checks: Vec<IdCheck> = match &self.overlay {
+            Some(Overlay::Workspace(form)) => {
+                let ids = [id(&form.live), id(&form.test)];
+                fields
+                    .iter()
+                    .zip(ids)
+                    .filter_map(|(&(field, _), id)| Some(IdCheck::Universe { field, id: id? }))
+                    .collect()
+            }
+            Some(Overlay::Place(form)) => {
+                let game = self.workspace();
+                let universe = |env| game.experience(env).map(|e| e.universe_id);
+                let ids = [id(&form.live), id(&form.test)];
+                fields
+                    .iter()
+                    .zip(ids)
+                    .filter_map(|(&(field, env), id)| {
+                        let other = universe(if env == Env::Live { Env::Test } else { Env::Live });
+                        Some(IdCheck::Place { field, place: None, id: id?, env, universe: universe(env)?, other })
+                    })
+                    .collect()
+            }
+            _ => return None,
+        };
+        (!checks.is_empty()).then_some(checks)
+    }
+
+    /// Asks Roblox about the open form's IDs, off the window's thread; the form submits again once
+    /// they pass, or shows what is wrong under the field.
+    fn look_up_ids(&mut self, checks: Vec<IdCheck>, window: &mut Window, cx: &mut Context<Self>) {
+        self.form_error = Some((checks[0].field(), "Checking with Roblox. It saves once that is done.".into()));
+        self.form_error_seq += 1;
+        cx.notify();
+        if self.id_lookup.running.as_ref().is_some_and(|(running, _)| *running == checks) {
+            return;
+        }
+        let asked = checks.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let problem = cx.background_spawn(async move { look_up(&asked) }).await;
+            this.update_in(cx, |this, window, cx| {
+                let Some((checks, _)) = this.id_lookup.running.take() else { return };
+                match problem {
+                    Some((field, problem)) => {
+                        this.form_error = Some((field, problem.into()));
+                        this.form_error_seq += 1;
+                        cx.notify();
+                    }
+                    None => {
+                        this.id_lookup.passed = checks;
+                        this.submit(window, cx);
+                    }
+                }
+            })
+            .ok();
+        });
+        self.id_lookup.running = Some((checks, task));
+    }
+
     fn apply(&mut self, overlay: &Overlay, cx: &mut Context<Self>) -> Result<(), Problem> {
         match overlay {
             Overlay::Key(form) => self.apply_key(form, cx),
@@ -746,8 +1036,8 @@ impl Hangar {
                 if name.is_empty() {
                     return Err((Field::Name, "Give the game a name."));
                 }
-                let live = number(&form.live, (Field::Live, "Universe IDs are numbers."), cx)?;
-                let test = number(&form.test, (Field::Test, "Universe IDs are numbers."), cx)?;
+                let live = number(&form.live, (Field::Live, "Universe IDs are numbers from 1."), cx)?;
+                let test = number(&form.test, (Field::Test, "Universe IDs are numbers from 1."), cx)?;
                 let folder = form.folder.clone();
                 self.run(Command::SaveWorkspace { workspace: None, name, live, test, folder });
                 let new = self.account.workspaces.len() - 1;
@@ -761,16 +1051,8 @@ impl Hangar {
                 } else {
                     self.switch_workspace(new, cx);
                 }
-                // The place folders the user kept ticked, named by their project files.
-                let workspace = self.workspace_id();
-                for (folder, found, on) in &form.found {
-                    let name =
-                        found.name.clone().or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned()));
-                    let Some(name) = name.filter(|_| *on) else { continue };
-                    let mode = found.mode.clone().map(|(mode, _)| mode);
-                    let (ids, folder) = (PlaceIds::default(), folder.clone());
-                    self.run(self.settings.new_places.add(workspace, name, ids, folder, mode));
-                }
+                // The places the user kept ticked, named by their project files.
+                self.add_found_places(form.found.iter().filter(|place| place.on));
                 self.toast("Game created", cx);
                 Ok(())
             }
@@ -779,11 +1061,8 @@ impl Hangar {
                 if name.is_empty() {
                     return Err((Field::Name, "Give the place a name."));
                 }
-                let live = number(&form.live, (Field::Live, "Place IDs are numbers."), cx)?;
-                let test = number(&form.test, (Field::Test, "Place IDs are numbers."), cx)?;
-                if live.is_none() && test.is_none() {
-                    return Err((Field::Live, "Enter the place's live or test ID."));
-                }
+                let live = number(&form.live, (Field::Live, "Place IDs are numbers from 1."), cx)?;
+                let test = number(&form.test, (Field::Test, "Place IDs are numbers from 1."), cx)?;
                 let ids = PlaceIds { live, test };
                 let Some(folder) = form.folder.clone() else { return Err((Field::Folder, "Pick the project folder.")) };
                 let mode = match &form.mode {
@@ -795,10 +1074,10 @@ impl Hangar {
                     },
                     mode => mode.clone(),
                 };
-                let workspace = self.workspace_id();
+                let (workspace, project) = (self.workspace_id(), form.project.clone());
                 match form.index {
-                    Some(place) => self.run(Command::EditPlace { workspace, place, ids, folder, mode }),
-                    None => self.run(self.settings.new_places.add(workspace, name, ids, folder, Some(mode))),
+                    Some(place) => self.run(Command::EditPlace { workspace, place, ids, folder, project, mode }),
+                    None => self.run(self.settings.new_places.add(workspace, name, ids, folder, project, Some(mode))),
                 }
                 Ok(())
             }
@@ -807,9 +1086,7 @@ impl Hangar {
                 if title.is_empty() {
                     return Err((Field::Title, "Give the agent a title."));
                 }
-                if let Some(id) = self.workspace().agents.get(*agent).map(|a| a.id) {
-                    self.run(Command::RenameAgent { workspace: self.workspace_id(), agent: id, title });
-                }
+                self.run(Command::RenameAgent { workspace: self.workspace_id(), agent: *agent, title });
                 Ok(())
             }
             Overlay::Confirm(confirm) => {
@@ -861,10 +1138,12 @@ impl Hangar {
         if form.check_id != id {
             return;
         }
+        let submitted = std::mem::take(&mut form.submitted);
         let info = match info {
             Ok(info) => info,
             Err(error) => {
                 form.set_check(Check::Failed(error));
+                self.form_error = None;
                 cx.notify();
                 return;
             }
@@ -879,6 +1158,8 @@ impl Hangar {
             set(&form.owner, owner, window, cx);
         }
         form.user = info.user;
+        form.group = info.group;
+        form.all = info.reach.is_none();
         form.experience_names = info.experience_names;
         form.expires_was = info.expires.map(|at| days_until(at, SystemTime::now())).unwrap_or_default();
         form.expires_at = info.expires;
@@ -887,10 +1168,14 @@ impl Hangar {
         form.reach = info.reach.unwrap_or(all);
         form.scopes = info.scopes;
         form.set_check(if info.expired {
-            Check::Failed("Roblox says this key has expired".into())
+            Check::Failed("Roblox says this key has expired or is turned off".into())
         } else {
             Check::Checked
         });
+        self.form_error = None;
+        if submitted && form.check == Check::Checked {
+            self.submit(window, cx);
+        }
         cx.notify();
     }
 
@@ -919,17 +1204,17 @@ impl Hangar {
             name,
             owner,
             user: form.user,
+            group: form.group,
             universes: form.reach.clone(),
+            all_universes: form.all,
             scopes: form.scopes.clone(),
             expires,
             last_used: None,
             experience_names: form.experience_names.clone(),
         };
         // The host stores the secret in Credential Manager before it lists the key.
+        // The host stores the secret first and says so if it cannot; the key listed is the answer.
         self.run(Command::SaveKey { key, secret: (!secret.is_empty()).then_some(Secret(secret)) });
-        if form.index.is_none() {
-            self.toast("Key added", cx);
-        }
         Ok(())
     }
 
@@ -939,10 +1224,10 @@ impl Hangar {
                 let key = self.account.keys[index].id.clone();
                 self.run(Command::RemoveKey { key });
             }
-            Confirm::DeleteWorkspace(index)
-                if index < self.account.workspaces.len() && self.account.workspaces.len() > 1 =>
-            {
-                let next = after_removal(index, self.current).unwrap_or(index.min(self.account.workspaces.len() - 2));
+            // The last game may go too: the window then shows its no-game pages.
+            Confirm::DeleteWorkspace(index) if index < self.account.workspaces.len() => {
+                let next = after_removal(index, self.current)
+                    .unwrap_or(index.min(self.account.workspaces.len().saturating_sub(2)));
                 self.run(Command::RemoveWorkspace { workspace: self.account.workspaces[index].id });
                 self.skill_write = None;
                 self.switch_workspace(next, cx);
@@ -951,11 +1236,11 @@ impl Hangar {
                 self.run(Command::RemovePlace { workspace: self.workspace_id(), place: index });
                 self.toast("Place removed", cx);
             }
-            Confirm::RemoveAgent(index) => {
-                let found = self.workspace().agents.get(index).filter(|a| a.removable()).map(|a| a.id);
-                if let Some(agent) = found {
+            Confirm::RemoveAgent(agent) => {
+                let found = self.agent_index(agent).is_some_and(|i| self.workspace().agents[i].removable());
+                if found {
                     self.run(Command::RemoveAgent { workspace: self.workspace_id(), agent });
-                    self.agent_removed(index);
+                    self.agent_removed(agent);
                 }
             }
             Confirm::EndSession(index) => self.end_session(index, cx),
@@ -981,7 +1266,11 @@ impl Hangar {
             // In Workspaces mode a game opens on its Game page.
             Target::Workspace(index) if self.grouped() => self.open_in(index, Page::Game, cx),
             Target::Workspace(index) => self.switch_workspace(index, cx),
-            Target::Agent(w, agent) => self.open_in(w, Page::Agent(agent), cx),
+            Target::Agent(w, agent) => {
+                if let Some(id) = self.account.workspaces.get(w).and_then(|g| g.agents.get(agent)).map(|a| a.id) {
+                    self.open_in(w, Page::Agent(id), cx);
+                }
+            }
             Target::Group(index) => {
                 let group = index.and_then(|i| self.account.groups().get(i).cloned());
                 self.pick_workspace(group.map_or(Picked::All, Picked::Group), cx);
@@ -1028,6 +1317,12 @@ impl Hangar {
             let kind = if s.scope == SkillScope::Global { "Global skill" } else { "Skill" };
             hit(skill_name(s), kind, "book", Target::Page(Page::Skill(i)))
         }));
+        if workspace.folder.is_some() {
+            all.extend(
+                Instructions::ALL
+                    .map(|f| hit(f.file().into(), "Instructions", "file", Target::Page(Page::Instructions(f)))),
+            );
+        }
         all.extend(workspace.places.iter().map(|p| hit(p.name.clone(), "Place", "cube", Target::Page(Page::Places))));
         all.extend(self.account.keys.iter().map(|k| hit(k.name.clone(), "Key", "key", Target::Page(Page::Keys))));
         all.extend(
@@ -1138,7 +1433,7 @@ impl Hangar {
         }));
     }
 
-    fn set_skill_save(&mut self, save: SkillSave) {
+    pub fn set_skill_save(&mut self, save: SkillSave) {
         if self.skill_save.as_ref().map(|(s, _)| s) != Some(&save) {
             self.skill_save_seq += 1;
             self.skill_save = Some((save, self.skill_save_seq));
@@ -1192,14 +1487,47 @@ impl Hangar {
         cx.notify();
     }
 
-    /// Sets this workspace's game folder and reads the skills in it.
+    /// Sets this workspace's game folder and reads the skills in it. A game with no places yet
+    /// takes the places found in it, as New game does.
     pub fn set_game_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.flush_skill();
+        let found = match self.workspace().places.is_empty() {
+            true => find_places(&folder),
+            false => Vec::new(),
+        };
         self.run(Command::SetFolder { workspace: self.workspace_id(), folder });
+        if !found.is_empty() {
+            self.add_found_places(found.iter());
+            let added = match found.len() {
+                1 => "Added the place found there".to_string(),
+                count => format!("Added {count} places found there"),
+            };
+            self.toast(added, cx);
+        }
         if matches!(self.page, Page::Skill(_)) {
             self.go(Page::Skills, cx);
         }
         cx.notify();
+    }
+
+    /// Forgets this game's folder; its files stay.
+    pub fn clear_game_folder(&mut self, cx: &mut Context<Self>) {
+        self.flush_skill();
+        let w = self.workspace();
+        let universe = |env| w.experience(env).map(|e| e.universe_id);
+        let (live, test) = (universe(Env::Live), universe(Env::Test));
+        let (workspace, name) = (Some(w.id), w.name.clone());
+        self.run(Command::SaveWorkspace { workspace, name, live, test, folder: None });
+        cx.notify();
+    }
+
+    /// Adds found places to the current game, with the user's default switches and sync tool.
+    fn add_found_places<'a>(&mut self, places: impl Iterator<Item = &'a FoundPlace>) {
+        let workspace = self.workspace_id();
+        for place in places {
+            let (folder, project) = (place.folder.clone(), place.project.clone());
+            self.run(self.settings.new_places.add(workspace, place.name(), PlaceIds::default(), folder, project, None));
+        }
     }
 
     /// A floating panel over a scrim; clicking the scrim closes it. Each time it opens, the panel
@@ -1318,12 +1646,9 @@ impl Hangar {
         let overlay = self.overlay.as_ref()?;
         Some(match overlay {
             Overlay::Key(form) => {
+                // Removing is on the key's menu: here its confirm would replace the dialog and lose
+                // unsaved edits.
                 let editing = form.index.is_some();
-                let aside = form.index.map(|index| {
-                    button("dialog-remove", "Remove", Tone::Danger, Some("trash")).on_click(
-                        cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemoveKey(index), window, cx)),
-                    )
-                });
                 let dialog =
                     Dialog::new(if editing { "Edit key" } else { "Add key" }, if editing { "Save" } else { "Add key" })
                         .describe(if editing {
@@ -1332,7 +1657,7 @@ impl Hangar {
                             "Paste an Open Cloud key. Hangar asks Roblox about it and fills in the rest."
                         })
                         .body(self.key_body(form, cx));
-                self.dialog(Dialog { aside, ..dialog }, cx)
+                self.dialog(dialog, cx)
             }
             Overlay::Workspace(form) => {
                 let ids = div()
@@ -1355,10 +1680,10 @@ impl Hangar {
                         ),
                     ));
                 if !form.found.is_empty() {
-                    let on = form.found.iter().filter(|(.., on)| *on).count();
+                    let on = form.found.iter().filter(|place| place.on).count();
                     body = body
                         .child(section("Places found", Some(format!("{on} of {}", form.found.len()))))
-                        .child(found_places(form, cx));
+                        .child(found_places(form, self.settings.new_places.mode(), cx));
                 }
                 let dialog = Dialog::new("New game", "Create game")
                     .describe("A game holds its places, rules, skills and agents.")
@@ -1380,7 +1705,7 @@ impl Hangar {
                 };
                 let (title, submit) = if editing { ("Edit place", "Save") } else { ("Add place", "Add place") };
                 let description = if editing {
-                    format!("{} keeps its name; agents and lanes know it by it.", text(&form.name, cx))
+                    format!("{} keeps its name, since agents and lanes use it.", text(&form.name, cx))
                 } else {
                     "A Roblox place synced from a project folder.".into()
                 };
@@ -1402,8 +1727,9 @@ impl Hangar {
             }
             Overlay::Palette(palette) => self.palette(palette, cx),
             Overlay::Diff(sheet) => {
-                // The diff body keeps one height for every file: what fits under the sheet's top.
-                let height = (f32::from(self.height) - 110. - 56. - 36. - 48.).clamp(200., 560.);
+                // The diff body keeps one height for every file: what fits under the sheet's top, its
+                // header and its file switcher (at most 64px, see `diff_sheet`).
+                let height = (f32::from(self.height) - 110. - 56. - 64. - 48.).clamp(200., 560.);
                 self.floating(820., diff_sheet(sheet, height, cx), cx)
             }
             Overlay::Sync(sheet) => self.floating(640., sync_sheet(self, sheet, cx), cx),
@@ -1419,7 +1745,7 @@ impl Hangar {
             Overlay::Pull(sheet) => self.pull_dialog(sheet, cx),
             Overlay::Backups(place) => self.backups_dialog(place, cx),
             Overlay::Shortcuts => self.floating(SMALL, shortcuts_sheet(cx), cx),
-            Overlay::Hidden => self.floating(560., crate::hidden::sheet(self, cx), cx),
+            Overlay::Hidden => self.floating(760., crate::hidden::sheet(self, cx), cx),
             Overlay::Group(form) => self.group_dialog(form, cx),
         })
     }
@@ -1440,6 +1766,7 @@ impl Hangar {
                     choice_row(eid("reach", id))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(Overlay::Key(form)) = &mut this.overlay {
+                                form.all = false;
                                 match form.reach.iter().position(|u| *u == universe) {
                                     Some(at) => _ = form.reach.remove(at),
                                     None => form.reach.push(universe),
@@ -1448,7 +1775,7 @@ impl Hangar {
                             }
                         }))
                         .child(check(checked))
-                        .child(div().text_color(rgb(c().text)).child(workspace.name.clone()))
+                        .child(div().min_w_0().truncate().text_color(rgb(c().text)).child(workspace.name.clone()))
                         .child(meta(experience.env.label()).text_color(rgb(c().faint)))
                         .child(div().flex_1())
                         .child(mono(universe.to_string()).text_color(rgb(c().faint))),
@@ -1476,7 +1803,9 @@ impl Hangar {
             true => (total > 0).then(|| format!("{on} of {total}")),
             false => Some("Filled in from the key".to_string()),
         };
+        let uploads = form.scopes.iter().any(|s| s.name == "asset");
         let empty = match form.reachable {
+            Some(_) if uploads => "It reaches no experience. Hangar uses it for uploads.",
             Some(_) => "It reaches none of your games' experiences.",
             None => "No experiences yet. Add universe IDs to a game first.",
         };
@@ -1497,9 +1826,10 @@ impl Hangar {
             )
             .child(section("Reaches", count))
             .child(if reach.is_empty() {
-                meta(empty).pb(px(12.))
+                meta(empty).pb(px(12.)).into_any_element()
             } else {
-                div().flex().flex_col().pb(px(12.)).children(reach)
+                // Many games' experiences scroll, so the footer stays in the window.
+                scroll_rows("reach", 7., reach).pb(px(12.)).into_any_element()
             })
     }
 
@@ -1517,16 +1847,20 @@ impl Hangar {
             )
         });
         let modes = div().flex().child(segmented("place-mode", items, current, self.slid("place-mode")));
-        let sync_hint = match (&form.mode, form.suggested) {
-            (_, Some(file)) => format!("Suggested by {file}"),
-            (SyncMode::Hangar, None) => "Hangar's own two-way sync. No tool to install.".into(),
-            (SyncMode::None, None) => "Studio opens the place without syncing files.".into(),
-            (SyncMode::Custom { .. }, None) => "A command that serves the project.".into(),
-            (SyncMode::Rojo, None) => {
-                "Runs Rojo's server for this project. Settings > Agents has a Rojo plugin that connects by itself."
-                    .into()
+        // A suggested Rojo says what it gives up, and Hangar, picked over it, that it reads the same project.
+        let sync_hint = match (&form.mode, &form.suggested) {
+            (SyncMode::Rojo, Some((SyncMode::Rojo, file))) => {
+                format!("{file} suggests it. No two-way sync, sync barrier or journal.")
             }
-            (mode, None) => format!("Runs {}'s server for this project.", mode.label()),
+            (SyncMode::Hangar, Some((SyncMode::Rojo, file))) => {
+                format!("{file} lists Rojo. Hangar sync reads the same project.")
+            }
+            (mode, Some((suggested, file))) if mode == suggested => format!("Suggested by {file}"),
+            (SyncMode::Hangar, _) => "Hangar's own two-way sync. No tool to install.".into(),
+            (SyncMode::None, _) => "Studio opens the place without syncing files.".into(),
+            (SyncMode::Custom { .. }, _) => "A command that serves the project.".into(),
+            (SyncMode::Rojo, _) => "Runs Rojo's server. No two-way sync, sync barrier or journal.".into(),
+            (mode, _) => format!("Runs {}'s server for this project.", mode.label()),
         };
         let ids = div()
             .flex()
@@ -1546,6 +1880,23 @@ impl Hangar {
                 folder_row(form.folder.as_ref(), FolderFor::Place, "None picked", cx),
                 self.note(Field::Folder, None),
             ))
+            .when(form.projects.len() > 1, |body| {
+                let on = form.projects.iter().position(|file| form.project.as_ref() == Some(file));
+                let items = form.projects.iter().enumerate().map(|(index, file)| {
+                    tab_stop(segment(eid("place-project", index), file.clone(), on == Some(index))).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.slide_from("place-project", on);
+                            if let Some(Overlay::Place(form)) = &mut this.overlay {
+                                form.project = form.projects.get(index).cloned();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                });
+                let picker = div().flex().child(segmented("place-project", items, on, self.slid("place-project")));
+                let hint = Note::Hint("Each project can be a place of its own.".into());
+                body.child(form_field("Project file", picker, hint))
+            })
             .child(form_field("Sync", modes, Note::Hint(sync_hint.into())))
             .when(matches!(form.mode, SyncMode::Custom { .. }), |body| {
                 body.child(form_field(
@@ -1571,32 +1922,37 @@ impl Hangar {
             Confirm::DeleteWorkspace(i) => (
                 "Delete game",
                 format!(
-                    "{} leaves Hangar with its places, rules, skills and agents. Nothing changes on Roblox.",
-                    name(self.account.workspaces.get(i).map(|w| &w.name))
+                    "{} leaves Hangar with its places, rules, skills and agents. Nothing changes on Roblox.{}",
+                    name(self.account.workspaces.get(i).map(|w| &w.name)),
+                    self.also_closes(i, None)
                 ),
                 "Delete",
             ),
             Confirm::RemovePlace(i) => (
                 "Remove place",
                 format!(
-                    "{} stops syncing and leaves this game. Its files stay where they are.",
-                    name(workspace.places.get(i).map(|p| &p.name))
+                    "{} stops syncing and leaves this game. Its files stay where they are.{}",
+                    name(workspace.places.get(i).map(|p| &p.name)),
+                    self.also_closes(self.current, Some(i))
                 ),
                 "Remove",
             ),
-            Confirm::RemoveAgent(i) => (
-                "Remove agent",
-                format!("{} and its activity leave this game.", name(workspace.agents.get(i).map(|a| &a.title))),
-                "Remove",
-            ),
-            Confirm::EndSession(i) => (
-                "End session",
-                format!(
-                    "{} loses its tools, anything it waits on is denied, and its Studio closes.",
-                    name(workspace.agents.get(i).map(|a| &a.title))
-                ),
-                "End session",
-            ),
+            Confirm::RemoveAgent(id) => {
+                let agent = workspace.agents.iter().find(|a| a.id == id);
+                let text = format!("{} and its activity leave this game.", name(agent.map(|a| &a.title)));
+                ("Remove agent", text, "Remove")
+            }
+            Confirm::EndSession(id) => {
+                let agent = workspace.agents.iter().find(|a| a.id == id);
+                // Lane 0 works in the user's own Studio, which stays.
+                let studio = match agent.map_or(0, |a| a.lane) {
+                    0 => "Your Studio stays open.",
+                    _ => "Its lane's Studio closes, first saving what no file holds there to .hangar/unsaved.",
+                };
+                let title = name(agent.map(|a| &a.title));
+                let text = format!("{title} loses its tools and anything it waits on is denied. {studio}");
+                ("End session", text, "End session")
+            }
             Confirm::DeleteSkill(i) => (
                 "Delete skill",
                 match workspace.skills.get(i) {
@@ -1623,18 +1979,60 @@ impl Hangar {
             ),
             Confirm::CloseStudio(Some(lane)) => {
                 let game = self.account.workspaces.iter().find(|w| w.id == lane.workspace);
-                let place = name(game.and_then(|g| g.places.get(lane.place)).map(|p| &p.name));
-                (
-                    "Close Studio",
-                    format!("{place} lane {}'s Studio closes. Anything unsaved in it is lost.", lane.lane),
-                    "Close",
-                )
+                let found = game.and_then(|g| g.places.get(lane.place));
+                let place = name(found.map(|p| &p.name));
+                // Only Hangar's own sync tells what no file holds (see `Engine::close_studio`).
+                let saves = found.is_some_and(|p| p.mode == SyncMode::Hangar);
+                let text = match lane.lane {
+                    0 => format!("{place}'s Studio closes. Anything unsaved in it is lost."),
+                    n if saves => format!(
+                        "{place} lane {n}'s Studio closes. Instances there that no file holds, and changed Terrain, \
+                         are saved first in .hangar/unsaved in the lane's folder. An edit no file or model holds (a \
+                         service's property, one two-way sync did not write) keeps it open."
+                    ),
+                    n => format!("{place} lane {n}'s Studio closes. Anything unsaved in it is lost."),
+                };
+                ("Close Studio", text, "Close")
             }
             Confirm::CloseStudio(None) => (
                 "Close hidden Studios",
-                "Every hidden lane Studio closes. Anything unsaved in them is lost.".into(),
+                "Every hidden lane Studio closes, each first saving what no file holds there to .hangar/unsaved."
+                    .into(),
                 "Close all",
             ),
+        }
+    }
+
+    /// What deleting game `w`, or removing its place `place`, closes too, as a sentence to add to
+    /// the confirm: Studios Hangar opened for its places (unsaved work there is lost) and, for a
+    /// game, its lane Studios and agent sessions. Empty when none is open.
+    fn also_closes(&self, w: usize, place: Option<usize>) -> String {
+        let Some(game) = self.account.workspaces.get(w) else { return String::new() };
+        let name = place.and_then(|i| game.places.get(i)).map(|p| p.name.as_str());
+        let own = self.place_studios.iter().filter(|s| s.workspace == game.id && s.opened);
+        let mut studios = own.filter(|s| name.is_none_or(|name| s.place == name)).count();
+        let mut sessions: Vec<AgentId> = Vec::new();
+        if place.is_none() {
+            studios += self.studios.iter().filter(|s| s.workspace == game.id).count();
+            let open = game.agents.iter().filter(|a| a.connected || a.live());
+            sessions = open.map(|a| a.session.unwrap_or(a.id)).collect();
+            sessions.sort();
+            sessions.dedup();
+        }
+        let mut parts = Vec::new();
+        match studios {
+            0 => {}
+            1 => parts.push("1 Studio Hangar opened closes, losing anything unsaved".to_string()),
+            n => parts.push(format!("{n} Studios Hangar opened close, losing anything unsaved")),
+        }
+        match sessions.len() {
+            0 => {}
+            1 => parts.push("1 agent session ends".to_string()),
+            n => parts.push(format!("{n} agent sessions end")),
+        }
+        match parts.is_empty() {
+            true => String::new(),
+            false => format!(" {}.", parts.join(", and ")),
         }
     }
 
@@ -1723,20 +2121,24 @@ impl Hangar {
                                 if let Some(name) = name.filter(|_| text(&form.name, cx).is_empty()) {
                                     form.name.update(cx, |state, cx| state.set_value(name, window, cx));
                                 }
-                                if let Some((mode, file)) = found.mode.filter(|_| form.mode == SyncMode::Hangar) {
-                                    (form.mode, form.suggested) = (mode, Some(file));
+                                // The listed tool replaces Hangar, and the hint says what each gives.
+                                if form.mode == SyncMode::Hangar
+                                    && let Some((mode, _)) = &found.mode
+                                {
+                                    form.mode = mode.clone();
                                 }
+                                form.suggested = found.mode;
                             }
+                            // A folder with several projects picks one; discovery's is first.
+                            form.projects = discover::project_files(&folder);
+                            form.project = match form.projects.len() {
+                                0 | 1 => None,
+                                _ => discover::project_file(&folder).ok(),
+                            };
                             form.folder = Some(folder);
                         }
                         (FolderFor::WorkspaceForm, Some(Overlay::Workspace(form))) => {
-                            let found = discover::place_folders(&folder).into_iter();
-                            form.found = found
-                                .map(|f| {
-                                    let found = discover::project(&f, Some(&folder));
-                                    (f, found, true)
-                                })
-                                .collect();
+                            form.found = find_places(&folder);
                             form.folder = Some(folder);
                         }
                         (FolderFor::Import, Some(Overlay::Import(form))) => form.folder = Some(folder),
@@ -1886,6 +2288,13 @@ pub fn choice_row(id: impl Into<ElementId>) -> Stateful<Div> {
     link_row(id).mx(px(-12.))
 }
 
+/// `choice_row`s in a list that scrolls once taller than `rows` 36px rows, so a long one never
+/// pushes the dialog's footer out of the window. It is wide enough for the rows' hover fill, which
+/// reaches past the labels.
+pub fn scroll_rows(id: &'static str, rows: f32, children: impl IntoIterator<Item = impl IntoElement>) -> Stateful<Div> {
+    div().id(id).flex().flex_col().max_h(px(36. * rows)).overflow_y_scroll().mx(px(-12.)).px(px(12.)).children(children)
+}
+
 /// A dialog button with its shortcut as keycaps after the label, tinted to sit on `primary`'s
 /// light fill.
 fn with_keys(button: Stateful<Div>, combo: &str, primary: bool) -> Stateful<Div> {
@@ -1934,8 +2343,13 @@ pub fn folder_row(folder: Option<&PathBuf>, target: FolderFor, empty: &'static s
         .border_color(rgb(c().border_2))
         .bg(rgba(c().well))
         .child(match folder {
-            Some(folder) => mono(folder.display().to_string()).text_color(rgb(c().text)).min_w_0().truncate(),
-            None => div().text_color(rgb(c().faint)).child(empty),
+            // A long path is cut short; its tooltip has the whole of it.
+            Some(folder) => {
+                let path = folder.display().to_string();
+                let shown = mono(path.clone()).id(eid(id, 0)).text_color(rgb(c().text)).min_w_0().truncate();
+                shown.tip(tip(path)).into_any_element()
+            }
+            None => div().text_color(rgb(c().faint)).child(empty).into_any_element(),
         });
     div().flex().items_center().gap(px(8.)).min_w_0().child(well).child(
         tab_stop(button(id, "Choose", Tone::Secondary, Some("folder")))
@@ -1949,31 +2363,38 @@ fn studio_name(name: &str) -> String {
     name.trim_end_matches(".rbxlx").trim_end_matches(".rbxl").to_string()
 }
 
-/// New game's place folders found in the picked folder, each ticked to add: its name, where it is
-/// and the sync it suggests.
-fn found_places(form: &WorkspaceForm, cx: &mut Context<Hangar>) -> Div {
+/// New game's found places, each ticked to add, synced in the user's default tool `mode`; a
+/// toolchain file's tool shows as a hint, since the place's menu can switch it later. A long list
+/// scrolls.
+fn found_places(form: &WorkspaceForm, mode: SyncMode, cx: &mut Context<Hangar>) -> Stateful<Div> {
     let game = form.folder.as_deref();
-    div().flex().flex_col().children(form.found.iter().enumerate().map(|(i, (folder, found, on))| {
-        let name = found
-            .name
-            .clone()
-            .or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_default();
-        let mode = found.mode.as_ref().map(|(mode, _)| mode.label()).unwrap_or(SyncMode::Hangar.label());
+    let rows = form.found.iter().enumerate().map(|(i, place)| {
+        let path = match &place.project {
+            Some(file) => short_path(game, &place.folder.join(file)),
+            None => short_path(game, &place.folder),
+        };
+        let hint = place
+            .found
+            .mode
+            .as_ref()
+            .filter(|(suggested, _)| *suggested != mode)
+            .map(|(suggested, file)| format!("{file} lists {}", suggested.label()));
         choice_row(eid("found-place", i))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(Overlay::Workspace(form)) = &mut this.overlay
                     && let Some(found) = form.found.get_mut(i)
                 {
-                    found.2 = !found.2;
+                    found.on = !found.on;
                     cx.notify();
                 }
             }))
-            .child(check(*on))
-            .child(div().text_color(rgb(c().text)).child(name))
-            .child(mono(short_path(game, folder)).flex_1().min_w_0().truncate().text_color(rgb(c().faint)))
-            .child(tag(mode))
-    }))
+            .child(check(place.on))
+            .child(div().min_w_0().truncate().text_color(rgb(c().text)).child(place.name()))
+            .child(mono(path).flex_1().min_w_0().truncate().text_color(rgb(c().faint)))
+            .children(hint.map(|hint| meta(hint).flex_shrink_0().text_color(rgb(c().faint))))
+            .child(tag(mode.label()))
+    });
+    scroll_rows("found-places", 6., rows)
 }
 
 /// The `?` cheat sheet: every shortcut, its keys as keycaps.
@@ -2012,4 +2433,37 @@ pub fn sheet_header(title: &'static str, close: &'static str, cx: &mut Context<H
                 .child(title),
         )
         .child(close_button(close).on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))))
+}
+
+#[cfg(test)]
+mod tests {
+    use hangar_core::Env;
+
+    // Not `super::*`: GPUI's own `test` attribute would come with it.
+    use super::{Field, IdCheck, PlaceOf};
+
+    #[test]
+    fn ids_roblox_places_elsewhere_are_refused() {
+        let universe = IdCheck::Universe { field: Field::Live, id: 654321 };
+        assert_eq!(universe.problem(Some(true), PlaceOf::Unknown), None);
+        let typo = "654321 is a place ID. Its universe ID is 123456.";
+        assert_eq!(universe.problem(Some(false), PlaceOf::Universe(123456)).as_deref(), Some(typo));
+        assert_eq!(universe.problem(None, PlaceOf::Nothing), None, "a lookup that tells nothing passes");
+
+        let place = |place: Option<&str>| IdCheck::Place {
+            field: Field::Test,
+            place: place.map(String::from),
+            id: 777,
+            env: Env::Test,
+            universe: 2,
+            other: Some(1),
+        };
+        assert_eq!(place(None).problem(None, PlaceOf::Universe(2)), None);
+        let swapped = place(None).problem(None, PlaceOf::Universe(1));
+        assert_eq!(swapped.as_deref(), Some("Place 777 is in this game's live experience."));
+        let elsewhere = place(Some("Lobby")).problem(None, PlaceOf::Universe(9));
+        assert_eq!(elsewhere.as_deref(), Some("Lobby's test place 777 is in universe 9, not 2."));
+        assert_eq!(place(None).problem(None, PlaceOf::Nothing).as_deref(), Some("Roblox has no place 777."));
+        assert_eq!(place(None).problem(None, PlaceOf::Unknown), None);
+    }
 }

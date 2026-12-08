@@ -5,13 +5,23 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use hangar_core::{AgentId, Command, RojoAction, RojoDone, WorkspaceId};
+use hangar_core::{AgentId, Command, Keep, RojoAction, RojoDone, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::hub::KeyCheck;
+
+/// The page a shown window opens on: a game's Inbox, an agent's page, or Keys, as what a clicked
+/// notification was about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Open {
+    Inbox(WorkspaceId),
+    Agent(AgentId),
+    Keys,
+}
 use crate::sources::{Offered, SourceCheck};
 use crate::updates::UpdateState;
 use hangar_core::skills::Remote;
@@ -52,6 +62,16 @@ pub enum ToHost {
         place: String,
         lane: u8,
     },
+    /// Settle where place `place`'s Studio (`lane` None) or its lane's and the files disagree, by
+    /// `Divergence::key` (none: all of them), keeping `keep`'s side; the answer carries `id`.
+    Resolve {
+        id: u64,
+        workspace: WorkspaceId,
+        place: String,
+        lane: Option<u8>,
+        keys: Vec<String>,
+        keep: Keep,
+    },
     /// Do `action` with Rojo for place `place` (`lane` 0) or its lane; the answer carries `id`.
     Rojo {
         id: u64,
@@ -91,6 +111,8 @@ pub enum ToHost {
     Track {
         event: crate::telemetry::Usage,
     },
+    /// A state could not be read or merged (`Snapshot::merge`): send every agent's events again.
+    Resync,
     /// The window is closing: a show request from now on opens a new window instead of reaching
     /// this one while its process winds down.
     Closing,
@@ -116,9 +138,9 @@ pub enum ToWindow {
         key: String,
         result: Result<KeyCheck, String>,
     },
-    /// Come to the front; with `inbox`, on that workspace's Inbox.
+    /// Come to the front, on the page `open` names, if any.
     Show {
-        inbox: Option<WorkspaceId>,
+        open: Option<Open>,
     },
     Diff {
         id: u64,
@@ -135,6 +157,11 @@ pub enum ToWindow {
     Rojo {
         id: u64,
         result: Result<RojoDone, String>,
+    },
+    /// How a `Resolve` went: what was kept, or why nothing was.
+    Resolved {
+        id: u64,
+        result: Result<String, String>,
     },
     /// How a revert went: what to tell the user, or why nothing was reverted.
     Reverted {
@@ -185,19 +212,47 @@ pub fn line(message: &impl Serialize) -> String {
     serde_json::to_string(message).expect("messages serialize")
 }
 
+/// `ToWindow::State`'s line around a snapshot already encoded (`Snapshot::encode`), so the host
+/// never builds it as a `Value` first.
+pub fn state_line(snapshot: &str) -> String {
+    format!(r#"{{"message":"state","snapshot":{snapshot}}}"#)
+}
+
 /// The window's way to the host: its stdout.
 pub struct Link {
     out: Mutex<std::io::Stdout>,
+    /// Something was sent since `take_sent` last asked.
+    sent: AtomicBool,
 }
 
 impl Link {
     pub fn new() -> Link {
-        Link { out: Mutex::new(std::io::stdout()) }
+        Link { out: Mutex::new(std::io::stdout()), sent: AtomicBool::new(false) }
     }
 
     pub fn send(&self, message: &ToHost) {
+        self.sent.store(true, Ordering::SeqCst);
         let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
         // A host that is gone ends this process through stdin; nothing to do here.
         let _ = writeln!(out, "{}", line(message)).and_then(|()| out.flush());
+    }
+
+    /// Whether the window sent anything since the last call. The window applies its commands to
+    /// its own copy first, so a state from the host after one is taken even when it is the same
+    /// as the last: it may undo a command the host refused.
+    pub fn take_sent(&self) -> bool {
+        self.sent.swap(false, Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_state_line_reads_as_the_state_message() {
+        let line = state_line(r#"{"notice":"Rojo is not installed"}"#);
+        let Ok(ToWindow::State { snapshot }) = serde_json::from_str(&line) else { panic!("not a state message") };
+        assert_eq!(snapshot, serde_json::json!({ "notice": "Rojo is not installed" }));
     }
 }

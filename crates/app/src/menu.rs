@@ -59,8 +59,8 @@ pub enum MenuKind {
     Games,
     /// The Game page's Workspace picker (Workspaces mode).
     GameGroup,
-    /// What can be done with agent `index`: the agent page's More, or right-click on an agent row.
-    Agent(usize),
+    /// What can be done with an agent, by id: the agent page's More, or right-click on an agent row.
+    Agent(AgentId),
     /// Activity's agent filter.
     ActivityAgent,
     /// Right-click on key `index` on the Keys page.
@@ -149,7 +149,7 @@ pub enum Lead {
     Avatar(String, Option<String>),
     /// All games' mark in the Workspaces switcher.
     AllGames,
-    /// An agent's status orb.
+    /// An agent's status icon.
     Status(hangar_core::Status),
 }
 
@@ -259,11 +259,12 @@ impl Hangar {
                 ]);
                 rows
             }
-            MenuKind::Agent(agent) => {
-                let Some(found) = self.workspace().agents.get(agent) else { return Vec::new() };
+            MenuKind::Agent(id) => {
+                let Some(agent) = self.agent_index(id) else { return Vec::new() };
+                let found = &self.workspace().agents[agent];
                 let mut rows = Vec::new();
-                // Only a working lane has a Studio of its own to show.
-                if found.live() && found.lane > 0 {
+                // Only an open session's lane has a Studio of its own to show.
+                if found.connected && found.lane > 0 {
                     let label = if found.studio == Studio::Shown { "Hide Studio" } else { "Show Studio" };
                     rows.push(item(Lead::Icon("window"), label, MenuAction::ToggleStudio(agent)));
                 }
@@ -277,7 +278,7 @@ impl Hangar {
                 rows.extend([item(Lead::Icon("pencil"), "Rename", MenuAction::Rename(agent)), Row::Rule]);
                 let label = if found.settled { "Unsettle" } else { "Settle" };
                 rows.push(item(Lead::Icon("check"), label, MenuAction::SettleAgent(agent, !found.settled)));
-                rows.push(match found.live() {
+                rows.push(match found.live() || found.connected {
                     true => danger("stop", "End session", MenuAction::EndSession(agent)),
                     false => danger("trash", "Remove", MenuAction::RemoveAgent(agent)),
                 });
@@ -381,6 +382,19 @@ impl Hangar {
                         rows.push(item(Lead::Icon("file"), "Open journal folder", MenuAction::OpenJournal(index)));
                     }
                 }
+                // Lanes of a published place may start from a copy of it, checked while on.
+                if place.mode != hangar_core::SyncMode::None && self.workspace().published(place).is_some() {
+                    rows.push(Row::Rule);
+                    rows.push(Row::Item {
+                        lead: Lead::Icon("copy"),
+                        label: "Lanes start from the published place".into(),
+                        keys: None,
+                        danger: false,
+                        checked: place.flag(PlaceFlag::PublishedLanes),
+                        badge: 0,
+                        action: MenuAction::PlaceFlag(index, PlaceFlag::PublishedLanes),
+                    });
+                }
                 rows.push(Row::Rule);
                 rows.push(danger("trash", "Remove", MenuAction::RemovePlace(index)));
                 rows
@@ -468,7 +482,11 @@ impl Hangar {
             MenuAction::NewGame => self.open_workspace(window, cx),
             MenuAction::Settings => self.go(Page::Settings(Section::Appearance), cx),
             MenuAction::Help => cx.open_url("https://github.com/lClayk/Hangar/issues"),
-            MenuAction::Rename(agent) => self.open_rename(agent, window, cx),
+            MenuAction::Rename(agent) => {
+                if let Some(id) = self.workspace().agents.get(agent).map(|a| a.id) {
+                    self.open_rename(id, window, cx);
+                }
+            }
             MenuAction::CopyGoal(agent) => {
                 if let Some(a) = self.workspace().agents.get(agent) {
                     cx.write_to_clipboard(ClipboardItem::new_string(a.goal.clone()));
@@ -486,8 +504,14 @@ impl Hangar {
                     cx.open_with_system(&folder);
                 }
             }
-            MenuAction::EndSession(agent) => self.confirm(crate::forms::Confirm::EndSession(agent), window, cx),
-            MenuAction::RemoveAgent(agent) => self.confirm(crate::forms::Confirm::RemoveAgent(agent), window, cx),
+            MenuAction::EndSession(agent) | MenuAction::RemoveAgent(agent) => {
+                let Some(id) = self.workspace().agents.get(agent).map(|a| a.id) else { return };
+                let confirm = match action {
+                    MenuAction::EndSession(_) => crate::forms::Confirm::EndSession(id),
+                    _ => crate::forms::Confirm::RemoveAgent(id),
+                };
+                self.confirm(confirm, window, cx);
+            }
             MenuAction::SettleAgent(agent, settled) => {
                 if let Some(found) = self.workspace().agents.get(agent) {
                     self.run(Command::SettleAgent { workspace: self.workspace_id(), agent: found.id, settled });
@@ -613,10 +637,14 @@ impl Hangar {
     /// The open menu over a scrim that closes it, or nothing.
     pub fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
+        // A long menu (Activity's agents, many games) scrolls inside the window instead of running
+        // off it; its rows are `flex_shrink_0`, so it scrolls rather than squeezing them.
         let mut panel = floating_surface(div())
             .id("menu")
             .relative()
             .w(px(menu.kind.width()))
+            .max_h(self.height - px(16.))
+            .overflow_y_scroll()
             .p(px(4.))
             .flex()
             .flex_col()
@@ -628,6 +656,7 @@ impl Hangar {
                 Row::Rule => panel.child(rule()),
                 Row::Label(text) => panel.child(
                     meta(text)
+                        .flex_shrink_0()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(c().faint))
                         .px(px(8.))
@@ -642,7 +671,7 @@ impl Hangar {
                         Lead::Icon(name) => icon(name, 14., color).into_any_element(),
                         Lead::Avatar(name, icon) => game_mark(&name, icon.as_deref(), 16.),
                         Lead::AllGames => all_games_mark(16.),
-                        Lead::Status(status) => crate::orb::orb(status, 14.).into_any_element(),
+                        Lead::Status(status) => crate::status_icon::icon(status, 14.).into_any_element(),
                     };
                     panel.child(
                         menu_item(eid("menu-item", at))
@@ -663,6 +692,7 @@ impl Hangar {
                             .when(badge > 0, |d| {
                                 d.child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_size(TEXT_SM)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(c().orange))
@@ -700,6 +730,7 @@ pub fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
+        .flex_shrink_0()
         .items_center()
         .gap(px(10.))
         .h(px(30.))
@@ -712,5 +743,5 @@ pub fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {
 
 /// A hairline between menu groups.
 pub fn rule() -> Div {
-    div().my(px(4.)).mx(px(-4.)).h(px(1.)).bg(rgb(c().border_2))
+    div().flex_shrink_0().my(px(4.)).mx(px(-4.)).h(px(1.)).bg(rgb(c().border_2))
 }

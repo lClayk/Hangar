@@ -19,6 +19,9 @@ pub struct Fake {
     pub request: ActionReply,
     /// What `approval` answers; None is still pending.
     pub decided: Mutex<Option<ActionReply>>,
+    /// `register` says the session's folder is in no game, until it names MyGame; `studios` then
+    /// lists two Studios.
+    pub no_game: bool,
 }
 
 impl Default for Fake {
@@ -29,6 +32,7 @@ impl Default for Fake {
             script_file: "C:/MyGame/src/Main.server.luau".into(),
             request: ActionReply::Done { env: Env::Test, result: json!({"value": 1}) },
             decided: Mutex::default(),
+            no_game: false,
         }
     }
 }
@@ -51,6 +55,7 @@ fn lobby() -> PlaceInfo {
         mode: SyncMode::Hangar,
         sync: SyncState::Off,
         lanes: 0,
+        published_lanes: false,
     }
 }
 
@@ -66,6 +71,19 @@ impl Handler for Fake {
             Side { env: Env::Test, rules: rules(Rule::Allow), key: true, missing: vec![Action::Assets] },
             Side { env: Env::Live, rules: rules(Rule::Ask), key: false, missing: Action::ALL.to_vec() },
         ];
+        if self.no_game && call.game.is_none() {
+            return Ok(Registered {
+                session: SessionId(1),
+                workspace: String::new(),
+                skills: Vec::new(),
+                host: self.host,
+                sides: Vec::new(),
+                places: Vec::new(),
+                guidance: Default::default(),
+                no_game: true,
+                folder: None,
+            });
+        }
         Ok(Registered {
             session: SessionId(1),
             workspace: "MyGame".into(),
@@ -74,6 +92,8 @@ impl Handler for Fake {
             sides,
             places: vec![lobby()],
             guidance: Default::default(),
+            no_game: false,
+            folder: call.game.map(|_| "C:/MyGame".into()),
         })
     }
 
@@ -98,7 +118,7 @@ impl Handler for Fake {
 
     fn run_luau(&self, session: SessionId, call: RunLuau) -> Result<LuauResult, ControlError> {
         self.record("run_luau", Some(session), &call);
-        Ok(LuauResult { ok: true, value: json!(2), output: Vec::new(), wrote: None })
+        Ok(LuauResult { ok: true, value: json!(2), output: Vec::new(), wrote: None, unverified: None })
     }
 
     fn studio(&self, session: SessionId, call: StudioCall) -> Result<StudioReply, ControlError> {
@@ -112,12 +132,12 @@ impl Handler for Fake {
         };
         let wrote = (call.tool == StudioTool::Set)
             .then(|| StudioWrite { files: vec!["wrote src/Door.model.json".into()], skipped: Vec::new() });
-        Ok(StudioReply { result, wrote })
+        Ok(StudioReply { result, wrote, unverified: None })
     }
 
     fn playtest(&self, session: SessionId, call: Playtest) -> Result<PlaytestStatus, ControlError> {
         self.record("playtest", Some(session), &call);
-        Ok(PlaytestStatus { running: matches!(call, Playtest::Start { .. }), players: 1 })
+        Ok(PlaytestStatus { running: matches!(call, Playtest::Start { .. }), players: 1, unverified: None })
     }
 
     fn output(&self, session: SessionId, call: ReadOutput) -> Result<Output, ControlError> {
@@ -132,16 +152,27 @@ impl Handler for Fake {
 
     fn open_place(&self, session: SessionId, call: OpenPlace) -> Result<String, ControlError> {
         self.record("open_place", Some(session), &call);
-        Ok(format!("Opening {} in Studio. Connect from its Hangar button.", call.place.unwrap_or_default()))
+        Ok(format!("Opened {} in Studio, connected to Hangar.", call.place.unwrap_or_default()))
     }
 
     fn lane(&self, session: SessionId, call: LaneCall) -> Result<Option<Lane>, ControlError> {
         self.record("lane", Some(session), &call);
         Ok(match call {
-            LaneCall::Open { place, .. } => {
-                Some(Lane { place, lane: 1, folder: "C:/MyGame-lane-1".into(), studio: Studio::Hidden })
-            }
-            LaneCall::Close => None,
+            // An owner's call (see `owner`) gets a lane of its own.
+            LaneCall::Open { place, .. } => Some(Lane {
+                place: place.unwrap_or_default(),
+                lane: if crate::owner().is_some() { 2 } else { 1 },
+                folder: "C:/MyGame-lane-1".into(),
+                studio: Studio::Hidden,
+                syncs: true,
+                instead: None,
+                picked: false,
+                shared: 0,
+                held: false,
+                saved: None,
+                errors: Vec::new(),
+            }),
+            LaneCall::Close { .. } => None,
         })
     }
 
@@ -149,7 +180,7 @@ impl Handler for Fake {
         self.record("sync", Some(session), &call);
         Ok(match call {
             SyncCall::Status => SyncReply::Status { targets: Vec::new(), studios: Vec::new() },
-            SyncCall::Barrier => SyncReply::Synced { synced: 3 },
+            SyncCall::Barrier => SyncReply::Synced { synced: 3, note: None },
             SyncCall::Rojo(_) => SyncReply::Rojo { rojo: RojoDone { message: "Done".into(), pulled: None } },
             SyncCall::Build { path, .. } => SyncReply::Built { built: path },
             SyncCall::Resolve { keys, .. } => SyncReply::Resolved { resolved: format!("Resolved {}", keys.len()) },
@@ -167,6 +198,9 @@ impl Handler for Fake {
                 height: 432,
                 label: None,
             }],
+            files: None,
+            storyboard: None,
+            video: None,
         })
     }
 
@@ -193,5 +227,18 @@ impl Handler for Fake {
     fn end(&self, session: SessionId, call: EndSession) -> Result<(), ControlError> {
         self.record("end", Some(session), &call);
         Ok(())
+    }
+
+    fn studios(&self, session: SessionId, call: ListStudios) -> Result<Vec<StudioChoice>, ControlError> {
+        self.record("studios", Some(session), call);
+        let lobby = StudioChoice { studio: 3, place_id: 123456, name: "Lobby".into(), lane: None };
+        let lane = Some("Arena lane 1".into());
+        let arena = StudioChoice { studio: 7, place_id: 234567, name: "Arena".into(), lane };
+        Ok(vec![lobby, arena])
+    }
+
+    fn games(&self, session: SessionId, call: ListGames) -> Result<Vec<GameInfo>, ControlError> {
+        self.record("games", Some(session), call);
+        Ok(vec![GameInfo { name: "MyGame".into(), places: vec!["Lobby".into()] }])
     }
 }

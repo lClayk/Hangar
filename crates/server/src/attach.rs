@@ -5,8 +5,7 @@
 //! skills are the Hangar app's.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use hangar_control::{
     ControlError, Handler, HostKind, LuauContext, LuauResult, Output, Playtest as PlaytestCall, PlaytestStatus,
@@ -16,27 +15,35 @@ use hangar_control::{
 use hangar_core::{Level, StudioWrite, SyncState};
 use serde_json::Value;
 
-use crate::{Context, Playtest, SYNC_TIMEOUT, Server, Status, TargetId};
+use crate::{Context, OutputLine, Playtest, SYNC_TIMEOUT, Server, Status, TargetId};
 
 /// Answers the control API with one target of `server`; every session shares it.
 pub struct Attach {
     server: Arc<Server>,
     target: TargetId,
-    sessions: AtomicU64,
+    /// Each session's working directory, by its id (numbered from 1).
+    sessions: Mutex<Vec<PathBuf>>,
 }
 
 impl Attach {
     pub fn new(server: Arc<Server>, target: TargetId) -> Attach {
-        Attach { server, target, sessions: AtomicU64::new(0) }
+        Attach { server, target, sessions: Mutex::default() }
     }
 
     fn status(&self) -> Result<Status, ControlError> {
         self.server.status(&self.target).ok_or_else(|| ControlError::bad("The project is gone"))
     }
 
-    /// `path`, relative to the target's folder or absolute.
-    fn path(&self, path: &Path) -> Result<PathBuf, ControlError> {
-        Ok(self.status()?.folder.join(path))
+    /// `path`, relative to the session's working directory or absolute, when it is inside that
+    /// directory; else the error, which says what `what` must be.
+    fn path(&self, session: SessionId, path: &Path, what: &str) -> Result<PathBuf, ControlError> {
+        let cwd = {
+            let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            let index = usize::try_from(session.0).ok().and_then(|id| id.checked_sub(1));
+            index.and_then(|index| sessions.get(index).cloned())
+        };
+        let cwd = cwd.ok_or_else(|| ControlError::new("This session is gone.", ControlError::UNKNOWN_SESSION))?;
+        hangar_sync::inside(&cwd, path).ok_or_else(|| ControlError::bad(format!("path must be {what}.")))
     }
 }
 
@@ -52,20 +59,31 @@ pub fn luau_result(result: Result<Value, String>) -> LuauResult {
                 .map(|(seq, line)| hangar_control::OutputLine {
                     seq: seq as u64 + 1,
                     level: Level::Output,
+                    context: LuauContext::Edit,
                     text: line.as_str().map_or_else(|| line.to_string(), str::to_string),
+                    plugin: false,
                 })
                 .collect();
             let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(true);
             let wrote = reply.get("wrote").and_then(|wrote| serde_json::from_value::<StudioWrite>(wrote.clone()).ok());
-            LuauResult { ok, value: reply.get("returnValue").cloned().unwrap_or(Value::Null), output, wrote }
+            let value = reply.get("returnValue").cloned().unwrap_or(Value::Null);
+            // Why Studio may lack the latest file edits, when it ran anyway (see `Server::run_luau`).
+            let unverified = reply.get("unsynced").and_then(Value::as_str).map(str::to_string);
+            LuauResult { ok, value, output, wrote, unverified }
         }
-        Err(error) => LuauResult { ok: false, value: Value::String(error), output: Vec::new(), wrote: None },
+        Err(error) => {
+            LuauResult { ok: false, value: Value::String(error), output: Vec::new(), wrote: None, unverified: None }
+        }
     }
 }
 
 impl Handler for Attach {
-    fn register(&self, _: Register) -> Result<Registered, ControlError> {
-        let session = SessionId(self.sessions.fetch_add(1, Ordering::Relaxed) + 1);
+    fn register(&self, register: Register) -> Result<Registered, ControlError> {
+        let session = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            sessions.push(register.cwd);
+            SessionId(sessions.len() as u64)
+        };
         let workspace = self.server.host().label(&self.target);
         let host = match self.status()?.sync.state {
             SyncState::Off => HostKind::Studio,
@@ -79,6 +97,8 @@ impl Handler for Attach {
             sides: Vec::new(),
             places: Vec::new(),
             guidance: Default::default(),
+            no_game: false,
+            folder: None,
         })
     }
 
@@ -91,49 +111,34 @@ impl Handler for Attach {
             .server
             .studio(&self.target, call.tool.name(), call.args, context(call.context))
             .map_err(ControlError::bad)?;
-        Ok(StudioReply { result, wrote })
+        Ok(StudioReply { result, wrote, unverified: None })
     }
 
     fn playtest(&self, _: SessionId, call: PlaytestCall) -> Result<PlaytestStatus, ControlError> {
         match call {
             PlaytestCall::Start { players } => {
-                let mode = match players {
-                    1 => Playtest::Play,
-                    2..=8 => Playtest::Multiplayer(players),
-                    _ => return Err(ControlError::bad("players takes 1 to 8.")),
-                };
+                let mode = Playtest::with_players(players).map_err(ControlError::bad)?;
                 self.server.start_playtest(&self.target, mode).map_err(ControlError::bad)?;
-                Ok(PlaytestStatus { running: true, players })
+                Ok(PlaytestStatus { running: true, players, unverified: None })
             }
             PlaytestCall::Stop => {
-                let players = match self.status()?.playtest {
-                    Some(Playtest::Multiplayer(players)) => players,
-                    Some(Playtest::Run) => 0,
-                    _ => 1,
-                };
+                let players = self.status()?.playtest.map_or(1, Playtest::players);
                 self.server.stop_playtest(&self.target).map_err(ControlError::bad)?;
-                Ok(PlaytestStatus { running: false, players })
+                Ok(PlaytestStatus { running: false, players, unverified: None })
             }
         }
     }
 
     fn output(&self, _: SessionId, call: ReadOutput) -> Result<Output, ControlError> {
-        let limit = call.limit.unwrap_or(200).clamp(1, 500) as usize;
-        let after = call.after.unwrap_or(0);
-        let page = self.server.output(&self.target, after, Level::Output, limit).map_err(ControlError::bad)?;
-        let lines = page
-            .lines
-            .into_iter()
-            .map(|line| hangar_control::OutputLine { seq: line.seq, level: line.level, text: line.text })
-            .collect();
-        Ok(Output { lines })
+        let page = self.server.output(&self.target, &call).map_err(ControlError::bad)?;
+        Ok(Output { lines: page.lines.into_iter().map(OutputLine::into_control).collect() })
     }
 
     fn render(&self, _: SessionId, call: Render) -> Result<Rendered, ControlError> {
         self.server.render(&self.target, &call).map_err(ControlError::bad)
     }
 
-    fn sync(&self, _: SessionId, call: SyncCall) -> Result<SyncReply, ControlError> {
+    fn sync(&self, session: SessionId, call: SyncCall) -> Result<SyncReply, ControlError> {
         let server = &self.server;
         let target = &self.target;
         match call {
@@ -143,18 +148,19 @@ impl Handler for Attach {
             }
             SyncCall::Barrier => {
                 let synced = server.sync_barrier(target, SYNC_TIMEOUT).map_err(ControlError::bad)?;
-                Ok(SyncReply::Synced { synced })
+                Ok(SyncReply::Synced { synced, note: server.kept_once(target) })
             }
             SyncCall::Rojo(_) => Err(ControlError::bad("Only the Hangar app runs Rojo")),
             SyncCall::Resolve { keys, keep } => {
                 Ok(SyncReply::Resolved { resolved: server.resolve(target, &keys, keep).map_err(ControlError::bad)? })
             }
             SyncCall::Select { path } => {
-                let selected = server.select(target, &self.path(&path)?).map_err(ControlError::bad)?;
+                let file = self.path(session, &path, "a file or folder inside your working directory")?;
+                let selected = server.select(target, &file).map_err(ControlError::bad)?;
                 Ok(SyncReply::Selected { selected })
             }
             SyncCall::Import { studio, path, name } => {
-                let folder = self.path(&path)?;
+                let folder = self.path(session, &path, "a folder inside your working directory")?;
                 let name = name
                     .or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned()))
                     .unwrap_or_else(|| "Imported".into());
@@ -166,8 +172,12 @@ impl Handler for Attach {
                 })
             }
             SyncCall::Build { path, .. } => {
-                let out = self.path(&path)?;
-                let place = crate::place_file(&self.status()?.folder).map_err(ControlError::bad)?;
+                let rbxl = "an .rbxl file inside your working directory";
+                let out = self.path(session, &path, rbxl)?;
+                if !out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rbxl")) {
+                    return Err(ControlError::bad(format!("path must be {rbxl}.")));
+                }
+                let place = crate::place_file(&self.status()?.folder, &SyncMode::Hangar).map_err(ControlError::bad)?;
                 std::fs::write(&out, place)
                     .map_err(|e| ControlError::bad(format!("Could not write {}: {e}", out.display())))?;
                 Ok(SyncReply::Built { built: out })

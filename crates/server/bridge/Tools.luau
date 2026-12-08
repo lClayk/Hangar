@@ -6,15 +6,17 @@
 -- move, insert, write, and since bridge 9 batch: several of those in one undo step). Bridge 18
 -- adds models (save, load, preview), script find and replace (gsub), playtests (players,
 -- add_players, leave, test), input, device and network simulation, profiling (profile, memory,
--- scene), breakpoints and generate. Args come from Hangar's port and are validated here.
+-- scene), breakpoints and generate; bridge 21 MicroProfiler captures (microprofiler). Args come
+-- from Hangar's port and are validated here.
 --
 -- Since bridge 12 each change in Edit mode is recorded: its result carries `change` (see
 -- hangar_core::changes), what it did with values before and after, and the bridge keeps live
 -- references to what it touched (the last MAX_HISTORY changes, for as long as this Studio runs) so
 -- `revert` can take changes back. The host's Revert sends `revert`; agents never do.
 --
--- Instances are named by their path of names from the DataModel, "Workspace/Map/Door". Results
--- carry `hangarId` for instances Hangar syncs; the host swaps it for the file they come from.
+-- Instances are named by their path of names from the DataModel, "Workspace/Map/Door", with "/"
+-- and "\" in a name escaped by "\" ("HP\/MP"). Results carry `hangarId` for instances Hangar
+-- syncs; the host swaps it for the file they come from.
 --
 -- In Edit mode a change is one undo step ("Hangar MCP"), undone whole when it fails. With two-way
 -- sync on, the edits it makes to synced instances go back to Hangar before the result does
@@ -84,15 +86,47 @@ local CHANGES = {
 	revert = true,
 }
 -- The changes a batch can hold.
-local BATCHED = { set = true, create = true, delete = true, clone = true, move = true, insert = true }
+local BATCHED = { set = true, create = true, delete = true, clone = true, move = true, insert = true, load = true }
 
 -- ------------------------------------------------------------- paths
+
+-- A name as a path writes it: "/" and "\" escaped by "\", so "HP/MP" is "HP\/MP".
+local function escaped(name: string): string
+	return (string.gsub(name, "[\\/]", "\\%0"))
+end
+
+-- The names in `path` split at each `separator` that "\" does not escape ("\/" is a "/" in a name,
+-- "\\" a "\"), empty ones left out, and whether a separator was found.
+local function split(path: string, separator: string): ({ string }, boolean)
+	local names, name, found = {}, {}, false
+	local index = 1
+	while index <= #path do
+		local char = string.sub(path, index, index)
+		if char == "\\" and index < #path then
+			index += 1
+			table.insert(name, string.sub(path, index, index))
+		elseif char == separator then
+			found = true
+			if #name > 0 then
+				table.insert(names, table.concat(name))
+			end
+			name = {}
+		else
+			table.insert(name, char)
+		end
+		index += 1
+	end
+	if #name > 0 then
+		table.insert(names, table.concat(name))
+	end
+	return names, found
+end
 
 local function pathOf(instance: Instance): string
 	local names = {}
 	local at: Instance? = instance
 	while at and at ~= game do
-		table.insert(names, 1, at.Name)
+		table.insert(names, 1, escaped(at.Name))
 		at = at.Parent
 	end
 	return if at == game then table.concat(names, "/") else "(not in the place) " .. table.concat(names, "/")
@@ -114,25 +148,68 @@ local function missing(at: Instance, walked: { string }, name: string): string
 				table.insert(names, "...")
 				break
 			end
-			table.insert(names, each.Name)
+			table.insert(names, escaped(each.Name))
 		end
 	end
 	local where = if #walked == 0 then "The place" else table.concat(walked, "/")
 	local has = if #names == 0 then "nothing" else table.concat(names, ", ")
-	return `{where} has no child named {name}. It has: {has}`
+	return `{where} has no child named {escaped(name)}. It has: {has}`
 end
 
--- The instance at `path`, "Workspace/Map/Door". "game" or "" is the DataModel. A path without a
--- slash may use dots as Studio writes them in errors and stacks ("Workspace.Map.Door"), and a
--- service may go by its class name ("RunService"). Fails naming what is there instead.
+-- Whether `resolve` refuses a name several siblings share: set while a tool changes the place, or
+-- reads what an edit will change (`strict`), so a change never lands on an arbitrary one of them.
+local strict = false
+
+-- The child of `at` that `name` names. "Name[n]" is the nth child named Name, in the order Studio
+-- keeps them, unless a child is named so itself.
+local function childNamed(at: Instance, name: string): Instance?
+	local child = at:FindFirstChild(name)
+	local base, nth = string.match(name, "^(.+)%[(%d+)%]$")
+	if not child and base then
+		local count = 0
+		for _, each in at:GetChildren() do
+			if each.Name == base then
+				count += 1
+				if count == tonumber(nth) then
+					return each
+				end
+			end
+		end
+		return nil
+	end
+	if child and strict then
+		local count = 0
+		for _, each in at:GetChildren() do
+			if each.Name == name then
+				count += 1
+			end
+		end
+		if count > 1 then
+			local where = if at == game then "The place" else pathOf(at)
+			local shown = escaped(name)
+			error(
+				`{where} has {count} children named {shown}, so a change could land on the wrong one. Name one as `
+					.. `{shown}[1] to {shown}[{count}], in the order they are in Studio, or rename them.`,
+				0
+			)
+		end
+	end
+	return child
+end
+
+-- The instance at `path`, "Workspace/Map/Door", a "/" or "\" in a name escaped by "\" as pathOf
+-- writes it. "game" or "" is the DataModel. A path without a slash may use dots as Studio writes
+-- them in errors and stacks ("Workspace.Map.Door"), and a service may go by its class name
+-- ("RunService"). A name siblings share takes "[n]" (see childNamed). Fails naming what is there
+-- instead.
 local function resolve(path: any): Instance
 	if type(path) ~= "string" then
 		error("path must be a string such as Workspace/Map/Door", 0)
 	end
-	local dotted = not string.find(path, "/", 1, true)
-	local names = {}
-	for name in string.gmatch(path, if dotted then "[^%.]+" else "[^/]+") do
-		table.insert(names, name)
+	local names, slashed = split(path, "/")
+	local dotted = not slashed
+	if dotted then
+		names = split(path, ".")
 	end
 	if names[1] == "game" then
 		table.remove(names, 1)
@@ -142,9 +219,10 @@ local function resolve(path: any): Instance
 	local index = 1
 	while index <= #names do
 		-- A name may hold dots itself, so a dotted path tries the longest run of names first.
-		local child, used = nil, 1
+		local child, used, name = nil, 1, names[index]
 		for count = if dotted then #names - index + 1 else 1, 1, -1 do
-			child = at:FindFirstChild(table.concat(names, ".", index, index + count - 1))
+			name = table.concat(names, ".", index, index + count - 1)
+			child = childNamed(at, name)
 			if child then
 				used = count
 				break
@@ -153,11 +231,12 @@ local function resolve(path: any): Instance
 		if not child and at == game then
 			local ok, service = pcall(game.FindService, game, names[index])
 			child = if ok then service else nil
+			name = if child then child.Name else name
 		end
 		if not child then
 			error(missing(at, walked, names[index]), 0)
 		end
-		table.insert(walked, child.Name)
+		table.insert(walked, escaped(name))
 		at = child
 		index += used
 	end
@@ -168,15 +247,34 @@ local function brief(instance: Instance): { [string]: any }
 	return { path = pathOf(instance), class = instance.ClassName, hangarId = Sync.idOf(instance) }
 end
 
+-- For the bridge: renders name what they frame as the tools do.
+Tools.resolve = resolve
+Tools.pathOf = pathOf
+
 -- ------------------------------------------------------------- values
 
 local function hex(color: Color3): string
 	return string.format("#%02X%02X%02X", color.R * 255 + 0.5, color.G * 255 + 0.5, color.B * 255 + 0.5)
 end
 
+-- Faces and Axes as Rojo writes them: the names of those set, in this order.
+local FACES = { "Right", "Top", "Back", "Left", "Bottom", "Front" }
+local AXES = { "X", "Y", "Z" }
+
+local function namesSet(value: any, names: { string }): { string }
+	local out = {}
+	for _, name in names do
+		if value[name] then
+			table.insert(out, name)
+		end
+	end
+	return out
+end
+
 -- A property or attribute value as JSON carries it, readable and accepted back by `set`: numbers,
 -- text and booleans as they are, an Instance as its path, an enum by its name, a Color3 as hex,
--- and anything else as Type(text), "Vector3(1, 2, 3)".
+-- Faces and Axes as lists of names (["Top", "Front"]), and anything else as Type(text),
+-- "Vector3(1, 2, 3)".
 local function encode(value: any): any
 	local kind = typeof(value)
 	if kind == "nil" or kind == "boolean" or kind == "string" then
@@ -193,8 +291,18 @@ local function encode(value: any): any
 		return value.Name
 	elseif kind == "Font" then
 		return `Font({value.Family}, {value.Weight.Name}, {value.Style.Name})`
+	elseif kind == "Faces" then
+		return namesSet(value, FACES)
+	elseif kind == "Axes" then
+		return namesSet(value, AXES)
 	end
 	return `{kind}({tostring(value)})`
+end
+
+-- An encoded value as one line of text, for messages.
+local function encodedText(value: any): string
+	local shown = encode(value)
+	return if type(shown) == "table" then `[{table.concat(shown, ", ")}]` else tostring(shown)
 end
 
 -- The fields of a value written as an object, in the order its numbers go: {"X": 0.5, "Y": 0},
@@ -244,7 +352,12 @@ local FORMS = {
 	Color3 = '"#FF8800", or [r, g, b] from 0 to 1 or 0 to 255',
 	Rect = "[minX, minY, maxX, maxY]",
 	NumberRange = "[min, max], or one number",
-	NumberSequence = "one number",
+	NumberSequence = "one number, [start, end], or keypoints [[time, value], ...] from time 0 to 1",
+	ColorSequence = 'a Color3, or keypoints [[time, color], ...] from time 0 to 1, such as [[0, "#FF0000"], [1, "#0000FF"]]',
+	PhysicalProperties = "PhysicalProperties(density, friction, elasticity, frictionWeight, elasticityWeight)",
+	Vector3int16 = "[x, y, z], whole numbers",
+	Faces = 'a list of faces, such as ["Top", "Front"], from Right, Top, Back, Left, Bottom and Front',
+	Axes = 'a list of axes, such as ["X", "Z"]',
 }
 
 local function need(found: { number }, counts: { number }, kind: string): { number }
@@ -267,7 +380,47 @@ local SAMPLES = {
 	Color3 = Color3.new(),
 	Rect = Rect.new(0, 0, 0, 0),
 	NumberRange = NumberRange.new(0),
+	NumberSequence = NumberSequence.new(0),
+	ColorSequence = ColorSequence.new(Color3.new()),
+	PhysicalProperties = PhysicalProperties.new(0.7, 0.3, 0.5),
+	Vector3int16 = Vector3int16.new(),
+	Faces = Faces.new(),
+	Axes = Axes.new(),
 }
+
+-- Keypoints written as a list of lists ([[0, 1], [1, 0]]), or nil for any other form.
+local function keypointList(value: any): { any }?
+	return if type(value) == "table" and type(value[1]) == "table" then value else nil
+end
+
+-- The enum items of Faces or Axes (`kind`, whose names are `names`, items of `enum`) that `value`
+-- names: a list of names in any case, as encode writes them, or text ("Top, Front").
+local function namedItems(value: any, kind: string, names: { string }, enum: any): { any }
+	local given: { any } = {}
+	if type(value) == "string" then
+		for name in string.gmatch(string.match(value, "^%a+%((.*)%)$") or value, "%a+") do
+			table.insert(given, name)
+		end
+	elseif type(value) == "table" then
+		given = value
+	else
+		error(`{kind} are {FORMS[kind]}`, 0)
+	end
+	local items = {}
+	for _, each in given do
+		local found = nil
+		for _, name in names do
+			if type(each) == "string" and string.lower(each) == string.lower(name) then
+				found = enum[name]
+			end
+		end
+		if not found then
+			error(`{kind} are {FORMS[kind]}; {tostring(each)} is not one`, 0)
+		end
+		table.insert(items, found)
+	end
+	return items
+end
 
 -- `value` (from JSON) as the type of `current`, the property's value now. Accepts what `encode`
 -- writes, and plain JSON: [1, 2, 3] for a Vector3, "Neon" for an enum. With `refs`, text where
@@ -291,8 +444,15 @@ local function decode(value: any, current: any, refs: boolean?): any
 			table.insert(names, item.Name)
 		end
 		error(`{tostring(value)} is not a {tostring((current :: EnumItem).EnumType)}; it takes {table.concat(names, ", ")}`, 0)
-	elseif kind == "Instance" or (refs and current == nil and type(value) == "string") then
+	elseif kind == "Instance" then
 		return resolve(value)
+	elseif refs and current == nil and type(value) == "string" then
+		-- Nothing to go by but the text: an instance's path (a reference such as PrimaryPart).
+		local ok, found = pcall(resolve, value)
+		if not ok then
+			error(`{found}. A value that is not an instance is written with its type, such as Vector3(1, 2, 3)`, 0)
+		end
+		return found
 	elseif kind == "Color3" then
 		if type(value) == "string" and string.match(value, "^#?%x%x%x%x%x%x$") then
 			return Color3.fromHex(value)
@@ -324,9 +484,68 @@ local function decode(value: any, current: any, refs: boolean?): any
 		local n = need(numbers(value), { 1, 2 }, "NumberRange")
 		return NumberRange.new(n[1], n[2] or n[1])
 	elseif kind == "NumberSequence" then
-		return NumberSequence.new(need(numbers(value), { 1 }, "NumberSequence")[1])
+		-- [[time, value, envelope], ...], or numbers: one, start and end, or what encode writes, a
+		-- time, value and envelope per keypoint.
+		local list = keypointList(value)
+		local n = if list then {} else numbers(value)
+		if list then
+			for _, each in list do
+				local point = numbers(each)
+				table.insert(n, point[1] or 0)
+				table.insert(n, point[2] or 0)
+				table.insert(n, point[3] or 0)
+			end
+		end
+		if #n == 1 or #n == 2 then
+			return NumberSequence.new(n[1], n[2] or n[1])
+		elseif #n >= 6 and #n % 3 == 0 then
+			local points = {}
+			for index = 1, #n, 3 do
+				table.insert(points, NumberSequenceKeypoint.new(n[index], n[index + 1], n[index + 2]))
+			end
+			return NumberSequence.new(points)
+		end
+		error(`a NumberSequence is {FORMS.NumberSequence}; got {#n} numbers`, 0)
 	elseif kind == "ColorSequence" then
+		-- [[time, color], ...], a color, or what encode writes: time, r, g, b, envelope per keypoint.
+		local list = keypointList(value)
+		if list then
+			local points = {}
+			for _, each in list do
+				if type(each[1]) ~= "number" or each[2] == nil then
+					error(`a ColorSequence is {FORMS.ColorSequence}`, 0)
+				end
+				table.insert(points, ColorSequenceKeypoint.new(each[1], decode(each[2], Color3.new())))
+			end
+			return ColorSequence.new(points)
+		end
+		local n = if type(value) == "string" and string.find(value, "^#") then {} else numbers(value)
+		if #n >= 10 and #n % 5 == 0 then
+			local points = {}
+			for index = 1, #n, 5 do
+				local color = Color3.new(n[index + 1], n[index + 2], n[index + 3])
+				table.insert(points, ColorSequenceKeypoint.new(n[index], color))
+			end
+			return ColorSequence.new(points)
+		end
 		return ColorSequence.new(decode(value, Color3.new()))
+	elseif kind == "PhysicalProperties" then
+		local n = numbers(value)
+		if #n == 3 then
+			return PhysicalProperties.new(n[1], n[2], n[3])
+		elseif #n >= 5 then
+			return PhysicalProperties.new(n[1], n[2], n[3], n[4], n[5])
+		end
+		error(`PhysicalProperties are {FORMS.PhysicalProperties}; got {#n} numbers`, 0)
+	elseif kind == "Vector3int16" then
+		local n = need(numbers(value), { 3 }, "Vector3int16")
+		return Vector3int16.new(n[1], n[2], n[3])
+	elseif kind == "Faces" then
+		return Faces.new(table.unpack(namedItems(value, "Faces", FACES, Enum.NormalId)))
+	elseif kind == "Axes" then
+		return Axes.new(table.unpack(namedItems(value, "Axes", AXES, Enum.Axis)))
+	elseif kind == "Content" and type(value) == "string" then
+		return Content.fromUri(string.match(value, "^Content%((.*)%)$") or value)
 	elseif kind == "Font" and type(value) == "string" then
 		-- "Font(rbxasset://fonts/families/GothamSSm.json, Bold, Normal)" as encode writes it, a
 		-- family's asset id, or a name ("Gotham").
@@ -397,26 +616,32 @@ local function bounded(value: any, default: number, most: number): number
 end
 
 -- `children` with siblings of the same name and class together, in order: a path names only the
--- first of them anyway.
-local function grouped(children: { Instance }): { { first: Instance, count: number } }
-	local groups, byKey = {}, {}
+-- first of them anyway. Each group also says how many siblings share its name (`named`, any class)
+-- and where its first one is among them (`nth`), as "Name[n]" counts them.
+local function grouped(children: { Instance }): { { first: Instance, count: number, named: number, nth: number } }
+	local groups, byKey, named = {}, {}, {}
 	for _, child in children do
+		named[child.Name] = (named[child.Name] or 0) + 1
 		local key = child.Name .. "\0" .. child.ClassName
 		local group = byKey[key]
 		if group then
 			group.count += 1
 		else
-			group = { first = child, count = 1 }
+			group = { first = child, count = 1, named = 0, nth = named[child.Name] }
 			byKey[key] = group
 			table.insert(groups, group)
 		end
+	end
+	for _, group in groups do
+		group.named = named[group.first.Name]
 	end
 	return groups
 end
 
 -- The tree under `path` (the main services without one), `depth` levels down, at most `limit`
 -- nodes. A node whose children are not shown counts them in `more`. Siblings of the same name and
--- class show once with their `count`, not opened.
+-- class show once with their `count`, not opened. Where siblings of other classes share a name, each
+-- says where it is among them (`nth`), and a group how many share it (`named`).
 function handlers.tree(args)
 	local depth = bounded(args.depth, 2, 10)
 	local budget = bounded(args.limit, 200, MAX_NODES)
@@ -424,7 +649,7 @@ function handlers.tree(args)
 		budget -= 1
 		local entry = brief(instance)
 		entry.path = nil
-		entry.name = instance.Name
+		entry.name = escaped(instance.Name)
 		local children = instance:GetChildren()
 		if level >= depth or budget <= 0 then
 			entry.more = if #children > 0 then #children else nil
@@ -444,9 +669,12 @@ function handlers.tree(args)
 			if group.count > 1 then
 				budget -= 1
 				local first = group.first
-				table.insert(shownChildren, { name = first.Name, class = first.ClassName, count = group.count })
+				local shownGroup = { name = escaped(first.Name), class = first.ClassName, count = group.count, named = group.named }
+				table.insert(shownChildren, shownGroup)
 			else
-				table.insert(shownChildren, node(group.first, level + 1))
+				local child = node(group.first, level + 1)
+				child.nth = if group.named > 1 then group.nth else nil
+				table.insert(shownChildren, child)
 			end
 		end
 		entry.children = if #shownChildren > 0 then shownChildren else nil
@@ -492,16 +720,29 @@ local function patternOf(find: any, match: any): string
 	error("match is exact, any_case or pattern", 0)
 end
 
+-- Whether ReflectionService knows a class named `name`. IsA with a name it does not know is just
+-- false, so a misspelled class would find nothing. Where it answers nothing for Part either, every
+-- name counts as known.
+local function knownClass(name: string): boolean
+	local function has(class: string): boolean
+		local ok, properties = pcall(ReflectionService.GetPropertiesOfClass, ReflectionService, class)
+		return ok and type(properties) == "table" and next(properties) ~= nil
+	end
+	return has(name) or not has("Part")
+end
+
 -- Instances under `under` (the main services without it) whose name contains `name` (any case),
--- that are a `class` (IsA), and, for scripts, whose Source has a line matching `source` (see
--- patternOf: plain text unless `match` says otherwise); with `source`, the matching lines. At most
--- `limit`; `total` counts them all.
+-- that are a `class` (IsA), have the CollectionService `tag`, have the `attribute`, and, for
+-- scripts, whose Source has a line matching `source` (see patternOf: plain text unless `match`
+-- says otherwise); with `source`, the matching lines. At most `limit`; `total` counts them all.
 function handlers.search(args)
 	local name = if type(args.name) == "string" then string.lower(args.name) else nil
 	local class = if type(args.class) == "string" then args.class else nil
+	local tag = if type(args.tag) == "string" and args.tag ~= "" then args.tag else nil
+	local attribute = if type(args.attribute) == "string" and args.attribute ~= "" then args.attribute else nil
 	local source = if type(args.source) == "string" and args.source ~= "" then patternOf(args.source, args.match) else nil
-	if not name and not class and not source then
-		error("search needs name, class or source", 0)
+	if not name and not class and not tag and not attribute and not source then
+		error("search needs name, class, tag, attribute or source", 0)
 	end
 	local limit = bounded(args.limit, 50, MAX_RESULTS)
 	local found, total = {}, 0
@@ -510,6 +751,9 @@ function handlers.search(args)
 			return
 		end
 		if class and not instance:IsA(class) then
+			return
+		end
+		if (tag and not instance:HasTag(tag)) or (attribute and instance:GetAttribute(attribute) == nil) then
 			return
 		end
 		local lines = nil
@@ -553,11 +797,15 @@ function handlers.search(args)
 			visit(each)
 		end
 	end
+	-- Nothing found may be a misspelled class.
+	if total == 0 and class and not knownClass(class) then
+		error(`No class is named {class}; class takes a class name, such as BasePart or Script`, 0)
+	end
 	return { results = found, total = total }
 end
 
--- A class's shown properties as a new instance of it has them, encoded; nil for a class Studio
--- cannot create (a service, Terrain).
+-- A class's shown properties as a new instance of it has them, as encodedText writes them; nil
+-- for a class Studio cannot create (a service, Terrain).
 local defaults: { [string]: { [string]: any } | false } = {}
 local function defaultsOf(className: string): { [string]: any }?
 	local known = defaults[className]
@@ -573,7 +821,7 @@ local function defaultsOf(className: string): { [string]: any }?
 		for _, name in propertyNames(className) do
 			local readable, value = read(fresh, name)
 			if readable then
-				values[name] = encode(value)
+				values[name] = encodedText(value)
 			end
 		end
 		fresh:Destroy()
@@ -655,7 +903,7 @@ function handlers.inspect(args)
 		if type(name) == "string" and (named or not mirrored(instance, name)) then
 			local ok, value = read(instance, name)
 			local shown = if ok then encode(value) else `(cannot read: {value})`
-			if fresh and ok and fresh[name] == shown then
+			if fresh and ok and fresh[name] == encodedText(value) then
 				hidden += 1
 			else
 				properties[name] = shown
@@ -681,7 +929,8 @@ function handlers.inspect(args)
 			table.insert(childNames, "...")
 			break
 		end
-		table.insert(childNames, if group.count > 1 then `{group.first.Name} x{group.count}` else group.first.Name)
+		local name = escaped(group.first.Name)
+		table.insert(childNames, if group.count > 1 then `{name} x{group.count}` else name)
 	end
 	result.childNames = if #childNames > 0 then childNames else nil
 	if instance:IsA("LuaSourceContainer") then
@@ -755,6 +1004,8 @@ local SESSION = string.sub(HttpService:GenerateGUID(false), 1, 8)
 local changeCount = 0
 -- The ops of the change running now, nil when none is recorded (a playtest, a read, a revert).
 local recording: { any }? = nil
+-- The undo step of the change running now, nil when it has none (a playtest, a read).
+local openStep: string? = nil
 
 local function note(op: { [string]: any })
 	if recording then
@@ -776,7 +1027,7 @@ local function described(op: any): { [string]: any }
 	if kind == "created" then
 		return { op = "created", path = pathOf(op.instance), class = op.instance.ClassName, count = op.count }
 	elseif kind == "removed" then
-		return { op = "removed", path = pathOf(op.parent) .. "/" .. op.instance.Name, class = op.instance.ClassName }
+		return { op = "removed", path = pathOf(op.parent) .. "/" .. escaped(op.instance.Name), class = op.instance.ClassName }
 	elseif kind == "moved" then
 		return { op = "moved", path = pathOf(op.instance), class = op.instance.ClassName, from = pathOf(op.from) }
 	elseif kind == "source" then
@@ -816,8 +1067,9 @@ local function changeable(instance: Instance, children: boolean?)
 	if synced then
 		error(
 			`{pathOf(instance)} comes from the files, and this Studio does not send edits back to them (two-way \z
-			sync is off, or another Studio syncs in Team Create), so this change would only live in Studio. Edit \z
-			its files instead.`,
+			sync is off, or another Studio holds the sync in Team Create), so this change would only live in \z
+			Studio. Edit its file instead; a binary model file (.rbxm) changes only through two-way sync, which \z
+			the user turns on in Hangar.`,
 			0
 		)
 	end
@@ -829,10 +1081,39 @@ local function guardRoot(instance: Instance)
 	end
 end
 
--- Set properties ({Name = value}), attributes ({name = value}; `unset` names those to remove, as
--- JSON null does not survive into a table) and tags (the whole list) on `instance`.
+-- An attribute's value from JSON: a new one given as [x, y, z] or [x, y] is a Vector3 or Vector2,
+-- since an attribute cannot hold a table.
+local function attributeValue(value: any, current: any): any
+	if current == nil and type(value) == "table" and (#value == 2 or #value == 3) then
+		local n = numbers(value)
+		if #n == #value then
+			return if #n == 3 then Vector3.new(n[1], n[2], n[3]) else Vector2.new(n[1], n[2])
+		end
+	end
+	return decode(value, current)
+end
+
+-- Set properties ({Name = value}; `clear` names those to set to nil, such as a PrimaryPart),
+-- attributes ({name = value}; `unset` names those to remove) and tags (the whole list) on
+-- `instance`. JSON null does not survive into a table, so nulls travel as `clear` and `unset`.
 local function apply(instance: Instance, args): { string }
 	local changed = {}
+	if type(args.clear) == "table" then
+		for _, name in args.clear do
+			local readable, current = read(instance, name)
+			if type(name) ~= "string" or not readable then
+				error(`{instance.ClassName} has no readable property {tostring(name)}`, 0)
+			end
+			local ok, problem = pcall(function()
+				(instance :: any)[name] = nil
+			end)
+			if not ok then
+				error(`Could not clear {name}: {problem}`, 0)
+			end
+			note({ kind = "set", instance = instance, name = name, before = current, after = nil })
+			table.insert(changed, name)
+		end
+	end
 	if type(args.properties) == "table" then
 		for name, value in args.properties do
 			if type(name) ~= "string" then
@@ -859,7 +1140,9 @@ local function apply(instance: Instance, args): { string }
 	if type(args.attributes) == "table" then
 		for name, value in args.attributes do
 			local current = instance:GetAttribute(name)
-			local ok, problem = pcall(instance.SetAttribute, instance, name, decode(value, current))
+			local ok, problem = pcall(function()
+				instance:SetAttribute(name, attributeValue(value, current))
+			end)
 			if not ok then
 				error(`Could not set attribute {name}: {problem}`, 0)
 			end
@@ -1059,7 +1342,11 @@ local function loadAsset(asset: any): { Instance }
 		return game:GetObjects(`rbxassetid://{id}`)
 	end)
 	if not ok then
-		error(`Could not load asset {id}: {objects}`, 0)
+		error(
+			`Could not load asset {id}: {objects}. Models, meshes and packages insert; audio, images, video and \z
+			fonts are used by their id instead, such as a Sound's SoundId.`,
+			0
+		)
 	end
 	return objects
 end
@@ -1069,7 +1356,7 @@ local function pathInAsset(instance: Instance): string
 	local names = {}
 	local at: Instance? = instance
 	while at do
-		table.insert(names, 1, at.Name)
+		table.insert(names, 1, escaped(at.Name))
 		at = at.Parent
 	end
 	return table.concat(names, "/")
@@ -1193,13 +1480,17 @@ local function writeSource(instance: Instance, text: string)
 	end
 end
 
--- Replace a script's whole source.
+-- Replace a script's whole source. With `expect`, only while the source is still that text (what
+-- the edit started from), so a change made meanwhile is never overwritten.
 function handlers.write(args)
 	local instance = resolve(args.path)
 	local before = sourceOf(instance) -- fails for what is not a script
 	changeable(instance)
 	if type(args.source) ~= "string" then
 		error("write needs source", 0)
+	end
+	if args.expect ~= nil and args.expect ~= before then
+		error(`{pathOf(instance)} changed while this edit was made, so nothing was written. Read it again, then edit.`, 0)
 	end
 	writeSource(instance, args.source)
 	note({ kind = "source", instance = instance, before = before, after = sourceOf(instance) })
@@ -1223,7 +1514,9 @@ function handlers.batch(args)
 		end
 		local ok, finish = pcall(handlers[action], op)
 		if not ok then
-			error(`Op {index} ({action}) failed, so nothing changed: {finish}`, 0)
+			-- Undone with the undo step in Edit mode; a playtest keeps none.
+			local outcome = if openStep then "so nothing changed" else "and the ops before it stay applied"
+			error(`Op {index} ({action}) failed, {outcome}: {finish}`, 0)
 		end
 		table.insert(finishers, finish)
 	end
@@ -1241,6 +1534,10 @@ end
 local EncodingService = game:GetService("EncodingService")
 local SerializationService = game:GetService("SerializationService")
 
+-- The largest model save sends: base64 makes it a third larger, within the bridge's 30 MB upload.
+-- Load takes 32 MB, which arrives in a poll answer instead.
+local MAX_SAVE_BYTES = 22 * 1024 * 1024
+
 -- Save the instances at `paths` (each with all it holds) as one binary model, posted to /upload as
 -- base64 for the host to write to a file. Edit mode or a playtest's server, where the bridge posts.
 function handlers.save(args)
@@ -1257,6 +1554,10 @@ function handlers.save(args)
 		table.insert(instances, instance)
 	end
 	local data = SerializationService:SerializeInstancesAsync(instances)
+	if buffer.len(data) > MAX_SAVE_BYTES then
+		local size = math.ceil(buffer.len(data) / (1024 * 1024))
+		error(`These come to {size} MB as a model; save takes up to 22 MB (load takes 32). Save them in parts.`, 0)
+	end
 	local ok, problem = upload({ data = buffer.tostring(EncodingService:Base64Encode(data)), count = #instances })
 	if not ok then
 		error(`Hangar did not take the model: {problem}`, 0)
@@ -1366,7 +1667,8 @@ function handlers.leave(_args)
 	if not service:CanLeaveTest() then
 		error("This client cannot leave the playtest (a solo playtest ends with stop)", 0)
 	end
-	task.defer(function()
+	-- Half a second on, so this answer reaches the server before the client goes.
+	task.delay(0.5, function()
 		service:LeaveTest()
 	end)
 	return { leaving = (Players.LocalPlayer :: Player).Name }
@@ -1395,8 +1697,8 @@ local function virtual(): any
 		local ok, made = pcall(function()
 			return (UserInputService :: any):CreateVirtualInput()
 		end)
-		if not ok then
-			error(`This Studio cannot simulate input: {made}`, 0)
+		if not ok or made == nil then
+			error(`This Studio cannot simulate input: {if ok then "Roblox did not make it" else made}`, 0)
 		end
 		virtualInput = made
 	end
@@ -1417,6 +1719,108 @@ local function keyCode(name: any): Enum.KeyCode
 		error(`{tostring(name)} is not a KeyCode name (W, Space, E, LeftShift, One, Return...)`, 0)
 	end
 	return key
+end
+
+-- Roblox's refusal of input `name` (a key or button), with what to do about it.
+local function refused(name: string, problem: string): string
+	if string.find(problem, "core action", 1, true) then
+		return `{name} is bound to Roblox's own UI, so input cannot press it. Roblox keeps Escape, and the `
+			.. "number keys One to Zero while the default Backpack hotbar is on (StarterGui:SetCoreGuiEnabled("
+			.. "Enum.CoreGuiType.Backpack, false) frees them). Use another key, or call the game's code with run_luau."
+	end
+	return problem
+end
+
+-- Press (`isDown`) or release `name` through `send`. Roblox throws when a key or button is already in
+-- that state, so a press of one already down releases it first, and a release of one already up does
+-- nothing: presses and releases always pair up.
+local function sendState(name: string, isDown: boolean, send: (boolean) -> ())
+	local ok, problem = pcall(send, isDown)
+	if not ok and string.find(tostring(problem), "duplicate", 1, true) then
+		if not isDown then
+			return
+		end
+		ok, problem = pcall(function()
+			send(false)
+			send(true)
+		end)
+	end
+	if not ok then
+		error(refused(name, tostring(problem)), 0)
+	end
+end
+
+local function sendKey(input: any, key: Enum.KeyCode, isDown: boolean)
+	sendState(key.Name, isDown, function(down)
+		input:SendKey(down, key)
+	end)
+end
+
+-- The keys a player holds to walk each of eight ways, clockwise from forward: forward, forward and
+-- right, right, and so on round.
+local WALK_KEYS = {
+	{ Enum.KeyCode.W },
+	{ Enum.KeyCode.W, Enum.KeyCode.D },
+	{ Enum.KeyCode.D },
+	{ Enum.KeyCode.S, Enum.KeyCode.D },
+	{ Enum.KeyCode.S },
+	{ Enum.KeyCode.S, Enum.KeyCode.A },
+	{ Enum.KeyCode.A },
+	{ Enum.KeyCode.W, Enum.KeyCode.A },
+}
+-- Within this many studs of `to`, walk has arrived.
+local ARRIVED = 1
+
+-- The walking keys for `direction` (flat, in the world), seen from the camera as the player's
+-- controls see them.
+local function walkKeys(direction: Vector3): { Enum.KeyCode }
+	local view = workspace.CurrentCamera.CFrame
+	-- A camera looking straight down walks the way its top points.
+	local look = if math.abs(view.LookVector.Y) > 0.99 then view.UpVector else view.LookVector
+	local forward = Vector3.new(look.X, 0, look.Z).Unit
+	local right = Vector3.new(-forward.Z, 0, forward.X)
+	local turn = math.atan2(direction:Dot(right), direction:Dot(forward))
+	return WALK_KEYS[math.round(turn / (math.pi / 4)) % 8 + 1]
+end
+
+-- Hold the walking keys toward what `toward` answers each frame, until it answers nil (arrived) or
+-- `seconds` pass, then let go of every key whatever happened. Whether it arrived.
+local function steer(input: any, seconds: number, toward: () -> Vector3?): boolean
+	local held: { [Enum.KeyCode]: boolean } = {}
+	local deadline = os.clock() + seconds
+	local ok, arrived = pcall(function()
+		while os.clock() < deadline do
+			local direction = toward()
+			if not direction then
+				return true
+			end
+			local wanted = {}
+			for _, key in walkKeys(direction) do
+				wanted[key] = true
+			end
+			for key in held do
+				if not wanted[key] then
+					held[key] = nil
+					sendKey(input, key, false)
+				end
+			end
+			for key in wanted do
+				if not held[key] then
+					held[key] = true
+					sendKey(input, key, true)
+				end
+			end
+			task.wait()
+		end
+		return false
+	end)
+	for key in held do
+		pcall(sendKey, input, key, false)
+	end
+	if not ok then
+		error(arrived, 0)
+	end
+	return arrived
 end
 
 -- A position in the client's last render, as viewport pixels.
@@ -1449,55 +1853,52 @@ end
 -- the user's own cursor never moves. `action`: key (tap `key`, held `hold` seconds, 0.1 by
 -- default), key_down, key_up, text (typed into the focused TextBox), click, mouse_down, mouse_up
 -- (`button` left, right or middle at x, y), move (the mouse to x, y), scroll (`wheel` notches at x,
--- y), walk (the character to `to` [x, y, z], or along `direction` [x, z] for `seconds`).
+-- y), walk (the character to `to` [x, y, z], or along `direction` [x, z] for `seconds`). walk holds
+-- W, A, S and D as a player would, steering each frame, so it moves a character the game's own
+-- controls drive: Humanoid:MoveTo is overridden by any controller that sets Move every frame.
 function handlers.input(args)
 	inPlaytest("client")
 	local action = args.action
+	local input = virtual()
 	if action == "walk" then
-		local humanoid, root = character()
+		local _, root = character()
 		local seconds = if type(args.seconds) == "number" then math.clamp(args.seconds, 0, 30) else nil
+		local function standing()
+			if not root.Parent then
+				error("The character was removed while it walked", 0)
+			end
+		end
 		if args.to ~= nil then
 			local target = decode(args.to, Vector3.zero)
-			local reached = false
-			local done = humanoid.MoveToFinished:Once(function(arrived)
-				reached = arrived
+			local reached = steer(input, seconds or 10, function()
+				standing()
+				local offset = target - root.Position
+				local flat = Vector3.new(offset.X, 0, offset.Z)
+				return if flat.Magnitude > ARRIVED then flat else nil
 			end)
-			humanoid:MoveTo(target)
-			local deadline = os.clock() + (seconds or 10)
-			while not reached and os.clock() < deadline and done.Connected do
-				task.wait(0.05)
-			end
-			done:Disconnect()
 			return { reached = reached, position = placeOf(root) }
 		end
-		-- The player's controls reset Humanoid:Move every frame, so it walks to points along the way
-		-- instead, again before MoveTo gives up after 8 seconds.
 		local flat = decode(args.direction, Vector2.zero)
 		local direction = Vector3.new(flat.X, 0, flat.Y)
 		if direction.Magnitude == 0 then
 			error("direction is [x, z], not zero", 0)
 		end
-		local left = seconds or 1
-		while left > 0 do
-			humanoid:MoveTo(root.Position + direction.Unit * humanoid.WalkSpeed * left)
-			local step = math.min(left, 7)
-			task.wait(step)
-			left -= step
-		end
-		humanoid:MoveTo(root.Position)
+		steer(input, seconds or 1, function()
+			standing()
+			return direction
+		end)
 		return { position = placeOf(root) }
 	end
-	local input = virtual()
 	if action == "key" or action == "key_down" or action == "key_up" then
 		local key = keyCode(args.key)
 		if action ~= "key_up" then
-			input:SendKey(true, key)
+			sendKey(input, key, true)
 		end
 		if action == "key" then
 			task.wait(if type(args.hold) == "number" then math.clamp(args.hold, 0, 10) else 0.1)
 		end
 		if action ~= "key_down" then
-			input:SendKey(false, key)
+			sendKey(input, key, false)
 		end
 	elseif action == "text" then
 		if type(args.text) ~= "string" then
@@ -1510,14 +1911,17 @@ function handlers.input(args)
 			error("button is left, right or middle", 0)
 		end
 		local position = at(args)
+		local function send(down: boolean)
+			input:SendMouseButton(position, button, down)
+		end
 		if action ~= "mouse_up" then
-			input:SendMouseButton(position, button, true)
+			sendState(button.Name, true, send)
 		end
 		if action == "click" then
 			task.wait(0.05)
 		end
 		if action ~= "mouse_down" then
-			input:SendMouseButton(position, button, false)
+			sendState(button.Name, false, send)
 		end
 	elseif action == "move" then
 		input:SendMousePosition(at(args))
@@ -1543,13 +1947,15 @@ local NETWORK_KEYS = {
 	"InboundNetworkLossPercent",
 	"OutboundNetworkLossPercent",
 }
--- Round-trip delay, jitter and loss each way; Roblox caps simulated loss at 0.5 percent.
+-- Round-trip delay, jitter and loss each way; Roblox caps simulated loss at 0.5 percent. off (or
+-- false) simulates nothing, whatever Studio's own settings hold.
 local NETWORK_PROFILES = {
+	off = { 0, 0, 0, 0, 0, 0 },
 	great = { 15, 15, 0, 0, 0, 0 },
 	good = { 50, 50, 10, 10, 0, 0 },
 	poor = { 150, 150, 100, 100, 0.5, 0.5 },
 }
--- What this DataModel had before the first simulate, so off and resetSimulation can put it back:
+-- What this DataModel had before the first simulate, so resetSimulation can put it back:
 -- network settings are Studio's own, saved with its settings, and outlive the playtest otherwise.
 local savedNetwork: { [string]: number }? = nil
 
@@ -1580,8 +1986,8 @@ local function networkState(): { [string]: any }
 end
 
 local function setNetwork(wanted: any)
-	if wanted == "off" then
-		return restoreNetwork()
+	if wanted == false then
+		wanted = "off"
 	end
 	local network = settings():GetService("NetworkSettings") :: any
 	savedNetwork = savedNetwork or networkState()
@@ -1599,15 +2005,31 @@ local function setNetwork(wanted: any)
 			values[key] = if string.find(key, "Loss") then math.min(value, 0.5) else value
 		end
 	else
-		error("network is great, good, poor, off, or an object of NetworkSettings values", 0)
+		error("network is great, good, poor, off (or false), or an object of NetworkSettings values", 0)
 	end
 	for key, value in values do
 		network[key] = value
 	end
 end
 
--- Apply a device: a built-in device id, "off", or {id, orientation, resolution = [w, h],
--- density, scaling} (enum names for orientation and scaling).
+-- The simulator's device ids, as Tools.setDevice takes them.
+local function deviceIds(): { string }
+	local ids = {}
+	for _, entry in simulator():GetDeviceListAsync() do
+		local each = if type(entry) == "table" then (entry.DeviceId or entry.Id or entry[1]) else entry
+		table.insert(ids, tostring(each))
+	end
+	return ids
+end
+
+-- Devices by the words agents use for them, each a common one of its kind.
+local DEVICES = { phone = "iphone_14", tablet = "ipad_10th_generation", desktop = "average_windows", console = "xbox" }
+
+-- Orientations by the words agents use for them.
+local ORIENTATIONS = { landscape = "LandscapeLeft", portrait = "Portrait" }
+
+-- Apply a device: a built-in device id (or phone, tablet, desktop, console), "off", or {id,
+-- orientation, resolution = [w, h], density, scaling} (enum names for orientation and scaling). An unknown id's error lists them.
 function Tools.setDevice(device: any)
 	local service = simulator()
 	savedDevice = savedDevice or tostring(service:GetDeviceAsync())
@@ -1620,10 +2042,29 @@ function Tools.setDevice(device: any)
 		error("device is a device id, off, or {id, orientation, resolution, density, scaling}", 0)
 	end
 	if spec.id ~= nil then
-		service:SetDeviceAsync(tostring(spec.id))
+		local id = tostring(spec.id)
+		id = DEVICES[string.lower(id)] or id
+		local ok, problem = pcall(function()
+			service:SetDeviceAsync(id)
+		end)
+		if not ok then
+			local listed, ids = pcall(deviceIds)
+			if listed and not table.find(ids, id) then
+				error(
+					`{id} is not a device id. A listed one with resolution [w, h] makes any size. Device ids: `
+						.. table.concat(ids, ", "),
+					0
+				)
+			end
+			error(problem, 0)
+		end
 	end
 	if spec.orientation ~= nil then
-		service:SetOrientationAsync(decode(spec.orientation, Enum.ScreenOrientation.LandscapeLeft))
+		local orientation = spec.orientation
+		if type(orientation) == "string" then
+			orientation = ORIENTATIONS[string.lower(orientation)] or orientation
+		end
+		service:SetOrientationAsync(decode(orientation, Enum.ScreenOrientation.LandscapeLeft))
 	end
 	if spec.resolution ~= nil then
 		local size = decode(spec.resolution, Vector2.zero)
@@ -1659,12 +2100,7 @@ local function deviceState(list: boolean?): { [string]: any }
 		end
 	end
 	if list then
-		local ids = {}
-		for _, entry in service:GetDeviceListAsync() do
-			local each = if type(entry) == "table" then (entry.DeviceId or entry.Id or entry[1]) else entry
-			table.insert(ids, tostring(each))
-		end
-		state.devices = ids
+		state.devices = deviceIds()
 	end
 	return state
 end
@@ -1794,6 +2230,11 @@ function handlers.profile(args)
 		table.insert(top, rows[index])
 	end
 	return { seconds = seconds, functions = top, total = #rows, skipped = skipped, raw = if args.raw then json else nil }
+end
+
+-- Bridge 21: a MicroProfiler capture or dump, summed up (MicroProfiler.luau, loaded on first use).
+function handlers.microprofiler(args)
+	return require(script.Parent.MicroProfiler).run(args, Tools.state.upload)
 end
 
 -- Memory by DeveloperMemoryTag in MB, as the Developer Console shows it, `tags` only when given.
@@ -2107,7 +2548,7 @@ local function undo(op: any, state: { parents: { [Instance]: any }, values: { [I
 			return instance:GetAttribute(op.name)
 		end)
 		if value ~= op.after then
-			error(`{path}'s attribute {op.name} changed since ({tostring(encode(value))} now)`, 0)
+			error(`{path}'s attribute {op.name} changed since ({encodedText(value)} now)`, 0)
 		end
 		set(`attribute {op.name}`, op.before, function()
 			instance:SetAttribute(op.name, op.before)
@@ -2117,7 +2558,7 @@ local function undo(op: any, state: { parents: { [Instance]: any }, values: { [I
 			return select(2, read(instance, op.name))
 		end)
 		if value ~= op.after then
-			error(`{path}'s {op.name} changed since ({tostring(encode(value))} now)`, 0)
+			error(`{path}'s {op.name} changed since ({encodedText(value)} now)`, 0)
 		end
 		set(op.name, op.before, function()
 			local target: any = instance
@@ -2201,10 +2642,18 @@ function Tools.run(args)
 	end
 	local label = if tool == "revert" then "Hangar revert" else "Hangar MCP"
 	local undoStep = if edit and CHANGES[tool] then ChangeHistoryService:TryBeginRecording(label) else nil
+	-- A batch is all or nothing only as one undo step, which Studio refuses while it records another.
+	if edit and tool == "batch" and not undoStep then
+		error("Studio is recording another change (a drag, or another plugin), so this batch could not be one undo step. Try again.", 0)
+	end
+	openStep = undoStep
 	recording = if edit and CHANGES[tool] and tool ~= "revert" then {} else nil
+	strict = CHANGES[tool] == true or args.strict == true
 	local ok, result = pcall(handler, args)
+	strict = false
 	local ops = recording
 	recording = nil
+	openStep = nil
 	if undoStep then
 		local operation = if ok then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
 		ChangeHistoryService:FinishRecording(undoStep, operation)
@@ -2221,6 +2670,17 @@ function Tools.run(args)
 		return answer
 	end
 	return result
+end
+
+-- The bridge stopped the tool running now, past its time: undo its change, as a failed one is.
+function Tools.cancel()
+	strict = false
+	recording = nil
+	local step = openStep
+	openStep = nil
+	if step then
+		ChangeHistoryService:FinishRecording(step, Enum.FinishRecordingOperation.Cancel)
+	end
 end
 
 return Tools

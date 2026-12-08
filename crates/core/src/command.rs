@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Account, Action, Agent, AgentId, Decision, Env, Keep, Key, Place, PlaceFlag, PlaceIds, Rule, RulePreset, Secret,
+    Account, Action, Agent, AgentId, Decision, Env, Key, Place, PlaceFlag, PlaceIds, Rule, RulePreset, Secret,
     Settings, Studio, SyncMode, Workspace, WorkspaceId,
 };
 
@@ -33,6 +33,18 @@ pub enum Command {
         live: Option<u64>,
         test: Option<u64>,
         folder: Option<PathBuf>,
+    },
+    /// Adds a game for the live experience `live`, named `name`, with places as `AddPlace` adds them,
+    /// each (name, live place ID, folder): a Rojo Manager import's projects of an experience no game
+    /// has. One command, so the places reach the game the command made.
+    AddGame {
+        name: String,
+        live: u64,
+        /// Name, live place ID, folder and chosen project file (see `Place::project`).
+        places: Vec<(String, u64, PathBuf, Option<String>)>,
+        mode: SyncMode,
+        two_way: bool,
+        protected: bool,
     },
     /// The last workspace stays.
     RemoveWorkspace {
@@ -78,6 +90,8 @@ pub enum Command {
         name: String,
         ids: PlaceIds,
         folder: PathBuf,
+        #[serde(default)]
+        project: Option<String>,
         mode: SyncMode,
         two_way: bool,
         protected: bool,
@@ -88,6 +102,9 @@ pub enum Command {
         place: usize,
         ids: PlaceIds,
         folder: PathBuf,
+        /// The project file it syncs from (see `Place::project`); None lets discovery pick.
+        #[serde(default)]
+        project: Option<String>,
         mode: SyncMode,
     },
     RemovePlace {
@@ -101,15 +118,6 @@ pub enum Command {
         place: usize,
         flag: PlaceFlag,
         on: bool,
-    },
-    /// Settles where a place's (or one of its lanes') Studio and files disagree, by
-    /// `Divergence::key`; no keys settles every one. The host's engine only.
-    Resolve {
-        workspace: WorkspaceId,
-        place: String,
-        lane: Option<u8>,
-        keys: Vec<String>,
-        keep: Keep,
     },
     /// Makes a project in `folder` (missing or empty) from the place open in the Studio whose
     /// bridge is `studio` (see `Snapshot::open`), then adds it as the place `name`. The host only;
@@ -149,7 +157,8 @@ pub enum Command {
         event: usize,
         decision: Decision,
     },
-    /// Ends a working agent's session: the host revokes its tools and closes its Studio.
+    /// Ends the session an entry belongs to, working or finished: the host revokes its tools and
+    /// closes its lane's Studio.
     EndSession {
         workspace: WorkspaceId,
         agent: AgentId,
@@ -236,13 +245,27 @@ impl Command {
                 account.workspaces.push(new);
                 Applied::Account
             }
+            Command::AddGame { name, live, places, mode, two_way, protected } => {
+                let mut game = Workspace::new(WorkspaceId(account.next_id()), name.clone(), Some(*live), None);
+                for (place, id, folder, project) in places {
+                    let taken: Vec<String> = game.places.iter().map(|p| p.name.clone()).collect();
+                    let ids = PlaceIds { live: Some(*id), test: None };
+                    let new = Place::new(crate::unique_name(place, &taken), ids, folder.clone(), mode.clone());
+                    game.places.push(Place {
+                        two_way: *two_way,
+                        protected: *protected,
+                        project: project.clone(),
+                        ..new
+                    });
+                }
+                game.reload_skills();
+                account.workspaces.push(game);
+                Applied::Account
+            }
             Command::RemoveWorkspace { workspace: id } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
-                let agents = account.workspaces[index].agents.iter().map(|a| a.id).collect();
-                match account.remove_workspace(index, 0) {
-                    Some(_) => Applied::Removed(agents),
-                    None => Applied::Nothing,
-                }
+                let removed = account.workspaces.remove(index);
+                Applied::Removed(removed.agents.iter().map(|a| a.id).collect())
             }
             Command::SetFolder { workspace: id, folder } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
@@ -293,18 +316,18 @@ impl Command {
                 account.workspaces[index].rules.apply(*preset);
                 Applied::Account
             }
-            Command::AddPlace { workspace: id, name, ids, folder, mode, two_way, protected } => {
+            Command::AddPlace { workspace: id, name, ids, folder, project, mode, two_way, protected } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 let places = &mut account.workspaces[index].places;
                 let taken: Vec<String> = places.iter().map(|p| p.name.clone()).collect();
                 let place = Place::new(crate::unique_name(name, &taken), *ids, folder.clone(), mode.clone());
-                places.push(Place { two_way: *two_way, protected: *protected, ..place });
+                places.push(Place { two_way: *two_way, protected: *protected, project: project.clone(), ..place });
                 Applied::Account
             }
-            Command::EditPlace { workspace: id, place, ids, folder, mode } => {
+            Command::EditPlace { workspace: id, place, ids, folder, project, mode } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
                 let Some(p) = account.workspaces[index].places.get_mut(*place) else { return Applied::Nothing };
-                (p.ids, p.folder, p.mode) = (*ids, folder.clone(), mode.clone());
+                (p.ids, p.folder, p.project, p.mode) = (*ids, folder.clone(), project.clone(), mode.clone());
                 Applied::Account
             }
             Command::RemovePlace { workspace: id, place } => {
@@ -356,7 +379,6 @@ impl Command {
                 with_agent(account, *id, *agent, |a| a.revoke_allow(*action, *env))
             }
             Command::Sync { .. }
-            | Command::Resolve { .. }
             | Command::ImportPlace { .. }
             | Command::ClearNotice
             | Command::Notice { .. }
@@ -391,7 +413,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{Action, ApprovalState, Ask, Env, EventKind, NewPlaces, NewStudios, Outcome, Phase, SyncTool, demo};
+    use crate::{
+        Action, ApprovalState, Ask, Env, EventKind, NewPlaces, NewStudios, Outcome, Phase, Scopes, SyncTool, demo,
+    };
 
     fn account() -> (Account, SystemTime) {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
@@ -415,14 +439,10 @@ mod tests {
         assert_eq!(account.workspaces[0].id, second);
         let rule = Command::SetRule { workspace: first, env: Env::Live, action: Action::Publish, rule: Rule::Deny };
         assert_eq!(rule.apply(&mut account, now), Applied::Nothing);
-        // The last workspace stays.
-        let third = account.workspaces[1].id;
-        Command::RemoveWorkspace { workspace: third }.apply(&mut account, now);
-        assert_eq!(Command::RemoveWorkspace { workspace: second }.apply(&mut account, now), Applied::Nothing);
 
         let ids = PlaceIds { live: Some(1), test: None };
         // A name the workspace has, in any case, is numbered: two worktrees of one game share a folder name.
-        let add = NewPlaces::default().add(second, "main".into(), ids, "C:/MyGame-2".into(), None);
+        let add = NewPlaces::default().add(second, "main".into(), ids, "C:/MyGame-2".into(), None, None);
         assert_eq!(add.apply(&mut account, now), Applied::Account);
         assert_eq!(account.workspaces[0].places.last().unwrap().name, "main 2");
     }
@@ -467,7 +487,7 @@ mod tests {
         let ids = PlaceIds { live: Some(123456), test: None };
         let mine = NewPlaces { sync: SyncTool::Argon, two_way: false, protected: false };
         assert_eq!(
-            mine.add(workspace, "Docks".into(), ids, "C:/MyGame/Docks".into(), None).apply(&mut account, now),
+            mine.add(workspace, "Docks".into(), ids, "C:/MyGame/Docks".into(), None, None).apply(&mut account, now),
             Applied::Account
         );
         let docks = account.workspaces[0].places.last().unwrap();
@@ -475,13 +495,13 @@ mod tests {
         assert!(!account.workspaces[0].protects(docks), "a live place starts unprotected when the user says so");
 
         // A tool the folder asked for wins over the default; the switches still come from it.
-        let add = mine.add(workspace, "Harbor".into(), ids, "C:/MyGame/Harbor".into(), Some(SyncMode::Rojo));
+        let add = mine.add(workspace, "Harbor".into(), ids, "C:/MyGame/Harbor".into(), None, Some(SyncMode::Rojo));
         add.apply(&mut account, now);
         let harbor = account.workspaces[0].places.last().unwrap();
         assert_eq!((&harbor.mode, harbor.two_way), (&SyncMode::Rojo, false));
 
         NewPlaces::default()
-            .add(workspace, "Market".into(), ids, "C:/MyGame/Market".into(), None)
+            .add(workspace, "Market".into(), ids, "C:/MyGame/Market".into(), None, None)
             .apply(&mut account, now);
         let market = account.workspaces[0].places.last().unwrap();
         assert!(market.two_way && !market.protected && market.mode == SyncMode::Hangar, "files reach a new live place");
@@ -506,7 +526,8 @@ mod tests {
         // Asking for an approval brings it back, so nothing waits unseen.
         let index = account.workspaces[0].agents.iter().position(|a| a.id == agent).unwrap();
         let keys = account.keys.clone();
-        let ask = Ask { action: Action::Publish, env: Env::Live, target: "Lobby".into(), detail: None };
+        let scopes: Scopes = &[("universe-places", "write")];
+        let ask = Ask { action: Action::Publish, scopes, env: Env::Live, target: "Lobby".into(), detail: None };
         let asked = account.workspaces[0].request(index, &keys, ask, now);
         assert!(matches!(asked, Outcome::Asked(_)));
         assert!(!account.workspaces[0].agents[index].settled);

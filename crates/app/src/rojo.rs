@@ -12,13 +12,19 @@ use hangar_places::install;
 const MAX_PLUGIN: u64 = 32 * 1024 * 1024;
 
 /// Downloads and installs the plugin, with `replace` in place of Rojo Manager's; answers what to show.
-/// Blocks for the download.
-pub fn install(data: &Path, replace: bool) -> Result<String, String> {
+/// The version is the one Rojo answers in `project`, a Rojo place's folder, when there is one: Rokit
+/// pins Rojo per project, and outside one its shim may have none. Blocks for the download.
+pub fn install(data: &Path, replace: bool, project: Option<&Path>) -> Result<String, String> {
     let plugins = install::plugins_dir().ok_or("Studio has no plugins folder here")?;
     let rojo = hangar_core::find_tool("rojo").ok_or("Rojo is not installed. Click Install again once it is.")?;
-    let output = crate::cli::run(&rojo, &["--version"], Duration::from_secs(20))?;
-    let version =
-        version(&output.stdout).ok_or_else(|| format!("Could not read Rojo's version: {}", output.message()))?;
+    let output = crate::cli::run_in(&rojo, &["--version"], Duration::from_secs(20), project)?;
+    let version = version(&output.stdout).ok_or_else(|| {
+        format!(
+            "Could not read Rojo's version: {}. When a project's rokit.toml pins Rojo, run Install tools on a \
+             Rojo place first.",
+            output.message().trim_end_matches('.')
+        )
+    })?;
     let url = format!("https://github.com/rojo-rbx/rojo/releases/download/v{version}/Rojo.rbxm");
     let failed = |e: String| format!("Could not download Rojo {version}'s plugin: {e}");
     let mut response = crate::updates::agent().get(&url).call().map_err(|e| failed(e.to_string()))?;
@@ -73,7 +79,7 @@ const ROKIT: &str = "https://raw.githubusercontent.com/rojo-rbx/rokit/main/scrip
 /// Runs `lines`, each in its folder, in a console that stays until a key is pressed. From a file, so
 /// no path has to survive cmd's quoting twice; `start` gives it a console of its own. On macOS the
 /// file is a shell script Terminal runs.
-fn console(lines: &[(Option<&Path>, &str)]) -> Result<(), String> {
+pub(crate) fn console(lines: &[(Option<&Path>, &str)]) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("Could not start the install: {e}");
     let data = hangar_core::data_dir().ok_or("No data folder found")?;
     std::fs::create_dir_all(&data).map_err(failed)?;

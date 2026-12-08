@@ -22,14 +22,16 @@
 //! engine.set_mute_hidden(true);                         // on by default
 //!
 //! // Targets
-//! engine.add_place("Lobby", folder, Some((place_id, universe_id)), mode)?;  // or None: build a place file
-//! engine.add_lane("Lobby", "a1b2c3d4", lane_folder, mode)?;  // the place's folder in a session's working copy
+//! engine.add_place("Lobby", folder, None, Some((place_id, universe_id)), mode)?;  // or None: build a place file
+//! engine.add_lane("Lobby", "a1b2c3d4", lane_folder, None, mode)?;  // the place's folder in a session's working copy
+//! engine.set_also(&place, Some(test_place_id))?;      // its test place's Studios belong to it too
+//! engine.add_studio("studio:123", StudioPlace::Published { .. }, cwd)?;  // any open Studio, for its tools
 //! engine.set_mode(&id, SyncMode::Rojo)?;               // restarts its sync if it ran
-//! engine.remove_lane("Lobby", "a1b2c3d4")?;            // stops it and closes its Studio; files stay
+//! engine.remove_lane("Lobby", "a1b2c3d4")?;            // stops it and closes its Studio (close_studio)
 //! engine.remove_place("Lobby")?;
 //! lanes::diff_stats(working_copy)?;                    // DiffStats { files, added, removed } against HEAD
 //! engine.targets(); engine.status(&id); engine.logs(&id);
-//! place_file(folder)?;                                 // an rbxl built in process, for publishing
+//! place_file(folder, &mode)?;                          // an rbxl built in process, for publishing
 //!
 //! // Sync (blocking: call off the UI thread)
 //! engine.serve(&id)?;                                  // Hangar: loads and watches; a tool: -> port once it answers
@@ -51,10 +53,14 @@
 //! engine.render(&id, &Render { instance: Some(path), ..Default::default() })?; // framed in Studio's viewport
 //!
 //! // Studio (blocking)
-//! engine.open_studio(&id, hidden)?;                    // syncs first; waits for the bridge and its first sync
-//! engine.launch_studio(&id)?;                          // shown, as it is: no sync, the bridge dormant
+//! engine.open_studio(&id, hidden)?;                    // syncs first; waits for the bridge, never for sync
+//! engine.launch_studio(&id)?;                          // shown, as it is: no sync, no wait
+//! engine.wait_studio(&id)?;                            // until its bridge reports (3 min at most, or it closes)
 //! engine.set_hidden(&id, hidden)?;
-//! engine.close_studio(&id)?;                           // only a Studio Hangar opened
+//! engine.close_studio(&id, discard)?;                  // only a Studio Hangar opened; a lane's saves
+//!                                                      // what lives only there first (bridge 21), as
+//!                                                      // does a place's own on a file Hangar built;
+//!                                                      // any other is asked to close (see `Ending`)
 //! engine.set_idle_close(&id, Some(minutes))?;          // None turns it off
 //!
 //! // Studio tools, through the bridge (blocking)
@@ -63,21 +69,24 @@
 //! engine.start_playtest(&id, Playtest::Play)?;         // Run, or Multiplayer(players): a local
 //!                                                      // server and clients, Studios of their own
 //! engine.stop_playtest(&id)?;
-//! engine.output(&id, since, Level::Warning, 100)?;     // OutputPage { lines, next }; also Event::Output
+//! engine.output(&id, &ReadOutput { .. })?;             // OutputPage { lines, next }; also Event::Output
 //! engine.script_refs(&id, &line.text);                 // Vec<ScriptRef>: the synced files a line names
 //! engine.studio_tool(&id, "tree", args, Context::Edit)?;  // Hangar MCP's Studio tools (bridge 8);
 //!                                                      // Context::Client runs them in a client
 //!
-//! // The bridge plugin, built in process: dormant until its Hangar button is clicked, or until Hangar
-//! // confirms the one-time token open_studio writes into a place file it built (POST /activate).
+//! // The bridge plugin, built in process: connects every Edit Studio for the Studio tools while
+//! // Hangar runs (POST /serves); a place syncs only while its sync runs. open_studio writes a
+//! // one-time token into a place file it built, which Hangar confirms (POST /activate).
 //! install::install_bridge(&install::plugins_dir().unwrap(), &data_dir)?;
 //! install::installed_bridge(&plugins_dir, &data_dir);  // Some(BridgeBuild) once installed
 //!
-//! engine.shutdown();                                   // stops every sync; Studios stay open
+//! engine.close_unclaimed_lanes();                      // LANE_GRACE after start: lanes nobody came back to
+//! engine.shutdown(quit);                               // stops every sync; on quit, closes lane Studios
 //! ```
 //!
 //! Edit-mode Luau and starting a playtest first wait until every Studio of the target has applied
-//! the latest file change (the sync barrier, 10 s at most).
+//! the latest file change (the sync barrier, 10 s at most). With a tool Hangar hears nothing from
+//! (Rojo, Argon, a custom command) syncing it, `engine.barrier` answers `Barrier::Unverified`.
 //!
 //! Events are emitted from engine threads, never while the engine holds a lock, so a handler may call
 //! back into the engine. Errors are plain messages written for people.
@@ -98,11 +107,18 @@ pub mod lanes;
 mod output;
 mod procs;
 mod pull;
+mod studio_mcp;
 mod studio_process;
 #[cfg(windows)]
 mod studio_sound;
+mod unsaved;
+#[cfg(windows)]
+mod video;
 
-pub use engine::{Engine, FIRST_PORT, MAX_IDLE_CLOSE, Status, StudioPlace, StudioState, bridge_port};
+pub use engine::{
+    Barrier, BridgeUpdate, Engine, FIRST_PORT, LANE_GRACE, MAX_IDLE_CLOSE, Status, StudioPlace, StudioState,
+    bridge_port,
+};
 pub use hangar_core::{Level, StudioSync, data_dir};
 pub use hangar_server::{
     BRIDGE_PORT, CHOOSE_BRIDGE, Context, Divergence, DivergenceKind, Event, Keep, LogLine, OutputLine, OutputPage,

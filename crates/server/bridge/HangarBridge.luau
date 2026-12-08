@@ -6,34 +6,45 @@
 -- Sync (Sync.luau), Tools, which runs Hangar MCP's Studio tools (Tools.luau), and Widget, which
 -- draws the Hangar Sync widget (Widget.luau).
 --
--- The bridge is dormant until activated, so Studios nobody connected are left alone: no requests,
--- no loops, only a Hangar toolbar button that opens the Hangar Sync widget. The widget's Connect
--- activates the bridge on the port it shows (remembered, 34881 by default) until Disconnect or the
--- Studio closes. A place file Hangar built for a Studio it opens holds a one-time token (an
+-- An Edit Studio asks the port once as it loads whether to connect (POST /serves). The Hangar app
+-- connects every Studio, for its Studio tools, so agents reach a Studio whether or not its place
+-- syncs: sync itself runs only for a place whose sync is on, and connecting never starts it. While
+-- nothing answers (Hangar is not running) it asks again, further apart each time (up to
+-- MAX_RETRY_SECONDS), so the Studio connects once Hangar starts. hangar-sync and Hangar MCP's own
+-- host say no: there the widget's Connect activates the bridge on the port it shows (remembered,
+-- 34881 by default). Disconnect holds until the Studio closes, a reloaded plugin included.
+-- A place file Hangar built for a Studio it opens holds a one-time token (an
 -- attribute on ServerStorage); the plugin removes it on load and activates once Hangar confirms it.
 -- An active Studio remembers so on CoreGui, which is never saved, so a reloaded plugin (an updated
--- bridge) activates again. A playtest's server is active when its Edit Studio was: ServerStorage's
--- HangarActive attribute comes along into the playtest.
+-- bridge) activates again. A playtest's server is active when its Edit Studio is: it asks the port
+-- (POST /serves, context server), which knows the Edit bridges connected there, so nothing about it
+-- is written into the place, where a save or publish would keep it. A playtest's client never makes
+-- requests.
 --
 -- Each answer names its host ("Hangar", "hangar-sync 0.1.0"), the project, its revision and the
 -- one this Studio applied while it takes file changes, and `pending` divergence counts after a first
 -- match that found Studio and the files apart. The widget shows them; while `pending` is there
 -- nothing syncs until the user picks Use files or Keep Studio (POST /resolve).
 --
--- Once active, the bridge polls Hangar on a fixed local port without pause. Each poll reports the
+-- Once active, the bridge polls Hangar on a fixed local port without pause, backing off the same
+-- way while Hangar does not answer. Each poll reports the
 -- place, the playtest it runs, the bridge version, the last sync revision applied, and how long
 -- this Studio has been idle. An unpublished place (PlaceId 0) is named by its file name, which
 -- Studio gives game.Name when it opens the file (see placeName). Hangar holds the poll until it has
--- something for this Studio, or a few seconds.
+-- something for this Studio, or 50 seconds; when what the poll reports changes (a playtest ends, Rojo
+-- connects, a player joins), the bridge asks Hangar to end the held poll at once (see wake), so an
+-- idle Studio wakes itself and Hangar about once a minute.
 --
--- In Edit mode the answer can carry `hydrate` (Hangar's synced tree, to match), `owned` (the subtrees
+-- In Edit mode the answer can carry `hydrate` (Hangar's synced tree, to match, with `hydrateKeys`,
+-- what its nodes' states cover; see Sync.hydrate), `owned` (the subtrees
 -- Studio owns, for a Studio that opened Hangar's place file) and `sync` (a patch), applied in that
 -- order before any command; their outcome goes back with the next poll. With playtest sync on, a
 -- playtest's server gets `hydrate` and `sync` too, so file edits reach the running game. In Team
 -- Create only one Studio syncs a place: the first to take the lock (an unsaved ObjectValue in
 -- ServerStorage naming its user, as Rojo does); the others report who holds it. `writeback` says whether to
 -- send this Studio's edits back (two-way sync): Sync watches the synced trees and posts the edits to
--- Hangar's /changes, which writes them to files. A command is one of the actions below; its result
+-- Hangar's /changes, which writes them to files; while it is off, Sync only notes them, so closing a
+-- lane never loses them. A command is one of the actions below; its result
 -- goes back with the next poll too. Everything in an answer comes from Hangar's port and is
 -- validated before use.
 --
@@ -47,8 +58,13 @@
 -- Hangar MCP's Studio tools (bridge 8) run in the child ModuleScript Tools: the `tool` action, in
 -- Edit mode or in a playtest's server, and since bridge 18 in its clients.
 --
+-- A command runs in a thread of its own. Since bridge 20 one names the seconds Hangar waits for it,
+-- and one that runs past them (less a margin) is stopped and answered as such, so code that never
+-- returns cannot hold up the poll loop, and with it the Studio and its playtest.
+--
 -- In Edit mode it posts what is selected (synced instances by id) whenever the selection changes,
--- and large results (an export for Import place, a render of the viewport, a saved model) to
+-- and large results (an export for Import place, a render of the viewport, a saved model, and
+-- since bridge 21 what lives only in this Studio, asked as Hangar closes a lane's Studio) to
 -- /upload before answering their command.
 --
 -- In Edit mode and in a playtest's server it also sends Studio's Output to Hangar in small batches
@@ -60,11 +76,11 @@
 -- a Studio process of its own), all through StudioTestService.
 --
 -- In a Studio Hangar hides, Studio moves the user's cursor to the hidden game view when a
--- playtest's client starts with mouse lock on (first person, shift lock). So the playtest's server
--- asks Hangar every few seconds whether to keep the cursor (its Studio is hidden, or its agent
--- asked, as the keep cursor setting allows), and while it says so flags each player and gives them
--- an invisible modal button, which frees the mouse. The client keeps that button, and undoes every
--- mouse lock, because the button does nothing while the right mouse button is down.
+-- playtest's client starts with mouse lock on (first person, shift lock). So each answer to the
+-- playtest's server's poll says whether to keep the cursor (its Studio is hidden, or its agent
+-- asked, as the keep cursor setting allows), and while it says so the server flags each player and
+-- gives them an invisible modal button, which frees the mouse. The client keeps that button, and
+-- undoes every mouse lock, because the button does nothing while the right mouse button is down.
 -- A client's plugins load after its camera script first locks the mouse. In a multiplayer playtest
 -- the server's button is there before that. In a solo one the server's plugin is late too, so the
 -- Edit-mode bridge, which learns from each poll answer (keepCursor) whether a playtest started now
@@ -78,6 +94,7 @@ local HttpService = game:GetService("HttpService")
 local LogService = game:GetService("LogService")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local ScriptEditorService = game:GetService("ScriptEditorService")
 local Selection = game:GetService("Selection")
 local SerializationService = game:GetService("SerializationService")
 local ServerStorage = game:GetService("ServerStorage")
@@ -88,7 +105,10 @@ local Sync = require(script.Sync)
 local Tools = require(script.Tools)
 local Widget = require(script.Widget)
 
-local VERSION = 18
+local VERSION = 21
+-- This build's id, which Hangar writes in when it builds the plugin (BRIDGE_BUILD in plugin.rs). Hangar
+-- counts another build of this VERSION as the one before it.
+local BUILD = ""
 -- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
@@ -96,12 +116,13 @@ local hangarPort = DEFAULT_PORT_HANGAR
 local function url(path: string): string
 	return `http://localhost:{hangarPort}/{path}`
 end
+-- Ask Hangar to end this DataModel's held poll, so the next poll reports what just changed (set below,
+-- once the bridge has its id).
+local wake: () -> () = function() end
 -- Set on each Player in a playtest that keeps the cursor; the client then keeps a ScreenGui of this
 -- name in PlayerGui. Both exist only while the playtest runs.
 local KEEP_CURSOR_ATTRIBUTE = "HangarKeepCursor"
--- How often a playtest's server asks whether to keep the cursor, and how many unanswered asks in a
--- row (Hangar closed) clear the flags.
-local HIDDEN_RECHECK_SECONDS = 2
+-- How many unanswered polls in a row (Hangar closed) clear a playtest server's keep cursor flags.
 local HIDDEN_RECHECK_MISSES = 3
 -- How many mouse locks a playtest's client undoes per frame. A game that locks again each time it is
 -- undone would otherwise run into Roblox's event re-entrancy limit and fill the Output with errors.
@@ -148,10 +169,13 @@ local OUTPUT_KINDS = {
 	[Enum.MessageType.MessageWarning] = "warning",
 	[Enum.MessageType.MessageError] = "error",
 }
--- How long to wait before trying again when Hangar does not answer.
-local RETRY_SECONDS = 5
--- The largest poll Hangar accepts, results included.
-local MAX_POLL_BYTES = 1024 * 1024
+-- How long to wait before trying again when Hangar does not answer, doubling while it stays away up
+-- to the most, so an open Studio connects within seconds of Hangar starting.
+local RETRY_SECONDS, MAX_RETRY_SECONDS = 5, 10
+-- The largest poll Hangar accepts, results included (it takes 32 MB).
+local MAX_POLL_BYTES = 30 * 1024 * 1024
+-- How long before Hangar stops waiting for a command it is stopped, so its answer still arrives.
+local COMMAND_MARGIN = 3
 -- The largest batch of edits sent at once; Hangar accepts 32 MB. A larger one goes edit by edit.
 local MAX_CHANGES_BYTES = 30 * 1024 * 1024
 -- How long a playtest's server waits after answering stop, so the answer reaches Hangar first.
@@ -162,8 +186,14 @@ local MAX_UPLOAD_BYTES = 30 * 1024 * 1024
 local RENDER_WIDTH, MAX_RENDER_WIDTH = 768, 1600
 -- A render of several devices: the most devices, and the widest each image may be.
 local MAX_DEVICES, MATRIX_WIDTH = 6, 768
+-- A storyboard (bridge 21): the most frames, and the longest span in seconds.
+local MAX_FRAMES, MAX_SPAN = 16, 30
 -- How long a viewport capture may take.
 local CAPTURE_TIMEOUT = 10
+-- How long Edit mode waits for the user to answer Studio's screenshot permission prompt.
+local PERMISSION_WAIT = 20
+-- The most base64 text a multiplayer client hands its server per call, in characters.
+local CLIENT_PART = 1024 * 1024
 -- How long selection changes wait to be reported together, and how many instances are reported.
 local SELECTION_DELAY = 0.25
 local MAX_SELECTED = 50
@@ -194,13 +224,16 @@ local PLAYER_FOLDERS = { StarterPlayerScripts = true, StarterCharacterScripts = 
 -- ("Lobby-1a2b3c4d.rbxl") is kept in this attribute on ServerStorage, which goes into the playtest
 -- server along with its attributes.
 local PLACE_ATTRIBUTE = "HangarPlace"
--- On ServerStorage: the one-time token in a place file Hangar built, and whether this Studio's
--- bridge is active, which tells a playtest's server to start its own. ACTIVE_ATTRIBUTE also goes
--- on CoreGui (see start).
+-- On ServerStorage: the one-time token in a place file Hangar built. On CoreGui: whether this
+-- Studio's bridge is active (see activate). Older bridges also put ACTIVE_ATTRIBUTE on
+-- ServerStorage, where a save kept it; the bridge removes it as it loads.
 local TOKEN_ATTRIBUTE = "HangarToken"
 local ACTIVE_ATTRIBUTE = "HangarActive"
 -- On ServerStorage beside the token, and on CoreGui and ServerStorage while active: Hangar's port.
 local PORT_ATTRIBUTE = "HangarPort"
+-- On ServerStorage beside the token in a place file Hangar built over the published place (a
+-- published lane): "published" (see Sync.collect).
+local BASE_ATTRIBUTE = "HangarBase"
 
 -- A port from an attribute, if it is one. A place file Hangar built holds it as text.
 local function portIn(instance: Instance): number?
@@ -210,12 +243,12 @@ local function portIn(instance: Instance): number?
 end
 
 -- Studio puts a plugin's writes made outside a recording into the user's next undo step, so an
--- undo would bring the token back into the place, or take HangarActive, HangarPort or HangarPlace
--- away and leave a playtest's server without Hangar. So ServerStorage's markers go through
--- setMarker, which holds what the bridge last wrote to each, and holdMarkers writes them again
+-- undo would bring the token or an old HangarActive back into the place, or take HangarPort or
+-- HangarPlace away and leave a playtest's server without Hangar. So ServerStorage's markers go
+-- through setMarker, which holds what the bridge last wrote to each, and holdMarkers writes them again
 -- after every undo and redo (an unrecorded write there keeps the redo), as Sync.unstamp does for
--- the HangarIds Sync.collect removed. Only what the bridge wrote is held, so a place nobody
--- connected is never touched.
+-- the HangarIds Sync.collect removed. Only what the bridge wrote is held, so a Studio that never
+-- connected (Hangar was not running) is never touched.
 local REMOVED = {}
 local held: { [string]: any } = {}
 
@@ -265,9 +298,10 @@ end
 local keepCursorNext = false
 
 -- The playtest this Studio runs, "play", "run" or "multi", and its clients, while StudioTestService
--- runs it.
+-- runs it; and why the last one Hangar asked for did not start.
 local playing: string? = nil
 local players = 0
+local playtestError: string? = nil
 
 -- The Folder in CoreGui that HangarRojo keeps, when the Rojo plugin has one.
 local ROJO_FOLDER = "RojoLink"
@@ -334,6 +368,9 @@ local otherSync: string?, otherSyncAt = nil, 0
 local function noteStep(name: string?)
 	for pattern, tool in OTHER_SYNCS do
 		if name and string.find(name, pattern) then
+			if otherSync ~= tool then
+				wake()
+			end
 			otherSync, otherSyncAt = tool, os.clock()
 		end
 	end
@@ -358,10 +395,13 @@ local function checkStep()
 	if step ~= lastStep then
 		lastStep = step
 		noteStep(step)
+		Sync.stepped(step)
 	end
 end
 
--- What the poll reports in its `status` field (bridges before 4 called it `rojo`).
+-- What the poll reports in its `status` field (bridges before 4 called it `rojo`). A playtest the
+-- user started is "studio": Edit mode is off during a solo one (a multiplayer one shows only through
+-- its server, which reports how many players it has now).
 local function status()
 	local edit = RunService:IsEdit()
 	if edit then
@@ -369,23 +409,101 @@ local function status()
 	end
 	return {
 		bridge = VERSION,
-		playtest = playing,
-		players = if playing then players else nil,
+		build = BUILD,
+		playtest = playing or (if edit and not StudioTestService.EditModeActive then "studio" else nil),
+		players = if playing then players elseif not edit then #Players:GetPlayers() else nil,
+		playtestError = if edit then playtestError else nil,
 		rojo = if edit then rojoStatus() else nil,
 		otherSync = if os.clock() - otherSyncAt < OTHER_SYNC_SECONDS then otherSync else nil,
 	}
 end
 
--- A value as JSON can carry it; an Instance as its full name, and anything else as its text.
-local function encodable(value: any): any
-	local kind = type(value)
-	if kind == "nil" or kind == "boolean" or kind == "number" or kind == "string" then
+-- `plain(value)`: a value Luau code returned, as JSON can carry it. Tables are walked, MAX_DEPTH deep
+-- and MAX_VALUES values in all, and each Roblox value in them is written as Tools' encode writes it
+-- (an Instance as its path, an enum by its name, a Color3 as hex, Faces and Axes as lists of names,
+-- anything else as Type(text)), so
+-- `{pos = part.Position}` does not come back as null. The game runner (GAME_RUNNER) defines it among
+-- the game's scripts too, so it is source text.
+local PLAIN_SOURCE = [[
+local MAX_DEPTH, MAX_VALUES = 8, 5000
+local function leaf(value)
+	local kind = typeof(value)
+	if kind == "nil" or kind == "boolean" or kind == "string" then
 		return value
-	elseif kind == "table" and pcall(HttpService.JSONEncode, HttpService, value) then
-		return value
+	elseif kind == "number" then
+		return if value == value and math.abs(value) ~= math.huge then value else tostring(value)
+	elseif kind == "Instance" then
+		local names, at = {}, value
+		while at and at ~= game do
+			table.insert(names, 1, (string.gsub(at.Name, "[\\/]", "\\%0")))
+			at = at.Parent
+		end
+		return table.concat(names, "/")
+	elseif kind == "EnumItem" or kind == "BrickColor" then
+		return value.Name
+	elseif kind == "Color3" then
+		return string.format("#%02X%02X%02X", value.R * 255 + 0.5, value.G * 255 + 0.5, value.B * 255 + 0.5)
+	elseif kind == "Faces" or kind == "Axes" then
+		local out = {}
+		for _, name in if kind == "Faces" then { "Right", "Top", "Back", "Left", "Bottom", "Front" } else { "X", "Y", "Z" } do
+			if value[name] then
+				table.insert(out, name)
+			end
+		end
+		return out
 	end
-	return if typeof(value) == "Instance" then value:GetFullName() else tostring(value)
+	return kind .. "(" .. tostring(value) .. ")"
 end
+local function plain(value)
+	local count, open = 0, {}
+	local function walk(each, depth)
+		count += 1
+		if type(each) ~= "table" then
+			return leaf(each)
+		elseif open[each] then
+			return "(the table it is in)"
+		elseif depth > MAX_DEPTH then
+			return "(too deep)"
+		end
+		-- An array when its keys are 1 to its length; else an object with text keys.
+		local length, array = #each, true
+		for key in each do
+			if type(key) ~= "number" or key % 1 ~= 0 or key < 1 or key > length then
+				array = false
+				break
+			end
+		end
+		open[each] = true
+		local out = {}
+		for key, item in each do
+			if count >= MAX_VALUES then
+				out[if array then #out + 1 else "..."] = "(cut: too many values)"
+				break
+			end
+			out[if array then key else tostring(key)] = walk(item, depth + 1)
+		end
+		open[each] = nil
+		return out
+	end
+	return walk(value, 1)
+end
+]]
+
+-- A value as JSON can carry it (see PLAIN_SOURCE). Compiled as agent code is (see compile): Edit mode
+-- has loadstring, a playtest requires a ModuleScript.
+local encodable: (any) -> any = (function()
+	local source = PLAIN_SOURCE .. "\nreturn plain"
+	local available, chunk = pcall(loadstring, source)
+	if available and chunk then
+		return (chunk :: any)()
+	end
+	local module = Instance.new("ModuleScript")
+	module.Name = "HangarPlain"
+	module.Source = source
+	local made = require(module) :: any
+	module:Destroy()
+	return made
+end)()
 
 -- An error from code run as the HangarLuau ModuleScript, with the code's own line numbers: the
 -- module's first line wraps the code.
@@ -397,14 +515,26 @@ local function codeLines(message: string): string
 	)
 end
 
+-- The newest line of the Output now, to tell later lines from it (see compileFailed).
+local function lastLogged(): any
+	local history = LogService:GetLogHistory()
+	return history[#history]
+end
+
 -- Fail with the compile error the Output shows for a HangarLuau module that would not load, or
--- with `problem` when none shows within a few frames.
-local function compileFailed(problem: any): never
+-- with `problem` when none shows within a few frames. Only lines after `since` (lastLogged before the
+-- module loaded) count, so an earlier run's error is never taken for this one's.
+local function compileFailed(problem: any, since: any): never
+	local function same(a: any, b: any): boolean
+		return a ~= nil and b ~= nil and a.message == b.message and a.timestamp == b.timestamp
+	end
 	for _ = 1, 10 do
 		local history = LogService:GetLogHistory()
 		for index = #history, math.max(1, #history - 20), -1 do
 			local entry = history[index]
-			if
+			if same(entry, since) then
+				break
+			elseif
 				entry.messageType == Enum.MessageType.MessageError
 				and string.find(entry.message, "HangarLuau:", 1, true)
 			then
@@ -430,12 +560,13 @@ local function compile(code: string): (...any) -> ...any
 	local module = Instance.new("ModuleScript")
 	module.Name = "HangarLuau"
 	module.Source = `return function(...)\n{code}\nend`
+	local since = lastLogged()
 	local loaded, result = pcall(require, module)
 	module:Destroy()
 	if loaded and type(result) == "function" then
 		return result
 	end
-	compileFailed(result)
+	compileFailed(result, since)
 end
 
 -- In a playtest (bridge 18), agent code can run among the game's own scripts instead of the
@@ -444,17 +575,7 @@ end
 -- bridge adds while the playtest runs requires each run's ModuleScript and answers through its
 -- BindableFunction, values made plain for JSON there. It ends with the playtest.
 local GAME_RUNNER = "HangarGameLuau"
-local GAME_RUNNER_SOURCE = [[
-local HttpService = game:GetService("HttpService")
-local function plain(value)
-	local kind = type(value)
-	if kind == "nil" or kind == "boolean" or kind == "number" or kind == "string" then
-		return value
-	elseif kind == "table" and pcall(HttpService.JSONEncode, HttpService, value) then
-		return value
-	end
-	return if typeof(value) == "Instance" then value:GetFullName() else tostring(value)
-end
+local GAME_RUNNER_SOURCE = PLAIN_SOURCE .. [[
 local run = Instance.new("BindableFunction")
 run.Name = "Run"
 run.OnInvoke = function(module)
@@ -528,6 +649,7 @@ local function gameLuau(args)
 	module.Name = "HangarLuau"
 	module.Source = `return function(print, warn)\n{args.code}\nend`
 	module.Parent = run.Parent
+	local since = lastLogged()
 	local ok, reply = pcall(run.Invoke, run, module)
 	module:Destroy()
 	if not ok or type(reply) ~= "table" then
@@ -535,7 +657,7 @@ local function gameLuau(args)
 	end
 	local output = if type(reply.output) == "table" then reply.output else {}
 	if reply.compile then
-		compileFailed(reply.error)
+		compileFailed(reply.error, since)
 	elseif not reply.ok then
 		local printed = if #output > 0 then "\nOutput:\n" .. table.concat(output, "\n") else ""
 		error(codeLines(tostring(reply.error)) .. printed, 0)
@@ -577,6 +699,9 @@ local function freshRequire(): (any) -> any
 	return load
 end
 
+-- Terrain's digest for Sync.collect and Sync.studioOnly, defined after terrainTiles.
+local terrainSum: Sync.Digest
+
 -- Run args.code with plugin permissions (or with args.game among the game's scripts). Returns what
 -- it printed and returned.
 local function luau(args)
@@ -596,6 +721,9 @@ local function luau(args)
 	end
 	local env = setmetatable({ print = capture(""), warn = capture("warning: ") }, { __index = getfenv() })
 	if RunService:IsEdit() then
+		-- Its Luau may repaint Terrain, which records no undo step: closing compares Terrain with
+		-- how it was as the place opened, or counts it changed if that is not known yet.
+		Sync.beforeLuau()
 		env.require = freshRequire()
 	end
 	setfenv(chunk, env :: any)
@@ -637,6 +765,25 @@ local function post(path: string, body: any): (boolean, string?)
 		return false, tostring(response)
 	end
 	return response.Success, if response.Success then nil else response.StatusMessage
+end
+
+-- Hangar holds each poll until it has something for this Studio, so a change in what the poll
+-- reports asks it to end the held poll (POST /wake), and the next poll reports it. Changes in one
+-- frame ask once, and nothing is asked before this DataModel polls.
+local wakeAsked, polling = false, false
+wake = function()
+	if wakeAsked or not polling then
+		return
+	end
+	wakeAsked = true
+	task.defer(function()
+		wakeAsked = false
+		post(`wake/{bridgeId}`, {})
+	end)
+end
+-- A Studio that must match the files again says so now.
+Sync.onRematch = function()
+	wake()
 end
 
 -- Tools post large results (a saved model) through it; a client cannot.
@@ -844,6 +991,203 @@ local function captureRoots(args)
 	return { entries = #entries }
 end
 
+-- The most one post of what lives only in this Studio may come to, models and Terrain tiles: base64
+-- makes it a third larger, within MAX_UPLOAD_BYTES. Models come to this much at most in all.
+local MAX_UNSAVED_BYTES = 22 * 1024 * 1024
+-- The most a changed Terrain may come to as TerrainRegions in all, and the most copies saving it
+-- may take (see terrainTiles).
+local MAX_TERRAIN_BYTES, MAX_TERRAIN_COPIES = 100 * 1024 * 1024, 64
+local TERRAIN_TOO_LARGE = "Terrain changed here, and it is too large for Hangar to save (over 100 MB as TerrainRegions, "
+	.. "or past 64 tries to copy it), so it was not saved. Keep it with File > Save to File As first."
+
+-- A changed Terrain as tiles: TerrainRegions named SavedTerrain, each with the cell it was copied
+-- from as its Corner attribute for PasteRegion, passed to `add` as models of at most
+-- MAX_UNSAVED_BYTES. A region too large for one model, or for CopyRegion, is split in half along its
+-- longest side, the halves sharing one layer of cells so they cover it whether or not CopyRegion
+-- takes Max in. Errors past MAX_TERRAIN_COPIES, and when `capped`, past MAX_TERRAIN_BYTES.
+local function terrainTiles(land: Terrain, add: (buffer) -> (), capped: boolean)
+	local copies, total = 0, 0
+	local function copy(low: { number }, high: { number })
+		copies += 1
+		if copies > MAX_TERRAIN_COPIES then
+			error(TERRAIN_TOO_LARGE, 0)
+		end
+		local from, to = Vector3int16.new(low[1], low[2], low[3]), Vector3int16.new(high[1], high[2], high[3])
+		local copied, region = pcall(land.CopyRegion, land, Region3int16.new(from, to))
+		local problem = "it is too large for one model"
+		if copied then
+			region.Name = "SavedTerrain"
+			region:SetAttribute("Corner", Vector3.new(low[1], low[2], low[3]))
+			local ok, data = pcall(SerializationService.SerializeInstancesAsync, SerializationService, { region })
+			region:Destroy()
+			if not ok then
+				error(`Terrain could not be saved as a model: {data}`, 0)
+			end
+			local size = buffer.len(data)
+			if size <= MAX_UNSAVED_BYTES then
+				total += size
+				if capped and total > MAX_TERRAIN_BYTES then
+					error(TERRAIN_TOO_LARGE, 0)
+				end
+				add(data)
+				return
+			elseif capped and size > MAX_TERRAIN_BYTES then
+				error(TERRAIN_TOO_LARGE, 0)
+			end
+		else
+			problem = tostring(region)
+		end
+		local axis = 1
+		for each = 2, 3 do
+			if high[each] - low[each] > high[axis] - low[axis] then
+				axis = each
+			end
+		end
+		if high[axis] - low[axis] < 2 then
+			error(`Terrain could not be copied: {problem}`, 0)
+		end
+		local middle = (low[axis] + high[axis]) // 2
+		local upper, lower = table.clone(high), table.clone(low)
+		upper[axis], lower[axis] = middle, middle
+		copy(low, upper)
+		copy(lower, high)
+	end
+	local extents = land.MaxExtents
+	copy({ extents.Min.X, extents.Min.Y, extents.Min.Z }, { extents.Max.X, extents.Max.Y, extents.Max.Z })
+end
+
+-- A model sum (Sync.modelSum) per cube of DIGEST_TILE cells a side across Terrain's extents, so the
+-- same extents always split the same way and nothing is copied twice. In the `background`, Studio
+-- gets a frame after each DIGEST_SLICE seconds of copying. Nil when a cube cannot be copied. Only a
+-- hash per cube stays in memory.
+local DIGEST_TILE, DIGEST_SLICE = 64, 0.01
+function terrainSum(land: Terrain, background: boolean): string?
+	local extents = land.MaxExtents
+	local low, high = extents.Min, extents.Max
+	local sums, since = {}, os.clock()
+	-- Neighbouring cubes share a layer of cells, so they cover the extents whether or not
+	-- CopyRegion takes Max in.
+	for x = low.X, high.X, DIGEST_TILE do
+		for y = low.Y, high.Y, DIGEST_TILE do
+			for z = low.Z, high.Z, DIGEST_TILE do
+				local from = Vector3int16.new(x, y, z)
+				local to = Vector3int16.new(
+					math.min(x + DIGEST_TILE, high.X),
+					math.min(y + DIGEST_TILE, high.Y),
+					math.min(z + DIGEST_TILE, high.Z)
+				)
+				local copied, region = pcall(land.CopyRegion, land, Region3int16.new(from, to))
+				if not copied then
+					return nil
+				end
+				local ok, data = pcall(SerializationService.SerializeInstancesAsync, SerializationService, { region })
+				region:Destroy()
+				if not ok then
+					return nil
+				end
+				table.insert(sums, Sync.modelSum(data))
+				if background and os.clock() - since > DIGEST_SLICE then
+					task.wait()
+					since = os.clock()
+				end
+			end
+		end
+	end
+	return table.concat(sums)
+end
+
+-- Bridge 21, before Hangar closes a Studio it opened: post what lives only here, which no file holds
+-- (Sync.studioOnly, by the files' tree `args.mapped` where Hangar sends it: another tool or nothing
+-- syncs this Studio), to /upload as `groups`, each parent's Studio-only children as one base64
+-- binary model with the parent's path, and `terrain`, a changed Terrain as base64 tiles (see
+-- terrainTiles and unsaved.rs), in as many posts as MAX_UNSAVED_BYTES takes. `groups` and `terrain`
+-- in the reply count what was posted, so Hangar can tell it all arrived. Edits on their way to the
+-- files go first, so nothing two-way sync takes is saved twice. `known` false: this Studio cannot
+-- tell, and nothing is posted. `published`, `changed`, `accounted`, `unwrittenEdits`, `cleared` and
+-- `services`: see Sync.studioOnly. `stamp` counts this Studio's edits when
+-- the capture began (Sync.edits). Hangar asks again with it as `args.since` just before it ends the
+-- Studio: `unchanged` true when no edit came since, or else a new capture, so an edit made while
+-- this one serialized and uploaded is not lost. `args.check`: only count `groups` and `terrain`,
+-- posting nothing, as Hangar asks before it installs a bridge update (see `holds_studio_only` in
+-- engine.rs).
+local function unsaved(args)
+	-- First: an edit from here on, even one the flush below waits through, moves it.
+	local stamp = Sync.edits()
+	if type(args.since) == "number" and args.since == stamp then
+		return { known = true, unchanged = true, stamp = stamp }
+	end
+	Sync.flushNow()
+	local found = Sync.studioOnly(EXPORTED, terrainSum, args.mapped)
+	if not found then
+		return { known = false }
+	end
+	if args.check == true then
+		return {
+			known = true,
+			groups = #found.groups,
+			terrain = if found.terrain then 1 else 0,
+			published = found.published,
+			changed = found.changed,
+			accounted = found.accounted,
+			unwrittenEdits = found.unwrittenEdits,
+			cleared = found.cleared,
+			services = found.services,
+		}
+	end
+	-- The next post, and its size before base64.
+	local body: { groups: { any }, terrain: { string } }, size = { groups = {}, terrain = {} }, 0
+	local function send()
+		local ok, problem = post(`upload/{bridgeId}`, body)
+		if not ok then
+			error(`Hangar did not take the models: {problem}`, 0)
+		end
+		body, size = { groups = {}, terrain = {} }, 0
+	end
+	for _, group in found.groups do
+		local parent = Tools.pathOf(group.parent)
+		local ok, data = pcall(SerializationService.SerializeInstancesAsync, SerializationService, group.children)
+		if not ok then
+			error(`What lives only under {parent} could not be saved as a model: {data}`, 0)
+		end
+		size += buffer.len(data)
+		if size > MAX_UNSAVED_BYTES then
+			error(
+				"What lives only in this Studio comes to more than 22 MB as models, more than Hangar takes at "
+					.. "once. Save parts of it with instance save, or delete what is not needed, then close again.",
+				0
+			)
+		end
+		local encoded = buffer.tostring(EncodingService:Base64Encode(data))
+		table.insert(body.groups, { parent = parent, count = #group.children, data = encoded })
+	end
+	local tiles = 0
+	if found.terrain then
+		terrainTiles(found.terrain, function(data: buffer)
+			if size + buffer.len(data) > MAX_UNSAVED_BYTES then
+				send()
+			end
+			size += buffer.len(data)
+			tiles += 1
+			table.insert(body.terrain, buffer.tostring(EncodingService:Base64Encode(data)))
+		end, true)
+	end
+	if #body.groups > 0 or #body.terrain > 0 then
+		send()
+	end
+	return {
+		known = true,
+		groups = #found.groups,
+		terrain = tiles,
+		published = found.published,
+		changed = found.changed,
+		accounted = found.accounted,
+		unwrittenEdits = found.unwrittenEdits,
+		cleared = found.cleared,
+		services = found.services,
+		stamp = stamp,
+	}
+end
+
 -- Select the synced instances `args.ids` names, as far as this Studio has them.
 local function selectIds(args)
 	if type(args.ids) ~= "table" then
@@ -863,7 +1207,8 @@ local function selectIds(args)
 	return { selected = #found }
 end
 
--- The instance at a path of names from the DataModel ({"Workspace", "Map", "Door"}).
+-- The instance at a path of names from the DataModel ({"Workspace", "Map", "Door"}), as hosts before
+-- bridge 20 name what a render frames.
 local function instanceAt(path: { any }): Instance
 	local at: Instance = game
 	for _, name in path do
@@ -876,10 +1221,32 @@ local function instanceAt(path: { any }): Instance
 	return at
 end
 
+-- Wait until Studio drew a frame or two since now, so a capture shows what just changed (the camera
+-- moved, a GUI edited) rather than the frame before. A Studio that draws nothing moves on soon.
+local function settle()
+	for _ = 1, 2 do
+		local drawn = false
+		local ok, connection = pcall(function()
+			return RunService.RenderStepped:Connect(function()
+				drawn = true
+			end)
+		end)
+		local started = os.clock()
+		repeat
+			task.wait()
+		until drawn or not ok or os.clock() - started > 0.25
+		if ok then
+			connection:Disconnect()
+		end
+	end
+end
+
 -- The viewport captured by CaptureService, as its temporary content id. Only a plugin in Edit mode
 -- can read one (see snapshot), but any DataModel in the same Studio can take one: a solo
 -- playtest's client captures and its Edit mode reads.
 local function capture(): string
+	settle()
+	local captured: string? = nil
 	CaptureService:CaptureScreenshot(function(contentId: string)
 		captured = contentId
 	end)
@@ -901,7 +1268,7 @@ end
 
 -- A capture (the viewport now by default), `wanted` pixels wide at most, as RGBA pixels with its
 -- size and `scale`, the viewport pixels per pixel of it.
-type Snapshot = { width: number, height: number, pixels: buffer, scale: number, label: string? }
+type Snapshot = { width: number, height: number, pixels: buffer, scale: number, label: string?, at: number? }
 local function snapshot(wanted: any, captured: string?): Snapshot
 	local ok, image = pcall(function()
 		return AssetService:CreateEditableImageAsync(Content.fromUri(captured or capture()))
@@ -927,6 +1294,77 @@ local function snapshot(wanted: any, captured: string?): Snapshot
 	local pixels = scaled:ReadPixelsBuffer(Vector2.zero, size)
 	scaled:Destroy()
 	return { width = size.X, height = size.Y, pixels = pixels, scale = viewport / size.X }
+end
+
+-- Bridge 21: a multiplayer playtest client's own viewport, `wanted` pixels wide at most, read with
+-- StudioCaptureService, since no other Studio can read its CaptureService captures (see capture).
+-- Edit mode asks the user for that service's permission first (see allowScreenshots).
+local function ownSnapshot(wanted: any): Snapshot
+	local name = (Players.LocalPlayer :: Player).Name
+	local found, service = pcall(function()
+		return game:GetService("StudioCaptureService")
+	end)
+	local can = found and select(2, pcall(function()
+		return service:CanCaptureScreenshot()
+	end)) == true
+	if not can then
+		error(
+			`Studio cannot capture {name}'s view: StudioCaptureService refuses (Studio may not allow Hangar's plugin `
+				.. "to take screenshots, or this Studio does not support it). Allow screenshots for the plugin when "
+				.. "Studio asks, then start the playtest again.",
+			0
+		)
+	end
+	settle()
+	local view = workspace.CurrentCamera.ViewportSize
+	local scale = shrink(wanted, view.X)
+	local size = Vector2.new(math.max(1, math.floor(view.X * scale)), math.max(1, math.floor(view.Y * scale)))
+	local ok, result = pcall(function()
+		local shot = service:CaptureScreenshot({
+			OutputSize = size,
+			ResampleMode = Enum.ResamplerMode.Default,
+			Format = Enum.StudioCaptureScreenshotFormat.RGBA8,
+		})
+		local started = os.clock()
+		while
+			(
+				shot.BufferStatus == Enum.StudioCaptureBufferStatus.NotStarted
+				or shot.BufferStatus == Enum.StudioCaptureBufferStatus.Pending
+			) and os.clock() - started < CAPTURE_TIMEOUT
+		do
+			task.wait(0.02)
+		end
+		if shot.BufferStatus ~= Enum.StudioCaptureBufferStatus.Ready then
+			local problems = table.concat(shot:GetErrors(), "; ")
+			error(if problems ~= "" then problems else "the capture did not finish (a minimized Studio draws nothing)", 0)
+		end
+		local resolution, pixels = shot.Resolution, shot:GetBuffer()
+		if buffer.len(pixels) ~= resolution.X * resolution.Y * 4 then
+			error("the capture was not RGBA pixels", 0)
+		end
+		return { width = resolution.X, height = resolution.Y, pixels = pixels, scale = view.X / resolution.X }
+	end)
+	if not ok then
+		error(`Studio could not capture {name}'s view: {result}`, 0)
+	end
+	-- A client that does not draw (seen on some Studio builds) captures one flat colour.
+	local pixels = result.pixels
+	local first, flat = buffer.readu32(pixels, 0), true
+	for offset = 0, buffer.len(pixels) - 4, 4 * 97 do
+		if buffer.readu32(pixels, offset) ~= first then
+			flat = false
+			break
+		end
+	end
+	if flat then
+		error(
+			`Studio captured {name}'s view as one flat colour: its window draws nothing (minimized or hidden), or `
+				.. "this Studio cannot capture a multiplayer client. Show the Studio (lane open with hidden false), "
+				.. "then render again.",
+			0
+		)
+	end
+	return result
 end
 
 -- One shot by `take` (a snapshot by default), or with `devices` (at most MAX_DEVICES, each as
@@ -962,12 +1400,80 @@ local function snapshots(args, take: ((width: any) -> any)?): { any }
 	return taken
 end
 
+-- Bridge 21: `frames` (2 to MAX_FRAMES) taken by `take` spread evenly over `seconds`, each with
+-- `at`, its time in seconds after the first. A take that runs late delays the rest, and `at` says so.
+local function timed(args, take: () -> { [string]: any }): { any }
+	local count = math.clamp(math.floor(tonumber(args.frames) or 2), 2, MAX_FRAMES)
+	local span = math.clamp(tonumber(args.seconds) or 0, 0, MAX_SPAN)
+	local taken = {}
+	local started = os.clock()
+	for index = 0, count - 1 do
+		local early = span * index / (count - 1) - (os.clock() - started)
+		if early > 0 then
+			task.wait(early)
+		end
+		local shot = take()
+		shot.at = os.clock() - started
+		table.insert(taken, shot)
+	end
+	local first = taken[1].at
+	for _, shot in taken do
+		shot.at -= first
+	end
+	return taken
+end
+
+-- A storyboard of Edit mode's viewport (see timed), each frame `args.width` wide at most. Every
+-- capture is taken before any is read, so reading one never delays the next.
+local function storyboard(args): { any }
+	local taken = timed(args, function()
+		return { content = capture() }
+	end)
+	local shots = {}
+	for _, each in taken do
+		local shot = snapshot(args.width, each.content)
+		shot.at = each.at
+		table.insert(shots, shot)
+	end
+	return shots
+end
+
+-- A Studio can stop drawing its viewport, as a hidden one was seen to after a playtest; its captures
+-- then repeat the last frame. So each source of captures (Edit mode, or a client) keeps a
+-- fingerprint of its last one and where its camera was, and a capture that repeats it after the
+-- camera moved is refused rather than shown as fresh.
+local STALE = "Studio is not redrawing its viewport: this render repeats the last one although the camera moved "
+	.. "(a hidden Studio can stop drawing after a playtest). Show the Studio (lane open with hidden false), then "
+	.. "render again."
+local lastShots: { [string]: { print: number, camera: CFrame } } = {}
+
+local function fingerprint(pixels: buffer): number
+	local hash = 0
+	for offset = 0, buffer.len(pixels) - 4, 64 do
+		hash = (hash * 31 + buffer.readu32(pixels, offset)) % 4294967291
+	end
+	return hash
+end
+
+local function checkFresh(source: string, shot: Snapshot, camera: CFrame)
+	local seen = fingerprint(shot.pixels)
+	local last = lastShots[source]
+	lastShots[source] = { print = seen, camera = camera }
+	if last and last.print == seen then
+		local moved = (last.camera.Position - camera.Position).Magnitude > 0.05
+			or last.camera.LookVector:Dot(camera.LookVector) < 0.9999
+		if moved then
+			error(STALE, 0)
+		end
+	end
+end
+
 -- Post snapshots to /upload as base64 RGBA, the form the host saves.
 local function postSnapshots(shots: { any })
 	local images = {}
 	for _, shot in shots do
 		local rgba = buffer.tostring(EncodingService:Base64Encode(shot.pixels))
-		table.insert(images, { width = shot.width, height = shot.height, rgba = rgba, label = shot.label })
+		table.insert(images, { width = shot.width, height = shot.height, rgba = rgba, label = shot.label, at = shot.at })
 	end
 	local posted, problem = post(`upload/{bridgeId}`, { images = images })
 	if not posted then
@@ -975,11 +1481,35 @@ local function postSnapshots(shots: { any })
 	end
 end
 
--- Render what Studio's camera sees: with args.path, framed on that part or model from the front and
--- above, without the selection outline; the camera and selection come back after. A GUI in
--- StarterGui shows as it is, since Edit mode draws those over the camera's view. With
--- args.captures, a solo playtest client's captures instead (see clientActions.render). Posts the
--- images (see snapshots) to /upload.
+-- The box around every part under `target` (a Folder of a map, say), as its center and size; nil
+-- when there is none.
+local function partsBox(target: Instance): (CFrame?, Vector3?)
+	local low: Vector3?, high: Vector3? = nil, nil
+	for _, each in target:GetDescendants() do
+		if each:IsA("BasePart") then
+			local frame, half = each.CFrame, each.Size / 2
+			local x, y, z = frame.XVector, frame.YVector, frame.ZVector
+			local reach = Vector3.new(
+				math.abs(x.X) * half.X + math.abs(y.X) * half.Y + math.abs(z.X) * half.Z,
+				math.abs(x.Y) * half.X + math.abs(y.Y) * half.Y + math.abs(z.Y) * half.Z,
+				math.abs(x.Z) * half.X + math.abs(y.Z) * half.Y + math.abs(z.Z) * half.Z
+			)
+			local from, to = frame.Position - reach, frame.Position + reach
+			low = if low then low:Min(from) else from
+			high = if high then high:Max(to) else to
+		end
+	end
+	if not low or not high then
+		return nil, nil
+	end
+	return CFrame.new((low + high) / 2), high - low
+end
+
+-- Render what Studio's camera sees: with args.instance (a path as the Studio tools take it; from
+-- hosts before bridge 20, args.path), framed on what is there from the front and above, without the
+-- selection outline; the camera and selection come back after. A GUI in StarterGui shows as it is,
+-- since Edit mode draws those over the camera's view. With args.captures, a solo playtest client's
+-- captures instead (see clientActions.render). Posts the images (see snapshots) to /upload.
 local function render(args)
 	if type(args.captures) == "table" then
 		local shots = {}
@@ -989,12 +1519,22 @@ local function render(args)
 			end
 			local shot = snapshot(taken.width or args.width, taken.content)
 			shot.label = if type(taken.label) == "string" then taken.label else nil
+			shot.at = if type(taken.at) == "number" then taken.at else nil
 			table.insert(shots, shot)
+		end
+		local only = args.captures[1]
+		if #shots == 1 and type(only.camera) == "table" and #only.camera == 12 then
+			checkFresh(`client {only.player}`, shots[1], CFrame.new(table.unpack(only.camera)))
 		end
 		postSnapshots(shots)
 		return { images = #shots }
 	end
-	local target = if type(args.path) == "table" then instanceAt(args.path) else nil
+	local target: Instance? = nil
+	if type(args.instance) == "string" then
+		target = Tools.resolve(args.instance)
+	elseif type(args.path) == "table" then
+		target = instanceAt(args.path)
+	end
 	if target and target:IsA("GuiBase2d") and target:IsDescendantOf(game:GetService("StarterGui")) then
 		target = nil
 	end
@@ -1002,16 +1542,16 @@ local function render(args)
 	local saved, selected = camera.CFrame, Selection:Get()
 	local savedFocus = camera.Focus
 	if target then
-		local frame: CFrame, size: Vector3
+		local frame: CFrame?, size: Vector3?
 		if target:IsA("Model") then
 			frame, size = target:GetBoundingBox()
 		elseif target:IsA("BasePart") then
 			frame, size = target.CFrame, target.Size
 		else
-			error(
-				`Render frames a part or a model, or shows a GUI in StarterGui; {target:GetFullName()} is a {target.ClassName}`,
-				0
-			)
+			frame, size = partsBox(target)
+		end
+		if not frame or not size then
+			error(`{Tools.pathOf(target)} holds no parts to frame; render a part, a model, or what holds them`, 0)
 		end
 		local distance = (size.Magnitude / 2) / math.sin(math.rad(camera.FieldOfView / 2))
 		local direction = frame:VectorToWorldSpace(Vector3.new(0.6, 0.5, -1)).Unit
@@ -1020,13 +1560,17 @@ local function render(args)
 		Selection:Set({})
 		task.wait(0.2)
 	end
-	local ok, shots = pcall(snapshots, args)
+	local shotFrom = camera.CFrame
+	local ok, shots = pcall(if type(args.frames) == "number" then storyboard else snapshots, args)
 	if target then
 		camera.CFrame, camera.Focus = saved, savedFocus
 		Selection:Set(selected)
 	end
 	if not ok then
 		error(shots, 0)
+	end
+	if #shots == 1 and type(args.devices) ~= "table" and type(args.frames) ~= "number" then
+		checkFresh("edit", shots[1], shotFrom)
 	end
 	postSnapshots(shots)
 	return { images = #shots }
@@ -1054,6 +1598,19 @@ local function selectionChanged()
 	if not selectionScheduled then
 		selectionScheduled = true
 		task.delay(SELECTION_DELAY, reportSelection)
+	end
+end
+
+-- A synced script the user opened in Studio's editor opens in theirs instead, when Hangar's setting
+-- says so (as Rojo's Open Scripts Externally): Hangar opens the file its tree maps the id to and
+-- answers 200, and Studio's editor for it closes. With the setting off it answers 404.
+local function scriptOpened(document: ScriptDocument)
+	if document:IsCommandBar() then
+		return
+	end
+	local id = Sync.idOf(document:GetScript())
+	if id and post(`open/{bridgeId}`, { id = id }) then
+		pcall(document.CloseAsync, document)
 	end
 end
 
@@ -1099,9 +1656,15 @@ end
 -- scripts could too, as they could the Output remote: the client runs what it is sent.
 local CLIENT_REMOTE = "HangarClient"
 local CLIENT_ATTRIBUTE = "HangarBridge"
--- How long a command waits for a client to be ready, and for its answer.
+-- How long a command waits for a client to be ready, and for its answer when the command names no
+-- time of its own (see commandEnds).
 local CLIENT_WAIT = 10
 local CLIENT_TIMEOUT = 50
+-- When runWithin stops the command running now; a client's answer is waited for until CLIENT_MARGIN
+-- seconds before then, so a long run in a client gets the whole time the command has, and a client
+-- that takes longer is reported before the command is stopped. Nil while no command names a time.
+local commandEnds: number? = nil
+local CLIENT_MARGIN = 1
 
 local clientRemote: RemoteFunction? = nil
 
@@ -1164,12 +1727,19 @@ local function invokeClient(player: Player, action: string, args: any, timeout: 
 		end
 		done = true
 	end)
-	local deadline = os.clock() + (timeout or CLIENT_TIMEOUT)
+	local ends = commandEnds
+	local allowed = timeout or (if ends then math.max(1, ends - CLIENT_MARGIN - os.clock()) else CLIENT_TIMEOUT)
+	local deadline = os.clock() + allowed
 	while not done and os.clock() < deadline do
 		task.wait(0.05)
 	end
 	if not done then
-		error(`{player.Name}'s client did not answer within {timeout or CLIENT_TIMEOUT} seconds`, 0)
+		local longer = if action == "luau" then "Pass a longer timeout" else "Split long work into shorter calls"
+		error(
+			`{player.Name}'s client did not answer within {math.floor(allowed)} seconds, so Hangar stopped waiting; `
+				.. `it may still run there. {longer}, or start it with task.spawn and read how it goes in later calls.`,
+			0
+		)
 	elseif not ok then
 		error(tostring(value), 0)
 	end
@@ -1193,23 +1763,95 @@ local function resetClients()
 	end
 end
 
+-- In a multiplayer playtest's client: its last own render, each image as base64 RGBA, or its last
+-- MicroProfiler capture as base64, until the server has read it (see clientActions.part).
+local heldShots: { string } = {}
+
+-- In a playtest's server: the `length` characters `player`'s client holds as its `index`th (see
+-- clientActions.part), read in parts, a pause as long as each read between them (back-to-back large
+-- reads were seen to drop a client). Takes the pause the last read set, and answers the next one's.
+local function readHeld(player: Player, index: number, length: number, what: string, pause: number): (string, number)
+	local parts, read = {}, 0
+	while read < length do
+		task.wait(pause)
+		local started = os.clock()
+		local part = invokeClient(player, "part", { shot = index, from = read + 1 })
+		if type(part) ~= "string" or part == "" then
+			error(`{player.Name}'s client stopped sending its {what}`, 0)
+		end
+		table.insert(parts, part)
+		read += #part
+		pause = os.clock() - started
+	end
+	return table.concat(parts), pause
+end
+
 -- In a playtest's client: what the server may pass on.
 local clientActions = {
 	luau = function(args)
 		return luau(args)
 	end,
-	tool = Tools.run,
+	-- With args.hold, a MicroProfiler capture stays here for the server to read in parts (see
+	-- serverActions.tool), and the summary says its length.
+	tool = function(args)
+		local result = Tools.run(args)
+		if args.hold == true and type(result) == "table" and type(result.data) == "string" then
+			heldShots = { result.data }
+			result.length, result.data = #result.data, nil
+		end
+		return result
+	end,
 	-- Captures (see snapshots) for Edit mode to read, which a client cannot: their content ids and
-	-- the width each is read at. Input then takes positions in it, unless it shows devices.
+	-- the width each is read at. Input then takes positions in it, unless it shows devices. With
+	-- args.own (bridge 21, a multiplayer client, whose Studio has no Edit mode), images it read
+	-- itself (see ownSnapshot) and holds for the server to read in parts: each one's size and length.
 	render = function(args)
+		-- A storyboard (bridge 21): its timed captures, as Edit mode reads them.
+		if type(args.frames) == "number" then
+			local player = (Players.LocalPlayer :: Player).Name
+			return {
+				captures = timed(args, function()
+					return { content = capture(), width = args.width, player = player }
+				end),
+			}
+		end
 		local devices = type(args.devices) == "table" and #args.devices > 0
+		if args.own == true then
+			heldShots = {}
+			local shots = snapshots(args, function(width)
+				local shot = ownSnapshot(width)
+				if not devices then
+					checkFresh("own", shot, workspace.CurrentCamera.CFrame)
+					Tools.state.viewScale = shot.scale
+				end
+				local rgba = buffer.tostring(EncodingService:Base64Encode(shot.pixels))
+				table.insert(heldShots, rgba)
+				return { width = shot.width, height = shot.height, length = #rgba }
+			end)
+			return { shots = shots }
+		end
 		local captures = snapshots(args, function(width)
 			if not devices then
 				Tools.state.viewScale = 1 / shrink(width, workspace.CurrentCamera.ViewportSize.X)
 			end
-			return { content = capture(), width = width }
+			local content = capture()
+			-- Where the camera was, so Edit mode can tell a repeated frame (see checkFresh).
+			local camera = { workspace.CurrentCamera.CFrame:GetComponents() }
+			return { content = content, width = width, camera = camera, player = (Players.LocalPlayer :: Player).Name }
 		end)
 		return { captures = captures }
+	end,
+	-- Bridge 21: CLIENT_PART characters of held image (or capture) args.shot from character args.from
+	-- on. The last part lets it go.
+	part = function(args)
+		local rgba = heldShots[args.shot]
+		if type(rgba) ~= "string" or type(args.from) ~= "number" then
+			error("No render is held for that part", 0)
+		end
+		if args.from + CLIENT_PART > #rgba then
+			heldShots[args.shot] = ""
+		end
+		return string.sub(rgba, args.from, args.from + CLIENT_PART - 1)
 	end,
 	reset = function()
 		Tools.resetSimulation()
@@ -1262,6 +1904,11 @@ local actions = {
 	export = export,
 	select = selectIds,
 	render = render,
+	-- The viewport's size in pixels, which Hangar crops a video of Studio's window to.
+	viewport = function()
+		local view = workspace.CurrentCamera.ViewportSize
+		return { width = view.X, height = view.Y }
+	end,
 	-- Ask HangarRojo for args.ask: connect, disconnect, accept or abort.
 	rojo = function(args)
 		if type(args.ask) ~= "string" then
@@ -1273,6 +1920,44 @@ local actions = {
 	end,
 	capture = captureRoots,
 	restore = restoreBackup,
+	-- Bridge 21: let this plugin take screenshots with StudioCaptureService, which a multiplayer
+	-- client's render needs. Studio asks the user once and remembers; a playtest cannot ask. Answers
+	-- {"allowed"}: false when the user or Studio's screenshot setting says no, nil when this Studio
+	-- cannot ask.
+	allowScreenshots = function()
+		local found, service = pcall(function()
+			return game:GetService("StudioCaptureService")
+		end)
+		if not found then
+			return {}
+		end
+		local answered, ok, allowed = false, false, nil :: any
+		task.spawn(function()
+			ok, allowed = pcall(function()
+				return service:RequestScreenshotPermissionAsync()
+			end)
+			answered = true
+		end)
+		local started = os.clock()
+		while not answered and os.clock() - started < PERMISSION_WAIT do
+			task.wait(0.1)
+		end
+		if not answered then
+			error(
+				"Studio asks in its window whether Hangar's plugin may take screenshots, which a multiplayer "
+					.. "client's render needs. Answer there (lane open with hidden false shows a hidden Studio), "
+					.. "then render again.",
+				0
+			)
+		end
+		return { allowed = if ok then allowed == true else nil }
+	end,
+	unsaved = unsaved,
+	-- The instances an `unsaved` reply left unhashed, hashed, a page of args.ids at a time
+	-- (Sync.unwrittenStates).
+	unwrittenOf = function(args)
+		return { entries = Sync.unwrittenStates(args.ids) }
+	end,
 	-- Settle where this Studio and the files disagree, for the files or for Studio (Sync.resolve).
 	resolve = Sync.resolve,
 	-- Start a playtest: args.mode "play" (solo, with a player), "run" (the server only) or "multi"
@@ -1286,10 +1971,12 @@ local actions = {
 		if type(count) ~= "number" or count % 1 ~= 0 or count < 0 or count > MAX_PLAYERS then
 			error(`players must be a whole number from 1 to {MAX_PLAYERS}`, 0)
 		end
-		if playing then
-			error(`A playtest is already running ({playing})`, 0)
+		-- Whoever started it; the test args set for this one would stay for the next otherwise.
+		if playing or not StudioTestService.EditModeActive then
+			Tools.state.testArgs = nil
+			error("A playtest already runs in this Studio. End it first with playtest stop.", 0)
 		end
-		playing, players = args.mode, count
+		playing, players, playtestError = args.mode, count, nil
 		markActive()
 		-- Test args the agent set for this playtest (Tools' test), which game scripts read with
 		-- GetTestArgs; what the playtest ends with is kept for the agent to read after.
@@ -1309,8 +1996,10 @@ local actions = {
 			Tools.state.lastResult = if ok then encodable(problem) else nil
 			markActive()
 			if not ok then
+				playtestError = tostring(problem)
 				warn(`Hangar could not run the playtest: {problem}`)
 			end
+			wake()
 		end)
 		return { started = args.mode }
 	end,
@@ -1322,11 +2011,60 @@ local serverActions = {
 	luau = function(args)
 		return if args.client ~= nil then toClient("luau", args) else luau(args)
 	end,
+	-- A client's MicroProfiler recording is read from it in parts and posted to /upload with its
+	-- summary, as Edit mode and a server post theirs.
 	tool = function(args)
-		return if args.client ~= nil then toClient("tool", args) else Tools.run(args)
+		if args.client == nil then
+			return Tools.run(args)
+		elseif args.tool ~= "microprofiler" or args.data ~= nil then
+			return toClient("tool", args)
+		end
+		local player = clientOf(args.client)
+		args.client, args.hold = nil, true
+		local result = invokeClient(player, "tool", args)
+		if type(result) ~= "table" then
+			error(`{player.Name}'s client sent no MicroProfiler summary`, 0)
+		end
+		if result.length ~= nil then
+			if type(result.length) ~= "number" or result.length > MAX_UPLOAD_BYTES then
+				error(`{player.Name}'s client sent an unreadable capture`, 0)
+			end
+			result.data = readHeld(player, 1, result.length, "capture", 0)
+			result.length = nil
+		end
+		local posted, problem = post(`upload/{bridgeId}`, result)
+		if not posted then
+			error(`Hangar did not take the capture: {problem}`, 0)
+		end
+		return { posted = true }
 	end,
+	-- With args.own (bridge 21), a multiplayer client's own images, read from it in parts (see
+	-- readHeld), and posted to /upload as Edit mode's render posts them.
 	render = function(args)
-		return toClient("render", args)
+		if args.own ~= true then
+			return toClient("render", args)
+		end
+		local player = clientOf(args.client)
+		args.client = nil
+		local taken = invokeClient(player, "render", args)
+		if type(taken) ~= "table" or type(taken.shots) ~= "table" then
+			error(`{player.Name}'s client sent no images`, 0)
+		end
+		local images, pause = {}, 0
+		for index, shot in taken.shots do
+			if type(shot) ~= "table" or type(shot.length) ~= "number" or shot.length > MAX_UPLOAD_BYTES then
+				error(`{player.Name}'s client sent an unreadable image`, 0)
+			end
+			local rgba
+			rgba, pause = readHeld(player, index, shot.length, "image", pause)
+			local label = if type(shot.label) == "string" then shot.label else nil
+			table.insert(images, { width = shot.width, height = shot.height, rgba = rgba, label = label })
+		end
+		local posted, problem = post(`upload/{bridgeId}`, { images = images })
+		if not posted then
+			error(`Hangar did not take the render: {problem}`, 0)
+		end
+		return { images = #images }
 	end,
 	-- End this playtest, after the answer is on its way, with the value Tools' test set. Clients
 	-- put back what they simulated first.
@@ -1351,6 +2089,52 @@ local function run(handlers, command)
 	return { id = command.id, ok = ok, value = if ok then value else tostring(value) }
 end
 
+-- `run` in a thread of its own, stopped COMMAND_MARGIN before `command.seconds` (how long Hangar
+-- waits), when it names them: code that never returns (a WaitForChild on nothing, an InvokeClient
+-- nobody answers) then cannot hold up the poll loop. A stopped Studio tool's undo step is undone.
+local function runWithin(handlers, command)
+	local limit = tonumber(command.seconds)
+	local seconds = if limit then math.max(1, limit - COMMAND_MARGIN) else nil
+	commandEnds = if seconds then os.clock() + seconds else nil
+	if not seconds then
+		return run(handlers, command)
+	end
+	local caller = coroutine.running()
+	local answer = nil
+	local worker = task.spawn(function()
+		local result = run(handlers, command)
+		if answer == nil then
+			answer = result
+			if coroutine.status(caller) == "suspended" then
+				task.spawn(caller)
+			end
+		end
+	end)
+	if answer ~= nil then
+		return answer
+	end
+	local timer = task.delay(seconds, function()
+		if answer == nil then
+			answer = {
+				id = command.id,
+				ok = false,
+				value = `It ran past {seconds} seconds, so Hangar stopped it. `
+					.. (
+						if command.action == "luau"
+							then "Pass a longer timeout, or start long work with task.spawn and read how it goes in later calls."
+							else "Split long work into shorter calls."
+					),
+			}
+			pcall(task.cancel, worker)
+			pcall(Tools.cancel)
+			task.spawn(caller)
+		end
+	end)
+	coroutine.yield()
+	pcall(task.cancel, timer)
+	return answer
+end
+
 -- Whether the bridge is still loaded; the poll loop ends when it unloads.
 local loaded = true
 -- Counts connections; a poll loop ends when Disconnect starts a new one.
@@ -1362,27 +2146,34 @@ local showAnswer: (body: any?, lockedBy: string?) -> () = function() end
 local syncProblem: string? = nil
 
 -- Post a batch of this Studio's edits to Hangar and answer its reply: new ids for what was renamed,
--- moved and added, and what was not written. A batch too large to send goes edit by edit.
+-- moved and added, and what was not written. A batch too large to send goes edit by edit, each
+-- reply counted back to its place in the batch. nil when Hangar's answer is lost, even to part of
+-- the batch: Sync then matches the files again, and counts the batch's edits as not written until
+-- closing checks them against the files.
 local function sendChanges(changes: { any }): any?
 	local encoded, json = pcall(HttpService.JSONEncode, HttpService, { synced = synced, changes = changes })
 	if not encoded or #json > MAX_CHANGES_BYTES then
 		if #changes == 1 then
-			warn("Hangar could not take an edit: it is too large to send")
-			return nil
+			return { remap = {}, adopted = {}, skipped = { "an edit: it is too large to send" }, unwritten = { 1 } }
 		end
-		local merged = { remap = {}, adopted = {}, skipped = {} }
+		local merged = { remap = {}, adopted = {}, skipped = {}, unwritten = {} }
 		for index, change in changes do
 			local reply = sendChanges({ change })
-			if type(reply) == "table" then
-				for _, pair in reply.remap or {} do
-					table.insert(merged.remap, pair)
-				end
-				for _, entry in reply.adopted or {} do
-					table.insert(merged.adopted, { change = index, ids = entry.ids })
-				end
-				for _, line in reply.skipped or {} do
-					table.insert(merged.skipped, line)
-				end
+			if type(reply) ~= "table" then
+				return nil
+			end
+			for _, pair in reply.remap or {} do
+				table.insert(merged.remap, pair)
+			end
+			for _, entry in reply.adopted or {} do
+				table.insert(merged.adopted, { change = index, ids = entry.ids })
+			end
+			for _, line in reply.skipped or {} do
+				table.insert(merged.skipped, line)
+			end
+			-- Its one change is this batch's `index`th.
+			if type(reply.unwritten) == "table" and next(reply.unwritten) ~= nil then
+				table.insert(merged.unwritten, index)
 			end
 		end
 		return merged
@@ -1404,18 +2195,54 @@ end
 -- Poll until the plugin unloads. In Edit mode, apply the hydrate and sync an answer carries before
 -- its command, and report how they went with the next poll: `hydrated` once, `syncError` once,
 -- and `synced` (the last revision applied since the last hydrate) every time.
+-- How many divergences of each kind a poll Hangar refused as too large sends again (see `trimmed`).
+local TRIMMED_DIVERGENCES = 100
+-- Whether the Output has said a poll was too large, which it says once a session.
+local warnedTooLarge = false
+
+-- A hydrate's divergences cut to the first TRIMMED_DIVERGENCES of each kind and marked capped, so
+-- Hangar lists the rest once these are resolved. Nil when no list is longer.
+local function trimmed(diverged: Sync.Diverged): Sync.Diverged?
+	local function first(list: { any }): { any }
+		return table.move(list, 1, math.min(#list, TRIMMED_DIVERGENCES), 1, {})
+	end
+	local longest = math.max(#diverged.differs, #diverged.missing, #diverged.extra)
+	if longest <= TRIMMED_DIVERGENCES then
+		return nil
+	end
+	return {
+		differs = first(diverged.differs),
+		missing = first(diverged.missing),
+		extra = first(diverged.extra),
+		capped = true,
+	}
+end
+
+-- In a playtest's server: whether it keeps the user's cursor, as Hangar's last answer said (nil
+-- before the first), and how a poll hands it each answer's (see keepCursorWhileHidden).
+local keepingCursor: boolean? = nil
+local takeKeepCursor: (answer: boolean?) -> boolean = function()
+	return false
+end
+
 local function poll(context: string, mine: number)
+	polling = true
 	local edit = context == "edit"
 	-- A playtest's server applies file changes too, when Hangar sends them (playtest sync).
 	local syncing = edit or context == "server"
 	local result = nil
 	local syncError: string? = nil
+	-- Why this Studio must match the files again (see Sync.takeRematch), until a poll delivers it.
+	local rematch: string? = nil
 	local hydrated: Sync.Counts? = nil
 	local diverged: Sync.Diverged? = nil
+	-- Polls in a row Hangar did not answer.
+	local misses = 0
 	while loaded and session == mine do
 		local started = os.clock()
 		if edit then
 			task.spawn(sendRemovals)
+			rematch = rematch or Sync.takeRematch()
 		end
 		local report = {
 			context = context,
@@ -1426,16 +2253,17 @@ local function poll(context: string, mine: number)
 			idle = math.floor(os.clock() - lastActivity),
 			synced = synced,
 			syncError = syncError,
+			rematch = rematch,
 			hydrated = hydrated,
 			diverged = diverged,
 			gameId = game.GameId,
 			lockedBy = if edit then syncLock() else nil,
-			keepCursor = if edit then keepCursorNext else nil,
+			keepCursor = if edit then keepCursorNext elseif context == "server" then keepingCursor == true else nil,
 		}
 		local encoded, json = pcall(HttpService.JSONEncode, HttpService, report)
 		if result and (not encoded or #json > MAX_POLL_BYTES) then
 			local problem = if encoded
-				then `The result is too large to send ({#json} bytes). Return less.`
+				then `The result is too large to send ({#json} bytes; at most {MAX_POLL_BYTES}). Return less.`
 				else `The result could not be sent: {json}`
 			report.result = { id = result.id, ok = false, value = problem }
 			json = HttpService:JSONEncode(report)
@@ -1454,10 +2282,28 @@ local function poll(context: string, mine: number)
 			local decoded, value = pcall(HttpService.JSONDecode, HttpService, response.Body)
 			body = if decoded and type(value) == "table" then value else nil
 			-- Delivered; a failed poll sends them again.
-			result, syncError, hydrated, diverged = nil, nil, nil, nil
+			result, syncError, rematch, hydrated, diverged = nil, nil, nil, nil, nil
 		end
+		-- Hangar refused the poll as too large: send it again at once without what made it so (a
+		-- command's result, or the most divergences), when there is something to leave out.
+		local shrunk = false
+		if ok and response.StatusCode == 413 then
+			if result and result.ok ~= false then
+				result = { id = result.id, ok = false, value = "The result was too large for Hangar to take. Return less." }
+				shrunk = true
+			end
+			local fewer = if diverged then trimmed(diverged) else nil
+			if fewer then
+				diverged, shrunk = fewer, true
+			end
+			if shrunk and not warnedTooLarge then
+				warnedTooLarge = true
+				warn("Hangar could not take a poll this large, so it was sent again with less.")
+			end
+		end
+		misses = if body or shrunk then 0 else misses + 1
 		if syncing and body and body.hydrate ~= nil then
-			local matched, counts, found = pcall(Sync.hydrate, body.hydrate)
+			local matched, counts, found = pcall(Sync.hydrate, body.hydrate, body.hydrateKeys)
 			if matched then
 				-- A new map: revisions applied before it belong to an earlier tree.
 				hydrated, synced, diverged, syncProblem = counts, nil, found, nil
@@ -1483,7 +2329,8 @@ local function poll(context: string, mine: number)
 		if edit and body and body.writeback == true and Sync.ready() then
 			Sync.watch(sendChanges)
 		elseif edit and body and body.writeback == false then
-			Sync.unwatch()
+			-- Edits are only noted then, so closing a lane never loses them.
+			Sync.watch(nil)
 		end
 		if edit and body then
 			offerRojo(body.rojo)
@@ -1496,14 +2343,23 @@ local function poll(context: string, mine: number)
 			local keep = body ~= nil and body.keepCursor == true
 			keepChanged = keep ~= keepCursorNext
 			keepCursorNext = keep
+		elseif context == "server" then
+			-- nil when Hangar did not answer.
+			keepChanged = takeKeepCursor(if body then body.keepCursor == true else nil)
 		end
 		if body and type(body.command) == "table" then
-			result = run(if edit then actions else serverActions, body.command)
+			result = runWithin(if edit then actions else serverActions, body.command)
+		elseif body == nil and not shrunk then
+			-- Hangar is not running: ask again, further apart the longer it stays away.
+			task.wait(math.min(RETRY_SECONDS * 2 ^ (misses - 1), MAX_RETRY_SECONDS))
 		elseif
-			body == nil
-			or (os.clock() - started < 1 and body.sync == nil and body.hydrate == nil and not keepChanged)
+			os.clock() - started < 1
+			and body.sync == nil
+			and body.hydrate == nil
+			and not keepChanged
+			and body.woken ~= true
 		then
-			-- Hangar is not running, or did not hold the poll. It answers at once when keepCursor changes.
+			-- Hangar did not hold the poll. It answers at once when keepCursor changes, and when asked to.
 			task.wait(RETRY_SECONDS)
 		end
 	end
@@ -1625,17 +2481,6 @@ local function forwardClientOutput()
 	end
 end
 
--- Whether Hangar says to keep the user's cursor: this Studio's window is hidden, or its agent asked,
--- as the keep cursor setting allows. nil when it does not answer.
-local function keepCursor(): boolean?
-	local ok, response = pcall(HttpService.RequestAsync, HttpService, { Url = url("keep-cursor"), Method = "GET" })
-	if not ok or not response.Success then
-		return nil
-	end
-	local decoded, reply = pcall(HttpService.JSONDecode, HttpService, response.Body)
-	return decoded and type(reply) == "table" and reply.keep == true
-end
-
 -- An invisible modal button: while it is in PlayerGui and enabled, Roblox keeps the mouse free.
 local function modalGui(): ScreenGui
 	local button = Instance.new("TextButton")
@@ -1652,14 +2497,17 @@ local function modalGui(): ScreenGui
 	return screen
 end
 
--- In a playtest's server, for as long as it runs: while Hangar says to keep the cursor, flag each
--- player, as when an agent hides the Studio mid-playtest. Once Hangar says otherwise or is gone, the
--- flags go, or turn false in a playtest with the early unlock script, whose client keeps the mouse
--- free until it is told. The button is there before the flag, so the client adopts it.
+-- In a playtest's server, for as long as it runs: while Hangar says to keep the cursor (its Studio
+-- is hidden, or its agent asked, as the keep cursor setting allows), flag each player, as when an
+-- agent hides the Studio mid-playtest. Once Hangar says otherwise or is gone, the flags go, or turn
+-- false in a playtest with the early unlock script, whose client keeps the mouse free until it is
+-- told. The button is there before the flag, so the client adopts it. Hangar's answer comes with
+-- each poll (takeKeepCursor), which answers whether it changed.
 local function keepCursorWhileHidden()
 	local early = game:GetService("ReplicatedFirst"):FindFirstChild(EARLY_UNLOCK_NAME) ~= nil
-	local keeping: boolean?, misses = nil, 0
+	local misses = 0
 	local function flag(player: Player)
+		local keeping = keepingCursor
 		local playerGui = player:FindFirstChildOfClass("PlayerGui")
 		local screen = playerGui and playerGui:FindFirstChild(KEEP_CURSOR_ATTRIBUTE)
 		if keeping and playerGui and not screen then
@@ -1671,17 +2519,17 @@ local function keepCursorWhileHidden()
 		end
 	end
 	Players.PlayerAdded:Connect(flag)
-	while loaded do
-		local answer = keepCursor()
+	takeKeepCursor = function(answer: boolean?): boolean
 		misses = if answer == nil then misses + 1 else 0
-		local keep = if answer ~= nil then answer elseif misses < HIDDEN_RECHECK_MISSES then keeping else false
-		if keep ~= keeping then
-			keeping = keep
-			for _, player in Players:GetPlayers() do
-				flag(player)
-			end
+		local keep = if answer ~= nil then answer elseif misses < HIDDEN_RECHECK_MISSES then keepingCursor else false
+		if keep == keepingCursor then
+			return false
 		end
-		task.wait(HIDDEN_RECHECK_SECONDS)
+		keepingCursor = keep
+		for _, player in Players:GetPlayers() do
+			flag(player)
+		end
+		return true
 	end
 end
 
@@ -1807,6 +2655,9 @@ local function takeToken(): string?
 	return if type(token) == "string" then token else nil
 end
 
+-- Whether this place file was built over the published place, taken out with the token at load.
+local overPublished = false
+
 -- POST `body` to Hangar's `path` and answer its JSON reply, or nil when there is none.
 local function ask(path: string, body: any): { [string]: any }?
 	local ok, response = pcall(HttpService.RequestAsync, HttpService, {
@@ -1831,14 +2682,51 @@ end
 -- Connections to drop when the plugin unloads.
 local connections: { RBXScriptConnection } = {}
 
+-- What HangarRojo reports of Rojo, which the poll passes on (see rojoStatus).
+local ROJO_REPORTED = { Status = true, At = true, Error = true, Pending = true }
+
+-- Report Rojo's state as HangarRojo changes it, and send what Rojo removed as soon as there is some,
+-- rather than with the next poll. HangarRojo makes its folder again when the Rojo plugin reloads.
+local function watchRojo()
+	local function follow(folder: Instance)
+		local seen: { [string]: any } = {}
+		table.insert(
+			connections,
+			folder.AttributeChanged:Connect(function(name: string)
+				local value = folder:GetAttribute(name)
+				if name == "Removed" then
+					task.spawn(sendRemovals)
+				elseif ROJO_REPORTED[name] and value ~= seen[name] then
+					seen[name] = value
+					wake()
+				end
+			end)
+		)
+	end
+	local folder = rojoFolder()
+	if folder then
+		follow(folder)
+	end
+	table.insert(
+		connections,
+		game:GetService("CoreGui").ChildAdded:Connect(function(child: Instance)
+			if child.Name == ROJO_FOLDER then
+				follow(child)
+				wake()
+			end
+		end)
+	)
+end
+
 -- Start an active bridge in Edit mode: take the place's sync ids, then poll and forward Output.
 local function startEdit()
 	keepPlaceName()
-	Sync.collect()
+	Sync.collect(overPublished, EXPORTED, terrainSum)
 	local history = game:GetService("ChangeHistoryService")
 	table.insert(connections, forwardOutput("edit"))
 	table.insert(connections, Selection.SelectionChanged:Connect(markActive))
 	table.insert(connections, Selection.SelectionChanged:Connect(selectionChanged))
+	table.insert(connections, ScriptEditorService.TextDocumentDidOpen:Connect(scriptOpened))
 	table.insert(connections, history.OnRecordingFinished:Connect(markActive))
 	table.insert(connections, history.OnRecordingFinished:Connect(noteStep))
 	table.insert(connections, history.OnUndo:Connect(markActive))
@@ -1847,16 +2735,29 @@ local function startEdit()
 	table.insert(connections, history.OnUndo:Connect(skipStep))
 	table.insert(connections, history.OnRedo:Connect(skipStep))
 	table.insert(connections, unlockPlaytestsEarly())
+	-- What the poll reports: a playtest the user starts or stops, Rojo's state, and in Team Create
+	-- who holds the sync lock as collaborators come and go.
+	table.insert(connections, StudioTestService:GetPropertyChangedSignal("EditModeActive"):Connect(wake))
+	table.insert(connections, Players.PlayerAdded:Connect(wake))
+	table.insert(connections, Players.PlayerRemoving:Connect(wake))
+	watchRojo()
 	task.spawn(poll, "edit", session)
 end
+
+-- Whether this is an active playtest's server, which tells Hangar as it ends.
+local serving = false
 
 -- Start an active playtest's server: relay its clients' Output and commands, poll, and keep the
 -- user's cursor where it is while Hangar says so.
 local function startServer()
+	serving = true
 	relayClientOutput()
 	relayClients()
 	table.insert(connections, forwardOutput("server"))
-	task.spawn(keepCursorWhileHidden)
+	-- How many players it has, which its poll reports.
+	table.insert(connections, Players.PlayerAdded:Connect(wake))
+	table.insert(connections, Players.PlayerRemoving:Connect(wake))
+	keepCursorWhileHidden()
 	task.spawn(poll, "server", session)
 end
 
@@ -1864,6 +2765,11 @@ plugin.Unloading:Connect(function()
 	loaded = false
 	Sync.unwatch()
 	pcall(Tools.resetSimulation)
+	-- The playtest ended (Stop in Studio, EndTest, an error): its server is gone at once for Hangar,
+	-- and calls waiting on it fail now instead of at their timeout.
+	if serving then
+		task.spawn(ask, `disconnect/{bridgeId}`, {})
+	end
 	if RunService:IsEdit() then
 		pcall(offerRojo, nil)
 		pcall(releaseLock)
@@ -1876,10 +2782,14 @@ end)
 local storage = game:GetService("ServerStorage")
 if not RunService:IsEdit() then
 	if RunService:IsServer() then
-		if storage:GetAttribute(ACTIVE_ATTRIBUTE) == true then
-			hangarPort = portIn(storage) or DEFAULT_PORT_HANGAR
-			startServer()
-		end
+		-- A place saved by an older bridge may still carry ACTIVE_ATTRIBUTE; the host decides.
+		hangarPort = portIn(storage) or DEFAULT_PORT_HANGAR
+		task.spawn(function()
+			local reply = ask("serves", { placeId = game.PlaceId, context = "server" })
+			if reply and reply.serves == true and loaded then
+				startServer()
+			end
+		end)
 	else
 		-- Only listens for what an active playtest's server offers; no requests.
 		task.spawn(freeMouseWhileFlagged)
@@ -1891,10 +2801,20 @@ end
 
 local stamped = portIn(storage)
 local token = takeToken()
+if storage:GetAttribute(BASE_ATTRIBUTE) ~= nil then
+	overPublished = storage:GetAttribute(BASE_ATTRIBUTE) == "published"
+	setMarker(BASE_ATTRIBUTE, nil)
+end
 local coreGui = game:GetService("CoreGui")
 local remembered = coreGui:GetAttribute(ACTIVE_ATTRIBUTE) == true
--- Left by an active Studio whose place was saved; this one is not active yet.
-if not remembered and storage:GetAttribute(ACTIVE_ATTRIBUTE) ~= nil then
+-- Kept on CoreGui too, so a reloaded plugin (an updated bridge) still knows a published lane where
+-- `shared` lost its record (see Sync.collect).
+if overPublished then
+	coreGui:SetAttribute(BASE_ATTRIBUTE, "published")
+end
+overPublished = coreGui:GetAttribute(BASE_ATTRIBUTE) == "published"
+-- Left by an older bridge's active Studio whose place was saved.
+if storage:GetAttribute(ACTIVE_ATTRIBUTE) ~= nil then
 	setMarker(ACTIVE_ATTRIBUTE, nil)
 end
 if storage:GetAttribute(PORT_ATTRIBUTE) ~= nil then
@@ -1912,6 +2832,12 @@ local function restore()
 end
 history.OnUndo:Connect(restore)
 history.OnRedo:Connect(restore)
+-- A lane's Terrain is checked after each undo step that may have changed it (see Sync.checkTerrain).
+history.OnRecordingFinished:Connect(Sync.stepped)
+-- Closing's change stamp counts each undo step, undo and redo as an edit (see Sync.edits).
+history.OnRecordingFinished:Connect(Sync.edited)
+history.OnUndo:Connect(Sync.edited)
+history.OnRedo:Connect(Sync.edited)
 history.OnRecordingFinished:Connect(function(_, _, _, operation)
 	if operation == Enum.FinishRecordingOperation.Cancel then
 		restore()
@@ -1923,11 +2849,16 @@ hangarPort = if remembered
 	else DEFAULT_PORT_HANGAR
 -- The port the widget connects to, remembered between Studio sessions.
 local PORT_SETTING = "HangarPort"
+local function validPort(value: any): boolean
+	return type(value) == "number" and value >= 1 and value <= 65535 and value % 1 == 0
+end
 local function savedPort(): number
 	local value = plugin:GetSetting(PORT_SETTING)
-	local valid = type(value) == "number" and value >= 1 and value <= 65535 and value % 1 == 0
-	return if valid then value else DEFAULT_PORT_HANGAR
+	return if validPort(value) then value else DEFAULT_PORT_HANGAR
 end
+-- On CoreGui after Disconnect, so this Studio stays disconnected, a reloaded plugin too, until it
+-- closes or the user connects again.
+local OFF_ATTRIBUTE = "HangarOff"
 
 local active = false
 -- The last poll's answer (nil until the host answers), who holds the Team Create sync lock,
@@ -1972,7 +2903,7 @@ local function view(): Widget.View
 		return {
 			tone = if portProblem then "error" else "off",
 			title = "Not connected",
-			state = portProblem or "Open Hangar or hangar-sync serve first.",
+			state = portProblem or "Hangar connects on its own while it runs. hangar-sync serve needs Connect.",
 			controls = "connect",
 		}
 	end
@@ -2044,19 +2975,11 @@ local function view(): Widget.View
 			detail = detail,
 			controls = "stop",
 		}
-	elseif project then
-		return {
-			tone = "ok",
-			title = title,
-			state = "Connected for Studio tools. No files sync.",
-			detail = detail,
-			controls = "stop",
-		}
 	end
 	return {
-		tone = "error",
+		tone = "ok",
 		title = title,
-		state = "This host does not serve this place.",
+		state = "Connected for Studio tools. No files sync.",
 		detail = detail,
 		controls = "stop",
 	}
@@ -2107,8 +3030,8 @@ activate = function()
 	end
 	active, answer, lastHost, lastProject = true, nil, nil, nil
 	session += 1
+	coreGui:SetAttribute(OFF_ATTRIBUTE, nil)
 	coreGui:SetAttribute(ACTIVE_ATTRIBUTE, true)
-	setMarker(ACTIVE_ATTRIBUTE, true)
 	-- So a reloaded plugin and a playtest's server reach the same host.
 	local custom = if hangarPort ~= DEFAULT_PORT_HANGAR then hangarPort else nil
 	coreGui:SetAttribute(PORT_ATTRIBUTE, custom)
@@ -2132,9 +3055,9 @@ disconnect = function()
 	end
 	table.clear(connections)
 	synced = nil
+	coreGui:SetAttribute(OFF_ATTRIBUTE, true)
 	coreGui:SetAttribute(ACTIVE_ATTRIBUTE, nil)
 	coreGui:SetAttribute(PORT_ATTRIBUTE, nil)
-	setMarker(ACTIVE_ATTRIBUTE, nil)
 	setMarker(PORT_ATTRIBUTE, nil)
 	task.spawn(ask, `disconnect/{bridgeId}`, {})
 	refresh()
@@ -2169,10 +3092,33 @@ widget.gui:GetPropertyChangedSignal("Enabled"):Connect(function()
 	toolbarButton:SetActive(widget.gui.Enabled)
 end)
 
+-- Whether to keep asking the port to connect: not once connected, disconnected or unloaded.
+local function waiting(): boolean
+	return loaded and not active and coreGui:GetAttribute(OFF_ATTRIBUTE) ~= true
+end
+
+-- Ask the port whether to connect, then again further apart while nothing answers (Hangar is not
+-- running yet). A host that answers decides: the app connects every Studio, others none.
+local function probe()
+	local pause = RETRY_SECONDS
+	while waiting() do
+		local reply = ask("serves", { placeId = game.PlaceId })
+		if reply then
+			if reply.serves == true and waiting() then
+				activate()
+			end
+			return
+		end
+		task.wait(pause)
+		pause = math.min(pause * 2, MAX_RETRY_SECONDS)
+	end
+end
+
 if remembered or (token and confirmed(token)) then
 	activate()
 else
-	hangarPort = savedPort()
+	hangarPort = if token and stamped then stamped else savedPort()
+	task.spawn(probe)
 end
 widget.setPort(hangarPort)
 refresh()

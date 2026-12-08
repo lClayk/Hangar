@@ -238,6 +238,16 @@ pub fn connection_owner(client: u16, server: u16) -> Option<u32> {
     None
 }
 
+/// The processes with a connection to one of `ports`, at the client end.
+pub fn clients_of(ports: &[u16]) -> io::Result<Vec<u32>> {
+    let mut found = Vec::new();
+    for pid in pids()? {
+        sockets_of(pid, &mut found);
+    }
+    let client = |socket: &&Socket| socket.state != TSI_S_LISTEN && ports.contains(&socket.remote);
+    Ok(found.iter().filter(client).map(|socket| socket.pid).collect())
+}
+
 /// The process that started a running one (proc_pidinfo), or None.
 pub fn parent_process(pid: u32) -> Option<u32> {
     // SAFETY: proc_bsdinfo is plain data, so all zeroes is a valid value.
@@ -269,13 +279,13 @@ pub fn kill_process(pid: u32) -> io::Result<()> {
 
 /// Block until the process exits; returns at once when it is already gone. A kqueue waits on it,
 /// so nothing polls.
-pub fn wait_exit(pid: u32) {
+pub fn wait_exit(pid: u32) -> Option<u32> {
     // SAFETY: a new kqueue with one one-shot exit event for `pid`, closed below; `event` is a valid
     // out buffer of one entry. Registering fails at once when the process is gone.
     unsafe {
         let queue = libc::kqueue();
         if queue < 0 {
-            return;
+            return None;
         }
         let mut change: libc::kevent = zeroed();
         change.ident = pid as usize;
@@ -286,6 +296,7 @@ pub fn wait_exit(pid: u32) {
         libc::kevent(queue, &change, 1, &mut event, 1, std::ptr::null());
         libc::close(queue);
     }
+    None
 }
 
 /// A spawned program in a process group of its own, with everything it starts, such as the real

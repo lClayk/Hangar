@@ -29,8 +29,17 @@ impl PullSheet {
 }
 
 /// What can be done about Rojo's state in a Studio, on the warning that names it: answer its first
-/// sync, or connect it.
-pub fn buttons(key: usize, place: &str, lane: u8, sync: &SyncStatus, cx: &mut Context<Hangar>) -> Vec<Stateful<Div>> {
+/// sync, or connect it. They wait while one of them is on its way.
+pub fn buttons(
+    view: &Hangar,
+    key: usize,
+    place: &str,
+    lane: u8,
+    sync: &SyncStatus,
+    cx: &mut Context<Hangar>,
+) -> Vec<Stateful<Div>> {
+    let workspace = view.workspace_id();
+    let busy = view.rojo_busy.values().any(|(w, p, l)| *w == workspace && p == place && *l == lane);
     let state = sync.rojo.as_ref().and_then(|rojo| rojo.state).filter(|_| sync.state != SyncState::Off);
     let actions = match state {
         Some(RojoState::Confirming) => {
@@ -40,9 +49,14 @@ pub fn buttons(key: usize, place: &str, lane: u8, sync: &SyncStatus, cx: &mut Co
         _ => Vec::new(),
     };
     let button = |(id, label, action): (&'static str, &'static str, RojoAction)| {
+        if busy {
+            return button_sm(eid(id, key), label, Tone::Off);
+        }
         let place = place.to_string();
-        button_sm(eid(id, key), label, Tone::Secondary).on_click(cx.listener(move |this, _, _, _| {
-            this.rojo(place.clone(), lane, action.clone());
+        button_sm(eid(id, key), label, Tone::Secondary).on_click(cx.listener(move |this, _, _, cx| {
+            let request = this.rojo(place.clone(), lane, action.clone());
+            this.rojo_busy.insert(request, (this.workspace_id(), place.clone(), lane));
+            cx.notify();
         }))
     };
     actions.into_iter().map(button).collect()
@@ -60,6 +74,7 @@ impl Hangar {
 
     /// The host's answer to Rojo request `id`.
     pub fn rojo_answer(&mut self, id: u64, result: Result<RojoDone, String>, cx: &mut Context<Self>) {
+        self.rojo_busy.remove(&id);
         match (&mut self.overlay, result) {
             (Some(Overlay::Pull(sheet)), result) if sheet.request == id => {
                 sheet.found = Some(result.map(|done| done.pulled.unwrap_or_default()));
@@ -113,9 +128,11 @@ impl Hangar {
                 let list = |label: &'static str, color: u32, files: &[String]| {
                     (!files.is_empty()).then(|| {
                         let rows = files.iter().map(|file| mono(file.clone()).truncate().text_color(rgb(color)));
+                        // In the scrolling list, a group keeps its height instead of being squeezed.
                         div()
                             .flex()
                             .flex_col()
+                            .flex_shrink_0()
                             .gap(px(2.))
                             .child(section(label, Some(files.len().to_string())))
                             .children(rows)
@@ -134,22 +151,21 @@ impl Hangar {
                     .into_any_element()
             }
         };
-        let (label, tone) = match (&sheet.found, sheet.ready()) {
-            (None, _) => ("Reading Studio", Tone::Off),
-            (Some(_), true) => ("Pull", Tone::Primary),
-            (Some(_), false) => ("Pull", Tone::Off),
-        };
-        let dialog = Dialog::new(format!("Pull {} from Studio", sheet.place), label)
+        // One label throughout, so Cancel beside it never moves while Studio is read.
+        let tone = if sheet.ready() { Tone::Primary } else { Tone::Off };
+        let dialog = Dialog::new(format!("Pull {} from Studio", sheet.place), "Pull")
             .describe("Writes what Studio has into the place's files. Studio wins, so commit first.")
             .width(DEFAULT)
             .body(body);
-        self.dialog(Dialog { submit: Some((label.into(), tone)), ..dialog }, cx)
+        self.dialog(Dialog { submit: Some(("Pull".into(), tone)), ..dialog }, cx)
     }
 
     /// The backups of `place`, each with Restore.
     pub fn backups_dialog(&self, place: &str, cx: &mut Context<Self>) -> AnyElement {
         let backups = self.sync_of(place, 0).and_then(|s| s.rojo.as_ref()).map(|r| r.backups.clone());
-        let rows = backups.unwrap_or_default().into_iter().enumerate().map(|(i, backup)| {
+        let backups = backups.unwrap_or_default();
+        let none = backups.is_empty().then(|| meta("No backups left to restore."));
+        let rows = backups.into_iter().enumerate().map(|(i, backup)| {
             let at = SystemTime::UNIX_EPOCH + Duration::from_secs(backup.time);
             let (place, id) = (place.to_string(), backup.id.clone());
             let restore = backup.restorable().then(|| {
@@ -162,6 +178,7 @@ impl Hangar {
             });
             div()
                 .flex()
+                .flex_shrink_0()
                 .items_center()
                 .gap(px(10.))
                 .min_h(px(34.))
@@ -176,7 +193,8 @@ impl Hangar {
                 )
                 .children(restore)
         });
-        let body = div().id("backups").flex().flex_col().max_h(px(360.)).overflow_y_scroll().children(rows);
+        let body =
+            div().id("backups").flex().flex_col().max_h(px(360.)).overflow_y_scroll().children(none).children(rows);
         let dialog = Dialog::new(format!("{place} backups"), "")
             .describe("Instances Rojo removed that were only in Studio. Restore puts them back in the open Studio.")
             .width(DEFAULT)

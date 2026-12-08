@@ -82,6 +82,7 @@ pub enum Screen {
     Skills,
     GlobalSkills,
     Skill,
+    Instructions,
     Game,
     Keys,
     Agent,
@@ -90,6 +91,7 @@ pub enum Screen {
     SettingsPlaces,
     SettingsNotifications,
     SettingsPrivacy,
+    SettingsTools,
     SettingsAdvanced,
     SettingsAbout,
 }
@@ -105,6 +107,7 @@ impl From<Page> for Screen {
             Page::Skills => Screen::Skills,
             Page::GlobalSkills => Screen::GlobalSkills,
             Page::Skill(_) => Screen::Skill,
+            Page::Instructions(_) => Screen::Instructions,
             Page::Game => Screen::Game,
             Page::Keys => Screen::Keys,
             Page::Agent(_) => Screen::Agent,
@@ -114,6 +117,7 @@ impl From<Page> for Screen {
                 Section::Places => Screen::SettingsPlaces,
                 Section::Notifications => Screen::SettingsNotifications,
                 Section::Privacy => Screen::SettingsPrivacy,
+                Section::Tools => Screen::SettingsTools,
                 Section::Advanced => Screen::SettingsAdvanced,
                 Section::About => Screen::SettingsAbout,
             },
@@ -466,7 +470,7 @@ impl Telemetry {
 
     fn save(&self, state: &mut State) {
         if let Ok(bytes) = serde_json::to_vec_pretty(&state.saved) {
-            let _ = fs::write(self.data.join("telemetry.json"), bytes);
+            let _ = hangar_core::write_atomic(&self.data.join("telemetry.json"), &bytes);
         }
     }
 
@@ -477,7 +481,7 @@ impl Telemetry {
         let counted = Counted { first: state.counted.map_or(day, |c| c.first), last: day };
         state.counted = Some(counted);
         if let Ok(bytes) = serde_json::to_vec(&counted) {
-            let _ = fs::write(self.data.join("count.json"), bytes);
+            let _ = hangar_core::write_atomic(&self.data.join("count.json"), &bytes);
         }
     }
 
@@ -681,7 +685,8 @@ fn scrub_path(path: &str) -> Option<String> {
 
 /// A panic message as sent: paths become their `scrub_path` form (or "<path>"), and a message
 /// that could still name something of the user's (a path, a run of 6+ digits such as an ID, an
-/// email, quoted text, the user's name) is withheld entirely.
+/// email, quoted text, the user's name) is withheld entirely. Rust quotes data in backticks and
+/// single quotes ("inside 'ü' of `MyGame`"), so only its own fixed words may be in backticks.
 fn scrub_message(message: &str, user: &[String]) -> Option<String> {
     let first = message.lines().next().unwrap_or("").trim();
     let pathy = |word: &str| word.contains('\\') || word.contains(":/") || word.starts_with('/');
@@ -700,7 +705,10 @@ fn scrub_message(message: &str, user: &[String]) -> Option<String> {
     });
     let lower = text.to_lowercase();
     let named = user.iter().any(|name| lower.contains(&name.to_lowercase()));
-    let risky = long_digits || named || text.contains(['"', '@', '\\']) || text.contains(":/");
+    const RUST: [&str; 6] = ["Result::unwrap()", "Result::unwrap_err()", "Option::unwrap()", "Err", "Ok", "None"];
+    let ticked = text.split('`').skip(1).step_by(2).any(|span| !RUST.contains(&span));
+    let single = text.split(' ').any(|word| word.starts_with('\''));
+    let risky = long_digits || named || ticked || single || text.contains(['"', '@', '\\']) || text.contains(":/");
     (!risky && !text.is_empty()).then(|| text.chars().take(200).collect())
 }
 
@@ -807,7 +815,7 @@ fn iso(at: SystemTime) -> String {
 }
 
 /// The (year, month, day) `days` after 1970-01-01 (Howard Hinnant's algorithm).
-fn civil(days: u64) -> (i64, i64, i64) {
+pub(crate) fn civil(days: u64) -> (i64, i64, i64) {
     let z = days as i64 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -919,6 +927,10 @@ stack backtrace:
         assert_eq!(scrub_message("place 123456 not found", &user), None);
         assert_eq!(scrub_message(r#"called `Result::unwrap()` on an `Err` value: "MyGame""#, &user), None);
         assert_eq!(scrub_message("Alex's folder", &user), None);
+        let boundary = "byte index 3 is not a char boundary; it is inside 'ü' (bytes 2..4) of `Lobby`";
+        assert_eq!(scrub_message(boundary, &user), None);
+        let unwrap = "called `Option::unwrap()` on a `None` value";
+        assert_eq!(scrub_message(unwrap, &user).as_deref(), Some(unwrap));
         assert_eq!(
             scrub_message("index out of bounds: the len is 3 but the index is 7", &user).as_deref(),
             Some("index out of bounds: the len is 3 but the index is 7")

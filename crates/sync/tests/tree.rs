@@ -4,7 +4,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use hangar_sync::{Format, ID_ATTRIBUTE, Patch, Tree};
+use hangar_sync::{Addition, Dialect, Format, ID_ATTRIBUTE, Patch, SetRef, Tree};
 use rbx_dom_weak::WeakDom;
 use rbx_dom_weak::types::Variant;
 use serde_json::Value;
@@ -83,7 +83,8 @@ fn a_new_file_arrives_as_a_stamped_subtree() {
     let patch = tree.refresh(&[dir.path().join("src/shared/Tools")]).unwrap();
     assert_eq!(patch.added.len(), 1);
     assert_eq!(patch.added[0].parent, shared);
-    let dom = common::read(&patch.added[0].model);
+    let Addition::Model(model) = &patch.added[0].addition else { panic!("a model") };
+    let dom = common::read(model);
     let [folder] = dom.root().children() else { panic!("one root") };
     let hammer = dom.get_by_ref(*folder).unwrap().children()[0];
     assert_eq!(dom.get_by_ref(hammer).unwrap().name, "Hammer");
@@ -147,6 +148,7 @@ fn editing_the_project_file_reloads_it() {
     let text = std::fs::read_to_string(&project).unwrap();
     let text = text
         .replace(r#""Gravity": 100"#, r#""Gravity": 50"#)
+        .replace(r#""Technology": "Future""#, r#""Technology": "Voxel""#)
         .replace(r#""Lib": { "$path": "lib" },"#, r#""Lib": { "$path": "lib" }, "Extra": { "$className": "Folder" },"#);
     write(&project, &text);
     let patch = tree.refresh(&[project]).unwrap();
@@ -157,6 +159,34 @@ fn editing_the_project_file_reloads_it() {
     assert!(workspace.model.is_none());
     assert_eq!(workspace.properties, Some(serde_json::json!({ "Gravity": 50 })));
     assert_eq!(patch.to_json()["updated"][0]["properties"]["Gravity"], 50);
+    // One Luau cannot set is an error of the target's, not a warning in Studio's Output.
+    assert!(patch.updated.iter().all(|u| u.id != id(&tree, "Lighting")), "{:?}", patch.updated);
+    let errors = tree.errors();
+    let unsettable = "Lighting.Technology cannot be set in an open Studio";
+    assert!(errors.iter().any(|e| e.message.contains(unsettable)), "{errors:?}");
+}
+
+#[test]
+fn a_service_new_to_the_project_is_taken_and_its_children_added() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let project = dir.path().join("default.project.json");
+    let text = std::fs::read_to_string(&project).unwrap().replace(
+        r#""ServerScriptService": { "$path": "src/server" },"#,
+        r#""ServerScriptService": { "$path": "src/server" },
+        "SoundService": { "$properties": { "RespectFilteringEnabled": true }, "Music": { "$className": "Folder" } },"#,
+    );
+    write(&project, &text);
+    let patch = tree.refresh(&[project]).unwrap();
+    // Studio cannot load a service from a model: the bridge takes it, then adds its children.
+    let [service, music] = &patch.added[..] else { panic!("{:?}", patch.added) };
+    let Addition::Service { id: taken, class, properties, .. } = &service.addition else { panic!("{service:?}") };
+    let sound = id(&tree, "SoundService");
+    assert_eq!((service.parent.as_str(), taken, class.as_str()), (tree.root_id(), &sound, "SoundService"));
+    assert_eq!(properties, &Some(serde_json::json!({ "RespectFilteringEnabled": true })));
+    assert_eq!(music.parent, sound);
+    assert!(matches!(music.addition, Addition::Model(_)));
+    assert_eq!(patch.to_json()["added"][0]["service"], "SoundService");
 }
 
 #[test]
@@ -184,14 +214,89 @@ fn a_services_attributes_and_tags_travel_on_a_folder() {
 }
 
 #[test]
+fn a_shared_container_takes_only_what_the_files_set() {
+    // A node with $ignoreUnknownInstances shares its instance with the place, as a service does:
+    // Studio keeps it, takes the properties the files changed and keeps the rest, attributes and
+    // tags included while the files set neither.
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    let with = |properties: &str| {
+        let text = r#"{"name": "MyGame", "tree": {"$className": "DataModel", "StarterGui": {
+            "Hud": {"$className": "ScreenGui", "$ignoreUnknownInstances": true, "$properties": {SET}}}}}"#;
+        write(&project, &text.replace("SET", properties));
+    };
+    with(r#""ResetOnSpawn": false, "DisplayOrder": 2"#);
+    let mut tree = Tree::open(&project).unwrap();
+    let hud = id(&tree, "StarterGui/Hud");
+
+    // DisplayOrder, no longer set, stays as Studio has it, as Rojo leaves it.
+    with(r#""ResetOnSpawn": true"#);
+    let patch = tree.refresh(std::slice::from_ref(&project)).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let [update] = &patch.updated[..] else { panic!("{:?}", patch.updated) };
+    assert_eq!(update.id, hud);
+    assert_eq!(update.keys, Some(vec!["ResetOnSpawn".to_string()]));
+    assert!(update.model.is_some() && update.attributes.is_none() && !update.replace);
+    assert_eq!(patch.to_json()["updated"][0]["keys"], serde_json::json!(["ResetOnSpawn"]));
+
+    // Its attributes and tags travel once the files set either, the whole set as for a service.
+    with(r#""ResetOnSpawn": true, "Tags": ["Hud"]"#);
+    let patch = tree.refresh(std::slice::from_ref(&project)).unwrap();
+    let [update] = &patch.updated[..] else { panic!("{:?}", patch.updated) };
+    assert!(update.model.is_none() && update.attributes.is_some());
+
+    // Use files sends what the files set too, never the whole instance.
+    let update = tree.file_update(&hud).unwrap();
+    assert_eq!(update["keys"], serde_json::json!(["ResetOnSpawn"]));
+    assert!(update["model"].is_string() && update["attributes"].is_string(), "{update}");
+
+    // Once the files set nothing, Use files still sends its id, so the bridge clears the
+    // references (and their Rojo_Target_ attributes) the files no longer name.
+    with("");
+    assert!(tree.refresh(std::slice::from_ref(&project)).is_none(), "nothing for Studio to take");
+    assert_eq!(tree.file_update(&hud), Some(serde_json::json!({ "id": hud })));
+}
+
+#[test]
+fn a_shared_models_pivot_travels_on_its_model_without_keys() {
+    // The bridge sets a saved pivot from the model's marker. Luau cannot write WorldPivotData, so
+    // it is never a key: the bridge fails a patch with a key Studio does not take.
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    let with = |y: u32| {
+        let text = r#"{"name": "MyGame", "tree": {"$className": "DataModel", "Workspace": {
+            "Map": {"$className": "Model", "$properties": {"WorldPivot": {"CFrame":
+                {"position": [0, {Y}, 0], "orientation": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]}}}}}}}"#;
+        write(&project, &text.replace("{Y}", &y.to_string()));
+    };
+    with(0);
+    let mut tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    with(5);
+    let patch = tree.refresh(std::slice::from_ref(&project)).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let [update] = &patch.updated[..] else { panic!("{:?}", patch.updated) };
+    assert_eq!(update.id, id(&tree, "Workspace/Map"));
+    assert_eq!(update.keys, Some(Vec::new()));
+    assert!(update.model.is_some());
+}
+
+#[test]
 fn a_nested_project_reloads_with_its_own_rules() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());
     let helper = id(&tree, "ReplicatedStorage/Lib/Helper");
     let nested = dir.path().join("lib/default.project.json");
     write(&nested, r#"{ "name": "Lib", "globIgnorePaths": ["src/Helper.luau"], "tree": { "$path": "src" } }"#);
-    let patch = tree.refresh(&[nested]).unwrap();
+    let patch = tree.refresh(std::slice::from_ref(&nested)).unwrap();
     assert_eq!(patch.removed, vec![helper]);
+
+    // Argon's name for them, ignoreGlobs, ignores files too.
+    write(&nested, r#"{ "name": "Lib", "tree": { "$path": "src" } }"#);
+    tree.refresh(std::slice::from_ref(&nested)).unwrap();
+    let helper = id(&tree, "ReplicatedStorage/Lib/Helper");
+    write(&nested, r#"{ "name": "Lib", "ignoreGlobs": ["src/Helper.luau"], "tree": { "$path": "src" } }"#);
+    assert_eq!(tree.refresh(&[nested]).unwrap().removed, vec![helper]);
 }
 
 #[test]
@@ -250,16 +355,23 @@ fn patches_serialize_to_the_bridge_shape() {
     let patch = Patch {
         revision: 7,
         removed: vec!["3".into()],
-        added: vec![hangar_sync::Added { parent: "1".into(), model: vec![1, 2, 3], owned: vec!["2".into()] }],
+        added: vec![hangar_sync::Added {
+            parent: "1".into(),
+            addition: Addition::Model(vec![1, 2, 3]),
+            owned: vec!["2".into()],
+        }],
         updated: vec![hangar_sync::Updated {
             id: "4".into(),
             name: None,
             source: Some("print(1)".into()),
             model: None,
+            keys: None,
             properties: None,
             attributes: None,
             material_colors: None,
+            replace: true,
         }],
+        refs: vec![SetRef { id: "5".into(), property: "Part0".into(), target: None }],
     };
     assert_eq!(
         patch.to_json(),
@@ -267,7 +379,8 @@ fn patches_serialize_to_the_bridge_shape() {
             "revision": 7,
             "removed": ["3"],
             "added": [{ "parent": "1", "model": "AQID", "owned": ["2"] }],
-            "updated": [{ "id": "4", "source": "print(1)" }],
+            "updated": [{ "id": "4", "source": "print(1)", "replace": true }],
+            "refs": [{ "id": "5", "property": "Part0", "target": null }],
         })
     );
 }
@@ -288,6 +401,11 @@ fn owners_point_at_the_file_behind_each_node() {
     assert_eq!(named("ReplicatedStorage.Shared.Util"), Some(absolute("src/shared/Util.luau")));
     assert_eq!(named("ReplicatedStorage.Lib"), Some(absolute("lib/src/init.luau")));
     assert_eq!(named("ReplicatedStorage.Shared.Missing"), None);
+    // By names, as the Studio tools name instances in a place Rojo syncs.
+    let names = |path: &str| path.split('/').map(String::from).collect::<Vec<_>>();
+    let by_names = |path: &str| tree.owner_of_names(&names(path)).map(Path::to_path_buf);
+    assert_eq!(by_names(UTIL), Some(absolute("src/shared/Util.luau")));
+    assert_eq!(by_names("ReplicatedStorage/Shared/Missing"), None);
     assert!(tree.ignores_unknown(&id(&tree, "ReplicatedStorage/Config")));
     assert!(!tree.ignores_unknown(&id(&tree, "ReplicatedStorage/Shared")));
 }
@@ -356,6 +474,117 @@ fn place_files_carry_ids_and_server_storage_attributes() {
 }
 
 #[test]
+fn place_files_build_over_a_base_place_as_rojo_serves() {
+    use rbx_dom_weak::InstanceBuilder;
+    use rbx_dom_weak::types::{Attributes, Ref, Tags};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src/shared")).unwrap();
+    std::fs::create_dir_all(dir.path().join("src/server")).unwrap();
+    write(&dir.path().join("src/shared/Util.luau"), "return 1");
+    write(&dir.path().join("src/server/Main.server.luau"), "print(1)");
+    write(&dir.path().join("src/Hud.luau"), "return 2");
+    let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel",
+        "ReplicatedStorage": {"$className": "ReplicatedStorage", "Shared": {"$path": "src/shared"}},
+        "ServerScriptService": {"$className": "ServerScriptService", "$path": "src/server"},
+        "StarterGui": {"$className": "StarterGui", "HUD": {"$className": "ScreenGui",
+            "$ignoreUnknownInstances": true, "$properties": {"DisplayOrder": 5}, "Main": {"$path": "src/Hud.luau"}}},
+        "Workspace": {"$className": "Workspace", "$properties": {"Gravity": 100}}}}"#;
+    write(&dir.path().join("default.project.json"), project);
+    let tree = open(dir.path());
+
+    // The published place: a map, Studio-made UI, an old copy of the files with references into
+    // it, a stale id and token.
+    let marked = |key: &str, value: &str| {
+        let mut attributes = Attributes::new();
+        attributes.insert(key.into(), Variant::String(value.into()));
+        attributes
+    };
+    let mut base = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = base.root_ref();
+    let folder = |name: &str| InstanceBuilder::new("Folder").with_name(name);
+    let workspace = InstanceBuilder::new("Workspace").with_name("Workspace").with_property("Gravity", 196.2f32);
+    let workspace = base.insert(root, workspace.with_property("Attributes", marked(ID_ATTRIBUTE, "stale")));
+    let map = base.insert(workspace, InstanceBuilder::new("Model").with_name("Map"));
+    base.insert(workspace, InstanceBuilder::new("Terrain").with_name("Terrain"));
+    base.insert(workspace, InstanceBuilder::new("ObjectValue").with_name("Spawn").with_property("Value", map));
+    let storage = base.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
+    let shared = base.insert(storage, folder("Shared").with_child(folder("Old")));
+    let util = InstanceBuilder::new("ModuleScript").with_name("Util");
+    let util = util.with_property("Source", Variant::String("return 0".into()));
+    let util = base.insert(shared, util.with_property("Attributes", marked("Stale", "yes")));
+    let gui = base.insert(root, InstanceBuilder::new("StarterGui").with_name("StarterGui"));
+    let hud = InstanceBuilder::new("ScreenGui").with_name("HUD").with_property("ResetOnSpawn", false);
+    let hud = hud.with_property("DisplayOrder", 1i32).with_property("Attributes", marked("Theme", "dark"));
+    let hud = base.insert(gui, hud.with_property("Tags", Tags::from(vec!["UI".to_string()])));
+    base.insert(hud, InstanceBuilder::new("Frame").with_name("Panel"));
+    let link = |name: &str, to: Ref| InstanceBuilder::new("ObjectValue").with_name(name).with_property("Value", to);
+    base.insert(storage, folder("StudioUI").with_child(link("ToUtil", util)).with_child(link("ToHud", hud)));
+    let scripts = base.insert(root, InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"));
+    base.insert(scripts, InstanceBuilder::new("Script").with_name("Old"));
+    base.insert(root, InstanceBuilder::new("Lighting").with_name("Lighting").with_property("Brightness", 3f32));
+    let server = InstanceBuilder::new("ServerStorage").with_name("ServerStorage");
+    base.insert(root, server.with_property("Attributes", marked("HangarToken", "old")));
+    let mut bytes = Vec::new();
+    rbx_binary::to_writer(&mut bytes, &base, base.root().children()).unwrap();
+
+    let dom = common::read(&tree.place_file_over(Some(&bytes), &[("HangarToken", "abc")]).unwrap());
+    let child = |parent: Ref, name: &str| -> Option<Ref> {
+        let children = dom.get_by_ref(parent).unwrap().children();
+        children.iter().copied().find(|r| dom.get_by_ref(*r).unwrap().name == name)
+    };
+    let names = |parent: Ref| -> Vec<String> {
+        let children = dom.get_by_ref(parent).unwrap().children();
+        let mut names: Vec<String> = children.iter().map(|r| dom.get_by_ref(*r).unwrap().name.clone()).collect();
+        names.sort();
+        names
+    };
+    let property = |r: Ref, key: &str| dom.get_by_ref(r).unwrap().properties.get(&key.into()).cloned();
+    let root = dom.root_ref();
+    let kinds = ["Lighting", "ReplicatedStorage", "ServerScriptService", "ServerStorage", "StarterGui", "Workspace"];
+    assert_eq!(names(root), kinds);
+
+    // Workspace keeps its map and Terrain, takes the files' properties and its id.
+    let workspace = child(root, "Workspace").unwrap();
+    assert_eq!(names(workspace), ["Map", "Spawn", "Terrain"]);
+    assert_eq!(property(workspace, "Gravity"), Some(Variant::Float32(100.0)));
+    assert_eq!(attribute(&dom, workspace, ID_ATTRIBUTE), Some(Variant::String(id(&tree, "Workspace"))));
+    let map = child(workspace, "Map").unwrap();
+    assert_eq!(property(child(workspace, "Spawn").unwrap(), "Value"), Some(Variant::Ref(map)));
+    assert_eq!(attribute(&dom, map, ID_ATTRIBUTE), None);
+
+    // What the files own is the files': Shared and ServerScriptService hold only theirs.
+    let storage = child(root, "ReplicatedStorage").unwrap();
+    assert_eq!(names(storage), ["Shared", "StudioUI"]);
+    let shared = child(storage, "Shared").unwrap();
+    assert_eq!(names(shared), ["Util"]);
+    let util = child(shared, "Util").unwrap();
+    assert_eq!(attribute(&dom, util, ID_ATTRIBUTE), Some(Variant::String(id(&tree, UTIL))));
+    assert_eq!(names(child(root, "ServerScriptService").unwrap()), ["Main"]);
+    // An instance the files own is exactly theirs, but stays the same instance, so a reference into
+    // it from the rest of the place still points at it.
+    assert_eq!(property(util, "Source"), Some(Variant::String("return 1".into())));
+    assert_eq!(attribute(&dom, util, "Stale"), None);
+    let studio_ui = child(storage, "StudioUI").unwrap();
+    assert_eq!(property(child(studio_ui, "ToUtil").unwrap(), "Value"), Some(Variant::Ref(util)));
+
+    // One with $ignoreUnknownInstances is shared: it keeps its own properties, attributes, tags and
+    // children beside the files', and references to it.
+    let hud = child(child(root, "StarterGui").unwrap(), "HUD").unwrap();
+    assert_eq!(property(child(studio_ui, "ToHud").unwrap(), "Value"), Some(Variant::Ref(hud)));
+    assert_eq!(names(hud), ["Main", "Panel"]);
+    assert_eq!(property(hud, "DisplayOrder"), Some(Variant::Int32(5)));
+    assert_eq!(property(hud, "ResetOnSpawn"), Some(Variant::Bool(false)));
+    assert_eq!(property(hud, "Tags"), Some(Variant::Tags(Tags::from(vec!["UI".to_string()]))));
+    assert_eq!(attribute(&dom, hud, "Theme"), Some(Variant::String("dark".into())));
+    assert_eq!(attribute(&dom, hud, ID_ATTRIBUTE), Some(Variant::String(id(&tree, "StarterGui/HUD"))));
+
+    // The rest of the place is as it was, with this Studio's token.
+    assert_eq!(property(child(root, "Lighting").unwrap(), "Brightness"), Some(Variant::Float32(3.0)));
+    let server = child(root, "ServerStorage").unwrap();
+    assert_eq!(attribute(&dom, server, "HangarToken"), Some(Variant::String("abc".into())));
+}
+
+#[test]
 fn script_models_hold_a_script_and_its_children() {
     let model =
         hangar_sync::script_model(("Script", "HangarBridge", "print(1)"), &[("ModuleScript", "Sync", "return {}")]);
@@ -409,6 +638,14 @@ fn terrain_material_colors_come_from_the_project_file() {
     assert_eq!(sent["Grass"], serde_json::json!([1, 2, 3]));
     assert!(sent["Mud"].is_array(), "defaults are named too: {sent}");
     assert_eq!(patch.to_json()["updated"][0]["materialColors"], *sent);
+
+    // Once the files stop setting them, Studio keeps its colors, as any shared property.
+    let bare = r#"{"name": "Game", "tree": {"$className": "DataModel", "Workspace": {"$className": "Workspace",
+        "Terrain": {}}}}"#;
+    write(&project, bare);
+    let patch = tree.refresh(std::slice::from_ref(&project));
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    assert!(patch.is_none(), "{patch:?}");
 }
 
 #[test]
@@ -428,4 +665,222 @@ fn a_service_folder_meta_file_without_its_class_says_what_to_add() {
     let errors = open(dir.path()).errors();
     let [error] = &errors[..] else { panic!("one error: {errors:?}") };
     assert!(error.message.contains(r#"add "className": "ServerScriptService""#), "{}", error.message);
+}
+
+/// The references a patch sets, as (id, property, target).
+fn refs(patch: &Patch) -> Vec<(String, String, Option<String>)> {
+    patch.refs.iter().map(|r| (r.id.clone(), r.property.clone(), r.target.clone())).collect()
+}
+
+#[test]
+fn rojo_references_travel_beside_the_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    let with = |target: &str, extra: &str| {
+        format!(
+            r#"{{"name": "Game", "tree": {{"$className": "DataModel", "Workspace": {{
+                "A": {{"$className": "Part", "$id": "a"}}, "B": {{"$className": "Part", "$id": "b"}}, {extra}
+                "Value": {{"$className": "ObjectValue", "$attributes": {{"Rojo_Target_Value": "{target}"}}}}}}}}}}"#
+        )
+    };
+    write(&project, &with("a", ""));
+    let mut tree = Tree::open(&project).unwrap();
+    // Value retargeted, and a new C pointing outside itself.
+    let added = r#""C": {"$className": "ObjectValue", "$attributes": {"Rojo_Target_Value": "a"}},"#;
+    write(&project, &with("b", added));
+    let patch = tree.refresh(std::slice::from_ref(&project)).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let at = |path: &str| id(&tree, path);
+    let set = refs(&patch);
+    assert!(set.contains(&(at("Workspace/Value"), "Value".into(), Some(at("Workspace/B")))), "{set:?}");
+    assert!(set.contains(&(at("Workspace/C"), "Value".into(), Some(at("Workspace/A")))), "{set:?}");
+    assert_eq!(set.len(), 2, "{set:?}");
+
+    // Use files sets those of what it updates, and those into what it adds from outside.
+    let use_files = |updated: &[&str], added: &[&str]| {
+        let ids = |paths: &[&str]| paths.iter().map(|path| at(path)).collect::<Vec<_>>();
+        let set = tree.use_files_refs(&ids(updated), &ids(added));
+        set.iter().map(|r| (r.id.clone(), r.property.clone(), r.target.clone())).collect::<Vec<_>>()
+    };
+    let value = |from: &str, to: &str| (at(from), "Value".to_string(), Some(at(to)));
+    assert_eq!(use_files(&["Workspace/Value"], &[]), [value("Workspace/Value", "Workspace/B")]);
+    assert_eq!(use_files(&[], &["Workspace/A"]), [value("Workspace/C", "Workspace/A")]);
+    assert_eq!(use_files(&[], &["Workspace/C"]), [value("Workspace/C", "Workspace/A")]);
+}
+
+/// A Car model file: a Chassis (red with `red`) holding a Joint welded to it, the Car's
+/// PrimaryPart; with `wheel`, a Wheel with its own Weld to the Chassis, and the Joint's Part1.
+fn car(wheel: bool, red: bool) -> Vec<u8> {
+    use rbx_dom_weak::InstanceBuilder;
+    use rbx_dom_weak::types::Color3;
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let car = dom.insert(root, InstanceBuilder::new("Model").with_name("Car"));
+    let mut chassis = InstanceBuilder::new("Part").with_name("Chassis");
+    if red {
+        chassis = chassis.with_property("Color", Color3::new(1.0, 0.0, 0.0));
+    }
+    let chassis = dom.insert(car, chassis);
+    let joint =
+        dom.insert(chassis, InstanceBuilder::new("WeldConstraint").with_name("Joint").with_property("Part0", chassis));
+    dom.get_by_ref_mut(car).unwrap().properties.insert("PrimaryPart".into(), Variant::Ref(chassis));
+    if wheel {
+        let wheel = dom.insert(car, InstanceBuilder::new("Part").with_name("Wheel"));
+        dom.insert(wheel, InstanceBuilder::new("WeldConstraint").with_name("Weld").with_property("Part0", chassis));
+        dom.get_by_ref_mut(joint).unwrap().properties.insert("Part1".into(), Variant::Ref(wheel));
+    }
+    let mut out = Vec::new();
+    rbx_binary::to_writer(&mut out, &dom, &[car]).unwrap();
+    out
+}
+
+#[test]
+fn model_file_references_reach_new_and_replaced_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(
+        &project,
+        r#"{"name": "Game", "tree": {"$className": "DataModel", "Workspace": {"Car": {"$path": "Car.rbxm"}}}}"#,
+    );
+    let model = dir.path().join("Car.rbxm");
+    std::fs::write(&model, car(false, false)).unwrap();
+    let mut tree = Tree::open(&project).unwrap();
+    // A new Wheel welded to the Chassis, and the Joint pointed at it: neither travels in a model.
+    std::fs::write(&model, car(true, false)).unwrap();
+    let patch = tree.refresh(std::slice::from_ref(&model)).unwrap();
+    let at = |path: &str| id(&tree, path);
+    let chassis = Some(at("Workspace/Car/Chassis"));
+    let set = refs(&patch);
+    assert!(set.contains(&(at("Workspace/Car/Wheel/Weld"), "Part0".into(), chassis.clone())), "{set:?}");
+    assert!(set.contains(&(at("Workspace/Car/Chassis/Joint"), "Part1".into(), Some(at("Workspace/Car/Wheel")))));
+    assert_eq!(set.len(), 2, "{set:?}");
+    // The Chassis's model is sent, so what points at it is set again, in case Studio replaced it.
+    std::fs::write(&model, car(true, true)).unwrap();
+    let patch = tree.refresh(std::slice::from_ref(&model)).unwrap();
+    let at = |path: &str| id(&tree, path);
+    let set = refs(&patch);
+    for (referrer, property) in [("Workspace/Car", "PrimaryPart"), ("Workspace/Car/Chassis/Joint", "Part0")] {
+        assert!(set.contains(&(at(referrer), property.into(), chassis.clone())), "{referrer}: {set:?}");
+    }
+    assert!(set.contains(&(at("Workspace/Car/Wheel/Weld"), "Part0".into(), chassis.clone())), "{set:?}");
+}
+
+#[test]
+fn rojo_jsonc_files_load_like_their_json_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(&project, r#"{"name": "Game", "tree": {"$className": "Folder", "Src": {"$path": "src"}}}"#);
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    write(&dir.path().join("src/Door.model.jsonc"), "// a door\n{\"className\": \"Part\"}");
+    write(&dir.path().join("src/Config.jsonc"), "{ \"speed\": 2, /* fast */ }");
+    write(&dir.path().join("src/Config.meta.jsonc"), "{ \"attributes\": { \"Tuned\": true } }");
+    let tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let hydrated = tree.hydrate();
+    let children = hydrated["children"][0]["children"].as_array().unwrap();
+    let class = |name: &str| children.iter().find(|c| c["name"] == name).map(|c| c["className"].clone());
+    assert_eq!(class("Door"), Some(Value::from("Part")));
+    assert_eq!(class("Config"), Some(Value::from("ModuleScript")));
+    let dom = common::read(&tree.build(Format::Rbxm).unwrap());
+    let config = dom.descendants().find(|i| i.name == "Config").unwrap().referent();
+    assert_eq!(attribute(&dom, config, "Tuned"), Some(Variant::Bool(true)));
+}
+
+#[test]
+fn argon_sync_rules_map_to_middleware_and_skip_what_has_none() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    let project = dir.path().join("default.project.json");
+    let rules = r#"[
+        { "type": "StringValue", "pattern": "*.notes", "suffix": ".notes", "exclude": ["src/Draft.notes"] },
+        { "type": "MsgpackModule", "pattern": "*.msgpack" },
+        { "type": "RichStringValue", "pattern": "*.md" },
+        { "type": "InstanceData", "pattern": "*.data.json", "childPattern": ".data.json" },
+        { "type": "ServerScript", "childPattern": "main.server.luau" },
+        { "type": "RbxmModel", "pattern": "*.rbxm", "childPattern": "init.rbxm" }
+    ]"#;
+    write(&project, &format!(r#"{{ "name": "MyGame", "syncRules": {rules}, "tree": {{ "$path": "src" }} }}"#));
+    write(&dir.path().join("src/Readme.notes"), "hi");
+    write(&dir.path().join("src/Draft.notes"), "later");
+    // A childPattern makes its file the folder's init, with the folder's meta file and children.
+    std::fs::create_dir_all(dir.path().join("src/Door")).unwrap();
+    write(&dir.path().join("src/Door/main.server.luau"), "print(1)");
+    write(&dir.path().join("src/Door/init.meta.json"), r#"{ "attributes": { "Open": true } }"#);
+    write(&dir.path().join("src/Door/Hinge.luau"), "return 1");
+    // Argon's own types: MessagePack, Markdown, and InstanceData files beside a file and in a folder.
+    std::fs::write(dir.path().join("src/Stats.msgpack"), [0x82, 0xa2, b'h', b'p', 0x64, 0x01, 0xc3]).unwrap();
+    write(&dir.path().join("src/Guide.md"), "# Guide\n\nRead **this** & `that`.\n\n- one\n- two\n");
+    write(&dir.path().join("src/Door/Hinge.data.json"), r#"{ "attributes": { "Oiled": true }, "tags": ["Metal"] }"#);
+    std::fs::create_dir_all(dir.path().join("src/Props")).unwrap();
+    write(&dir.path().join("src/Props/.data.json"), r#"{ "className": "Model" }"#);
+    let tree = Tree::open(&project).unwrap();
+    assert!(has(&tree, "Readme") && !has(&tree, "Draft"), "{}", tree.hydrate());
+    assert!(has(&tree, "Door/Hinge") && !has(&tree, "Door/main"), "{}", tree.hydrate());
+    let door = id(&tree, "Door");
+    assert_eq!(tree.owner(&door), Some(dir.path().join("src/Door/main.server.luau").as_path()));
+    assert_eq!(tree.made_from(&dir.path().join("src/Door")), vec![door]);
+    let dom = common::read(&tree.build(Format::Rbxm).unwrap());
+    let door = dom.descendants().find(|i| i.name == "Door").unwrap();
+    assert_eq!((door.class.as_str(), attribute(&dom, door.referent(), "Open")), ("Script", Some(Variant::Bool(true))));
+    let find = |name: &str| dom.descendants().find(|i| i.name == name).unwrap();
+    let prop = |name: &str, key: &str| find(name).properties.get(&key.into()).cloned();
+    let stats = "return {\n\thp = 100,\n\t[1] = true,\n}";
+    assert_eq!((find("Stats").class.as_str(), prop("Stats", "Source")), ("ModuleScript", Some(stats.into())));
+    let (mono, dot) = ("<font family='rbxasset://fonts/families/RobotoMono.json'>", "<b>\u{2022}</b>");
+    let guide = format!("<b>Guide</b>\n\nRead <b>this</b> &amp; {mono}that</font>.\n\n{dot} one\n{dot} two");
+    assert_eq!((find("Guide").class.as_str(), prop("Guide", "Value")), ("StringValue", Some(guide.into())));
+    assert_eq!(attribute(&dom, find("Hinge").referent(), "Oiled"), Some(Variant::Bool(true)));
+    assert_eq!(prop("Hinge", "Tags"), Some(Variant::Tags(vec!["Metal".to_string()].into())));
+    assert_eq!(find("Props").class.as_str(), "Model");
+    assert!(!has(&tree, "Door/Hinge.data") && !has(&tree, "Props/.data"), "{}", tree.hydrate());
+    // A model has no init file, so a childPattern for one skips the rule.
+    let errors = tree.errors();
+    assert!(errors.len() == 1 && errors[0].message.contains("childPattern for rbxm"), "{errors:?}");
+
+    // Argon reads the same rules alone: they replace its built-ins, so nothing makes Hinge.luau a
+    // script. It also makes a folder with an init.rbxm that model, so no rule is skipped.
+    let argon = Tree::open_as(&project, Dialect::Argon).unwrap();
+    assert!(has(&argon, "Readme") && !has(&argon, "Door/Hinge"), "{}", argon.hydrate());
+    assert!(argon.errors().is_empty(), "{:?}", argon.errors());
+
+    // Without syncRules Argon's built-ins apply, not Rojo's: Markdown, legacy `.src` inits, no
+    // `.local` form, originalName, and a project node's `$tags`.
+    let root = r#"{ "$className": "Folder", "Src": { "$path": "src", "$tags": ["Synced"] } }"#;
+    write(&project, &format!(r#"{{ "name": "MyGame", "tree": {root} }}"#));
+    write(&dir.path().join("src/Lamp.local.luau"), "return 1");
+    std::fs::create_dir_all(dir.path().join("src/Pack")).unwrap();
+    write(&dir.path().join("src/Pack/.src.luau"), "return 2");
+    write(&dir.path().join("src/Pack/.data.json"), r#"{ "originalName": "Pack?" }"#);
+    let argon = Tree::open_as(&project, Dialect::Argon).unwrap();
+    for path in ["Src/Guide", "Src/Stats", "Src/Door/main", "Src/Door/Hinge", "Src/Lamp.local", "Src/Pack?"] {
+        assert!(has(&argon, path), "{path}: {}", argon.hydrate());
+    }
+    assert!(!has(&argon, "Src/Readme") && !has(&argon, "Src/Pack?/.src"), "{}", argon.hydrate());
+    let dom = common::read(&argon.build(Format::Rbxm).unwrap());
+    let find = |name: &str| dom.descendants().find(|i| i.name == name).unwrap();
+    assert_eq!((find("Pack?").class.as_str(), find("Lamp.local").class.as_str()), ("ModuleScript", "ModuleScript"));
+    let tags = find("Src").properties.get(&"Tags".into()).cloned();
+    assert_eq!(tags, Some(Variant::Tags(vec!["Synced".to_string()].into())));
+    // Hangar and Rojo places keep Rojo's rules.
+    let rojo = Tree::open(&project).unwrap();
+    assert!(!has(&rojo, "Src/Guide") && has(&rojo, "Src/Lamp") && !has(&rojo, "Src/Pack?"), "{}", rojo.hydrate());
+}
+
+#[test]
+fn an_unnamed_jsonc_default_project_is_named_after_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("MyGame");
+    std::fs::create_dir_all(folder.join("lib")).unwrap();
+    let project = folder.join("default.project.jsonc");
+    let root = r#"// No name, as Rojo allows
+{ "tree": { "$className": "Folder", "Lib": { "$path": "lib" } } }"#;
+    write(&project, root);
+    let nested = r#"{ "tree": { "$className": "Folder", "Inner": { "$className": "Folder" } } }"#;
+    write(&folder.join("lib/default.project.jsonc"), nested);
+    let tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    assert_eq!(hangar_sync::project_info(&project).unwrap().name, "MyGame");
+    let map = tree.sourcemap(true);
+    assert_eq!(map["name"], "MyGame");
+    assert_eq!(map["children"][0]["children"][0]["name"], "Inner", "the folder's own default project: {map}");
 }

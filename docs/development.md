@@ -40,11 +40,11 @@ cargo test --workspace
 | `settings.json` | App settings. |
 | `account.json` | Keys (never their secrets) and games: experiences, folder, rules, places. |
 | `sessions/<id>.jsonl` | One file per agent: its activity history and audit log. |
-| `journal/` | Files two-way sync overwrote or deleted, newest 200 batches per place or lane. |
+| `journal/` | Files two-way sync overwrote or deleted, newest 200 batches per place or lane, up to 1 GB. |
 | `renders/` | The newest 20 renders. |
 | `luau-lsp/` | Roblox type definitions (refreshed weekly) and sourcemaps. |
 | `docs/` | Roblox engine reference pages agents looked up (refreshed weekly). |
-| `bridge.json` | The installed Studio plugin's version. |
+| `bridge.json` | The installed Studio plugin's version and build. |
 | `control.json` | The running app's control API (port, token, bridge port). |
 | `logs/hangar.log` | Starts, exits, panics and crashes; `hangar.live` marks a running host. |
 | `logs/telemetry.log` | Every event sent (see the [privacy policy](../PRIVACY.md)). |

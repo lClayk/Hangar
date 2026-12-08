@@ -12,9 +12,10 @@
 //! Every model change saves right away: call `save` after changing keys or workspaces, `save_agent`
 //! after changing an agent, `append_event` after pushing an event. Each is a few small writes.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -145,7 +146,7 @@ impl Store {
 
     /// Writes account.json.
     pub fn save(&self, account: &Account) -> io::Result<()> {
-        write_whole(&self.account_path(), &serde_json::to_vec_pretty(account)?)
+        write_atomic(&self.account_path(), &serde_json::to_vec_pretty(account)?)
     }
 
     /// Rewrites an agent's file: its header, then all its events.
@@ -156,7 +157,7 @@ impl Store {
             text.push_str(&serde_json::to_string(event)?);
             text.push('\n');
         }
-        write_whole(&self.session(agent.id), text.as_bytes())
+        write_atomic(&self.session(agent.id), text.as_bytes())
     }
 
     /// Appends one event to an agent's file, which `save_agent` wrote first. A last line a crash
@@ -238,15 +239,43 @@ pub(crate) fn set_aside(path: &Path, now: SystemTime) -> io::Result<PathBuf> {
     Ok(bad)
 }
 
-/// Replaces `path` with `bytes` through a temp file, so a crash never leaves half a file.
-fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Replaces `path` with `bytes` whole, so a crash or power loss never leaves half a file: written
+/// to a temp file of its own beside it, flushed to disk, then renamed over it. Windows refuses a
+/// rename for a moment while something (an antivirus scan, a reader) has the file open, so that is
+/// tried again for up to a second. Concurrent writers each finish whole; the last rename wins, so
+/// callers whose snapshots must land in order serialize their writes.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     let mut temp = path.as_os_str().to_owned();
-    temp.push(".tmp");
-    fs::write(&temp, bytes)?;
-    fs::rename(temp, path)
+    temp.push(format!(".{}-{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let temp = PathBuf::from(temp);
+    let written = File::create(&temp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    let renamed = written.and_then(|()| {
+        let mut tries = 0;
+        loop {
+            match fs::rename(&temp, path) {
+                Err(error) if tries < 8 && busy(&error) => tries += 1,
+                done => return done,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25 * tries));
+        }
+    });
+    if renamed.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    renamed
+}
+
+/// Whether a failed rename is Windows holding the file for a moment: access denied (5) or a
+/// sharing violation (32).
+fn busy(error: &io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
 }
 
 fn remove_dir(dir: &Path) -> io::Result<()> {
@@ -276,6 +305,8 @@ mod tests {
         game.places[0].sync.state = crate::SyncState::Serving;
         game.places[0].mode = crate::SyncMode::Custom { command: "tool serve {project}".into() };
         store.save(&account).unwrap();
+        let names = fs::read_dir(data.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned());
+        assert!(names.filter(|name| name.ends_with(".tmp")).count() == 0, "a save leaves no temp file");
 
         let loaded = store.load().unwrap().unwrap();
         assert_eq!(loaded.keys.len(), account.keys.len());
@@ -305,7 +336,8 @@ mod tests {
         let (id, events) = (game.agents[0].id, game.agents[0].events.len());
 
         // An approval is appended; deciding it rewrites the file.
-        let ask = Ask { action: Action::Publish, env: Env::Live, target: "Arena".into(), detail: None };
+        let scopes = Action::Publish.scopes();
+        let ask = Ask { action: Action::Publish, scopes, env: Env::Live, target: "Arena".into(), detail: None };
         let Outcome::Asked(event) = game.request(0, &keys, ask, now) else { panic!() };
         store.append_event(id, &game.agents[0].events[event]).unwrap();
         let mut reloaded = store.load().unwrap().unwrap();

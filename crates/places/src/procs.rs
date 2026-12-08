@@ -18,17 +18,34 @@ pub fn no_window(command: &mut Command) {
 }
 
 #[cfg(windows)]
-pub use platform::{Job, connection_owner, kill_process, listeners, parent_process, process_name, wait_exit};
+pub use platform::{
+    Job, children, clients_of, connection_owner, kill_process, listeners, parent_process, process_name, studio_pids,
+    wait_exit,
+};
 
 #[cfg(target_os = "macos")]
 #[path = "procs_macos.rs"]
 mod platform;
 #[cfg(target_os = "macos")]
-pub use platform::{Job, connection_owner, kill_process, listeners, parent_process, pids, process_name, wait_exit};
+pub use platform::{
+    Job, clients_of, connection_owner, kill_process, listeners, parent_process, pids, process_name, wait_exit,
+};
+
+/// The running processes `pid` started, even after it exited.
+#[cfg(target_os = "macos")]
+pub fn children(pid: u32) -> Vec<u32> {
+    pids().unwrap_or_default().into_iter().filter(|child| parent_process(*child) == Some(pid)).collect()
+}
 
 /// Whether `pid` is a running Roblox Studio.
 pub fn is_studio(pid: u32) -> bool {
     process_name(pid).is_some_and(|name| name.to_lowercase().starts_with("robloxstudio"))
+}
+
+/// The running Roblox Studios, in any session of this user.
+#[cfg(target_os = "macos")]
+pub fn studio_pids() -> Vec<u32> {
+    pids().unwrap_or_default().into_iter().filter(|pid| is_studio(*pid)).collect()
 }
 
 #[cfg(windows)]
@@ -55,9 +72,9 @@ mod platform {
         SetInformationJobObject, TerminateJobObject,
     };
     use windows::Win32::System::Threading::{
-        CREATE_SUSPENDED, INFINITE, OpenProcess, OpenThread, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread, THREAD_SUSPEND_RESUME,
-        TerminateProcess, WaitForSingleObject,
+        CREATE_SUSPENDED, GetExitCodeProcess, INFINITE, OpenProcess, OpenThread, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+        ResumeThread, THREAD_SUSPEND_RESUME, TerminateProcess, WaitForSingleObject,
     };
     use windows::core::PWSTR;
 
@@ -125,6 +142,16 @@ mod platform {
         })
     }
 
+    /// The processes with a connection to one of `ports`, at the client end, IPv4 and IPv6.
+    pub fn clients_of(ports: &[u16]) -> io::Result<Vec<u32>> {
+        let mut clients = Vec::new();
+        for family in [AF_INET, AF_INET6] {
+            let rows = table(family, TCP_TABLE_OWNER_PID_CONNECTIONS)?;
+            clients.extend(rows.iter().filter(|row| ports.contains(&row.remote)).map(|row| row.pid));
+        }
+        Ok(clients)
+    }
+
     /// Executable file name of a running process, or None.
     pub fn process_name(pid: u32) -> Option<String> {
         // SAFETY: a plain Win32 call; the handle is closed below.
@@ -138,6 +165,27 @@ mod platform {
         queried.ok()?;
         let path = String::from_utf16_lossy(&path[..size as usize]);
         Path::new(&path).file_name().map(|name| name.to_string_lossy().into_owned())
+    }
+
+    /// The running Roblox Studios, by the image names in one process snapshot.
+    pub fn studio_pids() -> Vec<u32> {
+        // SAFETY: a snapshot read with a correctly sized entry, closed below.
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return Vec::new() };
+            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+            let mut found = Vec::new();
+            while more {
+                let length = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
+                if name.to_lowercase().starts_with("robloxstudio") {
+                    found.push(entry.th32ProcessID);
+                }
+                more = Process32NextW(snapshot, &mut entry).is_ok();
+            }
+            close(snapshot);
+            found
+        }
     }
 
     /// The process that started a running one, or None.
@@ -160,6 +208,26 @@ mod platform {
         }
     }
 
+    /// The running processes `pid` started. Windows keeps a process's parent ID after the parent
+    /// exits, so this finds them even then.
+    pub fn children(pid: u32) -> Vec<u32> {
+        let mut children = Vec::new();
+        // SAFETY: a snapshot read with a correctly sized entry, closed below.
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return children };
+            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+            while more {
+                if entry.th32ParentProcessID == pid && entry.th32ProcessID != pid {
+                    children.push(entry.th32ProcessID);
+                }
+                more = Process32NextW(snapshot, &mut entry).is_ok();
+            }
+            close(snapshot);
+        }
+        children
+    }
+
     /// Force-end one process. Callers check first that it is a process Hangar started.
     pub fn kill_process(pid: u32) -> io::Result<()> {
         // SAFETY: plain Win32 calls; the handle is closed below.
@@ -169,12 +237,17 @@ mod platform {
         Ok(ended?)
     }
 
-    /// Block until the process exits; returns at once when it cannot be opened (already gone).
-    pub fn wait_exit(pid: u32) {
-        // SAFETY: plain Win32 calls; the handle is closed below.
-        let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else { return };
+    /// Block until the process exits, answering its exit code; at once with None when it cannot be
+    /// opened (already gone).
+    pub fn wait_exit(pid: u32) -> Option<u32> {
+        // SAFETY: plain Win32 calls; `code` is a valid out pointer, and the handle is closed below.
+        let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+        let handle = unsafe { OpenProcess(access, false, pid) }.ok()?;
         unsafe { WaitForSingleObject(handle, INFINITE) };
+        let mut code = 0u32;
+        let read = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok();
         close(handle);
+        read.then_some(code)
     }
 
     fn close(handle: HANDLE) {

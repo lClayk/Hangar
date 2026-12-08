@@ -11,17 +11,19 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::protocol::{self, ActionReply, ApprovalId, Call, Handler, Register, SessionId, WaitApproval};
+use crate::protocol::{self, ActionReply, ApprovalId, Call, Handler, ImportFolder, Register, SessionId, WaitApproval};
 use crate::{ControlError, bridge_control_path, control_path};
 
-/// The largest call body, enough for long Luau.
-pub const MAX_BODY: usize = 1024 * 1024;
+/// The largest model file a call carries (instance load sends it base64). Asset kits pass 1 MB.
+pub const MAX_MODEL: usize = 32 * 1024 * 1024;
+/// The largest call body: long Luau, or a model file at its largest, base64, with room to spare.
+pub const MAX_BODY: usize = MAX_MODEL.div_ceil(3) * 4 + 1024 * 1024;
 /// How long the server holds an approval wait before answering "still waiting". Under the 60 s
 /// tool timeout some MCP clients use, with room for the call around it.
 pub const WAIT: Duration = Duration::from_secs(45);
 
 /// Wakes held approval waits. The host makes one, gives a clone to its handler state, and calls
-/// `notify` after the user decides an approval or a session ends.
+/// `notify` after the user decides an approval, an allowed action finishes, or a session ends.
 #[derive(Clone, Default)]
 pub struct Notifier(Arc<(Mutex<u64>, Condvar)>);
 
@@ -135,6 +137,9 @@ struct Envelope {
     op: String,
     #[serde(default)]
     session: Option<SessionId>,
+    /// Who in the session calls (see `protocol::owner`).
+    #[serde(default)]
+    owner: Option<String>,
     #[serde(default)]
     args: Value,
 }
@@ -164,22 +169,32 @@ impl Route {
         if envelope.op == Register::OP {
             return protocol::run(envelope.args, |call| self.handler.register(call));
         }
+        if envelope.op == ImportFolder::OP {
+            return protocol::run(envelope.args, |call| self.handler.import(call));
+        }
         let session = envelope.session.ok_or_else(|| ControlError::bad("Pass session"))?;
         if envelope.op == WaitApproval::OP {
             return protocol::run(envelope.args, |call: WaitApproval| self.wait(session, call.approval));
         }
-        protocol::dispatch(&*self.handler, session, &envelope.op, envelope.args)
-            .unwrap_or_else(|| Err(ControlError::new(format!("Unknown call {}", envelope.op), 404)))
+        if envelope.owner.as_deref().is_some_and(|owner| !protocol::valid_owner(owner)) {
+            let error = format!("owner takes 1 to {} letters, digits, - and _.", protocol::MAX_OWNER);
+            return Err(ControlError::bad(error));
+        }
+        protocol::with_owner(envelope.owner, || {
+            protocol::dispatch(&*self.handler, session, &envelope.op, envelope.args)
+        })
+        .unwrap_or_else(|| Err(ControlError::new(format!("Unknown call {}", envelope.op), 404)))
     }
 
     /// Asks the handler until the approval settles or the wait limit passes, sleeping between
-    /// notifications. Still pending at the limit answers Pending: the agent calls again.
+    /// notifications. Still pending or running at the limit answers so: the agent calls again.
     fn wait(&self, session: SessionId, approval: ApprovalId) -> Result<ActionReply, ControlError> {
         let deadline = Instant::now() + self.wait;
         loop {
             let seen = self.notifier.generation();
             let reply = self.handler.approval(session, approval)?;
-            if !matches!(reply, ActionReply::Pending { .. }) || !self.notifier.wait_past(seen, deadline) {
+            let waiting = matches!(reply, ActionReply::Pending { .. } | ActionReply::Running { .. });
+            if !waiting || !self.notifier.wait_past(seen, deadline) {
                 return Ok(reply);
             }
         }
@@ -253,6 +268,7 @@ mod tests {
             cwd: "C:/MyGame".into(),
             pid: 1,
             resume: None,
+            game: None,
         }
     }
 
@@ -264,6 +280,12 @@ mod tests {
             ControlServer::start_at(Arc::new(Fake::default()), Notifier::default(), path.clone(), WAIT).unwrap();
         let client = Client::new(path.clone());
         assert_eq!(client.call(None, &register()).unwrap().workspace, "MyGame");
+        // `import` needs no session; a host without it says so, and hangar-sync falls back.
+        let import = ImportFolder { folder: "C:/MyGame/Lobby".into(), name: "Lobby".into(), studio: None };
+        match client.call(None, &import) {
+            Err(ClientError::Refused(error)) => assert_eq!(error.status, 404),
+            other => panic!("{other:?}"),
+        }
 
         std::fs::write(&path, json!({"port": server.port, "token": "wrong"}).to_string()).unwrap();
         match client.call(None, &register()) {

@@ -1,10 +1,13 @@
 //! MCP over stdio: newline-delimited JSON-RPC 2.0.
 
 use std::any::Any;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use hangar_control::{Action, ClientInfo, Env, HostKind, PlaceInfo, Rule, Side, SyncMode};
@@ -17,11 +20,24 @@ use crate::tools;
 /// Supported MCP versions, newest first; the newest is offered when a client asks for another.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// Reads requests until `input` closes, then ends the session. Tool calls run on their own threads
-/// so pings and quick calls stay responsive while one waits on the user or Studio; those still
-/// running at the end are waited for. When a call finds a different kind of host than before, the
-/// client hears `tools/list_changed`.
-pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session) {
+thread_local! {
+    /// Set once the client cancels the tool call this thread runs (see `cancelled`).
+    static CANCELLED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Whether the client cancelled the tool call this thread runs (`notifications/cancelled`), for a
+/// call that waits long to stop early. Its reply is dropped either way.
+pub fn cancelled() -> bool {
+    CANCELLED.with(|cell| cell.borrow().as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)))
+}
+
+/// Reads requests until `input` closes, then calls `closed` and ends the session. Tool calls run on
+/// their own threads so pings and quick calls stay responsive while one waits on the user or
+/// Studio; those still running when `closed` returns are waited for. HangarMCP ends its session and
+/// exits in `closed`, as no one is left to answer: a call can wait on Studio for minutes. When a
+/// call finds a different kind of host than before, the client hears `tools/list_changed`. A tool
+/// call the client cancels gets no reply, as MCP asks.
+pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, closed: impl FnOnce()) {
     let output = Mutex::new(output);
     let write = |response: &Value| {
         let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);
@@ -35,7 +51,7 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session) 
             let id = message.get("id")?.clone();
             Some(error(id, -32603, &panic_message(&*panic)))
         });
-        if let Some(response) = response {
+        if let Some(response) = response.filter(|_| !cancelled()) {
             write(&response);
         }
         if session.take_changed() {
@@ -43,6 +59,10 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session) 
         }
     };
     let reply = &reply;
+    // Tool calls still running, by request id, with whether the client cancelled them.
+    let running: Mutex<HashMap<String, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
+    let calls = || running.lock().unwrap_or_else(PoisonError::into_inner);
+    let calls = &calls;
     thread::scope(|scope| {
         for line in input.split(b'\n') {
             let Ok(line) = line else { break };
@@ -51,13 +71,29 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session) 
             }
             match serde_json::from_slice(&line) {
                 Ok(Value::Object(message)) if message.get("method").and_then(Value::as_str) == Some("tools/call") => {
-                    scope.spawn(move || reply(message));
+                    let id = message.get("id").map(Value::to_string).unwrap_or_default();
+                    let flag = Arc::new(AtomicBool::new(false));
+                    calls().insert(id.clone(), Arc::clone(&flag));
+                    scope.spawn(move || {
+                        CANCELLED.with(|cell| *cell.borrow_mut() = Some(flag));
+                        reply(message);
+                        calls().remove(&id);
+                    });
+                }
+                Ok(Value::Object(message))
+                    if message.get("method").and_then(Value::as_str) == Some("notifications/cancelled") =>
+                {
+                    let id = message.get("params").and_then(|params| params.get("requestId")).map(Value::to_string);
+                    if let Some(flag) = id.and_then(|id| calls().get(&id).cloned()) {
+                        flag.store(true, Ordering::Relaxed);
+                    }
                 }
                 Ok(Value::Object(message)) => reply(message),
                 Ok(_) => write(&error(Value::Null, -32600, "Invalid Request")),
                 Err(_) => write(&error(Value::Null, -32700, "Parse error")),
             }
         }
+        closed();
     });
     let _ = session.end();
 }
@@ -75,11 +111,14 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
             session.initialize(ClientInfo { name: text("name"), version: text("version") });
             let requested = params.get("protocolVersion").and_then(Value::as_str);
             let version = PROTOCOL_VERSIONS.into_iter().find(|version| Some(*version) == requested);
+            let instructions = instructions(session);
+            // Registered now, so the instructions hold the game's guidance.
+            session.take_briefing();
             json!({
                 "protocolVersion": version.unwrap_or(PROTOCOL_VERSIONS[0]),
                 "capabilities": {"tools": {"listChanged": true}},
                 "serverInfo": {"name": "hangar", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": instructions(session),
+                "instructions": instructions,
             })
         }
         "ping" => json!({}),
@@ -88,10 +127,22 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
             let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
             let no_args = Map::new();
             let args = params.get("arguments").and_then(Value::as_object).unwrap_or(&no_args);
-            match tools::run(session, name, args) {
-                Ok(reply) => json!({"content": content(reply), "isError": false}),
-                Err(message) => json!({"content": [{"type": "text", "text": message}], "isError": true}),
-            }
+            let reply = tools::run(session, name, args);
+            // A session that registered after initialize never had the game's guidance: the first
+            // reply after it registers brings it, ahead of the tool's own.
+            let briefing = session.take_briefing().then(|| json!({"type": "text", "text": instructions(session)}));
+            let mut out: Vec<Value> = briefing.into_iter().collect();
+            let failed = match reply {
+                Ok(reply) => {
+                    out.extend(content(reply));
+                    false
+                }
+                Err(message) => {
+                    out.push(json!({"type": "text", "text": message}));
+                    true
+                }
+            };
+            json!({"content": out, "isError": failed})
         }
         _ => return Some(error(id.clone(), -32601, &format!("Method not found: {method}"))),
     };
@@ -99,7 +150,8 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
 }
 
 /// The guide for the session's host, then what it gave at registration: the game and the skills
-/// index; or only why no host could be reached, since no tool works yet.
+/// index, or for a folder in no game how the Studio tools work there, and the game whose Studio it
+/// works in when it does; or only why no host could be reached, since no tool works yet.
 fn instructions(session: &Session) -> String {
     let Some(registered) = session.registered() else {
         let error = session.error().unwrap_or_default();
@@ -107,6 +159,16 @@ fn instructions(session: &Session) -> String {
     };
     let say = |block: Block| registered.guidance.get(&block).map_or(block.default_text(), String::as_str);
     let mut text = match registered.host {
+        HostKind::App if registered.no_game && !registered.workspace.is_empty() => format!(
+            "{}\n\nYou work in a Studio of the game {}, so Hangar shows what you do there under {} and the user can \
+             revert your Studio changes.\n\n{}{}",
+            say(Block::NoGame),
+            registered.workspace,
+            registered.workspace,
+            say(Block::Studio),
+            synced(&registered.places, say)
+        ),
+        HostKind::App if registered.no_game => format!("{}\n\n{}", say(Block::NoGame), say(Block::Studio)),
         HostKind::App => format!("{}\n\n{}{}", say(Block::Hangar), say(Block::Studio), synced(&registered.places, say)),
         HostKind::Sync => format!(
             "hangar-sync serves {} to Studio. Studios connect from the Hangar button in Studio's Plugins tab, with port \
@@ -124,12 +186,27 @@ fn instructions(session: &Session) -> String {
             say(Block::Studio)
         ),
     };
-    if registered.host != HostKind::App {
+    if registered.host != HostKind::App || registered.no_game {
+        if registered.no_game && !registered.skills.is_empty() {
+            text.push_str("\nThe game's skills:");
+            for skill in &registered.skills {
+                let _ = write!(text, "\n- {}: {}", skill.name, skill.summary);
+            }
+        }
         return text;
     }
-    let places = tools::places(session.cwd(), &registered.places, false);
+    let places = tools::places(&session.folder(), &registered.places, false);
     let sides = sides(&registered.sides, say(Block::TestFirst));
-    let _ = write!(text, "\n\nGame: {}.\n{places}\n{sides}", registered.workspace);
+    let _ = write!(text, "\n\nGame: {}.", registered.workspace);
+    // A game named from outside every game folder, or the only one (`Registered::folder`).
+    if let Some(folder) = &registered.folder {
+        let _ = write!(
+            text,
+            " Your own folder is in no game, so you work in this one as if from its folder: edit its files in {}.",
+            folder.display()
+        );
+    }
+    let _ = write!(text, "\n{places}\n{sides}");
     if !registered.skills.is_empty() {
         text.push_str("\nSkills:");
         for skill in &registered.skills {
@@ -163,6 +240,9 @@ fn sides(sides: &[Side], test_first: &str) -> String {
     };
     let mut text = match sides {
         [] => return "No experience is linked yet, so cloud has nothing to reach.".into(),
+        [only] if only.env == Env::Live => {
+            format!("Experience: {}, the only one. cloud reads it without env; changes need env live.", what(only.env))
+        }
         [only] => format!("Experience: {}, the only one, so cloud uses it.", what(only.env)),
         [first, rest @ ..] => {
             let rest: Vec<_> = rest.iter().map(|side| what(side.env)).collect();
@@ -179,7 +259,8 @@ fn sides(sides: &[Side], test_first: &str) -> String {
                     let fail = if names.len() == 1 { "it fails" } else { "they fail" };
                     _ = write!(
                         text,
-                        " No key there has the scope for {}, so {fail} until the user adds one in Hangar's Keys.",
+                        " No key there has the scope for {}, so {fail} until the user adds or re-checks one in \
+                         Hangar's Keys.",
                         and_list(&names)
                     );
                 }
@@ -280,7 +361,7 @@ mod tests {
         let mut input: String = messages.iter().map(|message| format!("{message}\n")).collect();
         input.push_str("\nnot json\n");
         let mut output = Vec::new();
-        serve(input.as_bytes(), &mut output, &session);
+        serve(input.as_bytes(), &mut output, &session, || {});
         server.close();
         // Replies by id, notifications by method.
         output
@@ -334,10 +415,13 @@ mod tests {
                 call(7, "run_luau", json!({})),
                 call(8, "places", json!({"action": "open", "place": "Lobby"})),
                 call(9, "lane", json!({"action": "open", "place": "Lobby"})),
+                call(10, "lane", json!({"action": "open", "place": "Lobby", "separate": true, "owner": "Scout"})),
+                call(11, "lane", json!({"action": "open", "place": "Lobby", "owner": "two words"})),
+                call(12, "skill", json!({"name": "style", "owner": "Scout"})),
             ],
         );
         // The client's notification and the blank line get no reply.
-        assert_eq!(replies.len(), 10);
+        assert_eq!(replies.len(), 13);
 
         let initialized = &replies["1"]["result"];
         assert_eq!(initialized["protocolVersion"], "2025-03-26");
@@ -347,7 +431,8 @@ mod tests {
             "Game: MyGame.\nPlaces (folder, sync, place IDs):\n- Lobby: places/Lobby, Hangar sync, live 123456\nStart \
              with lane open Lobby.\nExperiences: test (a copy for trying changes), which cloud uses unless you pass env, \
              and live (what players use).\nOn test: everything is allowed. No key there has the scope for upload_asset, \
-             so it fails until the user adds one in Hangar's Keys.\nOn live: no key reaches it yet, so cloud \
+             so it fails until the user adds or re-checks one in Hangar's Keys.\nOn live: no key reaches it yet, \
+             so cloud \
              fails there until the user adds one in Hangar's Keys.\nTry changes on test first; take them to live once \
              they work there, or when the user asks.\nSkills:"
         ));
@@ -360,17 +445,21 @@ mod tests {
         assert!(listed.ends_with(&["cloud", "wait", "skill"]));
 
         assert_eq!(text(&replies["3"]), "Task: Fix the shop");
-        assert_eq!(text(&replies["4"]), r#"On live: "saved""#); // asked, then waited on within the same call
+        assert_eq!(text(&replies["4"]), "saved"); // asked, then waited on within the same call
         assert_eq!(text(&replies["5"]), "Use tabs.");
         assert_eq!(replies["6"]["result"]["isError"], true);
         assert_eq!(text(&replies["6"]), "Unknown tool delete_everything");
         assert!(text(&replies["7"]).starts_with("Invalid arguments: missing field `code`"));
-        assert_eq!(text(&replies["8"]), "Opening Lobby in Studio. Connect from its Hangar button.");
+        assert_eq!(text(&replies["8"]), "Opened Lobby in Studio, connected to Hangar.");
         assert_eq!(
             text(&replies["9"]),
             "Lane 1 of Lobby: edit files in C:/MyGame-lane-1. Each save syncs into its hidden Studio, where the Studio \
              tools work."
         );
+        // An owner's calls run as that owner in the host, which gives it a lane of its own.
+        assert!(text(&replies["10"]).starts_with("Lane 2 of Lobby"), "{}", text(&replies["10"]));
+        assert_eq!(text(&replies["11"]), "owner takes 1 to 32 letters, digits, - and _.");
+        assert_eq!(text(&replies["12"]), "Use tabs.", "a tool that works in no lane ignores owner");
         assert_eq!(replies["null"]["error"]["code"], -32700);
 
         let calls = fake.calls.lock().unwrap().clone();
@@ -382,7 +471,78 @@ mod tests {
         assert_eq!(calls.last().unwrap(), &json!(["end", 1, null]));
         let mut ops = fake.ops();
         ops.sort();
-        assert_eq!(ops, ["approval", "end", "lane", "open_place", "register", "request", "skill", "task"]);
+        assert_eq!(
+            ops,
+            ["approval", "end", "lane", "lane", "open_place", "register", "request", "skill", "skill", "task"]
+        );
+    }
+
+    #[test]
+    fn wait_without_approval_waits_for_hangar_and_a_cancelled_call_gets_no_reply() {
+        let replies = exchange(
+            Arc::new(Fake::default()),
+            Path::new("C:/MyGame"),
+            &[
+                initialize(),
+                call(2, "wait", json!({"seconds": 1})),
+                // Still waiting on the user, so the host holds the call while the client cancels it.
+                call(3, "wait", json!({"approval": 7})),
+                json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3}}),
+            ],
+        );
+        assert_eq!(text(&replies["2"]), "Hangar is running; its tools work.");
+        assert!(!replies.contains_key("3"), "{replies:?}");
+    }
+
+    #[test]
+    fn a_session_outside_every_game_learns_how_and_lists_the_connected_studios() {
+        let fake = Arc::new(Fake { no_game: true, ..Fake::default() });
+        let replies = exchange(fake.clone(), Path::new("C:/Notes"), &[initialize(), call(2, "places", json!({}))]);
+        let instructions = replies["1"]["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.starts_with("Your folder is in no game in Hangar"), "{instructions}");
+        assert!(!instructions.contains("Game:"), "{instructions}");
+        assert_eq!(
+            text(&replies["2"]),
+            "Games you can work on by passing game (on lane open, task or places open):\n- MyGame: Lobby\nWithout a \
+             game, you work in a Studio connected to Hangar. lane open picks one by studio (its number) or place (its \
+             name or place ID), and you stay in it until it closes:\n\
+             - 3: Lobby, place 123456, the user's Studio\n\
+             - 7: Arena, place 234567, Arena lane 1's Studio"
+        );
+
+        // Naming a game registers again as this session, into that game, and the reply says so after its
+        // guidance. Calls run at once, so this one goes in a session of its own.
+        let named = call(3, "lane", json!({"action": "open", "place": "Lobby", "game": "MyGame"}));
+        let replies = exchange(fake.clone(), Path::new("C:/Notes"), &[initialize(), named]);
+        let content = replies["3"]["result"]["content"].as_array().unwrap();
+        let texts: Vec<&str> = content.iter().filter_map(|c| c["text"].as_str()).collect();
+        assert!(texts[0].contains("Game: MyGame. Your own folder is in no game"), "{}", texts[0]);
+        assert!(texts[1].starts_with("You work in MyGame now: edit its files in C:/MyGame.\nLane 1 of Lobby"));
+        let calls = fake.calls.lock().unwrap().clone();
+        let again = calls.iter().rfind(|call| call[0] == "register").unwrap();
+        assert_eq!((&again[2]["resume"], &again[2]["game"]), (&json!(1), &json!("MyGame")));
+    }
+
+    #[test]
+    fn a_call_keeps_its_game_until_it_ends_and_a_named_game_is_where_files_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.json");
+        let fake = Arc::new(Fake { no_game: true, ..Fake::default() });
+        let wait = Duration::from_millis(200);
+        let server = ControlServer::start_at(fake, Notifier::default(), path.clone(), wait).unwrap();
+        let session = Session::with_client(Client::new(path), Path::new("C:/Notes").to_path_buf());
+        // Calls run at once, so one may not switch the connection's game while another runs in it.
+        let running = session.begin(None).unwrap();
+        let Err(refused) = session.begin(Some("MyGame")) else { panic!("switched under a running call") };
+        assert!(refused.starts_with("Another call on this connection is still running"), "{refused}");
+        assert_eq!(session.folder(), Path::new("C:/Notes"));
+        drop(running);
+        let (_running, named) = session.begin(Some("MyGame")).unwrap();
+        assert_eq!(named.as_deref(), Some("You work in MyGame now: edit its files in C:/MyGame."));
+        // The files its tools take are the game's now, and so is whether check runs there.
+        assert_eq!(session.folder(), Path::new("C:/MyGame"));
+        assert!(session.take_changed(), "the tool list may have changed");
+        server.close();
     }
 
     #[test]

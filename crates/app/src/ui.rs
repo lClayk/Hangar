@@ -9,7 +9,7 @@
 //! never an outline; borders are for fields, buttons and floating panels.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,13 +43,17 @@ pub fn span(ms: u64) -> Duration {
 // Eased hover and press. Each control the pointer is on, or just left, has a tween of its level
 // (0 at rest, 1 hovered, 2 pressed) keyed by its element id. Hover and press events retarget the
 // tween and refresh the window; while any tween moves, `end_frame` asks for one more frame, and once
-// all have settled nothing repaints. A control that stops rendering drops its tween.
+// all have settled nothing repaints. A control that stops rendering drops its tween. Controls in a
+// `list` render after `end_frame`, while the window lays out, so a tween lives until a whole frame
+// has passed without its control.
 
 /// One control's level, moving from `from` to `to` since `start`.
 struct Tween {
     from: f32,
     to: f32,
     start: Instant,
+    /// The last frame its control rendered in, or it was retargeted.
+    seen: u64,
 }
 
 impl Tween {
@@ -72,10 +76,8 @@ impl Tween {
 #[derive(Default)]
 struct Hot {
     tweens: HashMap<ElementId, Tween>,
-    /// Controls rendered this frame.
-    seen: HashSet<ElementId>,
-    /// Whether a tween read this frame is still moving.
-    moving: bool,
+    /// Counts `end_frame` calls.
+    frame: u64,
 }
 
 thread_local! {
@@ -89,7 +91,7 @@ fn retarget(key: &ElementId, to: f32) {
         let current = hot.tweens.get(key).map(|t| (t.at(now).0, t.to));
         if current.is_none_or(|(_, target)| target != to) {
             let from = current.map_or(0., |(at, _)| at);
-            hot.tweens.insert(key.clone(), Tween { from, to, start: now });
+            hot.tweens.insert(key.clone(), Tween { from, to, start: now, seen: hot.frame });
         }
     });
 }
@@ -97,11 +99,10 @@ fn retarget(key: &ElementId, to: f32) {
 /// The eased level of control `key` this frame: 0 at rest, 1 hovered, 2 pressed.
 fn level(key: &ElementId) -> f32 {
     HOT.with_borrow_mut(|hot| {
-        let Some(tween) = hot.tweens.get(key) else { return 0. };
-        let (level, moving) = tween.at(Instant::now());
-        hot.moving |= moving;
-        hot.seen.insert(key.clone());
-        level
+        let frame = hot.frame;
+        let Some(tween) = hot.tweens.get_mut(key) else { return 0. };
+        tween.seen = frame;
+        tween.at(Instant::now()).0
     })
 }
 
@@ -110,10 +111,10 @@ fn level(key: &ElementId) -> f32 {
 pub fn end_frame(window: &Window) {
     let moving = HOT.with_borrow_mut(|hot| {
         let now = Instant::now();
-        let Hot { tweens, seen, moving } = hot;
-        tweens.retain(|key, tween| seen.contains(key) && !(tween.to == 0. && !tween.at(now).1));
-        seen.clear();
-        std::mem::take(moving)
+        let frame = hot.frame;
+        hot.tweens.retain(|_, tween| tween.seen + 1 >= frame && !(tween.to == 0. && !tween.at(now).1));
+        hot.frame += 1;
+        hot.tweens.values().any(|tween| tween.at(now).1)
     });
     if moving {
         window.request_animation_frame();
@@ -490,7 +491,8 @@ fn look(tone: Tone) -> Look {
 
 /// A button, 28 tall with radius 6, in `tone`, with an optional 14px leading icon. Hover lifts it
 /// and press dips it, each eased. Inside dialogs, `tab_stop` lets Tab reach it, and it shows
-/// keyboard focus with the `focus` border.
+/// keyboard focus with the `focus` border. It never shrinks; give one with a name in its label a
+/// `max_w` and the label truncates.
 pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -538,7 +540,7 @@ fn button_in(
         .when(tone != Tone::Off, |d| d.cursor_pointer())
         .focus_visible(move |s| s.border_color(focus))
         .children(lead)
-        .child(label.into())
+        .child(div().min_w_0().truncate().child(label.into()))
 }
 
 /// Makes a control reachable with Tab, for buttons in dialogs (see `Hangar::on_key`). Enter or
@@ -789,20 +791,23 @@ pub fn empty(line: impl Into<SharedString>, action: Option<Stateful<Div>>) -> Di
     div().flex().flex_col().items_start().gap(px(12.)).py(px(4.)).child(muted(line)).children(action)
 }
 
-/// The toast `Hangar::toast` shows: a one-line success note floating bottom center. It rises in
-/// once under `seq`, and fades out once `leaving` (its timer ran out); a new one replaces it.
-pub fn toast(text: SharedString, seq: usize, leaving: bool) -> AnyElement {
+/// The toast `Hangar::toast` shows: a short success note floating bottom center, `bottom` px up
+/// (clear of the notice banner while one shows). A long note wraps at 520 px. It rises in once
+/// under `seq`, and fades out once `leaving` (its timer ran out); a new one replaces it.
+pub fn toast(text: SharedString, seq: usize, leaving: bool, bottom: f32) -> AnyElement {
     let note = floating_surface(div())
         .relative()
         .flex()
         .items_center()
         .gap(px(8.))
-        .h(px(36.))
+        .min_h(px(36.))
+        .max_w(px(520.))
         .px(px(12.))
+        .py(px(8.))
         .rounded(px(10.))
         .text_color(rgb(c().text))
         .child(icon("check", 14., c().green))
-        .child(text);
+        .child(div().min_w_0().child(text));
     let note = if leaving {
         note.with_animation(ElementId::NamedInteger("toast-out".into(), seq as u64), ease(180), |el, t| {
             el.opacity(1. - t)
@@ -814,5 +819,69 @@ pub fn toast(text: SharedString, seq: usize, leaving: bool) -> AnyElement {
         })
         .into_any_element()
     };
-    div().absolute().bottom(px(20.)).left_0().right_0().flex().justify_center().child(note).into_any_element()
+    div()
+        .absolute()
+        .bottom(px(bottom))
+        .left_0()
+        .right_0()
+        .px(px(16.))
+        .flex()
+        .justify_center()
+        .child(note)
+        .into_any_element()
+}
+
+/// Brings a GPUI list's items from `old` to `new`, by key, from item `offset` on (the items
+/// before it are the caller's). Long lists draw through `list`, which lays out only the rows in
+/// view; this keeps its scroll place and measured heights across states. Rows that stay keep their
+/// place under the pointer, rows new above the first go in above it, rows that left the front
+/// go, and from the first row that differs after them the rest is measured anew.
+pub fn sync_list<K: PartialEq>(list: &ListState, offset: usize, old: &[K], new: &[K]) {
+    if old == new {
+        return;
+    }
+    let (dropped, added) = match old.first().and_then(|first| new.iter().position(|key| key == first)) {
+        Some(added) => (0, added),
+        None => match new.first().and_then(|first| old.iter().position(|key| key == first)) {
+            Some(dropped) => (dropped, 0),
+            // Nothing in common: in one splice, so a pointer on a row goes to the first new one.
+            None => return list.splice(offset..offset + old.len(), new.len()),
+        },
+    };
+    list.splice(offset..offset + dropped, added);
+    // The list holds new[..added], then old[dropped..].
+    let (old, new) = (&old[dropped..], &new[added..]);
+    let same = old.iter().zip(new).take_while(|(old, new)| old == new).count();
+    let at = offset + added + same;
+    list.splice(at..at + old.len() - same, new.len() - same);
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{ListAlignment, ListOffset, ListState, px};
+
+    use super::sync_list;
+
+    #[test]
+    fn synced_lists_keep_the_row_under_the_pointer() {
+        let at = |list: &ListState| list.logical_scroll_top().item_ix;
+        // A header item, then rows 0 to 9, scrolled to row 5.
+        let list = ListState::new(11, ListAlignment::Top, px(0.));
+        let old: Vec<u32> = (0..10).collect();
+        list.scroll_to(ListOffset { item_ix: 6, offset_in_item: px(0.) });
+
+        // Two rows left the front and one came at the end: row 5 is still the one in view.
+        let new: Vec<u32> = (2..11).collect();
+        sync_list(&list, 1, &old, &new);
+        assert_eq!((list.item_count(), at(&list)), (10, 4));
+
+        // Two come on top, as Activity's newest events do.
+        let newer: Vec<u32> = [20, 21].into_iter().chain(2..11).collect();
+        sync_list(&list, 1, &new, &newer);
+        assert_eq!((list.item_count(), at(&list)), (12, 6));
+
+        // Nothing in common: the rows start over, from the first.
+        sync_list(&list, 1, &newer, &[30, 31, 32]);
+        assert_eq!((list.item_count(), at(&list)), (4, 1));
+    }
 }

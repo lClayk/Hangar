@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::io::BufRead;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
@@ -38,6 +39,9 @@ icons![
     "inbox",
     "pulse",
     "cube",
+    "figure",
+    "music",
+    "video",
     "window",
     "vscode",
     "cursor",
@@ -59,6 +63,7 @@ icons![
     "play",
     "shield",
     "terminal",
+    "wrench",
     "minus",
     "x",
     "refresh",
@@ -79,6 +84,11 @@ icons![
     "copy",
     "gamepad",
     "status-queued",
+    "agent-running",
+    "agent-waiting",
+    "agent-done",
+    "agent-failed",
+    "agent-ended",
     "update",
     "sun",
     "moon",
@@ -101,6 +111,17 @@ impl AssetSource for Assets {
     }
 }
 
+/// The shortest time between two frames of the window while another app is active (GPUI's default
+/// is 30 a second). Input to the window, such as the pointer moving over it, lifts the limit.
+const INACTIVE_FRAME: Duration = Duration::from_millis(250);
+
+/// What the thread reading the host's messages hands the window: a state, decoded there so the
+/// window's thread only applies it, or any other message.
+pub enum Incoming {
+    State(Box<serde_json::Result<Snapshot>>),
+    Message(ToWindow),
+}
+
 pub fn run() {
     crate::log::init("window");
     crate::log::line(&format!("started (loaded at {:#x})", crate::log::base()));
@@ -115,22 +136,35 @@ pub fn run() {
         Ok(snapshot) => snapshot,
         Err(error) => return eprintln!("Unreadable state from Hangar: {error}"),
     };
-    let (tx, rx) = async_channel::unbounded::<ToWindow>();
+    let link = Arc::new(Link::new());
+    let (tx, rx) = async_channel::unbounded::<Incoming>();
+    let sent = Arc::clone(&link);
     std::thread::spawn(move || {
+        // The last state taken, as its line. The host sends a state for each change it notices, and
+        // one the same as the last would only draw the same frame again.
+        let mut last = first.trim_end().to_string();
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            match serde_json::from_str::<ToWindow>(&line) {
-                Ok(message) => {
-                    let _ = tx.send_blocking(message);
-                }
-                Err(error) => eprintln!("Unreadable message from Hangar: {error}"),
+            if line == last && !sent.take_sent() {
+                continue;
             }
+            let incoming = match serde_json::from_str::<ToWindow>(&line) {
+                Ok(ToWindow::State { snapshot }) => {
+                    last = line;
+                    Incoming::State(Box::new(Snapshot::decode(snapshot)))
+                }
+                Ok(message) => Incoming::Message(message),
+                Err(error) => {
+                    eprintln!("Unreadable message from Hangar: {error}");
+                    continue;
+                }
+            };
+            let _ = tx.send_blocking(incoming);
         }
         // The host is gone.
         crate::log::line("exiting: the host is gone");
         std::process::exit(0);
     });
-    let link = Arc::new(Link::new());
 
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
@@ -152,6 +186,9 @@ pub fn run() {
             window_bounds: Some(WindowBounds::Maximized(Bounds::centered(None, size(px(1400.), px(860.)), cx))),
             window_min_size: Some(size(px(900.), px(560.))),
             app_id: Some("com.lclayk.hangar".into()),
+            // While the user works in another app, agents' changes draw a few times a second at most:
+            // states that come in between wait and draw together.
+            inactive_frame_interval: Some(INACTIVE_FRAME),
             ..TitleBar::window_options()
         };
         // Tests only: HANGAR_WINDOW_BOUNDS=x,y,w,h opens the window there, not maximized and not
@@ -182,22 +219,35 @@ pub fn run() {
                 return;
             }
         };
+        let flush = view.downgrade();
         let _ = handle.update(cx, |_, window, cx| {
             // macOS leaves a new window behind the app in front. It comes forward once its first
             // frame is drawn, so it never shows up empty.
             #[cfg(target_os = "macos")]
             window.on_next_frame(|window, _| window.on_next_frame(|_, cx| cx.activate(true)));
-            window.on_window_should_close(cx, move |_, _| {
+            window.on_window_should_close(cx, move |_, cx| {
                 crate::log::line("exiting: window closed");
+                // What a field still holds saves before the window goes.
+                flush
+                    .update(cx, |view, cx| {
+                        view.flush_skill();
+                        view.flush_guidance(cx);
+                        view.flush_instructions();
+                    })
+                    .ok();
                 closing.send(&ToHost::Closing);
                 true
             });
         });
         let view = view.downgrade();
         cx.spawn(async move |cx| {
-            while let Ok(message) = rx.recv().await {
+            while let Ok(incoming) = rx.recv().await {
                 let _ = handle.update(cx, |_, window, cx| {
-                    view.update(cx, |view, cx| view.on_message(message, window, cx)).ok();
+                    view.update(cx, |view, cx| match incoming {
+                        Incoming::State(snapshot) => view.on_state(*snapshot, window, cx),
+                        Incoming::Message(message) => view.on_message(message, window, cx),
+                    })
+                    .ok();
                 });
             }
         })

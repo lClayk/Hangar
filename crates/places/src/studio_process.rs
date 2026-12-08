@@ -20,7 +20,7 @@ mod platform {
     use std::time::Instant;
 
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -40,9 +40,9 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::{
         CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_SHOW, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
         GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-        IsWindowVisible, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW, QS_ALLINPUT, SW_HIDE,
-        SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-        WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
+        IsWindowVisible, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW, PostMessageW,
+        QS_ALLINPUT, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
     };
     use windows::core::{BOOL, HSTRING, w};
 
@@ -54,6 +54,9 @@ mod platform {
     /// Hidden Studios in a job of ours, by process, with the Studios they started since: a
     /// multiplayer playtest's server and clients.
     static FAMILIES: Mutex<Option<HashMap<u32, Family>>> = Mutex::new(None);
+    /// Each Studio's main window as last found, by process, so every bridge poll asking whether it
+    /// is hidden checks that one window instead of walking every window on the desktop.
+    static MAIN: Mutex<Option<HashMap<u32, isize>>> = Mutex::new(None);
 
     struct Family {
         job: isize,
@@ -314,9 +317,10 @@ mod platform {
         }
     }
 
-    /// Drop the windows `hide` remembered for a process that exited.
+    /// Drop the windows `hide` remembered for a process that exited, and its main window.
     fn forget_windows(pid: u32) {
         HIDDEN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(|hidden| hidden.remove(&pid));
+        MAIN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(|main| main.remove(&pid));
     }
 
     fn owner(window: HWND) -> u32 {
@@ -357,9 +361,25 @@ mod platform {
         unsafe { GetWindow(window, GW_OWNER) }.is_ok_and(|owner| !owner.is_invalid())
     }
 
-    /// Studio's main window: the unowned one titled "<place> - Roblox Studio".
-    fn main_window(pid: u32) -> Option<HWND> {
-        windows_of(pid).into_iter().find(|window| !owned(*window) && title(*window).ends_with(" - Roblox Studio"))
+    /// Studio's main window: the unowned one titled "<place> - Roblox Studio". The one found last
+    /// is checked first, as a window handle may outlive its window or name another one later.
+    pub fn main_window(pid: u32) -> Option<HWND> {
+        let is_main = |window: HWND| {
+            // SAFETY: a plain query; a destroyed window reads as not a window.
+            let alive = unsafe { IsWindow(Some(window)) }.as_bool();
+            alive && owner(window) == pid && !owned(window) && title(window).ends_with(" - Roblox Studio")
+        };
+        let mut main = MAIN.lock().unwrap_or_else(|p| p.into_inner());
+        let main = main.get_or_insert_default();
+        if let Some(window) = main.get(&pid).map(|window| HWND(*window as *mut _)).filter(|window| is_main(*window)) {
+            return Some(window);
+        }
+        let found = windows_of(pid).into_iter().find(|window| is_main(*window));
+        match found {
+            Some(window) => main.insert(pid, window.0 as isize),
+            None => main.remove(&pid),
+        };
+        found
     }
 
     /// The hidden windows of a Studio that has no main window, as one stuck on a sign-in or error
@@ -487,6 +507,13 @@ mod platform {
         }
     }
 
+    /// Ask Studio's main window to close, as its close button does; whether it had one to ask.
+    pub fn request_close(pid: u32) -> bool {
+        let Some(window) = main_window(pid) else { return false };
+        // SAFETY: a plain call; a window closed meanwhile only makes it fail.
+        unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
+    }
+
     /// Whether the user is in one of this process's windows. A hidden window can stay the
     /// foreground one, such as a dialog of a Studio opened hidden, and nobody is in that.
     pub fn foreground(pid: u32) -> bool {
@@ -577,21 +604,79 @@ mod platform {
     }
 }
 
+/// How long ago a Studio log may have been started for `refused` to read it, and the most of it read:
+/// Studio refuses within seconds of starting, while its log is a few dozen KB.
+#[cfg(windows)]
+const REFUSAL_LOGS: std::time::Duration = std::time::Duration::from_secs(300);
+#[cfg(windows)]
+const REFUSAL_LOG_BYTES: u64 = 256 * 1024;
+
+/// How many Studios Studio counted, itself included, when it refused to open another window in
+/// process `pid`, as it does once as many run as it allows. Roblox documents no number, and it
+/// depends on the machine; every Studio process counts, a multiplayer playtest's server and each
+/// client too. Read from Studio's own log, since its message box cannot be read: a Studio notes the
+/// count as it starts and, refusing, ends its link to the other Studios (its UIThreadNotifier) at
+/// once, which one that opens keeps until it closes. None when its log says no such thing.
+#[cfg(windows)]
+pub fn refused(pid: u32) -> Option<u32> {
+    let logs = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Roblox").join("logs");
+    let since = std::time::SystemTime::now().checked_sub(REFUSAL_LOGS)?;
+    std::fs::read_dir(logs).ok()?.flatten().find_map(|entry| {
+        let meta = entry.metadata().ok()?;
+        let studio = entry.file_name().to_string_lossy().contains("_Studio_");
+        if !studio || meta.len() > REFUSAL_LOG_BYTES || meta.created().ok()? < since {
+            return None;
+        }
+        refusal(&String::from_utf8_lossy(&std::fs::read(entry.path()).ok()?), pid)
+    })
+}
+
+/// Off Windows, where Studio's logs are not read, never known.
+#[cfg(not(windows))]
+pub fn refused(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// The Studio count in a Studio log that says process `pid` refused to open (see `refused`).
+#[cfg(windows)]
+fn refusal(log: &str, pid: u32) -> Option<u32> {
+    if !log.contains(&format!("Destructing UIThreadNotifier for process '{pid}'")) {
+        return None;
+    }
+    log.lines().find_map(|line| line.split_once("Running instance count at launch ")?.1.trim().parse().ok())
+}
+
 /// Open `target`, a place file or a roblox-studio: link, in Studio. With `hidden`, Studio shows no
 /// window (and is muted, on Windows), and its splash and startup dialogs are hidden too. The
 /// answer is the process it started, when it is known.
 pub fn open(target: &str, hidden: bool) -> io::Result<Option<u32>> {
     let pid = platform::launch(target, hidden)?;
-    #[cfg(windows)]
-    if let Some(pid) = pid.filter(|_| hidden) {
-        platform::hide_while_starting(pid, std::time::Instant::now() + STARTUP);
-        platform::watch(pid);
+    if let Some(pid) = pid {
+        follow(pid, hidden);
     }
     Ok(pid)
 }
 
+/// A Studio process standing for one `open` started, such as the real Studio its launcher started:
+/// opened `hidden`, its splash and startup dialogs are hidden too (and it is muted, on Windows).
+pub fn follow(pid: u32, hidden: bool) {
+    #[cfg(windows)]
+    if hidden {
+        platform::hide_while_starting(pid, std::time::Instant::now() + STARTUP);
+        platform::watch(pid);
+    }
+    #[cfg(not(windows))]
+    let _ = (pid, hidden);
+}
+
 #[cfg(windows)]
 pub(crate) use platform::muted;
+
+/// Studio's main window, as its raw handle, which a video records (see video); None while it has none.
+#[cfg(windows)]
+pub(crate) fn main_window(pid: u32) -> Option<isize> {
+    platform::main_window(pid).map(|window| window.0 as isize)
+}
 
 /// Whether this Studio's main window is hidden; None when it has none yet.
 pub fn hidden(pid: u32) -> Option<bool> {
@@ -632,4 +717,26 @@ pub fn memory(pid: u32) -> Option<u64> {
 /// Whether the user is working in this Studio right now.
 pub fn foreground(pid: u32) -> bool {
     platform::foreground(pid)
+}
+
+/// Ask this Studio to close as its own close button (or Quit, on macOS) does, so it asks to save
+/// what is unsaved first and may stay open; it exits on its own. Whether it could be asked: a
+/// Studio still loading has no window yet.
+pub fn request_close(pid: u32) -> bool {
+    platform::request_close(pid)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_is_read_from_the_studio_log_of_its_process() {
+        let log = "1.2,6,Info Constructing UIThreadNotifier for process '42' with id 'Studio'\n\
+                   1.3,6,Info [FLog::SystemCheck] Running instance count at launch 14\n";
+        assert_eq!(refusal(log, 42), None, "a Studio that opens keeps its notifier");
+        let refused = format!("{log}1.4,6,Info Destructing UIThreadNotifier for process '42'\n");
+        assert_eq!(refusal(&refused, 42), Some(14));
+        assert_eq!(refusal(&refused, 7), None, "another process's log");
+    }
 }

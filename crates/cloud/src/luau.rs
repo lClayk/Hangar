@@ -16,16 +16,19 @@ use crate::{ApiKey, Client};
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Extra time the task may spend queued before we stop polling.
 const QUEUE_ALLOWANCE: Duration = Duration::from_secs(120);
+/// The failure code of a task Hangar stopped following before it finished: it may still run.
+pub const STILL_RUNNING: &str = "STILL_RUNNING";
 
-/// A finished script: what it returned, or why it failed, plus everything it printed.
+/// A script once Roblox took it: what it returned, or why it failed, plus everything it printed;
+/// None when Roblox's logs could not be read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LuauRun {
     pub result: Result<Vec<Value>, LuauFailure>,
-    pub logs: Vec<String>,
+    pub logs: Option<Vec<String>>,
 }
 
 /// Roblox's failure code (`SCRIPT_ERROR`, `DEADLINE_EXCEEDED`, `OUTPUT_SIZE_LIMIT_EXCEEDED`,
-/// `INTERNAL_ERROR`, or `CANCELLED`) and message.
+/// `INTERNAL_ERROR`, or `CANCELLED`), or [`STILL_RUNNING`], and message.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct LuauFailure {
     #[serde(default)]
@@ -70,7 +73,9 @@ struct LogChunk {
 
 impl Client {
     /// Runs `script` in a place (its latest version, or `version`) and waits for it to finish.
-    /// `timeout` is the script's own limit, 1 s to 5 min; Roblox defaults to 5 minutes.
+    /// `timeout` is the script's own limit, 1 s to 5 min; Roblox defaults to 5 minutes. Once
+    /// Roblox took the task this never fails, since the script may have changed things: a task
+    /// it lost track of is [`STILL_RUNNING`], and logs it could not read are None.
     pub fn run_luau(
         &self,
         key: &ApiKey,
@@ -94,10 +99,20 @@ impl Client {
         let task = self.poll(timeout + QUEUE_ALLOWANCE, || {
             let task: Task = self.get(key, &task_path)?;
             Ok(matches!(task.state.as_str(), "COMPLETE" | "FAILED" | "CANCELLED").then_some(task))
-        })?;
+        });
+        let task = match task {
+            Ok(task) => task,
+            Err(error) => {
+                let message = format!(
+                    "Hangar stopped following task {} ({error}). It may still run, and what it changes sticks.",
+                    created.path
+                );
+                return Ok(LuauRun { result: Err(LuauFailure { code: STILL_RUNNING.into(), message }), logs: None });
+            }
+        };
 
-        let logs: Logs = self.get(key, &format!("{task_path}/logs?maxPageSize=10000"))?;
-        let logs = logs.luau_execution_session_task_logs.into_iter().flat_map(|chunk| chunk.messages).collect();
+        let logs: Option<Logs> = self.get(key, &format!("{task_path}/logs?maxPageSize=10000")).ok();
+        let logs = logs.map(|l| l.luau_execution_session_task_logs.into_iter().flat_map(|c| c.messages).collect());
         let result = match task.state.as_str() {
             "COMPLETE" => Ok(task.output.map(|output| output.results).unwrap_or_default()),
             "CANCELLED" => Err(LuauFailure { code: "CANCELLED".into(), message: "The task was cancelled".into() }),

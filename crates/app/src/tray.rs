@@ -1,18 +1,61 @@
 //! The host's tray icon (the menu bar icon on macOS): Open Hangar and Quit, an "N waiting" entry
-//! while approvals wait, a "Hidden Studios (N)" submenu while lane Studios are hidden, and system
-//! notifications. On Windows a left click opens the window and clicking a notification opens it on
-//! the Inbox; on macOS any click opens the menu, as menu bar icons do. The waiting entry opens the
-//! Inbox. The icon is Hangar's Gate glyph: on Windows white on a dark taskbar and black on a light
-//! one, on macOS a template image the menu bar colors itself.
+//! while approvals wait, a "Hidden Studios (N)" submenu while lane Studios are hidden, a "Sync"
+//! submenu that starts and stops each place's sync, and system notifications. A dot on the icon
+//! says a place's sync needs the user (red) or approvals wait (orange). On Windows a left click
+//! opens the window and clicking a notification opens it on the Inbox; on macOS any click opens the
+//! menu, as menu bar icons do. The waiting entry opens the Inbox. The icon is Hangar's Gate glyph:
+//! on Windows white on a dark taskbar and black on a light one, on macOS a template image the menu
+//! bar colors itself.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
-use std::cell::RefCell;
-
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use hangar_core::WorkspaceId;
+use image::{Rgba, RgbaImage};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::host::{self, Msg};
+
+/// One place in the Sync submenu.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TrayPlace {
+    pub workspace: WorkspaceId,
+    pub place: String,
+    /// "Lobby", or "MyGame: Lobby" when several games have places.
+    pub label: String,
+    /// Its sync is not off.
+    pub on: bool,
+    /// Its sync needs the user: it failed, files did not load, or Studio and the files disagree.
+    pub problem: bool,
+}
+
+/// What the dot on the icon says, the most urgent first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Dot {
+    Problem,
+    Waiting,
+}
+
+impl Dot {
+    fn of(waiting: usize, places: &[TrayPlace]) -> Option<Dot> {
+        match (places.iter().any(|p| p.problem), waiting > 0) {
+            (true, _) => Some(Dot::Problem),
+            (false, true) => Some(Dot::Waiting),
+            (false, false) => None,
+        }
+    }
+
+    /// The theme's red and orange.
+    fn color(self) -> u32 {
+        match self {
+            Dot::Problem => 0xeb636b,
+            Dot::Waiting => 0xeb863b,
+        }
+    }
+}
+
+/// What the tray shows: the approvals waiting, the hidden lane Studios' labels, and the places.
+type Status = (usize, Vec<String>, Vec<TrayPlace>);
 
 pub struct Tray {
     icon: TrayIcon,
@@ -23,6 +66,13 @@ pub struct Tray {
     /// "Hidden Studios (N)", under Open Hangar while lane Studios are hidden, and what it lists.
     hidden: Submenu,
     hidden_shown: RefCell<Vec<String>>,
+    /// "Sync", under the hidden Studios while any game has places: a checked entry per place.
+    sync: Submenu,
+    sync_shown: RefCell<Vec<(TrayPlace, CheckMenuItem)>>,
+    dot: Cell<Option<Dot>>,
+    /// What `set_status` last showed, so a change that leaves it the same touches neither the menu
+    /// nor the shell.
+    status: RefCell<Option<Status>>,
     #[cfg(windows)]
     guid: u128,
 }
@@ -36,34 +86,49 @@ impl Tray {
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&MenuItem::with_id("hangar-quit", "Quit", true, None))?;
         let (hidden, hidden_shown) = (Submenu::with_id("hangar-hidden", "", true), RefCell::new(Vec::new()));
+        let (sync, sync_shown) = (Submenu::with_id("hangar-sync", "Sync", true), RefCell::new(Vec::new()));
         let builder =
             TrayIconBuilder::new().with_id("hangar-tray").with_tooltip("Hangar").with_menu(Box::new(menu.clone()));
         #[cfg(windows)]
-        {
+        let (icon, guid) = {
             let guid = win::guid();
             // An icon left behind by a crashed run would make adding this GUID again fail.
             win::shell_notify(guid, None, windows::Win32::UI::Shell::NIM_DELETE, |_| {});
-            let icon = builder.with_guid(guid).with_icon(win::glyph()?).build()?;
+            let icon = builder.with_guid(guid).with_icon(glyph(None)?).build()?;
             win::watch(&icon);
-            Ok(Tray { icon, menu, waiting, waiting_shown: Cell::new(false), hidden, hidden_shown, guid })
-        }
+            (icon, guid)
+        };
         #[cfg(target_os = "macos")]
-        {
-            let icon = builder.with_icon_templated(glyph()?).build()?;
-            Ok(Tray { icon, menu, waiting, waiting_shown: Cell::new(false), hidden, hidden_shown })
-        }
+        let icon = builder.with_icon_templated(glyph(None)?).build()?;
+        Ok(Tray {
+            icon,
+            menu,
+            waiting,
+            waiting_shown: Cell::new(false),
+            hidden,
+            hidden_shown,
+            sync,
+            sync_shown,
+            dot: Cell::new(None),
+            status: RefCell::new(None),
+            #[cfg(windows)]
+            guid,
+        })
     }
 
-    /// Shows how many approvals wait, as a menu entry that opens the Inbox, and the hidden lane
-    /// Studios (`hidden`, their labels), as a submenu that shows them; both counts go in the tooltip.
-    pub fn set_status(&self, waiting: usize, hidden: &[String]) {
-        let mut parts = Vec::new();
-        if waiting > 0 {
-            parts.push(format!("{waiting} waiting"));
+    /// Shows how many approvals wait, as a menu entry that opens the Inbox; the hidden lane Studios
+    /// (`hidden`, their labels), as a submenu that shows them; each place's sync, as a submenu that
+    /// starts and stops it; the dot; and the counts in the tooltip.
+    pub fn set_status(&self, waiting: usize, hidden: &[String], places: &[TrayPlace]) {
+        let status = (waiting, hidden.to_vec(), places.to_vec());
+        if self.status.borrow().as_ref() == Some(&status) {
+            return;
         }
-        if !hidden.is_empty() {
-            parts.push(format!("{} hidden", hidden.len()));
-        }
+        *self.status.borrow_mut() = Some(status);
+        let problems = places.iter().filter(|p| p.problem).count();
+        let parts = [(waiting, "waiting"), (hidden.len(), "hidden"), (problems, "sync needs you")];
+        let parts: Vec<String> =
+            parts.iter().filter(|(count, _)| *count > 0).map(|(count, what)| format!("{count} {what}")).collect();
         let text = match parts.is_empty() {
             true => "Hangar".to_string(),
             false => format!("Hangar: {}", parts.join(", ")),
@@ -77,8 +142,12 @@ impl Tray {
                 Err(error) => eprintln!("Could not update the tray menu: {error}"),
             }
         }
-        if let Err(error) = self.set_hidden(hidden) {
+        if let Err(error) = self.set_hidden(hidden).and_then(|()| self.set_sync(places)) {
             eprintln!("Could not update the tray menu: {error}");
+        }
+        let dot = Dot::of(waiting, places);
+        if self.dot.replace(dot) != dot {
+            self.set_glyph();
         }
         // tray-icon's set_tooltip leaves out the GUID, which Windows needs to find this icon.
         #[cfg(windows)]
@@ -121,11 +190,55 @@ impl Tray {
         Ok(())
     }
 
+    /// Updates the Sync submenu: its entries in place while the same places show, so a pick in an
+    /// open menu still lands; rebuilt when places come or go.
+    fn set_sync(&self, places: &[TrayPlace]) -> Result<(), tray_icon::menu::Error> {
+        let mut shown = self.sync_shown.borrow_mut();
+        let same = |(old, _): &(TrayPlace, CheckMenuItem), new: &TrayPlace| {
+            (old.workspace, &old.place, &old.label) == (new.workspace, &new.place, &new.label)
+        };
+        if shown.len() == places.len() && shown.iter().zip(places).all(|(old, new)| same(old, new)) {
+            for ((old, item), new) in shown.iter_mut().zip(places) {
+                item.set_text(sync_text(new));
+                item.set_checked(new.on);
+                *old = new.clone();
+            }
+            return Ok(());
+        }
+        while self.sync.remove_at(0).is_some() {}
+        let was_empty = shown.is_empty();
+        shown.clear();
+        for place in places {
+            let id = format!("hangar-sync:{}:{}", place.workspace.0, place.place);
+            let item = CheckMenuItem::with_id(id, sync_text(place), true, place.on, None);
+            self.sync.append(&item)?;
+            shown.push((place.clone(), item));
+        }
+        // Under the hidden Studios, which follow Open Hangar.
+        let at = 1 + usize::from(self.waiting_shown.get()) + usize::from(!self.hidden_shown.borrow().is_empty());
+        match (was_empty, places.is_empty()) {
+            (true, false) => self.menu.insert(&self.sync, at)?,
+            (false, true) => self.menu.remove(&self.sync)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Loads the glyph again for the taskbar's theme, after it switched between light and dark.
     /// The macOS menu bar recolors its template icon itself.
     pub fn update_glyph(&self) {
         #[cfg(windows)]
-        if let Err(error) = win::glyph().and_then(|icon| Ok(self.icon.set_icon(Some(icon))?)) {
+        self.set_glyph();
+    }
+
+    /// Draws the glyph with the current dot.
+    fn set_glyph(&self) {
+        let icon = glyph(self.dot.get());
+        #[cfg(windows)]
+        let set = icon.and_then(|icon| Ok(self.icon.set_icon(Some(icon))?));
+        #[cfg(target_os = "macos")]
+        let set = icon.and_then(|icon| Ok(self.icon.set_icon_templated(Some(icon))?));
+        if let Err(error) = set {
             eprintln!("Could not update the tray icon: {error}");
         }
     }
@@ -142,6 +255,16 @@ impl Tray {
         });
         #[cfg(target_os = "macos")]
         crate::platform::notify(title, text);
+    }
+}
+
+/// A place's Sync entry: its label, and what is wrong while something is. Menus take `&` as a
+/// mnemonic marker, so a literal one doubles.
+fn sync_text(place: &TrayPlace) -> String {
+    let label = place.label.replace('&', "&&");
+    match place.problem {
+        true => format!("{label}  (needs you)"),
+        false => label,
     }
 }
 
@@ -163,19 +286,81 @@ pub fn forward_events() {
         id => {
             if let Some(index) = id.strip_prefix("hangar-hidden-").and_then(|index| index.parse().ok()) {
                 host::post(Msg::ShowHidden(Some(index)));
+            } else if let Some((workspace, place)) =
+                id.strip_prefix("hangar-sync:").and_then(|rest| rest.split_once(':'))
+                && let Ok(workspace) = workspace.parse()
+            {
+                host::post(Msg::ToggleSync(WorkspaceId(workspace), place.to_string()));
             }
         }
     }));
 }
 
-/// The black glyph, drawn as a template: macOS keeps only its shape and colors it for the menu bar.
-/// The largest size in the icon file, which AppKit scales to the menu bar's height.
-#[cfg(target_os = "macos")]
-fn glyph() -> Result<tray_icon::Icon, Box<dyn std::error::Error>> {
-    let ico = include_bytes!("../assets/brand/tray-black.ico");
-    let image = image::load_from_memory_with_format(ico, image::ImageFormat::Ico)?.into_rgba8();
+/// The glyph at the size the tray draws it, with `dot` in its lower right corner. Windows picks the
+/// white or black glyph for the taskbar; macOS keeps only the shapes of its template image.
+fn glyph(dot: Option<Dot>) -> Result<tray_icon::Icon, Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    let (ico, size) = match win::light_taskbar() {
+        true => (&include_bytes!("../assets/brand/tray-black.ico")[..], win::tray_size()),
+        false => (&include_bytes!("../assets/brand/tray-white.ico")[..], win::tray_size()),
+    };
+    // The largest, which AppKit scales to the menu bar's height.
+    #[cfg(target_os = "macos")]
+    let (ico, size) = (&include_bytes!("../assets/brand/tray-black.ico")[..], 48);
+    let mut image = ico_entry(ico, size).ok_or("the tray glyph is unreadable")?;
+    if let Some(dot) = dot {
+        badge(&mut image, dot.color());
+    }
     let (width, height) = image.dimensions();
     Ok(tray_icon::Icon::from_rgba(image.into_raw(), width, height)?)
+}
+
+/// The entry of an icon file nearest `size` pixels. Reads the 32-bit bitmaps generate.py writes:
+/// a header, then rows of BGRA from the bottom up.
+fn ico_entry(ico: &[u8], size: u32) -> Option<RgbaImage> {
+    let word = |at: usize| Some(u32::from_le_bytes(ico.get(at..at + 4)?.try_into().ok()?));
+    let count = usize::from(u16::from_le_bytes(ico.get(4..6)?.try_into().ok()?));
+    let entries = (0..count).filter_map(|index| {
+        let at = 6 + 16 * index;
+        let side = match *ico.get(at)? {
+            0 => 256,
+            side => u32::from(side),
+        };
+        let (len, offset) = (word(at + 8)? as usize, word(at + 12)? as usize);
+        Some((side, ico.get(offset..offset + len)?))
+    });
+    let (side, bitmap) = entries.min_by_key(|(side, _)| side.abs_diff(size))?;
+    let header = u32::from_le_bytes(bitmap.get(0..4)?.try_into().ok()?) as usize;
+    if u16::from_le_bytes(bitmap.get(14..16)?.try_into().ok()?) != 32 {
+        return None;
+    }
+    let pixels = bitmap.get(header..header + (side * side * 4) as usize)?;
+    Some(RgbaImage::from_fn(side, side, |x, y| {
+        let at = (((side - 1 - y) * side + x) * 4) as usize;
+        Rgba([pixels[at + 2], pixels[at + 1], pixels[at], pixels[at + 3]])
+    }))
+}
+
+/// Draws a dot of `color` in the lower right corner, with a clear ring cut around it so it reads
+/// apart from the glyph. Edges are antialiased.
+fn badge(image: &mut RgbaImage, color: u32) {
+    let side = image.width() as f32;
+    let (center, radius, ring) = (side * 0.765, side * 0.22, side * 0.0625);
+    let [_, r, g, b] = color.to_be_bytes();
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        let distance = ((x as f32 + 0.5 - center).powi(2) + (y as f32 + 0.5 - center).powi(2)).sqrt();
+        let fill = (radius - distance + 0.5).clamp(0., 1.);
+        let cut = (radius + ring - distance + 0.5).clamp(0., 1.);
+        let [pr, pg, pb, pa] = pixel.0;
+        // What the cut leaves of the glyph, with the dot over it.
+        let left = f32::from(pa) / 255. * (1. - cut);
+        let alpha = fill + left * (1. - fill);
+        let mix = |glyph: u8, dot: u8| match alpha {
+            0. => 0,
+            _ => ((f32::from(dot) * fill + f32::from(glyph) * left * (1. - fill)) / alpha).round() as u8,
+        };
+        pixel.0 = [mix(pr, r), mix(pg, g), mix(pb, b), (alpha * 255.).round() as u8];
+    }
 }
 
 #[cfg(windows)]
@@ -244,23 +429,17 @@ mod win {
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
 
-    /// The glyph's icons in Hangar.exe (hangar.rc), each holding every tray size drawn on whole pixels.
-    const GLYPH_WHITE: u16 = 2;
-    const GLYPH_BLACK: u16 = 3;
-
-    /// The glyph for the taskbar's theme, at the size Windows draws tray icons: 16 px at 100% scale,
-    /// 24 at 150%, 32 at 200%.
-    pub fn glyph() -> Result<tray_icon::Icon, Box<dyn std::error::Error>> {
-        let id = if light_taskbar() { GLYPH_BLACK } else { GLYPH_WHITE };
+    /// The size Windows draws tray icons at: 16 px at 100% scale, 24 at 150%, 32 at 200%. The glyph
+    /// files hold each of these drawn on whole pixels.
+    pub fn tray_size() -> u32 {
         // SAFETY: plain calls. Hangar.exe is per-monitor DPI aware (the manifest GPUI embeds), so
         // this is the real DPI, not 96.
         let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) };
-        let size = u32::try_from(size).unwrap_or(16).max(16);
-        Ok(tray_icon::Icon::from_resource(id, Some((size, size)))?)
+        u32::try_from(size).unwrap_or(16).max(16)
     }
 
     /// Whether the taskbar uses Windows' light theme. Dark when the setting is missing.
-    fn light_taskbar() -> bool {
+    pub fn light_taskbar() -> bool {
         let mut light = 0u32;
         let mut size = std::mem::size_of::<u32>() as u32;
         // SAFETY: `light` and `size` outlive the call, and `size` holds the buffer's length.
@@ -304,5 +483,22 @@ mod win {
         let units: Vec<u16> = text.encode_utf16().take(buffer.len() - 1).collect();
         buffer[..units.len()].copy_from_slice(&units);
         buffer[units.len()] = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_glyph_reads_at_each_tray_size_and_takes_a_dot() {
+        let ico = include_bytes!("../assets/brand/tray-white.ico");
+        for size in [16, 20, 24, 32, 40, 48] {
+            assert_eq!(ico_entry(ico, size).unwrap().dimensions(), (size, size));
+        }
+        let mut image = ico_entry(ico, 32).unwrap();
+        assert!(image.pixels().any(|p| p.0[3] > 0), "the glyph has a shape");
+        badge(&mut image, Dot::Problem.color());
+        assert_eq!(image.get_pixel(24, 24).0, [0xeb, 0x63, 0x6b, 255], "the dot's center");
     }
 }
