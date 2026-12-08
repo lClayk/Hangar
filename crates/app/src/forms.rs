@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use hangar_core::instructions::Instructions;
 use hangar_core::{
     AgentId, Command, Env, Key, PlaceIds, Secret, Skill, SkillScope, SyncMode, WorkspaceId, after_removal, discover,
     skills,
@@ -324,7 +325,7 @@ const HIT: f32 = 36.;
 /// Shorter than any Open Cloud key, so typing the first characters never asks Roblox.
 const MIN_SECRET: usize = 20;
 /// How long after the last edit a skill is written, or a typed secret checked.
-const SETTLE: Duration = Duration::from_millis(500);
+pub const SETTLE: Duration = Duration::from_millis(500);
 
 fn input(
     placeholder: &'static str,
@@ -1316,6 +1317,12 @@ impl Hangar {
             let kind = if s.scope == SkillScope::Global { "Global skill" } else { "Skill" };
             hit(skill_name(s), kind, "book", Target::Page(Page::Skill(i)))
         }));
+        if workspace.folder.is_some() {
+            all.extend(
+                Instructions::ALL
+                    .map(|f| hit(f.file().into(), "Instructions", "file", Target::Page(Page::Instructions(f)))),
+            );
+        }
         all.extend(workspace.places.iter().map(|p| hit(p.name.clone(), "Place", "cube", Target::Page(Page::Places))));
         all.extend(self.account.keys.iter().map(|k| hit(k.name.clone(), "Key", "key", Target::Page(Page::Keys))));
         all.extend(
@@ -1426,7 +1433,7 @@ impl Hangar {
         }));
     }
 
-    fn set_skill_save(&mut self, save: SkillSave) {
+    pub fn set_skill_save(&mut self, save: SkillSave) {
         if self.skill_save.as_ref().map(|(s, _)| s) != Some(&save) {
             self.skill_save_seq += 1;
             self.skill_save = Some((save, self.skill_save_seq));

@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
     Action, AgentId, Choice, Command, Coverage, Editor, Env, Key, RojoPluginState, Rule, Settings, Skill, SkillScope,
-    SyncMode, ago, coverage, discover, pick_key, skills,
+    SyncMode, ago, coverage, discover, instructions, pick_key, skills,
 };
 
 use crate::agent::prop_row;
@@ -51,6 +51,8 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
         Page::Skill(index) if index < view.workspace().skills.len() => skill(view, index, cx),
         Page::Skill(_) | Page::Skills => skills(view, SkillScope::Game, cx),
         Page::GlobalSkills => skills(view, SkillScope::Global, cx),
+        Page::Instructions(file) if view.workspace().folder.is_some() => crate::instructions::render(view, file, cx),
+        Page::Instructions(_) => skills(view, SkillScope::Game, cx),
         Page::Game => game(view, now, cx),
         Page::Settings(section) => settings(view, section, cx),
     }
@@ -634,8 +636,8 @@ fn skills(view: &Hangar, scope: SkillScope, cx: &mut Context<Hangar>) -> AnyElem
         SkillScope::Game => (
             "Skills",
             "This game",
-            "Each skill is a folder with a SKILL.md. Hangar hands this game's, in its repo's .agents/skills, to its \
-             agents.",
+            "Agents read AGENTS.md or CLAUDE.md, at the repo's root, whenever they work in it. Each skill is a folder \
+             with a SKILL.md; Hangar hands this game's, in its repo's .agents/skills, to its agents.",
             ".agents/skills",
             "No skills for this game yet.",
         ),
@@ -693,7 +695,14 @@ fn skills(view: &Hangar, scope: SkillScope, cx: &mut Context<Hangar>) -> AnyElem
         (true, true) => empty(none, None),
         (true, false) => list_card(rows),
     };
-    let mut list = column().child(head).child(content);
+    let mut list = column();
+    if scope == SkillScope::Game && workspace.folder.is_some() {
+        list = list
+            .child(h2("Instructions").mt_0())
+            .child(list_card(crate::instructions::rows(view, cx)))
+            .child(div().h(px(32.)));
+    }
+    list = list.child(head).child(content);
     if scope == SkillScope::Game {
         let global = workspace.skills.iter().filter(|s| s.scope == SkillScope::Global).count();
         let label = match global {
@@ -883,18 +892,7 @@ fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                 .text_color(rgb(c().text))
                 .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(agent), cx)))
         }));
-    let saved = match view.skill_save.as_ref() {
-        Some((SkillSave::Pending, seq)) => fade(meta("Saving").text_color(rgb(c().faint)), *seq),
-        Some((SkillSave::Saved, seq)) => fade(meta("Saved").text_color(rgb(c().muted)), *seq),
-        // Cut to the panel's width, so the whole error is on hover.
-        Some((SkillSave::Failed(error), seq)) => {
-            let text = format!("Not saved: {error}");
-            let line = div().id("skill-save-error").min_w_0().truncate().text_size(TEXT_SM).text_color(rgb(c().red));
-            fade(div().min_w_0().child(line.tip(tip(text.clone())).child(text)), *seq)
-        }
-        None if skill.file.is_empty() => meta("Not yet").text_color(rgb(c().faint)).into_any_element(),
-        None => meta("Saved").text_color(rgb(c().muted)).into_any_element(),
-    };
+    let saved = save_state(view, skill.file.is_empty());
 
     let props = div()
         .flex()
@@ -937,6 +935,23 @@ fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                 cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteSkill(index), window, cx)),
             ),
         ))
+}
+
+/// Where writing the open skill's or instruction file's edits stands, for its panel's Changes row;
+/// `unwritten` before its file is first written.
+pub fn save_state(view: &Hangar, unwritten: bool) -> AnyElement {
+    match view.skill_save.as_ref() {
+        Some((SkillSave::Pending, seq)) => fade(meta("Saving").text_color(rgb(c().faint)), *seq),
+        Some((SkillSave::Saved, seq)) => fade(meta("Saved").text_color(rgb(c().muted)), *seq),
+        // Cut to the panel's width, so the whole error is on hover.
+        Some((SkillSave::Failed(error), seq)) => {
+            let text = format!("Not saved: {error}");
+            let line = div().id("skill-save-error").min_w_0().truncate().text_size(TEXT_SM).text_color(rgb(c().red));
+            fade(div().min_w_0().child(line.tip(tip(text.clone())).child(text)), *seq)
+        }
+        None if unwritten => meta("Not yet").text_color(rgb(c().faint)).into_any_element(),
+        None => meta("Saved").text_color(rgb(c().muted)).into_any_element(),
+    }
 }
 
 /// `el` fading in once under `seq`.
@@ -1450,6 +1465,8 @@ pub struct DiskReads {
     log: Option<PathBuf>,
     /// The toolchain file listing Rojo for each Hangar place's folder, None when none does.
     rojo_listed: HashMap<PathBuf, Option<&'static str>>,
+    /// The game's instruction files, for its Skills page.
+    pub instructions: Vec<instructions::Listed>,
 }
 
 impl DiskReads {
@@ -1467,6 +1484,10 @@ impl Hangar {
                 self.disk.tools = crate::tools::global_tools();
                 self.disk.editor = Some(crate::editor::status(self.settings.editor));
                 self.disk.log = crate::telemetry::log_file().filter(|log| log.is_file());
+            }
+            Page::Skills | Page::Instructions(_) => {
+                self.disk.instructions =
+                    self.workspace().folder.as_deref().map(instructions::listed).unwrap_or_default();
             }
             Page::Places | Page::AllPlaces => {
                 self.disk.rojo_listed.clear();

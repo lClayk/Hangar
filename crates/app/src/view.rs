@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use hangar_core::instructions::Instructions;
 use hangar_core::{
     Account, Action, AgentId, BridgeStatus, ColorMode, Command, Decision, Env, Key, LaneStudio, Level, OpenStudio,
     OutputLine, PlaceStudio, Rule, Settings, SkillScope, Snapshot, Status, Studio, Switcher, SyncState, Workspace,
@@ -44,6 +45,8 @@ pub enum Page {
     /// One skill, edited in place: an index into the current game's skills, which include the
     /// global ones (see `skills_page`).
     Skill(usize),
+    /// One of the game's instruction files, edited in place; listed on its Skills page.
+    Instructions(Instructions),
     /// The game itself: its experiences and folder.
     Game,
     /// The keys, shared by every workspace.
@@ -214,6 +217,7 @@ pub struct Hangar {
     pub lane_memory: crate::hidden::LaneMemory,
     pub memory_seq: u64,
     pub guidance_editor: Option<crate::guidance_view::GuidanceEditor>,
+    pub instructions_editor: Option<crate::instructions::InstructionsEditor>,
     /// Numbers Add from GitHub's requests to the host, so a late answer is ignored.
     pub github_seq: u64,
     /// What the last checks of linked skills found, by source URL.
@@ -249,7 +253,8 @@ pub struct Hangar {
     pub copy_seq: usize,
     /// Keys being checked with Roblox again, by id (see `recheck_key`).
     pub rechecking: HashSet<String>,
-    /// Where writing the open skill's file stands, and the change's number for its fade.
+    /// Where writing the open skill's or instruction file's edits stands, and the change's number
+    /// for its fade.
     pub skill_save: Option<(SkillSave, usize)>,
     pub skill_save_seq: usize,
     /// What the user, agents and the host just changed, settling in once; cleared on navigation.
@@ -289,7 +294,7 @@ pub struct Hangar {
     _appearance: Subscription,
 }
 
-/// Where writing the open skill's file stands, shown in its top bar.
+/// Where writing the open skill's or instruction file's edits stands, shown in its panel.
 #[derive(Clone, PartialEq)]
 pub enum SkillSave {
     /// An edit waits to be written.
@@ -339,6 +344,7 @@ impl Hangar {
             if window.is_window_active() {
                 this.read_disk();
                 this.reload_skills(cx);
+                this.reload_instructions();
                 this.check_skills(false, cx);
                 // Back from signing in to GitHub or installing a CLI, Settings > Agents shows it.
                 let connecting = this.setup.as_ref().is_some_and(|s| s.step == crate::setup::Step::Connect);
@@ -348,6 +354,7 @@ impl Hangar {
             } else {
                 this.flush_skill();
                 this.flush_guidance(cx);
+                this.flush_instructions();
             }
         });
         let appearance = cx.observe_window_appearance(window, |this, _, cx| {
@@ -445,6 +452,7 @@ impl Hangar {
             lane_memory: Default::default(),
             memory_seq: 0,
             guidance_editor: None,
+            instructions_editor: None,
             github_seq: 0,
             skill_checks: HashMap::new(),
             sync_pending: HashMap::new(),
@@ -560,10 +568,11 @@ impl Hangar {
         self.account.workspaces.get_mut(self.current).unwrap_or(&mut self.no_game)
     }
 
-    /// The page the sidebar marks as open: for a skill, the list it sits on.
+    /// The page the sidebar marks as open: for a skill or instruction file, the list it sits on.
     fn nav_page(&self) -> Page {
         match self.page {
             Page::Skill(index) => self.workspace().skills.get(index).map_or(Page::Skills, |s| skills_page(s.scope)),
+            Page::Instructions(_) => Page::Skills,
             page => page,
         }
     }
@@ -807,6 +816,7 @@ impl Hangar {
         self.flush_skill();
         self.current = index;
         self.workspace_mut().reload_skills();
+        self.read_disk();
     }
 
     /// Switches to game `index` and its Overview; in Workspaces mode the switcher keeps it picked.
@@ -1786,6 +1796,7 @@ impl Render for Hangar {
         self.sync_skill_editor(window, cx);
         self.sync_game_fields(window, cx);
         self.sync_guidance_editor(window, cx);
+        self.sync_instructions_editor(window, cx);
         self.prepare_activity();
         self.prepare_output();
         self.prepare_timeline();

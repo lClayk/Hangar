@@ -229,6 +229,7 @@ pub fn run() {
                     .update(cx, |view, cx| {
                         view.flush_skill();
                         view.flush_guidance(cx);
+                        view.flush_instructions();
                     })
                     .ok();
                 closing.send(&ToHost::Closing);

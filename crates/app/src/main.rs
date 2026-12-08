@@ -21,6 +21,7 @@ mod host;
 mod hub;
 mod imports;
 mod instance;
+mod instructions;
 mod ipc;
 mod log;
 mod menu;
