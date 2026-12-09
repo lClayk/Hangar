@@ -2585,7 +2585,10 @@ impl Hub {
     /// the key the call would use when it can read entries, and shows it in the approval beside the
     /// new value. Without that key, or when the read fails, the approval says it is unavailable.
     fn show_current(&self, workspace: WorkspaceId, agent: AgentId, event: usize, env: Env, call: &CloudCall) {
-        if !matches!(call, CloudCall::WriteDatastore { .. } | CloudCall::DeleteEntry { .. }) {
+        if !matches!(
+            call,
+            CloudCall::WriteDatastore { ordered: false, .. } | CloudCall::DeleteEntry { ordered: false, .. }
+        ) {
             return;
         }
         let Some(hub) = self.me.upgrade() else { return };
@@ -2609,8 +2612,8 @@ impl Hub {
     /// The entry a DataStore write or delete names, as it is now (see `show_current`). Blocks.
     fn read_current(&self, workspace: WorkspaceId, env: Env, call: &CloudCall) -> Current {
         let (datastore, entry, scope) = match call {
-            CloudCall::WriteDatastore { datastore, entry, scope, .. } => (datastore, entry, scope),
-            CloudCall::DeleteEntry { datastore, entry, scope } => (datastore, entry, scope),
+            CloudCall::WriteDatastore { datastore, entry, scope, ordered: false, .. }
+            | CloudCall::DeleteEntry { datastore, entry, scope, ordered: false } => (datastore, entry, scope),
             _ => return Current::NotRead,
         };
         let found = {
@@ -2942,8 +2945,12 @@ impl Handler for Hub {
                     env.label().to_lowercase()
                 )));
             }
-            // Leaving env out never changes live: a game with only live names it for anything but reads.
-            (None, Some(Env::Live)) if linked(Env::Live) && call.call.action().writes() => {
+            // Leaving env out never changes live: a game with only live names it for anything but reads
+            // and assets, save a grant, which lets that experience use an asset for good.
+            (None, Some(Env::Live))
+                if linked(Env::Live)
+                    && (call.call.action().writes() || matches!(call.call, CloudCall::GrantAsset { .. })) =>
+            {
                 return Err(ControlError::bad(format!(
                     "{} changes the live experience, this game's only one, so pass env live to do it there.",
                     call.call.action().label()
@@ -2968,6 +2975,7 @@ impl Handler for Hub {
         let cwd = state.sessions[&session].folder().to_path_buf();
         let file = match &mut call.call {
             CloudCall::UploadAsset { file, .. } => Some(file),
+            CloudCall::UpdateAsset { file, .. } => file.as_mut(),
             CloudCall::CreateProduct { fields }
             | CloudCall::EditProduct { fields, .. }
             | CloudCall::CreatePass { fields }
@@ -4717,7 +4725,8 @@ fn named_place(call: &CloudCall) -> Option<&str> {
         CloudCall::Publish { place, .. } | CloudCall::ExecuteLuau { place, .. } => Some(place),
         CloudCall::ReadSettings { place }
         | CloudCall::EditSettings { place, .. }
-        | CloudCall::RestartServers { place, .. } => place.as_deref(),
+        | CloudCall::RestartServers { place, .. }
+        | CloudCall::PlaceVersions { place, .. } => place.as_deref(),
         _ => None,
     }
 }
@@ -4761,8 +4770,67 @@ fn unfit(call: &CloudCall) -> Option<String> {
         CloudCall::PublishMessage { topic, message } if topic.len() > 80 || message.len() > 1024 => {
             Some("A topic takes at most 80 characters and a message 1 kB.".into())
         }
+        CloudCall::ReadDatastore { ordered: true, datastore: None, .. } => Some("ordered needs datastore.".into()),
+        CloudCall::ReadDatastore { ordered: true, revision, revisions, prefix, .. }
+            if revision.is_some() || *revisions || prefix.is_some() =>
+        {
+            Some("An ordered data store has no revisions or prefix: list it, or read one entry.".into())
+        }
+        CloudCall::WriteDatastore { ordered: true, value, users, attributes, etag, .. } => {
+            if users.is_some() || attributes.is_some() || etag.is_some() {
+                Some("An ordered data store's entries have no users, attributes or etag.".into())
+            } else {
+                (value.as_i64().is_none()).then(|| "An ordered data store's value is a whole number.".into())
+            }
+        }
+        CloudCall::WriteMemory { ttl_secs, .. } | CloudCall::QueueAdd { ttl_secs: Some(ttl_secs), .. }
+            if !(1..=hangar_cloud::MAX_TTL_SECS).contains(ttl_secs) =>
+        {
+            Some(format!("ttl_secs takes 1 to {} (45 days).", hangar_cloud::MAX_TTL_SECS))
+        }
+        CloudCall::WriteMemory { sort_key: Some(key), .. } if !(key.is_string() || key.is_number()) => {
+            Some("sort_key is a string or a number.".into())
+        }
+        CloudCall::QueueRead { count: Some(count), .. } if !(1..=100).contains(count) => {
+            Some("count takes 1 to 100.".into())
+        }
+        CloudCall::UpdateAsset { file: None, name: None, description: None, .. } => {
+            Some("Pass what to change: file (a model's new version), name or description.".into())
+        }
+        CloudCall::UpdateAsset { file: Some(file), .. }
+            if !AssetType::Model.extensions().contains(&extension(file).as_str()) =>
+        {
+            Some(format!(
+                "Roblox takes new versions of models only, as a .{} file.",
+                AssetType::Model.extensions().join(", .")
+            ))
+        }
+        CloudCall::GrantAsset { assets } if assets.is_empty() => Some("Pass the assets to grant.".into()),
+        CloudCall::EditBadge { name: None, description: None, enabled: None, .. } => {
+            Some("Pass a field to change: name, description or enabled.".into())
+        }
+        CloudCall::BanUser { display_reason, private_reason, .. }
+            if display_reason.trim().is_empty()
+                || display_reason.chars().count() > 400
+                || private_reason.as_ref().is_some_and(|reason| reason.chars().count() > 1000) =>
+        {
+            Some("A ban needs display_reason, at most 400 characters; private_reason takes at most 1000.".into())
+        }
+        CloudCall::BanUser { duration_secs: Some(0), .. } => {
+            Some("duration_secs takes at least 1; leave it out for a ban until lifted.".into())
+        }
+        CloudCall::SetSecret { secret, .. } | CloudCall::DeleteSecret { secret } if !secret_id(secret) => {
+            Some("A secret's ID is 1 to 64 letters, digits or underscores, not starting with a digit.".into())
+        }
         _ => None,
     }
+}
+
+/// Whether `id` is one the secrets store takes.
+fn secret_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !id.starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// The settings `settings` changes, as Open Cloud names them: the experience's, then the place's.
@@ -4819,6 +4887,7 @@ fn upload_of(call: &CloudCall) -> Option<(&Path, UploadKind)> {
                 AssetType::Animation => UploadKind::Animation,
             },
         )),
+        CloudCall::UpdateAsset { file, .. } => Some((file.as_deref()?, UploadKind::Model)),
         CloudCall::CreateProduct { fields }
         | CloudCall::EditProduct { fields, .. }
         | CloudCall::CreatePass { fields }
@@ -4828,14 +4897,86 @@ fn upload_of(call: &CloudCall) -> Option<(&Path, UploadKind)> {
 }
 
 fn describe(call: &CloudCall) -> String {
-    let entry = |store: &str, scope: &Option<String>, entry: &str| match scope.as_deref() {
+    let path = |store: &str, scope: &Option<String>, entry: &str| match scope.as_deref() {
         Some(scope) if scope != "global" => format!("{store}/{scope}/{entry}"),
         _ => format!("{store}/{entry}"),
     };
+    let entry = |store: &str, scope: &Option<String>, key: &str| format!("DataStore {}", path(store, scope, key));
+    let ordered =
+        |store: &str, scope: &Option<String>, key: &str| format!("OrderedDataStore {}", path(store, scope, key));
+    let assets = |ids: &[u64]| ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
     let on = |on: bool| if on { "on" } else { "off" };
     match call {
+        CloudCall::ReadDatastore { ordered: true, datastore: Some(store), entry: None, scope, .. } => {
+            format!("OrderedDataStore {} (list entries)", path(store, scope, "").trim_end_matches('/'))
+        }
+        CloudCall::ReadDatastore { ordered: true, datastore: Some(store), entry: Some(key), scope, .. } => {
+            ordered(store, scope, key)
+        }
+        CloudCall::WriteDatastore { ordered: true, datastore, entry: key, scope, .. } => ordered(datastore, scope, key),
+        CloudCall::DeleteEntry { ordered: true, datastore, entry: key, scope } => {
+            format!("{} (delete)", ordered(datastore, scope, key))
+        }
+        CloudCall::IncrementEntry { ordered: true, datastore, entry: key, scope, amount } => {
+            format!("{} (add {amount})", ordered(datastore, scope, key))
+        }
+        CloudCall::IncrementEntry { datastore, entry: key, scope, amount, .. } => {
+            format!("{} (add {amount})", entry(datastore, scope, key))
+        }
+        CloudCall::DeleteDatastore { datastore } => format!("DataStore {datastore}, the whole store (delete)"),
+        CloudCall::UndeleteDatastore { datastore } => format!("DataStore {datastore} back (undelete)"),
+        CloudCall::SnapshotDatastores {} => "a snapshot of every DataStore".into(),
+        CloudCall::ReadMemory { map, entry: None, .. } => format!("MemoryStore map {map} (list items)"),
+        CloudCall::ReadMemory { map, entry: Some(key), .. } | CloudCall::WriteMemory { map, entry: key, .. } => {
+            format!("MemoryStore map {map}/{key}")
+        }
+        CloudCall::DeleteMemory { map, entry: key } => format!("MemoryStore map {map}/{key} (delete)"),
+        CloudCall::QueueAdd { queue, .. } => format!("MemoryStore queue {queue} (add an item)"),
+        CloudCall::QueueRead { queue, count, .. } => {
+            format!("MemoryStore queue {queue} (take {} from the front)", count.unwrap_or(1))
+        }
+        CloudCall::QueueDiscard { queue, .. } => format!("MemoryStore queue {queue} (remove read items)"),
+        CloudCall::FlushMemory {} => "every MemoryStore map and queue (flush, deleting them all)".into(),
+        CloudCall::UpdateAsset { asset, file: Some(file), .. } => {
+            let name = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            format!("asset {asset}: a new version from {name}")
+        }
+        CloudCall::UpdateAsset { asset, .. } => format!("asset {asset}: its name or description"),
+        CloudCall::GrantAsset { assets: ids } if ids.len() == 1 => {
+            format!("asset {}: let this experience use it, for good", ids[0])
+        }
+        CloudCall::GrantAsset { assets: ids } => {
+            format!("assets {}: let this experience use them, for good", assets(ids))
+        }
+        CloudCall::GetAsset { asset } => format!("read asset {asset}"),
+        CloudCall::AssetVersions { asset, .. } => format!("read asset {asset}'s versions"),
+        CloudCall::RollbackAsset { asset, version } => format!("asset {asset}: back to version {version}"),
+        CloudCall::ArchiveAsset { asset } => format!("asset {asset}: archive it, so it stops loading"),
+        CloudCall::RestoreAsset { asset } => format!("asset {asset}: restore it from the archive"),
+        CloudCall::ListBadges { .. } => "the list of badges".into(),
+        CloudCall::EditBadge { badge, name, description, enabled } => {
+            let mut changes = Vec::new();
+            changes.extend(name.as_ref().map(|name| format!("name {name}")));
+            changes.extend(description.as_ref().map(|_| "description".to_string()));
+            changes.extend(enabled.map(|on| if on { "enabled" } else { "disabled" }.to_string()));
+            format!("badge {badge}: {}", changes.join(", "))
+        }
+        CloudCall::PlaceVersions { place: Some(place), .. } => format!("the version history of {place}"),
+        CloudCall::PlaceVersions { place: None, .. } => "the root place's version history".into(),
+        CloudCall::ReadBans { user: None, logs: false, .. } => "the list of bans".into(),
+        CloudCall::ReadBans { user: None, logs: true, .. } => "the ban log".into(),
+        CloudCall::ReadBans { user: Some(user), logs: true, .. } => format!("the ban log of user {user}"),
+        CloudCall::ReadBans { user: Some(user), .. } => format!("the ban of user {user}"),
+        CloudCall::BanUser { user, duration_secs: None, .. } => format!("user {user}: ban until lifted"),
+        CloudCall::BanUser { user, duration_secs: Some(secs), .. } => format!("user {user}: ban for {}", span(*secs)),
+        CloudCall::UnbanUser { user } => format!("user {user}: lift the ban"),
+        CloudCall::ListSecrets { .. } => "the list of secrets".into(),
+        CloudCall::SetSecret { secret, .. } => format!("secret {secret}"),
+        CloudCall::DeleteSecret { secret } => format!("secret {secret} (delete, for good)"),
         CloudCall::ReadDatastore { datastore: None, .. } => "the list of data stores".into(),
-        CloudCall::ReadDatastore { datastore: Some(store), entry: None, .. } => format!("{store} (list entries)"),
+        CloudCall::ReadDatastore { datastore: Some(store), entry: None, .. } => {
+            format!("DataStore {store} (list entries)")
+        }
         CloudCall::ReadDatastore { datastore: Some(store), entry: Some(key), scope, revisions: true, .. } => {
             format!("{} (revisions)", entry(store, scope, key))
         }
@@ -4846,7 +4987,9 @@ fn describe(call: &CloudCall) -> String {
         }
         CloudCall::ReadDatastore { datastore: Some(store), entry: Some(key), scope, .. } => entry(store, scope, key),
         CloudCall::WriteDatastore { datastore, entry: key, scope, .. } => entry(datastore, scope, key),
-        CloudCall::DeleteEntry { datastore, entry: key, scope } => format!("{} (delete)", entry(datastore, scope, key)),
+        CloudCall::DeleteEntry { datastore, entry: key, scope, .. } => {
+            format!("{} (delete)", entry(datastore, scope, key))
+        }
         CloudCall::Publish { place, version_type: VersionType::Saved, .. } => {
             format!("{place} from its files alone (saved, not published)")
         }
@@ -4861,7 +5004,7 @@ fn describe(call: &CloudCall) -> String {
         }
         // The approval shows the file beside it (`Approval::upload`).
         CloudCall::UploadAsset { name, asset_type, .. } => {
-            format!("{name} ({})", format!("{asset_type:?}").to_lowercase())
+            format!("upload {name} ({})", format!("{asset_type:?}").to_lowercase())
         }
         CloudCall::ListProducts { .. } => "the list of products".into(),
         CloudCall::GetProduct { product } => format!("product {product}"),
@@ -4903,6 +5046,14 @@ fn describe(call: &CloudCall) -> String {
     }
 }
 
+/// A ban's length in its largest whole unit: "3 days", "2 hours", "45 seconds".
+fn span(secs: u64) -> String {
+    let units = [(86_400, "day"), (3_600, "hour"), (60, "minute"), (1, "second")];
+    let (size, unit) = units.into_iter().find(|(size, _)| secs >= *size && secs % size == 0).unwrap_or((1, "second"));
+    let n = secs / size;
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
 /// A DataStore entry as it was when a write or delete of it was asked for, which its approval
 /// shows beside the new value (see `Hub::show_current`).
 enum Current {
@@ -4926,6 +5077,7 @@ fn detail(call: &CloudCall, current: &Current) -> Option<String> {
         Current::Unavailable => "\n\nCurrent value unavailable".into(),
     };
     match call {
+        CloudCall::WriteDatastore { ordered: true, value, .. } => Some(format!("New value: {value}")),
         CloudCall::WriteDatastore { value, users, attributes, etag, .. } => {
             let mut text = format!("New value:\n{}{current}", pretty(value));
             match users {
@@ -4984,33 +5136,113 @@ fn detail(call: &CloudCall, current: &Current) -> Option<String> {
         CloudCall::RestartServers { bleed_off_minutes: Some(minutes), .. } => {
             Some(format!("Matchmaking stops at once; servers on older versions stay up {minutes} minutes."))
         }
+        CloudCall::DeleteEntry { ordered: true, .. } => None,
         // Roblox's delete endpoint takes no etag, so nothing can make it fail on a newer value.
         CloudCall::DeleteEntry { .. } => {
             Some(format!("Deletes the entry even if it changed since the agent read it.{current}"))
         }
+        CloudCall::DeleteDatastore { .. } => Some(
+            "Deletes every entry in the store. Roblox keeps it 30 days, so undelete_datastore can bring it back \
+             until then."
+                .into(),
+        ),
+        CloudCall::FlushMemory {} => {
+            Some("Deletes every sorted map and queue the experience's live servers use, at once.".into())
+        }
+        CloudCall::WriteMemory { value, ttl_secs, sort_key, .. } => {
+            let mut text = format!("New value:\n{}\n\nExpires in {}", pretty(value), span(*ttl_secs));
+            if let Some(key) = sort_key {
+                text.push_str(&format!("\n\nSort key: {key}"));
+            }
+            Some(text)
+        }
+        CloudCall::QueueAdd { value, priority, .. } => {
+            let mut text = format!("Item:\n{}", pretty(value));
+            if let Some(priority) = priority {
+                text.push_str(&format!("\n\nPriority: {priority}"));
+            }
+            Some(text)
+        }
+        CloudCall::QueueRead { .. } => Some(
+            "Takes items from the front of the queue: other readers don't see them until they come back, unless \
+             the agent removes them with queue_discard."
+                .into(),
+        ),
+        CloudCall::UpdateAsset { file, name, description, .. } => {
+            let parts = [
+                file.as_ref().map(|file| file.display().to_string()),
+                name.as_ref().map(|name| format!("Name: {name}")),
+                description.as_ref().map(|text| format!("Description: {text}")),
+            ];
+            Some(parts.into_iter().flatten().collect::<Vec<_>>().join("\n\n"))
+        }
+        CloudCall::GrantAsset { .. } => {
+            Some("Lets this experience load the assets. Roblox never takes a grant to an experience back.".into())
+        }
+        CloudCall::ArchiveAsset { .. } => Some(
+            "Archived assets stop loading in every experience that uses them and leave the Creator Store, until \
+             restored."
+                .into(),
+        ),
+        CloudCall::EditBadge { description: Some(description), .. } => Some(description.clone()),
+        CloudCall::BanUser { display_reason, private_reason, exclude_alts, .. } => {
+            let mut text = format!("Player sees: {display_reason}");
+            if let Some(reason) = private_reason {
+                text.push_str(&format!("\n\nModerators see: {reason}"));
+            }
+            text.push_str(if *exclude_alts {
+                "\n\nThe player's other accounts stay unbanned"
+            } else {
+                "\n\nAlso bans the player's other accounts Roblox finds"
+            });
+            Some(text)
+        }
+        CloudCall::SetSecret { domain, .. } => Some(match domain.as_deref() {
+            Some("*") => "The servers may send it to any domain.".into(),
+            Some(domain) => format!("The servers may send it only to {domain}."),
+            None => "A new secret stays private: the servers may read it but not send it in a request.".into(),
+        }),
         CloudCall::RestartServers { bleed_off_minutes: None, .. }
         | CloudCall::ReadDatastore { .. }
+        | CloudCall::IncrementEntry { .. }
+        | CloudCall::UndeleteDatastore { .. }
+        | CloudCall::SnapshotDatastores {}
+        | CloudCall::ReadMemory { .. }
+        | CloudCall::DeleteMemory { .. }
+        | CloudCall::QueueDiscard { .. }
         | CloudCall::Publish { .. }
+        | CloudCall::GetAsset { .. }
+        | CloudCall::AssetVersions { .. }
+        | CloudCall::RollbackAsset { .. }
+        | CloudCall::RestoreAsset { .. }
         | CloudCall::ListProducts { .. }
         | CloudCall::GetProduct { .. }
         | CloudCall::ListPasses { .. }
         | CloudCall::GetPass { .. }
-        | CloudCall::ReadSettings { .. } => None,
+        | CloudCall::ListBadges { .. }
+        | CloudCall::EditBadge { .. }
+        | CloudCall::ReadSettings { .. }
+        | CloudCall::PlaceVersions { .. }
+        | CloudCall::ReadBans { .. }
+        | CloudCall::UnbanUser { .. }
+        | CloudCall::ListSecrets { .. }
+        | CloudCall::DeleteSecret { .. } => None,
     }
 }
 
 /// What an action does, in a sentence: "publish Lobby".
 pub fn verb(action: hangar_core::Action) -> &'static str {
     match action {
-        hangar_core::Action::ReadData => "read DataStore",
-        hangar_core::Action::WriteData => "write DataStore",
+        hangar_core::Action::ReadData => "read",
+        hangar_core::Action::WriteData => "write",
         hangar_core::Action::Publish => "publish",
         hangar_core::Action::ExecuteLuau => "run Luau in",
-        hangar_core::Action::Assets => "upload asset",
+        hangar_core::Action::Assets => "manage assets:",
         hangar_core::Action::ReadConfig => "read",
         hangar_core::Action::Products => "edit",
         hangar_core::Action::Settings => "change",
         hangar_core::Action::Message => "send a message on",
+        hangar_core::Action::Bans => "moderate",
         hangar_core::Action::Places => "edit places:",
     }
 }
@@ -5072,7 +5304,154 @@ fn execute(
             "revision": entry.revision_id, "etag": entry.etag})
     };
     let place_named = |name: &str| place.clone().ok_or_else(|| format!("No place named {name}. See places."));
+    let ordered = |entry: hangar_cloud::Ordered| json!({"id": entry.id, "value": entry.value});
+    let page = |name: &str, page: hangar_cloud::Page<Value>| json!({name: page.items, "next_page_token": page.next_page_token});
     match call {
+        CloudCall::ReadDatastore {
+            ordered: true,
+            datastore: Some(name),
+            entry: None,
+            scope,
+            descending,
+            page_token,
+            ..
+        } => {
+            let list =
+                cloud.list_ordered(&secret, &store(name, scope), *descending, page_token.as_deref()).map_err(fail)?;
+            let entries: Vec<Value> = list.items.into_iter().map(ordered).collect();
+            Ok(json!({"entries": entries, "next_page_token": list.next_page_token}))
+        }
+        CloudCall::ReadDatastore { ordered: true, datastore: Some(name), entry: Some(id), scope, .. } => {
+            cloud.get_ordered(&secret, &store(name, scope), id).map(ordered).map_err(fail)
+        }
+        CloudCall::WriteDatastore { ordered: true, datastore, entry: id, value, scope, .. } => {
+            let value = value.as_i64().ok_or("An ordered data store's value is a whole number.".to_string())?;
+            cloud.set_ordered(&secret, &store(datastore, scope), id, value).map(ordered).map_err(fail)
+        }
+        CloudCall::DeleteEntry { ordered: true, datastore, entry: id, scope } => {
+            cloud.delete_ordered(&secret, &store(datastore, scope), id).map_err(fail)?;
+            Ok(json!({"deleted": id}))
+        }
+        CloudCall::IncrementEntry { ordered: true, datastore, entry: id, amount, scope } => {
+            cloud.increment_ordered(&secret, &store(datastore, scope), id, *amount).map(ordered).map_err(fail)
+        }
+        CloudCall::IncrementEntry { datastore, entry: id, amount, scope, .. } => {
+            cloud.increment_entry(&secret, &store(datastore, scope), id, *amount).map(entry).map_err(fail)
+        }
+        CloudCall::DeleteDatastore { datastore } => cloud.delete_data_store(&secret, universe, datastore).map_err(fail),
+        CloudCall::UndeleteDatastore { datastore } => {
+            cloud.undelete_data_store(&secret, universe, datastore).map_err(fail)
+        }
+        CloudCall::SnapshotDatastores {} => cloud.snapshot_data_stores(&secret, universe).map_err(fail),
+        CloudCall::ReadMemory { map, entry: None, descending, page_token } => {
+            let items =
+                cloud.list_sorted_map(&secret, universe, map, *descending, page_token.as_deref()).map_err(fail)?;
+            Ok(page("items", items))
+        }
+        CloudCall::ReadMemory { map, entry: Some(id), .. } => {
+            cloud.get_sorted_map_item(&secret, universe, map, id).map_err(fail)
+        }
+        CloudCall::WriteMemory { map, entry: id, value, ttl_secs, sort_key } => {
+            let sort_key = match sort_key {
+                Some(Value::String(text)) => Some(hangar_cloud::SortKey::Text(text.clone())),
+                Some(key) => key.as_f64().map(hangar_cloud::SortKey::Number),
+                None => None,
+            };
+            cloud.set_sorted_map_item(&secret, universe, map, id, value, *ttl_secs, sort_key.as_ref()).map_err(fail)
+        }
+        CloudCall::DeleteMemory { map, entry: id } => {
+            cloud.delete_sorted_map_item(&secret, universe, map, id).map_err(fail)?;
+            Ok(json!({"deleted": id}))
+        }
+        CloudCall::QueueAdd { queue, value, ttl_secs, priority } => {
+            cloud.add_queue_item(&secret, universe, queue, value, *ttl_secs, *priority).map_err(fail)
+        }
+        CloudCall::QueueRead { queue, count, invisible_secs } => {
+            cloud.read_queue(&secret, universe, queue, count.unwrap_or(1), *invisible_secs).map_err(fail)
+        }
+        CloudCall::QueueDiscard { queue, read_id } => {
+            cloud.discard_queue_items(&secret, universe, queue, read_id).map_err(fail)?;
+            Ok(json!({"discarded": read_id}))
+        }
+        CloudCall::FlushMemory {} => cloud.flush_memory_store(&secret, universe).map_err(fail),
+        CloudCall::UpdateAsset { asset, file, name, description } => {
+            let data = match file {
+                Some(file) => {
+                    let bytes =
+                        std::fs::read(file).map_err(|error| format!("Could not read {}: {error}", file.display()))?;
+                    let extension = extension(file);
+                    let content_type =
+                        content_type(&extension).ok_or_else(|| format!("Roblox takes no .{extension} files"))?;
+                    let file_name = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                    Some((file_name, content_type, bytes))
+                }
+                None => None,
+            };
+            let change = hangar_cloud::AssetChange {
+                display_name: name.as_deref(),
+                description: description.as_deref(),
+                file: data.as_ref().map(|(name, content_type, bytes)| (name.as_str(), *content_type, bytes.as_slice())),
+            };
+            cloud.update_asset(&secret, *asset, &change).map_err(fail)
+        }
+        CloudCall::GrantAsset { assets } => {
+            let granted = cloud.grant_asset_use(&secret, universe, assets).map_err(fail)?;
+            let refused: Vec<Value> =
+                granted.errors.iter().map(|e| json!({"asset_id": e.asset_id, "code": e.code})).collect();
+            Ok(json!({"granted": granted.success_asset_ids, "refused": refused}))
+        }
+        CloudCall::GetAsset { asset } => cloud.get_asset(&secret, *asset).map_err(fail),
+        CloudCall::AssetVersions { asset, page_token } => {
+            Ok(page("versions", cloud.list_asset_versions(&secret, *asset, page_token.as_deref()).map_err(fail)?))
+        }
+        CloudCall::RollbackAsset { asset, version } => cloud.rollback_asset(&secret, *asset, *version).map_err(fail),
+        CloudCall::ArchiveAsset { asset } => cloud.archive_asset(&secret, *asset, false).map_err(fail),
+        CloudCall::RestoreAsset { asset } => cloud.archive_asset(&secret, *asset, true).map_err(fail),
+        CloudCall::ListBadges { page_token } => {
+            Ok(page("badges", cloud.list_badges(universe, page_token.as_deref()).map_err(fail)?))
+        }
+        CloudCall::EditBadge { badge, name, description, enabled } => {
+            cloud.update_badge(&secret, *badge, name.as_deref(), description.as_deref(), *enabled).map_err(fail)?;
+            Ok(json!({"updated": badge}))
+        }
+        CloudCall::PlaceVersions { page_token, .. } => {
+            let place_id = match &place {
+                Some((id, ..)) => *id,
+                None => root_place(&cloud.get_universe(&secret, universe).map_err(fail)?)?,
+            };
+            cloud.place_versions(&secret, place_id, page_token.as_deref()).map_err(fail)
+        }
+        CloudCall::ReadBans { user: Some(user), logs: false, .. } => {
+            cloud.get_ban(&secret, universe, *user).map_err(fail)
+        }
+        CloudCall::ReadBans { user, logs: true, page_token } => {
+            Ok(page("logs", cloud.list_ban_logs(&secret, universe, *user, page_token.as_deref()).map_err(fail)?))
+        }
+        CloudCall::ReadBans { page_token, .. } => {
+            Ok(page("bans", cloud.list_bans(&secret, universe, page_token.as_deref()).map_err(fail)?))
+        }
+        CloudCall::BanUser { user, display_reason, private_reason, duration_secs, exclude_alts } => {
+            let ban = hangar_cloud::Ban {
+                duration_secs: *duration_secs,
+                display_reason,
+                private_reason: private_reason.as_deref().unwrap_or(display_reason),
+                exclude_alt_accounts: *exclude_alts,
+            };
+            cloud.set_ban(&secret, universe, *user, Some(&ban)).map_err(fail)
+        }
+        CloudCall::UnbanUser { user } => cloud.set_ban(&secret, universe, *user, None).map_err(fail),
+        CloudCall::ListSecrets { page_token } => {
+            Ok(page("secrets", cloud.list_secrets(&secret, universe, page_token.as_deref()).map_err(fail)?))
+        }
+        // The value never goes back to the agent, nor into the approval or activity.
+        CloudCall::SetSecret { secret: id, value, domain } => {
+            cloud.set_secret(&secret, universe, id, value, domain.as_deref()).map_err(fail)?;
+            Ok(json!({"set": id}))
+        }
+        CloudCall::DeleteSecret { secret: id } => {
+            cloud.delete_secret(&secret, universe, id).map_err(fail)?;
+            Ok(json!({"deleted": id}))
+        }
         CloudCall::ReadDatastore { datastore: None, prefix, page_token, .. } => {
             let page =
                 cloud.list_data_stores(&secret, universe, prefix.as_deref(), page_token.as_deref()).map_err(fail)?;
@@ -5101,11 +5480,11 @@ fn execute(
         CloudCall::ReadDatastore { datastore: Some(name), entry: Some(id), scope, .. } => {
             cloud.get_entry(&secret, &store(name, scope), id).map(entry).map_err(fail)
         }
-        CloudCall::DeleteEntry { datastore, entry: id, scope } => {
+        CloudCall::DeleteEntry { datastore, entry: id, scope, .. } => {
             cloud.delete_entry(&secret, &store(datastore, scope), id).map_err(fail)?;
             Ok(json!({"deleted": id}))
         }
-        CloudCall::WriteDatastore { datastore, entry: id, value, scope, users, attributes, etag } => {
+        CloudCall::WriteDatastore { datastore, entry: id, value, scope, users, attributes, etag, .. } => {
             let store = store(datastore, scope);
             // Roblox replaces users and attributes on every write; the ones left out keep their values.
             let kept = match (users, attributes) {

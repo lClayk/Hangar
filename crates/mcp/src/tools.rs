@@ -617,15 +617,28 @@ fn all() -> Vec<(Offered, Value)> {
                     deny, or ask the user, so this may wait. Each param says which actions take it. \
                     read_datastore: no datastore lists the stores, no entry lists a store's entries, else one entry \
                     (at revision, or its revisions). write_datastore keeps an entry's users and attributes unless \
-                    given; delete_entry deletes one, even if it changed since you read it. publish replaces the \
-                    whole place with a build of your working copy's files alone: anything kept only in the \
-                    published place (map, terrain, lighting, UI made in Studio) is lost, so it needs replace \
-                    true. restart_servers moves players on servers of older versions to the latest. \
-                    list_, get_, create_ and edit_ product or pass manage developer products and game passes. \
-                    read_settings and edit_settings: the experience's settings, and a place's (name, description, \
-                    server_size; the root place's name and description are the experience's). publish_message \
-                    reaches the live servers' MessagingService. Long actions keep running in Hangar: when one \
-                    is still running or waiting, call wait; never ask again, which would run it twice.",
+                    given; delete_entry deletes one, even if it changed since you read it; increment_entry adds to \
+                    a number. ordered true makes these four work on an OrderedDataStore (whole-number values, \
+                    listed by value). delete_datastore deletes a whole store, which undelete_datastore brings back \
+                    within 30 days; snapshot_datastores keeps today's data before a migration. read_memory, \
+                    write_memory and delete_memory work on a MemoryStore sorted map; queue_add, queue_read and \
+                    queue_discard on a queue (items read stay hidden, then come back unless discarded); \
+                    flush_memory deletes every map and queue. publish replaces the whole place with a build of \
+                    your working copy's files alone: anything kept only in the published place (map, terrain, \
+                    lighting, UI made in Studio) is lost, so it needs replace true. restart_servers moves players on \
+                    servers of older versions to the latest. place_versions lists a place's versions. \
+                    upload_asset makes an asset from a file; update_asset renames one or uploads a model's new \
+                    version; get_asset and asset_versions read one; rollback_asset, archive_asset and \
+                    restore_asset change which version loads or whether any does. grant_asset lets this experience \
+                    use assets, such as audio or a mesh owned by another account or group the key can share from, \
+                    for good. list_, get_, create_ and edit_ product or pass manage developer products and game \
+                    passes; list_badges and edit_badge, badges. read_settings and edit_settings: the experience's \
+                    settings, and a place's (name, description, server_size; the root place's name and description \
+                    are the experience's). list_secrets, set_secret and delete_secret: the secrets the servers read \
+                    with HttpService:GetSecret. read_bans, ban_user and unban_user: who may not join. \
+                    publish_message reaches the live servers' MessagingService. Long actions keep running in \
+                    Hangar: when one is still running or waiting, call wait; never ask again, which would run it \
+                    twice.",
                 "inputSchema": {"type": "object", "required": ["action"],
                     "additionalProperties": false,
                     "properties": {
@@ -672,25 +685,43 @@ fn cloud_actions() -> Vec<&'static str> {
 fn cloud_params() -> Value {
     let string = |description: &str| json!({"type": "string", "description": description});
     let integer = |description: &str| json!({"type": "integer", "minimum": 0, "description": description});
+    let integer_signed = |description: &str| json!({"type": "integer", "description": description});
     let boolean = |description: &str| json!({"type": "boolean", "description": description});
     let link =
         json!({"type": ["object", "null"], "properties": {"title": {"type": "string"}, "uri": {"type": "string"}}});
     json!({"type": "object", "additionalProperties": false, "description": "The action's fields", "properties": {
-        "datastore": string("read_datastore, write_datastore, delete_entry"),
-        "entry": string("read_datastore, write_datastore, delete_entry: the entry's key"),
+        "datastore": string("read_datastore, write_datastore, delete_entry, increment_entry, delete_datastore, \
+            undelete_datastore"),
+        "entry": string("read_datastore, write_datastore, delete_entry, increment_entry: the entry's key. \
+            read_memory, write_memory, delete_memory: the item's key"),
         "scope": string("Datastore actions; default global, - lists every scope's entries"),
+        "ordered": boolean("read_datastore, write_datastore, delete_entry, increment_entry: an OrderedDataStore"),
+        "descending": boolean("read_datastore with ordered, read_memory lists: highest first"),
+        "amount": integer_signed("increment_entry: added to the number, negative subtracts"),
+        "map": string("read_memory, write_memory, delete_memory: the sorted map"),
+        "queue": string("queue_add, queue_read, queue_discard"),
+        "ttl_secs": {"type": "integer", "minimum": 1, "maximum": 3_888_000,
+            "description": "write_memory (required), queue_add: how long the item lives, at most 45 days"},
+        "sort_key": {"type": ["string", "number"], "description": "write_memory: sorted before the item's key"},
+        "priority": {"type": "number", "description": "queue_add: higher goes nearer the front"},
+        "count": {"type": "integer", "minimum": 1, "maximum": 100, "description": "queue_read: default 1"},
+        "invisible_secs": integer("queue_read: how long read items stay hidden from other readers; default 30"),
+        "read_id": string("queue_discard: the id queue_read gave"),
         "prefix": string("read_datastore lists: names starting with this"),
-        "page_token": string("Lists: the next page, from the previous reply"),
+        "page_token": string("Lists: the next page, from the previous reply (next_page_token, or nextCursor for \
+            place_versions)"),
         "revision": string("read_datastore: the entry as it was then, a revision from revisions"),
         "revisions": boolean("read_datastore: list the entry's revisions, newest first"),
-        "value": {"description": "write_datastore: the entry's new value, any JSON"},
+        "value": {"description": "write_datastore: the entry's new value, any JSON (a whole number when ordered). \
+            write_memory, queue_add: any JSON. set_secret: the secret, a string"},
         "users": {"type": "array", "items": {"type": ["integer", "string"]},
             "description": "write_datastore: user IDs, as numbers or users/123"},
         "attributes": {"type": "object", "description": "write_datastore"},
         "etag": string("write_datastore: the etag read_datastore gave; the write fails if the entry changed since. \
             Pass it when you edit what you read"),
         "place": string("publish, execute_luau: one of the game's places. read_settings, edit_settings: the place \
-            whose name, description and server_size; default the root place. restart_servers: default every place"),
+            whose name, description and server_size; default the root place. place_versions: default the root \
+            place. restart_servers: default every place"),
         "version_type": {"type": "string", "enum": ["published", "saved"],
             "description": "publish: saved keeps the new version unpublished; default published"},
         "replace": boolean("publish: true confirms the place becomes only what your files hold. Only for places \
@@ -700,16 +731,25 @@ fn cloud_params() -> Value {
             "description": "restart_servers: stop matchmaking at once but keep old servers up this long; default \
             restart them now"},
         "code": string("execute_luau"),
-        "version": integer("execute_luau: a place version; default the latest"),
+        "version": integer("execute_luau: a place version; default the latest. rollback_asset: the version to \
+            make the latest again"),
         "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 300, "description": "execute_luau; default 300"},
-        "file": string("upload_asset: relative to your working directory; the format comes from its extension"),
+        "file": string("upload_asset, update_asset (a model's new version): relative to your working directory; \
+            the format comes from its extension"),
         "type": {"type": "string", "enum": ["image", "decal", "audio", "model", "animation", "video"],
             "description": "upload_asset: image for textures and UI (a decal ID is not an image ID)"},
         "group": integer("upload_asset: the owning group; default the key's owner, its group for a group's key"),
+        "asset": integer("update_asset, get_asset, asset_versions, rollback_asset, archive_asset, restore_asset"),
+        "assets": {"type": "array", "items": {"type": "integer", "minimum": 0},
+            "description": "grant_asset: the asset IDs this experience may use, for good"},
         "product": integer("get_product, edit_product: its ID"),
         "pass": integer("get_pass, edit_pass: its ID"),
-        "name": string("upload_asset, create_ and edit_ product or pass, edit_settings (the place's name)"),
-        "description": string("upload_asset, create_ and edit_ product or pass, edit_settings (the place's)"),
+        "badge": integer("edit_badge: its ID"),
+        "enabled": boolean("edit_badge: whether players can earn it"),
+        "name": string("upload_asset, update_asset, create_ and edit_ product or pass, edit_badge, edit_settings \
+            (the place's name)"),
+        "description": string("upload_asset, update_asset, create_ and edit_ product or pass, edit_badge, \
+            edit_settings (the place's)"),
         "price": integer("create_ and edit_ product or pass: in Robux"),
         "for_sale": boolean("create_ and edit_ product or pass"),
         "managed_pricing": boolean("create_ and edit_ product or pass: Roblox's price optimization sets the price"),
@@ -728,7 +768,17 @@ fn cloud_params() -> Value {
                 "facebook": link, "twitter": link, "youtube": link, "twitch": link, "discord": link,
                 "roblox_group": link, "guilded": link}},
         "topic": string("publish_message: at most 80 characters"),
-        "message": string("publish_message: at most 1 kB")}})
+        "message": string("publish_message: at most 1 kB"),
+        "user": {"type": ["integer", "string"], "description": "read_bans (one player's ban, or with logs their \
+            log), ban_user, unban_user: a user ID or users/123"},
+        "logs": boolean("read_bans: who banned and unbanned whom, newest first"),
+        "display_reason": string("ban_user: what the player sees, at most 400 characters"),
+        "private_reason": string("ban_user: what moderators see; default display_reason"),
+        "duration_secs": integer("ban_user: default until lifted"),
+        "exclude_alts": boolean("ban_user: leave the player's other accounts unbanned"),
+        "secret": string("set_secret, delete_secret: its ID, letters, digits and underscores"),
+        "domain": string("set_secret: where the servers may send it, *.example.com or * for anywhere; default \
+            nowhere for a new secret, as it was for one already set")}})
 }
 
 /// The sync actions a host serves: without a project there is nothing to resolve or build.

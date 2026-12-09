@@ -41,6 +41,18 @@ fn user_ids<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<
     ids.map(|ids| ids.into_iter().map(parse).collect()).transpose()
 }
 
+/// One user ID, as a number or a `users/{id}` path.
+fn user_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let id = Value::deserialize(deserializer)?;
+    let ids = user_ids(serde_json::json!([id])).map_err(serde::de::Error::custom)?;
+    Ok(ids.and_then(|ids| ids.first().copied()).unwrap_or_default())
+}
+
+fn user_id_opt<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    let id = Option::<Value>::deserialize(deserializer)?;
+    id.map(|id| user_id(id).map_err(serde::de::Error::custom)).transpose()
+}
+
 /// One request type and the reply it gets.
 pub trait Call: Serialize + DeserializeOwned {
     /// The call's name on the wire.
@@ -239,6 +251,12 @@ pub enum CloudCall {
         revision: Option<String>,
         #[serde(default)]
         revisions: bool,
+        /// An ordered data store: its entries by value, or one entry.
+        #[serde(default)]
+        ordered: bool,
+        /// For an ordered store's list: highest value first.
+        #[serde(default)]
+        descending: bool,
     },
     /// Writes one entry, creating it if missing (`set_entry`). Roblox replaces an entry's users and
     /// attributes on every write, so the host keeps the entry's own for any left out (None).
@@ -256,6 +274,9 @@ pub enum CloudCall {
         /// The etag a read gave: the write fails if the entry changed since.
         #[serde(default)]
         etag: Option<String>,
+        /// An ordered data store, whose values are whole numbers and have no users or attributes.
+        #[serde(default)]
+        ordered: bool,
     },
     /// Deletes one entry (`delete_entry`).
     DeleteEntry {
@@ -263,7 +284,77 @@ pub enum CloudCall {
         entry: String,
         #[serde(default)]
         scope: Option<String>,
+        #[serde(default)]
+        ordered: bool,
     },
+    /// Adds `amount` to a number entry, creating it if missing (`increment_entry`).
+    IncrementEntry {
+        datastore: String,
+        entry: String,
+        amount: i64,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        ordered: bool,
+    },
+    /// Deletes a whole data store, which Roblox keeps 30 days for `UndeleteDatastore`.
+    DeleteDatastore {
+        datastore: String,
+    },
+    UndeleteDatastore {
+        datastore: String,
+    },
+    /// Snapshots every data store, at most once per UTC day, before a data migration.
+    SnapshotDatastores {},
+    /// No `entry`: a sorted map's items in order. Else one item.
+    ReadMemory {
+        map: String,
+        #[serde(default)]
+        entry: Option<String>,
+        #[serde(default)]
+        descending: bool,
+        #[serde(default)]
+        page_token: Option<String>,
+    },
+    /// Sets a sorted map item, creating it if missing.
+    WriteMemory {
+        map: String,
+        entry: String,
+        value: Value,
+        /// How long it lives, at most 45 days (`hangar_cloud::MAX_TTL_SECS`).
+        ttl_secs: u64,
+        /// A string or number Roblox sorts by before the item's key.
+        #[serde(default)]
+        sort_key: Option<Value>,
+    },
+    DeleteMemory {
+        map: String,
+        entry: String,
+    },
+    QueueAdd {
+        queue: String,
+        value: Value,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+        /// Higher goes nearer the front.
+        #[serde(default)]
+        priority: Option<f64>,
+    },
+    /// Reads items from a queue's front, hidden from other readers for `invisible_secs` (Roblox's
+    /// default 30) unless `QueueDiscard` removes them first.
+    QueueRead {
+        queue: String,
+        #[serde(default)]
+        count: Option<u32>,
+        #[serde(default)]
+        invisible_secs: Option<u64>,
+    },
+    QueueDiscard {
+        queue: String,
+        read_id: String,
+    },
+    /// Deletes every sorted map and queue of the experience.
+    FlushMemory {},
     /// Builds the place from its project folder alone and uploads it as a new version
     /// (`publish_place`), so it replaces the whole place: the host refuses it without `replace`.
     Publish {
@@ -306,6 +397,39 @@ pub enum CloudCall {
         #[serde(default)]
         group: Option<u64>,
     },
+    /// Changes an asset's name or description, or uploads a new version of a model's file.
+    UpdateAsset {
+        asset: u64,
+        #[serde(default)]
+        file: Option<PathBuf>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    /// Lets the game's experience use assets, for good: Roblox never takes a grant back.
+    GrantAsset {
+        assets: Vec<u64>,
+    },
+    GetAsset {
+        asset: u64,
+    },
+    AssetVersions {
+        asset: u64,
+        #[serde(default)]
+        page_token: Option<String>,
+    },
+    /// Makes an older version the asset's latest again.
+    RollbackAsset {
+        asset: u64,
+        version: u64,
+    },
+    ArchiveAsset {
+        asset: u64,
+    },
+    RestoreAsset {
+        asset: u64,
+    },
     /// The experience's developer products, a page at a time (`list_items`).
     ListProducts {
         #[serde(default)]
@@ -328,6 +452,21 @@ pub enum CloudCall {
     ListPasses {
         #[serde(default)]
         page_token: Option<String>,
+    },
+    /// The experience's badges, from Roblox's public API.
+    ListBadges {
+        #[serde(default)]
+        page_token: Option<String>,
+    },
+    EditBadge {
+        badge: u64,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        /// Whether players can earn it.
+        #[serde(default)]
+        enabled: Option<bool>,
     },
     GetPass {
         pass: u64,
@@ -360,35 +499,120 @@ pub enum CloudCall {
         topic: String,
         message: String,
     },
+    /// A place's saved and published versions, newest first: one of the game's places by name,
+    /// else the root place.
+    PlaceVersions {
+        #[serde(default)]
+        place: Option<String>,
+        #[serde(default)]
+        page_token: Option<String>,
+    },
+    /// No `user`: the experience's bans. With `logs`, who banned and unbanned whom (only `user`'s
+    /// when given). Else one player's ban state.
+    ReadBans {
+        #[serde(default, deserialize_with = "user_id_opt")]
+        user: Option<u64>,
+        #[serde(default)]
+        logs: bool,
+        #[serde(default)]
+        page_token: Option<String>,
+    },
+    /// Bans a player from the experience; until lifted when `duration_secs` is absent.
+    BanUser {
+        #[serde(deserialize_with = "user_id")]
+        user: u64,
+        /// What the player sees.
+        display_reason: String,
+        /// What moderators see; default the display reason.
+        #[serde(default)]
+        private_reason: Option<String>,
+        #[serde(default)]
+        duration_secs: Option<u64>,
+        /// Leave the player's other accounts unbanned.
+        #[serde(default)]
+        exclude_alts: bool,
+    },
+    UnbanUser {
+        #[serde(deserialize_with = "user_id")]
+        user: u64,
+    },
+    /// The experience's secrets, by ID, without their values.
+    ListSecrets {
+        #[serde(default)]
+        page_token: Option<String>,
+    },
+    /// Sets a secret the experience's servers read with HttpService:GetSecret, creating it if
+    /// missing; `domain` limits where it may be sent.
+    SetSecret {
+        secret: String,
+        value: String,
+        #[serde(default)]
+        domain: Option<String>,
+    },
+    DeleteSecret {
+        secret: String,
+    },
 }
 
 impl CloudCall {
     /// The action the game's rules gate this call by.
     pub fn action(&self) -> Action {
         match self {
-            CloudCall::ReadDatastore { .. } => Action::ReadData,
-            CloudCall::WriteDatastore { .. } | CloudCall::DeleteEntry { .. } => Action::WriteData,
+            CloudCall::ReadDatastore { .. } | CloudCall::ReadMemory { .. } => Action::ReadData,
+            CloudCall::WriteDatastore { .. }
+            | CloudCall::DeleteEntry { .. }
+            | CloudCall::IncrementEntry { .. }
+            | CloudCall::DeleteDatastore { .. }
+            | CloudCall::UndeleteDatastore { .. }
+            | CloudCall::SnapshotDatastores {}
+            | CloudCall::WriteMemory { .. }
+            | CloudCall::DeleteMemory { .. }
+            | CloudCall::QueueAdd { .. }
+            | CloudCall::QueueRead { .. }
+            | CloudCall::QueueDiscard { .. }
+            | CloudCall::FlushMemory {} => Action::WriteData,
             CloudCall::Publish { .. } | CloudCall::RestartServers { .. } => Action::Publish,
             CloudCall::ExecuteLuau { .. } => Action::ExecuteLuau,
-            CloudCall::UploadAsset { .. } => Action::Assets,
+            CloudCall::UploadAsset { .. }
+            | CloudCall::UpdateAsset { .. }
+            | CloudCall::GrantAsset { .. }
+            | CloudCall::GetAsset { .. }
+            | CloudCall::AssetVersions { .. }
+            | CloudCall::RollbackAsset { .. }
+            | CloudCall::ArchiveAsset { .. }
+            | CloudCall::RestoreAsset { .. } => Action::Assets,
             CloudCall::ListProducts { .. }
             | CloudCall::GetProduct { .. }
             | CloudCall::ListPasses { .. }
             | CloudCall::GetPass { .. }
-            | CloudCall::ReadSettings { .. } => Action::ReadConfig,
+            | CloudCall::ListBadges { .. }
+            | CloudCall::ReadSettings { .. }
+            | CloudCall::ListSecrets { .. }
+            | CloudCall::PlaceVersions { .. }
+            | CloudCall::ReadBans { .. } => Action::ReadConfig,
             CloudCall::CreateProduct { .. }
             | CloudCall::EditProduct { .. }
             | CloudCall::CreatePass { .. }
-            | CloudCall::EditPass { .. } => Action::Products,
-            CloudCall::EditSettings { .. } => Action::Settings,
+            | CloudCall::EditPass { .. }
+            | CloudCall::EditBadge { .. } => Action::Products,
+            CloudCall::EditSettings { .. } | CloudCall::SetSecret { .. } | CloudCall::DeleteSecret { .. } => {
+                Action::Settings
+            }
             CloudCall::PublishMessage { .. } => Action::Message,
+            CloudCall::BanUser { .. } | CloudCall::UnbanUser { .. } => Action::Bans,
         }
     }
 
     /// The Open Cloud scopes the call needs, every one, from each endpoint's reference. The host
     /// picks the key by them (`pick_key_for`).
     pub fn scopes(&self) -> Scopes {
+        const ORDERED_READ: Scopes = &[("universe.ordered-data-store.scope.entry", "read")];
+        const ORDERED_WRITE: Scopes = &[("universe.ordered-data-store.scope.entry", "write")];
         match self {
+            CloudCall::ReadDatastore { ordered: true, .. } => ORDERED_READ,
+            CloudCall::WriteDatastore { ordered: true, .. }
+            | CloudCall::DeleteEntry { ordered: true, .. }
+            | CloudCall::IncrementEntry { ordered: true, .. } => ORDERED_WRITE,
             CloudCall::ReadDatastore { datastore: None, .. } => &[("universe-datastores.control", "list")],
             CloudCall::ReadDatastore { entry: None, .. } => &[("universe-datastores.objects", "list")],
             CloudCall::ReadDatastore { revisions: true, .. } => &[("universe-datastores.versions", "list")],
@@ -402,16 +626,43 @@ impl CloudCall {
                 &[("universe-datastores.objects", "read"), ("universe-datastores.objects", "update")]
             }
             CloudCall::DeleteEntry { .. } => &[("universe-datastores.objects", "delete")],
+            CloudCall::IncrementEntry { .. } => {
+                &[("universe-datastores.objects", "create"), ("universe-datastores.objects", "update")]
+            }
+            CloudCall::DeleteDatastore { .. } | CloudCall::UndeleteDatastore { .. } => {
+                &[("universe-datastores.control", "delete")]
+            }
+            CloudCall::SnapshotDatastores {} => &[("universe-datastores.control", "snapshot")],
+            CloudCall::ReadMemory { .. } => &[("memory-store.sorted-map", "read")],
+            CloudCall::WriteMemory { .. } | CloudCall::DeleteMemory { .. } => &[("memory-store.sorted-map", "write")],
+            CloudCall::QueueAdd { .. } => &[("memory-store.queue", "add")],
+            CloudCall::QueueRead { .. } => &[("memory-store.queue", "dequeue")],
+            CloudCall::QueueDiscard { .. } => &[("memory-store.queue", "discard")],
+            CloudCall::FlushMemory {} => &[("memory-store", "flush")],
             CloudCall::Publish { .. } => &[("universe-places", "write")],
             CloudCall::RestartServers { .. } => &[("universe", "write")],
             CloudCall::ExecuteLuau { .. } => &[("universe.place.luau-execution-session", "write")],
-            CloudCall::UploadAsset { .. } => &[("asset", "write")],
+            CloudCall::UploadAsset { .. }
+            | CloudCall::UpdateAsset { .. }
+            | CloudCall::RollbackAsset { .. }
+            | CloudCall::ArchiveAsset { .. }
+            | CloudCall::RestoreAsset { .. } => &[("asset", "write")],
+            CloudCall::GetAsset { .. } | CloudCall::AssetVersions { .. } => &[("asset", "read")],
+            CloudCall::GrantAsset { .. } => &[("asset-permissions", "write")],
             CloudCall::ListProducts { .. } | CloudCall::GetProduct { .. } => &[("developer-product", "read")],
             CloudCall::CreateProduct { .. } | CloudCall::EditProduct { .. } => &[("developer-product", "write")],
             CloudCall::ListPasses { .. } | CloudCall::GetPass { .. } => &[("game-pass", "read")],
             CloudCall::CreatePass { .. } | CloudCall::EditPass { .. } => &[("game-pass", "write")],
-            // Reading an experience's and a place's settings takes no scope.
-            CloudCall::ReadSettings { .. } => &[],
+            // Reading an experience's and a place's settings, or its badges, takes no scope.
+            CloudCall::ReadSettings { .. } | CloudCall::ListBadges { .. } => &[],
+            CloudCall::EditBadge { .. } => &[("legacy-universe.badge", "write")],
+            CloudCall::PlaceVersions { .. } => &[("universe.place", "read")],
+            CloudCall::ReadBans { .. } => &[("universe.user-restriction", "read")],
+            CloudCall::BanUser { .. } | CloudCall::UnbanUser { .. } => &[("universe.user-restriction", "write")],
+            CloudCall::ListSecrets { .. } => &[("universe.secret", "read")],
+            // The host reads the experience's public key to seal the value.
+            CloudCall::SetSecret { .. } => &[("universe.secret", "read"), ("universe.secret", "write")],
+            CloudCall::DeleteSecret { .. } => &[("universe.secret", "write")],
             CloudCall::EditSettings { settings, .. } => match (settings.of_experience(), settings.of_place()) {
                 (true, true) => &[("universe", "write"), ("universe.place", "write")],
                 (false, true) => &[("universe.place", "write")],
@@ -1640,25 +1891,23 @@ mod tests {
             (Some("MyGame"), &BTreeMap::from([(Device::Vr, false)]))
         );
         assert_eq!(settings.social_links[&SocialLink::Discord], None);
-        // Every call's name is one its rule lists, which is how agents learn the rules.
-        for call in [
-            json!({"action": "delete_entry", "params": {"datastore": "D", "entry": "1"}}),
-            json!({"action": "list_products", "params": {}}),
-            json!({"action": "get_product", "params": {"product": 1}}),
-            json!({"action": "create_product", "params": {"name": "Gems"}}),
-            json!({"action": "edit_product", "params": {"product": 1}}),
-            json!({"action": "list_passes", "params": {}}),
-            json!({"action": "get_pass", "params": {"pass": 1}}),
-            json!({"action": "create_pass", "params": {"name": "VIP"}}),
-            json!({"action": "edit_pass", "params": {"pass": 1}}),
-            json!({"action": "read_settings", "params": {}}),
-            json!({"action": "edit_settings", "params": {}}),
-            json!({"action": "publish_message", "params": {"topic": "t", "message": "m"}}),
-        ] {
-            let name = call["action"].as_str().unwrap();
-            let request: ActionRequest = serde_json::from_value(call.clone()).unwrap();
-            assert!(request.call.action().calls().contains(&name), "{name}");
+        // Every name a rule lists is a call that rule gates, which is how agents learn the rules.
+        let params = json!({"datastore": "D", "entry": "1", "value": "1", "amount": 1, "map": "M", "ttl_secs": 60,
+            "queue": "Q", "read_id": "r", "asset": 1, "assets": [1], "version": 1, "file": "a.fbx", "name": "N",
+            "type": "model", "product": 1, "pass": 1, "badge": 1, "topic": "t", "message": "m", "place": "Lobby",
+            "code": "x", "user": "users/7", "display_reason": "r", "secret": "S"});
+        for action in Action::ALL {
+            for name in action.calls() {
+                let call = json!({"action": name, "params": params});
+                let request: ActionRequest = serde_json::from_value(call).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(request.call.action(), action, "{name}");
+            }
         }
+        let ban = json!({"action": "ban_user", "params": {"user": "users/7", "display_reason": "Cheating"}});
+        let CloudCall::BanUser { user, .. } = serde_json::from_value::<ActionRequest>(ban).unwrap().call else {
+            panic!()
+        };
+        assert_eq!(user, 7, "a user ID comes as a number or as users/7");
         let unknown = json!({"action": "delete_universe", "env": "live", "target": "x", "params": {}});
         assert!(serde_json::from_value::<ActionRequest>(unknown).is_err());
 

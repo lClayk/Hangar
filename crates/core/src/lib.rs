@@ -841,18 +841,24 @@ pub enum Action {
     Publish,
     #[serde(rename = "execute_luau")]
     ExecuteLuau,
+    /// Uploading, reading and changing assets, and letting experiences use them.
     #[serde(rename = "upload_asset")]
     Assets,
-    /// Reading developer products, game passes and experience settings.
+    /// Reading developer products, game passes, badges, experience settings, secrets' names,
+    /// place versions and bans.
     #[serde(rename = "read_config")]
     ReadConfig,
-    /// Creating and changing developer products and game passes.
+    /// Creating and changing developer products and game passes, and changing badges.
     #[serde(rename = "edit_product")]
     Products,
+    /// Changing experience and place settings, and secrets.
     #[serde(rename = "edit_settings")]
     Settings,
     #[serde(rename = "publish_message")]
     Message,
+    /// Banning and unbanning players.
+    #[serde(rename = "ban_user")]
+    Bans,
     /// Adding places to a game and linking their IDs and experiences (`places add` and `link`). No
     /// Open Cloud call and no rule: the user's Approve place changes setting asks, so it is in no
     /// rule table (`Action::ALL`).
@@ -861,7 +867,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 9] = [
+    pub const ALL: [Action; 10] = [
         Action::ReadData,
         Action::WriteData,
         Action::Publish,
@@ -871,20 +877,54 @@ impl Action {
         Action::Products,
         Action::Settings,
         Action::Message,
+        Action::Bans,
     ];
 
     /// The cloud tool's actions this rule gates, as agents name them.
     pub fn calls(self) -> &'static [&'static str] {
         match self {
-            Action::ReadData => &["read_datastore"],
-            Action::WriteData => &["write_datastore", "delete_entry"],
+            Action::ReadData => &["read_datastore", "read_memory"],
+            Action::WriteData => &[
+                "write_datastore",
+                "delete_entry",
+                "increment_entry",
+                "delete_datastore",
+                "undelete_datastore",
+                "snapshot_datastores",
+                "write_memory",
+                "delete_memory",
+                "queue_add",
+                "queue_read",
+                "queue_discard",
+                "flush_memory",
+            ],
             Action::Publish => &["publish", "restart_servers"],
             Action::ExecuteLuau => &["execute_luau"],
-            Action::Assets => &["upload_asset"],
-            Action::ReadConfig => &["list_products", "get_product", "list_passes", "get_pass", "read_settings"],
-            Action::Products => &["create_product", "edit_product", "create_pass", "edit_pass"],
-            Action::Settings => &["edit_settings"],
+            Action::Assets => &[
+                "upload_asset",
+                "update_asset",
+                "grant_asset",
+                "get_asset",
+                "asset_versions",
+                "rollback_asset",
+                "archive_asset",
+                "restore_asset",
+            ],
+            Action::ReadConfig => &[
+                "list_products",
+                "get_product",
+                "list_passes",
+                "get_pass",
+                "list_badges",
+                "read_settings",
+                "list_secrets",
+                "place_versions",
+                "read_bans",
+            ],
+            Action::Products => &["create_product", "edit_product", "create_pass", "edit_pass", "edit_badge"],
+            Action::Settings => &["edit_settings", "set_secret", "delete_secret"],
             Action::Message => &["publish_message"],
+            Action::Bans => &["ban_user", "unban_user"],
             Action::Places => &[],
         }
     }
@@ -899,19 +939,39 @@ impl Action {
                 ("universe-datastores.control", "list"),
                 ("universe-datastores.versions", "list"),
                 ("universe-datastores.versions", "read"),
+                ("universe.ordered-data-store.scope.entry", "read"),
+                ("memory-store.sorted-map", "read"),
             ],
             Action::WriteData => &[
                 ("universe-datastores.objects", "create"),
                 ("universe-datastores.objects", "update"),
                 ("universe-datastores.objects", "delete"),
+                ("universe-datastores.control", "delete"),
+                ("universe-datastores.control", "snapshot"),
+                ("universe.ordered-data-store.scope.entry", "write"),
+                ("memory-store.sorted-map", "write"),
+                ("memory-store.queue", "add"),
+                ("memory-store.queue", "dequeue"),
+                ("memory-store.queue", "discard"),
+                ("memory-store", "flush"),
             ],
             Action::Publish => &[("universe-places", "write")],
             Action::ExecuteLuau => &[("universe.place.luau-execution-session", "write")],
-            Action::Assets => &[("asset", "write")],
-            Action::ReadConfig => &[("developer-product", "read"), ("game-pass", "read"), ("universe", "write")],
-            Action::Products => &[("developer-product", "write"), ("game-pass", "write")],
-            Action::Settings => &[("universe", "write"), ("universe.place", "write")],
+            Action::Assets => &[("asset", "write"), ("asset", "read"), ("asset-permissions", "write")],
+            Action::ReadConfig => &[
+                ("developer-product", "read"),
+                ("game-pass", "read"),
+                ("universe", "write"),
+                ("universe.place", "read"),
+                ("universe.secret", "read"),
+                ("universe.user-restriction", "read"),
+            ],
+            Action::Products => {
+                &[("developer-product", "write"), ("game-pass", "write"), ("legacy-universe.badge", "write")]
+            }
+            Action::Settings => &[("universe", "write"), ("universe.place", "write"), ("universe.secret", "write")],
             Action::Message => &[("universe-messaging-service", "publish")],
+            Action::Bans => &[("universe.user-restriction", "write")],
             Action::Places => &[],
         }
     }
@@ -933,11 +993,12 @@ impl Action {
             Action::WriteData => "Write DataStores",
             Action::Publish => "Publish places",
             Action::ExecuteLuau => "Execute Luau",
-            Action::Assets => "Upload assets",
+            Action::Assets => "Manage assets",
             Action::ReadConfig => "Read products and settings",
-            Action::Products => "Edit products and passes",
-            Action::Settings => "Edit experience settings",
+            Action::Products => "Edit products, passes and badges",
+            Action::Settings => "Edit settings and secrets",
             Action::Message => "Message live servers",
+            Action::Bans => "Ban players",
             Action::Places => "Edit places",
         }
     }
@@ -1869,7 +1930,14 @@ mod tests {
         // Gaps are the actions agents may try that no key can do; a denied one is no gap.
         let mut game = game("First", 1, 2);
         game.rules.set(Env::Live, Action::Assets, Rule::Deny);
-        let lacking = [Action::ExecuteLuau, Action::ReadConfig, Action::Products, Action::Settings, Action::Message];
+        let lacking = [
+            Action::ExecuteLuau,
+            Action::ReadConfig,
+            Action::Products,
+            Action::Settings,
+            Action::Message,
+            Action::Bans,
+        ];
         assert_eq!(game.gaps(&keys, Env::Live, now), lacking);
         assert_eq!(game.gaps(&keys, Env::Test, now), Action::ALL, "test only reaches a key without these scopes");
     }

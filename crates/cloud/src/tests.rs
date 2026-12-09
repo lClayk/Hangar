@@ -6,7 +6,7 @@ use std::thread;
 
 use serde_json::{Value, json};
 
-use crate::{ApiKey, AssetType, Client, Creator, Error, ItemKind, ItemUpdate, NewAsset, Reach, Store};
+use crate::{ApiKey, AssetType, Ban, Client, Creator, Error, ItemKind, ItemUpdate, NewAsset, Reach, Store};
 
 const FAKE_KEY: &str = "FAKE-KEY-0123456789abcdef";
 
@@ -279,6 +279,74 @@ fn upload_asset_sends_a_multipart_form_and_polls_the_operation() {
         )
     );
     assert_eq!(seen.recv().unwrap().url, "/assets/v1/operations/op1");
+}
+
+#[test]
+fn grants_bans_and_ordered_entries_send_the_documented_requests() {
+    let granted = json!({ "successAssetIds": [5], "errors": [{ "assetId": 6, "code": "PermissionDenied" }] });
+    let (client, seen) = serve(vec![
+        (200, vec![], granted.to_string()),
+        (200, vec![], json!({ "gameJoinRestriction": { "active": true } }).to_string()),
+        (200, vec![], json!({ "path": "x", "id": "ann", "value": 12.0 }).to_string()),
+    ]);
+    let key = ApiKey::new(FAKE_KEY);
+
+    let grant = client.grant_asset_use(&key, 99, &[5, 6]).unwrap();
+    assert_eq!((grant.success_asset_ids, grant.errors[0].asset_id), (vec![5], 6));
+    let sent = seen.recv().unwrap();
+    assert_eq!((sent.method.as_str(), sent.url.as_str()), ("PATCH", "/asset-permissions-api/v1/assets/permissions"));
+    let body: Value = serde_json::from_slice(&sent.body).unwrap();
+    assert_eq!(
+        body,
+        json!({ "subjectType": "Universe", "subjectId": "99", "action": "Use", "requests": [
+            { "assetId": 5, "grantToDependencies": false }, { "assetId": 6, "grantToDependencies": false }] })
+    );
+
+    let ban =
+        Ban { duration_secs: Some(3600), display_reason: "Cheating", private_reason: "Speed hack", ..Ban::default() };
+    client.set_ban(&key, 99, 7, Some(&ban)).unwrap();
+    let sent = seen.recv().unwrap();
+    assert_eq!(sent.url, "/cloud/v2/universes/99/user-restrictions/7?updateMask=gameJoinRestriction");
+    let body: Value = serde_json::from_slice(&sent.body).unwrap();
+    assert_eq!(
+        body["gameJoinRestriction"],
+        json!({ "active": true, "duration": "3600s", "displayReason": "Cheating", "privateReason": "Speed hack",
+            "excludeAltAccounts": false })
+    );
+
+    // An ordered entry's scope is always named, and its value comes back whole.
+    let entry = client.increment_ordered(&key, &Store::new(99, "Wins"), "ann", 2).unwrap();
+    assert_eq!(entry.value, 12);
+    let sent = seen.recv().unwrap();
+    assert_eq!(sent.url, "/cloud/v2/universes/99/ordered-data-stores/Wins/scopes/global/entries/ann:increment");
+    assert_eq!(sent.body, br#"{"amount":2}"#);
+}
+
+#[test]
+fn a_secret_is_sealed_and_created_when_missing() {
+    let secret = crypto_box::SecretKey::generate(&mut crypto_box::aead::OsRng);
+    let public = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, secret.public_key().as_bytes());
+    let (client, seen) = serve(vec![
+        (200, vec![], json!({ "id": "public-key", "secret": public, "key_id": "k1" }).to_string()),
+        (404, vec![], json!({ "title": "Not Found" }).to_string()),
+        (201, vec![], json!({ "id": "API_TOKEN", "domain": "*.example.com" }).to_string()),
+    ]);
+    client.set_secret(&ApiKey::new(FAKE_KEY), 99, "API_TOKEN", "hunter2", Some("*.example.com")).unwrap();
+
+    assert_eq!(seen.recv().unwrap().url, "/cloud/v2/universes/99/secrets/public-key");
+    let update = seen.recv().unwrap();
+    assert_eq!((update.method.as_str(), update.url.as_str()), ("PATCH", "/cloud/v2/universes/99/secrets/API_TOKEN"));
+    let create = seen.recv().unwrap();
+    assert_eq!((create.method.as_str(), create.url.as_str()), ("POST", "/cloud/v2/universes/99/secrets"));
+    let body: Value = serde_json::from_slice(&create.body).unwrap();
+    assert_eq!(
+        (&body["id"], &body["key_id"], &body["domain"]),
+        (&json!("API_TOKEN"), &json!("k1"), &json!("*.example.com"))
+    );
+    // Only the experience's private key opens the value.
+    let sealed =
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body["secret"].as_str().unwrap()).unwrap();
+    assert_eq!(secret.unseal(&sealed).unwrap(), b"hunter2");
 }
 
 #[test]

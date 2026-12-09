@@ -8,9 +8,10 @@
 //!    Hangar's settings, never the secret.
 //! 2. When an agent asks for a keyed action, the host picks a key that reaches the experience and
 //!    applies the game's rule first. Once the action is allowed, it loads the key with
-//!    [`secrets::load`] and makes the call on one shared [`Client`] (DataStores, Luau, publishing,
-//!    assets, developer products and game passes, experience settings, MessagingService). The
-//!    agent gets the result, never the key.
+//!    [`secrets::load`] and makes the call on one shared [`Client`] (data stores and memory stores,
+//!    Luau, publishing and place versions, assets and who may use them, developer products, game
+//!    passes and badges, experience settings and secrets, bans, MessagingService). The agent gets
+//!    the result, never the key.
 //! 3. Removing a key from Hangar calls [`secrets::delete`].
 //!
 //! Calls block, so the host runs them off the UI thread. They retry 429s (and 5xx on anything but
@@ -29,21 +30,25 @@
 mod assets;
 mod client;
 mod datastores;
+mod experience;
 mod github;
 mod keys;
 mod luau;
+mod memory;
 mod names;
 mod places;
 mod products;
 pub mod secrets;
 mod universes;
 
-pub use assets::{AssetType, Creator, NewAsset, Uploaded};
+pub use assets::{AssetChange, AssetType, Creator, GrantError, Granted, NewAsset, Uploaded};
 pub use client::{Client, Error, Page, ROBLOX_API};
-pub use datastores::{Entry, Revision, Store};
+pub use datastores::{Entry, Ordered, Revision, Store};
+pub use experience::Ban;
 pub use github::{Fetched, Github, GithubError};
 pub use keys::{KeyInfo, KeyScope, Reach, UniverseDatastore};
 pub use luau::{LuauFailure, LuauRun, STILL_RUNNING};
+pub use memory::{MAX_TTL_SECS, SortKey};
 pub use names::{Experience, Owner, clean, key_owner};
 pub use places::{PlaceFormat, VersionType};
 pub use products::{Item, ItemKind, ItemUpdate};

@@ -431,7 +431,8 @@ mod tests {
             "Game: MyGame.\nPlaces (folder, sync, place IDs):\n- Lobby: places/Lobby, Hangar sync, live 123456\nStart \
              with lane open Lobby.\nExperiences: test (a copy for trying changes), which cloud uses unless you pass env, \
              and live (what players use).\nOn test: everything is allowed. No key there has the scope for upload_asset, \
-             so it fails until the user adds or re-checks one in Hangar's Keys.\nOn live: no key reaches it yet, \
+             update_asset, grant_asset, get_asset, asset_versions, rollback_asset, archive_asset and restore_asset, so \
+             they fail until the user adds or re-checks one in Hangar's Keys.\nOn live: no key reaches it yet, \
              so cloud \
              fails there until the user adds one in Hangar's Keys.\nTry changes on test first; take them to live once \
              they work there, or when the user asks.\nSkills:"

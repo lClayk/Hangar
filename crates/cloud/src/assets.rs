@@ -1,13 +1,17 @@
-//! Asset uploads.
+//! Assets: uploads, new versions, reading one and its versions, rollback, archiving, and letting an
+//! experience use one.
 //! Docs: create.roblox.com/docs/cloud/reference/features/assets (Assets_CreateAsset,
-//! Assets_GetOperation) and create.roblox.com/docs/cloud/guides/usage-assets (types and limits).
+//! Assets_UpdateAsset, Assets_GetAsset, Assets_ListAssetVersions, Assets_RollbackAssetVersion,
+//! Assets_ArchiveAsset, Assets_RestoreAsset, Assets_GetOperation, and the asset permissions API's
+//! batch grant) and create.roblox.com/docs/cloud/guides/usage-assets (types and limits).
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use ureq::http::Method;
 
-use crate::client::{Auth, Error, Part, enc, multipart};
+use crate::client::{Auth, Error, Page, Part, enc, multipart, token};
 use crate::{ApiKey, Client};
 
 /// How long an upload may stay in processing before we stop polling.
@@ -84,7 +88,7 @@ struct Operation {
     #[serde(default)]
     done: bool,
     error: Option<Status>,
-    response: Option<Asset>,
+    response: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -108,19 +112,68 @@ struct Moderation {
 
 impl Operation {
     /// The asset once the operation is done, `None` while it runs.
-    fn finished(self) -> Result<Option<Uploaded>, Error> {
+    fn finished(self) -> Result<Option<Value>, Error> {
         if !self.done {
             return Ok(None);
         }
         if let Some(error) = self.error {
             return Err(Error::Failed(error.message));
         }
-        let asset = self.response.and_then(|asset| {
-            let moderation = asset.moderation_result.and_then(|result| result.moderation_state);
-            Some(Uploaded { id: asset.asset_id.parse().ok()?, moderation })
-        });
-        asset.map(Some).ok_or_else(|| Error::InvalidResponse("a finished upload without an asset ID".into()))
+        self.response.map(Some).ok_or_else(|| Error::InvalidResponse("a finished operation without an asset".into()))
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Versions {
+    #[serde(default)]
+    asset_versions: Vec<Value>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Grant {
+    subject_type: &'static str,
+    subject_id: String,
+    action: &'static str,
+    requests: Vec<GrantOne>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GrantOne {
+    asset_id: u64,
+    grant_to_dependencies: bool,
+}
+
+/// What a grant did: the assets the experience may now use, and Roblox's code for each one it
+/// refused.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Granted {
+    #[serde(default)]
+    pub success_asset_ids: Vec<u64>,
+    #[serde(default)]
+    pub errors: Vec<GrantError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantError {
+    #[serde(default)]
+    pub asset_id: u64,
+    #[serde(default)]
+    pub code: String,
+}
+
+/// An asset's new name, description or file, for `update_asset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AssetChange<'a> {
+    pub display_name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    /// (file name, content type, bytes): a new version. Roblox takes new files of models only.
+    pub file: Option<(&'a str, &'a str, &'a [u8])>,
 }
 
 impl Client {
@@ -152,11 +205,97 @@ impl Client {
         let created = self.send(key, Auth::Header, Method::POST, "/assets/v1/assets", Some((&content, &body)))?;
         let operation: Operation =
             serde_json::from_slice(&created).map_err(|error| Error::InvalidResponse(error.to_string()))?;
+        let asset: Asset = serde_json::from_value(self.finish(key, operation)?)
+            .map_err(|error| Error::InvalidResponse(error.to_string()))?;
+        let moderation = asset.moderation_result.and_then(|result| result.moderation_state);
+        let id = asset.asset_id.parse().map_err(|_| Error::InvalidResponse("an upload without an asset ID".into()))?;
+        Ok(Uploaded { id, moderation })
+    }
+
+    /// Polls an asset operation until Roblox has processed it, and returns the asset.
+    fn finish(&self, key: &ApiKey, operation: Operation) -> Result<Value, Error> {
         let operation_path = format!("/assets/v1/operations/{}", enc(&operation.operation_id));
         let mut first = Some(operation);
         self.poll(UPLOAD_LIMIT, || match first.take() {
             Some(operation) => operation.finished(),
             None => self.get::<Operation>(key, &operation_path)?.finished(),
         })
+    }
+
+    /// An asset as Roblox describes it: type, name, description, owner, moderation, state
+    /// (`Active` or `Archived`) and latest revision.
+    pub fn get_asset(&self, key: &ApiKey, asset_id: u64) -> Result<Value, Error> {
+        self.get(key, &format!("/assets/v1/assets/{asset_id}"))
+    }
+
+    /// An asset's versions, newest first, up to 50 per page; each with its path
+    /// (`assets/{id}/versions/{n}`), time and moderation.
+    pub fn list_asset_versions(
+        &self,
+        key: &ApiKey,
+        asset_id: u64,
+        page_token: Option<&str>,
+    ) -> Result<Page<Value>, Error> {
+        let mut path = format!("/assets/v1/assets/{asset_id}/versions?maxPageSize=50");
+        if let Some(page_token) = page_token {
+            path.push_str(&format!("&pageToken={}", enc(page_token)));
+        }
+        let list: Versions = self.get(key, &path)?;
+        Ok(Page { items: list.asset_versions, next_page_token: token(list.next_page_token) })
+    }
+
+    /// Changes an asset's name or description, or uploads a new version of its file, and waits
+    /// for Roblox to process it. Returns the asset.
+    pub fn update_asset(&self, key: &ApiKey, asset_id: u64, change: &AssetChange) -> Result<Value, Error> {
+        let mut request = json!({"assetId": asset_id});
+        let mut mask = Vec::new();
+        if let Some(name) = change.display_name {
+            request["displayName"] = json!(name);
+            mask.push("displayName");
+        }
+        if let Some(description) = change.description {
+            request["description"] = json!(description);
+            mask.push("description");
+        }
+        let request = serde_json::to_vec(&request).map_err(|error| Error::InvalidResponse(error.to_string()))?;
+        let mut parts = vec![Part { name: "request", file: None, data: &request }];
+        if let Some((file_name, content_type, data)) = change.file {
+            parts.push(Part { name: "fileContent", file: Some((file_name, content_type)), data });
+        }
+        let (content, body) = multipart(&parts);
+        let mut path = format!("/assets/v1/assets/{asset_id}");
+        if !mask.is_empty() {
+            path.push_str(&format!("?updateMask={}", enc(&mask.join(","))));
+        }
+        let sent = self.send(key, Auth::Header, Method::PATCH, &path, Some((&content, &body)))?;
+        let operation: Operation =
+            serde_json::from_slice(&sent).map_err(|error| Error::InvalidResponse(error.to_string()))?;
+        self.finish(key, operation)
+    }
+
+    /// Makes `version` the asset's latest again, as a new version. Returns that version.
+    pub fn rollback_asset(&self, key: &ApiKey, asset_id: u64, version: u64) -> Result<Value, Error> {
+        let path = format!("/assets/v1/assets/{asset_id}/versions:rollback");
+        let body = json!({"assetVersion": format!("assets/{asset_id}/versions/{version}")});
+        self.send_json(key, Method::POST, &path, &body)
+    }
+
+    /// Archives an asset, so it stops loading in experiences and leaves the Creator Store, or with
+    /// `restore`, brings an archived one back. Returns the asset.
+    pub fn archive_asset(&self, key: &ApiKey, asset_id: u64, restore: bool) -> Result<Value, Error> {
+        let verb = if restore { "restore" } else { "archive" };
+        self.send_json(key, Method::POST, &format!("/assets/v1/assets/{asset_id}:{verb}"), &json!({}))
+    }
+
+    /// Lets the experience use `assets`, which the key's owner must own or be allowed to share.
+    /// Roblox never takes a grant to an experience back.
+    pub fn grant_asset_use(&self, key: &ApiKey, universe_id: u64, assets: &[u64]) -> Result<Granted, Error> {
+        let grant = Grant {
+            subject_type: "Universe",
+            subject_id: universe_id.to_string(),
+            action: "Use",
+            requests: assets.iter().map(|&asset_id| GrantOne { asset_id, grant_to_dependencies: false }).collect(),
+        };
+        self.send_json(key, Method::PATCH, "/asset-permissions-api/v1/assets/permissions", &grant)
     }
 }
