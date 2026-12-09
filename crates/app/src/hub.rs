@@ -5049,7 +5049,8 @@ fn describe(call: &CloudCall) -> String {
 /// A ban's length in its largest whole unit: "3 days", "2 hours", "45 seconds".
 fn span(secs: u64) -> String {
     let units = [(86_400, "day"), (3_600, "hour"), (60, "minute"), (1, "second")];
-    let (size, unit) = units.into_iter().find(|(size, _)| secs >= *size && secs % size == 0).unwrap_or((1, "second"));
+    let (size, unit) =
+        units.into_iter().find(|(size, _)| secs >= *size && secs.is_multiple_of(*size)).unwrap_or((1, "second"));
     let n = secs / size;
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
