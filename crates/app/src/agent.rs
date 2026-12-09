@@ -940,7 +940,8 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         view.slid("output-filter"),
     );
     // Only the lines in view are laid out (see `Hangar::prepare_output`). The list's own text
-    // style does not reach its rows, so the box around it sets theirs.
+    // style does not reach its rows, so the box around it sets theirs. A list lays its rows out
+    // across its whole width, so the box's right padding keeps them clear of the scrollbar.
     let log = div()
         .flex()
         .flex_col()
@@ -963,6 +964,7 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                 .relative()
                 .flex_1()
                 .min_h_0()
+                .pr(px(12.))
                 .child(
                     list(
                         view.output_list.clone(),
@@ -986,8 +988,10 @@ fn output_line(view: &Hangar, index: usize, i: usize, now: SystemTime, cx: &mut 
     };
     let unfolded = view.output_lines.contains(&i);
     let selected = view.output_selection.contains(i);
+    // Full width, so a folded line's text ends in an ellipsis instead of running past the list.
     div()
         .id(eid("output-line", i))
+        .w_full()
         .flex()
         .gap(px(8.))
         .py(px(1.))
