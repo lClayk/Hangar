@@ -252,10 +252,10 @@ pub enum CloudCall {
         #[serde(default)]
         revisions: bool,
         /// An ordered data store: its entries by value, or one entry.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ordered: bool,
         /// For an ordered store's list: highest value first.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         descending: bool,
     },
     /// Writes one entry, creating it if missing (`set_entry`). Roblox replaces an entry's users and
@@ -275,7 +275,7 @@ pub enum CloudCall {
         #[serde(default)]
         etag: Option<String>,
         /// An ordered data store, whose values are whole numbers and have no users or attributes.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ordered: bool,
     },
     /// Deletes one entry (`delete_entry`).
@@ -284,7 +284,7 @@ pub enum CloudCall {
         entry: String,
         #[serde(default)]
         scope: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ordered: bool,
     },
     /// Adds `amount` to a number entry, creating it if missing (`increment_entry`).
@@ -294,7 +294,7 @@ pub enum CloudCall {
         amount: i64,
         #[serde(default)]
         scope: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ordered: bool,
     },
     /// Deletes a whole data store, which Roblox keeps 30 days for `UndeleteDatastore`.
