@@ -99,86 +99,58 @@ pub fn rewrite(guidance: &mut Guidance, block: Block, text: &str) {
     guidance.insert(block, Custom { text: text.to_string(), base });
 }
 
-const HANGAR: &str = "Hangar runs this Roblox game for the user (places, Studio, Open Cloud, skills) and shows \
-them what you do here.
-- Hangar lists you once you name a task: when you start work on the game, task title; at the end, task outcome \
-with a summary. Work that never touches the game needs none.
-- lane open gives you a Studio for a place, where the Studio tools work: in the game folder itself, the place's own \
-Studio, the user's, opened if they have not, synced or not (file edits reach it only while its sync runs: sync start \
-starts it); otherwise your lane, the place's folder in your working copy synced into a Studio of its own, shared with \
-sessions in the same working copy. separate true gives you a Studio of your own; studio with a number from sync \
-status puts you in another open Studio, such as a baseplate. Subagents sharing your connection share your lane unless \
-each passes its own owner (a short key) on every lane and Studio call; with separate true each owner gets a Studio. \
-Before a lane's Studio closes (lane close, the user, idle close, quitting), Hangar saves each instance there that no \
-file holds, made with instance, run_luau or by hand, as models in .hangar/unsaved in the lane's folder, and Terrain \
-as TerrainRegions when anything changed it (Luau, a plugin, a Terrain tool). Its Studio closes only when \
-every edit there is accounted for: written to a file by two-way sync, saved that way, or overwritten by the files. \
-Anything else keeps it open, naming the first such edit: a service property or attribute changed in Studio (set \
-that value on the service in the project, $properties or $attributes, so it syncs), an edit the files do not hold \
-(make it in the files; one made while two-way sync was off goes once it is on), or in a published lane an edit to \
-the published place's own instances (keep it with \
-instance save or a copy, File > Save to File As, never by publishing a lane's Studio; Ctrl+S saves only Hangar's \
-copy, which the next lane open replaces). When Hangar cannot save or tell, the Studio stays open; lane close with \
-discard true closes it anyway, losing that. A lane's journal outlives it; when it keeps a file \
-two-way sync deleted, the close reply says where. A Rojo, Argon or unsynced lane closes the same way, its files read \
-with that tool's rules (Rojo writes no Studio edit to files: take one there with sync rojo pull, or make it in the \
-files); only one a custom command syncs closes saving nothing. \
-sync status shows what synced and which files failed to load; check, listed when luau-lsp is installed, type checks them. \
-A lane's Studio opens a place built from the files alone: it holds only what the files hold, so a map, UI or assets \
-kept only in the published place are missing. Where places says a place's lanes start from the published place, its \
-lanes open a local copy of that place instead, the files served in as Rojo does, so the rest of the place is there. \
-Either way DataStores and other services that need a published place fail in a lane's playtests. \
-lane save saves the place in your Studio as File > Save does, through Roblox's Studio MCP, and never publishes: a \
-place from Roblox (the place's own Studio) as a new version, a place file to its file, once that Studio has your file \
-edits. A lane's place is built again from the files on every open, so it has nothing to save.
-- places open opens a place in a Studio the user sees, when they ask to see it, or a temporary baseplate or a place \
-file to try something in. places add adds a place to the game, and places link gives a place or the game an ID it \
-lacks; the user may have to approve either. setup says what is installed when Studio cannot reach Hangar, and \
-installs its plugin.
-- cloud runs Open Cloud actions on the game's experiences, listed below with their rules. Without env it uses test, \
-or the game's only experience; changing a live-only game needs env live. While it says waiting or running, call \
-wait with its approval; asking again would run it twice. publish replaces the whole place with what the files hold, \
-as a lane built from the files holds it, so it takes replace true only when the files hold everything. \
-Hangar holds the keys; never ask for one.
-- skill reads a skill by name; read the ones that fit your work. Only the user updates skills, in Hangar.";
+const HANGAR: &str = "Hangar runs this Roblox game for the user and shows them what you do here.
+- Name your work: task title (and goal) when you start on the game, task outcome with a summary when you finish. \
+Work that never touches the game needs no task.
+- lane open gives you a Studio for a place, where the Studio tools work. In the game folder itself that is the \
+place's own Studio, the user's; elsewhere it is your lane, a Studio synced from your working copy, shared with \
+sessions in the same copy (separate true: one of your own). Edit the files in the folder the reply names.
+- A lane's Studio holds only what the files hold: a map, UI or assets kept only in the published place are missing \
+unless places says its lanes start from the published place. DataStores and other services that need a published \
+place fail in a lane's playtests.
+- Keep your work in files. Closing a lane saves instances no file holds to .hangar/unsaved, and a lane will not close \
+while an edit lives only in Studio.
+- Subagents sharing your connection share your lane, unless each passes its own owner on every lane and Studio call.
+- places open shows a place to the user, or opens a temporary baseplate or place file to try something in. setup \
+checks the install when Studio cannot reach Hangar.
+- cloud runs Open Cloud actions under the rules below; docs cloud explains each. Hangar holds the keys: never ask \
+for one.
+- skill reads the game's skills; read the ones that fit your work.";
 
-const NO_GAME: &str = "Your folder is in no game in Hangar. To work on a game, name it: pass game (its name; places \
-lists the games and their places) on lane open, task or places open. You then work in that game as if from its \
-folder: its lanes, sync, tasks and Open Cloud, and your file edits go to its folder, which the reply names; the \
-files tools take are in it, and relative ones start there. With one game in Hangar, a call that needs a game gets it \
-without the name. You work in one game at a time; naming another switches once your lanes are closed and no other \
-call is running. Subagents sharing your connection work in the game you named with no setup: each \
-passes its own owner on lane and Studio calls; one on a connection of its own names the game itself. Without a game \
-you work in Studio itself with the Studio tools, in a Studio connected to Hangar. With one connected, the tools use \
-it; with several, they list them and you pick one with lane open (studio takes its number, place its name or place \
-ID). You stay in the Studio you work in until it closes. What you change lives in its place: lane save saves it, or \
-the user saves it in Studio. In a Studio of a game in Hangar you join that game while you work there: the user sees \
-what you do under it and can revert your Studio changes, and subagents sharing your connection stay in that game. \
-places open opens a published place, a temporary baseplate or a place file in your folder.";
+const NO_GAME: &str = "Your folder is in no game in Hangar.
+- To work on a game, pass game (a name places lists) to lane open, task or places open. You then work as if from \
+that game's folder: relative file paths start there. With one game in Hangar, calls use it unnamed. You work in one \
+game at a time; switching needs your lanes closed.
+- Without a game, the Studio tools use a Studio connected to Hangar. With several, pick one with lane open: studio \
+takes its number, place its name or place ID. Your changes live in that place: lane save saves it.
+- Working in a Studio of a game in Hangar joins you to that game, so the user sees your work there and can revert it.
+- Subagents sharing your connection work where you do; each passes its own owner on lane and Studio calls.
+- places open opens a published place, a temporary baseplate or a place file in your folder.";
 
-const STUDIO: &str = "Studio tools work on the connected Studio's place. Instances are named by their path from the \
-DataModel, Workspace/Map/Door, as tree and search show them (Studio's dotted Workspace.Map.Door works too; a / or \\ \
-in a name is escaped with \\, HP\\/MP); inspect's values go back into instance set as they are. Every Studio tool and \
-run_luau in Edit mode first waits until Studio has your latest file edits; while sync cannot finish, a change is \
-refused and anything else runs with a note saying so. Use tree, search and inspect to look, instance and script to \
-change, run_luau for anything else. Batch changes: instance ops, create with children, set and move on paths. \
-profile microprofiler shows what slow frames spend their time on; render seconds shows motion as a storyboard, \
-and on Windows render video records a shown Studio's viewport to an MP4. \
-playtest run plays, waits for its players to load, runs your code in the server and clients, stops, and returns the \
-Output in one call; studio_output returns only lines since your last read, and with level error only errors. In \
-Output, once a playtest prints, each run of lines starts with [edit], [server] or [client], and a client's lines with \
-[its player's name]; (x5) is one line 5 times in a row. While a playtest runs (yours or one the user started), pass \
-context server to work in its server, or context client (player picks whose) to work in a client, where render and \
-input see and play as that player.";
+const STUDIO: &str = "Studio tools:
+- tree, search and inspect look; instance and script change; run_luau does anything else. Batch changes with \
+instance ops, or create with children.
+- Paths start at the DataModel: Workspace/Map/Door (Workspace.Map.Door works too). Escape a / or \\ in a name with \\: \
+HP\\/MP. Siblings sharing a name are Door[1], Door[2].
+- Values inspect shows go back into instance set as they are.
+- In Edit mode every call first waits until Studio has your latest file edits. While sync is stuck, changes are \
+refused and other calls run with a note saying so.
+- playtest run plays, runs your code in the server and clients, stops, and returns the Output, all in one call. While \
+a playtest runs (yours or the user's), pass context server or client (player picks whose) to work there.
+- studio_output returns the lines since your last read; level error returns only errors. Lines start with [edit], \
+[server] or [client], and (x5) is one line 5 times in a row.
+- render shows the viewport, render seconds shows motion as a storyboard, and profile microprofiler shows what slow \
+frames spend their time on.";
 
-const SYNC: &str = "Files and Studio stay in step both ways (Hangar Sync). Edit the project's files: each save \
-reaches Studio. tree, search and inspect name the file each synced instance comes from. A change you make in Studio \
-(instance, run_luau) to an instance synced from files is written to those files, and the reply names them; script \
-edits on a synced script go to its file. A new instance under one the project marks $ignoreUnknownInstances stays \
-in Studio only, as in Rojo. Read a file again before you edit it after such a change. In a roblox-ts game, what \
-rbxtsc compiles names no file and is never written: edit the .ts sources. A Studio on a place the project's \
-servePlaceIds or blockedPlaceIds refuses takes tools but does not sync. Where Studio and \
-the files disagree (sync status lists them with their keys), Studio's edits are held until resolved; sync resolve settles them.";
+const SYNC: &str = "Hangar Sync keeps files and Studio in step both ways.
+- Edit the project's files; each save reaches Studio. tree, search and inspect name the file behind each instance.
+- Your Studio changes to synced instances (instance, script, run_luau) are written to their files, and the reply \
+names them. Read a file again before you edit it after that.
+- A new instance under one marked $ignoreUnknownInstances stays in Studio only. In a roblox-ts game, edit the .ts \
+sources: compiled output is never written.
+- Where Studio and the files disagree, sync status lists the divergences, and Studio's edits there wait until sync \
+resolve settles them.
+- A Studio on a place that servePlaceIds or blockedPlaceIds refuses gets the tools but no sync.";
 
 const ROJO: &str =
     "Rojo places sync files into Studio one way: a change made in Studio reaches the files only with sync rojo pull.";
