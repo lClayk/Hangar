@@ -1209,14 +1209,29 @@ impl Server {
             (target.writeback, target.playtest_sync) = (writeback, playtest_sync);
             state.targets.insert(id.clone(), target);
         }
+        self.reroute();
         self.changed(id);
     }
 
-    /// Stop the target's sync and forget it. Its folder stays.
+    /// Stop the target's sync and forget it. Its folder stays, and its Studios belong to no target
+    /// until they report again, at once (see `reroute`).
     pub fn remove_target(&self, id: &TargetId) {
         self.stop(id);
-        self.lock().targets.remove(id);
+        {
+            let mut state = self.lock();
+            state.targets.remove(id);
+            state.bridges.values_mut().filter(|b| b.target.as_ref() == Some(id)).for_each(|b| b.target = None);
+        }
+        self.reroute();
         self.changed(id);
+    }
+
+    /// End every bridge's held poll, so each reports again now and the host routes it by the targets
+    /// as they are: a Studio whose target went, or one a new target takes (a session picking an open
+    /// Studio), must not wait out its hold before the Studio tools reach it there.
+    fn reroute(&self) {
+        let bridges: Vec<u64> = self.lock().bridges.keys().copied().collect();
+        bridges.into_iter().for_each(|bridge| self.link.wake(bridge));
     }
 
     /// Turn two-way sync on or off: whether edits made in the target's Studios are written to its
@@ -1449,41 +1464,35 @@ impl Server {
     /// The watcher's batch of changed paths: refresh the tree, queue the patch for every Studio of
     /// the target, and log what changed.
     fn on_files(&self, id: &TargetId, sync: &Arc<HangarSync>, paths: Vec<PathBuf>) {
-        let (patch, errors, rebuilt) = {
+        let (patch, errors) = {
             let mut tree = sync.tree();
             let patch = tree.refresh(&paths);
-            let map = patch.is_some().then(|| tree.sourcemap(true));
-            (patch, tree.errors(), (tree.watched_roots(), map))
+            (patch, tree.errors())
         };
-        self.after_refresh(id, sync, patch, errors, rebuilt, None);
+        self.after_refresh(id, sync, patch, errors, None);
     }
 
-    /// Take in a refresh of the target's tree: watch its roots (`rebuilt`, with the sourcemap when
-    /// the tree changed), write its sourcemap, queue the patch for its Studios (`origin`, the
-    /// Studio whose edit it was, already has it), and log what changed. Roots can change without
-    /// a patch (a `$path` folder made empty, a meta file that only fails), so they always go to
-    /// the watcher, which only touches what differs.
+    /// Take in a refresh of the target's tree: queue the patch for its Studios (`origin`, the
+    /// Studio whose edit it was, already has it) and wake them, then watch its roots, write its
+    /// sourcemap when the tree changed, and log what changed. Both walk the whole tree, so they
+    /// come after Studio has the patch. Roots can change without a patch (a `$path` folder made
+    /// empty, a meta file that only fails), so they always go to the watcher, which only touches
+    /// what differs.
     fn after_refresh(
         &self,
         id: &TargetId,
         sync: &Arc<HangarSync>,
         patch: Option<Patch>,
         errors: Vec<FileError>,
-        rebuilt: (Vec<PathBuf>, Option<Value>),
         origin: Option<u64>,
     ) {
         let mut lines = Vec::new();
-        let (roots, map) = rebuilt;
+        let rebuilt = patch.is_some();
         // An edit to the project file may change them; each bridge's next poll goes by them.
         let (places, unscriptable) = {
             let tree = sync.tree();
             (tree.places().clone(), tree.unscriptable())
         };
-        let watching = sync.watcher.get().map_or(Ok(()), |watcher| watcher.set_roots(roots));
-        lines.extend(watching.err());
-        if let Some(map) = map {
-            lines.extend(sync.write_sourcemap(&map).err());
-        }
         let (bridges, changed) = {
             let mut guard = self.lock();
             let state = &mut *guard;
@@ -1515,6 +1524,15 @@ impl Server {
             (state.syncing_bridges(id, &self.link), changed)
         };
         bridges.into_iter().for_each(|bridge| self.link.nudge(bridge));
+        let (roots, map) = {
+            let tree = sync.tree();
+            (tree.watched_roots(), rebuilt.then(|| tree.sourcemap(true)))
+        };
+        let watching = sync.watcher.get().map_or(Ok(()), |watcher| watcher.set_roots(roots));
+        lines.extend(watching.err());
+        if let Some(map) = map {
+            lines.extend(sync.write_sourcemap(&map).err());
+        }
         for line in lines {
             self.log(id, &line);
         }
@@ -1769,7 +1787,7 @@ impl Server {
         else {
             return WriteBack::default();
         };
-        let (mut done, errors, rebuilt) = {
+        let (mut done, errors) = {
             let mut tree = sync.tree();
             let watcher = sync.watcher.get();
             let done = tree.write_back(changes, Some(&journal), &|path| {
@@ -1777,8 +1795,7 @@ impl Server {
                     watcher.ignore_next_write(path);
                 }
             });
-            let map = done.patch.is_some().then(|| tree.sourcemap(true));
-            (done, tree.errors(), (tree.watched_roots(), map))
+            (done, tree.errors())
         };
         // What a project file declares, or roblox-ts output, is refused on every edit there: the log
         // and the Studio hear it once per Studio session, a call collecting its edits' writes every
@@ -1797,7 +1814,7 @@ impl Server {
             }
         }
         done.skipped.extend(declared);
-        self.after_refresh(id, sync, done.patch.clone(), errors, rebuilt, origin);
+        self.after_refresh(id, sync, done.patch.clone(), errors, origin);
         let shown = |path: &Path| relative_to(&folder, path);
         let files: Vec<String> = done
             .files

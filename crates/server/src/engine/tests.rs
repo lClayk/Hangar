@@ -1226,6 +1226,14 @@ fn a_studio_only_target_takes_studios_without_syncing() {
     assert_eq!(server.writeback_for(1), Some(false), "it never watches Studio");
     assert_eq!(server.sync_barrier(&studio, Duration::from_secs(5)), Ok(0), "the barrier passes at once");
     assert!(!server.connection_answer(1).contains_key("revision"));
+
+    // Gone with its session: its Studios belong to none at once, and report again now, so a
+    // session picking the Studio next gets a target of its own instead of the one that went.
+    server.remove_target(&studio);
+    assert!(server.studios().iter().all(|open| open.syncs.is_none()));
+    assert_eq!(server.link.hold(1, None, Duration::from_secs(5)), Held::Woken);
+    server.add_target(&studio, dir.path(), None);
+    assert_eq!(server.link.hold(1, None, Duration::from_secs(5)), Held::Woken, "taken without waiting out a hold");
 }
 
 /// A playtest may start any moment, so an Edit-mode bridge never waits out a held poll to learn it.
