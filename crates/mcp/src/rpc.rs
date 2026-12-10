@@ -77,7 +77,8 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, 
                     calls().entry(id.clone()).or_default().push(Arc::clone(&flag));
                     scope.spawn(move || {
                         CANCELLED.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&flag)));
-                        reply(message);
+                        // Where this process hosts the bridge port, a command still waiting its turn is withdrawn.
+                        hangar_server::cancellable(Arc::clone(&flag), || reply(message));
                         let mut calls = calls();
                         if let Some(flags) = calls.get_mut(&id) {
                             flags.retain(|other| !Arc::ptr_eq(other, &flag));

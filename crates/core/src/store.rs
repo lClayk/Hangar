@@ -16,7 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -65,12 +65,22 @@ impl Store {
     }
 
     /// Removes what saves of account.json and settings.json a crash cut short left (`write_atomic`'s
-    /// temp files). For the host's start, before anything saves.
-    pub fn remove_stale_temps(&self) {
+    /// temp files) at least `older_than` ago. For the host's start, before anything saves; the age
+    /// spares a save in progress, such as a window left from the host before.
+    pub fn remove_stale_temps(&self, older_than: Duration) {
         for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.ends_with(".tmp") && ["account.json.", "settings.json."].iter().any(|file| name.starts_with(file)) {
+            let old = || {
+                entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|at| at.elapsed().unwrap_or_default() >= older_than)
+            };
+            if name.ends_with(".tmp")
+                && ["account.json.", "settings.json."].iter().any(|file| name.starts_with(file))
+                && old()
+            {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -369,7 +379,7 @@ mod tests {
         for name in ["account.json.42-0.tmp", "settings.json.42-1.tmp", "control-x.tmp"] {
             fs::write(data.path().join(name), "").unwrap();
         }
-        store.remove_stale_temps();
+        store.remove_stale_temps(Duration::ZERO);
         let names = fs::read_dir(data.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned());
         assert_eq!(names.filter(|name| name.ends_with(".tmp")).collect::<Vec<_>>(), ["control-x.tmp"]);
     }

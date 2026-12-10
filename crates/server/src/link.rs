@@ -5,7 +5,9 @@
 //! always moves on. A bridge has one poll at a time: a newer one ends the one held before (Studio gave
 //! up on it), and a command whose answer was lost with it is handed again, a few times at most. A
 //! held poll whose connection closed (Studio crashed, or gave up on it) ends without taking a command,
-//! and a command waiting for a bridge that stopped polling fails long before its caller's wait.
+//! and a command waiting for a bridge whose poll closed that way, and that has not polled since,
+//! fails long before its caller's wait. A bridge that only stopped polling (Studio busy applying a big
+//! patch, or frozen by a script) keeps its connection, so its command waits the caller's time.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -54,9 +56,9 @@ const MAX_HANDOUTS: u32 = 3;
 pub struct Link {
     inner: Mutex<Inner>,
     wake: Condvar,
-    /// How long a bridge may go without polling while a command waits its turn for it, none held
-    /// and none running, before that command fails: a live bridge polls again within 5 s
-    /// (RETRY_SECONDS) of each answer.
+    /// How long a bridge whose held poll's connection closed may go without polling again while a
+    /// command waits its turn for it, before that command fails: a live bridge whose request failed
+    /// polls again within 5 s (RETRY_SECONDS).
     stalled: Duration,
     /// How often a held poll looks whether its connection closed, and a caller whose command waits
     /// its turn whether the bridge stalled or the caller gave up.
@@ -92,6 +94,9 @@ struct Inner {
     last_poll: u64,
     /// When each bridge last polled, or last had a poll answered.
     polled: HashMap<u64, Instant>,
+    /// Bridges whose last held poll ended because its connection closed, until they poll again: the
+    /// only sign a Studio is gone. A frozen one (a big hydrate, a heavy script) keeps its connection.
+    lost: HashSet<u64>,
     /// The command each bridge was last handed, until it answers, and until when the bridge counts as
     /// busy with it: a bridge runs one command at a time, without polling, and posts its large result
     /// before answering, so what it posts belongs to this one.
@@ -157,7 +162,8 @@ impl Link {
             // Running an earlier command, which it does without polling.
             let busy = inner.handed.contains_key(&bridge);
             let quiet = now.duration_since(inner.polled.get(&bridge).copied().unwrap_or(started));
-            let stalled = waiting && !busy && !inner.held.contains_key(&bridge) && quiet >= self.stalled;
+            let lost = inner.lost.contains(&bridge) && !inner.held.contains_key(&bridge);
+            let stalled = waiting && !busy && lost && quiet >= self.stalled;
             let gave_up = waiting && cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed));
             if now >= deadline || stalled || gave_up {
                 inner.results.remove(&id);
@@ -219,6 +225,7 @@ impl Link {
         let deadline = Instant::now() + hold;
         let mut inner = self.lock();
         inner.polled.insert(bridge, Instant::now());
+        inner.lost.remove(&bridge);
         // Each Studio load picks a new bridge id: forget those long gone, so they never pile up.
         if inner.polled.len() > 64 {
             let Inner { polled, held, handed, queued, .. } = &mut *inner;
@@ -229,6 +236,8 @@ impl Link {
                     || handed.contains_key(bridge)
                     || queued.contains_key(bridge)
             });
+            let Inner { polled, lost, .. } = &mut *inner;
+            lost.retain(|bridge| polled.contains_key(bridge));
         }
         let answered = result.as_ref().map(|(id, _)| *id);
         // Only the bridge a command was handed to answers it: anything local can post to the port.
@@ -274,6 +283,8 @@ impl Link {
                 if closed() {
                     // Not a poll that counts: the bridge may be gone (see `run_uploading`).
                     inner.held.remove(&bridge);
+                    inner.polled.insert(bridge, Instant::now());
+                    inner.lost.insert(bridge);
                     return Held::Superseded;
                 }
             }
@@ -530,6 +541,13 @@ mod tests {
         assert!(error.starts_with("Studio never took the command, so nothing ran"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(link.poll(7, None, Duration::ZERO), None, "withdrawn");
+
+        // A bridge that only stopped polling (Studio busy or frozen, its connection open) is waited
+        // for the caller's whole time: it may still take the command.
+        assert_eq!(link.poll(8, None, Duration::ZERO), None);
+        let started = Instant::now();
+        assert!(link.run(8, "luau", json!({}), Duration::from_secs(1)).is_err());
+        assert!(started.elapsed() >= Duration::from_secs(1));
     }
 
     #[test]

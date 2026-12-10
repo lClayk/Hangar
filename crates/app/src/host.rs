@@ -539,7 +539,7 @@ pub fn run() {
         return platform::show_error("Hangar has no data folder.");
     };
     let store = Store::new(data.clone());
-    store.remove_stale_temps();
+    store.remove_stale_temps(Duration::from_secs(60));
     let (account, account_aside) = match Hub::load(&store) {
         Ok(loaded) => loaded,
         Err(error) => {

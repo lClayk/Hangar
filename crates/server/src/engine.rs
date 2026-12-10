@@ -826,7 +826,7 @@ impl Ahead {
 }
 
 /// Whether `id` is `ancestor` or below it, by `parents`.
-fn within(parents: &HashMap<String, String>, mut id: &str, ancestor: &str) -> bool {
+fn within<'a>(parents: &'a HashMap<String, String>, mut id: &'a str, ancestor: &str) -> bool {
     loop {
         if id == ancestor {
             return true;

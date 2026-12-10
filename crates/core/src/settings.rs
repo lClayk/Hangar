@@ -359,9 +359,28 @@ pub fn data_dir() -> Option<PathBuf> {
     }
 }
 
-/// `dir` made absolute, without `.` or `..` parts or a trailing separator, so every spelling of one
-/// folder names the same data folder, and so the same host (the app hashes it, ignoring case).
+/// `dir` made absolute, without `.` or `..` parts or a trailing separator, and once it exists with
+/// links, short names and a `\\?\` prefix resolved, so every spelling of one folder names the same
+/// data folder, and so the same host (the app hashes it, ignoring case).
 fn normal(dir: &Path) -> PathBuf {
+    let lexical = lexical(dir);
+    fs::canonicalize(&lexical).map_or(lexical, unverbatim)
+}
+
+/// A path `fs::canonicalize` gave, without the `\\?\` prefix it adds on Windows.
+fn unverbatim(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else { return path };
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(drive) if drive.as_bytes().get(1) == Some(&b':') => PathBuf::from(drive),
+        _ => path,
+    }
+}
+
+/// `dir` made absolute, without `.` or `..` parts or a trailing separator, for a folder not made yet.
+fn lexical(dir: &Path) -> PathBuf {
     let absolute = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     let mut normal = PathBuf::new();
     for part in absolute.components() {
@@ -415,12 +434,20 @@ mod tests {
     /// Two spellings of one folder would start two hosts on it.
     #[test]
     fn each_spelling_of_a_data_folder_is_the_same_folder() {
-        let dir = std::env::temp_dir().join("Hangar");
-        let trailing = format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR);
         // Compared as text: paths compare equal by their parts, trailing separator or not.
-        assert_eq!(normal(Path::new(&trailing)).as_os_str(), dir.as_os_str());
-        assert_eq!(normal(&dir.join(".").join("Lobby").join("..")).as_os_str(), dir.as_os_str());
-        assert_eq!(normal(&dir).as_os_str(), dir.as_os_str());
+        let made = tempfile::tempdir().unwrap();
+        let unmade = made.path().join("Hangar");
+        for dir in [made.path(), unmade.as_path()] {
+            let one = normal(dir);
+            let trailing = format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR);
+            assert_eq!(normal(Path::new(&trailing)).as_os_str(), one.as_os_str());
+            assert_eq!(normal(&dir.join(".").join("Lobby").join("..")).as_os_str(), one.as_os_str());
+            assert!(!one.to_string_lossy().starts_with(r"\\?\"), "{one:?}");
+        }
+        if cfg!(windows) {
+            let verbatim = format!(r"\\?\{}", normal(made.path()).display());
+            assert_eq!(normal(Path::new(&verbatim)).as_os_str(), normal(made.path()).as_os_str());
+        }
     }
 
     #[test]
