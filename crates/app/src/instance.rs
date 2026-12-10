@@ -4,6 +4,8 @@
 //! Unix socket the events. The names carry "Hangar" and a hash of the data folder, so isolated
 //! profiles (HANGAR_DATA_DIR) get their own host and nothing is shared with Rojo Manager.
 
+#[cfg(windows)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::host::{self, Msg};
@@ -22,6 +24,28 @@ fn names() -> [String; 3] {
     [base.clone(), format!("{base}-show"), format!("{base}-quit")]
 }
 
+/// The mutex `claim` took, as a raw handle, for `release`; 0 when none is held.
+#[cfg(windows)]
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// Lets go of this data folder's host claim, for a start that failed and only shows its error
+/// before it exits: a later launch then starts (and shows the error itself) instead of asking this
+/// one for its window and exiting unseen. Main thread only, which owns the mutex.
+#[cfg(windows)]
+pub fn release() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::ReleaseMutex;
+
+    let held = HELD.swap(0, Ordering::SeqCst);
+    if held != 0 {
+        // SAFETY: the mutex `claim` created on this thread, never used again.
+        unsafe {
+            let _ = ReleaseMutex(HANDLE(held as *mut _));
+            let _ = CloseHandle(HANDLE(held as *mut _));
+        }
+    }
+}
+
 /// True when this is the first instance; it then forwards show requests as `Msg::Show` and quit
 /// requests as `Msg::Quit`. A later launch asks the first to show its window unless `quiet` (a
 /// start with Windows), and answers false.
@@ -36,9 +60,9 @@ pub fn claim(quiet: bool) -> bool {
 
     let [mutex, show, quit] = names();
     // SAFETY: plain Win32 calls with owned strings; the handles live for the whole process. The
-    // main thread owns the mutex until the process ends, which is what `quit` waits for.
+    // main thread owns the mutex until the process ends (or `release`), which `quit` waits for.
     unsafe {
-        let Ok(_mutex) = CreateMutexW(None, true, &HSTRING::from(mutex)) else { return true };
+        let Ok(held) = CreateMutexW(None, true, &HSTRING::from(mutex)) else { return true };
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if !quiet && let Ok(handle) = OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(show)) {
                 // This launch came from the person, so it may hand the foreground to the window.
@@ -47,6 +71,7 @@ pub fn claim(quiet: bool) -> bool {
             }
             return false;
         }
+        HELD.store(held.0 as usize, Ordering::SeqCst);
         let events = [show, quit].map(|name| CreateEventW(None, false, false, &HSTRING::from(name)));
         let [Ok(show), Ok(quit)] = events else { return true };
         let handles = [show.0 as usize, quit.0 as usize];
@@ -113,6 +138,18 @@ fn lock() -> std::io::Result<Option<std::fs::File>> {
     Ok(taken.then_some(file))
 }
 
+/// The lock `claim` took, for `release`.
+#[cfg(target_os = "macos")]
+static HELD: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+/// Lets go of this data folder's host claim, for a start that failed and only shows its error
+/// before it exits: a later launch then starts (and shows the error itself) instead of asking this
+/// one for its window and exiting unseen.
+#[cfg(target_os = "macos")]
+pub fn release() {
+    drop(HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
+}
+
 /// True when this is the first instance; it then forwards show requests as `Msg::Show` and quit
 /// requests as `Msg::Quit`. A later launch asks the first to show its window unless `quiet` (a
 /// start at sign-in), and answers false. A file lock plays the mutex and a Unix socket the events.
@@ -132,8 +169,8 @@ pub fn claim(quiet: bool) -> bool {
         }
         Err(_) => return true,
     };
-    // Held until the process ends, which is what `quit` waits for.
-    std::mem::forget(lock);
+    // Held until the process ends (or `release`), which is what `quit` waits for.
+    *HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lock);
     // A socket left by a host that has exited answers nothing; replace it.
     let _ = std::fs::remove_file(&socket);
     let Ok(listener) = UnixListener::bind(&socket) else { return true };

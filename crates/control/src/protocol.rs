@@ -1696,6 +1696,7 @@ impl ImportFolder {
             studios.iter().filter(|s| s.name == named || s.bridge.to_string() == named).collect();
         match found.as_slice() {
             [only] => Ok(only.bridge),
+            [] if studios.is_empty() => Err("No Studio is connected.".into()),
             [] => {
                 let open: Vec<String> = studios.iter().map(|s| format!("{} (bridge {})", s.name, s.bridge)).collect();
                 Err(format!("No connected Studio has the place or bridge id {named}. Open: {}.", open.join(", ")))

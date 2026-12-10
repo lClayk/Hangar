@@ -3181,7 +3181,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tiny_http",
 ]
 
 [[package]]
@@ -3249,7 +3248,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tiny_http",
 ]
 
 [[package]]

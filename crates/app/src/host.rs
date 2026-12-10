@@ -328,6 +328,12 @@ impl Host {
                     self.bridge_down = false;
                     self.hub.clear_notice(BRIDGE_DOWN);
                     log::line(&format!("bridge port {port} served after all"));
+                    // hangar-sync finds the bridge port's owner in control.json.
+                    if let Some(control) = &self.control
+                        && let Err(error) = control.set_bridge(port)
+                    {
+                        log::line(&format!("could not record the bridge port in control.json: {error}"));
+                    }
                 }
                 Err(error) => self.hub.notice(bridge_down(&error)),
             }
@@ -528,12 +534,18 @@ pub fn run() {
     if let Some(quit) = hangar_control::quit_path() {
         let _ = std::fs::remove_file(quit);
     }
-    let Some(data) = hangar_core::data_dir() else { return platform::show_error("Hangar has no data folder.") };
+    let Some(data) = hangar_core::data_dir() else {
+        instance::release();
+        return platform::show_error("Hangar has no data folder.");
+    };
     let store = Store::new(data.clone());
+    store.remove_stale_temps();
     let (account, account_aside) = match Hub::load(&store) {
         Ok(loaded) => loaded,
         Err(error) => {
             log::line(&format!("could not load the keys and games: {error}"));
+            // The error shows until it is closed; a launch meanwhile shows its own instead of none.
+            instance::release();
             return platform::show_error(&format!(
                 "Could not load your keys and games in {}:\n\n{error}",
                 data.display()
@@ -608,15 +620,21 @@ pub fn run() {
     let handler: Arc<dyn Handler> = hub.clone();
     let down = bridge.is_err();
     let control = ControlServer::start(handler, hub.notifier(), bridge.ok())
-        .inspect_err(|error| hub.notice(format!("Agents cannot reach Hangar: {error}")))
+        .inspect_err(|error| {
+            log::line(&format!("agents cannot reach Hangar, no control API or control.json: {error}"));
+            hub.notice(format!("Agents cannot reach Hangar: {error}"));
+        })
         .ok();
     tray::forward_events();
     let tray = Tray::build().inspect_err(|error| eprintln!("Could not show the tray icon: {error}")).ok();
     // What was already waiting or finished notified before, and so did the key warnings in warned.json.
     let alerts = hub.alerts(SystemTime::now());
-    // GitHub calls use the GitHub CLI's sign-in now (`gh`); a token older versions saved goes.
+    // GitHub calls use the GitHub CLI's sign-in now (`gh`); a token older versions saved goes. It
+    // is one for every profile, so an isolated one (HANGAR_DATA_DIR) leaves it to the user's own.
     #[cfg(windows)]
-    let _ = hangar_cloud::secrets::delete_old_github_token();
+    if std::env::var_os("HANGAR_DATA_DIR").is_none_or(|dir| dir.is_empty()) {
+        let _ = hangar_cloud::secrets::delete_old_github_token();
+    }
     let host = Host {
         hub,
         inbox,

@@ -60,12 +60,23 @@ pub struct AgentId(pub u64);
 
 impl Account {
     /// A new workspace or agent id, never handed out before in this account. Ids grow, so agents
-    /// sort by age.
+    /// sort by age. Only a hand-edited account.json gets near u64::MAX: past it, ids start again
+    /// at 1, skipping those in use.
     pub fn next_id(&mut self) -> u64 {
-        let ids = self.workspaces.iter().flat_map(|w| std::iter::once(w.id.0).chain(w.agents.iter().map(|a| a.id.0)));
-        self.next_id = self.next_id.max(ids.max().map_or(1, |id| id + 1));
-        self.next_id += 1;
-        self.next_id - 1
+        let used: std::collections::HashSet<u64> = self
+            .workspaces
+            .iter()
+            .flat_map(|w| std::iter::once(w.id.0).chain(w.agents.iter().map(|a| a.id.0)))
+            .collect();
+        if let Some(past) = used.iter().max().map_or(Some(1), |id| id.checked_add(1)) {
+            self.next_id = self.next_id.max(past);
+        }
+        let mut id = self.next_id.max(1);
+        while used.contains(&id) {
+            id = id.checked_add(1).unwrap_or(1);
+        }
+        self.next_id = id.checked_add(1).unwrap_or(1);
+        id
     }
     /// Brings what an older account.json held into today's shape: a place's single ID becomes its
     /// live one, or its test one in a game with only a test experience.
@@ -1985,5 +1996,11 @@ mod tests {
         assert_eq!(account.next_id(), 9);
         account.workspaces.clear();
         assert_eq!(account.next_id(), 10, "a removed workspace's id is not reused");
+
+        // A hand-edited id at u64::MAX: ids wrap to 1 instead of to 0, skipping those in use.
+        let mut edited = Account { keys: vec![], workspaces: vec![game("B", u64::MAX, 2)], next_id: u64::MAX - 1 };
+        assert_eq!(edited.next_id(), u64::MAX - 1);
+        assert_eq!(edited.next_id(), 2, "workspace u64::MAX and agent 1 are in use");
+        assert_eq!(edited.next_id(), 3);
     }
 }

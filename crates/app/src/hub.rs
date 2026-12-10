@@ -42,6 +42,8 @@ use crate::telemetry::{Client, Usage, track};
 const OUTPUT_KEPT: usize = 500;
 /// The most experiences a key check names, a few requests to Roblox's games API.
 const MAX_NAMED: usize = 200;
+/// The longest task title, which the window, tray and notifications show.
+const MAX_TITLE: usize = 200;
 /// Days unused after which Hangar warns that Roblox expires a key nobody uses for 60.
 const IDLE_WARNING: u64 = 50;
 /// What an agent hears when Roblox rate-limits Luau execution.
@@ -474,7 +476,11 @@ impl Hub {
     /// not to start.
     pub fn load(store: &Store) -> std::io::Result<(Account, Option<hangar_core::SetAside>)> {
         let now = SystemTime::now();
-        let Some(mut account) = store.load().unwrap_or(None) else { return store.load_or_new(now) };
+        let unreadable = |path: &std::path::Path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            crate::log::line(&format!("could not read agent file {name}, so that agent is left out"));
+        };
+        let Some(mut account) = store.load_noting(unreadable).unwrap_or(None) else { return store.load_or_new(now) };
         let empty = |a: &Agent| {
             let nothing = a.events.iter().all(|e| {
                 matches!(e.kind, EventKind::Started | EventKind::Finished { finish: Finish::Disconnected, .. })
@@ -514,7 +520,7 @@ impl Hub {
 
     fn save(&self, state: &State) {
         if let Err(error) = self.store.save(&state.account) {
-            self.set_notice(format!("Could not save your keys and games: {error}"));
+            self.save_failed(format!("Could not save your keys and games: {error}"));
         }
     }
 
@@ -522,7 +528,7 @@ impl Hub {
         if let Some((w, a)) = find(&state.account, workspace, agent) {
             let workspace = &state.account.workspaces[w];
             if let Err(error) = self.store.save_agent(workspace.id, &workspace.agents[a]) {
-                self.set_notice(format!("Could not save {}: {error}", workspace.agents[a].title));
+                self.save_failed(format!("Could not save {}: {error}", workspace.agents[a].title));
             }
         }
     }
@@ -533,8 +539,17 @@ impl Hub {
             && let Some(event) = state.account.workspaces[w].agents[a].events.last()
             && let Err(error) = self.store.append_event(agent, event)
         {
-            self.set_notice(format!("Could not save {}: {error}", state.account.workspaces[w].agents[a].title));
+            self.save_failed(format!("Could not save {}: {error}", state.account.workspaces[w].agents[a].title));
         }
+    }
+
+    /// Shows a failed save in the banner, and logs it unless it is the one shown already, so a
+    /// file that stays unwritable logs once, not on every call.
+    fn save_failed(&self, message: String) {
+        if self.current_notice().as_ref() != Some(&message) {
+            crate::log::line(&message);
+        }
+        self.set_notice(message);
     }
 
     fn push_event(&self, state: &mut State, workspace: WorkspaceId, agent: AgentId, kind: EventKind) {
@@ -2856,6 +2871,9 @@ impl Handler for Hub {
     fn task(&self, session: SessionId, call: SetTask) -> Result<String, ControlError> {
         self.refresh_diff(session);
         let title = call.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+        if title.as_ref().is_some_and(|title| title.chars().count() > MAX_TITLE) {
+            return Err(ControlError::bad(format!("A title is at most {MAX_TITLE} characters.")));
+        }
         if title.is_none() && call.outcome.is_none() {
             return self.tasks(session);
         }
@@ -5883,6 +5901,8 @@ mod tests {
         // Naming renames the same entry, its work so far with it; renaming again just renames.
         assert_eq!(hub.task(session, task(Some("Fix the door"), None)).unwrap(), "Your task is now Fix the door.");
         hub.task(session, task(Some("Fix the shop door"), None)).unwrap();
+        let long = "a".repeat(MAX_TITLE + 1);
+        assert_eq!(hub.task(session, task(Some(&long), None)).unwrap_err().status, 400, "titles have a length cap");
         assert_eq!(current(&hub, session), (first, "Fix the shop door".into(), Phase::Running));
         assert_eq!(entry(first), (true, false));
         let listed = hub.task(session, task(None, None)).unwrap();
