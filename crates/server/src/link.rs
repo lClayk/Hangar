@@ -207,6 +207,7 @@ impl Link {
     }
 
     /// `hold_while`, for a poll whose connection cannot close early.
+    #[cfg(test)]
     pub fn hold(&self, bridge: u64, result: Option<(u64, Result<Value, String>)>, hold: Duration) -> Held {
         self.hold_while(bridge, result, hold, &|| false)
     }
