@@ -733,23 +733,24 @@ impl<'a> Builder<'a> {
         Some(node)
     }
 
-    /// A directory's entry, as `path` makes it. A directory unchanged since the last build comes
-    /// back as the same subtree (see `Vfs::subtree`), so an edit rebuilds only the directories
-    /// that hold it. One that read a project file is never kept: its rules and `$path`s reach
-    /// beyond it.
+    /// A directory's entry, as `path` makes it. An entry unchanged since the last build comes back
+    /// as the same subtree (see `Vfs::subtree`), so an edit rebuilds only the file and the
+    /// directories that hold it. One that read a project file is never kept: its rules and
+    /// `$path`s reach beyond it.
     fn child(&mut self, ctx: &Ctx, path: &Path) -> Option<Arc<Node>> {
-        if ctx.ignored(path) || self.vfs.kind(path) != Some(Kind::Dir) {
-            return self.path(ctx, path).map(Arc::new);
+        if ctx.ignored(path) {
+            return None;
         }
         if let Some(kept) = self.vfs.subtree(path, &self.loading) {
             self.errors.extend(kept.errors.iter().cloned());
             return Some(kept.node.clone());
         }
+        let file = self.vfs.kind(path)? == Kind::File;
         let (errors, roots) = (self.errors.len(), self.roots.len());
-        let node = Arc::new(self.dir(ctx, path)?);
+        let node = Arc::new(self.path(ctx, path)?);
         if self.roots.len() == roots {
             let errors = self.errors[errors..].to_vec();
-            self.vfs.keep(path, Subtree { stack: self.loading.clone(), node: node.clone(), errors });
+            self.vfs.keep(path, Subtree { stack: self.loading.clone(), node: node.clone(), errors, file });
         }
         Some(node)
     }

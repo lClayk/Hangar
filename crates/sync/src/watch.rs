@@ -1,6 +1,7 @@
 //! Watches a tree's files. Event driven (the OS reports changes, nothing polls) and debounced: a
-//! batch of changed paths goes out once nothing has changed for 50 ms, or 500 ms after its first
-//! change while changes keep coming. Idle, its thread sleeps on a channel.
+//! batch of changed paths goes out once nothing has changed for 50 ms (20 ms when every change so
+//! far only rewrote files), or 500 ms after its first change while changes keep coming. Idle, its
+//! thread sleeps on a channel.
 //!
 //! A burst too big for the OS to report one by one (a `git checkout`, `wally install`, StyLua over
 //! the tree), or a failed watch, is never lost: the next batch holds every root instead, which
@@ -12,11 +13,15 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
 use crate::vfs::normalize;
 
 const QUIET: Duration = Duration::from_millis(50);
+/// The quiet for a batch that only rewrote files, the usual save: nothing appeared, went or moved,
+/// so no rename or checkout can still be on its way.
+const QUIET_REWRITE: Duration = Duration::from_millis(20);
 /// The longest a change waits: a file rewritten faster than QUIET (a tool's log or output beside
 /// the project) must not hold back every other edit for as long as it keeps going.
 const MOST: Duration = Duration::from_millis(500);
@@ -33,7 +38,8 @@ enum Lost {
 }
 
 enum Message {
-    Changed(Vec<PathBuf>),
+    /// Changed paths, and whether the change only rewrote them.
+    Changed(Vec<PathBuf>, bool),
     Lost(Lost),
     /// Deliver what is pending now, then answer.
     Flush(Sender<()>),
@@ -95,7 +101,9 @@ impl Watcher {
                 Ok(event) if matches!(event.kind, EventKind::Access(_)) => return,
                 Ok(event) => {
                     let real = real.lock().unwrap_or_else(|e| e.into_inner());
-                    Message::Changed(event.paths.iter().map(|p| watched_path(&normalize(p), &real)).collect())
+                    let rewrite = matches!(event.kind, EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any));
+                    let paths = event.paths.iter().map(|p| watched_path(&normalize(p), &real)).collect();
+                    Message::Changed(paths, rewrite)
                 }
             };
             let _ = events.send(message);
@@ -132,9 +140,13 @@ impl Watcher {
                 while let Ok(first) = rx.recv() {
                     let deadline = Instant::now() + MOST;
                     let mut message = Some(first);
+                    let mut rewrites = true;
                     loop {
                         match message.take() {
-                            Some(Message::Changed(paths)) => pending.extend(paths),
+                            Some(Message::Changed(paths, rewrite)) => {
+                                pending.extend(paths);
+                                rewrites &= rewrite;
+                            }
                             // A failure outweighs an overflow: its watch is made again.
                             Some(Message::Lost(why)) => {
                                 if !matches!(lost, Some(Lost::Failed(_))) {
@@ -148,7 +160,8 @@ impl Watcher {
                             }
                             None => {}
                         }
-                        match rx.recv_timeout(QUIET.min(deadline.saturating_duration_since(Instant::now()))) {
+                        let quiet = if rewrites && lost.is_none() { QUIET_REWRITE } else { QUIET };
+                        match rx.recv_timeout(quiet.min(deadline.saturating_duration_since(Instant::now()))) {
                             Ok(next) => message = Some(next),
                             Err(RecvTimeoutError::Timeout) => {
                                 deliver(&mut pending, &mut lost);

@@ -33,15 +33,29 @@ struct FileEntry {
     used: bool,
 }
 
-/// A directory's node as the last build made it, and the errors building it reported. A build
-/// that reaches the directory again, with nothing under it changed, takes the same subtree and
-/// reports the errors again, so the diff skips it by pointer instead of comparing every script.
+/// A directory's or file's node as the last build made it, and the errors building it reported.
+/// A build that reaches it again, with nothing under it changed, takes the same subtree and reports
+/// the errors again, so the diff skips it by pointer instead of comparing every script.
 pub(crate) struct Subtree {
     /// The project files being loaded when it was built (see `Builder::loading`): their rules
     /// made it, so only a build at the same place takes it.
     pub stack: Vec<PathBuf>,
     pub node: Arc<Node>,
     pub errors: Vec<(PathBuf, String)>,
+    /// Made from a file, which a meta file beside it (`Door.meta.json`) also describes.
+    pub file: bool,
+}
+
+/// How far an invalidation reached, which decides how much the next build does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Reach {
+    /// Nothing the tree read.
+    Nothing,
+    /// Only files the tree had loaded, all still there: no listing changed, so no file can have
+    /// stopped being read and the build need not prune.
+    Files,
+    /// Anything else: new, deleted or moved paths, directories, project files.
+    More,
 }
 
 #[derive(Default)]
@@ -49,7 +63,7 @@ pub(crate) struct Vfs {
     kinds: HashMap<PathBuf, Option<Kind>>,
     dirs: HashMap<PathBuf, Arc<Vec<(String, Kind)>>>,
     files: HashMap<PathBuf, FileEntry>,
-    /// Directories whose subtree reads only files under them (no project file), by path.
+    /// Directories and files whose subtree reads no project file, by path.
     subtrees: HashMap<PathBuf, Subtree>,
     /// The subtrees the current build took: their files stay cached though it never loaded them.
     reused: Vec<PathBuf>,
@@ -139,8 +153,9 @@ impl Vfs {
     pub fn kind(&mut self, path: &Path) -> Option<Kind> {
         if let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
             && let Some(list) = self.dirs.get(parent)
-            && let Some((_, kind)) = list.iter().find(|(n, _)| n == name)
+            && let Ok(at) = list.binary_search_by(|(n, _)| n.as_str().cmp(name))
         {
+            let kind = &list[at].1;
             return Some(*kind);
         }
         *self.kinds.entry(path.to_path_buf()).or_insert_with(|| {
@@ -205,20 +220,35 @@ impl Vfs {
     }
 
     /// Forgets what is cached for each of `paths`, everything under them and their parents'
-    /// listings. Returns whether the tree had read anything there, so unrelated changes can be
-    /// skipped. One pass over the cache for the whole batch: a checkout touching hundreds of files
-    /// must not scan it once per file.
-    pub fn invalidate(&mut self, paths: &[PathBuf]) -> bool {
+    /// listings, and says how far that reached (see `Reach`). An edit to files the tree loaded,
+    /// the usual change, touches only their entries; anything else takes one pass over the cache
+    /// for the whole batch: a checkout touching hundreds of files must not scan it once per file.
+    pub fn invalidate(&mut self, paths: &[PathBuf]) -> Reach {
+        let project = paths.iter().any(|p| p.to_string_lossy().ends_with(".project.json"));
+        if !project && !paths.is_empty() && paths.iter().all(|p| self.files.contains_key(p) && p.is_file()) {
+            for path in paths {
+                self.kinds.remove(path);
+                if let Some(entry) = self.files.get_mut(path) {
+                    entry.fresh = false;
+                }
+                self.forget_subtrees(path);
+            }
+            return Reach::Files;
+        }
         let changed: HashSet<&[u8]> = paths.iter().map(|p| bytes(p)).collect();
         let parents: HashSet<&[u8]> = paths.iter().filter_map(|p| p.parent()).map(bytes).collect();
         let under = |p: &Path| within(&changed, p);
         // A project file's rules make every subtree below it; any other path only the directories
-        // that hold it or that it holds.
-        if paths.iter().any(|p| p.to_string_lossy().ends_with(".project.json")) {
+        // that hold it or that it holds, and the files beside it when no node came from it (a meta
+        // file, or a file new or gone).
+        if project {
             self.subtrees.clear();
         }
         let holding: HashSet<&[u8]> = paths.iter().flat_map(|p| p.ancestors().skip(1)).map(bytes).collect();
-        self.subtrees.retain(|p, _| !under(p) && !holding.contains(bytes(p)));
+        let loose: HashSet<&[u8]> =
+            paths.iter().filter(|p| !self.subtrees.contains_key(*p)).filter_map(|p| p.parent()).map(bytes).collect();
+        let beside = |p: &Path, s: &Subtree| s.file && p.parent().is_some_and(|dir| loose.contains(bytes(dir)));
+        self.subtrees.retain(|p, s| !under(p) && !holding.contains(bytes(p)) && !beside(p, s));
         let mut relevant = false;
         self.kinds.retain(|p, _| {
             let hit = under(p);
@@ -236,7 +266,19 @@ impl Vfs {
                 relevant = true;
             }
         }
-        relevant
+        if relevant { Reach::More } else { Reach::Nothing }
+    }
+
+    /// Forgets the subtrees an edit to the file `path` changes: its own, the directories holding
+    /// it, and when no node came from it (a meta file), the files beside it.
+    fn forget_subtrees(&mut self, path: &Path) {
+        if self.subtrees.remove(path).is_none() {
+            let dir = path.parent();
+            self.subtrees.retain(|p, s| !(s.file && p.parent() == dir));
+        }
+        for holder in path.ancestors().skip(1) {
+            self.subtrees.remove(holder);
+        }
     }
 
     /// Starts a build: files it does not load are dropped by [`Vfs::prune`] after it.
@@ -246,24 +288,29 @@ impl Vfs {
     }
 
     /// Ends a build: drops the files it did not load (keeping those under a subtree it took), and
-    /// the texts no tree holds any more.
-    pub fn prune(&mut self) {
-        let reused: HashSet<&[u8]> = self.reused.iter().map(|p| bytes(p)).collect();
-        self.files.retain(|p, e| e.used || within(&reused, p));
+    /// the texts no tree holds any more. After a build of `Reach::Files` no file stopped being read,
+    /// so only the texts are let go.
+    pub fn prune(&mut self, reach: Reach) {
+        if reach != Reach::Files {
+            let reused: HashSet<&[u8]> = self.reused.iter().map(|p| bytes(p)).collect();
+            self.files.retain(|p, e| e.used || within(&reused, p));
+        }
         forget_unshared_texts();
     }
 
-    /// The directory's subtree from an earlier build, when nothing under it changed since and it
-    /// was built with the same project files loading.
-    pub fn subtree(&mut self, dir: &Path, stack: &[PathBuf]) -> Option<&Subtree> {
-        let subtree = self.subtrees.get(dir).filter(|s| s.stack == stack)?;
-        self.reused.push(dir.to_path_buf());
+    /// The subtree of the directory or file `path` from an earlier build, when nothing it read
+    /// changed since and it was built with the same project files loading.
+    pub fn subtree(&mut self, path: &Path, stack: &[PathBuf]) -> Option<&Subtree> {
+        let subtree = self.subtrees.get(path).filter(|s| s.stack == stack)?;
+        self.reused.push(path.to_path_buf());
+        // A file's node also read the meta file beside it.
+        self.reused.extend(subtree.node.meta.clone());
         Some(subtree)
     }
 
-    /// Keeps the directory's subtree for later builds (see [`Vfs::subtree`]).
-    pub fn keep(&mut self, dir: &Path, subtree: Subtree) {
-        self.subtrees.insert(dir.to_path_buf(), subtree);
+    /// Keeps a subtree for later builds (see [`Vfs::subtree`]).
+    pub fn keep(&mut self, path: &Path, subtree: Subtree) {
+        self.subtrees.insert(path.to_path_buf(), subtree);
     }
 
     /// Files that failed to load, with the reason.
@@ -287,13 +334,13 @@ mod tests {
         for file in [a.join("x.luau"), ab.join("y.luau")] {
             vfs.files.insert(file, FileEntry { parsed: None, error: None, fresh: true, used: true });
         }
-        assert!(vfs.invalidate(std::slice::from_ref(&a)));
+        assert_eq!(vfs.invalidate(std::slice::from_ref(&a)), Reach::More);
         let mut dirs: Vec<_> = vfs.dirs.keys().cloned().collect();
         dirs.sort();
         assert_eq!(dirs, vec![ab.clone()], "a and its parent's listing go, ab stays");
         assert!(!vfs.files[&a.join("x.luau")].fresh);
         assert!(vfs.files[&ab.join("y.luau")].fresh);
-        assert!(!vfs.invalidate(&[dir.join("elsewhere")]));
+        assert_eq!(vfs.invalidate(&[dir.join("elsewhere")]), Reach::Nothing);
     }
 
     #[test]

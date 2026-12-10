@@ -47,7 +47,7 @@ use rbx_dom_weak::types::Variant;
 use serde_json::{Value, json};
 
 use snapshot::{Builder, Node};
-use vfs::{Vfs, normalize};
+use vfs::{Reach, Vfs, normalize};
 
 pub use dom::{ID_ATTRIBUTE, PIVOT_ATTRIBUTE, StudioState, read_binary, source_hash};
 pub use import::{ImportRoot, Imported, import};
@@ -308,7 +308,7 @@ impl Tree {
             rewritten: HashMap::new(),
             formers: VecDeque::new(),
         };
-        let Some(root) = tree.snapshot() else {
+        let Some(root) = tree.snapshot(Reach::More) else {
             let reason = tree
                 .vfs
                 .errors()
@@ -322,7 +322,8 @@ impl Tree {
         Ok(tree)
     }
 
-    fn snapshot(&mut self) -> Option<Node> {
+    /// Builds the tree over the cache, after an invalidation of `reach` (see `Reach`).
+    fn snapshot(&mut self, reach: Reach) -> Option<Node> {
         self.vfs.begin();
         let mut builder = Builder::new(&mut self.vfs, self.dialect);
         let root = builder.build(&self.project_file);
@@ -332,7 +333,7 @@ impl Tree {
         if root.is_some() {
             (self.legacy, self.places) = (legacy, places);
             self.compiled = self.project_file.parent().and_then(project::roblox_ts_out);
-            self.vfs.prune();
+            self.vfs.prune(reach);
             self.build_errors = errors.into_iter().map(|(path, message)| FileError { path, message }).collect();
             self.roots = roots;
             let mut ids: HashMap<String, Vec<PathBuf>> = HashMap::new();
@@ -400,10 +401,11 @@ impl Tree {
     /// and returns the change, or `None` when the tree did not change.
     pub fn refresh(&mut self, changed: &[PathBuf]) -> Option<Patch> {
         let changed: Vec<PathBuf> = changed.iter().map(|p| normalize(p)).collect();
-        if !self.vfs.invalidate(&changed) {
+        let reach = self.vfs.invalidate(&changed);
+        if reach == Reach::Nothing {
             return None;
         }
-        let new = self.snapshot()?; // the root project failed to load: keep the last tree
+        let new = self.snapshot(reach)?; // the root project failed to load: keep the last tree
         let mut patch = Patch::default();
         let mut errors = Vec::new();
         diff::diff(&self.root, &new, diff::ROOT_ID, &mut patch, &mut errors);

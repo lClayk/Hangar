@@ -3044,7 +3044,10 @@ impl Server {
                 if let Some(keep) = keep {
                     answer.insert("keepCursor".into(), json!(keep));
                 }
-                if woken {
+                // Asks the bridge to poll again at once: without it, an answer that came at once
+                // and holds no sync (its first, the one after a hydrate) has it wait RETRY_SECONDS,
+                // and a command sent meanwhile waits with it.
+                if woken || urgent {
                     answer.insert("woken".into(), json!(true));
                 }
                 if let Some(on) = self.writeback_for(id) {

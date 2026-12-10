@@ -904,3 +904,130 @@ fn an_unnamed_jsonc_default_project_is_named_after_its_folder() {
     assert_eq!(map["name"], "MyGame");
     assert_eq!(map["children"][0]["children"][0]["name"], "Inner", "the folder's own default project: {map}");
 }
+
+/// Every id in a hydrate tree.
+fn ids(node: &Value, out: &mut std::collections::HashSet<String>) {
+    if let Some(id) = node["id"].as_str() {
+        out.insert(id.to_string());
+    }
+    for child in node["children"].as_array().into_iter().flatten() {
+        ids(child, out);
+    }
+}
+
+#[test]
+fn incremental_refreshes_match_a_fresh_load_through_random_churn() {
+    // Each refresh reuses what it can (cached files, kept subtrees, the diff's shortcuts); after any
+    // mix of edits, creations, deletions, renames and meta files it must hold what a fresh load of
+    // the same files holds, and its patch must name only ids that exist.
+    let dir = common::scratch("place");
+    let root = dir.path().to_path_buf();
+    let mut tree = open(&root);
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut pick = move |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n
+    };
+    let dirs = ["src/shared", "src/server", "src/shared/Gen"];
+    // Same names under several extensions make siblings that share a name, or a name and a class.
+    let names = ["A", "B", "Util", "Main"];
+    let kinds = [".luau", ".lua", ".server.luau", ".client.luau"];
+    let files_in = |dir: &Path| -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && !p.to_string_lossy().ends_with(".project.json"))
+            .collect();
+        files.sort();
+        files
+    };
+    for step in 0..300 {
+        let mut changed = Vec::new();
+        for _ in 0..1 + pick(3) {
+            let folder = root.join(dirs[pick(dirs.len())]);
+            let existing = files_in(&folder);
+            match pick(6) {
+                0 | 1 => {
+                    // Rewrite a file there, or make a new one.
+                    let path = match existing.iter().filter(|p| !p.to_string_lossy().ends_with(".json")).count() {
+                        n if n > 0 && pick(2) == 0 => existing
+                            .iter()
+                            .filter(|p| !p.to_string_lossy().ends_with(".json"))
+                            .nth(pick(n))
+                            .unwrap()
+                            .clone(),
+                        _ => folder.join(format!("{}{}", names[pick(names.len())], kinds[pick(kinds.len())])),
+                    };
+                    if !folder.exists() {
+                        std::fs::create_dir_all(&folder).unwrap();
+                        changed.push(folder.clone());
+                    }
+                    write(&path, &format!("return {step}\n"));
+                    changed.push(path);
+                }
+                2 if !existing.is_empty() => {
+                    let path = existing[pick(existing.len())].clone();
+                    std::fs::remove_file(&path).unwrap();
+                    changed.push(path);
+                }
+                3 if !existing.is_empty() => {
+                    let from = existing[pick(existing.len())].clone();
+                    let to = folder.join(format!("{}{}", names[pick(names.len())], kinds[pick(kinds.len())]));
+                    if !to.exists() {
+                        std::fs::rename(&from, &to).unwrap();
+                        changed.extend([from, to]);
+                    }
+                }
+                4 if folder.exists() => {
+                    // A meta file: attributes, or a className only a directory takes (an error).
+                    let meta = folder.join(format!("{}.meta.json", names[pick(names.len())]));
+                    let text = match pick(3) {
+                        0 => r#"{ "className": "Model" }"#.to_string(),
+                        _ => format!(r#"{{ "attributes": {{ "Step": {step} }} }}"#),
+                    };
+                    write(&meta, &text);
+                    changed.push(meta);
+                }
+                5 => {
+                    // A whole directory comes or goes.
+                    let sub = root.join("src/shared/Gen");
+                    if sub.exists() {
+                        changed.extend(files_in(&sub));
+                        std::fs::remove_dir_all(&sub).unwrap();
+                    } else {
+                        std::fs::create_dir_all(&sub).unwrap();
+                        write(&sub.join("Inner.luau"), "return 0\n");
+                        changed.push(sub.join("Inner.luau"));
+                    }
+                    changed.push(sub);
+                }
+                _ => {}
+            }
+        }
+        let before = tree.hydrate();
+        let patch = tree.refresh(&changed);
+        let fresh = open(&root);
+        let context = format!("step {step} after {changed:?}");
+        assert_eq!(tree.hydrate(), fresh.hydrate(), "{context}");
+        assert_eq!(tree.sourcemap(true), fresh.sourcemap(true), "{context}");
+        assert_eq!(tree.errors(), fresh.errors(), "{context}");
+        assert_eq!(
+            common::dump(&tree.place_file(&[]).unwrap()),
+            common::dump(&fresh.place_file(&[]).unwrap()),
+            "{context}"
+        );
+        if let Some(patch) = patch {
+            let (mut old, mut new) = (Default::default(), Default::default());
+            ids(&before, &mut old);
+            ids(&tree.hydrate(), &mut new);
+            for update in &patch.updated {
+                assert!(old.contains(&update.id) && new.contains(&update.id), "{context}: updated {}", update.id);
+            }
+            for removed in &patch.removed {
+                assert!(old.contains(removed) && !new.contains(removed), "{context}: removed {removed}");
+            }
+        }
+    }
+}

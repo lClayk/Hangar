@@ -1274,7 +1274,9 @@ fn a_bridge_ends_its_held_poll_when_its_report_changes() {
         status: Reported { bridge: Some(WAKE_BRIDGE), ..Reported::default() },
         ..poll(0, Some(FILE), Context::Server)
     };
-    assert_eq!(server.poll_bridge(2, playtest(), None)["keepCursor"], false, "its first poll is answered at once");
+    let first = server.poll_bridge(2, playtest(), None);
+    assert_eq!(first["keepCursor"], false, "its first poll is answered at once");
+    assert_eq!(first["woken"], true, "and asks it to poll again at once");
     let held = {
         let server = Arc::clone(&server);
         std::thread::spawn(move || server.poll_bridge(2, playtest(), None))
