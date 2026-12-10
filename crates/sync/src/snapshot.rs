@@ -562,8 +562,9 @@ impl<'a> Builder<'a> {
         self.loading.push(file.to_path_buf());
         let node = self.project_node(&ctx, file, &dir, &project.name, &project.tree, None);
         self.loading.pop();
+        // After its `$path`'s files, as Rojo's sourcemap lists them.
         node.map(|mut node| {
-            node.paths.insert(0, file.to_path_buf());
+            node.paths.push(file.to_path_buf());
             node
         })
     }

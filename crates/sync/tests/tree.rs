@@ -466,6 +466,8 @@ fn the_sourcemap_lists_scripts_with_their_files() {
         serde_json::json!(["src/shared/Util.luau", "src/shared/Util.meta.json"])
     );
     assert_eq!(find(&shared, "Greeting"), Value::Null, "non-scripts without scripts inside are left out");
+    let lib = find(&find(&map, "ReplicatedStorage"), "Lib");
+    assert_eq!(lib["filePaths"], serde_json::json!(["lib/src/init.luau", "lib/default.project.json"]), "Rojo's order");
     assert_eq!(find(&find(&map, "ReplicatedStorage"), "Config"), Value::Null);
     let all = tree.sourcemap(true);
     assert_ne!(find(&find(&find(&all, "ReplicatedStorage"), "Shared"), "Greeting"), Value::Null);
