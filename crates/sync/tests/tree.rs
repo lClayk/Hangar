@@ -141,6 +141,26 @@ fn editing_a_meta_file_sends_the_instance_model() {
 }
 
 #[test]
+fn a_directory_an_edit_leaves_alone_keeps_its_errors_and_follows_the_project() {
+    // An edit rebuilds only the directories that hold it; the others keep their subtree, which
+    // must still report its errors and take a project file's new rules.
+    let dir = common::scratch("place");
+    write(&dir.path().join("src/shared/Module/init.meta.json"), r#"{ "className": "Model" }"#);
+    let mut tree = open(dir.path());
+    let child = id(&tree, "ReplicatedStorage/Shared/Module/Child");
+    let reported = |tree: &Tree| tree.errors().iter().any(|e| e.message.contains("className only applies"));
+    assert!(reported(&tree), "{:?}", tree.errors());
+    let util = dir.path().join("src/shared/Util.luau");
+    write(&util, "return 42\n");
+    assert_eq!(tree.refresh(std::slice::from_ref(&util)).unwrap().updated.len(), 1);
+    assert!(reported(&tree), "{:?}", tree.errors());
+    let project = dir.path().join("default.project.json");
+    let text = std::fs::read_to_string(&project).unwrap();
+    write(&project, &text.replace(r#"["**/*.spec.luau"]"#, r#"["**/*.spec.luau", "**/Child.luau"]"#));
+    assert_eq!(tree.refresh(&[project]).unwrap().removed, vec![child]);
+}
+
+#[test]
 fn editing_the_project_file_reloads_it() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());

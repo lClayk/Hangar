@@ -14,7 +14,7 @@ use crate::lua;
 use crate::project::{DEFAULT_PROJECTS, JsonModel, Meta, PlaceRules, Project, ProjectNode, parse_json};
 use crate::props::Props;
 use crate::value;
-use crate::vfs::{Kind, Parsed, Vfs, normalize};
+use crate::vfs::{Kind, Parsed, Subtree, Vfs, normalize};
 
 /// One instance in the synced tree. Children are shared, so a file that did not change hands the
 /// same subtree to every build and the diff skips it by pointer. Ids are not stored: they follow
@@ -726,9 +726,30 @@ impl<'a> Builder<'a> {
             {
                 continue;
             }
-            if let Some(child) = self.path(ctx, &dir.join(entry)) {
-                node.children.push(Arc::new(child));
+            if let Some(child) = self.child(ctx, &dir.join(entry)) {
+                node.children.push(child);
             }
+        }
+        Some(node)
+    }
+
+    /// A directory's entry, as `path` makes it. A directory unchanged since the last build comes
+    /// back as the same subtree (see `Vfs::subtree`), so an edit rebuilds only the directories
+    /// that hold it. One that read a project file is never kept: its rules and `$path`s reach
+    /// beyond it.
+    fn child(&mut self, ctx: &Ctx, path: &Path) -> Option<Arc<Node>> {
+        if ctx.ignored(path) || self.vfs.kind(path) != Some(Kind::Dir) {
+            return self.path(ctx, path).map(Arc::new);
+        }
+        if let Some(kept) = self.vfs.subtree(path, &self.loading) {
+            self.errors.extend(kept.errors.iter().cloned());
+            return Some(kept.node.clone());
+        }
+        let (errors, roots) = (self.errors.len(), self.roots.len());
+        let node = Arc::new(self.dir(ctx, path)?);
+        if self.roots.len() == roots {
+            let errors = self.errors[errors..].to_vec();
+            self.vfs.keep(path, Subtree { stack: self.loading.clone(), node: node.clone(), errors });
         }
         Some(node)
     }

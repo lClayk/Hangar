@@ -33,11 +33,39 @@ struct FileEntry {
     used: bool,
 }
 
+/// A directory's node as the last build made it, and the errors building it reported. A build
+/// that reaches the directory again, with nothing under it changed, takes the same subtree and
+/// reports the errors again, so the diff skips it by pointer instead of comparing every script.
+pub(crate) struct Subtree {
+    /// The project files being loaded when it was built (see `Builder::loading`): their rules
+    /// made it, so only a build at the same place takes it.
+    pub stack: Vec<PathBuf>,
+    pub node: Arc<Node>,
+    pub errors: Vec<(PathBuf, String)>,
+}
+
 #[derive(Default)]
 pub(crate) struct Vfs {
     kinds: HashMap<PathBuf, Option<Kind>>,
     dirs: HashMap<PathBuf, Arc<Vec<(String, Kind)>>>,
     files: HashMap<PathBuf, FileEntry>,
+    /// Directories whose subtree reads only files under them (no project file), by path.
+    subtrees: HashMap<PathBuf, Subtree>,
+    /// The subtrees the current build took: their files stay cached though it never loaded them.
+    reused: Vec<PathBuf>,
+}
+
+/// A normalized path's bytes: comparing them at separators matches `starts_with`, and hashing
+/// bytes is far cheaper than hashing a Path's components.
+fn bytes(p: &Path) -> &[u8] {
+    p.as_os_str().as_encoded_bytes()
+}
+
+/// Whether `p` is one of `paths` or under one of them.
+fn within(paths: &HashSet<&[u8]>, p: &Path) -> bool {
+    let p = bytes(p);
+    paths.contains(p)
+        || p.iter().enumerate().any(|(i, b)| std::path::is_separator(*b as char) && paths.contains(&p[..i]))
 }
 
 /// The text files every tree's cache holds, by a hash of their text. Lanes are working copies of
@@ -181,18 +209,16 @@ impl Vfs {
     /// skipped. One pass over the cache for the whole batch: a checkout touching hundreds of files
     /// must not scan it once per file.
     pub fn invalidate(&mut self, paths: &[PathBuf]) -> bool {
-        // Paths are normalized, so comparing their bytes at separators matches `starts_with`, and
-        // hashing bytes is far cheaper than hashing a Path's components.
-        fn bytes(p: &Path) -> &[u8] {
-            p.as_os_str().as_encoded_bytes()
-        }
         let changed: HashSet<&[u8]> = paths.iter().map(|p| bytes(p)).collect();
         let parents: HashSet<&[u8]> = paths.iter().filter_map(|p| p.parent()).map(bytes).collect();
-        let under = |p: &Path| {
-            let p = bytes(p);
-            changed.contains(p)
-                || p.iter().enumerate().any(|(i, b)| std::path::is_separator(*b as char) && changed.contains(&p[..i]))
-        };
+        let under = |p: &Path| within(&changed, p);
+        // A project file's rules make every subtree below it; any other path only the directories
+        // that hold it or that it holds.
+        if paths.iter().any(|p| p.to_string_lossy().ends_with(".project.json")) {
+            self.subtrees.clear();
+        }
+        let holding: HashSet<&[u8]> = paths.iter().flat_map(|p| p.ancestors().skip(1)).map(bytes).collect();
+        self.subtrees.retain(|p, _| !under(p) && !holding.contains(bytes(p)));
         let mut relevant = false;
         self.kinds.retain(|p, _| {
             let hit = under(p);
@@ -216,12 +242,28 @@ impl Vfs {
     /// Starts a build: files it does not load are dropped by [`Vfs::prune`] after it.
     pub fn begin(&mut self) {
         self.files.values_mut().for_each(|e| e.used = false);
+        self.reused.clear();
     }
 
-    /// Ends a build: drops the files it did not load, and the texts no tree holds any more.
+    /// Ends a build: drops the files it did not load (keeping those under a subtree it took), and
+    /// the texts no tree holds any more.
     pub fn prune(&mut self) {
-        self.files.retain(|_, e| e.used);
+        let reused: HashSet<&[u8]> = self.reused.iter().map(|p| bytes(p)).collect();
+        self.files.retain(|p, e| e.used || within(&reused, p));
         forget_unshared_texts();
+    }
+
+    /// The directory's subtree from an earlier build, when nothing under it changed since and it
+    /// was built with the same project files loading.
+    pub fn subtree(&mut self, dir: &Path, stack: &[PathBuf]) -> Option<&Subtree> {
+        let subtree = self.subtrees.get(dir).filter(|s| s.stack == stack)?;
+        self.reused.push(dir.to_path_buf());
+        Some(subtree)
+    }
+
+    /// Keeps the directory's subtree for later builds (see [`Vfs::subtree`]).
+    pub fn keep(&mut self, dir: &Path, subtree: Subtree) {
+        self.subtrees.insert(dir.to_path_buf(), subtree);
     }
 
     /// Files that failed to load, with the reason.
