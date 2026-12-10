@@ -31,6 +31,29 @@ pub struct Reply {
     pub images: Vec<PathBuf>,
 }
 
+/// The most characters a tool's reply holds, error or not: agents read a reply whole, and a Luau
+/// run or a long name sent back would fill their context.
+const MAX_REPLY: usize = 100_000;
+
+/// `text` within `max` characters: past them it is cut at a character boundary, and a line says
+/// how many more there were and `then`, what to do instead.
+pub fn capped(mut text: String, max: usize, then: &str) -> String {
+    if let Some((end, _)) = text.char_indices().nth(max) {
+        let more = text[end..].chars().count();
+        text.truncate(end);
+        let _ = write!(text, "\n(Cut here: {more} more characters. {then})");
+    }
+    text
+}
+
+/// `text` an agent sent, as an error names it: its first 80 characters.
+pub fn brief(text: &str) -> String {
+    match text.char_indices().nth(80) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
 /// Which hosts list a tool.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Offered {
@@ -682,6 +705,9 @@ unban_user: user.";
 
 /// docs cloud.<action>: that action's line of `CLOUD_DOCS`, with its group's heading.
 fn cloud_doc(action: &str) -> Result<String, String> {
+    if action.trim().is_empty() {
+        return Err("Name an action after cloud., such as cloud.publish. docs cloud lists them all.".into());
+    }
     let mut heading = "";
     for line in CLOUD_DOCS.lines() {
         if line.ends_with(':') {
@@ -693,7 +719,7 @@ fn cloud_doc(action: &str) -> Result<String, String> {
             return Ok(format!("{heading}\n{line}"));
         }
     }
-    Err(format!("cloud has no action {action}. docs cloud lists them all."))
+    Err(format!("cloud has no action {}. docs cloud lists them all.", brief(action)))
 }
 
 /// The sync actions a host serves: without a project there is nothing to resolve or build.
@@ -837,13 +863,24 @@ struct CheckArgs {
     files: Vec<PathBuf>,
 }
 
-/// Runs a tool the session's host offers; the reply is the agent's result. Its `owner`, when it
-/// has one, goes with every call it makes (see `hangar_control::owner`).
+/// Runs a tool the session's host offers; the reply is the agent's result, at most MAX_REPLY
+/// characters. Its `owner`, when it has one, goes with every call it makes (see
+/// `hangar_control::owner`).
 pub fn run(session: &Session, name: &str, args: &Args) -> Result<Reply, String> {
+    let then = "Ask for less at a time.";
+    match run_whole(session, name, args) {
+        Ok(reply) => Ok(Reply { text: capped(reply.text, MAX_REPLY, then), ..reply }),
+        Err(error) => Err(capped(error, MAX_REPLY, then)),
+    }
+}
+
+/// `run`, its reply whole.
+fn run_whole(session: &Session, name: &str, args: &Args) -> Result<Reply, String> {
     let host = session.host();
     let offered = all().into_iter().find(|(_, spec)| spec["name"] == name).map(|(offered, _)| offered);
-    if !offered.is_some_and(|offered| offered.by(host)) {
-        return Err(format!("Unknown tool {name}"));
+    // `check` is listed only where it can run (see `specs`).
+    if !offered.is_some_and(|offered| offered.by(host)) || (name == "check" && !can_check(session)) {
+        return Err(format!("Unknown tool {}", brief(name)));
     }
     let mut args = args.clone();
     let owner = match args.remove("owner") {
@@ -997,7 +1034,12 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         "sync" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or_default();
             if !sync_actions(host).contains(&action) {
-                return Err(format!("sync {action} needs a synced project; this session has none."));
+                let actions = sync_actions(host).join(", ");
+                return Err(match sync_actions(HostKind::App).contains(&action) {
+                    true => format!("sync {action} needs a synced project; this session has none."),
+                    false if action.is_empty() => format!("sync needs an action: {actions}."),
+                    false => format!("sync has no action {}. It takes {actions}.", brief(action)),
+                });
             }
             if action == "log" {
                 let lines = session.call(&parse::<SyncLog>(args)?)?;
@@ -1049,7 +1091,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                 let call = parse::<GetSkill>(args)?;
                 let game = match host {
                     HostKind::App => session.call(&call),
-                    _ => Err(format!("No skill named {}.", call.name)),
+                    _ => Err(format!("No skill named {}.", brief(&call.name))),
                 };
                 let skill = match game {
                     Ok(skill) => skill,
@@ -1082,7 +1124,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                 Ok(Value::Array(listed).to_string())
             }
         },
-        _ => Err(format!("Unknown tool {name}")),
+        _ => Err(format!("Unknown tool {}", brief(name))),
     }
 }
 

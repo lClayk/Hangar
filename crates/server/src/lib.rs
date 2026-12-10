@@ -60,4 +60,5 @@ pub use engine::{
 };
 pub use engine::{Edited, NotWritten, StudioOnly, Unchecked, Unsaved, UnsavedModel};
 pub use hangar_core::{Level, StudioSync, data_dir};
+pub use link::cancellable;
 pub use sourcemap::Sourcemap;

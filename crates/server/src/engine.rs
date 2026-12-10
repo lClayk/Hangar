@@ -758,6 +758,84 @@ struct Applied {
     refused: HashSet<String>,
     /// The sync barrier said what it keeps as its own (see `Server::kept_once`).
     told_kept: bool,
+    /// What Use files gave it from a tree newer than `at`, until it applied that tree's revision.
+    ahead: Option<Arc<Ahead>>,
+}
+
+/// Use files built from a tree that moved on since the Studio's hydrate (see `Server::resolve_keys`):
+/// the Studio then holds the files at `revision` where it resolved, and the rest at its hydrate's,
+/// so it still takes every patch up to `revision`, each without what Use files gave it already
+/// (`trim`). Neither undoes the other: no addition twice, no update or reference of what is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ahead {
+    revision: u64,
+    /// Each node of the tree at `revision`, with its parent ("" for the root).
+    parents: HashMap<String, String>,
+    /// The nodes Use files added, everything below them included, while the Studio still has them.
+    added: HashSet<String>,
+}
+
+impl Ahead {
+    /// What Use files gives from `tree`, adding the subtrees of `added`.
+    fn of(tree: &Tree, added: &[String]) -> Ahead {
+        fn walk(node: &Value, parent: &str, inside: bool, roots: &HashSet<&str>, ahead: &mut Ahead) {
+            let Some(id) = node.get("id").and_then(Value::as_str) else { return };
+            let inside = inside || roots.contains(id);
+            if inside {
+                ahead.added.insert(id.to_string());
+            }
+            ahead.parents.insert(id.to_string(), parent.to_string());
+            for child in node.get("children").and_then(Value::as_array).into_iter().flatten() {
+                walk(child, id, inside, roots, ahead);
+            }
+        }
+        let mut ahead = Ahead { revision: tree.revision(), parents: HashMap::new(), added: HashSet::new() };
+        let roots = added.iter().map(String::as_str).collect();
+        walk(&tree.hydrate(), "", false, &roots, &mut ahead);
+        ahead
+    }
+
+    /// Take out of `patch` (one up to `revision`) what the Studio has from Use files, and what the
+    /// files no longer had at `revision`: additions under what Use files added or under a node
+    /// gone, updates of either, and references of or to a node gone. A node it removes takes what
+    /// Use files added below it; the additions that bring it back stay.
+    fn trim(&mut self, patch: &mut Value) {
+        let Ahead { parents, added, .. } = self;
+        let parents = &*parents;
+        // Only a node the tree still has can hold one Use files added (one removed, then back).
+        let removed = patch["removed"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        for id in removed.filter(|id| parents.contains_key(*id)) {
+            added.retain(|kept| !within(parents, kept, id));
+        }
+        let text = |entry: &Value, key: &str| entry.get(key).and_then(Value::as_str).map(str::to_string);
+        let here = |id: &Option<String>| id.as_ref().is_some_and(|id| parents.contains_key(id) && !added.contains(id));
+        if let Some(Value::Array(additions)) = patch.get_mut("added") {
+            additions.retain(|a| here(&text(a, "parent")) && text(a, "id").is_none_or(|id| !added.contains(&id)));
+        }
+        if let Some(Value::Array(updated)) = patch.get_mut("updated") {
+            updated.retain(|u| here(&text(u, "id")));
+        }
+        if let Some(Value::Array(refs)) = patch.get_mut("refs") {
+            refs.retain(|r| {
+                let known = |id: Option<String>| id.is_some_and(|id| parents.contains_key(&id));
+                known(text(r, "id"))
+                    && r.get("target").is_none_or(|t| t.is_null() || known(t.as_str().map(str::to_string)))
+            });
+        }
+    }
+}
+
+/// Whether `id` is `ancestor` or below it, by `parents`.
+fn within(parents: &HashMap<String, String>, mut id: &str, ancestor: &str) -> bool {
+    loop {
+        if id == ancestor {
+            return true;
+        }
+        match parents.get(id) {
+            Some(parent) if !parent.is_empty() => id = parent,
+            _ => return false,
+        }
+    }
 }
 
 thread_local! {
@@ -1585,11 +1663,14 @@ impl Server {
                         if let Some(Value::Array(updated)) = patch.get_mut("updated").filter(|_| !shared) {
                             updated.retain(|u| u.get("keys").is_none());
                         }
-                        answer.insert("sync".into(), patch);
                         if let Some(b) = state.bridges.get_mut(&bridge) {
                             b.sync.sent = Some(revision);
                             b.sync.outdated |= needs.is_some_and(|needs| b.status.bridge.is_some_and(|v| v < needs));
+                            if let Some(ahead) = b.sync.ahead.as_mut().filter(|ahead| revision <= ahead.revision) {
+                                Arc::make_mut(ahead).trim(&mut patch);
+                            }
                         }
+                        answer.insert("sync".into(), patch);
                     }
                     if !owned {
                         return answer;
@@ -1615,7 +1696,7 @@ impl Server {
         if hydrate {
             // Optimistic for patches: a hydrate that fails leaves the old map, so the next patch fails
             // and asks again. The barrier waits for the poll that says how it went (`hydrating`).
-            (b.sync.at, b.sync.sent, b.sync.hydrating) = (Some(revision), None, true);
+            (b.sync.at, b.sync.sent, b.sync.hydrating, b.sync.ahead) = (Some(revision), None, true, None);
             b.sync.outdated |= !states;
             answer.insert("hydrate".into(), tree.get("children").cloned().unwrap_or_else(|| json!([])));
             // What the nodes' states cover, empty for a bridge before STATE_BRIDGE.
@@ -1928,7 +2009,7 @@ impl Server {
                             return Err(error);
                         }
                     }
-                    let args = {
+                    let (args, ahead) = {
                         let tree = sync.tree();
                         // The files' whole version: source, properties, attributes, tags and refs.
                         let (differs, missing): (Vec<String>, Vec<String>) =
@@ -1939,12 +2020,28 @@ impl Server {
                         let refs: Vec<Value> =
                             tree.use_files_refs(&differs, &missing).iter().map(SetRef::to_json).collect();
                         let discard: Vec<String> = of(DivergenceKind::StudioOnly).collect();
-                        json!({ "keep": "files", "updated": updated, "added": added, "refs": refs, "discard": discard })
+                        // Built from the tree as it is now, which may have moved on since the Studio's
+                        // hydrate: the patches it still gets up to now then skip what this gives it.
+                        let at = self.lock().bridges.get(&bridge).and_then(|b| b.sync.at);
+                        let ahead = at.filter(|at| *at < tree.revision()).map(|_| Ahead::of(&tree, &missing));
+                        let args = json!({ "keep": "files", "updated": updated, "added": added, "refs": refs,
+                            "discard": discard });
+                        (args, ahead)
                     };
                     // Studio takes in every model at once: a missing map can take a while.
                     let megabytes = args.to_string().len() / (1024 * 1024);
                     let timeout = COMMAND_TIMEOUT + RESOLVE_PER_MEGABYTE * megabytes as u32;
-                    self.link.run(bridge, "resolve", args, timeout).map(drop)
+                    let done = self.link.run(bridge, "resolve", args, timeout).map(drop);
+                    // Still choosing, so no patch went out meanwhile: the next is the one after `at`.
+                    if let (Ok(()), Some(mut ahead)) = (&done, ahead)
+                        && let Some(b) = self.lock().bridges.get_mut(&bridge)
+                    {
+                        if let Some(before) = b.sync.ahead.take() {
+                            ahead.added.extend(before.added.iter().cloned());
+                        }
+                        b.sync.ahead = Some(Arc::new(ahead));
+                    }
+                    done
                 }
                 Keep::Studio => {
                     // Studio sends its side as edits, written only once its Studio stops choosing (the
@@ -3000,7 +3097,20 @@ impl Server {
     /// again (`wake`), or BRIDGE_HOLD (SHORT_HOLD before WAKE_BRIDGE). Answers {"command",
     /// "sync"|"hydrate", "owned", "writeback", "keepCursor", "woken", "rojo", "host", "project",
     /// "revision", "applied", "pending"}; {} to a poll a newer one of the bridge replaced.
-    pub(crate) fn poll_bridge(self: &Arc<Self>, id: u64, mut poll: Poll, connection: Option<Connection>) -> Value {
+    #[cfg(test)]
+    pub(crate) fn poll_bridge(self: &Arc<Self>, id: u64, poll: Poll, connection: Option<Connection>) -> Value {
+        self.poll_bridge_while(id, poll, connection, &|| false)
+    }
+
+    /// `poll_bridge`, for a poll whose connection may close while it is held (see `Link::hold_while`):
+    /// it then ends without taking a command, answered {}.
+    pub(crate) fn poll_bridge_while(
+        self: &Arc<Self>,
+        id: u64,
+        mut poll: Poll,
+        connection: Option<Connection>,
+        closed: &dyn Fn() -> bool,
+    ) -> Value {
         let mut result = poll.result.take().map(|result| {
             let outcome = match result.ok {
                 true => Ok(result.value),
@@ -3032,7 +3142,7 @@ impl Server {
             let outdated = told.zip(keep).is_some_and(|(told, keep)| told != keep);
             let urgent = tell || outdated || !answer.is_empty();
             let hold = if urgent { Duration::ZERO } else { deadline.saturating_duration_since(Instant::now()) };
-            let (command, woken) = match self.link.hold(id, result.take(), hold) {
+            let (command, woken) = match self.link.hold_while(id, result.take(), hold, closed) {
                 Held::Superseded => return json!({}),
                 Held::Command(command) => (Some(command), false),
                 Held::Woken => (None, true),
@@ -3399,6 +3509,10 @@ impl Applied {
                 h.matched, h.missing, h.extra
             ));
             self.capped = poll.diverged.as_ref().is_some_and(|d| d.capped);
+        }
+        // Past what Use files gave it, or matching the tree again: its patches go whole.
+        if self.ahead.as_ref().is_some_and(|ahead| self.at.is_none_or(|at| at >= ahead.revision)) {
+            self.ahead = None;
         }
         self
     }

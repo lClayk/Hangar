@@ -44,6 +44,8 @@ pub struct Session {
     state: Mutex<State>,
     /// Set when the host kind changed, so the client hears that the tool list did.
     changed: AtomicBool,
+    /// Set once the client listed the tools (see `list_tools`).
+    listed: AtomicBool,
     /// Set once the client has the game's guidance (see `take_briefing`).
     briefed: AtomicBool,
     /// The owners holding a lane of their own (see `owners`).
@@ -88,7 +90,8 @@ impl Session {
         let info = ClientInfo { name: "unknown".into(), version: String::new() };
         let state = Mutex::new(State { info, phase: Phase::New(None) });
         let (changed, briefed, owners) = (AtomicBool::new(false), AtomicBool::new(false), Mutex::default());
-        Session { port, cwd, fixed: None, state, changed, briefed, owners, running: Mutex::new(0) }
+        let listed = AtomicBool::new(false);
+        Session { port, cwd, fixed: None, state, changed, listed, briefed, owners, running: Mutex::new(0) }
     }
 
     /// The owners holding a lane of their own on this connection, as `tools::run` notes their lane
@@ -177,6 +180,10 @@ impl Session {
         match self.connect(&state.info, None, None, wait) {
             Ok(live) => {
                 let found = live.found();
+                // Tools listed before it connected were the app's (see `host`); another host has fewer.
+                if found.2 != HostKind::App && self.listed.load(Ordering::Relaxed) {
+                    self.changed.store(true, Ordering::Relaxed);
+                }
                 state.phase = Phase::Live(Box::new(live));
                 Ok(found)
             }
@@ -315,6 +322,13 @@ impl Session {
         self.registered().map_or(HostKind::App, |registered| registered.host)
     }
 
+    /// `host`, for the tools a client lists: once the session connects to a host with fewer, the
+    /// client hears that the list changed.
+    pub fn list_tools(&self) -> HostKind {
+        self.listed.store(true, Ordering::Relaxed);
+        self.host()
+    }
+
     /// The last Studio Output line this session read (0 for none).
     pub fn output_seen(&self) -> u64 {
         match &self.state().phase {
@@ -407,10 +421,44 @@ fn connect(port: u16, register: &Register, wait: bool) -> Result<Live, String> {
         let reply = launch_app(&client, register);
         return registered(client, reply);
     }
-    let hosted = Hosted::start(port, cwd, data)?;
+    let hosted = match Hosted::start(port, cwd, data) {
+        Ok(hosted) => hosted,
+        // Another session may have just taken the port and not yet written its control file.
+        Err(error) => return join_new_host(port, register).unwrap_or(Err(error)),
+    };
     let client = Client::for_bridge(port).ok_or("The bridge this process hosts has no control file")?;
     let registered = client.call(None, register).map_err(|error| error.to_string())?;
     Ok(Live { client, registered, hosted: Some(hosted), output_seen: 0 })
+}
+
+/// How long a session that could not take the port looks for the host that just took it.
+const JOIN_WAIT: Duration = Duration::from_secs(3);
+
+/// Registers with the process that took `port` a moment ago, once its control file is there: two
+/// sessions starting at once both find no host, and one of them binds first. None when no host
+/// turns up within JOIN_WAIT, so the port is someone else's.
+fn join_new_host(port: u16, register: &Register) -> Option<Result<Live, String>> {
+    let deadline = Instant::now() + JOIN_WAIT;
+    loop {
+        if let Some(client) = Client::for_bridge(port) {
+            match client.call(None, register) {
+                Err(ClientError::NotRunning) => {}
+                reply => {
+                    let registered = reply.map_err(|error| error.to_string());
+                    return Some(registered.map(|registered| Live {
+                        client,
+                        registered,
+                        hosted: None,
+                        output_seen: 0,
+                    }));
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// How long a Hangar started by `launch_app` may take to answer: it loads the account and starts

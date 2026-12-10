@@ -59,8 +59,9 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, 
         }
     };
     let reply = &reply;
-    // Tool calls still running, by request id, with whether the client cancelled them.
-    let running: Mutex<HashMap<String, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
+    // Tool calls still running, by request id, with whether the client cancelled them. A client
+    // may reuse an id while a call with it runs, so each id holds every such call's flag.
+    let running: Mutex<HashMap<String, Vec<Arc<AtomicBool>>>> = Mutex::new(HashMap::new());
     let calls = || running.lock().unwrap_or_else(PoisonError::into_inner);
     let calls = &calls;
     thread::scope(|scope| {
@@ -73,18 +74,25 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, 
                 Ok(Value::Object(message)) if message.get("method").and_then(Value::as_str) == Some("tools/call") => {
                     let id = message.get("id").map(Value::to_string).unwrap_or_default();
                     let flag = Arc::new(AtomicBool::new(false));
-                    calls().insert(id.clone(), Arc::clone(&flag));
+                    calls().entry(id.clone()).or_default().push(Arc::clone(&flag));
                     scope.spawn(move || {
-                        CANCELLED.with(|cell| *cell.borrow_mut() = Some(flag));
+                        CANCELLED.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&flag)));
                         reply(message);
-                        calls().remove(&id);
+                        let mut calls = calls();
+                        if let Some(flags) = calls.get_mut(&id) {
+                            flags.retain(|other| !Arc::ptr_eq(other, &flag));
+                            if flags.is_empty() {
+                                calls.remove(&id);
+                            }
+                        }
                     });
                 }
                 Ok(Value::Object(message))
                     if message.get("method").and_then(Value::as_str) == Some("notifications/cancelled") =>
                 {
+                    // A notification: never answered, and one for a call that ended, or never ran, does nothing.
                     let id = message.get("params").and_then(|params| params.get("requestId")).map(Value::to_string);
-                    if let Some(flag) = id.and_then(|id| calls().get(&id).cloned()) {
+                    for flag in id.and_then(|id| calls().get(&id).cloned()).into_iter().flatten() {
                         flag.store(true, Ordering::Relaxed);
                     }
                 }
@@ -101,7 +109,9 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, 
 /// Response for one JSON-RPC request, or None for notifications.
 fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
     let id = message.get("id")?;
-    let method = message.get("method").and_then(Value::as_str).unwrap_or_default();
+    let Some(method) = message.get("method").and_then(Value::as_str) else {
+        return Some(error(id.clone(), -32600, "Invalid Request: no method"));
+    };
     let no_params = Map::new();
     let params = message.get("params").and_then(Value::as_object).unwrap_or(&no_params);
     let result = match method {
@@ -122,7 +132,7 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools::specs(session.host(), tools::can_check(session)) }),
+        "tools/list" => json!({ "tools": tools::specs(session.list_tools(), tools::can_check(session)) }),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
             let no_args = Map::new();
@@ -557,8 +567,13 @@ mod tests {
             fake.clone(),
             dir.path(),
             &[
+                // Listed before the session connects: the app's tools, until it finds this host.
+                json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list"}),
                 initialize(),
                 json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+                json!({"jsonrpc": "2.0", "id": 7}),
+                call(8, "sync", json!({})),
+                call(9, &"x".repeat(1000), json!({})),
                 call(3, "task", json!({"title": "Fix the shop"})),
                 call(4, "tree", json!({"path": "Workspace"})),
                 call(
@@ -576,9 +591,14 @@ mod tests {
             ],
         );
         assert!(replies["1"]["result"]["instructions"].as_str().unwrap().starts_with("hangar-sync serves MyGame"));
+        assert!(names(&replies["0"]).contains(&"task"));
+        assert!(replies.contains_key("notifications/tools/list_changed"), "the list shrank as it connected");
         let listed = names(&replies["2"]);
         assert!(listed.contains(&"sync") && listed.contains(&"studio_output"));
         assert!(!listed.iter().any(|name| ["task", "lane", "cloud"].contains(name)));
+        assert_eq!(replies["7"]["error"]["code"], -32600, "a request without a method");
+        assert_eq!(text(&replies["8"]), "sync needs an action: status, resolve, build, import.");
+        assert_eq!(text(&replies["9"]), format!("Unknown tool {}...", "x".repeat(80)), "no 1000-character echo");
         assert_eq!(text(&replies["3"]), "Unknown tool task");
         assert_eq!(
             text(&replies["4"]),

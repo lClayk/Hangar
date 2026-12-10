@@ -111,7 +111,7 @@ fn missing(name: &str, index: Option<&[Page]>) -> String {
         .map(|p| if p.kind == "enums" { format!("Enum.{}", p.name) } else { p.name.clone() })
         .collect();
     near.truncate(8);
-    let mut text = format!("No Roblox reference for {name}.");
+    let mut text = format!("No Roblox reference for {}.", crate::tools::brief(name));
     if !near.is_empty() {
         text.push_str(&format!(" Close: {}.", near.join(", ")));
     }
