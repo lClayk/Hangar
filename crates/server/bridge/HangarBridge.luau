@@ -113,8 +113,10 @@ local BUILD = ""
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
 local hangarPort = DEFAULT_PORT_HANGAR
+-- 127.0.0.1, where Hangar listens: Hangar ends each connection after its answer, and Studio tries
+-- localhost's IPv6 address first, so every new connection there waited 200 ms for IPv4.
 local function url(path: string): string
-	return `http://localhost:{hangarPort}/{path}`
+	return `http://127.0.0.1:{hangarPort}/{path}`
 end
 -- Ask Hangar to end this DataModel's held poll, so the next poll reports what just changed (set below,
 -- once the bridge has its id).
