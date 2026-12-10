@@ -907,6 +907,27 @@ fn an_unnamed_jsonc_default_project_is_named_after_its_folder() {
     assert_eq!(map["children"][0]["children"][0]["name"], "Inner", "the folder's own default project: {map}");
 }
 
+/// A hydrate or sourcemap tree as one line per node (its path and every field but children), so a
+/// difference shows as the first line apart instead of two whole trees.
+fn lines(node: &Value, at: &str, out: &mut Vec<String>) {
+    let here = format!("{at}/{}", node["name"].as_str().unwrap_or_default());
+    let mut fields = node.as_object().cloned().unwrap_or_default();
+    fields.remove("children");
+    out.push(format!("{here} {}", Value::Object(fields)));
+    for child in node["children"].as_array().into_iter().flatten() {
+        lines(child, &here, out);
+    }
+}
+
+fn assert_same_tree(a: &Value, b: &Value, context: &str) {
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    lines(a, "", &mut x);
+    lines(b, "", &mut y);
+    if let Some(at) = (0..x.len().max(y.len())).find(|&i| x.get(i) != y.get(i)) {
+        panic!("{context}: incremental {:?}, fresh {:?}", x.get(at), y.get(at));
+    }
+}
+
 /// Every id in a hydrate tree.
 fn ids(node: &Value, out: &mut std::collections::HashSet<String>) {
     if let Some(id) = node["id"].as_str() {
@@ -952,14 +973,11 @@ fn incremental_refreshes_match_a_fresh_load_through_random_churn() {
             let existing = files_in(&folder);
             match pick(6) {
                 0 | 1 => {
-                    // Rewrite a file there, or make a new one.
-                    let path = match existing.iter().filter(|p| !p.to_string_lossy().ends_with(".json")).count() {
-                        n if n > 0 && pick(2) == 0 => existing
-                            .iter()
-                            .filter(|p| !p.to_string_lossy().ends_with(".json"))
-                            .nth(pick(n))
-                            .unwrap()
-                            .clone(),
+                    // Rewrite a script there, or make a new one. Only scripts: a file that stops
+                    // parsing keeps its last good content, which a fresh load cannot know.
+                    let script = |p: &&PathBuf| [".luau", ".lua"].iter().any(|ext| p.to_string_lossy().ends_with(ext));
+                    let path = match existing.iter().filter(script).count() {
+                        n if n > 0 && pick(2) == 0 => existing.iter().filter(script).nth(pick(n)).unwrap().clone(),
                         _ => folder.join(format!("{}{}", names[pick(names.len())], kinds[pick(kinds.len())])),
                     };
                     if !folder.exists() {
@@ -1012,8 +1030,8 @@ fn incremental_refreshes_match_a_fresh_load_through_random_churn() {
         let patch = tree.refresh(&changed);
         let fresh = open(&root);
         let context = format!("step {step} after {changed:?}");
-        assert_eq!(tree.hydrate(), fresh.hydrate(), "{context}");
-        assert_eq!(tree.sourcemap(true), fresh.sourcemap(true), "{context}");
+        assert_same_tree(&tree.hydrate(), &fresh.hydrate(), &context);
+        assert_same_tree(&tree.sourcemap(true), &fresh.sourcemap(true), &context);
         assert_eq!(tree.errors(), fresh.errors(), "{context}");
         assert_eq!(
             common::dump(&tree.place_file(&[]).unwrap()),
