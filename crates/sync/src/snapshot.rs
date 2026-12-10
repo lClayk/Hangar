@@ -510,6 +510,9 @@ pub(crate) struct Builder<'a> {
     /// The class a project node gives the `$path` directory being read, so an init.meta.json
     /// that sets its properties without "className" can be told what to add.
     class_hint: Option<String>,
+    /// The real paths of the folders the walk followed a link out of, outermost first (see
+    /// `Builder::linked`).
+    links: Vec<PathBuf>,
 }
 
 impl<'a> Builder<'a> {
@@ -523,6 +526,7 @@ impl<'a> Builder<'a> {
             dialect,
             loading: Vec::new(),
             class_hint: None,
+            links: Vec::new(),
         }
     }
 
@@ -670,11 +674,30 @@ impl<'a> Builder<'a> {
         }
         match self.vfs.kind(path)? {
             Kind::Dir => self.dir(ctx, path),
+            Kind::Link => self.linked(ctx, path),
             Kind::File => {
                 let middleware = ctx.rule(path)?.middleware;
                 self.file(ctx, path, middleware, None)
             }
         }
+    }
+
+    /// The directory a symlink or junction leads to, as Rojo follows it, unless it leads back into
+    /// a folder the walk is in: one to its own folder would be followed until paths grow too long,
+    /// and two of them would fork the walk at every level. Such a link is left out with an error.
+    /// A folder the walk is in lies on the real path of the link's folder, or of a folder the walk
+    /// followed another link out of.
+    fn linked(&mut self, ctx: &Ctx, path: &Path) -> Option<Node> {
+        let target = std::fs::canonicalize(path).ok()?;
+        let here = std::fs::canonicalize(path.parent()?).ok()?;
+        if self.links.iter().chain([&here]).any(|folder| folder.starts_with(&target)) {
+            self.error(path, "it links to a folder that holds it, so it is not followed");
+            return None;
+        }
+        self.links.push(here);
+        let node = self.dir(ctx, path);
+        self.links.pop();
+        node
     }
 
     fn dir(&mut self, ctx: &Ctx, dir: &Path) -> Option<Node> {

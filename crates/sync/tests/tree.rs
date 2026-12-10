@@ -345,6 +345,45 @@ fn a_bad_file_keeps_its_last_good_content() {
     std::fs::write(&model, cut).unwrap();
     assert_eq!(tree.refresh(std::slice::from_ref(&model)), None);
     assert_eq!(tree.errors()[0].message, "it is damaged or incomplete");
+
+    // A header alone claiming 2^31 types and instances: rbx_binary allocated for them up front,
+    // and the failed allocation aborted the whole process.
+    let huge = b"<roblox!\x89\xff\r\n\x1a\n\0\0\xff\xff\xff\x7f\xff\xff\xff\x7f\0\0\0\0\0\0\0\0";
+    std::fs::write(&model, huge).unwrap();
+    assert_eq!(tree.refresh(std::slice::from_ref(&model)), None);
+    assert_eq!(tree.errors()[0].message, "it is damaged or incomplete");
+}
+
+/// A link to the folder `target` at `at`: a junction on Windows, which needs no privilege, else a
+/// symlink.
+fn link(target: &Path, at: &Path) {
+    #[cfg(windows)]
+    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(target).output();
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, at);
+    assert!(made.is_ok() && at.is_dir(), "could not link {}", at.display());
+}
+
+#[test]
+fn links_are_followed_but_never_back_into_a_folder_that_holds_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, outside) = (dir.path().join("src"), dir.path().join("outside"));
+    let shared = src.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let project = r#"{"name": "Game", "tree": {"$className": "DataModel", "ReplicatedStorage": {"Shared": {"$path": "src/shared"}}}}"#;
+    write(&dir.path().join("default.project.json"), project);
+    write(&shared.join("A.luau"), "return 1");
+    write(&outside.join("Out.luau"), "return 2");
+    link(&outside, &shared.join("Linked"));
+    // Followed, it would hold src, which holds it again, until paths grew too long.
+    link(&src, &shared.join("Up"));
+    let tree = open(dir.path());
+    assert!(has(&tree, "ReplicatedStorage/Shared/Linked/Out"), "a link elsewhere is followed, as Rojo does");
+    assert!(has(&tree, "ReplicatedStorage/Shared/A") && !has(&tree, "ReplicatedStorage/Shared/Up"));
+    let errors = tree.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].path.ends_with("Up") && errors[0].message.contains("not followed"), "{errors:?}");
 }
 
 #[test]
@@ -356,6 +395,36 @@ fn a_broken_project_file_keeps_the_tree() {
     assert_eq!(tree.refresh(std::slice::from_ref(&project)), None);
     assert!(has(&tree, UTIL));
     assert_eq!(tree.errors().len(), 1);
+}
+
+#[test]
+fn a_project_file_gone_and_back_takes_every_change_made_meanwhile() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let project = dir.path().join("default.project.json");
+    let text = std::fs::read_to_string(&project).unwrap();
+    std::fs::remove_file(&project).unwrap();
+    assert_eq!(tree.refresh(std::slice::from_ref(&project)), None);
+    assert!(has(&tree, UTIL), "the last tree stays");
+    let errors = tree.errors();
+    assert_eq!(errors.len(), 1, "it says why: {errors:?}");
+    assert_eq!(errors[0].path, std::path::absolute(&project).unwrap());
+
+    // Changes while it is gone, each in its own batch, as the watcher sends them.
+    let (util, new) = (dir.path().join("src/shared/Util.luau"), dir.path().join("src/shared/WhileGone.luau"));
+    write(&util, "return 'edited while gone'\n");
+    assert_eq!(tree.refresh(std::slice::from_ref(&util)), None);
+    write(&new, "return 1\n");
+    assert_eq!(tree.refresh(std::slice::from_ref(&new)), None);
+
+    write(&project, &text);
+    assert!(tree.refresh(std::slice::from_ref(&project)).is_some(), "the changes made while it was gone");
+    assert_eq!(tree.source(&id(&tree, UTIL)), Some("return 'edited while gone'\n"));
+    assert!(has(&tree, "ReplicatedStorage/Shared/WhileGone"));
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let after = dir.path().join("src/shared/After.luau");
+    write(&after, "return 2\n");
+    assert!(tree.refresh(&[after]).is_some());
 }
 
 #[test]

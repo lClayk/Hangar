@@ -486,6 +486,33 @@ fn refs_outside_a_binary_model_go_as_rojo_attributes_naming_a_rojo_id() {
 }
 
 #[test]
+fn reserved_names_and_moves_into_oneself_are_refused_with_a_reason() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let module = |t: &Tree| id(t, "ReplicatedStorage/Shared/Module");
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let mut changes: Vec<Change> = ["CONIN$", "CONOUT$", "COM¹", "lpt³"]
+            .map(|name| Change::Name { id: id(t, UTIL), name: name.into() })
+            .into();
+        let shell = model(InstanceBuilder::new("ModuleScript").with_name("Module"));
+        let inside = id(t, "ReplicatedStorage/Shared/Module/Child");
+        changes.push(Change::Moved { id: module(t), parent: module(t), model: shell.clone() });
+        changes.push(Change::Moved { id: module(t), parent: inside, model: shell });
+        changes.push(Change::Removed { id: t.root_id().to_string() });
+        changes
+    });
+    assert!(done.files.is_empty(), "{:?}", done.files);
+    let lines: Vec<String> =
+        done.skipped.iter().chain(&done.declared).map(|s| format!("{}: {}", s.instance, s.reason)).collect();
+    assert_eq!(lines.len(), 7, "{lines:?}");
+    assert!(lines[..4].iter().all(|line| line.ends_with("cannot be a file name")), "{lines:?}");
+    let into = "ReplicatedStorage/Shared/Module: it cannot move into itself or anything inside it".to_string();
+    assert_eq!(lines[4..6], [into.clone(), into], "not the OS's error, nor a deleted folder");
+    assert!(lines[6].starts_with("MyGame: it is declared in default.project.json"), "{lines:?}");
+    assert!(dir.path().join("src/shared/Module/Child.luau").is_file());
+}
+
+#[test]
 fn roblox_ts_output_is_never_written() {
     let dir = tempfile::tempdir().unwrap();
     let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel",

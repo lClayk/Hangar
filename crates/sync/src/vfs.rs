@@ -14,6 +14,9 @@ use crate::snapshot::Node;
 pub(crate) enum Kind {
     File,
     Dir,
+    /// A directory a symlink or junction in its folder's listing leads to, which may hold that
+    /// folder (see `Builder::linked`).
+    Link,
 }
 
 /// A file's parsed content.
@@ -175,9 +178,12 @@ impl Vfs {
                     .flatten()
                     .filter_map(|entry| {
                         let name = entry.file_name().into_string().ok()?;
-                        let is_dir = entry.file_type().ok()?.is_dir()
-                            || (entry.file_type().ok()?.is_symlink() && entry.path().is_dir());
-                        Some((name, if is_dir { Kind::Dir } else { Kind::File }))
+                        let kind = match entry.file_type().ok()? {
+                            kind if kind.is_dir() => Kind::Dir,
+                            kind if kind.is_symlink() && entry.path().is_dir() => Kind::Link,
+                            _ => Kind::File,
+                        };
+                        Some((name, kind))
                     })
                     .collect();
                 entries.sort();

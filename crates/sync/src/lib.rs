@@ -281,6 +281,9 @@ pub struct Tree {
     rewritten: HashMap<PathBuf, u64>,
     /// How instances writeback deleted were laid out, oldest first (see `writeback::Former`).
     formers: VecDeque<writeback::Former>,
+    /// Why the root project did not load at the last build, which kept the tree before it: listed
+    /// in `errors` until it loads again.
+    failed: Option<FileError>,
 }
 
 impl Tree {
@@ -307,19 +310,20 @@ impl Tree {
             index: OnceLock::new(),
             rewritten: HashMap::new(),
             formers: VecDeque::new(),
+            failed: None,
         };
         let Some(root) = tree.snapshot(Reach::More) else {
-            let reason = tree
-                .vfs
-                .errors()
-                .find(|(path, _)| *path == tree.project_file)
-                .map(|(_, message)| message.to_string())
-                .unwrap_or_else(|| "the file does not exist".into());
             let name = tree.project_file.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            return Err(format!("{name} does not load: {reason}"));
+            return Err(format!("{name} does not load: {}", tree.failure()));
         };
         tree.root = root;
         Ok(tree)
+    }
+
+    /// Why the root project does not load: its error, or that it is not there.
+    fn failure(&self) -> String {
+        let error = self.vfs.errors().find(|(path, _)| *path == self.project_file);
+        error.map_or_else(|| "the file does not exist".into(), |(_, message)| message.to_string())
     }
 
     /// Builds the tree over the cache, after an invalidation of `reach` (see `Reach`).
@@ -344,6 +348,10 @@ impl Tree {
                 }
             }
         }
+        self.failed = root.is_none().then(|| FileError {
+            path: self.project_file.clone(),
+            message: format!("{}; changes wait until it loads again", self.failure()),
+        });
         root
     }
 
@@ -402,6 +410,9 @@ impl Tree {
     pub fn refresh(&mut self, changed: &[PathBuf]) -> Option<Patch> {
         let changed: Vec<PathBuf> = changed.iter().map(|p| normalize(p)).collect();
         let reach = self.vfs.invalidate(&changed);
+        // While the root project fails, builds stop before reading anything, so the cache no
+        // longer holds what would tell a change apart: any change builds again.
+        let reach = if self.failed.is_some() { Reach::More } else { reach };
         if reach == Reach::Nothing {
             return None;
         }
@@ -535,6 +546,7 @@ impl Tree {
             .errors()
             .map(|(path, message)| FileError { path: path.to_path_buf(), message: message.to_string() })
             .chain(self.build_errors.iter().cloned())
+            .chain(self.failed.clone())
             .collect();
         errors.sort();
         errors.dedup();

@@ -5,9 +5,12 @@
 //!
 //! A burst too big for the OS to report one by one (a `git checkout`, `wally install`, StyLua over
 //! the tree), or a failed watch, is never lost: the next batch holds every root instead, which
-//! refreshes everything under them, and a failed watch is made again.
+//! refreshes everything under them, and a failed watch is made again. A root that is gone (its
+//! folder deleted, or the whole project) is watched through the nearest folder above it that
+//! exists, and once it is back the next batch holds it, to read it again whole.
 
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -51,25 +54,51 @@ struct Os {
     watched: Vec<(PathBuf, RecursiveMode)>,
     /// The roots last asked for, which a rescan refreshes.
     roots: Vec<PathBuf>,
+    /// Roots that did not exist or could not be watched at the last watch. Nothing reported what
+    /// changed under them meanwhile, so one watched again is read again whole.
+    missing: Vec<PathBuf>,
+    /// Watched folders whose real path differs (reached through a symlink), as (real, watched).
+    aliases: Arc<Mutex<Vec<(PathBuf, PathBuf)>>>,
 }
 
 impl Os {
-    /// Watches what `roots` needs, leaving alone what is watched already unless `again`.
-    fn watch(&mut self, roots: Vec<PathBuf>, again: bool) -> Result<(), String> {
-        let wanted = plan(&roots);
+    /// Watches what `roots` needs, leaving alone what is watched already unless `again`. Answers
+    /// the roots that came back (missing before, watched now) and the first path it could not
+    /// watch, which the next call tries again.
+    fn watch(&mut self, roots: Vec<PathBuf>, again: bool) -> (Vec<PathBuf>, Result<(), String>) {
+        let roots: Vec<PathBuf> = roots.iter().map(|root| normalize(root)).collect();
+        let (wanted, mut missing) = plan(&roots);
         for (path, mode) in &self.watched {
             if again || !wanted.contains(&(path.clone(), *mode)) {
                 let _ = self.watcher.unwatch(path);
             }
         }
-        for (path, mode) in &wanted {
-            if again || !self.watched.contains(&(path.clone(), *mode)) {
-                self.watcher.watch(path, *mode).map_err(|e| format!("Could not watch {}: {e}", path.display()))?;
+        let (mut watched, mut result) = (Vec::new(), Ok(()));
+        for (path, mode) in wanted {
+            if (again || !self.watched.contains(&(path.clone(), mode)))
+                && let Err(e) = self.watcher.watch(&path, mode)
+            {
+                if result.is_ok() {
+                    result = Err(format!("Could not watch {}: {e}", path.display()));
+                }
+                missing.extend(roots.iter().filter(|root| root.starts_with(&path)).cloned());
+                continue;
             }
+            watched.push((path, mode));
         }
-        self.watched = wanted;
-        self.roots = roots.iter().map(|root| normalize(root)).collect();
-        Ok(())
+        let back: Vec<PathBuf> =
+            self.missing.iter().filter(|root| roots.contains(root) && !missing.contains(root)).cloned().collect();
+        (self.watched, self.roots, self.missing) = (watched, roots, missing);
+        // macOS reports changes by real path (a temp folder's /var is /private/var), so changes
+        // under a symlinked folder are mapped back to the path it is watched by.
+        if cfg!(target_os = "macos") {
+            let aliases = self.watched.iter().filter_map(|(path, _)| {
+                let real = std::fs::canonicalize(path).ok().filter(|real| real != path)?;
+                Some((real, path.clone()))
+            });
+            *self.aliases.lock().unwrap_or_else(|e| e.into_inner()) = aliases.collect();
+        }
+        (back, result)
     }
 }
 
@@ -80,8 +109,6 @@ pub struct Watcher {
     os: Arc<Mutex<Os>>,
     tx: Sender<Message>,
     ignored: Arc<Mutex<HashMap<PathBuf, Instant>>>,
-    /// Watched folders whose real path differs (reached through a symlink), as (real, watched).
-    aliases: Arc<Mutex<Vec<(PathBuf, PathBuf)>>>,
     log: Log,
 }
 
@@ -109,7 +136,8 @@ impl Watcher {
             let _ = events.send(message);
         })
         .map_err(|e| format!("Could not watch files: {e}"))?;
-        let os = Arc::new(Mutex::new(Os { watcher, watched: Vec::new(), roots: Vec::new() }));
+        let os = Os { watcher, watched: Vec::new(), roots: Vec::new(), missing: Vec::new(), aliases };
+        let os = Arc::new(Mutex::new(os));
         let log: Log = Arc::default();
 
         let skip = ignored.clone();
@@ -125,11 +153,15 @@ impl Watcher {
                     if let Some(lost) = lost.take() {
                         pending.extend(rescan_roots(&rescan, &lost, &say));
                     }
-                    rewatch(&rescan, pending);
+                    let back = rewatch(&rescan, pending);
+                    pending.extend(back);
                     let mut skip = skip.lock().unwrap_or_else(|e| e.into_inner());
                     skip.retain(|_, at| at.elapsed() < IGNORE_FOR);
-                    pending.retain(|p| skip.remove(p).is_none());
+                    let ignored: Vec<PathBuf> = pending.iter().filter(|p| skip.remove(*p).is_some()).cloned().collect();
                     drop(skip);
+                    for path in ignored.iter().filter(|path| as_written(path)) {
+                        pending.remove(path);
+                    }
                     if !pending.is_empty() {
                         let batch = std::mem::take(pending).into_iter().collect();
                         // A panic handling one batch must not end this thread, or sync stops for good.
@@ -177,7 +209,7 @@ impl Watcher {
             })
             .map_err(|e| format!("Could not start the file watcher: {e}"))?;
 
-        let this = Watcher { os, tx, ignored, aliases, log };
+        let this = Watcher { os, tx, ignored, log };
         this.set_roots(roots)?;
         Ok(this)
     }
@@ -185,17 +217,11 @@ impl Watcher {
     /// Changes what is watched, for when a project's `$path`s change.
     pub fn set_roots(&self, roots: Vec<PathBuf>) -> Result<(), String> {
         let mut os = self.os.lock().unwrap_or_else(|e| e.into_inner());
-        os.watch(roots, false)?;
-        // macOS reports changes by real path (a temp folder's /var is /private/var), so changes
-        // under a symlinked folder are mapped back to the path it is watched by.
-        if cfg!(target_os = "macos") {
-            let aliases = os.watched.iter().filter_map(|(path, _)| {
-                let real = std::fs::canonicalize(path).ok().filter(|real| real != path)?;
-                Some((real, path.clone()))
-            });
-            *self.aliases.lock().unwrap_or_else(|e| e.into_inner()) = aliases.collect();
+        let (back, result) = os.watch(roots, false);
+        if !back.is_empty() {
+            let _ = self.tx.send(Message::Changed(back, false));
         }
-        Ok(())
+        result
     }
 
     /// Where to report a rescan (once per burst, from the watcher's thread): the target's log in
@@ -206,7 +232,8 @@ impl Watcher {
 
     /// Leaves the next change to `path` out of the batches, for Hangar's own writes. Only for paths
     /// the OS reports: a file written, made, deleted or renamed, not the files inside a renamed
-    /// directory. Forgotten after two seconds either way.
+    /// directory. Forgotten after two seconds either way. A file writeback wrote or deleted goes
+    /// out after all when it no longer holds what writeback left there (see `wrote`).
     pub fn ignore_next_write(&self, path: &Path) {
         self.ignored.lock().unwrap_or_else(|e| e.into_inner()).insert(normalize(path), Instant::now());
     }
@@ -220,6 +247,31 @@ impl Watcher {
     }
 }
 
+/// What writeback left at each path it just wrote: a hash of the bytes, or None for nothing there.
+/// A change to a path writeback asked to ignore still goes out when the path holds something else,
+/// so an edit saved right after Hangar's write is not dropped with it. One entry per path, each
+/// replaced by the next write there.
+static WROTE: Mutex<Option<HashMap<PathBuf, Option<u64>>>> = Mutex::new(None);
+
+/// Notes what writeback leaves at `path` (`bytes`, or None when it deletes it), as it writes there.
+pub(crate) fn wrote(path: &Path, bytes: Option<&[u8]>) {
+    let mut wrote = WROTE.lock().unwrap_or_else(|e| e.into_inner());
+    wrote.get_or_insert_default().insert(normalize(path), bytes.map(fingerprint));
+}
+
+/// Whether an ignored change at `path` was Hangar's own: the path holds what writeback noted for it
+/// (see `WROTE`), or writeback noted nothing (the sourcemap, a folder made or moved).
+fn as_written(path: &Path) -> bool {
+    let noted = WROTE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|wrote| wrote.remove(path));
+    noted.is_none_or(|expected| std::fs::read(path).ok().map(|bytes| fingerprint(&bytes)) == expected)
+}
+
+fn fingerprint(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// After lost reports: every root, to refresh everything under them. A failed watch is made again
 /// first. Logs one line saying what happened.
 fn rescan_roots(os: &Weak<Mutex<Os>>, lost: &Lost, log: &Log) -> Vec<PathBuf> {
@@ -229,7 +281,7 @@ fn rescan_roots(os: &Weak<Mutex<Os>>, lost: &Lost, log: &Log) -> Vec<PathBuf> {
         Lost::Overflow => "Too many files changed at once to report; reading every synced file again".into(),
         Lost::Failed(error) => {
             let roots = os.roots.clone();
-            match os.watch(roots, true) {
+            match os.watch(roots, true).1 {
                 Ok(()) => format!("The file watcher failed ({error}); watching again and reading every synced file"),
                 Err(again) => format!("The file watcher failed ({error}) and {again}; reading every synced file"),
             }
@@ -244,39 +296,52 @@ fn rescan_roots(os: &Weak<Mutex<Os>>, lost: &Lost, log: &Log) -> Vec<PathBuf> {
     roots
 }
 
-/// Watch again each recursively watched root among `changed`, which was deleted or made: one
-/// deleted and made again within a batch (`wally install` remaking Packages) would leave the OS
-/// watching what is gone, while the roots the tree wants look the same as before.
-fn rewatch(os: &Weak<Mutex<Os>>, changed: &BTreeSet<PathBuf>) {
-    let Some(os) = os.upgrade() else { return };
+/// Brings the watches up to date before a batch goes out, and answers the roots that came back,
+/// for the batch to read again whole (see `Os::missing`). A watched folder among `changed` was
+/// deleted or made, so it is watched again: one deleted and made again within a batch (`wally
+/// install` remaking Packages) would leave the OS watching what is gone. One gone for good is
+/// watched through the folder above it instead, and one that failed is tried again.
+fn rewatch(os: &Weak<Mutex<Os>>, changed: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    let Some(os) = os.upgrade() else { return Vec::new() };
     let mut os = os.lock().unwrap_or_else(|e| e.into_inner());
     let Os { watcher, watched, .. } = &mut *os;
-    for (path, mode) in watched.iter() {
-        if *mode == RecursiveMode::Recursive && changed.contains(path) {
+    watched.retain(|(path, _)| {
+        let stale = changed.contains(path);
+        if stale {
             let _ = watcher.unwatch(path);
-            let _ = watcher.watch(path, *mode);
         }
-    }
+        !stale
+    });
+    let roots = os.roots.clone();
+    os.watch(roots, false).0
 }
 
 /// `path` as reported, under the watched folder it belongs to when it came by a real path (see
-/// `Watcher::aliases`).
+/// `Os::aliases`).
 fn watched_path(path: &Path, aliases: &[(PathBuf, PathBuf)]) -> PathBuf {
     let mapped = aliases.iter().find_map(|(real, watched)| Some(watched.join(path.strip_prefix(real).ok()?)));
     mapped.unwrap_or_else(|| path.to_path_buf())
 }
 
-/// What to watch for `roots`: existing directories recursively, anything else through its folder,
-/// and nothing already inside a recursively watched directory.
-fn plan(roots: &[PathBuf]) -> Vec<(PathBuf, RecursiveMode)> {
+/// What to watch for `roots`, and which of them do not exist: existing directories recursively,
+/// anything else through the nearest folder above it that exists (a file's own folder, or for one
+/// that is gone, the folder that will report it or a folder on its way coming back), and nothing
+/// already inside a recursively watched directory.
+fn plan(roots: &[PathBuf]) -> (Vec<(PathBuf, RecursiveMode)>, Vec<PathBuf>) {
     let mut recursive: Vec<PathBuf> = Vec::new();
     let mut flat: Vec<PathBuf> = Vec::new();
+    let mut missing: Vec<PathBuf> = Vec::new();
     for root in roots {
         let root = normalize(root);
         if root.is_dir() {
             recursive.push(root);
-        } else if let Some(parent) = root.parent().filter(|p| p.is_dir()) {
-            flat.push(parent.to_path_buf());
+            continue;
+        }
+        if let Some(folder) = root.ancestors().skip(1).find(|folder| folder.is_dir()) {
+            flat.push(folder.to_path_buf());
+        }
+        if !root.exists() {
+            missing.push(root);
         }
     }
     recursive.sort();
@@ -286,11 +351,12 @@ fn plan(roots: &[PathBuf]) -> Vec<(PathBuf, RecursiveMode)> {
     flat.sort();
     flat.dedup();
     flat.retain(|p| !recursive.iter().any(|r| p.starts_with(r)));
-    recursive
+    let watches = recursive
         .into_iter()
         .map(|p| (p, RecursiveMode::Recursive))
         .chain(flat.into_iter().map(|p| (p, RecursiveMode::NonRecursive)))
-        .collect()
+        .collect();
+    (watches, missing)
 }
 
 #[cfg(test)]
@@ -329,5 +395,63 @@ mod tests {
         while !seen.contains(&edit) {
             seen.extend(rx.recv_timeout(Duration::from_secs(5)).expect("changes arrive after a rewatch"));
         }
+    }
+
+    #[test]
+    fn a_root_gone_is_watched_from_the_folder_above_and_read_whole_once_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = normalize(dir.path());
+        let game = base.join("game");
+        let roots = vec![game.join("src"), game.join("default.project.json")];
+        let make = || {
+            std::fs::create_dir_all(&roots[0]).unwrap();
+            std::fs::write(&roots[1], "{}").unwrap();
+        };
+        make();
+        let watcher = notify::recommended_watcher(|_: notify::Result<notify::Event>| {}).unwrap();
+        let os = Os { watcher, watched: Vec::new(), roots: Vec::new(), missing: Vec::new(), aliases: Arc::default() };
+        let os = Arc::new(Mutex::new(os));
+        let watched = || os.lock().unwrap().watched.clone();
+        assert_eq!(os.lock().unwrap().watch(roots.clone(), false), (Vec::new(), Ok(())));
+
+        // The whole project deleted: the folder above it reports it coming back.
+        std::fs::remove_dir_all(&game).unwrap();
+        assert!(rewatch(&Arc::downgrade(&os), &BTreeSet::from([game.clone(), roots[0].clone()])).is_empty());
+        assert_eq!(watched(), [(base, RecursiveMode::NonRecursive)]);
+
+        // Back: watched again, and read again whole, as nothing reported what changed meanwhile.
+        make();
+        assert_eq!(rewatch(&Arc::downgrade(&os), &BTreeSet::from([game.clone()])), roots);
+        assert_eq!(watched(), [(roots[0].clone(), RecursiveMode::Recursive), (game, RecursiveMode::NonRecursive)]);
+        assert!(rewatch(&Arc::downgrade(&os), &BTreeSet::new()).is_empty(), "once");
+    }
+
+    #[test]
+    fn an_edit_right_after_writeback_wrote_the_file_still_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = normalize(dir.path());
+        std::fs::write(root.join("default.project.json"), r#"{"name": "Game", "tree": {"$path": "src"}}"#).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let (ours, theirs) = (root.join("src").join("Ours.luau"), root.join("src").join("Theirs.luau"));
+        for file in [&ours, &theirs] {
+            std::fs::write(file, "return 0").unwrap();
+        }
+        let mut tree = crate::Tree::open(&root.join("default.project.json")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let watcher = Watcher::new(vec![root.join("src")], move |paths| {
+            let _ = tx.send(paths);
+        })
+        .unwrap();
+        let edit =
+            |file: &PathBuf| crate::Change::Source { id: tree.made_from(file)[0].clone(), source: "return 1".into() };
+        let changes = [edit(&ours), edit(&theirs)];
+        tree.write_back(&changes, None, &|path| watcher.ignore_next_write(path));
+        // The user saves over one of them before the watcher's batch goes out.
+        std::fs::write(&theirs, "return 'mine'").unwrap();
+        let mut seen = Vec::new();
+        while !seen.contains(&theirs) {
+            seen.extend(rx.recv_timeout(Duration::from_secs(5)).expect("the user's edit arrives"));
+        }
+        assert!(!seen.contains(&ours), "writeback's own write stays out: {seen:?}");
     }
 }

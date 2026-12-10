@@ -21,13 +21,79 @@ pub const ID_ATTRIBUTE: &str = "HangarId";
 /// back as an edit, and writeback drops it from anything it writes.
 pub const PIVOT_ATTRIBUTE: &str = "__HangarPivot";
 
-/// Reads a binary model or place. rbx_binary panics on some damaged files, such as one cut short
-/// mid-save; that is an error here, so a bad file never takes down the thread reading it.
+/// Reads a binary model or place. A damaged file is an error, never a crash: one whose counts its
+/// length cannot hold is refused before rbx_binary sees it (see `counts_fit`), and rbx_binary's
+/// panics on others, such as a file cut short mid-save, are caught without a word on stderr.
 pub fn read_binary(bytes: &[u8]) -> Result<WeakDom, String> {
-    match std::panic::catch_unwind(|| rbx_binary::from_reader(bytes)) {
-        Ok(read) => read.map_err(|e| e.to_string()),
-        Err(_) => Err("it is damaged or incomplete".into()),
+    const DAMAGED: &str = "it is damaged or incomplete";
+    if !counts_fit(bytes) {
+        return Err(DAMAGED.into());
     }
+    match quietly(|| rbx_binary::from_reader(bytes)) {
+        Ok(read) => read.map_err(|e| e.to_string()),
+        Err(_) => Err(DAMAGED.into()),
+    }
+}
+
+/// Whether a binary file's counts fit its length. rbx_binary allocates up front from its header's
+/// type and instance counts and from each chunk's sizes, and an allocation too big to make aborts
+/// the process, which no catch_unwind stops. The bounds are the format's own, so no file that
+/// reads is refused: each type has an INST chunk, each instance takes 4 bytes of one, and a chunk
+/// decompresses to at most 255 times its LZ4 size or 32768 times its zstd size. Anything that is
+/// not a binary file passes, for rbx_binary to refuse.
+fn counts_fit(bytes: &[u8]) -> bool {
+    let Some(header) = bytes.get(..32).filter(|header| header.starts_with(b"<roblox!")) else { return true };
+    let u32_at = |data: &[u8], at: usize| u64::from(u32::from_le_bytes([0, 1, 2, 3].map(|i| data[at + i])));
+    let (types, instances) = (u32_at(header, 16), u32_at(header, 20));
+    let (mut inst_chunks, mut referents) = (0u64, 0u64);
+    let mut rest = &bytes[32..];
+    // Each chunk: a name, its compressed size (0 when stored as it is), its size, 4 reserved bytes.
+    while let Some(chunk) = rest.get(..16) {
+        let (name, compressed, len) = (&chunk[..4], u32_at(chunk, 4), u32_at(chunk, 8));
+        let stored = if compressed == 0 { len } else { compressed };
+        let end = 16 + stored as usize;
+        let Some(data) = rest.get(16..end) else { return false };
+        if compressed != 0 {
+            let ratio = if data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) { 32_768 } else { 255 };
+            if data.len() < 4 || len > compressed * ratio {
+                return false;
+            }
+        }
+        match name {
+            // A type id, a name's length, a format byte and a count, then a referent per instance.
+            b"INST" => {
+                inst_chunks += 1;
+                referents += len.saturating_sub(13) / 4;
+            }
+            b"END\0" => break,
+            _ => {}
+        }
+        rest = &rest[end..];
+    }
+    types <= inst_chunks && instances <= referents
+}
+
+/// Runs `read`, catching a panic without the panic hook seeing it: a damaged file is an error
+/// (see `read_binary`), not a crash for stderr or the app's log. The hook installed first wraps
+/// whatever hook was there, and stays quiet only on a thread inside this call.
+fn quietly<T>(read: impl FnOnce() -> T + std::panic::UnwindSafe) -> std::thread::Result<T> {
+    thread_local! {
+        static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let loud = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // try_with: a panic while thread locals are torn down must still be told.
+            if !QUIET.try_with(std::cell::Cell::get).unwrap_or(false) {
+                loud(info);
+            }
+        }));
+    });
+    QUIET.with(|quiet| quiet.set(true));
+    let result = std::panic::catch_unwind(read);
+    QUIET.with(|quiet| quiet.set(false));
+    result
 }
 
 /// A place file to build on with [`DomBuilder::overlay`], binary or XML, without the markers a
@@ -980,6 +1046,27 @@ mod tests {
         assert_eq!(stamped(&dom, built), None);
         let properties = &dom.get_by_ref(built).unwrap().properties;
         assert_eq!(properties.get(&"NeedsPivotMigration".into()), Some(&Variant::Bool(false)));
+    }
+
+    #[test]
+    fn counts_a_binary_file_cannot_hold_are_refused_before_reading() {
+        let mut folder = Node::new("Folder", "Folder");
+        folder.children.push(Arc::new(Node::new("Part", "Part")));
+        let good = model(&folder, None, true).unwrap();
+        assert!(counts_fit(&good));
+        let with = |at: usize, value: u32| {
+            let mut bytes = good.clone();
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            bytes
+        };
+        // The header's type and instance counts, which rbx_binary allocates for before reading on.
+        for at in [16, 20] {
+            assert_eq!(read_binary(&with(at, 0x7fff_ffff)).err().as_deref(), Some("it is damaged or incomplete"));
+        }
+        // The first chunk's stored size past the end, and its size past what it can decompress to.
+        assert!(!counts_fit(&with(32 + 4, 0x7fff_ffff)));
+        assert!(!counts_fit(&with(32 + 8, u32::MAX)));
+        assert!(counts_fit(b"<roblox version=\"4\"></roblox>"), "not binary: rbx_binary says what is wrong");
     }
 
     #[test]

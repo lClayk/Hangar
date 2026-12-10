@@ -3,13 +3,14 @@
 //! and protocol as the app (`hangar_server`); see docs/sync.md.
 
 use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use hangar_control::{Client, ClientError, ClientInfo, ControlServer, ImportFolder, Register, SyncCall, SyncReply};
-use hangar_core::discover::project_file;
+use hangar_core::discover::{project_file, project_files};
 use hangar_server::{Attach, BRIDGE_PORT, Connection, Event, Host, OutputBatch, Poll, Route, Server, TargetId, plugin};
 use hangar_sync::{Format, PlaceRules, ProjectInfo, Tree, Watcher, is_project_file, project_info};
 
@@ -96,6 +97,9 @@ impl Args {
                 parsed.switches.insert(name.into());
             } else if name.starts_with('-') {
                 return Err(format!("Unknown option {name}. See hangar-sync --help."));
+            } else if !parsed.positional.is_empty() {
+                // Every command takes one folder or project at most.
+                return Err(format!("Unexpected argument {arg}. See hangar-sync --help."));
             } else {
                 parsed.positional.push(arg.clone());
             }
@@ -110,7 +114,7 @@ impl Args {
     }
 
     /// The first positional as a project: a folder with a Rojo project file, or the file. Answers
-    /// the folder and the file's name.
+    /// the folder and the file's name. A folder with several and no default one must be named.
     fn project(&self) -> Result<(PathBuf, String), String> {
         let path = self.folder()?;
         if path.is_file() {
@@ -122,6 +126,16 @@ impl Args {
             return Ok((folder, name));
         }
         let file = project_file(&path)?;
+        let all = project_files(&path);
+        if all.len() > 1 && !file.starts_with("default.") {
+            let first = path.join(&all[0]);
+            return Err(format!(
+                "{} has several project files ({}); name one, as in {}",
+                path.display(),
+                all.join(", "),
+                first.display()
+            ));
+        }
         Ok((path, file))
     }
 
@@ -133,8 +147,12 @@ impl Args {
     }
 }
 
+/// The data folder, made if it is missing, so a folder that cannot be one (a file, say) is named
+/// here rather than failing a write somewhere later without its path.
 fn data_dir() -> Result<PathBuf, String> {
-    hangar_core::data_dir().ok_or_else(|| "No data folder found; set HANGAR_DATA_DIR".into())
+    let dir = hangar_core::data_dir().ok_or("No data folder found; set HANGAR_DATA_DIR")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not use the data folder {}: {e}", dir.display()))?;
+    Ok(dir)
 }
 
 /// Where this CLI's servers keep their journals and renders: `cli` in the data folder, which the
@@ -197,8 +215,22 @@ impl Host for Cli {
     }
 }
 
-fn in_use(port: u16, error: std::io::Error) -> String {
+fn in_use(port: u16, error: impl std::fmt::Display) -> String {
     format!("Port {port} is taken ({error}). The Hangar app may hold it; pick another with --port.")
+}
+
+/// Listens on `port`, refusing it when another program already answers there on any loopback
+/// address: listening on 127.0.0.1 succeeds beside one on 0.0.0.0 or ::1, and Studio may reach
+/// that one instead. A listener answers at once; Windows takes seconds to refuse a closed port,
+/// hence the short wait.
+fn listen(server: &Arc<Server>, port: u16) -> Result<(), String> {
+    let taken = [SocketAddr::from((Ipv4Addr::LOCALHOST, port)), SocketAddr::from((Ipv6Addr::LOCALHOST, port))]
+        .into_iter()
+        .find(|address| TcpStream::connect_timeout(address, Duration::from_millis(100)).is_ok());
+    if let Some(address) = taken {
+        return Err(in_use(port, format!("something answers on {address}")));
+    }
+    server.listen(port).map_err(|e| in_use(port, e))
 }
 
 /// Serve the project until Ctrl+C: two-way sync, a live sourcemap.json, and the control API for
@@ -210,7 +242,7 @@ fn serve(args: Args) -> Result<(), String> {
     let id = TargetId::place(&name);
     let cli = Cli { target: Some(id.clone()), name: name.clone(), places, refused: Mutex::default() };
     let server = Server::new(server_dir()?, cli);
-    server.listen(port).map_err(|e| in_use(port, e))?;
+    listen(&server, port)?;
     server.add_target(&id, &folder, Some(file.clone()));
     server.start(&id)?;
     let control = ControlServer::start_for_bridge(Arc::new(Attach::new(Arc::clone(&server), id.clone())), port)
@@ -318,6 +350,9 @@ const PROJECT_TEMPLATE: &str = r#"{
 /// Make a Rojo project in `folder`: a project file and a script each for the server, the client
 /// and shared code. Refuses a folder that already has a project.
 fn init(folder: PathBuf) -> Result<(), String> {
+    if folder.is_file() {
+        return Err(format!("{} is a file, not a folder", folder.display()));
+    }
     if project_file(&folder).is_ok() {
         return Err(format!("{} already has a Rojo project", folder.display()));
     }
@@ -335,7 +370,8 @@ fn init(folder: PathBuf) -> Result<(), String> {
         if path.exists() {
             continue;
         }
-        std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| e.to_string())?;
+        let parent = path.parent().expect("has a parent");
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not make {}: {e}", parent.display()))?;
         std::fs::write(&path, contents).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
     }
     println!("Made {name} in {}. Next: hangar-sync serve", folder.display());
@@ -364,7 +400,7 @@ fn import(args: Args) -> Result<(), String> {
     }
     let cli = Cli { target: None, name: name.clone(), places: PlaceRules::default(), refused: Mutex::default() };
     let server = Server::new(server_dir()?, cli);
-    server.listen(port).map_err(|e| in_use(port, e))?;
+    listen(&server, port)?;
     println!("Waiting for Studio: click Hangar in its toolbar, then Connect on port {port}.");
     server.wait_until(Duration::from_secs(24 * 3600), || call.pick(&server.studios()).is_ok());
     let studio = call.pick(&server.studios())?;
@@ -404,7 +440,11 @@ fn import_in_session(client: &Client, call: &ImportFolder) -> Result<SyncReply, 
     let SyncReply::Status { studios, .. } = client.call(Some(session), &SyncCall::Status)? else {
         return Err(ClientError::Unreachable("an unexpected reply".into()));
     };
-    let studio = call.pick(&studios).map_err(|error| ClientError::Refused(hangar_control::ControlError::bad(error)))?;
+    let refused = |error: String| ClientError::Refused(hangar_control::ControlError::bad(error));
+    if studios.is_empty() {
+        return Err(refused("No Studio is connected to the server on this port. Connect one first.".into()));
+    }
+    let studio = call.pick(&studios).map_err(refused)?;
     let import = SyncCall::Import { studio, path: call.folder.clone(), name: Some(call.name.clone()) };
     client.call(Some(session), &import)
 }
@@ -428,7 +468,9 @@ mod tests {
         assert!(tree.errors().is_empty());
         assert!(!tree.build(Format::Rbxl).unwrap().is_empty());
         assert_eq!(project_info(&folder.join("default.project.json")).unwrap().name, "MyGame");
-        assert!(init(folder).is_err());
+        assert!(init(folder.clone()).is_err());
+        let file = folder.join("default.project.json");
+        assert_eq!(init(file.clone()), Err(format!("{} is a file, not a folder", file.display())));
     }
 
     #[test]
@@ -440,5 +482,33 @@ mod tests {
         assert!(parsed.switches.contains("--watch"));
         assert!(Args::parse(&args, &[], &["--watch"]).is_err(), "-o is not an option here");
         assert!(Args::parse(&["--port".into()], &["--port"], &[]).is_err(), "a value is missing");
+        assert!(Args::parse(&["game".into(), "extra".into()], &[], &[]).is_err(), "one project at most");
+    }
+
+    #[test]
+    fn a_folder_of_several_projects_without_a_default_needs_one_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel"}}"#;
+        for file in ["lobby.project.json", "match.project.json"] {
+            std::fs::write(dir.path().join(file), project).unwrap();
+        }
+        let args = |path: &Path| Args { positional: vec![path.to_string_lossy().into_owned()], ..Args::default() };
+        let error = args(dir.path()).project().unwrap_err();
+        assert!(error.contains("lobby.project.json, match.project.json"), "{error}");
+        let named = args(&dir.path().join("match.project.json")).project().unwrap();
+        assert_eq!(named.1, "match.project.json");
+        std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+        assert_eq!(args(dir.path()).project().unwrap().1, "default.project.json", "Rojo's default wins");
+    }
+
+    #[test]
+    fn a_port_held_on_another_loopback_address_is_taken() {
+        // Bound to ::1 only, the server's own 127.0.0.1 would bind beside it.
+        let Ok(other) = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else { return };
+        let port = other.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let cli = Cli { target: None, name: "MyGame".into(), places: PlaceRules::default(), refused: Mutex::default() };
+        let error = listen(&Server::new(dir.path().to_path_buf(), cli), port).unwrap_err();
+        assert!(error.starts_with(&format!("Port {port} is taken")), "{error}");
     }
 }
