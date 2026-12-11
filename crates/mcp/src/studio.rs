@@ -286,7 +286,8 @@ fn newest(
     limit: u32,
     level: Option<Level>,
 ) -> Result<(Vec<OutputLine>, bool), String> {
-    let mut lines = session.call(&ReadOutput { after, limit: Some(limit + 1), level, oldest: false })?.lines;
+    let mut lines =
+        session.call(&ReadOutput { after, limit: Some(limit.saturating_add(1)), level, oldest: false })?.lines;
     let cut = lines.len() > limit as usize;
     if cut {
         lines = lines.split_off(lines.len() - limit as usize);
@@ -1877,7 +1878,7 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
 fn numbered(source: &str, from: Option<usize>, to: Option<usize>) -> String {
     let lines: Vec<&str> = source.lines().collect();
     let from = from.unwrap_or(1).max(1);
-    let to = to.unwrap_or(lines.len()).min(lines.len()).min(from + MAX_READ_LINES - 1);
+    let to = to.unwrap_or(lines.len()).min(lines.len()).min(from.saturating_add(MAX_READ_LINES - 1));
     let mut out = String::new();
     for (index, text) in lines.iter().enumerate().take(to).skip(from - 1) {
         let _ = writeln!(out, "{:>4}  {text}", index + 1);
@@ -1941,7 +1942,7 @@ fn edited(before: &str, call: &ScriptCall) -> Result<String, String> {
                 lines.pop();
             }
             let end = end.unwrap_or(*start);
-            if *start == 0 || *start > lines.len() + 1 || end + 1 < *start || end > lines.len() {
+            if *start == 0 || *start > lines.len() + 1 || end.saturating_add(1) < *start || end > lines.len() {
                 return Err(format!(
                     "The script has {} lines: start goes from 1 to {}, end from start - 1 (insert) to {}",
                     lines.len(),
