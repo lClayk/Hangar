@@ -348,6 +348,26 @@ fn a_nested_project_without_emit_legacy_scripts_takes_rojos_default_not_its_pare
 }
 
 #[test]
+fn a_nested_project_does_not_take_its_parents_sync_rules() {
+    // As in Rojo: a project's syncRules apply to its own files, not to a nested project's.
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(
+        &project,
+        r#"{"name": "Game", "syncRules": [{"pattern": "*.story.luau", "use": "ignore"}],
+            "tree": {"$className": "Folder", "Own": {"$path": "own"}, "Package": {"$path": "package"}}}"#,
+    );
+    for folder in ["own", "package/src"] {
+        std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        write(&dir.path().join(folder).join("Button.story.luau"), "return {}");
+    }
+    write(&dir.path().join("package/default.project.json"), r#"{"name": "Package", "tree": {"$path": "src"}}"#);
+    let tree = Tree::open(&project).unwrap();
+    assert!(!has(&tree, "Own/Button.story"));
+    assert!(has(&tree, "Package/Button.story"));
+}
+
+#[test]
 fn a_missing_optional_path_leaves_out_only_a_node_with_no_class_of_its_own() {
     // As Rojo: the node stays when its class comes from $className or its name (a service).
     let dir = tempfile::tempdir().unwrap();

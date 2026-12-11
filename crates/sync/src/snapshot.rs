@@ -288,8 +288,9 @@ type ArgonRule = (&'static str, &'static str, Middleware, Option<&'static str>, 
 
 /// Whose rules turn files into instances. Hangar reads a project as Rojo does, unless Argon syncs
 /// the place. Argon has built-in rules of its own (`ARGON_RULES`), a project's `syncRules` replace
-/// them rather than coming first, and a nested project starts afresh rather than adding its rules
-/// and `ignoreGlobs` to its parent's. In both, a nested project's `emitLegacyScripts` is its own.
+/// them rather than coming first, and a nested project starts afresh rather than adding its
+/// `ignoreGlobs` to its parent's. In both, a nested project's `syncRules` and `emitLegacyScripts`
+/// are its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect {
     Rojo,
@@ -409,9 +410,10 @@ impl Ctx {
             // Argon: the project's rules alone, even when Hangar skips them all, else its built-ins.
             Dialect::Argon if project.sync_rules.is_empty() => Arc::new(argon_rules()),
             Dialect::Argon => Arc::new(rules),
-            Dialect::Rojo if rules.is_empty() => self.rules.clone(),
+            // Rojo: the project's rules, then the built-ins (no base); not its parent's.
+            Dialect::Rojo if rules.is_empty() && self.rules.iter().all(|r| r.base.is_none()) => self.rules.clone(),
             Dialect::Rojo => {
-                rules.extend(self.rules.iter().map(|r| Rule {
+                rules.extend(self.rules.iter().filter(|r| r.base.is_none()).map(|r| Rule {
                     glob: r.glob.clone(),
                     child: r.child.clone(),
                     exclude: r.exclude.clone(),
