@@ -144,7 +144,13 @@ impl Session {
     pub fn file(&self, file: &str) -> Option<PathBuf> {
         let folder = self.folder();
         let path = folder.join(file);
-        [folder, self.cwd.clone(), std::env::temp_dir()].iter().find_map(|root| hangar_sync::inside(root, &path))
+        let mut roots = vec![folder, self.cwd.clone(), std::env::temp_dir()];
+        // The system's temp folder on macOS is $TMPDIR, under /var/folders, but agents keep scratch
+        // files in /tmp there as on Linux.
+        if cfg!(unix) {
+            roots.extend(["/tmp", "/private/tmp"].map(PathBuf::from));
+        }
+        roots.iter().find_map(|root| hangar_sync::inside(root, &path))
     }
 
     /// Records the MCP client and connects, without waiting for a Hangar app it has to start.
@@ -596,5 +602,9 @@ mod tests {
         assert_eq!(session.file(&scratch.to_string_lossy()), Some(scratch));
         assert_eq!(session.file("../Elsewhere/profile.json"), None);
         assert_eq!(session.file(&format!("{root}Elsewhere/profile.json")), None);
+        if cfg!(unix) {
+            assert_eq!(session.file("/tmp/agent/model.rbxm"), Some(PathBuf::from("/tmp/agent/model.rbxm")));
+            assert_eq!(session.file("/private/tmp/model.rbxm"), Some(PathBuf::from("/private/tmp/model.rbxm")));
+        }
     }
 }
