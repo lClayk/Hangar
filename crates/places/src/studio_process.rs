@@ -22,9 +22,6 @@ mod platform {
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
     };
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-    };
     use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
@@ -226,17 +223,10 @@ mod platform {
     /// The running Studios a process started, at any depth.
     fn descendants(root: u32) -> Vec<u32> {
         let mut processes = Vec::new(); // (process, parent)
-        // SAFETY: a snapshot of the process list, read with a correctly sized entry and closed below.
-        unsafe {
-            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return Vec::new() };
-            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-            while more {
-                processes.push((entry.th32ProcessID, entry.th32ParentProcessID));
-                more = Process32NextW(snapshot, &mut entry).is_ok();
-            }
-            let _ = CloseHandle(snapshot);
-        }
+        crate::procs::each_process(|entry| {
+            processes.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            false
+        });
         let mut found = vec![root];
         let mut next = 0;
         while let Some(&parent) = found.get(next) {

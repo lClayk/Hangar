@@ -19,8 +19,8 @@ pub fn no_window(command: &mut Command) {
 
 #[cfg(windows)]
 pub use platform::{
-    Job, children, clients_of, connection_owner, kill_process, listeners, parent_process, process_name, studio_pids,
-    wait_exit,
+    Job, children, clients_of, connection_owner, each_process, kill_process, listeners, parent_process, process_name,
+    studio_pids, wait_exit,
 };
 
 #[cfg(target_os = "macos")]
@@ -39,7 +39,12 @@ pub fn children(pid: u32) -> Vec<u32> {
 
 /// Whether `pid` is a running Roblox Studio.
 pub fn is_studio(pid: u32) -> bool {
-    process_name(pid).is_some_and(|name| name.to_lowercase().starts_with("robloxstudio"))
+    process_name(pid).is_some_and(|name| studio_name(&name))
+}
+
+/// Whether an executable file name is Roblox Studio's.
+fn studio_name(name: &str) -> bool {
+    name.to_lowercase().starts_with("robloxstudio")
 }
 
 /// The running Roblox Studios, in any session of this user.
@@ -167,64 +172,55 @@ mod platform {
         Path::new(&path).file_name().map(|name| name.to_string_lossy().into_owned())
     }
 
-    /// The running Roblox Studios, by the image names in one process snapshot.
-    pub fn studio_pids() -> Vec<u32> {
+    /// Walk one snapshot of the running processes until `visit` answers true.
+    pub fn each_process(mut visit: impl FnMut(&PROCESSENTRY32W) -> bool) {
         // SAFETY: a snapshot read with a correctly sized entry, closed below.
         unsafe {
-            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return Vec::new() };
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return };
             let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
             let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-            let mut found = Vec::new();
-            while more {
-                let length = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
-                if name.to_lowercase().starts_with("robloxstudio") {
-                    found.push(entry.th32ProcessID);
-                }
+            while more && !visit(&entry) {
                 more = Process32NextW(snapshot, &mut entry).is_ok();
             }
             close(snapshot);
-            found
         }
+    }
+
+    /// The running Roblox Studios, by the image names in one process snapshot.
+    pub fn studio_pids() -> Vec<u32> {
+        let mut found = Vec::new();
+        each_process(|entry| {
+            let length = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+            if super::studio_name(&String::from_utf16_lossy(&entry.szExeFile[..length])) {
+                found.push(entry.th32ProcessID);
+            }
+            false
+        });
+        found
     }
 
     /// The process that started a running one, or None.
     pub fn parent_process(pid: u32) -> Option<u32> {
-        // SAFETY: a snapshot read with a correctly sized entry, closed below.
-        unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
-            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-            let mut parent = None;
-            while more {
-                if entry.th32ProcessID == pid {
-                    parent = Some(entry.th32ParentProcessID);
-                    break;
-                }
-                more = Process32NextW(snapshot, &mut entry).is_ok();
+        let mut parent = None;
+        each_process(|entry| {
+            if entry.th32ProcessID == pid {
+                parent = Some(entry.th32ParentProcessID);
             }
-            close(snapshot);
-            parent
-        }
+            parent.is_some()
+        });
+        parent
     }
 
     /// The running processes `pid` started. Windows keeps a process's parent ID after the parent
     /// exits, so this finds them even then.
     pub fn children(pid: u32) -> Vec<u32> {
         let mut children = Vec::new();
-        // SAFETY: a snapshot read with a correctly sized entry, closed below.
-        unsafe {
-            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return children };
-            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-            while more {
-                if entry.th32ParentProcessID == pid && entry.th32ProcessID != pid {
-                    children.push(entry.th32ProcessID);
-                }
-                more = Process32NextW(snapshot, &mut entry).is_ok();
+        each_process(|entry| {
+            if entry.th32ParentProcessID == pid && entry.th32ProcessID != pid {
+                children.push(entry.th32ProcessID);
             }
-            close(snapshot);
-        }
+            false
+        });
         children
     }
 
