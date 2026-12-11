@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use hangar_control::{
     Action, ActionReply, ActionRequest, ApprovalId, DivergenceKind, GetSkill, HostKind, Lane, LaneCall, Level,
@@ -73,6 +74,12 @@ impl Offered {
 }
 
 const CONTEXT: &str = "edit (default), or a running playtest's server or client";
+
+/// `all`, built once: tools/list and every tool call read it.
+fn cached() -> &'static [(Offered, Value)] {
+    static ALL: OnceLock<Vec<(Offered, Value)>> = OnceLock::new();
+    ALL.get_or_init(all)
+}
 
 /// Every tool with who offers it, in the order agents see them.
 fn all() -> Vec<(Offered, Value)> {
@@ -762,10 +769,11 @@ pub fn specs(host: HostKind, check: bool) -> Vec<Value> {
     let owner = json!({"type": "string", "maxLength": hangar_control::MAX_OWNER, "pattern": "^[A-Za-z0-9_-]+$",
         "description": "Your own short key, such as your name, when subagents share this connection"});
     let game = json!({"type": "string", "description": "Outside every game folder: the game to work in, by its name from places. You, and subagents sharing this connection, then work in its folder"});
-    all()
-        .into_iter()
+    cached()
+        .iter()
         .filter(|(offered, spec)| offered.by(host) && (check || spec["name"] != "check"))
-        .map(|(_, mut spec)| {
+        .map(|(_, spec)| {
+            let mut spec = spec.clone();
             if host == HostKind::App
                 && OWNED.iter().any(|name| spec["name"] == *name)
                 && let Some(properties) = spec["inputSchema"]["properties"].as_object_mut()
@@ -877,7 +885,7 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<Reply, String> 
 /// `run`, its reply whole.
 fn run_whole(session: &Session, name: &str, args: &Args) -> Result<Reply, String> {
     let host = session.host();
-    let offered = all().into_iter().find(|(_, spec)| spec["name"] == name).map(|(offered, _)| offered);
+    let offered = cached().iter().find(|(_, spec)| spec["name"] == name).map(|(offered, _)| *offered);
     // `check` is listed only where it can run (see `specs`).
     if !offered.is_some_and(|offered| offered.by(host)) || (name == "check" && !can_check(session)) {
         return Err(format!("Unknown tool {}", brief(name)));
