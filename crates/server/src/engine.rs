@@ -93,9 +93,6 @@ pub const CHOOSE_BRIDGE: u32 = 7;
 /// The first bridge version with Hangar MCP's Studio tools (Tools.luau), and whose Luau sends its
 /// edits back before answering, so a reply can say which files they wrote.
 pub const TOOLS_BRIDGE: u32 = 8;
-/// The first bridge with Studio tool batches, `children` in create, `paths` in set and move, and
-/// `unset` (attributes to remove).
-pub const BATCH_BRIDGE: u32 = 9;
 /// The first bridge that sets a service's properties from files (`properties` in a patch); an
 /// older one skips them, so its Studio is shown as needing the update.
 pub const PROPERTIES_BRIDGE: u32 = 11;
@@ -1698,9 +1695,9 @@ impl Server {
             // and asks again. The barrier waits for the poll that says how it went (`hydrating`).
             (b.sync.at, b.sync.sent, b.sync.hydrating, b.sync.ahead) = (Some(revision), None, true, None);
             b.sync.outdated |= !states;
-            answer.insert("hydrate".into(), tree.get("children").cloned().unwrap_or_else(|| json!([])));
+            answer.insert("hydrate".into(), tree.get_mut("children").map(Value::take).unwrap_or_else(|| json!([])));
             // What the nodes' states cover, empty for a bridge before STATE_BRIDGE.
-            answer.insert("hydrateKeys".into(), tree.get("keySets").cloned().unwrap_or_else(|| json!([])));
+            answer.insert("hydrateKeys".into(), tree.get_mut("keySets").map(Value::take).unwrap_or_else(|| json!([])));
         } else {
             answer.insert("owned".into(), tree);
         }
@@ -1967,23 +1964,24 @@ impl Server {
                      use the files."
                 ));
             }
+            let bridges = state.bridges_of(id, Context::Edit, &self.link);
             let keys: Vec<String> = match keys.is_empty() {
                 // No keys: every divergence.
-                true => state
-                    .bridges_of(id, Context::Edit, &self.link)
-                    .iter()
-                    .flat_map(|(_, b)| b.diverged.iter().map(|d| d.key.clone()))
-                    .collect(),
+                true => bridges.iter().flat_map(|(_, b)| b.diverged.iter().map(|d| d.key.clone())).collect(),
                 false => keys.to_vec(),
             };
+            // Each key's first divergence, in the order of the bridges.
+            let mut listed: HashMap<&str, (u64, &Divergence)> = HashMap::new();
+            for (bridge, b) in &bridges {
+                for d in &b.diverged {
+                    listed.entry(d.key.as_str()).or_insert((*bridge, d));
+                }
+            }
             let mut by_bridge: BTreeMap<u64, Vec<Divergence>> = BTreeMap::new();
             for key in &keys {
-                let found = state
-                    .bridges_of(id, Context::Edit, &self.link)
-                    .into_iter()
-                    .find_map(|(bridge, b)| b.diverged.iter().find(|d| d.key == *key).map(|d| (bridge, d.clone())));
-                let (bridge, divergence) = found.ok_or_else(|| format!("{id} has no divergence {key}"))?;
-                by_bridge.entry(bridge).or_default().push(divergence);
+                let (bridge, divergence) =
+                    listed.get(key.as_str()).ok_or_else(|| format!("{id} has no divergence {key}"))?;
+                by_bridge.entry(*bridge).or_default().push((*divergence).clone());
             }
             (sync, by_bridge)
         };
@@ -2148,7 +2146,8 @@ impl Server {
     fn settle(&self, bridge: u64, items: &[Divergence]) -> bool {
         let mut state = self.lock();
         let Some(b) = state.bridges.get_mut(&bridge) else { return false };
-        b.diverged.retain(|d| !items.iter().any(|i| i.key == d.key));
+        let resolved: HashSet<&str> = items.iter().map(|i| i.key.as_str()).collect();
+        b.diverged.retain(|d| !resolved.contains(d.key.as_str()));
         std::mem::take(&mut b.sync.choosing)
     }
 
@@ -2166,8 +2165,8 @@ impl Server {
     fn unsettle(&self, bridge: u64, items: &[Divergence], choosing: bool) {
         let mut state = self.lock();
         let Some(b) = state.bridges.get_mut(&bridge) else { return };
-        let back: Vec<Divergence> =
-            items.iter().filter(|i| !b.diverged.iter().any(|d| d.key == i.key)).cloned().collect();
+        let listed: HashSet<&str> = b.diverged.iter().map(|d| d.key.as_str()).collect();
+        let back: Vec<Divergence> = items.iter().filter(|i| !listed.contains(i.key.as_str())).cloned().collect();
         b.diverged.extend(back);
         b.sync.choosing |= choosing;
     }
@@ -3322,11 +3321,13 @@ impl Server {
         }
     }
 
-    /// Drop the bridges that stopped reporting; answers their `Event::Studio`s.
+    /// Drop the bridges that stopped reporting (`live`); answers their `Event::Studio`s. The link lets
+    /// go of what it kept for them too (the command a Studio that closed mid-command was handed),
+    /// where no host forgets their process (hangar-sync, Hangar MCP).
     fn expire(&self, state: &mut State) -> Vec<Event> {
         let mut events = Vec::new();
         state.bridges.retain(|bridge, b| {
-            let keep = live(*bridge, b, &self.link);
+            let keep = b.seen.elapsed() < BRIDGE_TTL || !self.link.let_go(*bridge);
             if !keep {
                 events.extend(b.studio_event(false));
             }

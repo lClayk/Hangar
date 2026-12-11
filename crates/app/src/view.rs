@@ -320,6 +320,9 @@ pub const TITLE_BAR: f32 = 40.;
 /// Space before the title bar's content, past the traffic lights on macOS.
 pub const TITLE_INSET: f32 = if cfg!(target_os = "macos") { 84. } else { 18. };
 
+/// Agents as (game, agent).
+type Agents = Vec<(usize, usize)>;
+
 /// The page listing skills of `scope`: the game's Skills, or Global skills.
 pub fn skills_page(scope: SkillScope) -> Page {
     match scope {
@@ -649,24 +652,26 @@ impl Hangar {
 
     /// The agents the sidebar lists, as (game, agent), in Overview's order: those of the games in
     /// `scope` but settled ones, or, with "Hide finished agents" on, those still going. The open
-    /// one always shows (a settled one under Settled, `settled_agents`).
+    /// one always shows (a settled one under Settled, `sidebar_agents`).
     pub fn visible_agents(&self) -> Vec<(usize, usize)> {
+        self.sidebar_agents().0
+    }
+
+    /// `visible_agents`, and the settled agents of the games in `scope`, both in Overview's order.
+    pub fn sidebar_agents(&self) -> (Agents, Agents) {
         let hide = self.settings.hide_finished;
         let games = &self.account.workspaces;
-        by_attention_in(&self.account, &self.scope())
+        // A settled one lists under Settled, even while open.
+        let (settled, rest): (Vec<_>, Vec<_>) =
+            by_attention_in(&self.account, &self.scope()).into_iter().partition(|&(w, i)| games[w].agents[i].settled);
+        let visible = rest
             .into_iter()
             .filter(|&(w, i)| {
                 let agent = &games[w].agents[i];
-                // A settled one lists under Settled, even while open.
-                !agent.settled && (!(hide && finished(agent.status())) || self.is_open(w, Page::Agent(agent.id)))
+                !(hide && finished(agent.status())) || self.is_open(w, Page::Agent(agent.id))
             })
-            .collect()
-    }
-
-    /// The settled agents of the games in `scope`, in Overview's order.
-    pub fn settled_agents(&self) -> Vec<(usize, usize)> {
-        let games = &self.account.workspaces;
-        by_attention_in(&self.account, &self.scope()).into_iter().filter(|&(w, i)| games[w].agents[i].settled).collect()
+            .collect();
+        (visible, settled)
     }
 
     /// Whether `page` of game `w` is the one showing.
@@ -752,10 +757,9 @@ impl Hangar {
         cx.notify();
     }
 
-    /// The visible agent `step` places from the open one, as (game, agent), wrapping around; from
-    /// any other page, the first or last.
-    pub fn agent_after(&self, step: isize) -> Option<(usize, usize)> {
-        let visible = self.visible_agents();
+    /// The agent of `visible` (`visible_agents`) `step` places from the open one, as (game, agent),
+    /// wrapping around; from any other page, the first or last.
+    pub fn agent_after(&self, visible: &[(usize, usize)], step: isize) -> Option<(usize, usize)> {
         let count = visible.len() as isize;
         let at = match self.page {
             Page::Agent(id) => {
@@ -773,7 +777,7 @@ impl Hangar {
     }
 
     fn step_agent(&mut self, step: isize, cx: &mut Context<Self>) {
-        if let Some((w, agent)) = self.agent_after(step) {
+        if let Some((w, agent)) = self.agent_after(&self.visible_agents(), step) {
             let id = self.account.workspaces[w].agents[agent].id;
             self.open_in(w, Page::Agent(id), cx);
         }
@@ -1508,11 +1512,11 @@ impl Hangar {
                 cx,
             )
         };
-        for found in self.visible_agents() {
+        let (visible, settled) = self.sidebar_agents();
+        for found in visible {
             agents = agents.child(row(self, found, cx));
         }
         // Settled agents wait folded at the end, a click away.
-        let settled = self.settled_agents();
         if !settled.is_empty() {
             // Folded, it still lists the agent of it that is open, so that one keeps its place.
             let open = self.settled_open;

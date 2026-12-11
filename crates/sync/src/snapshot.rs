@@ -798,7 +798,7 @@ impl<'a> Builder<'a> {
             }
             Middleware::Text => {
                 let mut node = Node::new("", "StringValue");
-                node.props.insert("Value".into(), Variant::String(self.text(path)?));
+                node.props.insert("Value".into(), Variant::String(self.text(path)?.to_string()));
                 node
             }
             Middleware::RichText => {
@@ -806,10 +806,7 @@ impl<'a> Builder<'a> {
                 node.props.insert("Value".into(), Variant::String(rich_text(&self.text(path)?)));
                 node
             }
-            Middleware::Msgpack => match &*self.vfs.load(path, |b| Ok(Parsed::Node(msgpack_module(b)?)))? {
-                Parsed::Node(node) => node.clone(),
-                _ => return None,
-            },
+            Middleware::Msgpack => self.parsed_bytes(path, msgpack_module)?,
             Middleware::Json => self.parsed(path, |t| Ok(data_module(lua::from_json(&parse_json(t)?))))?,
             Middleware::Toml => self.parsed(path, |t| {
                 let table: toml::Table = t.parse().map_err(|e: toml::de::Error| e.to_string())?;
@@ -821,8 +818,8 @@ impl<'a> Builder<'a> {
             })?,
             Middleware::Csv => self.parsed(path, localization_table)?,
             Middleware::JsonModel => self.parsed(path, |t| json_model(&JsonModel::parse(t)?, true))?,
-            Middleware::Rbxm => self.binary(path, crate::dom::read_binary)?,
-            Middleware::Rbxmx => self.binary(path, read_xml)?,
+            Middleware::Rbxm => self.parsed_bytes(path, |b| from_dom(&crate::dom::read_binary(b)?))?,
+            Middleware::Rbxmx => self.parsed_bytes(path, |b| from_dom(&read_xml(b)?))?,
         };
         node.name = name.unwrap_or(&stem).to_string();
         node.owner = Some(path.to_path_buf());
@@ -852,30 +849,24 @@ impl<'a> Builder<'a> {
         metas.find(|meta| self.vfs.kind(meta) == Some(Kind::File))
     }
 
-    fn text(&mut self, path: &Path) -> Option<String> {
+    fn text(&mut self, path: &Path) -> Option<Arc<str>> {
         match &*self.vfs.load(path, |b| Ok(Parsed::Text(crate::vfs::shared_text(text(b)?))))? {
-            Parsed::Text(t) => Some(t.to_string()),
+            Parsed::Text(t) => Some(t.clone()),
             _ => None,
         }
     }
 
     fn parsed(&mut self, path: &Path, parse: impl FnOnce(&str) -> Result<Node, String>) -> Option<Node> {
-        let owned = |mut node: Node| {
-            node.set_owner(path);
-            Parsed::Node(node)
-        };
-        match &*self.vfs.load(path, |b| Ok(owned(parse(text(b)?)?)))? {
-            Parsed::Node(n) => Some(n.clone()),
-            _ => None,
-        }
+        self.parsed_bytes(path, |b| parse(text(b)?))
     }
 
-    fn binary(&mut self, path: &Path, read: impl FnOnce(&[u8]) -> Result<WeakDom, String>) -> Option<Node> {
+    /// The node the file `path` parses to, every node of it owned by the file, as cached.
+    fn parsed_bytes(&mut self, path: &Path, parse: impl FnOnce(&[u8]) -> Result<Node, String>) -> Option<Node> {
         let owned = |mut node: Node| {
             node.set_owner(path);
             Parsed::Node(node)
         };
-        match &*self.vfs.load(path, |b| Ok(owned(from_dom(&read(b)?)?)))? {
+        match &*self.vfs.load(path, |b| Ok(owned(parse(b)?)))? {
             Parsed::Node(n) => Some(n.clone()),
             _ => None,
         }

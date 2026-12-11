@@ -78,11 +78,33 @@ fn bytes(p: &Path) -> &[u8] {
     p.as_os_str().as_encoded_bytes()
 }
 
-/// Whether `p` is one of `paths` or under one of them.
-fn within(paths: &HashSet<&[u8]>, p: &Path) -> bool {
-    let p = bytes(p);
-    paths.contains(p)
-        || p.iter().enumerate().any(|(i, b)| std::path::is_separator(*b as char) && paths.contains(&p[..i]))
+/// Normalized paths, for telling whether a path is one of them ([`Within::has`]) or under one
+/// ([`Within::holds`]).
+struct Within<'a> {
+    paths: HashSet<&'a [u8]>,
+    /// Each length a path has, sorted, so a check hashes only what can match.
+    lens: Vec<usize>,
+}
+
+impl<'a> Within<'a> {
+    fn new(paths: impl Iterator<Item = &'a Path>) -> Within<'a> {
+        let paths: HashSet<&[u8]> = paths.map(bytes).collect();
+        let mut lens: Vec<usize> = paths.iter().map(|p| p.len()).collect();
+        lens.sort_unstable();
+        lens.dedup();
+        Within { paths, lens }
+    }
+
+    fn has(&self, p: &Path) -> bool {
+        let p = bytes(p);
+        self.lens.binary_search(&p.len()).is_ok() && self.paths.contains(p)
+    }
+
+    fn holds(&self, p: &Path) -> bool {
+        let p = bytes(p);
+        let at = |n: usize| n == p.len() || std::path::is_separator(p[n] as char);
+        self.lens.iter().take_while(|n| **n <= p.len()).any(|n| at(*n) && self.paths.contains(&p[..*n]))
+    }
 }
 
 /// The text files every tree's cache holds, by a hash of their text. Lanes are working copies of
@@ -230,7 +252,7 @@ impl Vfs {
     /// the usual change, touches only their entries; anything else takes one pass over the cache
     /// for the whole batch: a checkout touching hundreds of files must not scan it once per file.
     pub fn invalidate(&mut self, paths: &[PathBuf]) -> Reach {
-        let project = paths.iter().any(|p| p.to_string_lossy().ends_with(".project.json"));
+        let project = paths.iter().any(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(crate::is_project_file));
         if !project && !paths.is_empty() && paths.iter().all(|p| self.files.contains_key(p) && p.is_file()) {
             for path in paths {
                 self.kinds.remove(path);
@@ -241,20 +263,19 @@ impl Vfs {
             }
             return Reach::Files;
         }
-        let changed: HashSet<&[u8]> = paths.iter().map(|p| bytes(p)).collect();
-        let parents: HashSet<&[u8]> = paths.iter().filter_map(|p| p.parent()).map(bytes).collect();
-        let under = |p: &Path| within(&changed, p);
+        let changed = Within::new(paths.iter().map(PathBuf::as_path));
+        let parents = Within::new(paths.iter().filter_map(|p| p.parent()));
+        let under = |p: &Path| changed.holds(p);
         // A project file's rules make every subtree below it; any other path only the directories
         // that hold it or that it holds, and the files beside it when no node came from it (a meta
         // file, or a file new or gone).
         if project {
             self.subtrees.clear();
         }
-        let holding: HashSet<&[u8]> = paths.iter().flat_map(|p| p.ancestors().skip(1)).map(bytes).collect();
-        let loose: HashSet<&[u8]> =
-            paths.iter().filter(|p| !self.subtrees.contains_key(*p)).filter_map(|p| p.parent()).map(bytes).collect();
-        let beside = |p: &Path, s: &Subtree| s.file && p.parent().is_some_and(|dir| loose.contains(bytes(dir)));
-        self.subtrees.retain(|p, s| !under(p) && !holding.contains(bytes(p)) && !beside(p, s));
+        let holding = Within::new(paths.iter().flat_map(|p| p.ancestors().skip(1)));
+        let loose = Within::new(paths.iter().filter(|p| !self.subtrees.contains_key(*p)).filter_map(|p| p.parent()));
+        let beside = |p: &Path, s: &Subtree| s.file && p.parent().is_some_and(|dir| loose.has(dir));
+        self.subtrees.retain(|p, s| !under(p) && !holding.has(p) && !beside(p, s));
         let mut relevant = false;
         self.kinds.retain(|p, _| {
             let hit = under(p);
@@ -262,7 +283,7 @@ impl Vfs {
             !hit
         });
         self.dirs.retain(|p, _| {
-            let hit = under(p) || parents.contains(bytes(p));
+            let hit = under(p) || parents.has(p);
             relevant |= hit;
             !hit
         });
@@ -298,8 +319,8 @@ impl Vfs {
     /// so only the texts are let go.
     pub fn prune(&mut self, reach: Reach) {
         if reach != Reach::Files {
-            let reused: HashSet<&[u8]> = self.reused.iter().map(|p| bytes(p)).collect();
-            self.files.retain(|p, e| e.used || within(&reused, p));
+            let reused = Within::new(self.reused.iter().map(PathBuf::as_path));
+            self.files.retain(|p, e| e.used || reused.holds(p));
         }
         forget_unshared_texts();
     }

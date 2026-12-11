@@ -290,14 +290,7 @@ pub fn save(folder: Option<&Path>, skill: &mut Skill) -> io::Result<()> {
         SkillScope::Global => io::Error::other("there is no home folder"),
     })?;
     fs::create_dir_all(&dir)?;
-    let base = slug(&skill.name);
-    let mut file = base.clone();
-    for n in 2.. {
-        if file == skill.file || !dir.join(&file).exists() {
-            break;
-        }
-        file = format!("{base}-{n}");
-    }
+    let file = free_name(&dir, &slug(&skill.name), Some(&skill.file));
     if !skill.file.is_empty() && skill.file != file && dir.join(&skill.file).is_dir() {
         fs::rename(dir.join(&skill.file), dir.join(&file))?;
     }
@@ -384,16 +377,21 @@ fn find_in(home: Option<&Path>, folder: Option<&Path>, have: &[Skill]) -> Vec<Fo
 pub fn copy_in(folder: Option<&Path>, found: &Found) -> io::Result<Skill> {
     let dir = dir(folder, found.skill.scope).ok_or_else(|| io::Error::other("the game has no folder"))?;
     fs::create_dir_all(&dir)?;
-    let base = &found.skill.file;
-    let mut file = base.clone();
+    let file = free_name(&dir, &found.skill.file, None);
+    copy_dir(&found.dir, &dir.join(&file))?;
+    Ok(Skill { file, ..found.skill.clone() })
+}
+
+/// `base`, else `base-2`, `base-3`...: the first that is `own` or that no folder in `dir` has.
+fn free_name(dir: &Path, base: &str, own: Option<&str>) -> String {
+    let mut file = base.to_string();
     for n in 2.. {
-        if !dir.join(&file).exists() {
+        if own == Some(file.as_str()) || !dir.join(&file).exists() {
             break;
         }
         file = format!("{base}-{n}");
     }
-    copy_dir(&found.dir, &dir.join(&file))?;
-    Ok(Skill { file, ..found.skill.clone() })
+    file
 }
 
 fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {

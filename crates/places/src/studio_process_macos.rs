@@ -131,11 +131,6 @@ fn with_app<T>(pid: u32, f: impl FnOnce(&NSRunningApplication) -> T) -> Option<T
     })
 }
 
-/// The running Studios.
-fn studios() -> Vec<u32> {
-    procs::pids().unwrap_or_default().into_iter().filter(|pid| procs::is_studio(*pid)).collect()
-}
-
 /// Whether a process is the Studio app itself, rather than its link handler or installer.
 fn is_studio_app(pid: u32) -> bool {
     let id = with_app(pid, |app| app.bundleIdentifier().map(|id| id.to_string())).flatten();
@@ -207,7 +202,7 @@ fn is_playtest(pid: u32) -> bool {
 
 /// The playtest Studios of a Studio.
 fn members(root: u32) -> Vec<u32> {
-    studios().into_iter().filter(|pid| *pid != root && belongs_to(*pid, root)).collect()
+    procs::studio_pids().into_iter().filter(|pid| *pid != root && belongs_to(*pid, root)).collect()
 }
 
 /// Hide an app. Asked even when it reads as hidden, as that can be stale off the main thread.
@@ -287,7 +282,7 @@ pub fn launch(target: &str, hidden: bool) -> io::Result<Option<u32>> {
     // One at a time, so two launches never take the same new Studio for their own.
     static LAUNCHING: Mutex<()> = Mutex::new(());
     let _launching = LAUNCHING.lock().unwrap_or_else(|p| p.into_inner());
-    let before = studios();
+    let before = procs::studio_pids();
     let mut heard = changes();
     // A link would go to Studio's link handler, which starts Studio through macOS and exits. So
     // Studio gets the link itself, as the handler passes it.
@@ -315,7 +310,7 @@ pub fn launch(target: &str, hidden: bool) -> io::Result<Option<u32>> {
     while Instant::now() < deadline {
         // Not a playtest another Studio starts meanwhile.
         let new = |pid: &u32| !before.contains(pid) && !is_playtest(*pid) && is_studio_app(*pid);
-        if let Some(pid) = studios().into_iter().find(new) {
+        if let Some(pid) = procs::studio_pids().into_iter().find(new) {
             if hidden {
                 keep(pid, super::STARTUP, true);
             }

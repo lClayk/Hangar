@@ -745,8 +745,6 @@ pub enum Device {
 }
 
 impl Device {
-    pub const ALL: [Device; 5] = [Device::Desktop, Device::Mobile, Device::Tablet, Device::Console, Device::Vr];
-
     /// Its field in Open Cloud's universe.
     pub fn field(self) -> &'static str {
         match self {
@@ -772,16 +770,6 @@ pub enum SocialLink {
 }
 
 impl SocialLink {
-    pub const ALL: [SocialLink; 7] = [
-        SocialLink::Facebook,
-        SocialLink::Twitter,
-        SocialLink::Youtube,
-        SocialLink::Twitch,
-        SocialLink::Discord,
-        SocialLink::RobloxGroup,
-        SocialLink::Guilded,
-    ];
-
     /// Its field in Open Cloud's universe.
     pub fn field(self) -> &'static str {
         match self {

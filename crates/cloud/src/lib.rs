@@ -42,7 +42,7 @@ pub mod secrets;
 mod universes;
 
 pub use assets::{AssetChange, AssetType, Creator, GrantError, Granted, NewAsset, Uploaded};
-pub use client::{Client, Error, Page, ROBLOX_API};
+pub use client::{Client, Error, Page};
 pub use datastores::{Entry, Ordered, Revision, Store};
 pub use experience::Ban;
 pub use github::{Fetched, Github, GithubError};

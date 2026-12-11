@@ -118,10 +118,7 @@ impl Session {
     ) -> Result<Live, String> {
         let register = Register { client: info.clone(), cwd: self.cwd.clone(), pid: std::process::id(), resume, game };
         match &self.fixed {
-            Some(client) => {
-                let registered = client.call(None, &register).map_err(|error| error.to_string())?;
-                Ok(Live { client: client.clone(), registered, hosted: None, output_seen: 0 })
-            }
+            Some(client) => registered(client.clone(), client.call(None, &register)),
             None => connect(self.port, &register, wait),
         }
     }
@@ -138,7 +135,7 @@ impl Session {
     /// or the folder of the game it works in from outside every game folder (`Registered::folder`),
     /// since it works there as if from that folder.
     pub fn folder(&self) -> PathBuf {
-        self.registered().and_then(|registered| registered.folder).unwrap_or_else(|| self.cwd.clone())
+        self.with_registered(|registered| registered.folder.clone()).flatten().unwrap_or_else(|| self.cwd.clone())
     }
 
     /// A file the agent names for a tool to read or write itself (a model, a profile): relative to
@@ -161,7 +158,7 @@ impl Session {
     /// registered. The instructions carry it when it registered at initialize; else the first tool
     /// reply after it registers.
     pub fn take_briefing(&self) -> bool {
-        self.registered().is_some() && !self.briefed.swap(true, Ordering::Relaxed)
+        self.with_registered(|_| ()).is_some() && !self.briefed.swap(true, Ordering::Relaxed)
     }
 
     /// The host to call, the session's id with it, and its kind; connecting first if needed.
@@ -311,15 +308,20 @@ impl Session {
 
     /// What the host told us at registration, while live.
     pub fn registered(&self) -> Option<Registered> {
+        self.with_registered(Registered::clone)
+    }
+
+    /// `read` of what the host told us at registration, while live, without copying all of it.
+    pub fn with_registered<R>(&self, read: impl FnOnce(&Registered) -> R) -> Option<R> {
         match &self.state().phase {
-            Phase::Live(live) => Some(live.registered.clone()),
+            Phase::Live(live) => Some(read(&live.registered)),
             _ => None,
         }
     }
 
     /// The kind of host the session has; the app's until it has one, as that offers every tool.
     pub fn host(&self) -> HostKind {
-        self.registered().map_or(HostKind::App, |registered| registered.host)
+        self.with_registered(|registered| registered.host).unwrap_or(HostKind::App)
     }
 
     /// `host`, for the tools a client lists: once the session connects to a host with fewer, the
@@ -391,10 +393,6 @@ fn connect(port: u16, register: &Register, wait: bool) -> Result<Live, String> {
     let cwd = &register.cwd;
     let data = hangar_core::data_dir().ok_or("No data folder found; set HANGAR_DATA_DIR")?;
     let app = data.join("account.json").is_file();
-    let registered = |client: Client, reply: Result<Registered, ClientError>| -> Result<Live, String> {
-        let registered = reply.map_err(|error| error.to_string())?;
-        Ok(Live { client, registered, hosted: None, output_seen: 0 })
-    };
     if app {
         let client = Client::locate();
         match client.call(None, register) {
@@ -427,8 +425,14 @@ fn connect(port: u16, register: &Register, wait: bool) -> Result<Live, String> {
         Err(error) => return join_new_host(port, register).unwrap_or(Err(error)),
     };
     let client = Client::for_bridge(port).ok_or("The bridge this process hosts has no control file")?;
-    let registered = client.call(None, register).map_err(|error| error.to_string())?;
-    Ok(Live { client, registered, hosted: Some(hosted), output_seen: 0 })
+    let reply = client.call(None, register);
+    registered(client, reply).map(|live| Live { hosted: Some(hosted), ..live })
+}
+
+/// The live session `client`'s answer to `Register` makes.
+fn registered(client: Client, reply: Result<Registered, ClientError>) -> Result<Live, String> {
+    let registered = reply.map_err(|error| error.to_string())?;
+    Ok(Live { client, registered, hosted: None, output_seen: 0 })
 }
 
 /// How long a session that could not take the port looks for the host that just took it.
@@ -443,15 +447,7 @@ fn join_new_host(port: u16, register: &Register) -> Option<Result<Live, String>>
         if let Some(client) = Client::for_bridge(port) {
             match client.call(None, register) {
                 Err(ClientError::NotRunning) => {}
-                reply => {
-                    let registered = reply.map_err(|error| error.to_string());
-                    return Some(registered.map(|registered| Live {
-                        client,
-                        registered,
-                        hosted: None,
-                        output_seen: 0,
-                    }));
-                }
+                reply => return Some(registered(client, reply)),
             }
         }
         if Instant::now() >= deadline {

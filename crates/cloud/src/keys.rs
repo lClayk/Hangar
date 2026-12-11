@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use ureq::http::Method;
 use zeroize::Zeroize;
 
-use crate::client::{Auth, Error};
+use crate::client::{Auth, Error, parse};
 use crate::{ApiKey, Client};
 
 /// What Roblox reports about a key.
@@ -193,7 +193,7 @@ impl Client {
         let result =
             self.send(key, Auth::InBody, Method::POST, "/api-keys/v1/introspect", Some(("application/json", &body)));
         body.zeroize();
-        serde_json::from_slice(&result?).map_err(|error| Error::InvalidResponse(error.to_string()))
+        parse(&result?)
     }
 }
 

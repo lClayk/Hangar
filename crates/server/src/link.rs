@@ -105,6 +105,14 @@ struct Inner {
     uploads: HashMap<u64, Vec<Value>>,
 }
 
+impl Inner {
+    /// See `Link::busy`.
+    fn busy(&self, bridge: u64) -> bool {
+        self.handed.get(&bridge).is_some_and(|(_, until)| Instant::now() < *until)
+            || self.results.values().any(|(waiting, result)| *waiting == bridge && result.is_none())
+    }
+}
+
 thread_local! {
     /// Set while `cancellable` runs on this thread: its caller gave up once it is true.
     static CANCELLED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
@@ -229,16 +237,27 @@ impl Link {
         inner.lost.remove(&bridge);
         // Each Studio load picks a new bridge id: forget those long gone, so they never pile up.
         if inner.polled.len() > 64 {
-            let Inner { polled, held, handed, queued, .. } = &mut *inner;
+            let Inner { polled, held, handed, queued, lost, woken, nudged, .. } = &mut *inner;
             let long = self.stalled * 3;
+            // A queue emptied by handing out its commands is no reason to keep a bridge.
+            queued.retain(|_, queue| !queue.is_empty());
+            let mut gone = Vec::new();
             polled.retain(|bridge, at| {
-                at.elapsed() < long
+                let keep = at.elapsed() < long
                     || held.contains_key(bridge)
                     || handed.contains_key(bridge)
-                    || queued.contains_key(bridge)
+                    || queued.contains_key(bridge);
+                if !keep {
+                    gone.push(*bridge);
+                }
+                keep
             });
-            let Inner { polled, lost, .. } = &mut *inner;
             lost.retain(|bridge| polled.contains_key(bridge));
+            // One that polls again is new to the engine, whose answer to it does not wait.
+            for bridge in gone {
+                woken.remove(&bridge);
+                nudged.remove(&bridge);
+            }
         }
         let answered = result.as_ref().map(|(id, _)| *id);
         // Only the bridge a command was handed to answers it: anything local can post to the port.
@@ -372,9 +391,22 @@ impl Link {
     /// command before it polls again, so a long one is not a sign that its Studio closed, even after
     /// its caller gave up on it.
     pub fn busy(&self, bridge: u64) -> bool {
-        let inner = self.lock();
-        inner.handed.get(&bridge).is_some_and(|(_, until)| Instant::now() < *until)
-            || inner.results.values().any(|(waiting, result)| *waiting == bridge && result.is_none())
+        self.lock().busy(bridge)
+    }
+
+    /// Let go of what is kept for `bridge` (a command it was handed, its poll record), unless it is
+    /// busy or has a poll held. Checked and done under one lock, so a command queued for it meanwhile
+    /// is never failed. Answers whether it let go; no one waits on it then, so nothing fails.
+    pub fn let_go(&self, bridge: u64) -> bool {
+        let mut inner = self.lock();
+        if inner.busy(bridge) || inner.held.contains_key(&bridge) {
+            return false;
+        }
+        inner.queued.remove(&bridge);
+        inner.handed.remove(&bridge);
+        inner.woken.remove(&bridge);
+        inner.polled.remove(&bridge);
+        true
     }
 
     /// How long `bridge` may take to get through the command it runs and those waiting their turn,
@@ -549,6 +581,45 @@ mod tests {
         let started = Instant::now();
         assert!(link.run(8, "luau", json!({}), Duration::from_secs(1)).is_err());
         assert!(started.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn letting_go_spares_a_bridge_someone_waits_on() {
+        let link = Arc::new(quick());
+        let caller = {
+            let link = Arc::clone(&link);
+            std::thread::spawn(move || link.run(7, "luau", json!({}), Duration::from_secs(5)))
+        };
+        while !link.busy(7) {
+            std::thread::yield_now();
+        }
+        assert!(!link.let_go(7));
+        let command = link.poll(7, None, Duration::from_secs(5)).unwrap();
+        link.poll(7, Some((command.id, Ok(json!(1)))), Duration::ZERO);
+        assert_eq!(caller.join().unwrap(), Ok(json!(1)));
+        assert!(link.let_go(7));
+        assert!(!link.lock().polled.contains_key(&7));
+    }
+
+    #[test]
+    fn bridges_long_gone_are_forgotten_even_after_taking_commands() {
+        let link = Arc::new(quick());
+        // Each Studio load is a new bridge: these each took a command, answered it, then went.
+        for bridge in 1..=70 {
+            let caller = {
+                let link = Arc::clone(&link);
+                std::thread::spawn(move || link.run(bridge, "luau", json!({}), Duration::from_secs(5)))
+            };
+            let command = link.poll(bridge, None, Duration::from_secs(5)).unwrap();
+            link.poll(bridge, Some((command.id, Ok(json!(1)))), Duration::ZERO);
+            assert_eq!(caller.join().unwrap(), Ok(json!(1)));
+        }
+        link.nudge(5);
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(link.poll(99, None, Duration::ZERO), None);
+        let inner = link.lock();
+        assert_eq!(inner.polled.keys().collect::<Vec<_>>(), [&99]);
+        assert!(inner.queued.is_empty() && inner.nudged.is_empty());
     }
 
     #[test]

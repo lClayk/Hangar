@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use ureq::http::Method;
 
-use crate::client::{Auth, Error, Page, enc, token};
+use crate::client::{Auth, Error, Page, enc, push_query, token};
 use crate::{ApiKey, Client};
 
 /// The longest an item may live, 45 days.
@@ -50,9 +50,7 @@ impl Client {
         if descending {
             path.push_str("&orderBy=desc");
         }
-        if let Some(page_token) = page_token {
-            path.push_str(&format!("&pageToken={}", enc(page_token)));
-        }
+        push_query(&mut path, "&pageToken", page_token);
         let list: ListItems = self.get(key, &path)?;
         Ok(Page { items: list.memory_store_sorted_map_items, next_page_token: token(list.next_page_token) })
     }
@@ -131,8 +129,7 @@ impl Client {
     /// Removes the items a `read_queue` returned, by its read ID.
     pub fn discard_queue_items(&self, key: &ApiKey, universe_id: u64, queue: &str, read_id: &str) -> Result<(), Error> {
         let path = format!("{}:discard", queue_path(universe_id, queue));
-        let body = serde_json::to_vec(&json!({"readId": read_id})).unwrap_or_default();
-        self.send(key, Auth::Header, Method::POST, &path, Some(("application/json", &body)))?;
+        self.send_body(key, Method::POST, &path, &json!({"readId": read_id}))?;
         Ok(())
     }
 

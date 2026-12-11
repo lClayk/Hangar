@@ -745,12 +745,7 @@ pub fn checklist(view: &Hangar, steps: [(Step, bool); 5], cx: &mut Context<Hanga
                 let button = if view.bridge.installing {
                     button.tip(tip("Installing the bridge"))
                 } else {
-                    button.on_click(cx.listener(|this, _, _, cx| {
-                        this.bridge.installing = true;
-                        this.bridge.last = None;
-                        this.run(hangar_core::Command::InstallBridge);
-                        cx.notify();
-                    }))
+                    button.on_click(cx.listener(|this, _, _, cx| this.install_bridge(cx)))
                 };
                 (label.into(), Some(button))
             }

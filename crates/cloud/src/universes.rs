@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use ureq::http::Method;
 
-use crate::client::{Auth, Error, enc};
+use crate::client::{Auth, Error, enc, parse};
 use crate::{ApiKey, Client};
 
 #[derive(Serialize)]
@@ -98,28 +98,23 @@ impl Client {
             bleed_off_servers: bleed_off.is_some(),
             bleed_off_duration_minutes: bleed_off.map(|minutes| minutes.clamp(1, 60)),
         };
-        let body = serde_json::to_vec(&restart).map_err(|error| Error::InvalidResponse(error.to_string()))?;
-        let path = format!("/cloud/v2/universes/{universe_id}:restartServers");
-        self.send(key, Auth::Header, Method::POST, &path, Some(("application/json", &body)))?;
+        self.send_body(key, Method::POST, &format!("/cloud/v2/universes/{universe_id}:restartServers"), &restart)?;
         Ok(())
     }
 
     /// Sends `message` (at most 1 kB) on `topic` to the experience's live servers, where
     /// MessagingService:SubscribeAsync hears it.
     pub fn publish_message(&self, key: &ApiKey, universe_id: u64, topic: &str, message: &str) -> Result<(), Error> {
-        let body = serde_json::to_vec(&Message { topic, message })
-            .map_err(|error| Error::InvalidResponse(error.to_string()))?;
         let path = format!("/cloud/v2/universes/{universe_id}:publishMessage");
-        self.send(key, Auth::Header, Method::POST, &path, Some(("application/json", &body)))?;
+        self.send_body(key, Method::POST, &path, &Message { topic, message })?;
         Ok(())
     }
 
     /// The experience a place belongs to, from Roblox's public API, which takes no key.
     pub fn place_universe(&self, place_id: u64) -> Result<u64, Error> {
         let path = format!("/universes/v1/places/{place_id}/universe");
-        let body = self.send(&ApiKey::new(String::new()), Auth::Public, Method::GET, &path, None)?;
         let found: PlaceUniverse =
-            serde_json::from_slice(&body).map_err(|error| Error::InvalidResponse(error.to_string()))?;
+            parse(&self.send(&ApiKey::new(String::new()), Auth::Public, Method::GET, &path, None)?)?;
         found.universe_id.ok_or_else(|| Error::NotFound(String::new()))
     }
 }

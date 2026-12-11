@@ -162,10 +162,9 @@ impl Hangar {
 
     /// The backups of `place`, each with Restore.
     pub fn backups_dialog(&self, place: &str, cx: &mut Context<Self>) -> AnyElement {
-        let backups = self.sync_of(place, 0).and_then(|s| s.rojo.as_ref()).map(|r| r.backups.clone());
-        let backups = backups.unwrap_or_default();
+        let backups = self.sync_of(place, 0).and_then(|s| s.rojo.as_ref()).map_or(&[][..], |r| &r.backups);
         let none = backups.is_empty().then(|| meta("No backups left to restore."));
-        let rows = backups.into_iter().enumerate().map(|(i, backup)| {
+        let rows = backups.iter().enumerate().map(|(i, backup)| {
             let at = SystemTime::UNIX_EPOCH + Duration::from_secs(backup.time);
             let (place, id) = (place.to_string(), backup.id.clone());
             let restore = backup.restorable().then(|| {

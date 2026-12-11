@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -287,10 +288,12 @@ impl Tree {
         // New ids of what arrived under a parent, which no sibling there had before.
         let mut arrived: HashSet<Id> = HashSet::new();
         let translate = |remap: &HashMap<Id, Id>, id: &Id| remap.get(id).cloned().unwrap_or_else(|| id.clone());
+        // Each parent's child ids, worked out once: a paste of many instances follows each.
+        let mut ids_of: HashMap<Id, Vec<Id>> = HashMap::new();
         for follow in moved {
             let Follow::Moved { old, old_id, parent, name, class, before, .. } = follow else { continue };
             let parent = translate(&remap, &parent);
-            let Some(new_id) = self.new_child(&parent, &name, &class, &before) else { continue };
+            let Some(new_id) = self.new_child(&parent, &name, &class, &before, &mut ids_of) else { continue };
             let Some(new) = self.node(&new_id) else { continue };
             arrived.insert(new_id.clone());
             let mut found = Vec::new();
@@ -304,7 +307,7 @@ impl Tree {
         for follow in added {
             let Follow::Added { change, parent, shape, before } = follow else { continue };
             let parent = translate(&remap, &parent);
-            let found = self.new_child(&parent, &shape.name, &shape.class, &before);
+            let found = self.new_child(&parent, &shape.name, &shape.class, &before, &mut ids_of);
             arrived.extend(found.clone());
             let mut ids = Vec::new();
             adopt(&shape, found.as_deref().and_then(|id| Some((self.node(id)?, id))), &mut ids);
@@ -344,19 +347,23 @@ impl Tree {
         (pairs, adopted)
     }
 
-    /// The child of `parent` named `name` of `class` that was not among `before`.
-    fn new_child(&self, parent: &str, name: &str, class: &str, before: &HashSet<Id>) -> Option<Id> {
+    /// The child of `parent` named `name` of `class` that was not among `before`. `ids_of` keeps
+    /// each parent's child ids once worked out.
+    fn new_child(
+        &self,
+        parent: &str,
+        name: &str,
+        class: &str,
+        before: &HashSet<Id>,
+        ids_of: &mut HashMap<Id, Vec<Id>>,
+    ) -> Option<Id> {
         let node = self.node(parent)?;
-        let ids = child_ids(parent, &node.children);
+        let ids = ids_of.entry(parent.to_string()).or_insert_with(|| child_ids(parent, &node.children));
         node.children
             .iter()
-            .zip(ids)
-            .find(|(child, id)| child.name == name && child.class == class && !before.contains(id))
-            .map(|(_, id)| id)
-    }
-
-    fn child_set(&self, id: &str) -> HashSet<Id> {
-        self.node(id).map(|n| child_ids(id, &n.children).into_iter().collect()).unwrap_or_default()
+            .zip(ids.iter())
+            .find(|(child, id)| child.name == name && child.class == class && !before.contains(*id))
+            .map(|(_, id)| id.clone())
     }
 }
 
@@ -509,9 +516,9 @@ struct Siblings {
 /// What to look up in the refreshed tree.
 enum Follow {
     /// A renamed or moved instance: its node before, and where to find it now.
-    Moved { old: Arc<Node>, old_id: Id, parent: Id, name: String, class: String, before: HashSet<Id>, depth: usize },
+    Moved { old: Arc<Node>, old_id: Id, parent: Id, name: String, class: String, before: Rc<HashSet<Id>>, depth: usize },
     /// The instances an Added (or Moved) change brought, under `parent`.
-    Added { change: usize, parent: Id, shape: Shape, before: HashSet<Id> },
+    Added { change: usize, parent: Id, shape: Shape, before: Rc<HashSet<Id>> },
 }
 
 /// Why nothing is written to roblox-ts output (`Tree::is_compiled`), shown beside its folder.
@@ -549,15 +556,24 @@ struct Plan<'a> {
     forgotten: Vec<Former>,
     /// The `Rojo_Id`s this batch gives instances, by id.
     new_ids: HashMap<Id, String>,
+    /// Each parent's child ids in the tree as it is (see `Plan::child_set`).
+    child_sets: HashMap<Id, Rc<HashSet<Id>>>,
+    /// What went into `claimed`, `written` and `converted`, in order, so `back_to` can take an
+    /// addition's out without a copy of them for each.
+    inserted: Vec<Inserted>,
+}
+
+enum Inserted {
+    Claimed(String),
+    Written(PathBuf),
+    Converted(Id),
 }
 
 /// How far a [`Plan`] had got, to take back an addition that fails halfway: a change is written
 /// whole or not at all.
 struct Mark {
     phases: [usize; 4],
-    claimed: HashSet<String>,
-    written: HashSet<PathBuf>,
-    converted: HashMap<Id, PathBuf>,
+    inserted: usize,
     skipped: usize,
 }
 
@@ -579,15 +595,15 @@ impl<'a> Plan<'a> {
             in_project: Vec::new(),
             forgotten: Vec::new(),
             new_ids: HashMap::new(),
+            child_sets: HashMap::new(),
+            inserted: Vec::new(),
         }
     }
 
     fn mark(&self) -> Mark {
         Mark {
             phases: std::array::from_fn(|i| self.phases[i].len()),
-            claimed: self.claimed.clone(),
-            written: self.written.clone(),
-            converted: self.converted.clone(),
+            inserted: self.inserted.len(),
             skipped: self.skipped.len(),
         }
     }
@@ -596,8 +612,25 @@ impl<'a> Plan<'a> {
         for (phase, len) in self.phases.iter_mut().zip(mark.phases) {
             phase.truncate(len);
         }
-        (self.claimed, self.written, self.converted) = (mark.claimed, mark.written, mark.converted);
+        for inserted in self.inserted.drain(mark.inserted..) {
+            match inserted {
+                Inserted::Claimed(key) => drop(self.claimed.remove(&key)),
+                Inserted::Written(path) => drop(self.written.remove(&path)),
+                Inserted::Converted(id) => drop(self.converted.remove(&id)),
+            }
+        }
         self.skipped.truncate(mark.skipped);
+    }
+
+    /// The ids of `parent`'s children in the tree as it is, worked out once per parent: a paste of
+    /// many instances notes them for each.
+    fn child_set(&mut self, parent: &str) -> Rc<HashSet<Id>> {
+        let tree = self.tree;
+        let set = self.child_sets.entry(parent.to_string()).or_insert_with(|| {
+            let ids = tree.node(parent).map(|n| child_ids(parent, &n.children)).unwrap_or_default();
+            Rc::new(ids.into_iter().collect())
+        });
+        set.clone()
     }
 
     /// Note that a change takes `gone` from `parent`'s children, or gives it one (`gone` None).
@@ -614,11 +647,18 @@ impl<'a> Plan<'a> {
 
     fn push(&mut self, phase: usize, op: Op) {
         match &op {
-            Op::Write { path, .. } => drop(self.written.insert(path.clone())),
+            Op::Write { path, .. } => self.wrote(path.clone()),
             Op::Delete { path } => drop(self.deleted.insert(path.clone())),
             _ => {}
         }
         self.phases[phase].push(op);
+    }
+
+    fn wrote(&mut self, path: PathBuf) {
+        if !self.written.contains(&path) {
+            self.written.insert(path.clone());
+            self.inserted.push(Inserted::Written(path));
+        }
     }
 
     fn skip(&mut self, instance: String, reason: String) {
@@ -872,7 +912,7 @@ impl<'a> Plan<'a> {
             Some(index) => {
                 match &op {
                     Op::Delete { .. } => drop(self.deleted.insert(path)),
-                    _ => drop(self.written.insert(path)),
+                    _ => self.wrote(path),
                 }
                 self.phases[CONTENT][index] = op;
             }
@@ -944,7 +984,7 @@ impl<'a> Plan<'a> {
 
     fn follow_move(&mut self, id: &str, node: &Node, parent: Id, name: &str) {
         let Some(old) = self.tree.shared(id) else { return };
-        let before = self.tree.child_set(&parent);
+        let before = self.child_set(&parent);
         let depth = self.tree.depth(id);
         let (old_id, class, name) = (id.to_string(), node.class.clone(), name.to_string());
         self.follows.push(Follow::Moved { old, old_id, parent, name, class, before, depth });
@@ -1016,7 +1056,7 @@ impl<'a> Plan<'a> {
             return Err(error);
         }
         self.shifts(parent, None);
-        let before = self.tree.child_set(parent);
+        let before = self.child_set(parent);
         self.follows.push(Follow::Added { change: index, parent: parent.into(), shape: shape(&dom, root), before });
         Ok(())
     }
@@ -1161,15 +1201,17 @@ impl<'a> Plan<'a> {
             self.push(ADD, Op::Move { from: meta, dir: dir.clone(), name: "init.meta.json".into() });
         }
         self.converted.insert(id.into(), dir.clone());
+        self.inserted.push(Inserted::Converted(id.into()));
         Ok(dir)
     }
 
     fn claim(&mut self, path: &Path) -> Result<(), String> {
         let key = path.to_string_lossy().to_lowercase();
-        if path.exists() || !self.claimed.insert(key) {
+        if path.exists() || !self.claimed.insert(key.clone()) {
             let shown = self.shown(path);
             return Err(format!("{shown} already exists: two instances there would share it; rename one to write it"));
         }
+        self.inserted.push(Inserted::Claimed(key));
         Ok(())
     }
 
@@ -1714,18 +1756,6 @@ impl Run<'_> {
 pub(crate) const IGNORED: &[&str] =
     &["UniqueId", "HistoryId", "ScriptGuid", "SourceAssetId", "Capabilities", "DefinesCapabilities"];
 
-fn descriptor(class: &str, property: &str) -> Option<&'static rbx_reflection::PropertyDescriptor<'static>> {
-    let db = value::database();
-    let mut current = db.classes.get(class);
-    while let Some(descriptor) = current {
-        if let Some(found) = descriptor.properties.get(property) {
-            return Some(found);
-        }
-        current = descriptor.superclass.and_then(|s| db.classes.get(s));
-    }
-    None
-}
-
 /// Whether files hold the property: saved, and not unique to the instance. One the reflection
 /// database does not know (newer than Hangar's) counts only with `unknown`: a binary model writes
 /// it as it is.
@@ -1733,7 +1763,7 @@ fn written(class: &str, property: &str, unknown: bool) -> bool {
     if IGNORED.contains(&property) || property == "Name" {
         return false;
     }
-    match descriptor(class, property).map(|d| &d.kind) {
+    match value::descriptor(class, property).map(|(_, d)| &d.kind) {
         Some(PropertyKind::Canonical { serialization }) => {
             !matches!(serialization, PropertySerialization::DoesNotSerialize)
         }
@@ -1748,8 +1778,8 @@ fn written(class: &str, property: &str, unknown: bool) -> bool {
 /// to its default.
 fn carried(class: &str, property: &str) -> bool {
     matches!(property, "Attributes" | "Tags" | "WorldPivotData" | "Scale")
-        || descriptor(class, property)
-            .is_some_and(|d| matches!(d.scriptability, Scriptability::ReadWrite | Scriptability::Read))
+        || value::descriptor(class, property)
+            .is_some_and(|(_, d)| matches!(d.scriptability, Scriptability::ReadWrite | Scriptability::Read))
 }
 
 /// The keys a property had before the reflection database migrated it (`BrickColor` for `Color`),
@@ -1789,7 +1819,7 @@ const BRIDGE_MARKERS: [&str; 6] =
 
 /// Whether an attribute is a marker, not part of what files hold, as the bridge's `isMarker` has it:
 /// the bridge's own, and `__` names other tools set (robloxstudio-mcp's `__MCPTopologyMode`).
-fn is_marker(name: &str) -> bool {
+pub(crate) fn is_marker(name: &str) -> bool {
     BRIDGE_MARKERS.contains(&name) || name.starts_with("__")
 }
 
@@ -2268,7 +2298,7 @@ fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-fn is_script(class: &str) -> bool {
+pub(crate) fn is_script(class: &str) -> bool {
     matches!(class, "Script" | "LocalScript" | "ModuleScript")
 }
 

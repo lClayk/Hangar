@@ -82,7 +82,7 @@ fn mp4_facts(path: &Path) -> Option<Facts> {
     let end = file.metadata().ok()?.len();
     let mut at = 0;
     // Top-level boxes, skipped over until `moov`, which may come after the media.
-    while at + 8 <= end {
+    while end.saturating_sub(at) >= 8 {
         file.seek(SeekFrom::Start(at)).ok()?;
         let mut header = [0; 16];
         file.read_exact(&mut header[..8]).ok()?;
@@ -101,7 +101,8 @@ fn mp4_facts(path: &Path) -> Option<Facts> {
             (&mut file).take((size - head).min(MOOV_MAX)).read_to_end(&mut moov).ok()?;
             return Some(moov_facts(&moov));
         }
-        at += size;
+        // A 64-bit size near the top would wrap back to a box already read, and loop for good.
+        at = at.checked_add(size)?;
     }
     None
 }
@@ -129,7 +130,7 @@ fn moov_facts(moov: &[u8]) -> Facts {
                     _ => (u32_be(body, 12), u32_be(body, 16).map(u64::from)),
                 };
                 if let (Some(scale @ 1..), Some(duration)) = (scale, duration) {
-                    length = Some(duration * 1000 / u64::from(scale));
+                    length = duration.checked_mul(1000).map(|ms| ms / u64::from(scale));
                 }
             }
             b"trak" if pixels.is_none() => {
@@ -177,5 +178,18 @@ mod tests {
         };
         let moov = [bx(b"mvhd", &mvhd), tkhd(0, 0), tkhd(1280, 720)].concat();
         assert_eq!(moov_facts(&moov), (Some((1280, 720)), Some(2500)));
+    }
+
+    #[test]
+    fn a_box_size_that_wraps_around_ends_the_read() {
+        // A 64-bit size that would carry the next box's offset past the end, back to the start.
+        let mut mp4 = bx(b"free", &[0; 8]);
+        mp4.extend([0, 0, 0, 1]);
+        mp4.extend(b"mdat");
+        mp4.extend((u64::MAX - 15).to_be_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        std::fs::write(&path, mp4).unwrap();
+        assert_eq!(mp4_facts(&path), None);
     }
 }

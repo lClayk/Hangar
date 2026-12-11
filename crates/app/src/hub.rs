@@ -113,6 +113,22 @@ impl State {
     fn game_lanes(&self, workspace: WorkspaceId) -> impl Iterator<Item = &SessionLane> {
         self.lanes().filter(move |(s, _)| s.game() == Some(workspace)).map(|(_, lane)| lane)
     }
+
+    /// `workspace`'s place `name`, with its game.
+    fn place(&self, workspace: WorkspaceId, name: &str) -> Option<(&Workspace, &hangar_core::Place)> {
+        let w = self.account.workspaces.iter().find(|w| w.id == workspace)?;
+        Some((w, w.places.iter().find(|p| p.name == name)?))
+    }
+
+    /// The targets of the lanes of `workspace`'s place `place`.
+    fn place_lanes(&self, workspace: WorkspaceId, place: &str) -> Vec<TargetId> {
+        self.game_lanes(workspace).filter(|l| l.place == place).map(|l| l.target.clone()).collect()
+    }
+
+    /// The target of lane `number` of `workspace`'s place `place`, while a session has it.
+    fn lane_target(&self, workspace: WorkspaceId, place: &str, number: u8) -> Option<TargetId> {
+        self.game_lanes(workspace).find(|l| l.place == place && l.number == number).map(|l| l.target.clone())
+    }
 }
 
 struct State {
@@ -1192,17 +1208,14 @@ impl Hub {
     fn apply_flags(&self, workspace: WorkspaceId, name: &str) {
         let found = {
             let state = self.lock();
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            w.and_then(|w| {
-                let place = w.places.iter().find(|p| p.name == name)?;
-                let lanes: Vec<TargetId> =
-                    state.game_lanes(workspace).filter(|l| l.place == name).map(|l| l.target.clone()).collect();
+            state.place(workspace, name).map(|(w, place)| {
+                let lanes = state.place_lanes(workspace, name);
                 let playtest_sync = place.playtest_sync && state.settings.playtest_sync;
                 // Its test place's Studios are the place's too while it opens the live one, unless it
                 // is protected, which keeps files out of every Studio of the place.
                 let opens_live = w.published_env(place) == Some(Env::Live) && !w.protects(place);
                 let also = place.ids.get(Env::Test).filter(|_| opens_live && w.experience(Env::Test).is_some());
-                Some((place.two_way, w.protects(place), playtest_sync, lanes, also))
+                (place.two_way, w.protects(place), playtest_sync, lanes, also)
             })
         };
         let Some((two_way, protects, playtest_sync, lanes, also)) = found else { return };
@@ -1250,11 +1263,7 @@ impl Hub {
     ) -> Result<String, String> {
         let target = match lane {
             None => Some(TargetId::place(&place_key(workspace, place))),
-            Some(number) => {
-                let state = self.lock();
-                let found = state.game_lanes(workspace).find(|l| l.place == place && l.number == number);
-                found.map(|l| l.target.clone())
-            }
+            Some(number) => self.lock().lane_target(workspace, place, number),
         };
         let target = target.ok_or_else(|| format!("{place}'s lane {} closed.", lane.unwrap_or_default()))?;
         self.engine.resolve(&target, keys, keep)
@@ -1265,9 +1274,7 @@ impl Hub {
         let target = match lane {
             0 => self.place_target(workspace, place)?,
             number => {
-                let state = self.lock();
-                let found = state.game_lanes(workspace).find(|l| l.place == place && l.number == number);
-                let found = found.map(|l| l.target.clone());
+                let found = self.lock().lane_target(workspace, place, number);
                 found.ok_or_else(|| format!("{place} has no lane {number}"))?
             }
         };
@@ -1425,12 +1432,11 @@ impl Hub {
             }
             true => self.place_target(workspace, name).and_then(|id| self.engine.serve(&id).map(drop)),
         };
-        if on && result.is_ok() {
-            let state = self.lock();
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            if let Some(place) = w.and_then(|w| w.places.iter().find(|p| p.name == name)) {
-                track(Usage::SyncStarted { sync: (&place.mode).into() });
-            }
+        if on
+            && result.is_ok()
+            && let Some((_, place)) = self.lock().place(workspace, name)
+        {
+            track(Usage::SyncStarted { sync: (&place.mode).into() });
         }
         if result.is_ok() {
             (self.changed)();
@@ -1485,11 +1491,9 @@ impl Hub {
         }
         let found = {
             let state = self.lock();
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            w.and_then(|w| {
-                let place = w.places.iter().find(|p| p.name == name)?;
-                Some((place.folder.clone(), place.project.clone(), w.published(place), place.mode.clone()))
-            })
+            let found = state.place(workspace, name);
+            found
+                .map(|(w, place)| (place.folder.clone(), place.project.clone(), w.published(place), place.mode.clone()))
         };
         let found = found.ok_or_else(|| format!("{name} is not one of this game's places"))?;
         let (folder, project, published, mode) = found;
@@ -1506,8 +1510,7 @@ impl Hub {
         let syncing = self.engine.status(&id).is_some_and(|s| s.sync.state != hangar_core::SyncState::Off);
         let local = {
             let state = self.lock();
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            w.and_then(|w| w.places.iter().find(|p| p.name == name).map(|p| w.published(p).is_none()))
+            state.place(workspace, name).map(|(w, p)| w.published(p).is_none())
         };
         match Self::bridge_missing() {
             Some(missing) => {
@@ -1527,9 +1530,7 @@ impl Hub {
     fn link_experiences(&self, workspace: WorkspaceId, name: &str) {
         let missing: Vec<(Env, u64)> = {
             let state = self.lock();
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            let found = w.and_then(|w| Some((w, w.places.iter().find(|p| p.name == name)?)));
-            let missing = found.map(|(w, p)| {
+            let missing = state.place(workspace, name).map(|(w, p)| {
                 let free = Env::ALL.into_iter().filter(|env| w.experience(*env).is_none());
                 free.filter_map(|env| Some((env, p.ids.get(env)?))).collect()
             });
@@ -1563,13 +1564,8 @@ impl Hub {
     fn place_edited(&self, workspace: WorkspaceId, name: &str, before: PlaceTarget) {
         let found = {
             let state = self.lock();
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            w.and_then(|w| {
-                let place = w.places.iter().find(|p| p.name == name)?;
-                let lanes: Vec<TargetId> =
-                    state.game_lanes(workspace).filter(|l| l.place == name).map(|l| l.target.clone()).collect();
-                Some((target_of(w, place), place.mode.clone(), lanes))
-            })
+            let found = state.place(workspace, name);
+            found.map(|(w, place)| (target_of(w, place), place.mode.clone(), state.place_lanes(workspace, name)))
         };
         let Some((after, mode, lanes)) = found else { return };
         let (key, mut errors) = (place_key(workspace, name), Vec::new());
@@ -1608,13 +1604,9 @@ impl Hub {
     /// The whole sync log of a place (`lane` 0) or one of its lanes, for the window's sync
     /// diagnostics; snapshots carry only its newest lines.
     pub fn sync_log(&self, workspace: WorkspaceId, place: &str, lane: u8) -> Vec<String> {
-        let target = {
-            let state = self.lock();
-            let mut lanes = state.game_lanes(workspace);
-            match lane {
-                0 => Some(TargetId::place(&place_key(workspace, place))),
-                _ => lanes.find(|l| l.place == place && l.number == lane).map(|l| l.target.clone()),
-            }
+        let target = match lane {
+            0 => Some(TargetId::place(&place_key(workspace, place))),
+            _ => self.lock().lane_target(workspace, place, lane),
         };
         target.map(|t| self.engine.logs(&t).into_iter().map(|line| line.text).collect()).unwrap_or_default()
     }
@@ -1643,11 +1635,7 @@ impl Hub {
             }
             return;
         }
-        let target = {
-            let state = self.lock();
-            state.game_lanes(workspace).find(|l| l.place == place && l.number == lane).map(|l| l.target.clone())
-        };
-        let Some(target) = target else { return };
+        let Some(target) = self.lock().lane_target(workspace, place, lane) else { return };
         let open = self.engine.status(&target).is_some_and(|s| s.studio != StudioState::Closed);
         let result = match studio {
             // What lives only there is saved first; the user hears what it did.
@@ -2369,7 +2357,7 @@ impl Hub {
         let events = &mut state.account.workspaces[w].agents[a].events;
         let changed = EventKind::Changed { files: diff.files, added: diff.added, removed: diff.removed };
         let last = events.iter().rev().find(|e| matches!(e.kind, EventKind::Changed { .. }));
-        let same = last.is_some_and(|e| same_change(&e.kind, &changed));
+        let same = last.is_some_and(|e| e.kind == changed);
         let nothing = matches!(&changed, EventKind::Changed { files, .. } if files.is_empty());
         if same || (last.is_none() && nothing) {
             return;
@@ -2648,12 +2636,7 @@ impl Hub {
         };
         let Some((key, universe)) = found else { return Current::Unavailable };
         let Ok(Some(secret)) = secrets::load(&key) else { return Current::Unavailable };
-        let store = hangar_cloud::Store::new(universe, datastore);
-        let store = match scope {
-            Some(scope) => store.scope(scope),
-            None => store,
-        };
-        match self.cloud.get_entry(&secret, &store, entry) {
+        match self.cloud.get_entry(&secret, &data_store(universe, datastore, scope), entry) {
             Ok(found) => Current::Value(found.value),
             Err(hangar_cloud::Error::NotFound(_)) => Current::Missing,
             Err(_) => Current::Unavailable,
@@ -4488,16 +4471,6 @@ fn studio(state: StudioState) -> Studio {
     }
 }
 
-fn same_change(a: &EventKind, b: &EventKind) -> bool {
-    match (a, b) {
-        (
-            EventKind::Changed { files: f1, added: a1, removed: r1 },
-            EventKind::Changed { files: f2, added: a2, removed: r2 },
-        ) => f1 == f2 && a1 == a2 && r1 == r2,
-        _ => false,
-    }
-}
-
 /// What a place's engine target is made from: its folder, its project file, and the place its
 /// Studio opens (`Workspace::published`). A change to any of them makes the target again.
 type PlaceTarget = (PathBuf, Option<String>, Option<(u64, u64)>);
@@ -5315,13 +5288,6 @@ fn execute(
     let missing = || format!("No key: its secret is missing from {}. Paste it again under Keys.", secrets::STORE);
     let secret = secret.ok_or_else(missing)?;
     let fail = Fail::Cloud;
-    fn data_store<'a>(universe: u64, name: &'a str, scope: &'a Option<String>) -> hangar_cloud::Store<'a> {
-        let store = hangar_cloud::Store::new(universe, name);
-        match scope {
-            Some(scope) => store.scope(scope),
-            None => store,
-        }
-    }
     let store = |name, scope| data_store(universe, name, scope);
     let entry = |entry: hangar_cloud::Entry| {
         json!({"id": entry.id, "value": entry.value, "users": entry.users, "attributes": entry.attributes,
@@ -5399,18 +5365,7 @@ fn execute(
         }
         CloudCall::FlushMemory {} => cloud.flush_memory_store(&secret, universe).map_err(fail),
         CloudCall::UpdateAsset { asset, file, name, description } => {
-            let data = match file {
-                Some(file) => {
-                    let bytes =
-                        std::fs::read(file).map_err(|error| format!("Could not read {}: {error}", file.display()))?;
-                    let extension = extension(file);
-                    let content_type =
-                        content_type(&extension).ok_or_else(|| format!("Roblox takes no .{extension} files"))?;
-                    let file_name = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-                    Some((file_name, content_type, bytes))
-                }
-                None => None,
-            };
+            let data = file.as_deref().map(payload).transpose()?;
             let change = hangar_cloud::AssetChange {
                 display_name: name.as_deref(),
                 description: description.as_deref(),
@@ -5564,9 +5519,7 @@ fn execute(
             })
         }
         CloudCall::UploadAsset { file, name, description, asset_type, group: group_asked } => {
-            let data = std::fs::read(file).map_err(|error| format!("Could not read {}: {error}", file.display()))?;
-            let extension = extension(file);
-            let content_type = content_type(&extension).ok_or_else(|| format!("Roblox takes no .{extension} files"))?;
+            let (file_name, content_type, data) = payload(file)?;
             let creator = asset_creator(*group_asked, group, user)?;
             let asset_type = match asset_type {
                 AssetType::Animation => hangar_cloud::AssetType::Animation,
@@ -5577,7 +5530,6 @@ fn execute(
                 AssetType::Video => hangar_cloud::AssetType::Video,
             };
             let asset = hangar_cloud::NewAsset { asset_type, display_name: name, description, creator };
-            let file_name = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
             let uploaded = cloud.upload_asset(&secret, &asset, &file_name, content_type, &data)?;
             let owner = match creator {
                 hangar_cloud::Creator::User(id) => format!("user {id}"),
@@ -5654,30 +5606,44 @@ fn execute(
     }
 }
 
+/// Data store `name` of experience `universe`, in `scope` when one is named.
+fn data_store<'a>(universe: u64, name: &'a str, scope: &'a Option<String>) -> hangar_cloud::Store<'a> {
+    let store = hangar_cloud::Store::new(universe, name);
+    match scope {
+        Some(scope) => store.scope(scope),
+        None => store,
+    }
+}
+
 /// A product or pass as agents read it.
 fn item_json(item: &hangar_cloud::Item) -> Value {
     json!({"id": item.id, "name": item.name, "description": item.description, "price": item.price_in_robux,
         "for_sale": item.is_for_sale, "managed_pricing": item.managed_pricing, "icon": item.icon_asset_id})
 }
 
-/// An icon file, read: (file name, content type, bytes).
-type Icon = (String, &'static str, Vec<u8>);
+/// A file to send to Roblox, read: (file name, content type, bytes).
+type Payload = (String, &'static str, Vec<u8>);
+
+/// `file`, read to send to Roblox, which takes the types `content_type` knows.
+fn payload(file: &Path) -> Result<Payload, String> {
+    let data = std::fs::read(file).map_err(|error| format!("Could not read {}: {error}", file.display()))?;
+    let extension = extension(file);
+    let content_type = content_type(&extension).ok_or_else(|| format!("Roblox takes no .{extension} files"))?;
+    let name = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok((name, content_type, data))
+}
 
 /// The icon file a product or pass call names, read.
-fn icon(fields: &ItemFields) -> Result<Option<Icon>, String> {
+fn icon(fields: &ItemFields) -> Result<Option<Payload>, String> {
     let Some(file) = &fields.icon else { return Ok(None) };
-    let extension = file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let content_type = match extension.as_str() {
-        "png" | "jpg" | "jpeg" | "bmp" => content_type(&extension).unwrap_or_default(),
-        _ => return Err("An icon is a .png, .jpg or .bmp file.".into()),
-    };
-    let data = std::fs::read(file).map_err(|error| format!("Could not read {}: {error}", file.display()))?;
-    let name = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-    Ok(Some((name, content_type, data)))
+    if !matches!(extension(file).as_str(), "png" | "jpg" | "jpeg" | "bmp") {
+        return Err("An icon is a .png, .jpg or .bmp file.".into());
+    }
+    payload(file).map(Some)
 }
 
 /// The cloud crate's form of a product's or pass's fields, with its icon read by `icon`.
-fn item_update<'a>(fields: &ItemFields, icon: &'a Option<Icon>) -> hangar_cloud::ItemUpdate<'a> {
+fn item_update<'a>(fields: &ItemFields, icon: &'a Option<Payload>) -> hangar_cloud::ItemUpdate<'a> {
     hangar_cloud::ItemUpdate {
         name: fields.name.clone(),
         description: fields.description.clone(),

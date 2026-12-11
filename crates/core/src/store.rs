@@ -2,8 +2,8 @@
 //! commands.
 //!
 //! - `account.json`: keys (metadata only, never secrets) and each workspace's name, experiences,
-//!   folder, rules, places and Studio tools. Replaced whole on every save, so a crash never leaves
-//!   half of it.
+//!   folder, rules, places and Studio tools. Replaced whole on every save that changes it, so a
+//!   crash never leaves half of it.
 //! - `sessions/<agent id>.jsonl`: one file per agent, the activity history and audit log. The first
 //!   line is the agent (with its workspace's id), then one event per line. New events are appended
 //!   (`append_event`); any other change to the agent rewrites its file (`save_agent`).
@@ -16,15 +16,18 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Account, Agent, AgentId, Event, Workspace, WorkspaceId, demo, skills};
+use crate::{Account, Agent, AgentId, Event, WorkspaceId, demo, skills};
 
 /// A data folder holding a saved account.
 pub struct Store {
     dir: PathBuf,
+    /// account.json as `save` last wrote it, so a save that changes nothing in it writes nothing.
+    saved: Mutex<Vec<u8>>,
 }
 
 /// An agent file's first line.
@@ -44,7 +47,7 @@ struct SavedHeader {
 
 impl Store {
     pub fn new(dir: PathBuf) -> Store {
-        Store { dir }
+        Store { dir, saved: Mutex::default() }
     }
 
     fn account_path(&self) -> PathBuf {
@@ -86,11 +89,6 @@ impl Store {
         }
     }
 
-    /// Whether an account was saved here: false on a brand-new data folder, before its first launch.
-    pub fn has_account(&self) -> bool {
-        self.account_path().exists()
-    }
-
     /// The saved account with its agents and skills, or None when nothing is saved yet.
     pub fn load(&self) -> io::Result<Option<Account>> {
         self.load_noting(|_| {})
@@ -111,7 +109,8 @@ impl Store {
             workspace.reload_skills();
         }
         // An agent whose workspace is gone, or whose header is unreadable, is left out. Tasks the
-        // user queued before agents named their own work never ran: their files go.
+        // user queued before agents named their own work never ran: their files go (one that
+        // cannot be removed now is left out the same way, never a reason not to load).
         for entry in fs::read_dir(self.sessions()).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.extension() != Some(std::ffi::OsStr::new("jsonl")) {
@@ -123,7 +122,9 @@ impl Store {
                         workspace.agents.push(*agent);
                     }
                 }
-                Some(Saved::Queued) => fs::remove_file(&path)?,
+                Some(Saved::Queued) => {
+                    let _ = fs::remove_file(&path);
+                }
                 None => unreadable(&path),
             }
         }
@@ -176,9 +177,17 @@ impl Store {
         Ok(account)
     }
 
-    /// Writes account.json.
+    /// Writes account.json, unless it already holds `account` as this store last wrote it (agents
+    /// are not in it, so their changes leave it as it is).
     pub fn save(&self, account: &Account) -> io::Result<()> {
-        write_atomic(&self.account_path(), &serde_json::to_vec_pretty(account)?)
+        let bytes = serde_json::to_vec_pretty(account)?;
+        let mut saved = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
+        if *saved == bytes {
+            return Ok(());
+        }
+        write_atomic(&self.account_path(), &bytes)?;
+        *saved = bytes;
+        Ok(())
     }
 
     /// Rewrites an agent's file: its header, then all its events.
@@ -215,11 +224,6 @@ impl Store {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         }
-    }
-
-    /// Deletes the files of a workspace's agents, before it leaves the account.
-    pub fn remove_workspace(&self, workspace: &Workspace) -> io::Result<()> {
-        workspace.agents.iter().try_for_each(|agent| self.remove_agent(agent.id))
     }
 }
 

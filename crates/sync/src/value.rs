@@ -22,7 +22,7 @@ pub(crate) fn is_service(class: &str) -> bool {
 }
 
 /// `class.property` and the class that declares it, looked up through its superclasses.
-fn descriptor(class: &str, property: &str) -> Option<(&'static str, &'static PropertyDescriptor<'static>)> {
+pub(crate) fn descriptor(class: &str, property: &str) -> Option<(&'static str, &'static PropertyDescriptor<'static>)> {
     let db = database();
     let mut current = db.classes.get(class);
     while let Some(descriptor) = current {

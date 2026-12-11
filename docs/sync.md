@@ -597,8 +597,9 @@ plugin ...".
   and so in `Tree::instance_path`. Faces and Axes are lists of names, as Rojo writes them
   (`["Top", "Front"]`, `["X", "Z"]`).
 
-`Server::studio` needs bridge 9 for `batch`, `children`, `unset`, and `paths` on set and move, since a
-bridge 8 would ignore them and answer as if it had made the whole change.
+`Server::studio` needed bridge 9 for `batch`, `children`, `unset`, and `paths` on set and move, since a
+bridge 8 would ignore them and answer as if it had made the whole change. Every change but a revert
+now needs bridge 20 (`LOAD_OPS_BRIDGE`), which covers them.
 
 ## Bridge 10: what agents try first
 

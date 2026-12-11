@@ -13,7 +13,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::changes::{shown_value, summary as change_summary};
 use hangar_core::{
-    Agent, AgentId, ApprovalState, ChangeOp, Command, EventKind, Level, Studio, StudioChange, SyncState, ago,
+    Agent, AgentId, ApprovalState, ChangeOp, Command, EventKind, Level, Studio, StudioChange, SyncState, SyncStatus,
+    ago,
 };
 
 use crate::forms::Confirm;
@@ -199,12 +200,7 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
             .min_h(px(38.))
             .py(px(6.))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.unfolded.remove(&(id, event)) {
-                    this.unfolded.insert((id, event));
-                }
-                cx.notify();
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_unfolded(id, event, cx)))
             .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint))
             .child(
                 div()
@@ -296,6 +292,14 @@ impl Hangar {
         let workspace = self.workspace_id();
         self.reverting.insert(agent);
         self.link.send(&ToHost::Revert { workspace, agent, changes: ids });
+        cx.notify();
+    }
+
+    /// Opens or folds the timeline run or file list at `event` of agent `agent`.
+    fn toggle_unfolded(&mut self, agent: AgentId, event: usize, cx: &mut Context<Hangar>) {
+        if !self.unfolded.remove(&(agent, event)) {
+            self.unfolded.insert((agent, event));
+        }
         cx.notify();
     }
 }
@@ -420,12 +424,7 @@ fn timeline_entry(
         .gap(px(8.))
         .cursor_pointer()
         .hover(|s| s.text_color(rgb(c().text)))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if !this.unfolded.remove(&(id, first)) {
-                this.unfolded.insert((id, first));
-            }
-            cx.notify();
-        }))
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_unfolded(id, first, cx)))
         .child(rich(&[(what.to_string(), true), (format!(" {count} times"), false)]))
         .when(!tools.is_empty(), |d| d.child(meta(tools.join(", ")).text_color(rgb(c().faint)).min_w_0().truncate()))
         .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint).mt(px(3.)));
@@ -463,12 +462,7 @@ fn entry(
                 .min_h(px(38.))
                 .py(px(8.))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.unfolded.remove(&(id, event)) {
-                        this.unfolded.insert((id, event));
-                    }
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_unfolded(id, event, cx)))
                 .child(row_title(plain(&line.parts)))
                 .child(div().text_color(rgb(c().green)).child(format!("+{added}")))
                 .child(div().text_color(rgb(c().red)).child(format!("-{removed}")))
@@ -502,12 +496,7 @@ fn entry(
                 .min_h(px(38.))
                 .py(px(8.))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.unfolded.remove(&(id, event)) {
-                        this.unfolded.insert((id, event));
-                    }
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_unfolded(id, event, cx)))
                 .child(div().min_w_0().child(rich(&line.parts)))
                 .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint));
             let mut rows = vec![head.into_any_element()];
@@ -556,17 +545,12 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     let connected = agent.connected;
     // A lane syncs on its own, in its place's mode.
     let place = workspace.places.iter().find(|p| p.name == agent.place);
+    let none = SyncStatus::default();
     let sync = match agent.lane {
-        0 => place.map(|p| p.sync.clone()),
-        lane => Some(
-            view.studios
-                .iter()
-                .find(|s| s.workspace == workspace.id && s.place == agent.place && s.lane == lane)
-                .map(|s| s.sync.clone())
-                .unwrap_or_default(),
-        ),
+        0 => view.sync_of(&agent.place, 0),
+        lane => Some(view.sync_of(&agent.place, lane).unwrap_or(&none)),
     };
-    let sync = sync.zip(place.map(|p| p.mode.clone()));
+    let sync = sync.zip(place.map(|p| &p.mode));
 
     let mut props = div()
         .flex()
@@ -591,7 +575,7 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
             },
         ));
     if let Some((sync, mode)) = sync {
-        let label = if sync.state == SyncState::Off { "Sync off".to_string() } else { sync_label(&sync, &mode) };
+        let label = if sync.state == SyncState::Off { "Sync off".to_string() } else { sync_label(sync, mode) };
         props = props.child(prop_row(
             "Sync",
             div()
@@ -1158,8 +1142,8 @@ pub fn agent(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElemen
                 })),
         )
         .child(div().mx(px(8.)).child(time(format!("{} / {}", position + 1, order.len()))))
-        .child(nav("prev-agent", "arrow-up", view.agent_after(-1).unwrap_or(here), "Previous agent", "["))
-        .child(nav("next-agent", "arrow-down", view.agent_after(1).unwrap_or(here), "Next agent", "]"));
+        .child(nav("prev-agent", "arrow-up", view.agent_after(&order, -1).unwrap_or(here), "Previous agent", "["))
+        .child(nav("next-agent", "arrow-down", view.agent_after(&order, 1).unwrap_or(here), "Next agent", "]"));
 
     // The page's document: its head, then the timeline, of which only the entries in view are
     // laid out (see `Hangar::prepare_timeline`). A list lays its rows out across its whole width,

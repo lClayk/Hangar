@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use hangar_control::{
     Action, ActionReply, ActionRequest, ApprovalId, DivergenceKind, GetSkill, HostKind, Lane, LaneCall, Level,
@@ -73,6 +74,12 @@ impl Offered {
 }
 
 const CONTEXT: &str = "edit (default), or a running playtest's server or client";
+
+/// `all`, built once: tools/list and every tool call read it.
+fn cached() -> &'static [(Offered, Value)] {
+    static ALL: OnceLock<Vec<(Offered, Value)>> = OnceLock::new();
+    ALL.get_or_init(all)
+}
 
 /// Every tool with who offers it, in the order agents see them.
 fn all() -> Vec<(Offered, Value)> {
@@ -762,10 +769,11 @@ pub fn specs(host: HostKind, check: bool) -> Vec<Value> {
     let owner = json!({"type": "string", "maxLength": hangar_control::MAX_OWNER, "pattern": "^[A-Za-z0-9_-]+$",
         "description": "Your own short key, such as your name, when subagents share this connection"});
     let game = json!({"type": "string", "description": "Outside every game folder: the game to work in, by its name from places. You, and subagents sharing this connection, then work in its folder"});
-    all()
-        .into_iter()
+    cached()
+        .iter()
         .filter(|(offered, spec)| offered.by(host) && (check || spec["name"] != "check"))
-        .map(|(_, mut spec)| {
+        .map(|(_, spec)| {
+            let mut spec = spec.clone();
             if host == HostKind::App
                 && OWNED.iter().any(|name| spec["name"] == *name)
                 && let Some(properties) = spec["inputSchema"]["properties"].as_object_mut()
@@ -877,7 +885,7 @@ pub fn run(session: &Session, name: &str, args: &Args) -> Result<Reply, String> 
 /// `run`, its reply whole.
 fn run_whole(session: &Session, name: &str, args: &Args) -> Result<Reply, String> {
     let host = session.host();
-    let offered = all().into_iter().find(|(_, spec)| spec["name"] == name).map(|(offered, _)| offered);
+    let offered = cached().iter().find(|(_, spec)| spec["name"] == name).map(|(offered, _)| *offered);
     // `check` is listed only where it can run (see `specs`).
     if !offered.is_some_and(|offered| offered.by(host)) || (name == "check" && !can_check(session)) {
         return Err(format!("Unknown tool {}", brief(name)));
@@ -971,19 +979,12 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                 }
             }
             PlacesArgs { action: Some(PlacesAction::Add | PlacesAction::Link), .. } => {
-                // Wait right away, as cloud does: most approvals settle within this one call.
-                let reply = match session.call(&parse::<PlaceChange>(args)?)? {
-                    ActionReply::Pending { approval } | ActionReply::Running { approval } => {
-                        session.call(&WaitApproval { approval })?
-                    }
-                    reply => reply,
-                };
-                settled(reply)
+                waited(session, session.call(&parse::<PlaceChange>(args)?)?)
             }
             _ => {
                 // Outside every game, until a game comes to hold the folder or the session names one:
                 // the call that finds a game holds it registers the session there again.
-                let no_game = || session.registered().is_some_and(|r| r.no_game);
+                let no_game = || session.with_registered(|r| r.no_game).unwrap_or(false);
                 if no_game() {
                     let listed = session.call(&ListStudios)?;
                     if no_game() {
@@ -1064,13 +1065,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                 _ => docs::lookup(&data, &name, section.as_deref()),
             }
         }
-        "cloud" => match session.call(&parse::<ActionRequest>(&with_params(args))?)? {
-            // Wait right away, so most approvals and actions settle within this one call.
-            ActionReply::Pending { approval } | ActionReply::Running { approval } => {
-                settled(session.call(&WaitApproval { approval })?)
-            }
-            reply => settled(reply),
-        },
+        "cloud" => waited(session, session.call(&parse::<ActionRequest>(&with_params(args))?)?),
         "wait" => match parse::<WaitArgs>(args)? {
             WaitArgs { approval: Some(approval), .. } => settled(session.call(&WaitApproval { approval })?),
             WaitArgs { approval: None, seconds } => {
@@ -1081,7 +1076,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         "setup" => {
             let mut text = setup(&session.call(&parse::<Setup>(args)?)?);
             // Outside every game, which Studios the tools can reach.
-            if session.registered().is_some_and(|r| r.no_game) {
+            if session.with_registered(|r| r.no_game).unwrap_or(false) {
                 let _ = write!(text, "\n{}", studios(&session.call(&ListStudios)?));
             }
             Ok(text)
@@ -1424,7 +1419,7 @@ fn check(session: &Session, files: Vec<PathBuf>) -> Result<String, String> {
                 synced(lane)
             } else {
                 // No lane yet: the place in the working copy that holds the agent, or the only one.
-                let places = session.registered().map(|r| r.places).unwrap_or_default();
+                let places = session.with_registered(|r| r.places.clone()).unwrap_or_default();
                 let place = places.iter().find(|p| cwd.starts_with(&p.folder));
                 let place = place.or(match places.as_slice() {
                     [only] => Some(only),
@@ -1460,6 +1455,17 @@ fn is_lane(target: &str) -> bool {
 
 fn parse<T: DeserializeOwned>(args: &Args) -> Result<T, String> {
     serde_json::from_value(Value::Object(args.clone())).map_err(|error| format!("Invalid arguments: {error}"))
+}
+
+/// `settled`, waiting right away on a gated action (a cloud call or a place change) that waits or
+/// runs, so most approvals and actions settle within the one call that asked.
+fn waited(session: &Session, reply: ActionReply) -> Result<String, String> {
+    match reply {
+        ActionReply::Pending { approval } | ActionReply::Running { approval } => {
+            settled(session.call(&WaitApproval { approval })?)
+        }
+        reply => settled(reply),
+    }
 }
 
 /// A gated action's result; a refusal is a tool error, and still waiting says to call wait. A place

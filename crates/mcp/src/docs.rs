@@ -4,6 +4,7 @@
 //! front page. Both are fetched on the user's machine with curl, as check's definitions are, and kept
 //! in the data folder's `docs` for a week. Nothing is bundled.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +21,7 @@ const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_CHARS: usize = 30_000;
 
 /// A reference page: its kind (`classes`) and name (`Part`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Page {
     kind: String,
     name: String,
@@ -127,15 +128,16 @@ fn index(dir: &Path) -> Option<Vec<Page>> {
     (!pages.is_empty()).then_some(pages)
 }
 
-/// The pages an index page links to, each once.
+/// The pages an index page links to, each once, in the order first linked.
 fn parse_index(html: &str) -> Vec<Page> {
     let mut pages: Vec<Page> = Vec::new();
+    let mut seen: HashSet<Page> = HashSet::new();
     for (at, _) in html.match_indices("reference/engine/") {
         let rest = &html[at + "reference/engine/".len()..];
         let Some((kind, rest)) = rest.split_once('/') else { continue };
         let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
         let page = Page { kind: kind.into(), name };
-        if KINDS.contains(&kind) && !page.name.is_empty() && !pages.contains(&page) {
+        if KINDS.contains(&kind) && !page.name.is_empty() && seen.insert(page.clone()) {
             pages.push(page);
         }
     }

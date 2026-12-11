@@ -680,7 +680,8 @@ fn selection(id: ElementId, folder: &Path, selected: &[hangar_core::Selected]) -
 fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
     let workspace = &view.account.workspaces[w];
     let n = lane.lane as usize;
-    let key = (place_key(w, workspace.places.iter().position(|p| p.name == lane.place).unwrap_or(0)) * 100 + n) * 10;
+    let position = workspace.places.iter().position(|p| p.name == lane.place);
+    let key = (place_key(w, position.unwrap_or(0)) * 100 + n) * 10;
     let agents: Vec<(hangar_core::AgentId, String)> = workspace
         .agents
         .iter()
@@ -689,11 +690,7 @@ fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &m
         .collect();
     let studio = lane.studio;
     let (place, number, folder) = (lane.place.clone(), lane.lane, lane.folder.clone());
-    let close = workspace.places.iter().position(|p| p.name == lane.place).map(|place| crate::hidden::LaneRef {
-        workspace: workspace.id,
-        place,
-        lane: number,
-    });
+    let close = position.map(|place| crate::hidden::LaneRef { workspace: workspace.id, place, lane: number });
     let playtest = lane.playtest.map(|players| match players {
         0 => "Playtest · server".to_string(),
         1 => "Playtest · 1 player".to_string(),
@@ -770,13 +767,13 @@ fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &m
     rows
 }
 
-/// "live 123456 · test 654321", leaving out an environment without one.
 /// The number a place's element ids end in, unique across games: hover glows are keyed by id, so
 /// two games' first places must not share one (Places with every game shown).
 fn place_key(w: usize, index: usize) -> usize {
     w * 1_000 + index
 }
 
+/// "live 123456 · test 654321", leaving out an environment without one.
 fn place_ids(place: &Place) -> String {
     let ids = hangar_core::Env::ALL
         .into_iter()
@@ -790,15 +787,8 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
     let workspace = view.workspace();
     let place = workspace.places.iter().find(|p| p.name == sheet.place);
     let mode = place.map(|p| p.mode.clone()).unwrap_or_default();
-    let sync = match sheet.lane {
-        0 => place.map(|p| p.sync.clone()),
-        lane => view
-            .studios
-            .iter()
-            .find(|s| s.workspace == workspace.id && s.place == sheet.place && s.lane == lane)
-            .map(|s| s.sync.clone()),
-    }
-    .unwrap_or_default();
+    let none = SyncStatus::default();
+    let sync = view.sync_of(&sheet.place, sheet.lane).unwrap_or(&none);
     let title = match sheet.lane {
         0 => format!("{} sync", sheet.place),
         lane => format!("{}, lane {lane} sync", sheet.place),
@@ -820,7 +810,7 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
             div().px(px(20.)).py(px(3.)).text_color(rgb(color)).child(text).into_any_element()
         })
         .collect();
-    let log = sheet.log.clone().unwrap_or_else(|| sync.log.clone());
+    let log = sheet.log.as_deref().unwrap_or(&sync.log);
     // A stopped place's sheet offers the one thing to do next.
     let start = workspace
         .places
@@ -843,23 +833,14 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
                 .pr(px(12.))
                 .pt(px(14.))
                 .child(sync_dot(sync.state))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(15.))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(c().title))
-                        .child(title),
-                )
+                .child(h2_text(title).flex_1().min_w_0())
                 .children(start)
                 .child(
                     close_button("sync-close")
                         .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
                 ),
         )
-        .child(meta(sync_label(&sync, &mode)).px(px(20.)).pl(px(44.)))
+        .child(meta(sync_label(sync, &mode)).px(px(20.)).pl(px(44.)))
         .when(mode == SyncMode::Hangar, |d| {
             d.child(section("Studios".into())).child(if studios.is_empty() {
                 div().px(px(20.)).text_color(rgb(c().faint)).child("No Studio syncs it right now.").into_any_element()
@@ -886,7 +867,7 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
                 .bg(rgb(c().panel))
                 .py(px(6.))
                 .when(log.is_empty(), |d| d.child(meta("Nothing logged yet.").px(px(10.))))
-                .children(log.into_iter().map(|line| mono(line).px(px(10.)).text_color(rgb(c().muted)))),
+                .children(log.iter().map(|line| mono(line.clone()).px(px(10.)).text_color(rgb(c().muted)))),
         )
 }
 

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ureq::http::Method;
 
-use crate::client::{Auth, Error, Page, enc, token};
+use crate::client::{Auth, Error, Page, enc, push_query, token};
 use crate::{ApiKey, Client};
 
 /// A data store in an experience, optionally narrowed to one scope. Without a scope, entries
@@ -150,9 +150,7 @@ struct EntryWrite<'a> {
 /// `&maxPageSize=..&pageToken=..&filter=id.startsWith("prefix")` for a list call.
 fn list_query(page_size: u32, page_token: Option<&str>, prefix: Option<&str>) -> String {
     let mut query = format!("?maxPageSize={page_size}");
-    if let Some(page_token) = page_token {
-        query.push_str(&format!("&pageToken={}", enc(page_token)));
-    }
+    push_query(&mut query, "&pageToken", page_token);
     if let Some(prefix) = prefix {
         let quoted = prefix.replace('\\', "\\\\").replace('"', "\\\"");
         query.push_str(&format!("&filter={}", enc(&format!("id.startsWith(\"{quoted}\")"))));
@@ -235,9 +233,7 @@ impl Client {
         page_token: Option<&str>,
     ) -> Result<Page<Revision>, Error> {
         let mut path = format!("{}/{}:listRevisions?maxPageSize=100", store.entries_path(), enc(entry_id));
-        if let Some(page_token) = page_token {
-            path.push_str(&format!("&pageToken={}", enc(page_token)));
-        }
+        push_query(&mut path, "&pageToken", page_token);
         let list: ListRevisions = self.get(key, &path)?;
         Ok(Page { items: list.data_store_entries, next_page_token: token(list.next_page_token) })
     }
@@ -287,9 +283,7 @@ impl Client {
         if descending {
             path.push_str("&orderBy=value%20desc");
         }
-        if let Some(page_token) = page_token {
-            path.push_str(&format!("&pageToken={}", enc(page_token)));
-        }
+        push_query(&mut path, "&pageToken", page_token);
         let list: ListOrdered = self.get(key, &path)?;
         Ok(Page { items: list.ordered_data_store_entries, next_page_token: token(list.next_page_token) })
     }

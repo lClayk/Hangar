@@ -13,7 +13,7 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use crate::ApiKey;
 
 /// Where Open Cloud lives.
-pub const ROBLOX_API: &str = "https://apis.roblox.com";
+const ROBLOX_API: &str = "https://apis.roblox.com";
 
 /// Attempts per request, counting the first. Only 429s and 5xx (not on POST) are retried.
 const MAX_ATTEMPTS: u32 = 4;
@@ -119,17 +119,7 @@ impl Client {
 
     /// A client for another base URL, such as a local test server.
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
-        let agent = ureq::Agent::config_builder()
-            .user_agent("Hangar")
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_recv_response(Some(Duration::from_secs(120)))
-            // Trust the Windows certificate store through schannel, like Rojo Manager.
-            .tls_config(
-                TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build(),
-            )
-            .build()
-            .into();
+        let agent = agent(Duration::from_secs(15), Duration::from_secs(120));
         let base_url = base_url.into().trim_end_matches('/').to_owned();
         Client {
             agent,
@@ -169,8 +159,19 @@ impl Client {
         path: &str,
         body: &impl Serialize,
     ) -> Result<T, Error> {
+        parse(&self.send_body(key, method, path, body)?)
+    }
+
+    /// Send `body` as JSON. Returns the body of a 2xx answer.
+    pub(crate) fn send_body(
+        &self,
+        key: &ApiKey,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<Vec<u8>, Error> {
         let body = serde_json::to_vec(body).map_err(|error| Error::InvalidResponse(error.to_string()))?;
-        parse(&self.send(key, Auth::Header, method, path, Some(("application/json", &body)))?)
+        self.send(key, Auth::Header, method, path, Some(("application/json", &body)))
     }
 
     /// One request with retries. Returns the body of a 2xx answer.
@@ -260,7 +261,23 @@ impl Client {
     }
 }
 
-fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+/// A blocking agent with these timeouts that hands every status to the caller.
+pub(crate) fn agent(connect: Duration, recv: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .user_agent("Hangar")
+        .http_status_as_error(false)
+        .timeout_connect(Some(connect))
+        .timeout_recv_response(Some(recv))
+        // Trust the Windows certificate store through schannel, like Rojo Manager.
+        .tls_config(
+            TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build(),
+        )
+        .build()
+        .into()
+}
+
+/// A JSON answer as `T`.
+pub(crate) fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     serde_json::from_slice(bytes).map_err(|error| Error::InvalidResponse(error.to_string()))
 }
 
@@ -317,6 +334,14 @@ pub(crate) fn enc(value: &str) -> String {
 pub struct Page<T> {
     pub items: Vec<T>,
     pub next_page_token: Option<String>,
+}
+
+/// Appends `name` (with its `&` or `?`), `=` and the encoded `value` to `path`, when there is a
+/// value: a page token or cursor.
+pub(crate) fn push_query(path: &mut String, name: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        path.push_str(&format!("{name}={}", enc(value)));
+    }
 }
 
 /// Roblox sends an empty token, or none, on the last page.

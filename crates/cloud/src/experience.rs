@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use ureq::http::Method;
 
-use crate::client::{Auth, Error, Page, enc, token};
+use crate::client::{Auth, Error, Page, enc, push_query, token};
 use crate::{ApiKey, Client};
 
 /// A ban from joining the experience, as `set_ban` sends it.
@@ -83,9 +83,7 @@ impl Client {
     /// The experience's bans, up to 100 per page, each with the player and its `gameJoinRestriction`.
     pub fn list_bans(&self, key: &ApiKey, universe_id: u64, page_token: Option<&str>) -> Result<Page<Value>, Error> {
         let mut path = format!("/cloud/v2/universes/{universe_id}/user-restrictions?maxPageSize=100");
-        if let Some(page_token) = page_token {
-            path.push_str(&format!("&pageToken={}", enc(page_token)));
-        }
+        push_query(&mut path, "&pageToken", page_token);
         let list: Restrictions = self.get(key, &path)?;
         Ok(Page { items: list.user_restrictions, next_page_token: token(list.next_page_token) })
     }
@@ -107,9 +105,7 @@ impl Client {
         if let Some(user) = user_id {
             path.push_str(&format!("&filter={}", enc(&format!("user == 'users/{user}'"))));
         }
-        if let Some(page_token) = page_token {
-            path.push_str(&format!("&pageToken={}", enc(page_token)));
-        }
+        push_query(&mut path, "&pageToken", page_token);
         let list: Logs = self.get(key, &path)?;
         Ok(Page { items: list.logs, next_page_token: token(list.next_page_token) })
     }
@@ -136,9 +132,7 @@ impl Client {
     /// per page.
     pub fn list_secrets(&self, key: &ApiKey, universe_id: u64, cursor: Option<&str>) -> Result<Page<Value>, Error> {
         let mut path = format!("/cloud/v2/universes/{universe_id}/secrets?limit=500");
-        if let Some(cursor) = cursor {
-            path.push_str(&format!("&cursor={}", enc(cursor)));
-        }
+        push_query(&mut path, "&cursor", cursor);
         let list: Secrets = self.get(key, &path)?;
         Ok(Page { items: list.secrets, next_page_token: token(list.next_page_cursor) })
     }
@@ -182,9 +176,7 @@ impl Client {
     /// no key.
     pub fn list_badges(&self, universe_id: u64, cursor: Option<&str>) -> Result<Page<Value>, Error> {
         let mut path = format!("/v1/universes/{universe_id}/badges?limit=100&sortOrder=Asc");
-        if let Some(cursor) = cursor {
-            path.push_str(&format!("&cursor={}", enc(cursor)));
-        }
+        push_query(&mut path, "&cursor", cursor);
         let list: Badges = self.get_public("badges", &path)?;
         Ok(Page { items: list.data, next_page_token: token(list.next_page_cursor) })
     }
@@ -204,9 +196,7 @@ impl Client {
         if let Some(enabled) = enabled {
             body.insert("enabled".into(), json!(enabled));
         }
-        let body = serde_json::to_vec(&body).map_err(|error| Error::InvalidResponse(error.to_string()))?;
-        let path = format!("/legacy-badges/v1/badges/{badge_id}");
-        self.send(key, Auth::Header, Method::PATCH, &path, Some(("application/json", &body)))?;
+        self.send_body(key, Method::PATCH, &format!("/legacy-badges/v1/badges/{badge_id}"), &body)?;
         Ok(())
     }
 
@@ -214,9 +204,7 @@ impl Client {
     /// previous page's `nextCursor`.
     pub fn place_versions(&self, key: &ApiKey, place_id: u64, cursor: Option<&str>) -> Result<Value, Error> {
         let mut path = format!("/place-version-history-api/v1/{place_id}/history");
-        if let Some(cursor) = cursor {
-            path.push_str(&format!("?cursor={}", enc(cursor)));
-        }
+        push_query(&mut path, "?cursor", cursor);
         self.get(key, &path)
     }
 }

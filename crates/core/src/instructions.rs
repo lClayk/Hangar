@@ -47,7 +47,8 @@ pub struct Listed {
 pub fn listed(folder: &Path) -> Vec<Listed> {
     let size = |file: Instructions| fs::metadata(file.path(folder)).ok().filter(|m| m.is_file()).map(|m| m.len());
     let real = |file: Instructions| fs::canonicalize(file.path(folder)).ok();
-    let linked = real(Instructions::Agents).is_some() && real(Instructions::Agents) == real(Instructions::Claude);
+    let agents = real(Instructions::Agents);
+    let linked = agents.is_some() && agents == real(Instructions::Claude);
     let mut listed: Vec<Listed> = Instructions::ALL
         .into_iter()
         .filter(|file| !(linked && *file == Instructions::Claude))
