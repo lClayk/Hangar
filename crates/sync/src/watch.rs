@@ -265,19 +265,26 @@ impl Watcher {
 /// What writeback left at each path it just wrote: a hash of the bytes, or None for nothing there.
 /// A change to a path writeback asked to ignore still goes out when the path holds something else,
 /// so an edit saved right after Hangar's write is not dropped with it. One entry per path, each
-/// replaced by the next write there.
-static WROTE: Mutex<Option<HashMap<PathBuf, Option<u64>>>> = Mutex::new(None);
+/// replaced by the next write there, and forgotten with its ignore (`IGNORE_FOR`): a write whose
+/// change never arrives must not stay noted for good.
+static WROTE: Mutex<Option<Noted>> = Mutex::new(None);
+
+/// Each path's hash, and when it was noted.
+type Noted = HashMap<PathBuf, (Option<u64>, Instant)>;
 
 /// Notes what writeback leaves at `path` (`bytes`, or None when it deletes it), as it writes there.
 pub(crate) fn wrote(path: &Path, bytes: Option<&[u8]>) {
     let mut wrote = WROTE.lock().unwrap_or_else(|e| e.into_inner());
-    wrote.get_or_insert_default().insert(normalize(path), bytes.map(fingerprint));
+    let wrote = wrote.get_or_insert_default();
+    wrote.retain(|_, (_, at)| at.elapsed() < IGNORE_FOR);
+    wrote.insert(normalize(path), (bytes.map(fingerprint), Instant::now()));
 }
 
 /// Whether an ignored change at `path` was Hangar's own: the path holds what writeback noted for it
 /// (see `WROTE`), or writeback noted nothing (the sourcemap, a folder made or moved).
 fn as_written(path: &Path) -> bool {
     let noted = WROTE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|wrote| wrote.remove(path));
+    let noted = noted.filter(|(_, at)| at.elapsed() < IGNORE_FOR).map(|(expected, _)| expected);
     noted.is_none_or(|expected| std::fs::read(path).ok().map(|bytes| fingerprint(&bytes)) == expected)
 }
 
@@ -439,6 +446,23 @@ mod tests {
         assert_eq!(rewatch(&Arc::downgrade(&os), &BTreeSet::from([game.clone()])), roots);
         assert_eq!(watched(), [(roots[0].clone(), RecursiveMode::Recursive), (game, RecursiveMode::NonRecursive)]);
         assert!(rewatch(&Arc::downgrade(&os), &BTreeSet::new()).is_empty(), "once");
+    }
+
+    #[test]
+    fn a_write_whose_change_never_arrives_is_forgotten() {
+        // The OS folded its change into another, it came after the ignore ran out, or nothing
+        // watches the file: what writeback noted must not stay for good.
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (normalize(&dir.path().join("Old.luau")), normalize(&dir.path().join("New.luau")));
+        wrote(&old, Some(b"return 1"));
+        std::thread::sleep(IGNORE_FOR + Duration::from_millis(100));
+        wrote(&new, Some(b"return 2"));
+        let noted = |path: &Path| WROTE.lock().unwrap().as_ref().is_some_and(|wrote| wrote.contains_key(path));
+        assert!(!noted(&old) && noted(&new));
+        // Ignored again later without a write (a folder moved there), the change is Hangar's own.
+        std::fs::write(&new, "return 3").unwrap();
+        assert!(!as_written(&new));
+        assert!(as_written(&old));
     }
 
     #[test]
