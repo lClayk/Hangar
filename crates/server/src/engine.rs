@@ -3483,8 +3483,13 @@ impl Applied {
     /// one of the current tree's, so once its map is known), and an error, after which it matches
     /// the tree again. Lines for the target's log go to `logs`.
     fn report(mut self, poll: &Poll, revision: u64, logs: &mut Vec<String>) -> Applied {
-        // A bridge applies a hydrate before it polls again; a poll without `hydrated` lost it.
+        // A bridge applies a hydrate before it polls again and says how it went; a poll that says
+        // neither lost it (its answer never arrived), so it matches again.
+        let lost = self.hydrating && poll.hydrated.is_none() && poll.sync_error.is_none();
         self.hydrating = false;
+        if lost {
+            self.at = None;
+        }
         if let Some(why) = &poll.rematch {
             logs.push(format!("Studio matches the files again: {why}"));
             self.at = None;

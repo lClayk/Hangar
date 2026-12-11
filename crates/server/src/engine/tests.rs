@@ -273,13 +273,42 @@ fn patches_queue_for_every_studio_until_each_applies_them() {
     // Its next change applies, which clears the error.
     edit(&server, &lane, "print(4)");
     assert_eq!(next(&server, 1).unwrap().0, "sync");
-    server.report_bridge(1, synced(Some(3)), None);
+    server.report_bridge(
+        1,
+        Poll { hydrated: Some(Hydrated { matched: 2, missing: 0, extra: 0 }), ..synced(Some(3)) },
+        None,
+    );
     for revision in [2, 3] {
         server.report_bridge(2, synced(Some(revision - 1).filter(|r| *r > 1)), None);
         assert_eq!(next(&server, 2).unwrap().1["revision"], revision, "it catches up one by one");
     }
     server.report_bridge(2, synced(Some(3)), None);
     assert_eq!(server.synced(&lane), Ok(true));
+}
+
+#[test]
+fn a_hydrate_whose_answer_never_arrived_is_sent_again() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    // A Studio Hangar did not open (a reloaded plugin) is handed a hydrate, but that answer is lost
+    // (Studio gave up on the poll), so its next poll says nothing of it. The Studio the host opened
+    // reports first.
+    server.report_bridge(1, synced(None), None);
+    server.report_bridge(2, synced(None), None);
+    assert_eq!(next(&server, 2).unwrap().0, "hydrate");
+    server.report_bridge(2, synced(None), None);
+    assert_eq!(aimed(Some(2), || server.synced(&lane)), Ok(false), "it never matched the files");
+    assert_eq!(next(&server, 2).unwrap().0, "hydrate", "so it is matched again");
+    // One that says how it went counts, a failed hydrate included (it is not retried).
+    server.report_bridge(
+        2,
+        Poll { hydrated: Some(Hydrated { matched: 2, missing: 0, extra: 0 }), ..synced(None) },
+        None,
+    );
+    assert_eq!(aimed(Some(2), || server.synced(&lane)), Ok(true));
+    server.report_bridge(3, synced(None), None);
+    assert_eq!(next(&server, 3).unwrap().0, "hydrate");
+    server.report_bridge(3, Poll { sync_error: Some("Hydrate failed: oops".into()), ..synced(None) }, None);
+    assert_eq!(next(&server, 3), None);
 }
 
 #[test]
@@ -342,7 +371,8 @@ fn an_older_bridge_never_gets_an_update_meant_for_one_the_files_share() {
         assert_eq!(next(&server, bridge).unwrap().1["added"].as_array().map(Vec::len), Some(1));
     }
     server.report_bridge(1, writer(Some(1), SHARED_BRIDGE - 1), None);
-    server.report_bridge(2, writer(Some(1), SHARED_BRIDGE), None);
+    let hydrated = Some(Hydrated { matched: 2, missing: 0, extra: 0 });
+    server.report_bridge(2, Poll { hydrated, ..writer(Some(1), SHARED_BRIDGE) }, None);
     set(true);
     assert_eq!(next(&server, 2).unwrap().1["updated"][0]["keys"], json!(["ResetOnSpawn"]));
     assert_eq!(next(&server, 1).unwrap().1["updated"], json!([]));
