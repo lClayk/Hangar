@@ -105,6 +105,14 @@ struct Inner {
     uploads: HashMap<u64, Vec<Value>>,
 }
 
+impl Inner {
+    /// See `Link::busy`.
+    fn busy(&self, bridge: u64) -> bool {
+        self.handed.get(&bridge).is_some_and(|(_, until)| Instant::now() < *until)
+            || self.results.values().any(|(waiting, result)| *waiting == bridge && result.is_none())
+    }
+}
+
 thread_local! {
     /// Set while `cancellable` runs on this thread: its caller gave up once it is true.
     static CANCELLED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
@@ -383,9 +391,22 @@ impl Link {
     /// command before it polls again, so a long one is not a sign that its Studio closed, even after
     /// its caller gave up on it.
     pub fn busy(&self, bridge: u64) -> bool {
-        let inner = self.lock();
-        inner.handed.get(&bridge).is_some_and(|(_, until)| Instant::now() < *until)
-            || inner.results.values().any(|(waiting, result)| *waiting == bridge && result.is_none())
+        self.lock().busy(bridge)
+    }
+
+    /// Let go of what is kept for `bridge` (a command it was handed, its poll record), unless it is
+    /// busy or has a poll held. Checked and done under one lock, so a command queued for it meanwhile
+    /// is never failed. Answers whether it let go; no one waits on it then, so nothing fails.
+    pub fn let_go(&self, bridge: u64) -> bool {
+        let mut inner = self.lock();
+        if inner.busy(bridge) || inner.held.contains_key(&bridge) {
+            return false;
+        }
+        inner.queued.remove(&bridge);
+        inner.handed.remove(&bridge);
+        inner.woken.remove(&bridge);
+        inner.polled.remove(&bridge);
+        true
     }
 
     /// How long `bridge` may take to get through the command it runs and those waiting their turn,
@@ -560,6 +581,24 @@ mod tests {
         let started = Instant::now();
         assert!(link.run(8, "luau", json!({}), Duration::from_secs(1)).is_err());
         assert!(started.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn letting_go_spares_a_bridge_someone_waits_on() {
+        let link = Arc::new(quick());
+        let caller = {
+            let link = Arc::clone(&link);
+            std::thread::spawn(move || link.run(7, "luau", json!({}), Duration::from_secs(5)))
+        };
+        while !link.busy(7) {
+            std::thread::yield_now();
+        }
+        assert!(!link.let_go(7));
+        let command = link.poll(7, None, Duration::from_secs(5)).unwrap();
+        link.poll(7, Some((command.id, Ok(json!(1)))), Duration::ZERO);
+        assert_eq!(caller.join().unwrap(), Ok(json!(1)));
+        assert!(link.let_go(7));
+        assert!(!link.lock().polled.contains_key(&7));
     }
 
     #[test]
