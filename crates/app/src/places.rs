@@ -790,15 +790,8 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
     let workspace = view.workspace();
     let place = workspace.places.iter().find(|p| p.name == sheet.place);
     let mode = place.map(|p| p.mode.clone()).unwrap_or_default();
-    let sync = match sheet.lane {
-        0 => place.map(|p| p.sync.clone()),
-        lane => view
-            .studios
-            .iter()
-            .find(|s| s.workspace == workspace.id && s.place == sheet.place && s.lane == lane)
-            .map(|s| s.sync.clone()),
-    }
-    .unwrap_or_default();
+    let none = SyncStatus::default();
+    let sync = view.sync_of(&sheet.place, sheet.lane).unwrap_or(&none);
     let title = match sheet.lane {
         0 => format!("{} sync", sheet.place),
         lane => format!("{}, lane {lane} sync", sheet.place),
@@ -820,7 +813,7 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
             div().px(px(20.)).py(px(3.)).text_color(rgb(color)).child(text).into_any_element()
         })
         .collect();
-    let log = sheet.log.clone().unwrap_or_else(|| sync.log.clone());
+    let log = sheet.log.as_deref().unwrap_or(&sync.log);
     // A stopped place's sheet offers the one thing to do next.
     let start = workspace
         .places
@@ -859,7 +852,7 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
                         .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
                 ),
         )
-        .child(meta(sync_label(&sync, &mode)).px(px(20.)).pl(px(44.)))
+        .child(meta(sync_label(sync, &mode)).px(px(20.)).pl(px(44.)))
         .when(mode == SyncMode::Hangar, |d| {
             d.child(section("Studios".into())).child(if studios.is_empty() {
                 div().px(px(20.)).text_color(rgb(c().faint)).child("No Studio syncs it right now.").into_any_element()
@@ -886,7 +879,7 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
                 .bg(rgb(c().panel))
                 .py(px(6.))
                 .when(log.is_empty(), |d| d.child(meta("Nothing logged yet.").px(px(10.))))
-                .children(log.into_iter().map(|line| mono(line).px(px(10.)).text_color(rgb(c().muted)))),
+                .children(log.iter().map(|line| mono(line.clone()).px(px(10.)).text_color(rgb(c().muted)))),
         )
 }
 
