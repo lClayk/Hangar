@@ -891,6 +891,25 @@ fn a_model_files_id_is_what_rojo_references_point_at() {
 }
 
 #[test]
+fn a_csv_leaves_out_rows_without_a_key_or_source_and_unnamed_columns_as_rojo_does() {
+    // A spreadsheet's export often ends in rows of bare commas, or a trailing comma on each line.
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(&project, r#"{"name": "Game", "tree": {"$className": "Folder", "Src": {"$path": "src"}}}"#);
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    write(&dir.path().join("src/Strings.csv"), "Key,Source,Context,Example,de,\nHi,Hello,,,Hallo,x\n,,,,Nur,\n,,,,,\n");
+    let tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let dom = common::read(&tree.build(Format::Rbxm).unwrap());
+    let table = dom.descendants().find(|i| i.name == "Strings").unwrap();
+    let contents = match table.properties.get(&"Contents".into()) {
+        Some(Variant::String(contents)) => contents.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(contents, r#"[{"key":"Hi","source":"Hello","values":{"de":"Hallo"}}]"#);
+}
+
+#[test]
 fn rojo_jsonc_files_load_like_their_json_ones() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("default.project.json");
