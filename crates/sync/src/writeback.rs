@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -287,10 +288,12 @@ impl Tree {
         // New ids of what arrived under a parent, which no sibling there had before.
         let mut arrived: HashSet<Id> = HashSet::new();
         let translate = |remap: &HashMap<Id, Id>, id: &Id| remap.get(id).cloned().unwrap_or_else(|| id.clone());
+        // Each parent's child ids, worked out once: a paste of many instances follows each.
+        let mut ids_of: HashMap<Id, Vec<Id>> = HashMap::new();
         for follow in moved {
             let Follow::Moved { old, old_id, parent, name, class, before, .. } = follow else { continue };
             let parent = translate(&remap, &parent);
-            let Some(new_id) = self.new_child(&parent, &name, &class, &before) else { continue };
+            let Some(new_id) = self.new_child(&parent, &name, &class, &before, &mut ids_of) else { continue };
             let Some(new) = self.node(&new_id) else { continue };
             arrived.insert(new_id.clone());
             let mut found = Vec::new();
@@ -304,7 +307,7 @@ impl Tree {
         for follow in added {
             let Follow::Added { change, parent, shape, before } = follow else { continue };
             let parent = translate(&remap, &parent);
-            let found = self.new_child(&parent, &shape.name, &shape.class, &before);
+            let found = self.new_child(&parent, &shape.name, &shape.class, &before, &mut ids_of);
             arrived.extend(found.clone());
             let mut ids = Vec::new();
             adopt(&shape, found.as_deref().and_then(|id| Some((self.node(id)?, id))), &mut ids);
@@ -344,19 +347,23 @@ impl Tree {
         (pairs, adopted)
     }
 
-    /// The child of `parent` named `name` of `class` that was not among `before`.
-    fn new_child(&self, parent: &str, name: &str, class: &str, before: &HashSet<Id>) -> Option<Id> {
+    /// The child of `parent` named `name` of `class` that was not among `before`. `ids_of` keeps
+    /// each parent's child ids once worked out.
+    fn new_child(
+        &self,
+        parent: &str,
+        name: &str,
+        class: &str,
+        before: &HashSet<Id>,
+        ids_of: &mut HashMap<Id, Vec<Id>>,
+    ) -> Option<Id> {
         let node = self.node(parent)?;
-        let ids = child_ids(parent, &node.children);
+        let ids = ids_of.entry(parent.to_string()).or_insert_with(|| child_ids(parent, &node.children));
         node.children
             .iter()
-            .zip(ids)
-            .find(|(child, id)| child.name == name && child.class == class && !before.contains(id))
-            .map(|(_, id)| id)
-    }
-
-    fn child_set(&self, id: &str) -> HashSet<Id> {
-        self.node(id).map(|n| child_ids(id, &n.children).into_iter().collect()).unwrap_or_default()
+            .zip(ids.iter())
+            .find(|(child, id)| child.name == name && child.class == class && !before.contains(*id))
+            .map(|(_, id)| id.clone())
     }
 }
 
@@ -509,9 +516,9 @@ struct Siblings {
 /// What to look up in the refreshed tree.
 enum Follow {
     /// A renamed or moved instance: its node before, and where to find it now.
-    Moved { old: Arc<Node>, old_id: Id, parent: Id, name: String, class: String, before: HashSet<Id>, depth: usize },
+    Moved { old: Arc<Node>, old_id: Id, parent: Id, name: String, class: String, before: Rc<HashSet<Id>>, depth: usize },
     /// The instances an Added (or Moved) change brought, under `parent`.
-    Added { change: usize, parent: Id, shape: Shape, before: HashSet<Id> },
+    Added { change: usize, parent: Id, shape: Shape, before: Rc<HashSet<Id>> },
 }
 
 /// Why nothing is written to roblox-ts output (`Tree::is_compiled`), shown beside its folder.
@@ -549,6 +556,8 @@ struct Plan<'a> {
     forgotten: Vec<Former>,
     /// The `Rojo_Id`s this batch gives instances, by id.
     new_ids: HashMap<Id, String>,
+    /// Each parent's child ids in the tree as it is (see `Plan::child_set`).
+    child_sets: HashMap<Id, Rc<HashSet<Id>>>,
 }
 
 /// How far a [`Plan`] had got, to take back an addition that fails halfway: a change is written
@@ -579,6 +588,7 @@ impl<'a> Plan<'a> {
             in_project: Vec::new(),
             forgotten: Vec::new(),
             new_ids: HashMap::new(),
+            child_sets: HashMap::new(),
         }
     }
 
@@ -598,6 +608,17 @@ impl<'a> Plan<'a> {
         }
         (self.claimed, self.written, self.converted) = (mark.claimed, mark.written, mark.converted);
         self.skipped.truncate(mark.skipped);
+    }
+
+    /// The ids of `parent`'s children in the tree as it is, worked out once per parent: a paste of
+    /// many instances notes them for each.
+    fn child_set(&mut self, parent: &str) -> Rc<HashSet<Id>> {
+        let tree = self.tree;
+        let set = self.child_sets.entry(parent.to_string()).or_insert_with(|| {
+            let ids = tree.node(parent).map(|n| child_ids(parent, &n.children)).unwrap_or_default();
+            Rc::new(ids.into_iter().collect())
+        });
+        set.clone()
     }
 
     /// Note that a change takes `gone` from `parent`'s children, or gives it one (`gone` None).
@@ -944,7 +965,7 @@ impl<'a> Plan<'a> {
 
     fn follow_move(&mut self, id: &str, node: &Node, parent: Id, name: &str) {
         let Some(old) = self.tree.shared(id) else { return };
-        let before = self.tree.child_set(&parent);
+        let before = self.child_set(&parent);
         let depth = self.tree.depth(id);
         let (old_id, class, name) = (id.to_string(), node.class.clone(), name.to_string());
         self.follows.push(Follow::Moved { old, old_id, parent, name, class, before, depth });
@@ -1016,7 +1037,7 @@ impl<'a> Plan<'a> {
             return Err(error);
         }
         self.shifts(parent, None);
-        let before = self.tree.child_set(parent);
+        let before = self.child_set(parent);
         self.follows.push(Follow::Added { change: index, parent: parent.into(), shape: shape(&dom, root), before });
         Ok(())
     }
