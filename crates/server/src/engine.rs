@@ -1964,23 +1964,24 @@ impl Server {
                      use the files."
                 ));
             }
+            let bridges = state.bridges_of(id, Context::Edit, &self.link);
             let keys: Vec<String> = match keys.is_empty() {
                 // No keys: every divergence.
-                true => state
-                    .bridges_of(id, Context::Edit, &self.link)
-                    .iter()
-                    .flat_map(|(_, b)| b.diverged.iter().map(|d| d.key.clone()))
-                    .collect(),
+                true => bridges.iter().flat_map(|(_, b)| b.diverged.iter().map(|d| d.key.clone())).collect(),
                 false => keys.to_vec(),
             };
+            // Each key's first divergence, in the order of the bridges.
+            let mut listed: HashMap<&str, (u64, &Divergence)> = HashMap::new();
+            for (bridge, b) in &bridges {
+                for d in &b.diverged {
+                    listed.entry(d.key.as_str()).or_insert((*bridge, d));
+                }
+            }
             let mut by_bridge: BTreeMap<u64, Vec<Divergence>> = BTreeMap::new();
             for key in &keys {
-                let found = state
-                    .bridges_of(id, Context::Edit, &self.link)
-                    .into_iter()
-                    .find_map(|(bridge, b)| b.diverged.iter().find(|d| d.key == *key).map(|d| (bridge, d.clone())));
-                let (bridge, divergence) = found.ok_or_else(|| format!("{id} has no divergence {key}"))?;
-                by_bridge.entry(bridge).or_default().push(divergence);
+                let (bridge, divergence) =
+                    listed.get(key.as_str()).ok_or_else(|| format!("{id} has no divergence {key}"))?;
+                by_bridge.entry(*bridge).or_default().push((*divergence).clone());
             }
             (sync, by_bridge)
         };
@@ -2145,7 +2146,8 @@ impl Server {
     fn settle(&self, bridge: u64, items: &[Divergence]) -> bool {
         let mut state = self.lock();
         let Some(b) = state.bridges.get_mut(&bridge) else { return false };
-        b.diverged.retain(|d| !items.iter().any(|i| i.key == d.key));
+        let resolved: HashSet<&str> = items.iter().map(|i| i.key.as_str()).collect();
+        b.diverged.retain(|d| !resolved.contains(d.key.as_str()));
         std::mem::take(&mut b.sync.choosing)
     }
 
@@ -2163,8 +2165,8 @@ impl Server {
     fn unsettle(&self, bridge: u64, items: &[Divergence], choosing: bool) {
         let mut state = self.lock();
         let Some(b) = state.bridges.get_mut(&bridge) else { return };
-        let back: Vec<Divergence> =
-            items.iter().filter(|i| !b.diverged.iter().any(|d| d.key == i.key)).cloned().collect();
+        let listed: HashSet<&str> = b.diverged.iter().map(|d| d.key.as_str()).collect();
+        let back: Vec<Divergence> = items.iter().filter(|i| !listed.contains(i.key.as_str())).cloned().collect();
         b.diverged.extend(back);
         b.sync.choosing |= choosing;
     }
