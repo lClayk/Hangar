@@ -9,10 +9,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use ureq::http::{HeaderValue, Request};
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::ApiKey;
-use crate::client::enc;
+use crate::client::{agent, enc};
 
 const API: &str = "https://api.github.com";
 const MAX_BODY: u64 = 4 << 20;
@@ -73,17 +72,7 @@ impl Default for Github {
 
 impl Github {
     pub fn new() -> Self {
-        let agent = ureq::Agent::config_builder()
-            .user_agent("Hangar")
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_recv_response(Some(Duration::from_secs(30)))
-            .tls_config(
-                TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build(),
-            )
-            .build()
-            .into();
-        Github { agent }
+        Github { agent: agent(Duration::from_secs(10), Duration::from_secs(30)) }
     }
 
     /// One GET of `path` under the API with `accept`, returning the status, ETag and body.

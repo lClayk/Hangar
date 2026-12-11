@@ -119,17 +119,7 @@ impl Client {
 
     /// A client for another base URL, such as a local test server.
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
-        let agent = ureq::Agent::config_builder()
-            .user_agent("Hangar")
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_recv_response(Some(Duration::from_secs(120)))
-            // Trust the Windows certificate store through schannel, like Rojo Manager.
-            .tls_config(
-                TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build(),
-            )
-            .build()
-            .into();
+        let agent = agent(Duration::from_secs(15), Duration::from_secs(120));
         let base_url = base_url.into().trim_end_matches('/').to_owned();
         Client {
             agent,
@@ -269,6 +259,21 @@ impl Client {
             thread::sleep(self.poll_interval);
         }
     }
+}
+
+/// A blocking agent with these timeouts that hands every status to the caller.
+pub(crate) fn agent(connect: Duration, recv: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .user_agent("Hangar")
+        .http_status_as_error(false)
+        .timeout_connect(Some(connect))
+        .timeout_recv_response(Some(recv))
+        // Trust the Windows certificate store through schannel, like Rojo Manager.
+        .tls_config(
+            TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build(),
+        )
+        .build()
+        .into()
 }
 
 /// A JSON answer as `T`.
