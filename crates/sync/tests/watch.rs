@@ -61,3 +61,31 @@ fn a_file_rewritten_nonstop_does_not_hold_back_other_changes() {
     noise.join().unwrap();
     assert!(seen && waited < Duration::from_secs(2), "the edit arrived after {waited:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_folder_whose_times_or_attributes_change_is_not_a_change() {
+    // Windows reports a folder as modified whenever an entry in it is made, deleted or renamed (its
+    // last write time changes); a folder in a batch reads everything under it again. Its entries'
+    // own changes arrive as theirs.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::path::absolute(dir.path()).unwrap();
+    let sub = root.join("Sub");
+    std::fs::create_dir(&sub).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let _watcher = Watcher::new(vec![root.clone()], move |paths| {
+        let _ = tx.send(paths);
+    })
+    .unwrap();
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = sub.join("New.luau");
+    std::fs::write(&file, "return 1").unwrap();
+    let mut seen = Vec::new();
+    while !seen.contains(&file) {
+        seen.extend(rx.recv_timeout(Duration::from_secs(5)).expect("the new file arrives"));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    seen.extend(rx.try_iter().flatten());
+    assert!(!seen.contains(&sub), "{seen:?}");
+}

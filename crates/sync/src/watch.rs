@@ -8,8 +8,12 @@
 //! refreshes everything under them, and a failed watch is made again. A root that is gone (its
 //! folder deleted, or the whole project) is watched through the nearest folder above it that
 //! exists, and once it is back the next batch holds it, to read it again whole.
+//!
+//! A folder only modified (its times or attributes: Windows reports a folder whenever an entry in
+//! it is made, deleted or renamed) stays out of the batch: its entries' changes arrive as theirs,
+//! and a folder in a batch reads everything under it again.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -41,8 +45,9 @@ enum Lost {
 }
 
 enum Message {
-    /// Changed paths, and whether the change only rewrote them.
-    Changed(Vec<PathBuf>, bool),
+    /// Changed paths, whether the change only rewrote them, and whether it only modified them (their
+    /// content, times or attributes), which for a folder is no change.
+    Changed(Vec<PathBuf>, bool, bool),
     Lost(Lost),
     /// Deliver what is pending now, then answer.
     Flush(Sender<()>),
@@ -129,8 +134,9 @@ impl Watcher {
                 Ok(event) => {
                     let real = real.lock().unwrap_or_else(|e| e.into_inner());
                     let rewrite = matches!(event.kind, EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any));
+                    let modified = rewrite || matches!(event.kind, EventKind::Modify(ModifyKind::Metadata(_)));
                     let paths = event.paths.iter().map(|p| watched_path(&normalize(p), &real)).collect();
-                    Message::Changed(paths, rewrite)
+                    Message::Changed(paths, rewrite, modified)
                 }
             };
             let _ = events.send(message);
@@ -148,8 +154,14 @@ impl Watcher {
             .name("hangar-sync-watch".into())
             .spawn(move || {
                 let mut pending = BTreeSet::new();
+                // Pending paths something other than a modification reported: made, deleted, moved.
+                let mut moved = HashSet::new();
                 let mut lost: Option<Lost> = None;
-                let deliver = |pending: &mut BTreeSet<PathBuf>, lost: &mut Option<Lost>| {
+                let deliver = |pending: &mut BTreeSet<PathBuf>,
+                               moved: &mut HashSet<PathBuf>,
+                               lost: &mut Option<Lost>| {
+                    pending.retain(|path| moved.contains(path) || !path.is_dir());
+                    moved.clear();
                     if let Some(lost) = lost.take() {
                         pending.extend(rescan_roots(&rescan, &lost, &say));
                     }
@@ -175,7 +187,10 @@ impl Watcher {
                     let mut rewrites = true;
                     loop {
                         match message.take() {
-                            Some(Message::Changed(paths, rewrite)) => {
+                            Some(Message::Changed(paths, rewrite, modified)) => {
+                                if !modified {
+                                    moved.extend(paths.iter().cloned());
+                                }
                                 pending.extend(paths);
                                 rewrites &= rewrite;
                             }
@@ -186,7 +201,7 @@ impl Watcher {
                                 }
                             }
                             Some(Message::Flush(done)) => {
-                                deliver(&mut pending, &mut lost);
+                                deliver(&mut pending, &mut moved, &mut lost);
                                 let _ = done.send(());
                                 break;
                             }
@@ -196,11 +211,11 @@ impl Watcher {
                         match rx.recv_timeout(quiet.min(deadline.saturating_duration_since(Instant::now()))) {
                             Ok(next) => message = Some(next),
                             Err(RecvTimeoutError::Timeout) => {
-                                deliver(&mut pending, &mut lost);
+                                deliver(&mut pending, &mut moved, &mut lost);
                                 break;
                             }
                             Err(RecvTimeoutError::Disconnected) => {
-                                deliver(&mut pending, &mut lost);
+                                deliver(&mut pending, &mut moved, &mut lost);
                                 return;
                             }
                         }
@@ -219,7 +234,7 @@ impl Watcher {
         let mut os = self.os.lock().unwrap_or_else(|e| e.into_inner());
         let (back, result) = os.watch(roots, false);
         if !back.is_empty() {
-            let _ = self.tx.send(Message::Changed(back, false));
+            let _ = self.tx.send(Message::Changed(back, false, false));
         }
         result
     }
