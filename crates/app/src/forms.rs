@@ -1585,26 +1585,9 @@ impl Hangar {
             .pt(px(19.))
             .pb(px(14.))
             .when(d.body.is_some(), |h| h.border_b_1().border_color(rgb(c().divider)))
-            .child(
-                div()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .line_height(px(20.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(c().title))
-                            .child(d.title),
-                    )
-                    .children(d.description.map(|text| {
-                        div()
-                            .mt(px(4.))
-                            .text_size(TEXT_BASE)
-                            .line_height(px(20.))
-                            .text_color(rgb(c().muted))
-                            .child(text)
-                    })),
-            );
+            .child(div().min_w_0().child(h2_text(d.title)).children(d.description.map(|text| {
+                div().mt(px(4.)).text_size(TEXT_BASE).line_height(px(20.)).text_color(rgb(c().muted)).child(text)
+            })));
         let problem = self.form_error.clone().filter(|(field, _)| *field == Field::Form).map(|(_, problem)| {
             div().truncate().text_size(TEXT_SM).text_color(rgb(c().red)).child(problem).with_animation(
                 eid("form-error", self.form_error_seq),
@@ -2423,15 +2406,7 @@ pub fn sheet_header(title: &'static str, close: &'static str, cx: &mut Context<H
         .pb(px(14.))
         .border_b_1()
         .border_color(rgb(c().divider))
-        .child(
-            div()
-                .flex_1()
-                .text_size(px(15.))
-                .line_height(px(20.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(c().title))
-                .child(title),
-        )
+        .child(h2_text(title).flex_1())
         .child(close_button(close).on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))))
 }
 

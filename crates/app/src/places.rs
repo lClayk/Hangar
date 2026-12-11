@@ -836,16 +836,7 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
                 .pr(px(12.))
                 .pt(px(14.))
                 .child(sync_dot(sync.state))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(15.))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(c().title))
-                        .child(title),
-                )
+                .child(h2_text(title).flex_1().min_w_0())
                 .children(start)
                 .child(
                     close_button("sync-close")

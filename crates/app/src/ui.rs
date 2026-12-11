@@ -721,9 +721,12 @@ pub fn h1(text: impl Into<SharedString>) -> Div {
 
 /// A section heading in the panel.
 pub fn h2(text: impl Into<SharedString>) -> Div {
+    h2_text(text).mt(px(32.)).mb(px(12.))
+}
+
+/// `h2`'s type without its margins: a dialog's or sheet's title.
+pub fn h2_text(text: impl Into<SharedString>) -> Div {
     div()
-        .mt(px(32.))
-        .mb(px(12.))
         .text_size(px(15.))
         .line_height(px(20.))
         .font_weight(FontWeight::SEMIBOLD)
