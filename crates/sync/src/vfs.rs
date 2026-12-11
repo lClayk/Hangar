@@ -252,7 +252,7 @@ impl Vfs {
     /// the usual change, touches only their entries; anything else takes one pass over the cache
     /// for the whole batch: a checkout touching hundreds of files must not scan it once per file.
     pub fn invalidate(&mut self, paths: &[PathBuf]) -> Reach {
-        let project = paths.iter().any(|p| p.to_string_lossy().ends_with(".project.json"));
+        let project = paths.iter().any(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(crate::is_project_file));
         if !project && !paths.is_empty() && paths.iter().all(|p| self.files.contains_key(p) && p.is_file()) {
             for path in paths {
                 self.kinds.remove(path);

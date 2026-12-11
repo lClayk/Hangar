@@ -976,6 +976,21 @@ fn an_unnamed_jsonc_default_project_is_named_after_its_folder() {
     assert_eq!(map["children"][0]["children"][0]["name"], "Inner", "the folder's own default project: {map}");
 }
 
+#[test]
+fn editing_a_jsonc_project_file_rebuilds_what_its_rules_made() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    write(&dir.path().join("src/Input.client.luau"), "print(1)");
+    let project = dir.path().join("default.project.jsonc");
+    write(&project, r#"{ "name": "MyGame", "tree": { "$path": "src" } }"#);
+    let mut tree = Tree::open(&project).unwrap();
+    let class = |tree: &Tree| tree.hydrate()["children"][0]["className"].clone();
+    assert_eq!(class(&tree), "LocalScript");
+    write(&project, r#"{ "name": "MyGame", "emitLegacyScripts": false, "tree": { "$path": "src" } }"#);
+    assert!(tree.refresh(std::slice::from_ref(&project)).is_some());
+    assert_eq!(class(&tree), "Script");
+}
+
 /// A hydrate or sourcemap tree as one line per node (its path and every field but children), so a
 /// difference shows as the first line apart instead of two whole trees.
 fn lines(node: &Value, at: &str, out: &mut Vec<String>) {
