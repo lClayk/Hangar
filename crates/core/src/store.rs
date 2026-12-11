@@ -2,8 +2,8 @@
 //! commands.
 //!
 //! - `account.json`: keys (metadata only, never secrets) and each workspace's name, experiences,
-//!   folder, rules, places and Studio tools. Replaced whole on every save, so a crash never leaves
-//!   half of it.
+//!   folder, rules, places and Studio tools. Replaced whole on every save that changes it, so a
+//!   crash never leaves half of it.
 //! - `sessions/<agent id>.jsonl`: one file per agent, the activity history and audit log. The first
 //!   line is the agent (with its workspace's id), then one event per line. New events are appended
 //!   (`append_event`); any other change to the agent rewrites its file (`save_agent`).
@@ -16,6 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,8 @@ use crate::{Account, Agent, AgentId, Event, WorkspaceId, demo, skills};
 /// A data folder holding a saved account.
 pub struct Store {
     dir: PathBuf,
+    /// account.json as `save` last wrote it, so a save that changes nothing in it writes nothing.
+    saved: Mutex<Vec<u8>>,
 }
 
 /// An agent file's first line.
@@ -44,7 +47,7 @@ struct SavedHeader {
 
 impl Store {
     pub fn new(dir: PathBuf) -> Store {
-        Store { dir }
+        Store { dir, saved: Mutex::default() }
     }
 
     fn account_path(&self) -> PathBuf {
@@ -171,9 +174,17 @@ impl Store {
         Ok(account)
     }
 
-    /// Writes account.json.
+    /// Writes account.json, unless it already holds `account` as this store last wrote it (agents
+    /// are not in it, so their changes leave it as it is).
     pub fn save(&self, account: &Account) -> io::Result<()> {
-        write_atomic(&self.account_path(), &serde_json::to_vec_pretty(account)?)
+        let bytes = serde_json::to_vec_pretty(account)?;
+        let mut saved = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
+        if *saved == bytes {
+            return Ok(());
+        }
+        write_atomic(&self.account_path(), &bytes)?;
+        *saved = bytes;
+        Ok(())
     }
 
     /// Rewrites an agent's file: its header, then all its events.
