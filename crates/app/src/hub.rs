@@ -2641,12 +2641,7 @@ impl Hub {
         };
         let Some((key, universe)) = found else { return Current::Unavailable };
         let Ok(Some(secret)) = secrets::load(&key) else { return Current::Unavailable };
-        let store = hangar_cloud::Store::new(universe, datastore);
-        let store = match scope {
-            Some(scope) => store.scope(scope),
-            None => store,
-        };
-        match self.cloud.get_entry(&secret, &store, entry) {
+        match self.cloud.get_entry(&secret, &data_store(universe, datastore, scope), entry) {
             Ok(found) => Current::Value(found.value),
             Err(hangar_cloud::Error::NotFound(_)) => Current::Missing,
             Err(_) => Current::Unavailable,
@@ -5298,13 +5293,6 @@ fn execute(
     let missing = || format!("No key: its secret is missing from {}. Paste it again under Keys.", secrets::STORE);
     let secret = secret.ok_or_else(missing)?;
     let fail = Fail::Cloud;
-    fn data_store<'a>(universe: u64, name: &'a str, scope: &'a Option<String>) -> hangar_cloud::Store<'a> {
-        let store = hangar_cloud::Store::new(universe, name);
-        match scope {
-            Some(scope) => store.scope(scope),
-            None => store,
-        }
-    }
     let store = |name, scope| data_store(universe, name, scope);
     let entry = |entry: hangar_cloud::Entry| {
         json!({"id": entry.id, "value": entry.value, "users": entry.users, "attributes": entry.attributes,
@@ -5382,18 +5370,7 @@ fn execute(
         }
         CloudCall::FlushMemory {} => cloud.flush_memory_store(&secret, universe).map_err(fail),
         CloudCall::UpdateAsset { asset, file, name, description } => {
-            let data = match file {
-                Some(file) => {
-                    let bytes =
-                        std::fs::read(file).map_err(|error| format!("Could not read {}: {error}", file.display()))?;
-                    let extension = extension(file);
-                    let content_type =
-                        content_type(&extension).ok_or_else(|| format!("Roblox takes no .{extension} files"))?;
-                    let file_name = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-                    Some((file_name, content_type, bytes))
-                }
-                None => None,
-            };
+            let data = file.as_deref().map(payload).transpose()?;
             let change = hangar_cloud::AssetChange {
                 display_name: name.as_deref(),
                 description: description.as_deref(),
@@ -5547,9 +5524,7 @@ fn execute(
             })
         }
         CloudCall::UploadAsset { file, name, description, asset_type, group: group_asked } => {
-            let data = std::fs::read(file).map_err(|error| format!("Could not read {}: {error}", file.display()))?;
-            let extension = extension(file);
-            let content_type = content_type(&extension).ok_or_else(|| format!("Roblox takes no .{extension} files"))?;
+            let (file_name, content_type, data) = payload(file)?;
             let creator = asset_creator(*group_asked, group, user)?;
             let asset_type = match asset_type {
                 AssetType::Animation => hangar_cloud::AssetType::Animation,
@@ -5560,7 +5535,6 @@ fn execute(
                 AssetType::Video => hangar_cloud::AssetType::Video,
             };
             let asset = hangar_cloud::NewAsset { asset_type, display_name: name, description, creator };
-            let file_name = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
             let uploaded = cloud.upload_asset(&secret, &asset, &file_name, content_type, &data)?;
             let owner = match creator {
                 hangar_cloud::Creator::User(id) => format!("user {id}"),
@@ -5637,30 +5611,44 @@ fn execute(
     }
 }
 
+/// Data store `name` of experience `universe`, in `scope` when one is named.
+fn data_store<'a>(universe: u64, name: &'a str, scope: &'a Option<String>) -> hangar_cloud::Store<'a> {
+    let store = hangar_cloud::Store::new(universe, name);
+    match scope {
+        Some(scope) => store.scope(scope),
+        None => store,
+    }
+}
+
 /// A product or pass as agents read it.
 fn item_json(item: &hangar_cloud::Item) -> Value {
     json!({"id": item.id, "name": item.name, "description": item.description, "price": item.price_in_robux,
         "for_sale": item.is_for_sale, "managed_pricing": item.managed_pricing, "icon": item.icon_asset_id})
 }
 
-/// An icon file, read: (file name, content type, bytes).
-type Icon = (String, &'static str, Vec<u8>);
+/// A file to send to Roblox, read: (file name, content type, bytes).
+type Payload = (String, &'static str, Vec<u8>);
+
+/// `file`, read to send to Roblox, which takes the types `content_type` knows.
+fn payload(file: &Path) -> Result<Payload, String> {
+    let data = std::fs::read(file).map_err(|error| format!("Could not read {}: {error}", file.display()))?;
+    let extension = extension(file);
+    let content_type = content_type(&extension).ok_or_else(|| format!("Roblox takes no .{extension} files"))?;
+    let name = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok((name, content_type, data))
+}
 
 /// The icon file a product or pass call names, read.
-fn icon(fields: &ItemFields) -> Result<Option<Icon>, String> {
+fn icon(fields: &ItemFields) -> Result<Option<Payload>, String> {
     let Some(file) = &fields.icon else { return Ok(None) };
-    let extension = file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let content_type = match extension.as_str() {
-        "png" | "jpg" | "jpeg" | "bmp" => content_type(&extension).unwrap_or_default(),
-        _ => return Err("An icon is a .png, .jpg or .bmp file.".into()),
-    };
-    let data = std::fs::read(file).map_err(|error| format!("Could not read {}: {error}", file.display()))?;
-    let name = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-    Ok(Some((name, content_type, data)))
+    if !matches!(extension(file).as_str(), "png" | "jpg" | "jpeg" | "bmp") {
+        return Err("An icon is a .png, .jpg or .bmp file.".into());
+    }
+    payload(file).map(Some)
 }
 
 /// The cloud crate's form of a product's or pass's fields, with its icon read by `icon`.
-fn item_update<'a>(fields: &ItemFields, icon: &'a Option<Icon>) -> hangar_cloud::ItemUpdate<'a> {
+fn item_update<'a>(fields: &ItemFields, icon: &'a Option<Payload>) -> hangar_cloud::ItemUpdate<'a> {
     hangar_cloud::ItemUpdate {
         name: fields.name.clone(),
         description: fields.description.clone(),
