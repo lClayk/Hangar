@@ -93,9 +93,6 @@ pub const CHOOSE_BRIDGE: u32 = 7;
 /// The first bridge version with Hangar MCP's Studio tools (Tools.luau), and whose Luau sends its
 /// edits back before answering, so a reply can say which files they wrote.
 pub const TOOLS_BRIDGE: u32 = 8;
-/// The first bridge with Studio tool batches, `children` in create, `paths` in set and move, and
-/// `unset` (attributes to remove).
-pub const BATCH_BRIDGE: u32 = 9;
 /// The first bridge that sets a service's properties from files (`properties` in a patch); an
 /// older one skips them, so its Studio is shown as needing the update.
 pub const PROPERTIES_BRIDGE: u32 = 11;
