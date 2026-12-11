@@ -12,7 +12,8 @@ connects.
   tree (rbx-dom `WeakDom`) where every node knows the file that owns it, reloads only what changed and
   turns it into a `Patch`, builds place and model files, writes the sourcemap. It follows Rojo 7's
   rules, including `emitLegacyScripts` defaulting to true (`.client.luau` is a LocalScript unless a
-  project sets it to false), Rojo 7.7's `.jsonc` files (project, model, meta and data files), and a
+  project sets it to false), a nested project starting from its own `syncRules` and
+  `emitLegacyScripts` rather than its parent's, Rojo 7.7's `.jsonc` files (project, model, meta and data files), and a
   project without `name` taking its folder's (a default project) or file's name. `.rbxmx` files keep
   properties newer than its reflection database. A property place files never save is kept as the
   one that holds it (`Position`, `Orientation` and `Rotation` in `CFrame`, `Enabled` as `Disabled`,
@@ -301,7 +302,9 @@ Who owns what, and so where an edit goes:
   when Studio sends an edit inside it, so one whose instances Studio never changed keeps its bytes,
   even where Studio would save it differently.
 - A new instance under a folder the files own: a new file. Scripts get `.luau` with the suffix their
-  class, `RunContext` and `emitLegacyScripts` call for; a Folder, or a container (such as a Ctrl+G
+  class, `RunContext` and the `emitLegacyScripts` of the project that reads the folder call for (a
+  `.server` or `.client` script moved into a project with another setting is written new there, and
+  a folder holding one is not moved); a Folder, or a container (such as a Ctrl+G
   Model) holding scripts or other instances whose properties fit an `init.meta.json`, becomes a
   directory with `"className"`; anything else a `.model.json`, or `.rbxm` when JSON cannot hold a
   value, the subtree has refs inside it, or two children share a name. A script file that gains a

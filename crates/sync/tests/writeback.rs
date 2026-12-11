@@ -5,7 +5,7 @@ mod common;
 use std::path::Path;
 
 use hangar_sync::{Change, FileAction, PIVOT_ATTRIBUTE, RefTarget, Tree, WriteBack};
-use rbx_dom_weak::types::{Attributes, CFrame, Color3, Matrix3, Ref, Tags, UDim, UDim2, Variant, Vector3};
+use rbx_dom_weak::types::{Attributes, CFrame, Color3, Enum, Matrix3, Ref, Tags, UDim, UDim2, Variant, Vector3};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use serde_json::{Value, json};
 
@@ -1069,5 +1069,81 @@ fn an_instance_written_new_where_it_moved_takes_the_rest_of_its_batch_from_studi
     assert_eq!(json(dir.path(), "src/Util/Aid.meta.json"), json!({ "attributes": { "Speed": 5 } }));
     for gone in ["src/Helper.luau", "src/Helper.meta.json", "src/Aid.luau", "src/Aid.meta.json"] {
         assert!(!dir.path().join(gone).exists(), "{gone}");
+    }
+}
+
+#[test]
+fn a_script_added_in_a_nested_project_is_named_by_that_projects_emit_legacy_scripts() {
+    // The game turns legacy scripts off; the package leaves the key out, so it keeps Rojo's default.
+    let dir = tempfile::tempdir().unwrap();
+    let game = r#"{"name": "MyGame", "emitLegacyScripts": false, "tree": {"$className": "DataModel",
+        "ReplicatedStorage": {"$path": "src", "Package": {"$path": "package"}}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), game).unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::create_dir_all(dir.path().join("package/lib")).unwrap();
+    std::fs::write(dir.path().join("package/default.project.json"), r#"{"name": "Package", "tree": {"$path": "lib"}}"#)
+        .unwrap();
+    std::fs::write(dir.path().join("package/lib/Util.luau"), "return {}").unwrap();
+    let mut tree = open(dir.path());
+    let client = |name: &str| {
+        model(
+            InstanceBuilder::new("Script")
+                .with_name(name)
+                .with_property("Source", "print(1)")
+                .with_property("RunContext", Enum::from_u32(2)),
+        )
+    };
+    let result = write_back(dir.path(), &mut tree, |tree| {
+        vec![
+            added(id(tree, "ReplicatedStorage"), client("Own")),
+            added(id(tree, "ReplicatedStorage/Package"), client("Input")),
+        ]
+    });
+    assert!(result.skipped.is_empty(), "{:?}", result.skipped);
+    assert!(dir.path().join("src/Own.client.luau").exists());
+    // Read back in the package, a .client.luau would be a LocalScript.
+    assert!(dir.path().join("package/lib/Input.server.luau").exists());
+    assert_eq!(json(dir.path(), "package/lib/Input.meta.json")["properties"]["RunContext"], "Client");
+    // Moved from the game into the package, it is written new there as what it is.
+    let mut tree = open(dir.path());
+    let result = write_back(dir.path(), &mut tree, |tree| {
+        vec![Change::Moved {
+            id: id(tree, "ReplicatedStorage/Own"),
+            parent: id(tree, "ReplicatedStorage/Package"),
+            model: client("Own"),
+        }]
+    });
+    assert!(result.skipped.is_empty(), "{:?}", result.skipped);
+    assert!(!dir.path().join("src/Own.client.luau").exists());
+    assert!(dir.path().join("package/lib/Own.server.luau").exists());
+    // A folder holding such a file is left where it is, rather than written new without the files
+    // that do not sync; one without moves as it is, those files with it.
+    for (folder, script) in [("Feature", "Main.client.luau"), ("Tools", "Helper.legacy.luau")] {
+        std::fs::create_dir_all(dir.path().join("src").join(folder)).unwrap();
+        std::fs::write(dir.path().join("src").join(folder).join(script), "print(1)").unwrap();
+        std::fs::write(dir.path().join("src").join(folder).join("README.md"), "notes").unwrap();
+    }
+    let mut tree = open(dir.path());
+    let result = write_back(dir.path(), &mut tree, |tree| {
+        ["Feature", "Tools"]
+            .map(|folder| Change::Moved {
+                id: id(tree, &format!("ReplicatedStorage/{folder}")),
+                parent: id(tree, "ReplicatedStorage/Package"),
+                model: Vec::new(),
+            })
+            .into()
+    });
+    assert_eq!(result.skipped.len(), 1, "{:?}", result.skipped);
+    assert!(dir.path().join("src/Feature/Main.client.luau").exists());
+    assert!(dir.path().join("src/Feature/README.md").exists());
+    assert!(dir.path().join("package/lib/Tools/Helper.legacy.luau").exists());
+    assert!(dir.path().join("package/lib/Tools/README.md").exists());
+    let tree = open(dir.path());
+    for path in ["ReplicatedStorage/Package/Own", "ReplicatedStorage/Package/Input", "ReplicatedStorage/Feature/Main"] {
+        let mut node = tree.hydrate();
+        for name in path.split('/') {
+            node = node["children"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap().clone();
+        }
+        assert_eq!(node["className"], "Script", "{path}");
     }
 }

@@ -269,6 +269,8 @@ pub struct Tree {
     roots: Vec<PathBuf>,
     /// The root project's `emitLegacyScripts`.
     legacy: bool,
+    /// Each project node's `$path` and the `emitLegacyScripts` it is read with (see `legacy_in`).
+    legacies: HashMap<PathBuf, bool>,
     /// The root project's `servePlaceIds` and `blockedPlaceIds`.
     places: PlaceRules,
     /// The folder roblox-ts compiles the project into, when it is a roblox-ts project: writeback
@@ -305,6 +307,7 @@ impl Tree {
             build_errors: Vec::new(),
             roots: Vec::new(),
             legacy: true,
+            legacies: HashMap::new(),
             places: PlaceRules::default(),
             compiled: None,
             index: OnceLock::new(),
@@ -320,6 +323,12 @@ impl Tree {
         Ok(tree)
     }
 
+    /// The `emitLegacyScripts` the files in `dir` are read with: that of the project whose `$path`
+    /// holds it most closely, else the root project's.
+    pub(crate) fn legacy_in(&self, dir: &Path) -> bool {
+        dir.ancestors().find_map(|d| self.legacies.get(d).copied()).unwrap_or(self.legacy)
+    }
+
     /// Why the root project does not load: its error, or that it is not there.
     fn failure(&self) -> String {
         let error = self.vfs.errors().find(|(path, _)| *path == self.project_file);
@@ -333,9 +342,10 @@ impl Tree {
         let root = builder.build(&self.project_file);
         let (errors, roots) = (std::mem::take(&mut builder.errors), std::mem::take(&mut builder.roots));
         let (legacy, places) = (builder.legacy, std::mem::take(&mut builder.places));
+        let legacies = std::mem::take(&mut builder.legacies);
         // A failed root project loads nothing, so pruning would drop its own error too.
         if root.is_some() {
-            (self.legacy, self.places) = (legacy, places);
+            (self.legacy, self.places, self.legacies) = (legacy, places, legacies);
             self.compiled = self.project_file.parent().and_then(project::roblox_ts_out);
             self.vfs.prune(reach);
             self.build_errors = errors.into_iter().map(|(path, message)| FileError { path, message }).collect();

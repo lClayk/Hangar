@@ -1,7 +1,7 @@
 //! Builds the instance tree from a Rojo project and the files it points at, following Rojo's rules
 //! for which file becomes which instance.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -288,8 +288,9 @@ type ArgonRule = (&'static str, &'static str, Middleware, Option<&'static str>, 
 
 /// Whose rules turn files into instances. Hangar reads a project as Rojo does, unless Argon syncs
 /// the place. Argon has built-in rules of its own (`ARGON_RULES`), a project's `syncRules` replace
-/// them rather than coming first, and a nested project starts afresh rather than adding its rules,
-/// `ignoreGlobs` and `legacyScripts` to its parent's.
+/// them rather than coming first, and a nested project starts afresh rather than adding its
+/// `ignoreGlobs` to its parent's. In both, a nested project's `syncRules` and `emitLegacyScripts`
+/// are its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect {
     Rojo,
@@ -409,9 +410,10 @@ impl Ctx {
             // Argon: the project's rules alone, even when Hangar skips them all, else its built-ins.
             Dialect::Argon if project.sync_rules.is_empty() => Arc::new(argon_rules()),
             Dialect::Argon => Arc::new(rules),
-            Dialect::Rojo if rules.is_empty() => self.rules.clone(),
+            // Rojo: the project's rules, then the built-ins (no base); not its parent's.
+            Dialect::Rojo if rules.is_empty() && self.rules.iter().all(|r| r.base.is_none()) => self.rules.clone(),
             Dialect::Rojo => {
-                rules.extend(self.rules.iter().map(|r| Rule {
+                rules.extend(self.rules.iter().filter(|r| r.base.is_none()).map(|r| Rule {
                     glob: r.glob.clone(),
                     child: r.child.clone(),
                     exclude: r.exclude.clone(),
@@ -446,11 +448,8 @@ impl Ctx {
                 Arc::new(all)
             }
         };
-        let inherited = match self.dialect {
-            Dialect::Rojo => self.legacy,
-            Dialect::Argon => true,
-        };
-        let legacy = project.emit_legacy_scripts.unwrap_or(inherited);
+        // Each project starts at its own `emitLegacyScripts`, else true, in Rojo as in Argon.
+        let legacy = project.emit_legacy_scripts.unwrap_or(true);
         Ok((Ctx { rules: ctx_rules, ignores, legacy, dialect: self.dialect }, skipped))
     }
 
@@ -503,6 +502,9 @@ pub(crate) struct Builder<'a> {
     pub roots: Vec<PathBuf>,
     /// The root project's `emitLegacyScripts`, for naming script files Studio adds.
     pub legacy: bool,
+    /// The `emitLegacyScripts` each project node's `$path` is read with: a nested project's is its
+    /// own, for naming the script files Studio adds there.
+    pub legacies: HashMap<PathBuf, bool>,
     /// The root project's place rules.
     pub places: PlaceRules,
     dialect: Dialect,
@@ -522,6 +524,7 @@ impl<'a> Builder<'a> {
             errors: Vec::new(),
             roots: Vec::new(),
             legacy: true,
+            legacies: HashMap::new(),
             places: PlaceRules::default(),
             dialect,
             loading: Vec::new(),
@@ -598,6 +601,8 @@ impl<'a> Builder<'a> {
                     missing = Some(full);
                 }
                 Some(_) => {
+                    // Before its files, so a nested project at the same path has the last word.
+                    self.legacies.insert(full.clone(), ctx.legacy);
                     self.class_hint = spec
                         .class_name
                         .clone()
