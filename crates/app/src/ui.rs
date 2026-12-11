@@ -642,14 +642,7 @@ pub fn form_field(label: impl Into<SharedString>, control: impl IntoElement, not
 
 /// The soft, large shadow under floating panels: menus, dialogs, sheets, toasts.
 pub fn float_shadow() -> Vec<BoxShadow> {
-    let shade = |alpha: f32, y: f32, blur: f32| BoxShadow {
-        color: hsla(0., 0., 0., alpha),
-        offset: point(px(0.), px(y)),
-        blur_radius: px(blur),
-        spread_radius: px(0.),
-        inset: false,
-    };
-    vec![shade(0.28, 2., 6.), shade(0.42, 12., 40.)]
+    vec![drop_shadow(0.28, 2., 6.), drop_shadow(0.42, 12., 40.)]
 }
 
 /// A floating surface: a shade above the page with a 1px border and the soft shadow. Radius 12;
@@ -660,14 +653,18 @@ pub fn floating_surface(el: Div) -> Div {
 
 /// The deeper shadow under dialogs and sheets, which sit over a dimmed window.
 pub fn dialog_shadow() -> Vec<BoxShadow> {
-    let shade = |alpha: f32, y: f32, blur: f32| BoxShadow {
+    vec![drop_shadow(0.3, 2., 8.), drop_shadow(0.5, 24., 64.)]
+}
+
+/// A black shadow `alpha` opaque, `y` below its element, blurred by `blur`.
+fn drop_shadow(alpha: f32, y: f32, blur: f32) -> BoxShadow {
+    BoxShadow {
         color: hsla(0., 0., 0., alpha),
         offset: point(px(0.), px(y)),
         blur_radius: px(blur),
         spread_radius: px(0.),
         inset: false,
-    };
-    vec![shade(0.3, 2., 8.), shade(0.5, 24., 64.)]
+    }
 }
 
 /// A card one shade lighter than the panel, radius 8, with no border, only its `lit` top edge,
