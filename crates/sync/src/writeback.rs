@@ -639,7 +639,12 @@ impl<'a> Plan<'a> {
             Change::Left { .. } => Err(LEFT.into()),
         };
         if let Err(reason) = result {
-            let at = self.tree.instance_path(change.id()).unwrap_or_else(|| change.id().to_string());
+            let at = match self.tree.instance_path(change.id()) {
+                // The root has no path below itself, so it goes by its name.
+                Some(path) if path.is_empty() => self.tree.root.name.clone(),
+                Some(path) => path,
+                None => change.id().to_string(),
+            };
             let instance = match change {
                 Change::Added { model, .. } => match read_model(model) {
                     Ok(dom) => format!("{at}/{}", dom.get_by_ref(dom.root().children()[0]).map_or("", |i| &i.name)),
@@ -1292,6 +1297,14 @@ impl<'a> Plan<'a> {
         if node.declared {
             return Err(self.declared());
         }
+        // Studio never sends one, but written, it would delete the copy it made inside itself.
+        let mut above = Some(parent);
+        while let Some(at) = above {
+            if at == id {
+                return Err("it cannot move into itself or anything inside it".into());
+            }
+            above = self.tree.parent_id(at);
+        }
         let (_, to) = self.locate(parent)?;
         let whole = match &from {
             Where::File(file) => Some(file.clone()),
@@ -1631,6 +1644,7 @@ impl Run<'_> {
                     std::fs::create_dir_all(parent).map_err(failed(&path))?;
                 }
                 (self.before)(&path);
+                crate::watch::wrote(&path, Some(&bytes));
                 let hash = (bytes.len() >= BIG).then(|| content_hash(&bytes));
                 std::fs::write(&path, bytes).map_err(failed(&path))?;
                 match hash {
@@ -1658,6 +1672,7 @@ impl Run<'_> {
                 }
                 self.save(&path)?;
                 (self.before)(&path);
+                crate::watch::wrote(&path, None);
                 match path.is_dir() {
                     true => std::fs::remove_dir_all(&path),
                     false => std::fs::remove_file(&path),
@@ -2312,9 +2327,11 @@ fn read_model(bytes: &[u8]) -> Result<WeakDom, String> {
 /// Rojo reads as something else (`init`).
 fn check_name(name: &str) -> Result<(), String> {
     const BAD: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+    // Windows reserves the superscript digits too.
     const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
-        "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
+        "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
+        "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
     ];
     let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
     let bad = name.is_empty()

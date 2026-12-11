@@ -554,6 +554,19 @@ local function decode(value: any, current: any, refs: boolean?): any
 			return Font.new(family, (Enum.FontWeight :: any)[weight], (Enum.FontStyle :: any)[style])
 		end
 		return if string.find(value, "://") then Font.new(value) else Font.fromName(value)
+	elseif kind == "Font" and type(value) == "table" then
+		-- {"Family": "rbxasset://fonts/families/GothamSSm.json", "Weight": "Bold", "Style": "Italic"} as
+		-- JSON and Rojo write it, in either case; Family may be a name ("Gotham") too.
+		local function field(name: string): any
+			return value[name] or value[string.lower(name)]
+		end
+		local family, weight, style = field("Family"), field("Weight"), field("Style")
+		if type(family) ~= "string" then
+			error('a Font is "Gotham", a family\'s asset id, or {"Family": ..., "Weight": "Bold", "Style": "Normal"}', 0)
+		end
+		weight = (Enum.FontWeight :: any)[weight or "Regular"]
+		style = (Enum.FontStyle :: any)[style or "Normal"]
+		return if string.find(family, "://") then Font.new(family, weight, style) else Font.fromName(family, weight, style)
 	elseif kind == "number" and type(value) == "string" then
 		return tonumber(value) or error(`{value} is not a number`, 0)
 	end
@@ -1652,7 +1665,15 @@ handlers.add_players = function(args)
 		error("count takes 1 to 8", 0)
 	end
 	local before = #Players:GetPlayers()
-	game:GetService("StudioTestService"):AddPlayers(count)
+	local service = game:GetService("StudioTestService")
+	local added, problem = pcall(service.AddPlayers, service, count)
+	if not added then
+		-- Roblox adds players only to a playtest started with several (Start with clients).
+		if string.find(tostring(problem), "can only be called", 1, true) then
+			error("Players join only a playtest started with players 2 to 8. Stop this one, then start it with the players you want.", 0)
+		end
+		error(problem, 0)
+	end
 	local deadline = os.clock() + 10
 	while #Players:GetPlayers() < before + count and os.clock() < deadline do
 		task.wait(0.1)

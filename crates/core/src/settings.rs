@@ -1,14 +1,14 @@
 //! The user's app settings, saved as settings.json in Hangar's data folder:
 //! `HANGAR_DATA_DIR` when set (isolated test profiles), else `%LOCALAPPDATA%\Hangar`.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::{env, fs, io};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::command::Command;
-use crate::store::{SetAside, set_aside, write_atomic};
+use crate::store::{SetAside, set_aside, without_bom, write_atomic};
 use crate::{PlaceIds, SyncMode, WorkspaceId};
 
 /// A setting with a few named options, shown as a segmented control.
@@ -310,9 +310,10 @@ impl Settings {
 
     /// Reads the file field by field: a field this version can't read keeps its default instead
     /// of losing the whole file. None when it is not a JSON object. Settings from before several
-    /// pictures could be saved list none, only the one shown.
+    /// pictures could be saved list none, only the one shown. A UTF-8 BOM, as some editors save,
+    /// is skipped.
     fn read(bytes: &[u8]) -> Option<Settings> {
-        let fields: Map<String, Value> = serde_json::from_slice(bytes).ok()?;
+        let fields: Map<String, Value> = serde_json::from_slice(without_bom(bytes)).ok()?;
         let mut settings = match serde_json::from_value(Value::Object(fields.clone())) {
             Ok(settings) => settings,
             Err(_) => {
@@ -341,11 +342,11 @@ impl Settings {
     }
 }
 
-/// Where Hangar keeps its data. A relative `HANGAR_DATA_DIR` is made absolute, so it stays put
-/// when the working directory changes.
+/// Where Hangar keeps its data. `HANGAR_DATA_DIR` is made absolute (`normal`), so it stays put
+/// when the working directory changes and each spelling of a folder is one profile.
 pub fn data_dir() -> Option<PathBuf> {
     match env::var_os("HANGAR_DATA_DIR").filter(|dir| !dir.is_empty()) {
-        Some(dir) => Some(std::path::absolute(&dir).unwrap_or_else(|_| PathBuf::from(dir))),
+        Some(dir) => Some(normal(Path::new(&dir))),
         None if cfg!(target_os = "macos") => {
             Some(PathBuf::from(env::var_os("HOME")?).join("Library/Application Support/Hangar"))
         }
@@ -356,6 +357,42 @@ pub fn data_dir() -> Option<PathBuf> {
             Some(xdg.or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".local/share")))?.join("Hangar"))
         }
     }
+}
+
+/// `dir` made absolute, without `.` or `..` parts or a trailing separator, and once it exists with
+/// links, short names and a `\\?\` prefix resolved, so every spelling of one folder names the same
+/// data folder, and so the same host (the app hashes it, ignoring case).
+fn normal(dir: &Path) -> PathBuf {
+    let lexical = lexical(dir);
+    fs::canonicalize(&lexical).map_or(lexical, unverbatim)
+}
+
+/// A path `fs::canonicalize` gave, without the `\\?\` prefix it adds on Windows.
+fn unverbatim(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else { return path };
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(drive) if drive.as_bytes().get(1) == Some(&b':') => PathBuf::from(drive),
+        _ => path,
+    }
+}
+
+/// `dir` made absolute, without `.` or `..` parts or a trailing separator, for a folder not made yet.
+fn lexical(dir: &Path) -> PathBuf {
+    let absolute = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut normal = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normal.pop();
+            }
+            part => normal.push(part),
+        }
+    }
+    normal
 }
 
 /// Where a picture Hangar keeps lives: one named in `Settings::pictures`, or a game's icon. Only a
@@ -388,9 +425,29 @@ mod tests {
         assert_eq!(settings.pictures, ["background.jpg"]);
         assert_eq!(settings.expiry_warning, ExpiryWarning::TwoWeeks, "the default, though listed second");
         assert!(Settings::read(b"{\"welcomed\": tru").is_none(), "not JSON: the host moves it aside");
+        assert!(Settings::read(b"\xEF\xBB\xBF{\"welcomed\": true}").unwrap().welcomed, "a BOM is skipped");
         assert_eq!(settings.switcher, Switcher::Workspaces, "the default, though listed second");
         let single = Settings::read(br#"{"switcher": "games"}"#).unwrap();
         assert_eq!(single.switcher, Switcher::Games);
+    }
+
+    /// Two spellings of one folder would start two hosts on it.
+    #[test]
+    fn each_spelling_of_a_data_folder_is_the_same_folder() {
+        // Compared as text: paths compare equal by their parts, trailing separator or not.
+        let made = tempfile::tempdir().unwrap();
+        let unmade = made.path().join("Hangar");
+        for dir in [made.path(), unmade.as_path()] {
+            let one = normal(dir);
+            let trailing = format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR);
+            assert_eq!(normal(Path::new(&trailing)).as_os_str(), one.as_os_str());
+            assert_eq!(normal(&dir.join(".").join("Lobby").join("..")).as_os_str(), one.as_os_str());
+            assert!(!one.to_string_lossy().starts_with(r"\\?\"), "{one:?}");
+        }
+        if cfg!(windows) {
+            let verbatim = format!(r"\\?\{}", normal(made.path()).display());
+            assert_eq!(normal(Path::new(&verbatim)).as_os_str(), normal(made.path()).as_os_str());
+        }
     }
 
     #[test]

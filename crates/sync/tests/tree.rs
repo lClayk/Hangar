@@ -141,6 +141,26 @@ fn editing_a_meta_file_sends_the_instance_model() {
 }
 
 #[test]
+fn a_directory_an_edit_leaves_alone_keeps_its_errors_and_follows_the_project() {
+    // An edit rebuilds only the directories that hold it; the others keep their subtree, which
+    // must still report its errors and take a project file's new rules.
+    let dir = common::scratch("place");
+    write(&dir.path().join("src/shared/Module/init.meta.json"), r#"{ "className": "Model" }"#);
+    let mut tree = open(dir.path());
+    let child = id(&tree, "ReplicatedStorage/Shared/Module/Child");
+    let reported = |tree: &Tree| tree.errors().iter().any(|e| e.message.contains("className only applies"));
+    assert!(reported(&tree), "{:?}", tree.errors());
+    let util = dir.path().join("src/shared/Util.luau");
+    write(&util, "return 42\n");
+    assert_eq!(tree.refresh(std::slice::from_ref(&util)).unwrap().updated.len(), 1);
+    assert!(reported(&tree), "{:?}", tree.errors());
+    let project = dir.path().join("default.project.json");
+    let text = std::fs::read_to_string(&project).unwrap();
+    write(&project, &text.replace(r#"["**/*.spec.luau"]"#, r#"["**/*.spec.luau", "**/Child.luau"]"#));
+    assert_eq!(tree.refresh(&[project]).unwrap().removed, vec![child]);
+}
+
+#[test]
 fn editing_the_project_file_reloads_it() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());
@@ -325,6 +345,45 @@ fn a_bad_file_keeps_its_last_good_content() {
     std::fs::write(&model, cut).unwrap();
     assert_eq!(tree.refresh(std::slice::from_ref(&model)), None);
     assert_eq!(tree.errors()[0].message, "it is damaged or incomplete");
+
+    // A header alone claiming 2^31 types and instances: rbx_binary allocated for them up front,
+    // and the failed allocation aborted the whole process.
+    let huge = b"<roblox!\x89\xff\r\n\x1a\n\0\0\xff\xff\xff\x7f\xff\xff\xff\x7f\0\0\0\0\0\0\0\0";
+    std::fs::write(&model, huge).unwrap();
+    assert_eq!(tree.refresh(std::slice::from_ref(&model)), None);
+    assert_eq!(tree.errors()[0].message, "it is damaged or incomplete");
+}
+
+/// A link to the folder `target` at `at`: a junction on Windows, which needs no privilege, else a
+/// symlink.
+fn link(target: &Path, at: &Path) {
+    #[cfg(windows)]
+    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(target).output();
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, at);
+    assert!(made.is_ok() && at.is_dir(), "could not link {}", at.display());
+}
+
+#[test]
+fn links_are_followed_but_never_back_into_a_folder_that_holds_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, outside) = (dir.path().join("src"), dir.path().join("outside"));
+    let shared = src.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let project = r#"{"name": "Game", "tree": {"$className": "DataModel", "ReplicatedStorage": {"Shared": {"$path": "src/shared"}}}}"#;
+    write(&dir.path().join("default.project.json"), project);
+    write(&shared.join("A.luau"), "return 1");
+    write(&outside.join("Out.luau"), "return 2");
+    link(&outside, &shared.join("Linked"));
+    // Followed, it would hold src, which holds it again, until paths grew too long.
+    link(&src, &shared.join("Up"));
+    let tree = open(dir.path());
+    assert!(has(&tree, "ReplicatedStorage/Shared/Linked/Out"), "a link elsewhere is followed, as Rojo does");
+    assert!(has(&tree, "ReplicatedStorage/Shared/A") && !has(&tree, "ReplicatedStorage/Shared/Up"));
+    let errors = tree.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].path.ends_with("Up") && errors[0].message.contains("not followed"), "{errors:?}");
 }
 
 #[test]
@@ -336,6 +395,36 @@ fn a_broken_project_file_keeps_the_tree() {
     assert_eq!(tree.refresh(std::slice::from_ref(&project)), None);
     assert!(has(&tree, UTIL));
     assert_eq!(tree.errors().len(), 1);
+}
+
+#[test]
+fn a_project_file_gone_and_back_takes_every_change_made_meanwhile() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let project = dir.path().join("default.project.json");
+    let text = std::fs::read_to_string(&project).unwrap();
+    std::fs::remove_file(&project).unwrap();
+    assert_eq!(tree.refresh(std::slice::from_ref(&project)), None);
+    assert!(has(&tree, UTIL), "the last tree stays");
+    let errors = tree.errors();
+    assert_eq!(errors.len(), 1, "it says why: {errors:?}");
+    assert_eq!(errors[0].path, std::path::absolute(&project).unwrap());
+
+    // Changes while it is gone, each in its own batch, as the watcher sends them.
+    let (util, new) = (dir.path().join("src/shared/Util.luau"), dir.path().join("src/shared/WhileGone.luau"));
+    write(&util, "return 'edited while gone'\n");
+    assert_eq!(tree.refresh(std::slice::from_ref(&util)), None);
+    write(&new, "return 1\n");
+    assert_eq!(tree.refresh(std::slice::from_ref(&new)), None);
+
+    write(&project, &text);
+    assert!(tree.refresh(std::slice::from_ref(&project)).is_some(), "the changes made while it was gone");
+    assert_eq!(tree.source(&id(&tree, UTIL)), Some("return 'edited while gone'\n"));
+    assert!(has(&tree, "ReplicatedStorage/Shared/WhileGone"));
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let after = dir.path().join("src/shared/After.luau");
+    write(&after, "return 2\n");
+    assert!(tree.refresh(&[after]).is_some());
 }
 
 #[test]
@@ -446,6 +535,8 @@ fn the_sourcemap_lists_scripts_with_their_files() {
         serde_json::json!(["src/shared/Util.luau", "src/shared/Util.meta.json"])
     );
     assert_eq!(find(&shared, "Greeting"), Value::Null, "non-scripts without scripts inside are left out");
+    let lib = find(&find(&map, "ReplicatedStorage"), "Lib");
+    assert_eq!(lib["filePaths"], serde_json::json!(["lib/src/init.luau", "lib/default.project.json"]), "Rojo's order");
     assert_eq!(find(&find(&map, "ReplicatedStorage"), "Config"), Value::Null);
     let all = tree.sourcemap(true);
     assert_ne!(find(&find(&find(&all, "ReplicatedStorage"), "Shared"), "Greeting"), Value::Null);
@@ -883,4 +974,149 @@ fn an_unnamed_jsonc_default_project_is_named_after_its_folder() {
     let map = tree.sourcemap(true);
     assert_eq!(map["name"], "MyGame");
     assert_eq!(map["children"][0]["children"][0]["name"], "Inner", "the folder's own default project: {map}");
+}
+
+/// A hydrate or sourcemap tree as one line per node (its path and every field but children), so a
+/// difference shows as the first line apart instead of two whole trees.
+fn lines(node: &Value, at: &str, out: &mut Vec<String>) {
+    let here = format!("{at}/{}", node["name"].as_str().unwrap_or_default());
+    let mut fields = node.as_object().cloned().unwrap_or_default();
+    fields.remove("children");
+    out.push(format!("{here} {}", Value::Object(fields)));
+    for child in node["children"].as_array().into_iter().flatten() {
+        lines(child, &here, out);
+    }
+}
+
+fn assert_same_tree(a: &Value, b: &Value, context: &str) {
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    lines(a, "", &mut x);
+    lines(b, "", &mut y);
+    if let Some(at) = (0..x.len().max(y.len())).find(|&i| x.get(i) != y.get(i)) {
+        panic!("{context}: incremental {:?}, fresh {:?}", x.get(at), y.get(at));
+    }
+}
+
+/// Every id in a hydrate tree.
+fn ids(node: &Value, out: &mut std::collections::HashSet<String>) {
+    if let Some(id) = node["id"].as_str() {
+        out.insert(id.to_string());
+    }
+    for child in node["children"].as_array().into_iter().flatten() {
+        ids(child, out);
+    }
+}
+
+#[test]
+fn incremental_refreshes_match_a_fresh_load_through_random_churn() {
+    // Each refresh reuses what it can (cached files, kept subtrees, the diff's shortcuts); after any
+    // mix of edits, creations, deletions, renames and meta files it must hold what a fresh load of
+    // the same files holds, and its patch must name only ids that exist.
+    let dir = common::scratch("place");
+    let root = dir.path().to_path_buf();
+    let mut tree = open(&root);
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut pick = move |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n
+    };
+    let dirs = ["src/shared", "src/server", "src/shared/Gen"];
+    // Same names under several extensions make siblings that share a name, or a name and a class.
+    let names = ["A", "B", "Util", "Main"];
+    let kinds = [".luau", ".lua", ".server.luau", ".client.luau"];
+    let files_in = |dir: &Path| -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && !p.to_string_lossy().ends_with(".project.json"))
+            .collect();
+        files.sort();
+        files
+    };
+    for step in 0..300 {
+        let mut changed = Vec::new();
+        for _ in 0..1 + pick(3) {
+            let folder = root.join(dirs[pick(dirs.len())]);
+            let existing = files_in(&folder);
+            match pick(6) {
+                0 | 1 => {
+                    // Rewrite a script there, or make a new one. Only scripts: a file that stops
+                    // parsing keeps its last good content, which a fresh load cannot know.
+                    let script = |p: &&PathBuf| [".luau", ".lua"].iter().any(|ext| p.to_string_lossy().ends_with(ext));
+                    let path = match existing.iter().filter(script).count() {
+                        n if n > 0 && pick(2) == 0 => existing.iter().filter(script).nth(pick(n)).unwrap().clone(),
+                        _ => folder.join(format!("{}{}", names[pick(names.len())], kinds[pick(kinds.len())])),
+                    };
+                    if !folder.exists() {
+                        std::fs::create_dir_all(&folder).unwrap();
+                        changed.push(folder.clone());
+                    }
+                    write(&path, &format!("return {step}\n"));
+                    changed.push(path);
+                }
+                2 if !existing.is_empty() => {
+                    let path = existing[pick(existing.len())].clone();
+                    std::fs::remove_file(&path).unwrap();
+                    changed.push(path);
+                }
+                3 if !existing.is_empty() => {
+                    let from = existing[pick(existing.len())].clone();
+                    let to = folder.join(format!("{}{}", names[pick(names.len())], kinds[pick(kinds.len())]));
+                    if !to.exists() {
+                        std::fs::rename(&from, &to).unwrap();
+                        changed.extend([from, to]);
+                    }
+                }
+                4 if folder.exists() => {
+                    // A meta file: attributes, or a className only a directory takes (an error).
+                    let meta = folder.join(format!("{}.meta.json", names[pick(names.len())]));
+                    let text = match pick(3) {
+                        0 => r#"{ "className": "Model" }"#.to_string(),
+                        _ => format!(r#"{{ "attributes": {{ "Step": {step} }} }}"#),
+                    };
+                    write(&meta, &text);
+                    changed.push(meta);
+                }
+                5 => {
+                    // A whole directory comes or goes.
+                    let sub = root.join("src/shared/Gen");
+                    if sub.exists() {
+                        changed.extend(files_in(&sub));
+                        std::fs::remove_dir_all(&sub).unwrap();
+                    } else {
+                        std::fs::create_dir_all(&sub).unwrap();
+                        write(&sub.join("Inner.luau"), "return 0\n");
+                        changed.push(sub.join("Inner.luau"));
+                    }
+                    changed.push(sub);
+                }
+                _ => {}
+            }
+        }
+        let before = tree.hydrate();
+        let patch = tree.refresh(&changed);
+        let fresh = open(&root);
+        let context = format!("step {step} after {changed:?}");
+        assert_same_tree(&tree.hydrate(), &fresh.hydrate(), &context);
+        assert_same_tree(&tree.sourcemap(true), &fresh.sourcemap(true), &context);
+        assert_eq!(tree.errors(), fresh.errors(), "{context}");
+        assert_eq!(
+            common::dump(&tree.place_file(&[]).unwrap()),
+            common::dump(&fresh.place_file(&[]).unwrap()),
+            "{context}"
+        );
+        if let Some(patch) = patch {
+            let (mut old, mut new) = (Default::default(), Default::default());
+            ids(&before, &mut old);
+            ids(&tree.hydrate(), &mut new);
+            for update in &patch.updated {
+                assert!(old.contains(&update.id) && new.contains(&update.id), "{context}: updated {}", update.id);
+            }
+            for removed in &patch.removed {
+                assert!(old.contains(removed) && !new.contains(removed), "{context}: removed {removed}");
+            }
+        }
+    }
 }

@@ -95,15 +95,16 @@ Each game sets a rule per action, separately for live and test:
 
 | Action | Covers |
 | --- | --- |
-| Read DataStores | Stores, entries, an entry's revisions |
-| Write DataStores | Writing and deleting entries |
+| Read DataStores | Stores, entries, an entry's revisions, ordered data stores, MemoryStore sorted maps |
+| Write DataStores | Writing, incrementing and deleting entries, ordered ones included; deleting and undeleting a whole store, and the daily snapshot; MemoryStore sorted maps and queues, and flushing them all |
 | Publish places | Building a place from its folder alone and publishing it, and restarting servers that run an older version |
 | Execute Luau | Luau in the place on Roblox's servers |
-| Upload assets | New assets from files, owned by the key's user or group unless the agent names a group |
-| Read products and settings | Developer products, game passes, the experience's and its places' settings |
-| Edit products and passes | Creating and changing them, prices and icons included |
-| Edit experience settings | Name, description, devices, voice chat, private servers, social links, server size |
+| Manage assets | New assets from files, owned by the key's user or group unless the agent names a group; a model's new version, renaming, rolling back, archiving and restoring; reading an asset and its versions; letting the experience use an asset |
+| Read products and settings | Developer products, game passes, badges, the experience's and its places' settings, a place's version history, the names of its secrets, bans and the ban log |
+| Edit products, passes and badges | Creating and changing products and passes, prices and icons included; a badge's name, description and whether it can be earned |
+| Edit settings and secrets | Name, description, devices, voice chat, private servers, social links, server size; the secrets servers read with `HttpService:GetSecret` |
 | Message live servers | MessagingService messages |
+| Ban players | Banning a player from the experience, for a time or until lifted, and lifting a ban |
 
 Each rule is one of:
 
@@ -111,13 +112,15 @@ Each rule is one of:
 - **Ask**: an approval waits in your Inbox. Allow once or for the session.
 - **Deny**: refused.
 
-A new game allows everything on test. On live it allows reading DataStores, products and settings, and asks for the rest, running Luau included. Rules saved before an action existed start it at these defaults. Agents act on the test experience unless they name live. On a game with only a live experience, they must name it for anything but reads and uploads.
+A new game allows everything on test. On live it allows reading DataStores, products and settings, and asks for the rest, running Luau included. Rules saved before an action existed start it at these defaults. Agents act on the test experience unless they name live. On a game with only a live experience, they must name it for anything but reads and assets, and for letting it use an asset.
 
 Rules cover Open Cloud only. In the place's own Studio, an agent's Luau and playtests run without them, with whatever access Studio has, DataStores included when Studio's API access is on. Protected keeps agents out of that Studio: they get a lane instead. While a live place isn't Protected, the Rules page says so, with a link to its switch.
 
 A publish replaces the whole place with what its files hold, so anything kept only in the published place (a map, terrain, lighting) is removed. Agents must say the files hold everything (`replace`), the approval says what gets replaced, and a protected place's live version is never published. Roblox also skips unions, SurfaceAppearance and Editable instances in such a publish; publish those from Studio. Publishing takes a key with the `universe-places:write` scope.
 
 A DataStore write's approval shows the entry's current value beside the new one, read when the agent asks if the key Hangar uses can read entries. A delete goes through even if the entry changed since the agent read it, since Roblox's delete takes no etag, and its approval says so.
+
+Letting an experience use an asset (`grant_asset`) is for good: Roblox never takes a grant to an experience back, and the approval says so. It works for assets the key's owner may share, such as a group's audio in a game the group doesn't own. A secret's value goes from the agent to Roblox sealed to the experience's own key, so only Roblox can open it; Hangar never shows it in an approval or the activity, and Roblox never sends it back. Badges are read from Roblox's public API, so listing them takes no scope; Hangar doesn't create badges, since a badge past the daily free ones costs Robux.
 
 Allowed actions run in Hangar's background, so a long Luau script or upload never outlasts an agent's tool call: the agent waits for the result instead of asking again.
 
@@ -152,7 +155,7 @@ Hangar MCP gives agents Studio itself:
 | `asset` | Search the Creator Store, read an asset's details, see its thumbnail, look inside it, insert it, or generate a model from a prompt. |
 | `studio_output` | New Output lines since the last read, marked edit, server or client once a playtest prints, or only errors or warnings. Warnings and errors are kept longer, so a game that prints a lot never hides its first errors. Lines your other Studio plugins print are left out and counted; `plugins` shows them. |
 | `lane save` | Save the place in the agent's Studio as File > Save does, through Roblox's built-in Studio MCP: a place from Roblox as a new version in its version history, never published, or a place file back to its file. With Hangar sync it saves once that Studio has the latest file edits, and refuses when it can't get them; with Rojo, Argon or a custom command it saves and says the file edits are unverified. It saves only when Hangar sees one Studio with that place and Roblox's list has exactly one match: a place from Roblox by its place and experience IDs, a place file by the file the list names, or by its name when Roblox lists that place by name alone, as it does for a local place, and lists that name once. Neither list can tell two copies apart, so every Studio that joined Roblox's Studio MCP must also run Hangar's bridge, which Hangar checks by process: a copy only Roblox's list sees could be the match. Otherwise it refuses and names what to close. Turn it on once in Studio: Assistant, its ... menu > Manage MCP Servers > Enable Studio as MCP server. A lane's place is built again from the files on every open, so a lane has nothing to save, and a place never saved needs one save by hand first. |
-| `docs` | Roblox's engine reference for a class, datatype, enum, library, global or one member, fetched from Roblox's docs and kept a week in the data folder. |
+| `docs` | Roblox's engine reference for a class, datatype, enum, library, global or one member, fetched from Roblox's docs and kept a week in the data folder. `docs cloud` explains each `cloud` action, so the cloud tool's own description stays short. |
 | `check` | Type check with luau-lsp. Listed only when luau-lsp runs in the agent's folder: installed on PATH, or named in the project's `rokit.toml`. |
 
 A change to a synced instance is written to its file. In a Rojo or Argon place the tools name each instance's file too, and `script` edits the Luau file; other changes stay in Studio until that tool's next sync. Every tool waits until Studio has the agent's latest edits; while sync cannot finish (a choice waits in the widget, a patch failed), changes are refused and the tools that only look still answer, with a note.

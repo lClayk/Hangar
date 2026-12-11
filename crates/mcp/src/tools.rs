@@ -31,6 +31,29 @@ pub struct Reply {
     pub images: Vec<PathBuf>,
 }
 
+/// The most characters a tool's reply holds, error or not: agents read a reply whole, and a Luau
+/// run or a long name sent back would fill their context.
+const MAX_REPLY: usize = 100_000;
+
+/// `text` within `max` characters: past them it is cut at a character boundary, and a line says
+/// how many more there were and `then`, what to do instead.
+pub fn capped(mut text: String, max: usize, then: &str) -> String {
+    if let Some((end, _)) = text.char_indices().nth(max) {
+        let more = text[end..].chars().count();
+        text.truncate(end);
+        let _ = write!(text, "\n(Cut here: {more} more characters. {then})");
+    }
+    text
+}
+
+/// `text` an agent sent, as an error names it: its first 80 characters.
+pub fn brief(text: &str) -> String {
+    match text.char_indices().nth(80) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
 /// Which hosts list a tool.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Offered {
@@ -49,7 +72,7 @@ impl Offered {
     }
 }
 
-const CONTEXT: &str = "server: a playtest's server; client: one of its clients";
+const CONTEXT: &str = "edit (default), or a running playtest's server or client";
 
 /// Every tool with who offers it, in the order agents see them.
 fn all() -> Vec<(Offered, Value)> {
@@ -60,13 +83,12 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::App,
             json!({
                 "name": "task",
-                "description": "Lists your work in Hangar, which shows you once you name a task. title names or \
-                    renames the current task, or starts the next once one is finished; goal says what done looks \
-                    like, and the user sees it under the title. outcome finishes it. Without title or outcome: \
-                    your task and the others running in the game.",
+                "description": "Your current task, which the user sees in Hangar. title starts or renames it, with \
+                    goal saying what done looks like; outcome finishes it, with a summary. With neither: the tasks \
+                    running in the game.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "title": {"type": "string", "description": "A few words"},
-                    "goal": {"type": "string", "description": "What done looks like, in a sentence"},
+                    "goal": {"type": "string", "description": "One sentence"},
                     "outcome": {"type": "string", "enum": ["done", "failed"]},
                     "summary": {"type": "string", "description": "With outcome: what you did, or why it failed"}}},
             }),
@@ -75,119 +97,84 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::App,
             json!({
                 "name": "places",
-                "description": "The game's places: live and test place IDs, project folder, sync mode and state, \
-                    lanes in use; outside every game folder, the games you can name with game, and the Studios \
-                    connected to Hangar, which lane open picks from. \
-                    open opens a place in a Studio the user sees: one of the game's by name, as Open in Studio in \
-                    Hangar does (it answers once that Studio is connected, synced or not), or any published place \
-                    by place_id, and with version a saved version of either; or a new temporary baseplate, or a \
-                    place file in your working directory. Nothing syncs the last four. For your own work, use lane \
-                    open. add adds a place to the game by name, with its place_id in env's experience, and \
-                    live_universe or test_universe for an experience the game lacks; link gives an existing place \
-                    those IDs where it lacks them. Both may wait for the user to approve them in Hangar. An added \
-                    place syncs with the user's default tool (Hangar sync, which reads Rojo projects, unless they \
-                    changed it), or Argon when its toolchain file lists Argon.",
+                "description": "The game's places: IDs, folder, sync state and lanes. Outside a game folder: the \
+                    games, and the Studios connected to Hangar. open: show the user a place in Studio (one of the \
+                    game's by name, any place_id, or a saved version), or open a temporary baseplate or a place \
+                    file; nothing syncs into the last ones. For your own work use lane open instead. add: add a \
+                    place to the game. link: give a place the IDs it lacks. add and link may wait for the user to \
+                    approve.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["list", "open", "add", "link"], "description": "Omit to list"},
                     "place": {"type": "string", "description": "For open and link: one of the game's places"},
                     "place_id": {"type": "integer", "minimum": 1, "description": "For open: any published place. \
-                        For add and link: the place's ID in env's experience"},
-                    "env": {"type": "string", "enum": ["live", "test"], "description": "For add and link, with \
-                        place_id"},
+                        For add and link: its ID in env's experience"},
+                    "env": {"type": "string", "enum": ["live", "test"], "description": "For add and link"},
                     "name": {"type": "string", "description": "For add: unique in the game"},
-                    "folder": {"type": "string", "description": "For add: its project folder, relative to your \
-                        working directory; default the game folder"},
-                    "live_universe": {"type": "integer", "minimum": 1, "description": "For add and link: the \
-                        game's live experience, when it has none"},
-                    "test_universe": {"type": "integer", "minimum": 1, "description": "For add and link: the \
-                        game's test experience, when it has none"},
-                    "version": {"type": "integer", "minimum": 1,
-                        "description": "For open: a saved version, as numbered in the place's version history"},
-                    "baseplate": {"type": "boolean", "description": "For open: a new baseplate"},
-                    "file": {"type": "string", "description": "For open: an .rbxl or .rbxlx, relative to your \
-                        working directory"}}},
+                    "folder": {"type": "string", "description": "For add: its project folder; default the game \
+                        folder"},
+                    "live_universe": {"type": "integer", "minimum": 1, "description": "For add and link: the live \
+                        experience, when the game has none"},
+                    "test_universe": {"type": "integer", "minimum": 1, "description": "For add and link: the test \
+                        experience, when the game has none"},
+                    "version": {"type": "integer", "minimum": 1, "description": "For open: a saved version's number"},
+                    "baseplate": {"type": "boolean", "description": "For open: a new temporary baseplate"},
+                    "file": {"type": "string", "description": "For open: an .rbxl or .rbxlx in your folder"}}},
             }),
         ),
         (
             Offered::App,
             json!({
                 "name": "lane",
-                "description": "Where you work on a place. In the game folder itself, open gives you the place's own \
-                    Studio, the user's, opening it if needed; otherwise your lane: the place's folder in your working \
-                    copy, synced into a Studio of its own: a place built from the files or, where places says its \
-                    lanes start from the published place, a copy of that place with the files served in. Sessions \
-                    in one working copy share it; separate true gives you a Studio of your own. open gives the \
-                    folder; edit files there; open again to change hidden or \
-                    keep_cursor. studio puts you in another open Studio instead, such as a baseplate. Outside every \
-                    game folder, game names the game whose places you open, as if from its folder (with one game in \
-                    Hangar you get it unnamed); without it, open puts you in a Studio connected to Hangar, by studio \
-                    or place (its name or place ID). \
-                    close closes a lane's Studio, ending its playtest first and saving to .hangar/unsaved the \
-                    instances there that no file holds and Terrain once it changed. It closes only when \
-                    every edit there is accounted for (written to a file by two-way sync, saved so, or overwritten \
-                    by the files): when saving fails, a service's property or attribute was changed (set it in the \
-                    project so it syncs), an edit the files do not hold (make it in the files; one made while \
-                    two-way sync was off goes once it is on), or a published lane's own \
-                    instances were edited, it stays open naming the first, unless discard. Rojo, Argon and \
-                    unsynced lanes alike (with Rojo, sync rojo pull takes an edit to the files); a lane a custom \
-                    command syncs closes saving nothing. On an older bridge \
-                    build it closes on what that build can check, and the reply says what it could not. The reply \
-                    names the lane's journal when it keeps a file \
-                    two-way sync deleted. The place's own stays open. Playtests \
-                    leave the user's cursor alone while its Studio is hidden; keep_cursor true does so in a shown \
-                    one too, so mouse lock never grabs the user's mouse. \
-                    save saves the place in your Studio as File > Save does, through Roblox's Studio MCP, and never \
-                    publishes: a place from Roblox as a new version, a place file to its file, once that Studio \
-                    has your file edits. A lane's place is built again from the files on every open, so it has \
-                    nothing to save.",
+                "description": "Get a Studio to work in. open: your lane for place, a Studio synced from your \
+                    folder (in the game folder itself, the place's own Studio); edit files in the folder the reply \
+                    names. studio picks another open Studio by its number instead. Call open again to change \
+                    hidden or keep_cursor. close: close your lane's Studio. It saves instances no file holds to \
+                    .hangar/unsaved, and stays open, naming the edit, while a change lives only in Studio: make it \
+                    in the files (a service's property or attribute goes in the project file). save: File > Save \
+                    for the place in your Studio; never publishes. A lane is rebuilt from the files on every open, \
+                    so it has nothing to save.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["open", "close", "save"]},
-                    "place": {"type": "string", "description": "For open: one of the game's places, not needed when it \
-                        has one; outside every game without game, a connected Studio's place name or ID"},
-                    "separate": {"type": "boolean", "description": "For open: a lane only you use, a Studio of your \
-                        own built from your files, even in the game folder"},
-                    "studio": {"type": "integer", "minimum": 1, "description": "For open, instead of place: an open \
-                        Studio by its number in sync status, such as a baseplate or a place file"},
-                    "hidden": {"type": "boolean", "description": "For open: a lane's Studio without a window. Omit \
-                        to show it. The user's setting can overrule it."},
-                    "keep_cursor": {"type": "boolean", "description": "For open: playtests leave the user's cursor \
-                        alone, hidden or shown. Omit to keep it only while hidden. The user's setting can overrule \
-                        it."},
-                    "discard": {"type": "boolean", "description": "For close: close the Studio even when Hangar \
-                        cannot save what lives only there, losing it (what it can save is still saved). Only on \
-                        purpose, after instance save keeps what matters."},
-                    "notes": {"type": "string", "description": "For save: a title for this version in the place's \
-                        version history, only when the user asked to label it"}}},
+                    "place": {"type": "string", "description": "For open: one of the game's places, optional when it \
+                        has one. Outside a game: a connected Studio's place name or ID"},
+                    "separate": {"type": "boolean", "description": "For open: a Studio of your own that other \
+                        sessions do not share"},
+                    "studio": {"type": "integer", "minimum": 1, "description": "For open: an open Studio's number, \
+                        such as a baseplate's"},
+                    "hidden": {"type": "boolean", "description": "For open: no window. The user's setting can \
+                        overrule it"},
+                    "keep_cursor": {"type": "boolean", "description": "For open: playtests never take the user's \
+                        mouse, even in a shown Studio (a hidden one never does). The user's setting can overrule it"},
+                    "discard": {"type": "boolean", "description": "For close: close anyway, losing what lives only \
+                        in Studio. Only on purpose, after instance save kept what matters"},
+                    "notes": {"type": "string", "description": "For save: a version title, only when the user asked \
+                        for one"}}},
             }),
         ),
         (
             Offered::All,
             json!({
                 "name": "run_luau",
-                "description": "Run Luau in Studio with plugin permissions; returns what it returns (Roblox values \
-                    as text, an instance as its path) and prints. Hangar stops code still running after timeout \
-                    seconds, in a client too. Code that never yields freezes Studio for as long as it runs; start \
-                    longer work with task.spawn and read how it goes in later calls. \
-                    Where Hangar syncs the place with two-way sync on, edits to synced instances are written to \
-                    their files; elsewhere they live only in Studio. In a playtest, game true runs it among the \
-                    game's own scripts instead: require gives the modules they hold, with their current state, \
-                    without plugin permissions.",
+                "description": "Run Luau in Studio with plugin permissions. Returns what the code returns \
+                    (instances as paths) and prints. Code that never yields freezes Studio while it runs: start \
+                    long work with task.spawn and check on it in later calls. With two-way sync, edits to synced \
+                    instances are written to their files. In a playtest, game true runs it among the game's own \
+                    scripts, so require returns their live modules.",
                 "inputSchema": {"type": "object", "required": ["code"], "additionalProperties": false, "properties": {
                     "code": {"type": "string"},
                     "context": context,
                     "player": player,
-                    "game": {"type": "boolean", "description": "Server or client: run among the game's scripts"},
-                    "timeout": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Seconds before \
-                        Hangar stops it; default 60"}}},
+                    "game": {"type": "boolean", "description": "In a playtest: run among the game's scripts"},
+                    "timeout": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Seconds before it \
+                        is stopped; default 60"}}},
             }),
         ),
         (
             Offered::All,
             json!({
                 "name": "tree",
-                "description": "Instances as a tree: name, class, the file a synced one comes from. Siblings with \
-                    the same name and class show once with a count; a name siblings share shows the Name[n] a path \
-                    takes. Without path: the main services.",
+                "description": "Instances as a tree, with the file each synced one comes from. Repeated siblings \
+                    show once with a count. Without path: the main services.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "path": {"type": "string", "description": "Workspace/Map"},
                     "depth": {"type": "integer", "minimum": 1, "maximum": 10, "description": "Default 2"},
@@ -200,17 +187,16 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "search",
-                "description": "Find instances by name (part, any case), class (IsA), CollectionService tag, \
-                    attribute (has it) or script source (shows matching lines), in the main services or under a \
-                    path. source matches a line as exact text, any_case, or a Lua pattern (match).",
+                "description": "Find instances by name (part of it, any case), class (IsA), tag, attribute name, or \
+                    script source (shows the matching lines), anywhere or under a path.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "name": {"type": "string"},
                     "class": {"type": "string", "description": "BasePart finds every part"},
                     "tag": {"type": "string"},
-                    "attribute": {"type": "string", "description": "An attribute's name"},
+                    "attribute": {"type": "string"},
                     "source": {"type": "string"},
-                    "match": {"type": "string", "enum": ["exact", "any_case", "pattern"], "description": "For \
-                        source; default exact"},
+                    "match": {"type": "string", "enum": ["exact", "any_case", "pattern"], "description": "How source \
+                        matches; default exact. pattern: a Lua pattern"},
                     "under": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 50"},
                     "context": context,
@@ -221,9 +207,9 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "inspect",
-                "description": "One instance: properties that differ from a new one's (or those named), attributes, \
-                    tags, children, file. Values come in the form instance set takes. path game: the place's \
-                    identity (place, game and creator IDs, version) and main settings.",
+                "description": "One instance: its properties that differ from a new one's (or the ones named), \
+                    attributes, tags, children and file. Values come in the form instance set takes. path game: \
+                    the place's IDs, version and main settings.",
                 "inputSchema": {"type": "object", "required": ["path"], "additionalProperties": false, "properties": {
                     "path": {"type": "string"},
                     "properties": {"type": "array", "items": {"type": "string"}},
@@ -235,20 +221,15 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "instance",
-                "description": "Change instances in Studio, one undo step per call. set: properties (null clears \
-                    a reference such as PrimaryPart), attributes (null removes) and tags (the whole list) on path or \
-                    paths. create: class under parent, with name, properties, attributes, tags, source and children \
-                    (each the same shape). delete: path or paths. clone: path into parent (its own when omitted). \
-                    move: path or paths into parent. save: path or paths to file, a .rbxm or .rbxmx in your working \
-                    directory, up to about 22 MB of model. load: file's instances under parent, up to 32 MB. ops: \
-                    several of these, each {action, ...}, in \
-                    order, all or nothing; a save among them runs on its own, between the ops around it. Where \
-                    Hangar syncs the place with two-way sync on, changes to synced instances are written to their \
-                    files (never roblox-ts output: edit its .ts sources); one made under $ignoreUnknownInstances \
-                    stays in Studio only, as in Rojo; under Rojo or Argon \
-                    they stay in Studio until the next sync of their file. Siblings \
-                    sharing a name are Door[1], Door[2] in Studio's order; a change refuses a name siblings share \
-                    without one. In a path, a / or \\ in a name is escaped with \\, as in StarterGui/Hud/HP\\/MP.",
+                "description": "Change instances in Studio; each call is one undo step. set: properties, \
+                    attributes (null removes one) and tags (the whole list) on path or paths. create: class under \
+                    parent, with name, properties, attributes, tags, source and children (each the same shape). \
+                    delete: path or paths. move: path or paths into parent. clone: path into parent (default its \
+                    own). save: path or paths to a .rbxm or .rbxmx file, up to about 22 MB. load: a file's \
+                    instances under parent. ops: several of these as {action, ...}, in order, all or nothing. With \
+                    two-way sync, changes to synced instances are written to their files; under \
+                    $ignoreUnknownInstances they stay in Studio only, and with Rojo or Argon until the file syncs \
+                    again.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["set", "create", "delete", "clone", "move", "save", "load"]},
                     "path": {"type": "string"},
@@ -257,16 +238,16 @@ fn all() -> Vec<(Offered, Value)> {
                     "class": {"type": "string"},
                     "name": {"type": "string"},
                     "properties": {"type": "object", "description": "{\"Anchored\": true, \"Color\": \"#FF8800\", \
-                        \"Size\": [4, 1, 2], \"Position\": [0.5, 0, 0.5, -20], \"Material\": \"Neon\"}: a UDim2 is \
-                        [xScale, xOffset, yScale, yOffset], a ref is a path, Faces and Axes are lists of names \
-                        ([\"Top\", \"Front\"]); inspect shows each type's form"},
+                        \"Size\": [4, 1, 2], \"Material\": \"Neon\", \"PrimaryPart\": \"Workspace/Car/Base\"}. A \
+                        UDim2 is [xScale, xOffset, yScale, yOffset]; null clears a reference; inspect shows other \
+                        types' forms"},
                     "attributes": {"type": "object"},
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "source": {"type": "string"},
                     "children": {"type": "array", "items": {"type": "object"}},
                     "ops": {"type": "array", "items": {"type": "object"}},
-                    "file": {"type": "string", "description": "For save and load: .rbxm or .rbxmx, relative to your \
-                        working directory, or a full path in the folder you started in or the system's temp folder"},
+                    "file": {"type": "string", "description": "For save and load: a .rbxm or .rbxmx, relative to \
+                        your folder"},
                     "context": context,
                     "player": player}},
             }),
@@ -275,15 +256,13 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "script",
-                "description": "Read or change a script. read: numbered lines (from, to). write: the whole source. \
-                    replace: old with new (old must match once, or pass all). lines: replace lines start to end with \
-                    text. insert: text before line (one past the last appends). delete: lines start to end. \
-                    find_replace: find in every script (under, class, match as search) and put replace there, \
-                    %1 a pattern's capture; preview lists the changes first. A script synced from a Luau file \
-                    (by Hangar, Rojo or Argon) is changed in that file; any other in Studio. A file outside your \
-                    folder (another game's) is never changed. read gives the script's version; an edit given that \
-                    version is refused if the script changed since, and any edit is refused if it changed while \
-                    being made.",
+                "description": "Read or edit a script. One synced from a file is edited in that file. read: \
+                    numbered lines (from, to) and the script's version. write: the whole source. replace: old with \
+                    new (old must match once, or pass all). lines: lines start to end become text. insert: text \
+                    before line (one past the end appends). delete: lines start to end. find_replace: find in every \
+                    script, narrowed by under, class and match as in search, and put replace there (%1 is a \
+                    pattern's capture); preview lists the changes first. Pass the version read gave to refuse an \
+                    edit when the script changed since.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false,
                     "properties": {
                         "action": {"type": "string", "enum":
@@ -306,7 +285,7 @@ fn all() -> Vec<(Offered, Value)> {
                         "class": {"type": "string", "description": "For find_replace: Script, LocalScript or \
                             ModuleScript"},
                         "preview": {"type": "boolean"},
-                        "version": {"type": "string", "description": "For edits: the version read gave"}}},
+                        "version": {"type": "string"}}},
             }),
         ),
         (
@@ -314,7 +293,7 @@ fn all() -> Vec<(Offered, Value)> {
             json!({
                 "name": "selection",
                 "description": "What is selected in Studio, with each synced instance's file. set: select paths, or \
-                    what a project file makes (file, from your working directory).",
+                    the instances a file makes (file, in your folder).",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["get", "set"], "default": "get"},
                     "paths": {"type": "array", "items": {"type": "string"}},
@@ -325,35 +304,25 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "render",
-                "description": "An image of the viewport of the Studio you work in, also saved as a file. Edit mode \
-                    (default): framed on what is at instance (a part, a model, or a folder of parts), or what the \
-                    camera sees, with StarterGui's GUIs over it. A Studio that stopped drawing is an error, not an \
-                    old frame. context client: what a playtest's player sees, GUIs included; in multiplayer, player \
-                    picks whose, and Studio asks the user once to let Hangar's plugin take screenshots. Input then \
-                    takes positions in this image. Roblox's capture leaves out BillboardGuis and SurfaceGuis. An \
-                    image is no wider than Studio's viewport; the reply says so, and whether Studio had your latest \
-                    file edits. \
-                    devices: one image per simulated device (at most 6), then the device goes back; in Edit mode \
-                    each takes its device's shape, in a client the window's. seconds: motion (an animation, a \
-                    cutscene) as one storyboard image, frames captures spread evenly over that long, left to right \
-                    then top to bottom, with each frame's time in the reply. \
-                    video (Windows): record the Studio window's viewport (a solo playtest's too) for seconds \
-                    (default 5) to an MP4 at 30 fps; the reply gives its path and size, with a storyboard of frames \
-                    of it. A hidden lane's window can't be recorded: show it, or use a storyboard.",
+                "description": "A picture of Studio's viewport, also saved as a file. In Edit mode it frames \
+                    instance, or shows what the camera sees, with StarterGui on top. context client: what a \
+                    playtest's player sees; input takes positions in this picture. BillboardGuis and SurfaceGuis \
+                    are left out. devices: one picture per simulated device. seconds: motion (an animation, a \
+                    cutscene) as one storyboard picture. video (Windows): an MP4 of the viewport for seconds \
+                    (default 5); a hidden Studio cannot be recorded.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "instance": {"type": "string"},
                     "width": {"type": "integer", "minimum": 16, "maximum": 1600, "description": "Default 768; a \
-                        storyboard's whole width, default 1200"},
+                        storyboard's 1200"},
                     "context": {"type": "string", "enum": ["edit", "client"], "description": "Default edit"},
                     "player": player,
                     "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Default png"},
                     "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG; default 90"},
-                    "devices": {"type": "array", "maxItems": 6, "items": {}, "description": "Each a device id \
-                        (playtest simulate or an unknown id's error lists them; phone, tablet, desktop and \
-                        console pick a common one) or {id, orientation (landscape, \
-                        portrait or a ScreenOrientation), resolution: [w, h] for any size, density, scaling, label}"},
-                    "seconds": {"type": "number", "minimum": 0.1, "maximum": 30, "description": "A storyboard over \
-                        this long, or a video's length"},
+                    "devices": {"type": "array", "maxItems": 6, "items": {}, "description": "Device ids (phone, \
+                        tablet, desktop and console pick a common one), or {id, orientation, resolution: [w, h], \
+                        density, scaling, label}"},
+                    "seconds": {"type": "number", "minimum": 0.1, "maximum": 30, "description": "A storyboard's or \
+                        video's length"},
                     "frames": {"type": "integer", "minimum": 2, "maximum": 16, "description": "For seconds and \
                         video; default 9"},
                     "video": {"type": "boolean", "description": "Record an MP4 (Windows)"}}},
@@ -363,40 +332,35 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "playtest",
-                "description": "run: start a playtest, wait until its players have joined and spawned (45 s at \
-                    most), wait seconds more, run code in its server and client_code in each client, stop it, and \
-                    return what each returned and printed and the playtest's Output, its first warnings and errors \
-                    too when more came than fit. start waits for its players \
-                    too, and leaves it running until stop; tools then take context server or client. \
-                    players 0 runs the server only; 1 is solo; 2 to 8 start a server and that many clients. args: \
-                    what game scripts read with StudioTestService:GetTestArgs(); value: what the playtest returns as \
-                    Hangar stops it. A game that ends the playtest itself (EndTest) ends a run early, and run returns \
-                    what it ended with. status: its players, also of a playtest the user started. add: more \
-                    players. leave: player's client leaves. simulate: a device or network in a client until the \
-                    playtest stops, or a device in Edit until device off; neither lists the device ids.",
+                "description": "Play the game in Studio. run: start a playtest, wait for its players to spawn, run \
+                    code in the server and client_code in each client, stop, and return their results with the \
+                    Output. start: start one and leave it running until stop; meanwhile the Studio tools take \
+                    context server or client. players: 0 runs only a server, 1 is solo (default), 2 to 8 a server \
+                    and that many clients. status: who is playing, in the user's playtest too. add: more players. \
+                    leave: a player's client leaves. simulate: a device or network conditions.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["run", "start", "stop", "status", "add", "leave", "simulate"]},
                     "players": {"type": "integer", "minimum": 0, "maximum": 8, "description": "For run, start and \
-                        add (1 to 8); default 1"},
-                    "seconds": {"type": "integer", "minimum": 0, "maximum": 60, "description": "For run: after the \
-                        players load; default 0"},
+                        add"},
+                    "seconds": {"type": "integer", "minimum": 0, "maximum": 60, "description": "For run: more \
+                        seconds after the players spawn; default 0"},
                     "code": {"type": "string", "description": "For run: Luau for the server"},
                     "client_code": {"type": "string", "description": "For run: Luau for each client"},
-                    "game": {"type": "boolean", "description": "For run: run code and client_code among the game's \
-                        scripts, as run_luau game does, so require gives the modules they hold"},
+                    "game": {"type": "boolean", "description": "For run: run among the game's scripts, as run_luau \
+                        game does"},
                     "timeout": {"type": "integer", "minimum": 1, "maximum": 600, "description": "For run: seconds \
-                        code and client_code may each run, as run_luau's; default 60"},
-                    "args": {"description": "For run and start"},
-                    "value": {"description": "For run and stop"},
+                        each code may run; default 60"},
+                    "args": {"description": "For run and start: what scripts read with \
+                        StudioTestService:GetTestArgs()"},
+                    "value": {"description": "For run and stop: what the playtest returns"},
                     "player": {"type": "string", "description": "For leave and simulate: whose client; all for \
                         every client (simulate)"},
                     "context": {"type": "string", "enum": ["edit", "client"], "description": "For simulate; \
                         default client"},
-                    "device": {"description": "For simulate: a device id (or phone, tablet, desktop, console), \
-                        off (as before), or {id, orientation (landscape, portrait or a ScreenOrientation), \
-                        resolution: [w, h], density, scaling}"},
-                    "network": {"description": "For simulate: great, good, poor, off or false (no delay, jitter \
-                        or loss), or {InboundNetworkMinDelayMs, OutboundNetworkMinDelayMs, InboundNetworkJitterMs, \
+                    "device": {"description": "For simulate: a device id (phone, tablet, desktop, console), off, or \
+                        {id, orientation, resolution: [w, h], density, scaling}"},
+                    "network": {"description": "For simulate: great, good, poor or off, or \
+                        {InboundNetworkMinDelayMs, OutboundNetworkMinDelayMs, InboundNetworkJitterMs, \
                         OutboundNetworkJitterMs, InboundNetworkLossPercent, OutboundNetworkLossPercent}"}}},
             }),
         ),
@@ -404,24 +368,21 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "input",
-                "description": "Input in a playtest's client, as from its keyboard and mouse; the user's cursor \
-                    never moves. key: tap key (held hold seconds). key_down, key_up. text: type into the focused \
-                    TextBox. click, mouse_down, mouse_up: button at x, y. move: the mouse to x, y. scroll: wheel \
-                    notches at x, y. x and y are pixels in this client's last render without devices; \
-                    viewport pixels before one. walk: the character to [x, y, z], or along direction [x, z] for \
-                    seconds, holding W, A, S and D as a player would, so the game's own movement applies. A press \
-                    of a key or button already down releases it first. Roblox's own UI keeps Escape, and the \
-                    number keys while the default Backpack hotbar is on; input cannot press those.",
+                "description": "Keyboard and mouse in a playtest's client; the user's cursor never moves. key: tap \
+                    key (hold: how long). key_down, key_up. text: type into the focused TextBox. click, mouse_down, \
+                    mouse_up, move and scroll: at x, y, pixels in this client's last render. walk: the character \
+                    to [x, y, z], or along direction [x, z] for seconds, as a player walks. Roblox keeps Escape, \
+                    and the number keys while its default hotbar is on.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum":
                         ["key", "key_down", "key_up", "text", "click", "mouse_down", "mouse_up", "move", "scroll", "walk"]},
                     "key": {"type": "string", "description": "A KeyCode name: W, Space, E, LeftShift, Return"},
-                    "hold": {"type": "number", "minimum": 0, "maximum": 10, "description": "Default 0.1"},
+                    "hold": {"type": "number", "minimum": 0, "maximum": 10, "description": "Seconds; default 0.1"},
                     "text": {"type": "string"},
                     "x": {"type": "number"},
                     "y": {"type": "number"},
                     "button": {"type": "string", "enum": ["left", "right", "middle"]},
-                    "wheel": {"type": "number"},
+                    "wheel": {"type": "number", "description": "Notches"},
                     "to": {"type": "array", "items": {"type": "number"}},
                     "direction": {"type": "array", "items": {"type": "number"}},
                     "seconds": {"type": "number", "minimum": 0, "maximum": 30},
@@ -432,13 +393,10 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "profile",
-                "description": "Measure a playtest or Studio. script: sample Luau for seconds in the server or a \
-                    client and list the functions taking the most time (file also saves the raw profile JSON). \
-                    memory: MB by memory tag. scene: what the scene costs (SceneAnalysisService, a Studio beta), mode \
-                    one part or all. microprofiler: record the engine's CPU timings with Studio's MicroProfiler for \
-                    seconds (at most 10) and list frame times and the scopes taking the most time; Studio and a solo \
-                    playtest are one capture, while a multiplayer test's server and each client are their own. The \
-                    capture is saved, and dump reads it again, as it reads a .gprx Studio's MicroProfiler dumped.",
+                "description": "Measure performance. script: sample Luau for seconds and list the functions taking \
+                    the most time. memory: MB by memory tag. scene: what the scene costs (a Studio beta). \
+                    microprofiler: record the engine's CPU timings for seconds (at most 10) and list frame times \
+                    and the costliest scopes; dump reads a saved capture again.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["script", "memory", "scene", "microprofiler"]},
                     "context": context,
@@ -446,17 +404,15 @@ fn all() -> Vec<(Offered, Value)> {
                     "seconds": {"type": "number", "minimum": 0.1, "maximum": 15, "description": "Default 1"},
                     "frequency": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Samples per \
                         second; default 1000"},
-                    "filter": {"type": "string", "description": "Only functions whose name or source holds it \
-                        (microprofiler: scopes whose name or group does)"},
-                    "top": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20 (script, \
-                        microprofiler), 10 (scene)"},
+                    "filter": {"type": "string", "description": "Only functions (microprofiler: scopes) whose name \
+                        holds it"},
+                    "top": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20; scene 10"},
                     "native": {"type": "boolean", "description": "Include native frames"},
-                    "plugin": {"type": "boolean", "description": "Include frames of plugins and Roblox's core scripts"},
-                    "file": {"type": "string", "description": "For script: save the raw profile here, relative to \
-                        your working directory, or a full path in the folder you started in or the system's temp \
-                        folder"},
-                    "dump": {"type": "string", "description": "For microprofiler: read this capture instead, a .gprx \
-                        where file may be or one Hangar saved"},
+                    "plugin": {"type": "boolean", "description": "Include plugins' and Roblox's core scripts' frames"},
+                    "file": {"type": "string", "description": "For script: save the raw profile JSON here, relative \
+                        to your folder"},
+                    "dump": {"type": "string", "description": "For microprofiler: a capture to read instead (a \
+                        .gprx, or one Hangar saved)"},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "For memory"},
                     "mode": {"type": "string", "enum":
                         ["all", "instances", "scripts", "unparented", "triangles", "animations", "audio"]}}},
@@ -466,11 +422,10 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "breakpoint",
-                "description": "Breakpoints and logpoints in Studio's debugger (its Luau API is a Studio beta). set: \
-                    at path's line, with condition. It goes on unless pause is true, which holds the playtest until \
-                    someone resumes it in Studio, so never pause in a hidden Studio. log makes it a logpoint that \
-                    prints its Luau expressions. remove: path, line. clear: the ones you set in that context (all: \
-                    every one). list: the ones you set in that context.",
+                "description": "Breakpoints and logpoints in Studio's debugger (a Studio beta). set: at path's \
+                    line, with an optional condition; log makes it a logpoint that prints its expressions. pause \
+                    true holds the playtest until someone resumes it in Studio, so never pause in a hidden Studio. \
+                    remove: path and line. clear and list: the ones you set in that context (clear all: every one).",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["set", "remove", "clear", "list"]},
                     "path": {"type": "string"},
@@ -487,10 +442,10 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "asset",
-                "description": "The Creator Store. search: by query, type, sort; roblox only Roblox's own. details: \
-                    one asset. thumbnail: its image. preview: its tree and every script in it, without inserting. \
-                    insert: under parent (Workspace), at position; its scripts are taken out unless keep, and named \
-                    either way. generate: a model from prompt (or an image asset) with Roblox's generation.",
+                "description": "The Creator Store. search: by query, type and sort (roblox: only Roblox's own). \
+                    details and thumbnail: one asset. preview: its tree and scripts, without inserting it. insert: \
+                    under parent (default Workspace) at position; its scripts are removed unless keep. generate: a \
+                    model from a prompt or an image, made by Roblox's AI.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum": ["search", "details", "thumbnail", "preview", "insert", "generate"]},
                     "query": {"type": "string"},
@@ -513,7 +468,7 @@ fn all() -> Vec<(Offered, Value)> {
                     "image": {"type": "integer", "description": "For generate: an image asset id"},
                     "name": {"type": "string"},
                     "schema": {"type": "string", "enum": ["Body1", "Car5"]},
-                    "studs": {"type": "array", "items": {"type": "number"}, "description": "For generate: [x, y, z]"},
+                    "studs": {"type": "array", "items": {"type": "number"}, "description": "For generate: size [x, y, z]"},
                     "triangles": {"type": "integer", "minimum": 1},
                     "textures": {"type": "boolean"},
                     "context": context}},
@@ -523,51 +478,44 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "studio_output",
-                "description": "Studio's Output (Edit, playtest server and clients) since your last read, oldest \
-                    first; once a playtest prints, each run of lines starts with [edit], [server] or [client]. \
-                    Warnings and errors are kept longer than other lines, so level error finds the first ones \
-                    even after a game printed a lot. Lines other Studio plugins print (each Studio loads the \
-                    user's plugins) are left out and counted; plugins true keeps them.",
+                "description": "Studio's Output since your last read, oldest first, from Edit mode and any \
+                    playtest. Warnings and errors are kept longest, so level error still finds the first ones after \
+                    a game printed a lot. Lines from other plugins are left out unless plugins is true.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "all": {"type": "boolean", "description": "Everything kept, not just new lines"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Default 200, the newest"},
                     "level": {"type": "string", "enum": ["output", "info", "warning", "error"], "description": "Only \
-                        lines at least this severe; default output, every line"},
-                    "plugins": {"type": "boolean", "description": "Also lines other plugins printed"}}},
+                        lines at least this severe; default every line"},
+                    "plugins": {"type": "boolean"}}},
             }),
         ),
         (
             Offered::All,
             json!({
                 "name": "sync",
-                "description": "Hangar Sync between your files and Studio. status: each target (folder, mode, \
-                    revision, each Studio's applied revision, files that failed to load, last log, writeback on or \
-                    off, divergences, journal) and the Studios import can read. resolve: settle divergences by key \
-                    (none for all, where studio leaves files-only ones listed), keep files or studio. build: a .rbxl \
-                    of the project at path. import: a project in \
-                    path (an empty folder) from a Studio listed by status. rojo: for a lane that syncs with Rojo, \
-                    where Studio edits reach files only with a pull. log: the whole log of your lane's sync, or a \
-                    place's, with a Rojo, Argon or custom server's own output, to see why it failed. start and \
-                    stop: a place's own sync, as the user's tray does, never a protected place's.",
+                "description": "Sync between your files and Studio. status: each place's sync (revisions, files \
+                    that failed to load, divergences) and the Studios import can read. resolve: settle divergences \
+                    by key (no keys: all), keeping files or studio. build: a .rbxl of the project at path. import: \
+                    a new project in path (an empty folder) from a Studio in status. rojo: a Rojo lane's session; \
+                    Studio edits reach its files only with pull. log: a sync's whole log, with a Rojo, Argon or \
+                    custom server's output. start and stop: a place's own sync.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
                     "action": {"type": "string", "enum":
                         ["status", "resolve", "build", "import", "rojo", "log", "start", "stop"]},
                     "rojo": {"type": "string", "enum":
                         ["connect", "disconnect", "accept", "abort", "pull", "restore"],
-                        "description": "For rojo. accept or abort answers Rojo's first sync. pull writes what Studio \
-                            has to the files: Studio wins, so preview first. restore puts back a backup of what Rojo \
-                            removed from Studio"},
+                        "description": "For rojo. accept or abort answers Rojo's first sync. pull writes Studio's \
+                            version to the files, so preview first. restore brings back what Rojo removed from \
+                            Studio"},
                     "preview": {"type": "boolean", "description": "For pull: only list the files"},
-                    "backup": {"type": "string", "description": "For restore: an id from status; the newest if \
-                        omitted"},
-                    "path": {"type": "string", "description": "Relative to your working directory"},
-                    "place": {"type": "string", "description": "For build, log, start and stop in Hangar; omit for \
-                        your lane's"},
+                    "backup": {"type": "string", "description": "For restore: an id from status; default the newest"},
+                    "path": {"type": "string", "description": "Relative to your folder"},
+                    "place": {"type": "string", "description": "For build, log, start and stop; default your lane's"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 2000,
                         "description": "For log: the newest lines; default 200"},
                     "keys": {"type": "array", "items": {"type": "string"}},
                     "keep": {"type": "string", "enum": ["files", "studio"]},
-                    "studio": {"type": "integer", "description": "For import: a bridge id from status"},
+                    "studio": {"type": "integer", "description": "For import: a Studio's number from status"},
                     "name": {"type": "string", "description": "For import; default the folder's"}}},
             }),
         ),
@@ -586,53 +534,42 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::All,
             json!({
                 "name": "docs",
-                "description": "Roblox's engine reference, as Roblox publishes it: a class, datatype, enum, library \
-                    or global (Part, Vector3, Enum.Material, math), one member (Part.Anchored, \
-                    BasePart:ApplyImpulse, Vector3.Lerp, Enum.Material.Neon, print), or a section of a page. Names \
-                    match in any case; an inherited member is read from the class that has it. Long pages are cut, \
-                    with their sections listed.",
+                "description": "Roblox's engine reference: a class, datatype, enum, library or global (Part, \
+                    Vector3, Enum.Material, math), one member (Part.Anchored, Vector3.Lerp, print), or one section \
+                    of a page. Any case; inherited members are found. Long pages are cut and list their sections. \
+                    cloud: how each of the cloud tool's actions works (cloud.publish: one).",
                 "inputSchema": {"type": "object", "required": ["name"], "additionalProperties": false, "properties": {
                     "name": {"type": "string"},
-                    "section": {"type": "string", "description": "A page's section: Description, Properties, \
-                        Methods, Events, Code Samples, Items..."}}},
+                    "section": {"type": "string", "description": "Description, Properties, Methods, Events, Code \
+                        Samples, Items..."}}},
             }),
         ),
         (
             Offered::App,
             json!({
                 "name": "setup",
-                "description": "What Hangar needs on this computer: the Studio plugin (bridge) installed and its \
-                    version, Hangar's Rojo plugin, and whether Roblox Studio is installed. install installs or \
-                    updates the bridge, as Update bridge in Hangar does; open Studios reload it. Use it \
-                    when Studio cannot reach Hangar.",
+                "description": "What Hangar needs on this computer: its Studio plugin and version, its Rojo plugin, \
+                    and Roblox Studio. install installs or updates the Studio plugin. Use it when Studio cannot \
+                    reach Hangar.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "install": {"type": "boolean", "description": "Install or update the bridge first"}}},
+                    "install": {"type": "boolean"}}},
             }),
         ),
         (
             Offered::App,
             json!({
                 "name": "cloud",
-                "description": "An Open Cloud action on one of the game's experiences. The game's rules allow, \
-                    deny, or ask the user, so this may wait. Each param says which actions take it. \
-                    read_datastore: no datastore lists the stores, no entry lists a store's entries, else one entry \
-                    (at revision, or its revisions). write_datastore keeps an entry's users and attributes unless \
-                    given; delete_entry deletes one, even if it changed since you read it. publish replaces the \
-                    whole place with a build of your working copy's files alone: anything kept only in the \
-                    published place (map, terrain, lighting, UI made in Studio) is lost, so it needs replace \
-                    true. restart_servers moves players on servers of older versions to the latest. \
-                    list_, get_, create_ and edit_ product or pass manage developer products and game passes. \
-                    read_settings and edit_settings: the experience's settings, and a place's (name, description, \
-                    server_size; the root place's name and description are the experience's). publish_message \
-                    reaches the live servers' MessagingService. Long actions keep running in Hangar: when one \
-                    is still running or waiting, call wait; never ask again, which would run it twice.",
+                "description": "Open Cloud on the game's experiences: datastores, memory stores, publishing, \
+                    servers, assets, products and passes, badges, settings, secrets, bans and messaging. Read docs \
+                    cloud for what each action does and takes. The game's rules allow each action, deny it, or ask \
+                    the user, so a call may wait: then call wait with its approval, never cloud again, which would \
+                    run it twice. publish replaces the whole place with what your files hold.",
                 "inputSchema": {"type": "object", "required": ["action"],
                     "additionalProperties": false,
                     "properties": {
                         "action": {"type": "string", "enum": cloud_actions()},
-                        "env": {"type": "string", "enum": ["live", "test"], "description": "Omit for the game's test \
-                            experience, or its only one; changing a live-only game needs live. Uploads belong to \
-                            no experience: env only picks the rule"},
+                        "env": {"type": "string", "enum": ["live", "test"], "description": "Default the test \
+                            experience, or the only one"},
                         "params": cloud_params()}},
             }),
         ),
@@ -640,21 +577,20 @@ fn all() -> Vec<(Offered, Value)> {
             Offered::App,
             json!({
                 "name": "wait",
-                "description": "Keep waiting for a cloud action or place change reported as waiting or running. \
-                    Without approval, wait for Hangar itself, such as after the user quit it: it answers once \
-                    Hangar is back, so you carry on without asking again.",
+                "description": "Keep waiting for a cloud action or place change that replied waiting or running. \
+                    Without approval: wait for Hangar itself to come back, such as after the user quit it.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                     "approval": {"type": "integer"},
                     "seconds": {"type": "integer", "minimum": 1, "maximum": 600,
-                        "description": "Without approval: how long to wait for Hangar; default 45"}}},
+                        "description": "Without approval: how long; default 45"}}},
             }),
         ),
         (
             Offered::All,
             json!({
                 "name": "skill",
-                "description": "Read a skill by name. Without name: the game's skills, then the skills built into \
-                    the user's Roblox Studio Assistant (rbx-...).",
+                "description": "Read a skill by name. Without name: the game's skills, then those of Roblox's \
+                    Studio Assistant (rbx-...).",
                 "inputSchema": {"type": "object", "additionalProperties": false,
                     "properties": {"name": {"type": "string"}}},
             }),
@@ -667,68 +603,123 @@ fn cloud_actions() -> Vec<&'static str> {
     Action::ALL.iter().flat_map(|action| action.calls().iter().copied()).collect()
 }
 
-/// The cloud tool's params: one flat object, each field naming the actions that take it, since
-/// MCP clients differ in how much JSON Schema they read.
+/// The cloud tool's params: one flat object, since MCP clients differ in how much JSON Schema they
+/// read. Which actions take each, and what it means, is in `CLOUD_DOCS` (docs cloud), read only by
+/// an agent that uses the tool; descriptions here only warn where a value cannot be taken back.
 fn cloud_params() -> Value {
-    let string = |description: &str| json!({"type": "string", "description": description});
-    let integer = |description: &str| json!({"type": "integer", "minimum": 0, "description": description});
-    let boolean = |description: &str| json!({"type": "boolean", "description": description});
+    let string = json!({"type": "string"});
+    let integer = json!({"type": "integer", "minimum": 0});
+    let boolean = json!({"type": "boolean"});
     let link =
         json!({"type": ["object", "null"], "properties": {"title": {"type": "string"}, "uri": {"type": "string"}}});
-    json!({"type": "object", "additionalProperties": false, "description": "The action's fields", "properties": {
-        "datastore": string("read_datastore, write_datastore, delete_entry"),
-        "entry": string("read_datastore, write_datastore, delete_entry: the entry's key"),
-        "scope": string("Datastore actions; default global, - lists every scope's entries"),
-        "prefix": string("read_datastore lists: names starting with this"),
-        "page_token": string("Lists: the next page, from the previous reply"),
-        "revision": string("read_datastore: the entry as it was then, a revision from revisions"),
-        "revisions": boolean("read_datastore: list the entry's revisions, newest first"),
-        "value": {"description": "write_datastore: the entry's new value, any JSON"},
-        "users": {"type": "array", "items": {"type": ["integer", "string"]},
-            "description": "write_datastore: user IDs, as numbers or users/123"},
-        "attributes": {"type": "object", "description": "write_datastore"},
-        "etag": string("write_datastore: the etag read_datastore gave; the write fails if the entry changed since. \
-            Pass it when you edit what you read"),
-        "place": string("publish, execute_luau: one of the game's places. read_settings, edit_settings: the place \
-            whose name, description and server_size; default the root place. restart_servers: default every place"),
-        "version_type": {"type": "string", "enum": ["published", "saved"],
-            "description": "publish: saved keeps the new version unpublished; default published"},
-        "replace": boolean("publish: true confirms the place becomes only what your files hold. Only for places \
-            whose files hold everything, map included; Roblox also skips unions, SurfaceAppearance and \
-            Editable instances, so publish those from Studio"),
-        "bleed_off_minutes": {"type": "integer", "minimum": 1, "maximum": 60,
-            "description": "restart_servers: stop matchmaking at once but keep old servers up this long; default \
-            restart them now"},
-        "code": string("execute_luau"),
-        "version": integer("execute_luau: a place version; default the latest"),
-        "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 300, "description": "execute_luau; default 300"},
-        "file": string("upload_asset: relative to your working directory; the format comes from its extension"),
-        "type": {"type": "string", "enum": ["image", "decal", "audio", "model", "animation", "video"],
-            "description": "upload_asset: image for textures and UI (a decal ID is not an image ID)"},
-        "group": integer("upload_asset: the owning group; default the key's owner, its group for a group's key"),
-        "product": integer("get_product, edit_product: its ID"),
-        "pass": integer("get_pass, edit_pass: its ID"),
-        "name": string("upload_asset, create_ and edit_ product or pass, edit_settings (the place's name)"),
-        "description": string("upload_asset, create_ and edit_ product or pass, edit_settings (the place's)"),
-        "price": integer("create_ and edit_ product or pass: in Robux"),
-        "for_sale": boolean("create_ and edit_ product or pass"),
-        "managed_pricing": boolean("create_ and edit_ product or pass: Roblox's price optimization sets the price"),
-        "icon": string("create_ and edit_ product or pass: a .png, .jpg or .bmp, relative to your working directory"),
-        "server_size": {"type": "integer", "minimum": 1, "description": "edit_settings: the place's players per server"},
-        "voice_chat": boolean("edit_settings"),
-        "private_server_price": integer("edit_settings: private servers on, at this price in Robux. Changing the \
-            price cancels every private server subscription"),
-        "private_servers": boolean("edit_settings: false turns private servers off and shuts down every active one"),
-        "devices": {"type": "object", "description": "edit_settings: devices players may join from, on or off",
-            "additionalProperties": false, "properties": {
-                "desktop": {"type": "boolean"}, "mobile": {"type": "boolean"}, "tablet": {"type": "boolean"},
-                "console": {"type": "boolean"}, "vr": {"type": "boolean"}}},
-        "social_links": {"type": "object", "description": "edit_settings: {title, uri} sets a link, null removes it",
-            "additionalProperties": false, "properties": {
-                "facebook": link, "twitter": link, "youtube": link, "twitch": link, "discord": link,
-                "roblox_group": link, "guilded": link}},
-        "topic": string("publish_message: at most 80 characters"),
-        "message": string("publish_message: at most 1 kB")}})
+    json!({"type": "object", "additionalProperties": false, "description": "The action's fields; see docs cloud", "properties": {
+        "datastore": string, "entry": string, "scope": string, "ordered": boolean, "descending": boolean,
+        "amount": {"type": "integer"}, "map": string, "queue": string,
+        "ttl_secs": {"type": "integer", "minimum": 1, "maximum": 3_888_000},
+        "sort_key": {"type": ["string", "number"]}, "priority": {"type": "number"},
+        "count": {"type": "integer", "minimum": 1, "maximum": 100}, "invisible_secs": integer, "read_id": string,
+        "prefix": string, "page_token": string, "revision": string, "revisions": boolean, "value": {},
+        "users": {"type": "array", "items": {"type": ["integer", "string"]}}, "attributes": {"type": "object"},
+        "etag": string, "place": string, "version_type": {"type": "string", "enum": ["published", "saved"]},
+        "replace": {"type": "boolean", "description": "publish: true confirms the place becomes only what your \
+            files hold, losing anything kept only in the published place"},
+        "bleed_off_minutes": {"type": "integer", "minimum": 1, "maximum": 60},
+        "code": string, "version": integer, "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 300},
+        "file": string, "type": {"type": "string", "enum": ["image", "decal", "audio", "model", "animation", "video"]},
+        "group": integer, "asset": integer, "assets": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+        "product": integer, "pass": integer, "badge": integer, "enabled": boolean, "name": string,
+        "description": string, "price": integer, "for_sale": boolean, "managed_pricing": boolean, "icon": string,
+        "server_size": {"type": "integer", "minimum": 1}, "voice_chat": boolean,
+        "private_server_price": {"type": "integer", "minimum": 0, "description": "edit_settings: changing it \
+            cancels every private server subscription"},
+        "private_servers": {"type": "boolean", "description": "edit_settings: false shuts down every private \
+            server"},
+        "devices": {"type": "object", "additionalProperties": false, "properties": {
+            "desktop": boolean, "mobile": boolean, "tablet": boolean, "console": boolean, "vr": boolean}},
+        "social_links": {"type": "object", "additionalProperties": false, "properties": {
+            "facebook": link, "twitter": link, "youtube": link, "twitch": link, "discord": link,
+            "roblox_group": link, "guilded": link}},
+        "topic": string, "message": string, "user": {"type": ["integer", "string"]}, "logs": boolean,
+        "display_reason": string, "private_reason": string, "duration_secs": integer, "exclude_alts": boolean,
+        "secret": string, "domain": string}})
+}
+
+/// docs cloud: what each cloud action does and the params it takes, one action per line, so
+/// `cloud.<action>` can answer with its line alone.
+pub const CLOUD_DOCS: &str = "\
+The cloud tool runs Open Cloud actions on the game's experiences. env picks the experience (default the test one, or \
+the only one; changing a live-only game needs live). Uploads belong to no experience: env only picks the rule. Lists \
+take page_token from the previous reply (next_page_token, or nextCursor for place_versions). Fields go in params.
+
+Datastores (scope: default global, - lists every scope's entries; ordered true: an OrderedDataStore, whole-number values listed by value):
+read_datastore: no datastore lists the stores (prefix filters); no entry lists a store's entries (descending with ordered); else one entry, as it was at revision, or its revisions with revisions true.
+write_datastore: datastore, entry, value (any JSON), users (user IDs or users/123) and attributes, kept unless given. Pass the etag read_datastore gave so the write fails if the entry changed since.
+delete_entry: datastore, entry; deletes even if it changed since you read it.
+increment_entry: datastore, entry, amount (negative subtracts).
+delete_datastore, undelete_datastore: datastore; deletes a whole datastore, or brings one back within 30 days.
+snapshot_datastores: keeps today's data of every datastore, before a migration.
+
+Memory stores:
+read_memory: map lists its items (descending: highest first), or entry reads one item.
+write_memory: map, entry, value, ttl_secs (required, at most 45 days), sort_key (sorted before the key).
+delete_memory: map, entry.
+queue_add: queue, value, ttl_secs, priority (higher goes nearer the front).
+queue_read: queue, count (default 1), invisible_secs (how long read items stay hidden from other readers; default 30). Items come back unless discarded.
+queue_discard: queue, read_id (from queue_read).
+flush_memory: deletes every map and queue.
+
+Places and servers:
+publish: place; replaces the whole place with a build of your files alone, so anything kept only in the published place (map, terrain, lighting, UI made in Studio) is lost. Needs replace true, and only for places whose files hold everything; Roblox also skips unions, SurfaceAppearance and Editable instances, so publish those from Studio. version_type saved keeps the version unpublished.
+restart_servers: place (default every place); moves players on servers of older versions to the latest. bleed_off_minutes stops matchmaking at once but keeps old servers up that long.
+place_versions: place (default the root place); its versions.
+execute_luau: place, code, version (default the latest), timeout_secs (default 300); runs Luau in a server of that place version.
+publish_message: topic (at most 80 characters), message (at most 1 kB), to the live servers' MessagingService.
+
+Assets:
+upload_asset: file (relative to your folder; the format comes from its extension), type (image for textures and UI: a decal ID is not an image ID), name, description, group (default the key's owner).
+update_asset: asset, name, description, or file for a model's new version.
+get_asset, asset_versions: asset.
+rollback_asset: asset, version to make the latest again.
+archive_asset, restore_asset: asset; whether it loads at all.
+grant_asset: assets (IDs) this experience may use for good, such as audio or a mesh another account or group owns that the key can share from.
+
+Products, passes and badges:
+list_products, list_passes, list_badges.
+get_product, get_pass: product or pass (its ID).
+create_product, create_pass, edit_product, edit_pass: product or pass to edit, name, description, price (Robux), for_sale, managed_pricing (Roblox's price optimization sets the price), icon (a .png, .jpg or .bmp in your folder).
+edit_badge: badge, name, description, enabled.
+
+Settings:
+read_settings: the experience's settings, and a place's (place: default the root place).
+edit_settings: name and description (the root place's are the experience's), server_size (players per server, for place), voice_chat, devices ({desktop, mobile, tablet, console, vr}), social_links ({facebook: {title, uri}}, null removes one), private_servers (false shuts down every one), private_server_price (Robux; changing it cancels every subscription).
+
+Secrets (the servers read them with HttpService:GetSecret):
+list_secrets.
+set_secret: secret (its ID: letters, digits and underscores), value (a string), domain (where servers may send it, *.example.com or * for anywhere; default nowhere for a new secret, unchanged for one already set).
+delete_secret: secret.
+
+Bans:
+read_bans: who may not join; user for one player's ban, logs true for who banned and unbanned whom, newest first.
+ban_user: user (an ID or users/123), display_reason (what the player sees, at most 400 characters), private_reason (for moderators; default display_reason), duration_secs (default until lifted), exclude_alts (leave their other accounts unbanned).
+unban_user: user.";
+
+/// docs cloud.<action>: that action's line of `CLOUD_DOCS`, with its group's heading.
+fn cloud_doc(action: &str) -> Result<String, String> {
+    if action.trim().is_empty() {
+        return Err("Name an action after cloud., such as cloud.publish. docs cloud lists them all.".into());
+    }
+    let mut heading = "";
+    for line in CLOUD_DOCS.lines() {
+        if line.ends_with(':') {
+            heading = line;
+            continue;
+        }
+        let names = line.split(':').next().unwrap_or_default().trim_end_matches('.');
+        if names.split(", ").any(|name| name == action) {
+            return Ok(format!("{heading}\n{line}"));
+        }
+    }
+    Err(format!("cloud has no action {}. docs cloud lists them all.", brief(action)))
 }
 
 /// The sync actions a host serves: without a project there is nothing to resolve or build.
@@ -769,13 +760,8 @@ const NAMES_GAME: [&str; 3] = ["task", "places", "lane"];
 /// project.
 pub fn specs(host: HostKind, check: bool) -> Vec<Value> {
     let owner = json!({"type": "string", "maxLength": hangar_control::MAX_OWNER, "pattern": "^[A-Za-z0-9_-]+$",
-        "description": "Yours alone when you share this connection with other agents (subagents): a short key such \
-            as your name. lane open with separate true gives each owner a lane of its own, and every call that \
-            passes it works there."});
-    let game = json!({"type": "string", "description": "Outside every game folder: the game to work on, by its \
-        name as places lists it. You then work in it as if from its folder (the files tools take are in it), and so \
-        does every agent sharing this connection; naming another switches once your lanes are closed and no other \
-        call is running."});
+        "description": "Your own short key, such as your name, when subagents share this connection"});
+    let game = json!({"type": "string", "description": "Outside every game folder: the game to work in, by its name from places. You, and subagents sharing this connection, then work in its folder"});
     all()
         .into_iter()
         .filter(|(offered, spec)| offered.by(host) && (check || spec["name"] != "check"))
@@ -877,13 +863,24 @@ struct CheckArgs {
     files: Vec<PathBuf>,
 }
 
-/// Runs a tool the session's host offers; the reply is the agent's result. Its `owner`, when it
-/// has one, goes with every call it makes (see `hangar_control::owner`).
+/// Runs a tool the session's host offers; the reply is the agent's result, at most MAX_REPLY
+/// characters. Its `owner`, when it has one, goes with every call it makes (see
+/// `hangar_control::owner`).
 pub fn run(session: &Session, name: &str, args: &Args) -> Result<Reply, String> {
+    let then = "Ask for less at a time.";
+    match run_whole(session, name, args) {
+        Ok(reply) => Ok(Reply { text: capped(reply.text, MAX_REPLY, then), ..reply }),
+        Err(error) => Err(capped(error, MAX_REPLY, then)),
+    }
+}
+
+/// `run`, its reply whole.
+fn run_whole(session: &Session, name: &str, args: &Args) -> Result<Reply, String> {
     let host = session.host();
     let offered = all().into_iter().find(|(_, spec)| spec["name"] == name).map(|(offered, _)| offered);
-    if !offered.is_some_and(|offered| offered.by(host)) {
-        return Err(format!("Unknown tool {name}"));
+    // `check` is listed only where it can run (see `specs`).
+    if !offered.is_some_and(|offered| offered.by(host)) || (name == "check" && !can_check(session)) {
+        return Err(format!("Unknown tool {}", brief(name)));
     }
     let mut args = args.clone();
     let owner = match args.remove("owner") {
@@ -1037,7 +1034,12 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         "sync" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or_default();
             if !sync_actions(host).contains(&action) {
-                return Err(format!("sync {action} needs a synced project; this session has none."));
+                let actions = sync_actions(host).join(", ");
+                return Err(match sync_actions(HostKind::App).contains(&action) {
+                    true => format!("sync {action} needs a synced project; this session has none."),
+                    false if action.is_empty() => format!("sync needs an action: {actions}."),
+                    false => format!("sync has no action {}. It takes {actions}.", brief(action)),
+                });
             }
             if action == "log" {
                 let lines = session.call(&parse::<SyncLog>(args)?)?;
@@ -1056,7 +1058,11 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         "docs" => {
             let DocsArgs { name, section } = parse(args)?;
             let data = hangar_core::data_dir().ok_or("No data folder found; set HANGAR_DATA_DIR")?;
-            docs::lookup(&data, &name, section.as_deref())
+            match name.trim().to_lowercase().strip_prefix("cloud") {
+                Some("") => Ok(CLOUD_DOCS.to_string()),
+                Some(rest) if rest.starts_with('.') => cloud_doc(&rest[1..]),
+                _ => docs::lookup(&data, &name, section.as_deref()),
+            }
         }
         "cloud" => match session.call(&parse::<ActionRequest>(&with_params(args))?)? {
             // Wait right away, so most approvals and actions settle within this one call.
@@ -1085,7 +1091,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                 let call = parse::<GetSkill>(args)?;
                 let game = match host {
                     HostKind::App => session.call(&call),
-                    _ => Err(format!("No skill named {}.", call.name)),
+                    _ => Err(format!("No skill named {}.", brief(&call.name))),
                 };
                 let skill = match game {
                     Ok(skill) => skill,
@@ -1118,7 +1124,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                 Ok(Value::Array(listed).to_string())
             }
         },
-        _ => Err(format!("Unknown tool {name}")),
+        _ => Err(format!("Unknown tool {}", brief(name))),
     }
 }
 
@@ -1509,6 +1515,16 @@ mod tests {
             warning: None,
             rojo: None,
         }
+    }
+
+    /// The cloud tool's description sends agents to docs cloud, so every action must be there.
+    #[test]
+    fn docs_cloud_explains_every_cloud_action() {
+        for action in cloud_actions() {
+            let found = cloud_doc(action).unwrap_or_else(|error| panic!("{error}"));
+            assert!(found.lines().nth(1).is_some_and(|line| line.split(':').next().unwrap().contains(action)));
+        }
+        assert!(cloud_doc("nope").is_err());
     }
 
     #[test]

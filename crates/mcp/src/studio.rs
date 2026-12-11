@@ -26,8 +26,10 @@ const MAX_READ_LINES: usize = 400;
 /// A render's width when none is asked for, and the most asked for (as the bridge has them).
 const RENDER_WIDTH: u32 = 768;
 const MAX_RENDER_WIDTH: u32 = 1600;
-/// Output lines a read shows at most, the newest.
+/// Output lines a read shows at most, the newest; a Luau run's own prints too.
 pub const OUTPUT_LINES: u32 = 200;
+/// Characters of a Luau run's return value a reply shows at most.
+const MAX_VALUE: usize = 20_000;
 /// The first warnings and errors a playtest run shows when its newest lines leave them out.
 const FIRST_PROBLEMS: u32 = 20;
 /// How long a playtest run lets its last Output reach Hangar before stopping (the bridge sends it
@@ -129,7 +131,7 @@ fn syncs(session: &Session) -> bool {
 }
 
 pub fn luau(session: &Session, result: LuauResult) -> Result<String, String> {
-    let mut out = match (&result.ok, &result.value) {
+    let returned = match (&result.ok, &result.value) {
         (true, Value::Null) => "Returned nothing.".to_string(),
         // Text of several lines reads as it is, not as one escaped JSON string.
         (true, Value::String(text)) if text.contains('\n') => format!("Returned:\n{text}"),
@@ -137,6 +139,7 @@ pub fn luau(session: &Session, result: LuauResult) -> Result<String, String> {
         (false, Value::String(error)) => error.clone(),
         (false, value) => value.to_string(),
     };
+    let mut out = crate::tools::capped(returned, MAX_VALUE, "Return less, or a part at a time.");
     output_lines(&mut out, &result.output);
     wrote(&mut out, result.wrote.as_ref(), false);
     if let Some(unverified) = &result.unverified {
@@ -168,12 +171,18 @@ fn unscriptable(error: &str) -> String {
     )
 }
 
+/// A Luau run's prints, the last OUTPUT_LINES of them.
 fn output_lines(out: &mut String, lines: &[OutputLine]) {
-    if !lines.is_empty() {
-        out.push_str("\nOutput:");
-        for line in lines {
-            let _ = write!(out, "\n{}", line.text);
-        }
+    if lines.is_empty() {
+        return;
+    }
+    out.push_str("\nOutput:");
+    let shown = &lines[lines.len().saturating_sub(OUTPUT_LINES as usize)..];
+    if shown.len() < lines.len() {
+        let _ = write!(out, "\n(Only the last {} of {} printed lines.)", shown.len(), lines.len());
+    }
+    for line in shown {
+        let _ = write!(out, "\n{}", line.text);
     }
 }
 
@@ -375,6 +384,9 @@ pub fn playtest(session: &Session, args: PlaytestArgs) -> Result<String, String>
         },
         PlaytestAction::Add => {
             let count = args.players.unwrap_or(1);
+            if !(1..=8).contains(&count) {
+                return Err("players takes 1 to 8: a playtest holds 8 at most.".into());
+            }
             let reply = call(session, StudioTool::AddPlayers, json!({ "count": count }), LuauContext::Server)?;
             Ok(format!("Added {count}; {} players now.", reply.result["players"]))
         }
@@ -1968,6 +1980,26 @@ mod tests {
             scene_text(&result),
             "audio: (failed: beta off)\ntriangles:\n  TriangleComposition: Drawcalls 8\n    Sky: Drawcalls 4\n    ... 2 more"
         );
+    }
+
+    #[test]
+    fn a_huge_luau_result_is_cut_with_a_note() {
+        let session = Session::new(0, PathBuf::from("C:/MyGame"));
+        let printed = |n: usize| OutputLine {
+            seq: n as u64,
+            level: Level::Output,
+            context: LuauContext::Edit,
+            text: format!("line {n}"),
+            plugin: false,
+        };
+        let value = Value::String("x".repeat(MAX_VALUE + 5));
+        let output = (1..=OUTPUT_LINES as usize + 50).map(printed).collect();
+        let result = LuauResult { ok: true, value, output, wrote: None, unverified: None };
+        let text = luau(&session, result).unwrap();
+        assert!(text.contains(" more characters. Return less, or a part at a time.)\nOutput:"), "{text:.200}");
+        assert!(text.contains("\n(Only the last 200 of 250 printed lines.)\nline 51\n"));
+        assert!(text.ends_with("\nline 250") && !text.contains("\nline 50\n"));
+        assert!(text.len() < MAX_VALUE + 4000);
     }
 
     fn lines(start: usize, end: Option<usize>, text: &str) -> ScriptCall {

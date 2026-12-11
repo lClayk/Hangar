@@ -4,6 +4,7 @@
 //! starts and ends within the call that asks for it, on a thread of its own.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use hangar_control::{Render, Rendered, Video};
@@ -28,7 +29,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Video, MFSTARTUP_LITE, MFShutdown, MFStartup,
     MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -128,6 +129,13 @@ fn record(
 
 /// Run `work` with COM and Media Foundation started on this thread, and stop them after.
 fn with_media<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    // The windows crate keeps WinRT factories (Direct3D11CaptureFramePool's) for the life of the
+    // process. Were the multithreaded apartment to end with this thread, COM would unload their DLLs
+    // and the next recording would call into freed code (the host crashed with an access violation).
+    // So it lives as long as the process; the cookie is never given back.
+    static MTA: OnceLock<bool> = OnceLock::new();
+    // SAFETY: only adds a use of the apartment, never ended.
+    MTA.get_or_init(|| unsafe { CoIncrementMTAUsage() }.is_ok());
     // SAFETY: starts COM on this thread; CoUninitialize below balances it.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().map_err(failed("Starting COM"))?;
     // SAFETY: MFShutdown balances a start that succeeded.

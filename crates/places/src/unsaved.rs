@@ -104,7 +104,7 @@ fn same_tile(a: &[u8], b: &[u8]) -> bool {
     if a == b {
         return true;
     }
-    let (Ok(a), Ok(b)) = (rbx_binary::from_reader(a), rbx_binary::from_reader(b)) else {
+    let (Ok(a), Ok(b)) = (hangar_sync::read_binary(a), hangar_sync::read_binary(b)) else {
         return false;
     };
     fn same(a: &WeakDom, x: Ref, b: &WeakDom, y: Ref) -> bool {

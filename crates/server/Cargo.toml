@@ -19,8 +19,6 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 # Adds HangarRojo to Rojo's plugin.
 rbx_binary = "3"
 rbx_dom_weak = "4.2"
-# Plain HTTP/1.1 server for the bridge port.
-tiny_http = "0.12"
 
 [dev-dependencies]
 tempfile = "3"

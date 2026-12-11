@@ -507,6 +507,25 @@ fn diff_node<'a>(
     if old.children.len() == new.children.len() && old.children.iter().zip(&new.children).all(same) {
         return;
     }
+    // An edit keeps every sibling's name and class in place, so the ids line up and only the few
+    // rebuilt children need theirs: hashing every sibling's id costs far more in a big folder.
+    const FEW: usize = 16;
+    let aligned = old.children.len() == new.children.len()
+        && old
+            .children
+            .iter()
+            .zip(&new.children)
+            .all(|(a, b)| same((a, b)) || (a.name == b.name && a.class == b.class));
+    let rebuilt = || (0..new.children.len()).filter(|&i| !same((&old.children[i], &new.children[i])));
+    if aligned && rebuilt().nth(FEW).is_none() {
+        for i in rebuilt() {
+            let child = &new.children[i];
+            let n = new.children[..i].iter().filter(|c| c.name == child.name && c.class == child.class).count();
+            let child_id = make_id(id, &child.name, &child.class, n as u32);
+            diff_node(&old.children[i], child, &child_id, patch, errors, refs);
+        }
+        return;
+    }
     let old_ids = child_ids(id, &old.children);
     let new_ids = child_ids(id, &new.children);
     let old_by_id: HashMap<&str, &Arc<Node>> = old_ids.iter().map(String::as_str).zip(&old.children).collect();

@@ -1,10 +1,12 @@
-//! Standard data stores through Open Cloud v2.
+//! Standard and ordered data stores through Open Cloud v2.
 //! Docs: create.roblox.com/docs/cloud/reference/features/storage (Cloud_ListDataStores,
+//! Cloud_DeleteDataStore, Cloud_UndeleteDataStore, Cloud_SnapshotDataStores,
 //! Cloud_ListDataStoreEntries, Cloud_GetDataStoreEntry, Cloud_UpdateDataStoreEntry,
-//! Cloud_DeleteDataStoreEntry, Cloud_ListDataStoreEntryRevisions).
+//! Cloud_IncrementDataStoreEntry, Cloud_DeleteDataStoreEntry, Cloud_ListDataStoreEntryRevisions,
+//! and the OrderedDataStoreEntry calls).
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use ureq::http::Method;
 
 use crate::client::{Auth, Error, Page, enc, token};
@@ -36,6 +38,42 @@ impl<'a> Store<'a> {
         path.push_str("/entries");
         path
     }
+
+    /// The same store's entries as an ordered data store's, whose scope is always named.
+    fn ordered_path(&self) -> String {
+        format!(
+            "/cloud/v2/universes/{}/ordered-data-stores/{}/scopes/{}/entries",
+            self.universe_id,
+            enc(self.name),
+            enc(self.scope.unwrap_or("global"))
+        )
+    }
+}
+
+/// An ordered data store's entry: its key and whole-number value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ordered {
+    pub id: String,
+    #[serde(default, deserialize_with = "whole")]
+    pub value: i64,
+}
+
+/// Roblox sends an ordered entry's value as a number, which may come as `5.0` or `"5"`.
+fn whole<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    let number = match &value {
+        Value::String(text) => text.parse::<f64>().ok(),
+        other => other.as_f64(),
+    };
+    number.map(|n| n as i64).ok_or_else(|| serde::de::Error::custom(format!("not a number: {value}")))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListOrdered {
+    #[serde(default)]
+    ordered_data_store_entries: Vec<Ordered>,
+    next_page_token: Option<String>,
 }
 
 /// One entry with its value.
@@ -207,5 +245,78 @@ impl Client {
     /// An entry as it was at `revision`, an ID from `list_revisions`.
     pub fn get_revision(&self, key: &ApiKey, store: &Store, entry_id: &str, revision: &str) -> Result<Entry, Error> {
         self.get(key, &format!("{}/{}@{}", store.entries_path(), enc(entry_id), enc(revision)))
+    }
+
+    /// Adds `amount` to a number entry, creating it at `amount` if missing; Roblox keeps its users
+    /// and attributes. Returns the entry.
+    pub fn increment_entry(&self, key: &ApiKey, store: &Store, entry_id: &str, amount: i64) -> Result<Entry, Error> {
+        let path = format!("{}/{}:increment", store.entries_path(), enc(entry_id));
+        self.send_json(key, Method::POST, &path, &json!({"amount": amount}))
+    }
+
+    /// Deletes a whole data store: Roblox deletes it for good after 30 days unless it is undeleted
+    /// first (`undelete_data_store`). Returns the store, with when it expires.
+    pub fn delete_data_store(&self, key: &ApiKey, universe_id: u64, name: &str) -> Result<Value, Error> {
+        let path = format!("/cloud/v2/universes/{universe_id}/data-stores/{}", enc(name));
+        let body = self.send(key, Auth::Header, Method::DELETE, &path, None)?;
+        Ok(serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    /// Brings back a data store deleted in the last 30 days.
+    pub fn undelete_data_store(&self, key: &ApiKey, universe_id: u64, name: &str) -> Result<Value, Error> {
+        let path = format!("/cloud/v2/universes/{universe_id}/data-stores/{}:undelete", enc(name));
+        self.send_json(key, Method::POST, &path, &json!({}))
+    }
+
+    /// Snapshots every data store of the experience, at most once per UTC day, so an entry can be
+    /// read as it was before a data migration. Returns `newSnapshotTaken` and `latestSnapshotTime`.
+    pub fn snapshot_data_stores(&self, key: &ApiKey, universe_id: u64) -> Result<Value, Error> {
+        let path = format!("/cloud/v2/universes/{universe_id}/data-stores:snapshot");
+        self.send_json(key, Method::POST, &path, &json!({}))
+    }
+
+    /// An ordered data store's entries by value, highest first when `descending`, up to 100 per page.
+    pub fn list_ordered(
+        &self,
+        key: &ApiKey,
+        store: &Store,
+        descending: bool,
+        page_token: Option<&str>,
+    ) -> Result<Page<Ordered>, Error> {
+        let mut path = format!("{}?maxPageSize=100", store.ordered_path());
+        if descending {
+            path.push_str("&orderBy=value%20desc");
+        }
+        if let Some(page_token) = page_token {
+            path.push_str(&format!("&pageToken={}", enc(page_token)));
+        }
+        let list: ListOrdered = self.get(key, &path)?;
+        Ok(Page { items: list.ordered_data_store_entries, next_page_token: token(list.next_page_token) })
+    }
+
+    pub fn get_ordered(&self, key: &ApiKey, store: &Store, entry_id: &str) -> Result<Ordered, Error> {
+        self.get(key, &format!("{}/{}", store.ordered_path(), enc(entry_id)))
+    }
+
+    /// Sets an ordered entry's value, creating it if missing.
+    pub fn set_ordered(&self, key: &ApiKey, store: &Store, entry_id: &str, value: i64) -> Result<Ordered, Error> {
+        let path = format!("{}/{}?allowMissing=true", store.ordered_path(), enc(entry_id));
+        self.send_json(key, Method::PATCH, &path, &json!({"value": value}))
+    }
+
+    pub fn increment_ordered(
+        &self,
+        key: &ApiKey,
+        store: &Store,
+        entry_id: &str,
+        amount: i64,
+    ) -> Result<Ordered, Error> {
+        let path = format!("{}/{}:increment", store.ordered_path(), enc(entry_id));
+        self.send_json(key, Method::POST, &path, &json!({"amount": amount}))
+    }
+
+    pub fn delete_ordered(&self, key: &ApiKey, store: &Store, entry_id: &str) -> Result<(), Error> {
+        self.send(key, Auth::Header, Method::DELETE, &format!("{}/{}", store.ordered_path(), enc(entry_id)), None)?;
+        Ok(())
     }
 }

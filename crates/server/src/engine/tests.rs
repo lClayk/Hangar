@@ -664,6 +664,69 @@ fn a_capped_hydrate_lists_the_rest_once_the_listed_are_resolved() {
     assert!(server.sync_answer(1).contains_key("hydrate"));
 }
 
+/// The id of the node named `name` in a hydrate's tree.
+fn node_id(node: &Value, name: &str) -> Option<String> {
+    if node["name"] == name {
+        return node["id"].as_str().map(str::to_string);
+    }
+    node["children"].as_array()?.iter().find_map(|child| node_id(child, name))
+}
+
+#[test]
+fn use_files_from_a_tree_that_moved_on_and_the_patches_after_it_never_overlap() {
+    let (dir, server, _host, lane) = hangar_lane();
+    let folder = dir.path().join("game");
+    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+    let changed = |path: &str| server.on_files(&lane, &sync, vec![std::path::absolute(folder.join(path)).unwrap()]);
+    let id = |name: &str| node_id(&sync.tree().hydrate(), name).unwrap();
+    std::fs::create_dir_all(folder.join("src/lib")).unwrap();
+    std::fs::write(folder.join("src/lib/a.luau"), "return 1").unwrap();
+    let project = r#"{"name": "Game", "tree": {"$className": "DataModel", "ServerScriptService": {
+        "$className": "ServerScriptService", "Main": {"$path": "src/main.server.luau"}, "Lib": {"$path": "src/lib"}}}}"#;
+    std::fs::write(folder.join("default.project.json"), project).unwrap();
+    changed("default.project.json");
+    server.build_for_studio(&lane, &[], None, Dialect::Rojo).unwrap();
+    server.report_bridge(1, writer(None, STATE_BRIDGE), None);
+    server.sync_answer(1); // owned
+    let start = server.status(&lane).unwrap().sync.revision;
+    // Its Studio lacks Lib, and waits for a side to be picked while the files move on: a script
+    // added in Lib, another removed, and Main edited.
+    let lacking = Diverged { missing: vec![id("Lib")], ..Diverged::default() };
+    let hydrated = Some(Hydrated { matched: 2, missing: 1, extra: 0 });
+    server.report_bridge(1, Poll { hydrated, diverged: Some(lacking), ..writer(None, STATE_BRIDGE) }, None);
+    std::fs::write(folder.join("src/lib/b.luau"), "return 2").unwrap();
+    changed("src/lib/b.luau");
+    std::fs::remove_file(folder.join("src/lib/a.luau")).unwrap();
+    changed("src/lib/a.luau");
+    edit(&server, &lane, "print(2)");
+    let end = server.status(&lane).unwrap().sync.revision;
+    assert_eq!(end, start + 3);
+
+    // Use files gives it Lib as the files have it now.
+    let resolving = {
+        let (server, lane) = (Arc::clone(&server), lane.clone());
+        std::thread::spawn(move || server.resolve(&lane, &[], Keep::Files))
+    };
+    let command = resolve_command(&server);
+    assert_eq!(command.args["added"].as_array().unwrap().len(), 1, "{}", command.args);
+    server.link.poll(1, Some((command.id, Ok(json!({ "kept": "files" })))), Duration::ZERO);
+    assert!(resolving.join().unwrap().is_ok());
+    // The patches since its hydrate still come, for what it matched (Main's edit), without what
+    // Use files gave it: b is not added twice.
+    let mut patches = Vec::new();
+    for revision in start + 1..=end {
+        let (kind, patch) = next(&server, 1).unwrap();
+        assert_eq!((kind, patch["revision"].as_u64()), ("sync", Some(revision)));
+        patches.push(patch);
+        server.report_bridge(1, writer(Some(revision), STATE_BRIDGE), None);
+    }
+    let added: usize = patches.iter().map(|patch| patch["added"].as_array().map_or(0, Vec::len)).sum();
+    assert_eq!(added, 0, "{patches:?}");
+    let updated = patches.iter().flat_map(|patch| patch["updated"].as_array().cloned().unwrap_or_default());
+    assert!(updated.into_iter().any(|update| update["source"] == "print(2)"), "{patches:?}");
+    assert_eq!(next(&server, 1), None);
+}
+
 #[test]
 fn a_studio_with_the_widget_holds_sync_until_a_side_is_picked() {
     let (_dir, server, _host, lane) = hangar_lane();
@@ -1226,6 +1289,14 @@ fn a_studio_only_target_takes_studios_without_syncing() {
     assert_eq!(server.writeback_for(1), Some(false), "it never watches Studio");
     assert_eq!(server.sync_barrier(&studio, Duration::from_secs(5)), Ok(0), "the barrier passes at once");
     assert!(!server.connection_answer(1).contains_key("revision"));
+
+    // Gone with its session: its Studios belong to none at once, and report again now, so a
+    // session picking the Studio next gets a target of its own instead of the one that went.
+    server.remove_target(&studio);
+    assert!(server.studios().iter().all(|open| open.syncs.is_none()));
+    assert_eq!(server.link.hold(1, None, Duration::from_secs(5)), Held::Woken);
+    server.add_target(&studio, dir.path(), None);
+    assert_eq!(server.link.hold(1, None, Duration::from_secs(5)), Held::Woken, "taken without waiting out a hold");
 }
 
 /// A playtest may start any moment, so an Edit-mode bridge never waits out a held poll to learn it.
@@ -1266,7 +1337,9 @@ fn a_bridge_ends_its_held_poll_when_its_report_changes() {
         status: Reported { bridge: Some(WAKE_BRIDGE), ..Reported::default() },
         ..poll(0, Some(FILE), Context::Server)
     };
-    assert_eq!(server.poll_bridge(2, playtest(), None)["keepCursor"], false, "its first poll is answered at once");
+    let first = server.poll_bridge(2, playtest(), None);
+    assert_eq!(first["keepCursor"], false, "its first poll is answered at once");
+    assert_eq!(first["woken"], true, "and asks it to poll again at once");
     let held = {
         let server = Arc::clone(&server);
         std::thread::spawn(move || server.poll_bridge(2, playtest(), None))

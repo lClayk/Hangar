@@ -93,10 +93,8 @@ fn sort(sort: &str) -> Result<&'static str, String> {
 /// Search the Creator Store: a line per asset, its id first, as insert and preview take it.
 pub fn search(args: Search) -> Result<String, String> {
     let kind = category(args.kind.as_deref().unwrap_or("model"))?;
-    let mut query = vec![
-        ("searchCategoryType", kind.to_string()),
-        ("maxPageSize", args.limit.unwrap_or(20).clamp(1, 100).to_string()),
-    ];
+    let (size, page) = page_of(args.page, args.limit);
+    let mut query = vec![("searchCategoryType", kind.to_string()), ("maxPageSize", size.to_string())];
     if let Some(text) = args.query.filter(|q| !q.trim().is_empty()) {
         query.push(("query", text));
     }
@@ -106,13 +104,25 @@ pub fn search(args: Search) -> Result<String, String> {
     if args.roblox {
         query.push(("userId", ROBLOX_USER.to_string()));
     }
-    if let Some(page) = args.page.filter(|page| !page.is_empty()) {
+    if let Some(page) = page {
         query.push(("pageToken", page));
     }
-    Ok(search_text(&get(&format!("{TOOLBOX}/assets:search"), &query)?))
+    Ok(search_text(&get(&format!("{TOOLBOX}/assets:search"), &query)?, size))
 }
 
-fn search_text(found: &Value) -> String {
+/// The page size and Roblox's token for a search. A page Hangar named is `size:token`, as Roblox
+/// refuses a token asked for with another page size; the size then wins over `limit`.
+fn page_of(page: Option<String>, limit: Option<u32>) -> (u32, Option<String>) {
+    let page = page.filter(|page| !page.is_empty());
+    let named = page.as_deref().and_then(|page| page.split_once(':'));
+    let (size, page) = match named.and_then(|(size, token)| Some((size.parse::<u32>().ok()?, token))) {
+        Some((size, token)) => (Some(size), Some(token.to_string())),
+        None => (limit, page),
+    };
+    (size.unwrap_or(20).clamp(1, 100), page)
+}
+
+fn search_text(found: &Value, size: u32) -> String {
     let assets = found["creatorStoreAssets"].as_array().cloned().unwrap_or_default();
     if assets.is_empty() {
         return "Nothing found.".into();
@@ -139,7 +149,7 @@ fn search_text(found: &Value) -> String {
         }
     }
     if let Some(next) = found["nextPageToken"].as_str().filter(|next| !next.is_empty()) {
-        let _ = write!(out, "\nMore: search again with page {next}");
+        let _ = write!(out, "\nMore: search again with page {size}:{next}");
     }
     out
 }
@@ -238,10 +248,14 @@ mod tests {
             "creator": {"name": "MyStudio"},
             "voting": {"voteCount": 200, "upVotePercent": 91}}]});
         assert_eq!(
-            search_text(&found),
+            search_text(&found, 15),
             "40 found, 1 shown (id: name, by creator, votes):\n123456: Wooden Door, by MyStudio, 91% of 200 votes\n  \
-             A door. Opens both ways.\nMore: search again with page abc"
+             A door. Opens both ways.\nMore: search again with page 15:abc"
         );
+        // The next page keeps the size its token was made for, whatever limit comes with it.
+        assert_eq!(page_of(Some("15:MV8x_5e".into()), Some(40)), (15, Some("MV8x_5e".into())));
+        assert_eq!(page_of(Some("MV8x_5e".into()), Some(40)), (40, Some("MV8x_5e".into())));
+        assert_eq!(page_of(Some(String::new()), None), (20, None));
         assert_eq!(category("Image").unwrap(), "Decal");
         assert!(sort("newest").is_err());
     }

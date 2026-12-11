@@ -16,7 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +64,28 @@ impl Store {
         self.dir.join("demo")
     }
 
+    /// Removes what saves of account.json and settings.json a crash cut short left (`write_atomic`'s
+    /// temp files) at least `older_than` ago. For the host's start, before anything saves; the age
+    /// spares a save in progress, such as a window left from the host before.
+    pub fn remove_stale_temps(&self, older_than: Duration) {
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let old = || {
+                entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|at| at.elapsed().unwrap_or_default() >= older_than)
+            };
+            if name.ends_with(".tmp")
+                && ["account.json.", "settings.json."].iter().any(|file| name.starts_with(file))
+                && old()
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
     /// Whether an account was saved here: false on a brand-new data folder, before its first launch.
     pub fn has_account(&self) -> bool {
         self.account_path().exists()
@@ -71,13 +93,19 @@ impl Store {
 
     /// The saved account with its agents and skills, or None when nothing is saved yet.
     pub fn load(&self) -> io::Result<Option<Account>> {
+        self.load_noting(|_| {})
+    }
+
+    /// `load`, passing `unreadable` each agent file it leaves out because it cannot read it, for
+    /// the host's log.
+    pub fn load_noting(&self, mut unreadable: impl FnMut(&Path)) -> io::Result<Option<Account>> {
         let bytes = match fs::read(self.account_path()) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let mut account: Account =
-            serde_json::from_slice(&bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let mut account: Account = serde_json::from_slice(without_bom(&bytes))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         account.migrate();
         for workspace in &mut account.workspaces {
             workspace.reload_skills();
@@ -85,14 +113,18 @@ impl Store {
         // An agent whose workspace is gone, or whose header is unreadable, is left out. Tasks the
         // user queued before agents named their own work never ran: their files go.
         for entry in fs::read_dir(self.sessions()).into_iter().flatten().flatten() {
-            match read_session(&entry.path()) {
+            let path = entry.path();
+            if path.extension() != Some(std::ffi::OsStr::new("jsonl")) {
+                continue;
+            }
+            match read_session(&path) {
                 Some(Saved::Agent(workspace, agent)) => {
                     if let Some(workspace) = account.workspaces.iter_mut().find(|w| w.id == workspace) {
                         workspace.agents.push(*agent);
                     }
                 }
-                Some(Saved::Queued) => fs::remove_file(entry.path())?,
-                None => {}
+                Some(Saved::Queued) => fs::remove_file(&path)?,
+                None => unreadable(&path),
             }
         }
         for workspace in &mut account.workspaces {
@@ -201,9 +233,6 @@ enum Saved {
 /// An agent file: the header, then events. A line that does not parse (a write cut short, or an
 /// event kind no longer kept, such as the old `queued`) is skipped.
 fn read_session(path: &Path) -> Option<Saved> {
-    if path.extension()? != "jsonl" {
-        return None;
-    }
     let mut lines = BufReader::new(fs::File::open(path).ok()?).lines().map_while(Result::ok);
     let header: serde_json::Value = serde_json::from_str(&lines.next()?).ok()?;
     if header["phase"] == "queued" {
@@ -242,8 +271,9 @@ pub(crate) fn set_aside(path: &Path, now: SystemTime) -> io::Result<PathBuf> {
 /// Replaces `path` with `bytes` whole, so a crash or power loss never leaves half a file: written
 /// to a temp file of its own beside it, flushed to disk, then renamed over it. Windows refuses a
 /// rename for a moment while something (an antivirus scan, a reader) has the file open, so that is
-/// tried again for up to a second. Concurrent writers each finish whole; the last rename wins, so
-/// callers whose snapshots must land in order serialize their writes.
+/// tried again for up to a second, but never onto a read-only file or a folder, which stay
+/// refused. Concurrent writers each finish whole; the last rename wins, so callers whose snapshots
+/// must land in order serialize their writes.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
@@ -260,7 +290,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut tries = 0;
         loop {
             match fs::rename(&temp, path) {
-                Err(error) if tries < 8 && busy(&error) => tries += 1,
+                Err(error) if tries < 8 && busy(&error, path) => tries += 1,
                 done => return done,
             }
             std::thread::sleep(std::time::Duration::from_millis(25 * tries));
@@ -272,10 +302,21 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     renamed
 }
 
-/// Whether a failed rename is Windows holding the file for a moment: access denied (5) or a
-/// sharing violation (32).
-fn busy(error: &io::Error) -> bool {
-    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
+/// Whether a failed rename onto `path` is Windows holding the file for a moment: a sharing
+/// violation (32), or access denied (5), which a file pending delete also answers. A read-only file
+/// or a folder at `path` answers access denied for good.
+fn busy(error: &io::Error, path: &Path) -> bool {
+    cfg!(windows)
+        && match error.raw_os_error() {
+            Some(32) => true,
+            Some(5) => !fs::metadata(path).is_ok_and(|meta| meta.is_dir() || meta.permissions().readonly()),
+            _ => false,
+        }
+}
+
+/// `bytes` without the UTF-8 BOM some editors put before JSON.
+pub(crate) fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
 }
 
 fn remove_dir(dir: &Path) -> io::Result<()> {
@@ -323,6 +364,40 @@ mod tests {
         let mut places = loaded.workspaces.iter().flat_map(|w| &w.places);
         assert!(places.clone().all(|p| p.folder.join("default.project.json").is_file()), "demo places are projects");
         assert!(places.all(|p| p.folder.starts_with(data.path())), "inside the data folder");
+
+        // A BOM, as some editors save, still loads; an agent file that cannot be read is noted.
+        let mut bom = b"\xEF\xBB\xBF".to_vec();
+        bom.extend(fs::read(store.account_path()).unwrap());
+        fs::write(store.account_path(), bom).unwrap();
+        fs::write(store.session(AgentId(999)), "not an agent").unwrap();
+        let mut unreadable = Vec::new();
+        let loaded = store.load_noting(|path| unreadable.push(path.to_path_buf())).unwrap().unwrap();
+        assert_eq!(loaded.workspaces.len(), account.workspaces.len());
+        assert_eq!(unreadable, [store.session(AgentId(999))]);
+
+        // What saves a crash cut short left goes at the next start; other temp files stay.
+        for name in ["account.json.42-0.tmp", "settings.json.42-1.tmp", "control-x.tmp"] {
+            fs::write(data.path().join(name), "").unwrap();
+        }
+        store.remove_stale_temps(Duration::ZERO);
+        let names = fs::read_dir(data.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned());
+        assert_eq!(names.filter(|name| name.ends_with(".tmp")).collect::<Vec<_>>(), ["control-x.tmp"]);
+    }
+
+    /// Retried, a read-only file would hold every save (and the hub's lock) for a second.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_file_refuses_a_save_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account.json");
+        fs::write(&path, "{}").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        let started = std::time::Instant::now();
+        assert!(write_atomic(&path, b"{\"keys\": []}").is_err());
+        assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "the temp file goes");
     }
 
     #[test]

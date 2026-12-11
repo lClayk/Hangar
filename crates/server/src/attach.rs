@@ -4,6 +4,8 @@
 //! and `sync` (status, barrier, resolve, select, import, build); tasks, Open Cloud, lanes and
 //! skills are the Hangar app's.
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -21,28 +23,38 @@ use crate::{Context, OutputLine, Playtest, SYNC_TIMEOUT, Server, Status, TargetI
 pub struct Attach {
     server: Arc<Server>,
     target: TargetId,
-    /// Each session's working directory, by its id (numbered from 1).
+    /// Each session's working directory, by its number (from 1, the low 32 bits of its id).
     sessions: Mutex<Vec<PathBuf>>,
+    /// Random for each Attach, the high bits of every session id it gives: an id another host gave
+    /// (the one whose port this host took over, or this one before it restarted) is refused as
+    /// unknown, so its caller registers again, rather than taken for another session's.
+    nonce: u64,
 }
 
 impl Attach {
     pub fn new(server: Arc<Server>, target: TargetId) -> Attach {
-        Attach { server, target, sessions: Mutex::default() }
+        // Twenty bits keep a session id below 2^53, exact as a JSON number anywhere.
+        let nonce = RandomState::new().hash_one(std::process::id()) % ((1 << 20) - 1) + 1;
+        Attach { server, target, sessions: Mutex::default(), nonce }
     }
 
     fn status(&self) -> Result<Status, ControlError> {
         self.server.status(&self.target).ok_or_else(|| ControlError::bad("The project is gone"))
     }
 
+    /// The working directory of `session`, when this Attach gave it; every call checks it.
+    fn cwd(&self, session: SessionId) -> Result<PathBuf, ControlError> {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let number = (session.0 >> 32 == self.nonce).then(|| session.0 & u64::from(u32::MAX));
+        let index = number.and_then(|number| usize::try_from(number).ok()?.checked_sub(1));
+        let cwd = index.and_then(|index| sessions.get(index).cloned());
+        cwd.ok_or_else(|| ControlError::new("This session is gone.", ControlError::UNKNOWN_SESSION))
+    }
+
     /// `path`, relative to the session's working directory or absolute, when it is inside that
     /// directory; else the error, which says what `what` must be.
     fn path(&self, session: SessionId, path: &Path, what: &str) -> Result<PathBuf, ControlError> {
-        let cwd = {
-            let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-            let index = usize::try_from(session.0).ok().and_then(|id| id.checked_sub(1));
-            index.and_then(|index| sessions.get(index).cloned())
-        };
-        let cwd = cwd.ok_or_else(|| ControlError::new("This session is gone.", ControlError::UNKNOWN_SESSION))?;
+        let cwd = self.cwd(session)?;
         hangar_sync::inside(&cwd, path).ok_or_else(|| ControlError::bad(format!("path must be {what}.")))
     }
 }
@@ -82,7 +94,7 @@ impl Handler for Attach {
         let session = {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             sessions.push(register.cwd);
-            SessionId(sessions.len() as u64)
+            SessionId((self.nonce << 32) | sessions.len() as u64)
         };
         let workspace = self.server.host().label(&self.target);
         let host = match self.status()?.sync.state {
@@ -102,11 +114,13 @@ impl Handler for Attach {
         })
     }
 
-    fn run_luau(&self, _: SessionId, call: RunLuau) -> Result<LuauResult, ControlError> {
+    fn run_luau(&self, session: SessionId, call: RunLuau) -> Result<LuauResult, ControlError> {
+        self.cwd(session)?;
         Ok(luau_result(self.server.run_luau(&self.target, &call)))
     }
 
-    fn studio(&self, _: SessionId, call: StudioCall) -> Result<StudioReply, ControlError> {
+    fn studio(&self, session: SessionId, call: StudioCall) -> Result<StudioReply, ControlError> {
+        self.cwd(session)?;
         let (result, wrote) = self
             .server
             .studio(&self.target, call.tool.name(), call.args, context(call.context))
@@ -114,7 +128,8 @@ impl Handler for Attach {
         Ok(StudioReply { result, wrote, unverified: None })
     }
 
-    fn playtest(&self, _: SessionId, call: PlaytestCall) -> Result<PlaytestStatus, ControlError> {
+    fn playtest(&self, session: SessionId, call: PlaytestCall) -> Result<PlaytestStatus, ControlError> {
+        self.cwd(session)?;
         match call {
             PlaytestCall::Start { players } => {
                 let mode = Playtest::with_players(players).map_err(ControlError::bad)?;
@@ -129,16 +144,19 @@ impl Handler for Attach {
         }
     }
 
-    fn output(&self, _: SessionId, call: ReadOutput) -> Result<Output, ControlError> {
+    fn output(&self, session: SessionId, call: ReadOutput) -> Result<Output, ControlError> {
+        self.cwd(session)?;
         let page = self.server.output(&self.target, &call).map_err(ControlError::bad)?;
         Ok(Output { lines: page.lines.into_iter().map(OutputLine::into_control).collect() })
     }
 
-    fn render(&self, _: SessionId, call: Render) -> Result<Rendered, ControlError> {
+    fn render(&self, session: SessionId, call: Render) -> Result<Rendered, ControlError> {
+        self.cwd(session)?;
         self.server.render(&self.target, &call).map_err(ControlError::bad)
     }
 
     fn sync(&self, session: SessionId, call: SyncCall) -> Result<SyncReply, ControlError> {
+        self.cwd(session)?;
         let server = &self.server;
         let target = &self.target;
         match call {
@@ -223,5 +241,55 @@ fn target_sync(target: String, status: Status) -> TargetSync {
         locked_by: status.sync.locked_by,
         warning: status.sync.warning,
         rojo: status.sync.rojo,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Connection, Event, Host, OutputBatch, Poll, Route};
+    use hangar_control::ClientInfo;
+
+    struct Nobody;
+
+    impl Host for Nobody {
+        fn name(&self) -> String {
+            "test".into()
+        }
+        fn emit(&self, _: Event) {}
+        fn route(&self, _: u64, _: &Poll, _: Option<Connection>) -> Route {
+            Route::default()
+        }
+        fn route_output(&self, _: &OutputBatch, _: Option<Connection>) -> Route {
+            Route::default()
+        }
+    }
+
+    #[test]
+    fn a_host_refuses_session_ids_another_gave() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = || {
+            let server = Server::new(dir.path().join("data"), Nobody);
+            let target = TargetId::place("Lobby");
+            server.add_target(&target, dir.path(), None);
+            Attach::new(server, target)
+        };
+        let register = |attach: &Attach, folder: &str| {
+            let client = ClientInfo { name: "codex".into(), version: "1".into() };
+            let register = Register { client, cwd: dir.path().join(folder), pid: 1, resume: None, game: None };
+            attach.register(register).unwrap().session
+        };
+        // The host that took over the port numbers its sessions from 1 too, so the old host's first
+        // id would name its own first session's folder.
+        let (old, new) = (host(), host());
+        let stale = register(&old, "a");
+        let own = register(&new, "b");
+        let select = || SyncCall::Select { path: dir.path().join("b/x.luau") };
+        let refused = new.sync(stale, select()).unwrap_err();
+        assert_eq!(refused.status, ControlError::UNKNOWN_SESSION, "{}", refused.message);
+        let output = ReadOutput { after: None, limit: None, level: None, oldest: false };
+        assert_eq!(new.output(stale, output).unwrap_err().status, ControlError::UNKNOWN_SESSION);
+        // Its own passes the check, and fails only because nothing syncs here.
+        assert_ne!(new.sync(own, select()).unwrap_err().status, ControlError::UNKNOWN_SESSION);
     }
 }

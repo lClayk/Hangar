@@ -8,14 +8,16 @@
 
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
-use std::path::PathBuf;
+use std::io::{Read, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub use platform::{Now, base};
 
 /// Past this size the host starts a new log, keeping one older file.
 const ROLL: u64 = 1024 * 1024;
+/// The most of `hangar.live` read: a pid and a start time fit many times over.
+const MARKER_MAX: u64 = 200;
 
 /// The open log and which process writes to it ("host" or "window"). Opened for appending, so
 /// both processes' lines land whole at the end.
@@ -82,13 +84,21 @@ pub fn line(text: &str) {
 /// (its pid and start time, from its marker). Then marks this run as live.
 pub fn begin_run(details: &str) -> Option<String> {
     let marker = live_marker()?;
-    let previous = fs::read_to_string(&marker).ok();
+    let previous = read_marker(&marker);
     line(&format!("started {} ({details}, loaded at {:#x})", env!("CARGO_PKG_VERSION"), platform::base()));
     if let Some(previous) = &previous {
-        line(&format!("the previous run ({}) ended without a clean exit", previous.trim()));
+        line(&format!("the previous run ({previous}) ended without a clean exit"));
     }
     let _ = fs::write(&marker, format!("pid {}, started {}", std::process::id(), platform::Now::get()));
     previous
+}
+
+/// What a marker says, trimmed. Only its start is read, as text, so a marker that is not one
+/// (damaged, or another file) cannot flood the log.
+fn read_marker(path: &Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.take(MARKER_MAX).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
 /// A clean exit of the host, and why: the marker goes, so the next start does not warn.
@@ -251,4 +261,20 @@ mod platform {
     }
 
     pub fn install() {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_marker_that_is_not_one_is_read_only_in_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("hangar.live");
+        fs::write(&marker, vec![0xFF; 1024 * 1024]).unwrap();
+        let previous = read_marker(&marker).unwrap();
+        assert_eq!(previous.chars().count(), MARKER_MAX as usize, "each byte that is not text is one character");
+        fs::write(&marker, "pid 7, started 2026-12-01 17:06:03.120\n").unwrap();
+        assert_eq!(read_marker(&marker).unwrap(), "pid 7, started 2026-12-01 17:06:03.120");
+    }
 }

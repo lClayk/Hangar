@@ -47,7 +47,7 @@ use rbx_dom_weak::types::Variant;
 use serde_json::{Value, json};
 
 use snapshot::{Builder, Node};
-use vfs::{Vfs, normalize};
+use vfs::{Reach, Vfs, normalize};
 
 pub use dom::{ID_ATTRIBUTE, PIVOT_ATTRIBUTE, StudioState, read_binary, source_hash};
 pub use import::{ImportRoot, Imported, import};
@@ -281,6 +281,9 @@ pub struct Tree {
     rewritten: HashMap<PathBuf, u64>,
     /// How instances writeback deleted were laid out, oldest first (see `writeback::Former`).
     formers: VecDeque<writeback::Former>,
+    /// Why the root project did not load at the last build, which kept the tree before it: listed
+    /// in `errors` until it loads again.
+    failed: Option<FileError>,
 }
 
 impl Tree {
@@ -307,22 +310,24 @@ impl Tree {
             index: OnceLock::new(),
             rewritten: HashMap::new(),
             formers: VecDeque::new(),
+            failed: None,
         };
-        let Some(root) = tree.snapshot() else {
-            let reason = tree
-                .vfs
-                .errors()
-                .find(|(path, _)| *path == tree.project_file)
-                .map(|(_, message)| message.to_string())
-                .unwrap_or_else(|| "the file does not exist".into());
+        let Some(root) = tree.snapshot(Reach::More) else {
             let name = tree.project_file.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            return Err(format!("{name} does not load: {reason}"));
+            return Err(format!("{name} does not load: {}", tree.failure()));
         };
         tree.root = root;
         Ok(tree)
     }
 
-    fn snapshot(&mut self) -> Option<Node> {
+    /// Why the root project does not load: its error, or that it is not there.
+    fn failure(&self) -> String {
+        let error = self.vfs.errors().find(|(path, _)| *path == self.project_file);
+        error.map_or_else(|| "the file does not exist".into(), |(_, message)| message.to_string())
+    }
+
+    /// Builds the tree over the cache, after an invalidation of `reach` (see `Reach`).
+    fn snapshot(&mut self, reach: Reach) -> Option<Node> {
         self.vfs.begin();
         let mut builder = Builder::new(&mut self.vfs, self.dialect);
         let root = builder.build(&self.project_file);
@@ -332,7 +337,7 @@ impl Tree {
         if root.is_some() {
             (self.legacy, self.places) = (legacy, places);
             self.compiled = self.project_file.parent().and_then(project::roblox_ts_out);
-            self.vfs.prune();
+            self.vfs.prune(reach);
             self.build_errors = errors.into_iter().map(|(path, message)| FileError { path, message }).collect();
             self.roots = roots;
             let mut ids: HashMap<String, Vec<PathBuf>> = HashMap::new();
@@ -343,6 +348,10 @@ impl Tree {
                 }
             }
         }
+        self.failed = root.is_none().then(|| FileError {
+            path: self.project_file.clone(),
+            message: format!("{}; changes wait until it loads again", self.failure()),
+        });
         root
     }
 
@@ -400,10 +409,14 @@ impl Tree {
     /// and returns the change, or `None` when the tree did not change.
     pub fn refresh(&mut self, changed: &[PathBuf]) -> Option<Patch> {
         let changed: Vec<PathBuf> = changed.iter().map(|p| normalize(p)).collect();
-        if !self.vfs.invalidate(&changed) {
+        let reach = self.vfs.invalidate(&changed);
+        // While the root project fails, builds stop before reading anything, so the cache no
+        // longer holds what would tell a change apart: any change builds again.
+        let reach = if self.failed.is_some() { Reach::More } else { reach };
+        if reach == Reach::Nothing {
             return None;
         }
-        let new = self.snapshot()?; // the root project failed to load: keep the last tree
+        let new = self.snapshot(reach)?; // the root project failed to load: keep the last tree
         let mut patch = Patch::default();
         let mut errors = Vec::new();
         diff::diff(&self.root, &new, diff::ROOT_ID, &mut patch, &mut errors);
@@ -533,6 +546,7 @@ impl Tree {
             .errors()
             .map(|(path, message)| FileError { path: path.to_path_buf(), message: message.to_string() })
             .chain(self.build_errors.iter().cloned())
+            .chain(self.failed.clone())
             .collect();
         errors.sort();
         errors.dedup();

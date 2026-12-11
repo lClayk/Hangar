@@ -14,7 +14,7 @@ use crate::lua;
 use crate::project::{DEFAULT_PROJECTS, JsonModel, Meta, PlaceRules, Project, ProjectNode, parse_json};
 use crate::props::Props;
 use crate::value;
-use crate::vfs::{Kind, Parsed, Vfs, normalize};
+use crate::vfs::{Kind, Parsed, Subtree, Vfs, normalize};
 
 /// One instance in the synced tree. Children are shared, so a file that did not change hands the
 /// same subtree to every build and the diff skips it by pointer. Ids are not stored: they follow
@@ -510,6 +510,9 @@ pub(crate) struct Builder<'a> {
     /// The class a project node gives the `$path` directory being read, so an init.meta.json
     /// that sets its properties without "className" can be told what to add.
     class_hint: Option<String>,
+    /// The real paths of the folders the walk followed a link out of, outermost first (see
+    /// `Builder::linked`).
+    links: Vec<PathBuf>,
 }
 
 impl<'a> Builder<'a> {
@@ -523,6 +526,7 @@ impl<'a> Builder<'a> {
             dialect,
             loading: Vec::new(),
             class_hint: None,
+            links: Vec::new(),
         }
     }
 
@@ -562,8 +566,9 @@ impl<'a> Builder<'a> {
         self.loading.push(file.to_path_buf());
         let node = self.project_node(&ctx, file, &dir, &project.name, &project.tree, None);
         self.loading.pop();
+        // After its `$path`'s files, as Rojo's sourcemap lists them.
         node.map(|mut node| {
-            node.paths.insert(0, file.to_path_buf());
+            node.paths.push(file.to_path_buf());
             node
         })
     }
@@ -669,11 +674,30 @@ impl<'a> Builder<'a> {
         }
         match self.vfs.kind(path)? {
             Kind::Dir => self.dir(ctx, path),
+            Kind::Link => self.linked(ctx, path),
             Kind::File => {
                 let middleware = ctx.rule(path)?.middleware;
                 self.file(ctx, path, middleware, None)
             }
         }
+    }
+
+    /// The directory a symlink or junction leads to, as Rojo follows it, unless it leads back into
+    /// a folder the walk is in: one to its own folder would be followed until paths grow too long,
+    /// and two of them would fork the walk at every level. Such a link is left out with an error.
+    /// A folder the walk is in lies on the real path of the link's folder, or of a folder the walk
+    /// followed another link out of.
+    fn linked(&mut self, ctx: &Ctx, path: &Path) -> Option<Node> {
+        let target = std::fs::canonicalize(path).ok()?;
+        let here = std::fs::canonicalize(path.parent()?).ok()?;
+        if self.links.iter().chain([&here]).any(|folder| folder.starts_with(&target)) {
+            self.error(path, "it links to a folder that holds it, so it is not followed");
+            return None;
+        }
+        self.links.push(here);
+        let node = self.dir(ctx, path);
+        self.links.pop();
+        node
     }
 
     fn dir(&mut self, ctx: &Ctx, dir: &Path) -> Option<Node> {
@@ -726,9 +750,31 @@ impl<'a> Builder<'a> {
             {
                 continue;
             }
-            if let Some(child) = self.path(ctx, &dir.join(entry)) {
-                node.children.push(Arc::new(child));
+            if let Some(child) = self.child(ctx, &dir.join(entry)) {
+                node.children.push(child);
             }
+        }
+        Some(node)
+    }
+
+    /// A directory's entry, as `path` makes it. An entry unchanged since the last build comes back
+    /// as the same subtree (see `Vfs::subtree`), so an edit rebuilds only the file and the
+    /// directories that hold it. One that read a project file is never kept: its rules and
+    /// `$path`s reach beyond it.
+    fn child(&mut self, ctx: &Ctx, path: &Path) -> Option<Arc<Node>> {
+        if ctx.ignored(path) {
+            return None;
+        }
+        if let Some(kept) = self.vfs.subtree(path, &self.loading) {
+            self.errors.extend(kept.errors.iter().cloned());
+            return Some(kept.node.clone());
+        }
+        let file = self.vfs.kind(path)? == Kind::File;
+        let (errors, roots) = (self.errors.len(), self.roots.len());
+        let node = Arc::new(self.path(ctx, path)?);
+        if self.roots.len() == roots {
+            let errors = self.errors[errors..].to_vec();
+            self.vfs.keep(path, Subtree { stack: self.loading.clone(), node: node.clone(), errors, file });
         }
         Some(node)
     }
