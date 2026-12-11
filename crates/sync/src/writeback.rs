@@ -985,7 +985,7 @@ impl<'a> Plan<'a> {
     /// Whether `from` can be renamed `name`: nothing else is there.
     fn free(&self, from: &Path, name: &str) -> Result<(), String> {
         let to = from.with_file_name(name);
-        match to.exists() && !file_name(from).eq_ignore_ascii_case(name) {
+        match taken(from, &to) {
             true => Err(format!("{} already exists", self.shown(&to))),
             false => Ok(()),
         }
@@ -1763,7 +1763,7 @@ impl Run<'_> {
             Op::Move { from, dir, name } => {
                 let from = self.now(&from);
                 let to = self.now(&dir).join(&name);
-                if to.exists() && !file_name(&from).eq_ignore_ascii_case(&name) {
+                if taken(&from, &to) {
                     return Err((to, "already exists".into()));
                 }
                 if let Some(parent) = to.parent() {
@@ -2317,6 +2317,21 @@ fn lines(value: &Value, depth: usize, out: &mut String) {
 
 fn shown(base: &Path, path: &Path) -> String {
     path.strip_prefix(base).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
+/// Whether moving `from` to `to` would replace another file or directory. Renaming in case alone
+/// finds the file itself there on a case-insensitive disk, but another one on a case-sensitive
+/// disk, which lists both names.
+fn taken(from: &Path, to: &Path) -> bool {
+    if !to.exists() {
+        return false;
+    }
+    let (old, new) = (file_name(from), file_name(to));
+    if from.parent() != to.parent() || old == new || old.to_lowercase() != new.to_lowercase() {
+        return true;
+    }
+    let mut listed = std::fs::read_dir(to.parent().unwrap_or(Path::new("."))).into_iter().flatten().flatten();
+    listed.any(|entry| entry.file_name().to_string_lossy() == new)
 }
 
 fn file_name(path: &Path) -> String {

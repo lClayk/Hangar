@@ -957,3 +957,17 @@ fn a_meta_file_a_batch_writes_follows_its_script_renamed_or_moved_in_that_batch(
         assert!(!dir.path().join(&gone).exists(), "{gone}");
     }
 }
+
+/// Only a case-sensitive disk holds both `Util.luau` and `util.luau`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_rename_in_case_alone_never_overwrites_a_sibling_on_a_case_sensitive_disk() {
+    let dir = project(&[("Util.luau", "return 'Util'"), ("util.luau", "return 'util'")]);
+    let mut tree = open(dir.path());
+    let util = id(&tree, "ServerScriptService/Util");
+    let done = write_back(dir.path(), &mut tree, |_| vec![Change::Name { id: util, name: "util".into() }]);
+    assert_eq!(text(dir.path(), "src/util.luau"), "return 'util'");
+    assert_eq!(text(dir.path(), "src/Util.luau"), "return 'Util'");
+    assert_eq!(done.unwritten, [0]);
+    assert!(done.skipped[0].reason.contains("already exists"), "{:?}", done.skipped);
+}
