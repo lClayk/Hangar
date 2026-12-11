@@ -288,14 +288,21 @@ impl Client {
     }
 
     /// Lets the experience use `assets`, which the key's owner must own or be allowed to share.
-    /// Roblox never takes a grant to an experience back.
+    /// Roblox never takes a grant to an experience back. Sent 50 at a time, the most one request takes.
     pub fn grant_asset_use(&self, key: &ApiKey, universe_id: u64, assets: &[u64]) -> Result<Granted, Error> {
-        let grant = Grant {
-            subject_type: "Universe",
-            subject_id: universe_id.to_string(),
-            action: "Use",
-            requests: assets.iter().map(|&asset_id| GrantOne { asset_id, grant_to_dependencies: false }).collect(),
-        };
-        self.send_json(key, Method::PATCH, "/asset-permissions-api/v1/assets/permissions", &grant)
+        let mut all = Granted::default();
+        for batch in assets.chunks(50) {
+            let grant = Grant {
+                subject_type: "Universe",
+                subject_id: universe_id.to_string(),
+                action: "Use",
+                requests: batch.iter().map(|&asset_id| GrantOne { asset_id, grant_to_dependencies: false }).collect(),
+            };
+            let granted: Granted =
+                self.send_json(key, Method::PATCH, "/asset-permissions-api/v1/assets/permissions", &grant)?;
+            all.success_asset_ids.extend(granted.success_asset_ids);
+            all.errors.extend(granted.errors);
+        }
+        Ok(all)
     }
 }

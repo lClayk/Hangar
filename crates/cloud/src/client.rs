@@ -57,6 +57,10 @@ impl fmt::Display for Error {
             false => write!(f, "{text}: {message}"),
         };
         match self {
+            _ if self.moderated() => f.write_str(
+                "Roblox refuses the key's owner: that Roblox account is under moderation (roblox.com shows why). \
+                 Calls work again once it ends; trying again before then does not help.",
+            ),
             Error::Unauthorized(message) => with(f, REFUSED, message),
             Error::Forbidden(message) => with(f, "The key lacks this permission or experience", message),
             Error::NotFound(message) => with(f, "Not found", message),
@@ -68,6 +72,13 @@ impl fmt::Display for Error {
             Error::Failed(message) => write!(f, "Failed: {message}"),
             Error::TimedOut => f.write_str("Timed out waiting for Roblox"),
         }
+    }
+}
+
+impl Error {
+    /// Roblox refused because the key owner's account is moderated, which no key change fixes.
+    pub fn moderated(&self) -> bool {
+        matches!(self, Error::Unauthorized(message) | Error::Forbidden(message) if message.contains("User is moderated"))
     }
 }
 

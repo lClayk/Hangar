@@ -2543,10 +2543,15 @@ impl Hub {
         // A key Roblox refuses may have changed there (a scope or experience added): check it again,
         // so the next call picks by what it can do now.
         let result = match result {
-            Err(Fail::Cloud(error @ (hangar_cloud::Error::Unauthorized(_) | hangar_cloud::Error::Forbidden(_)))) => {
+            Err(Fail::Cloud(error @ (hangar_cloud::Error::Unauthorized(_) | hangar_cloud::Error::Forbidden(_))))
+                if !error.moderated() =>
+            {
                 let refreshed = found.as_ref().and_then(|((key, _, _), _, _)| self.refresh_key(key));
                 Err(match refreshed {
-                    Some(true) => format!("{error}. Hangar checked the key again and it changed on Roblox; try again."),
+                    Some(true) => format!(
+                        "{error}. Hangar checked the key again and it changed on Roblox, so one more try may work; \
+                         if Roblox refuses again, ask the user to add it to the key in Creator Hub."
+                    ),
                     _ => format!("{error}. Ask the user to add it to the key in Creator Hub, then try again."),
                 })
             }

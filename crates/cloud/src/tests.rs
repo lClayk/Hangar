@@ -247,6 +247,10 @@ fn errors_never_carry_the_key() {
     // A 403 keeps what Roblox said failed, scrubbed the same way.
     let forbidden = client.get_entry(&key, &Store::new(123456, "PlayerData"), "Player_1").unwrap_err();
     assert_eq!(forbidden.to_string(), "The key lacks this permission or experience: no access for [key]");
+    assert!(!forbidden.moderated());
+    // A moderated owner is no key problem, so it is not told as one.
+    let moderated = Error::Forbidden(r#"{"errors":[{"code":0,"message":"User is moderated"}]}"#.into());
+    assert!(moderated.moderated() && moderated.to_string().starts_with("Roblox refuses the key's owner"));
 }
 
 #[test]
@@ -320,6 +324,23 @@ fn grants_bans_and_ordered_entries_send_the_documented_requests() {
     let sent = seen.recv().unwrap();
     assert_eq!(sent.url, "/cloud/v2/universes/99/ordered-data-stores/Wins/scopes/global/entries/ann:increment");
     assert_eq!(sent.body, br#"{"amount":2}"#);
+}
+
+#[test]
+fn a_grant_of_more_than_fifty_assets_goes_in_batches_roblox_takes() {
+    let (client, seen) = serve(vec![
+        (200, vec![], json!({ "successAssetIds": [1] }).to_string()),
+        (200, vec![], json!({ "successAssetIds": [51] }).to_string()),
+    ]);
+    let assets: Vec<u64> = (1..=51).collect();
+    let grant = client.grant_asset_use(&ApiKey::new(FAKE_KEY), 99, &assets).unwrap();
+    assert_eq!(grant.success_asset_ids, vec![1, 51]);
+    let sizes: Vec<usize> = (0..2)
+        .map(|_| {
+            serde_json::from_slice::<Value>(&seen.recv().unwrap().body).unwrap()["requests"].as_array().unwrap().len()
+        })
+        .collect();
+    assert_eq!(sizes, vec![50, 1]);
 }
 
 #[test]
