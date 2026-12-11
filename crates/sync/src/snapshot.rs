@@ -1090,6 +1090,7 @@ fn json_model(model: &JsonModel, root: bool) -> Result<Node, String> {
         (None, false) => &model.class_name,
     };
     let mut node = Node::new(name, &model.class_name);
+    node.rojo_id = model.id.clone().filter(|_| root);
     let (_, errors) = value::properties(&model.class_name, &model.properties, &mut node.props);
     if let Some((_, e)) = errors.into_iter().next() {
         return Err(e);

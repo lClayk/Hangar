@@ -872,6 +872,25 @@ fn a_model_file_child_without_a_name_is_named_after_its_class() {
 }
 
 #[test]
+fn a_model_files_id_is_what_rojo_references_point_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(
+        &project,
+        r#"{"name": "Game", "tree": {"$className": "Folder", "Src": {"$path": "src"},
+            "Link": {"$className": "ObjectValue", "$attributes": {"Rojo_Target_Value": "door"}}}}"#,
+    );
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    write(&dir.path().join("src/Door.model.json"), r#"{"className": "Part", "id": "door"}"#);
+    let tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let dom = common::read(&tree.build(Format::Rbxm).unwrap());
+    let door = dom.descendants().find(|i| i.name == "Door").unwrap().referent();
+    let link = dom.descendants().find(|i| i.name == "Link").unwrap();
+    assert_eq!(link.properties.get(&"Value".into()), Some(&Variant::Ref(door)));
+}
+
+#[test]
 fn rojo_jsonc_files_load_like_their_json_ones() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("default.project.json");
