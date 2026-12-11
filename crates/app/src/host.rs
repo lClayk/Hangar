@@ -386,40 +386,21 @@ impl Host {
                 match serde_json::from_str::<ToHost>(&line) {
                     Ok(ToHost::Command { command }) => hub.command(command),
                     Ok(ToHost::CheckKey { id, secret }) => {
-                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
-                        std::thread::spawn(move || {
-                            let result = hub.check_key(secret);
-                            let _ = replies.send(ipc::line(&ToWindow::KeyChecked { id, result }));
-                        });
+                        answer(&hub, &replies, move |hub| ToWindow::KeyChecked { id, result: hub.check_key(secret) })
                     }
-                    Ok(ToHost::Diff { id, workspace, agent, file }) => {
-                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
-                        std::thread::spawn(move || {
-                            let (result, path) = hub.file_diff(workspace, agent, &file);
-                            let _ = replies.send(ipc::line(&ToWindow::Diff { id, result, path }));
-                        });
-                    }
-                    Ok(ToHost::Revert { workspace, agent, changes }) => {
-                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
-                        std::thread::spawn(move || {
-                            let result = hub.revert(workspace, agent, changes);
-                            let _ = replies.send(ipc::line(&ToWindow::Reverted { result }));
-                        });
-                    }
+                    Ok(ToHost::Diff { id, workspace, agent, file }) => answer(&hub, &replies, move |hub| {
+                        let (result, path) = hub.file_diff(workspace, agent, &file);
+                        ToWindow::Diff { id, result, path }
+                    }),
+                    Ok(ToHost::Revert { workspace, agent, changes }) => answer(&hub, &replies, move |hub| {
+                        ToWindow::Reverted { result: hub.revert(workspace, agent, changes) }
+                    }),
                     Ok(ToHost::LaneMemory { id }) => {
-                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
-                        std::thread::spawn(move || {
-                            let memory = hub.lane_memory();
-                            let _ = replies.send(ipc::line(&ToWindow::LaneMemory { id, memory }));
-                        });
+                        answer(&hub, &replies, move |hub| ToWindow::LaneMemory { id, memory: hub.lane_memory() })
                     }
-                    Ok(ToHost::SyncLog { id, workspace, place, lane }) => {
-                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
-                        std::thread::spawn(move || {
-                            let lines = hub.sync_log(workspace, &place, lane);
-                            let _ = replies.send(ipc::line(&ToWindow::SyncLog { id, lines }));
-                        });
-                    }
+                    Ok(ToHost::SyncLog { id, workspace, place, lane }) => answer(&hub, &replies, move |hub| {
+                        ToWindow::SyncLog { id, lines: hub.sync_log(workspace, &place, lane) }
+                    }),
                     Ok(ToHost::Resolve { id, workspace, place, lane, keys, keep }) => {
                         let replies = replies.clone();
                         hub.resolve(workspace, place, lane, keys, keep, move |result| {
@@ -427,41 +408,22 @@ impl Host {
                         });
                     }
                     Ok(ToHost::Resync) => post(Msg::Resync),
-                    Ok(ToHost::Rojo { id, workspace, place, lane, action }) => {
-                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
-                        std::thread::spawn(move || {
-                            let result = hub.rojo(workspace, &place, lane, &action);
-                            let _ = replies.send(ipc::line(&ToWindow::Rojo { id, result }));
-                        });
-                    }
-                    Ok(ToHost::RecheckKey { key }) => {
-                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
-                        std::thread::spawn(move || {
-                            let result = hub.recheck_key(&key);
-                            let _ = replies.send(ipc::line(&ToWindow::KeyRechecked { key, result }));
-                        });
-                    }
-                    Ok(ToHost::CheckSkills { workspace, force }) => {
-                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
-                        std::thread::spawn(move || {
-                            let checks = hub.sources.check(&hub.skill_sources(workspace), force);
-                            let _ = replies.send(ipc::line(&ToWindow::SkillChecks { checks }));
-                        });
-                    }
-                    Ok(ToHost::GithubOffered { id, url }) => {
-                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
-                        std::thread::spawn(move || {
-                            let result = hub.sources.offered(&url);
-                            let _ = replies.send(ipc::line(&ToWindow::GithubOffered { id, result }));
-                        });
-                    }
-                    Ok(ToHost::GithubFetch { id, urls }) => {
-                        let (hub, replies) = (Arc::clone(&hub), replies.clone());
-                        std::thread::spawn(move || {
-                            let result = hub.sources.fetch(&urls);
-                            let _ = replies.send(ipc::line(&ToWindow::GithubFetched { id, result }));
-                        });
-                    }
+                    Ok(ToHost::Rojo { id, workspace, place, lane, action }) => answer(&hub, &replies, move |hub| {
+                        ToWindow::Rojo { id, result: hub.rojo(workspace, &place, lane, &action) }
+                    }),
+                    Ok(ToHost::RecheckKey { key }) => answer(&hub, &replies, move |hub| {
+                        let result = hub.recheck_key(&key);
+                        ToWindow::KeyRechecked { key, result }
+                    }),
+                    Ok(ToHost::CheckSkills { workspace, force }) => answer(&hub, &replies, move |hub| {
+                        ToWindow::SkillChecks { checks: hub.sources.check(&hub.skill_sources(workspace), force) }
+                    }),
+                    Ok(ToHost::GithubOffered { id, url }) => answer(&hub, &replies, move |hub| {
+                        ToWindow::GithubOffered { id, result: hub.sources.offered(&url) }
+                    }),
+                    Ok(ToHost::GithubFetch { id, urls }) => answer(&hub, &replies, move |hub| {
+                        ToWindow::GithubFetched { id, result: hub.sources.fetch(&urls) }
+                    }),
                     Ok(ToHost::Track { event }) => telemetry::track(event),
                     Ok(ToHost::CheckUpdates) => updater.check_now(),
                     Ok(ToHost::Restart) => post(Msg::Restart("Restart from Settings")),
@@ -496,6 +458,15 @@ impl Host {
         self.hub.shutdown(quit);
         telemetry::flush();
     }
+}
+
+/// Answers a window request on a thread of its own, so the window's later messages wait on none:
+/// `reply` makes the answer, which goes to the window.
+fn answer(hub: &Arc<Hub>, replies: &mpsc::Sender<String>, reply: impl FnOnce(&Hub) -> ToWindow + Send + 'static) {
+    let (hub, replies) = (Arc::clone(hub), replies.clone());
+    std::thread::spawn(move || {
+        let _ = replies.send(ipc::line(&reply(&hub)));
+    });
 }
 
 /// How the notice about the bridge port starts, so it can be cleared once the port is served.
