@@ -320,6 +320,32 @@ fn a_nested_project_reloads_with_its_own_rules() {
 }
 
 #[test]
+fn a_missing_optional_path_leaves_out_only_a_node_with_no_class_of_its_own() {
+    // As Rojo: the node stays when its class comes from $className or its name (a service).
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(
+        &project,
+        r#"{"name": "Game", "tree": {"$className": "DataModel",
+            "ServerStorage": {"$path": {"optional": "storage"}, "Config": {"$className": "Configuration"}},
+            "ReplicatedStorage": {"Assets": {"$className": "Folder", "$path": {"optional": "assets"}},
+                "Generated": {"$path": {"optional": "generated"}}}}}"#,
+    );
+    let mut tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    assert!(has(&tree, "ServerStorage/Config"));
+    assert!(has(&tree, "ReplicatedStorage/Assets"));
+    assert!(!has(&tree, "ReplicatedStorage/Generated"));
+
+    // Made later, it fills the node in.
+    std::fs::create_dir(dir.path().join("assets")).unwrap();
+    write(&dir.path().join("assets/Icon.txt"), "icon");
+    let patch = tree.refresh(&[dir.path().join("assets")]).unwrap();
+    assert_eq!(patch.added.len(), 1);
+    assert!(has(&tree, "ReplicatedStorage/Assets/Icon"));
+}
+
+#[test]
 fn a_bad_file_keeps_its_last_good_content() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());

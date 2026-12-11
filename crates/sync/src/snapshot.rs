@@ -587,7 +587,12 @@ impl<'a> Builder<'a> {
             let full = normalize(&dir.join(relative));
             self.roots.push(full.clone());
             match self.vfs.kind(&full) {
-                None if *optional => return None,
+                // As in Rojo, a node with a class of its own stays, from the project file alone.
+                None if *optional => {
+                    if spec.class_name.is_none() && !inferred_class(name, parent_class) {
+                        return None;
+                    }
+                }
                 None => {
                     self.error(file, format!("{name}: $path {relative} does not exist"));
                     missing = Some(full);
