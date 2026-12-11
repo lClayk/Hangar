@@ -113,6 +113,16 @@ impl State {
     fn game_lanes(&self, workspace: WorkspaceId) -> impl Iterator<Item = &SessionLane> {
         self.lanes().filter(move |(s, _)| s.game() == Some(workspace)).map(|(_, lane)| lane)
     }
+
+    /// The targets of the lanes of `workspace`'s place `place`.
+    fn place_lanes(&self, workspace: WorkspaceId, place: &str) -> Vec<TargetId> {
+        self.game_lanes(workspace).filter(|l| l.place == place).map(|l| l.target.clone()).collect()
+    }
+
+    /// The target of lane `number` of `workspace`'s place `place`, while a session has it.
+    fn lane_target(&self, workspace: WorkspaceId, place: &str, number: u8) -> Option<TargetId> {
+        self.game_lanes(workspace).find(|l| l.place == place && l.number == number).map(|l| l.target.clone())
+    }
 }
 
 struct State {
@@ -1195,8 +1205,7 @@ impl Hub {
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);
             w.and_then(|w| {
                 let place = w.places.iter().find(|p| p.name == name)?;
-                let lanes: Vec<TargetId> =
-                    state.game_lanes(workspace).filter(|l| l.place == name).map(|l| l.target.clone()).collect();
+                let lanes = state.place_lanes(workspace, name);
                 let playtest_sync = place.playtest_sync && state.settings.playtest_sync;
                 // Its test place's Studios are the place's too while it opens the live one, unless it
                 // is protected, which keeps files out of every Studio of the place.
@@ -1250,11 +1259,7 @@ impl Hub {
     ) -> Result<String, String> {
         let target = match lane {
             None => Some(TargetId::place(&place_key(workspace, place))),
-            Some(number) => {
-                let state = self.lock();
-                let found = state.game_lanes(workspace).find(|l| l.place == place && l.number == number);
-                found.map(|l| l.target.clone())
-            }
+            Some(number) => self.lock().lane_target(workspace, place, number),
         };
         let target = target.ok_or_else(|| format!("{place}'s lane {} closed.", lane.unwrap_or_default()))?;
         self.engine.resolve(&target, keys, keep)
@@ -1265,9 +1270,7 @@ impl Hub {
         let target = match lane {
             0 => self.place_target(workspace, place)?,
             number => {
-                let state = self.lock();
-                let found = state.game_lanes(workspace).find(|l| l.place == place && l.number == number);
-                let found = found.map(|l| l.target.clone());
+                let found = self.lock().lane_target(workspace, place, number);
                 found.ok_or_else(|| format!("{place} has no lane {number}"))?
             }
         };
@@ -1566,9 +1569,7 @@ impl Hub {
             let w = state.account.workspaces.iter().find(|w| w.id == workspace);
             w.and_then(|w| {
                 let place = w.places.iter().find(|p| p.name == name)?;
-                let lanes: Vec<TargetId> =
-                    state.game_lanes(workspace).filter(|l| l.place == name).map(|l| l.target.clone()).collect();
-                Some((target_of(w, place), place.mode.clone(), lanes))
+                Some((target_of(w, place), place.mode.clone(), state.place_lanes(workspace, name)))
             })
         };
         let Some((after, mode, lanes)) = found else { return };
@@ -1608,13 +1609,9 @@ impl Hub {
     /// The whole sync log of a place (`lane` 0) or one of its lanes, for the window's sync
     /// diagnostics; snapshots carry only its newest lines.
     pub fn sync_log(&self, workspace: WorkspaceId, place: &str, lane: u8) -> Vec<String> {
-        let target = {
-            let state = self.lock();
-            let mut lanes = state.game_lanes(workspace);
-            match lane {
-                0 => Some(TargetId::place(&place_key(workspace, place))),
-                _ => lanes.find(|l| l.place == place && l.number == lane).map(|l| l.target.clone()),
-            }
+        let target = match lane {
+            0 => Some(TargetId::place(&place_key(workspace, place))),
+            _ => self.lock().lane_target(workspace, place, lane),
         };
         target.map(|t| self.engine.logs(&t).into_iter().map(|line| line.text).collect()).unwrap_or_default()
     }
@@ -1643,11 +1640,7 @@ impl Hub {
             }
             return;
         }
-        let target = {
-            let state = self.lock();
-            state.game_lanes(workspace).find(|l| l.place == place && l.number == lane).map(|l| l.target.clone())
-        };
-        let Some(target) = target else { return };
+        let Some(target) = self.lock().lane_target(workspace, place, lane) else { return };
         let open = self.engine.status(&target).is_some_and(|s| s.studio != StudioState::Closed);
         let result = match studio {
             // What lives only there is saved first; the user hears what it did.
