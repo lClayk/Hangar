@@ -13,7 +13,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::changes::{shown_value, summary as change_summary};
 use hangar_core::{
-    Agent, AgentId, ApprovalState, ChangeOp, Command, EventKind, Level, Studio, StudioChange, SyncState, ago,
+    Agent, AgentId, ApprovalState, ChangeOp, Command, EventKind, Level, Studio, StudioChange, SyncState, SyncStatus,
+    ago,
 };
 
 use crate::forms::Confirm;
@@ -556,17 +557,12 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     let connected = agent.connected;
     // A lane syncs on its own, in its place's mode.
     let place = workspace.places.iter().find(|p| p.name == agent.place);
+    let none = SyncStatus::default();
     let sync = match agent.lane {
-        0 => place.map(|p| p.sync.clone()),
-        lane => Some(
-            view.studios
-                .iter()
-                .find(|s| s.workspace == workspace.id && s.place == agent.place && s.lane == lane)
-                .map(|s| s.sync.clone())
-                .unwrap_or_default(),
-        ),
+        0 => view.sync_of(&agent.place, 0),
+        lane => Some(view.sync_of(&agent.place, lane).unwrap_or(&none)),
     };
-    let sync = sync.zip(place.map(|p| p.mode.clone()));
+    let sync = sync.zip(place.map(|p| &p.mode));
 
     let mut props = div()
         .flex()
@@ -591,7 +587,7 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
             },
         ));
     if let Some((sync, mode)) = sync {
-        let label = if sync.state == SyncState::Off { "Sync off".to_string() } else { sync_label(&sync, &mode) };
+        let label = if sync.state == SyncState::Off { "Sync off".to_string() } else { sync_label(sync, mode) };
         props = props.child(prop_row(
             "Sync",
             div()
