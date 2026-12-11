@@ -979,14 +979,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                 }
             }
             PlacesArgs { action: Some(PlacesAction::Add | PlacesAction::Link), .. } => {
-                // Wait right away, as cloud does: most approvals settle within this one call.
-                let reply = match session.call(&parse::<PlaceChange>(args)?)? {
-                    ActionReply::Pending { approval } | ActionReply::Running { approval } => {
-                        session.call(&WaitApproval { approval })?
-                    }
-                    reply => reply,
-                };
-                settled(reply)
+                waited(session, session.call(&parse::<PlaceChange>(args)?)?)
             }
             _ => {
                 // Outside every game, until a game comes to hold the folder or the session names one:
@@ -1072,13 +1065,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                 _ => docs::lookup(&data, &name, section.as_deref()),
             }
         }
-        "cloud" => match session.call(&parse::<ActionRequest>(&with_params(args))?)? {
-            // Wait right away, so most approvals and actions settle within this one call.
-            ActionReply::Pending { approval } | ActionReply::Running { approval } => {
-                settled(session.call(&WaitApproval { approval })?)
-            }
-            reply => settled(reply),
-        },
+        "cloud" => waited(session, session.call(&parse::<ActionRequest>(&with_params(args))?)?),
         "wait" => match parse::<WaitArgs>(args)? {
             WaitArgs { approval: Some(approval), .. } => settled(session.call(&WaitApproval { approval })?),
             WaitArgs { approval: None, seconds } => {
@@ -1468,6 +1455,17 @@ fn is_lane(target: &str) -> bool {
 
 fn parse<T: DeserializeOwned>(args: &Args) -> Result<T, String> {
     serde_json::from_value(Value::Object(args.clone())).map_err(|error| format!("Invalid arguments: {error}"))
+}
+
+/// `settled`, waiting right away on a gated action (a cloud call or a place change) that waits or
+/// runs, so most approvals and actions settle within the one call that asked.
+fn waited(session: &Session, reply: ActionReply) -> Result<String, String> {
+    match reply {
+        ActionReply::Pending { approval } | ActionReply::Running { approval } => {
+            settled(session.call(&WaitApproval { approval })?)
+        }
+        reply => settled(reply),
+    }
 }
 
 /// A gated action's result; a refusal is a tool error, and still waiting says to call wait. A place
