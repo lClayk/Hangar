@@ -1358,11 +1358,19 @@ impl<'a> Plan<'a> {
         let old_parent = tree.parent_id(id).unwrap_or_default();
         if let (Some(path), Where::Dir(dir)) = (whole, &to) {
             let name = file_name(&path);
-            if dir.join(&name).exists() {
-                return Err(format!("{} already exists", self.shown(&dir.join(&name))));
-            }
             let meta = meta_for(node, &path);
             let has_meta = matches!(from, Where::File(_)) && meta.is_file();
+            // Claimed, so another move or a new instance of this batch cannot land on it: a move
+            // replaces what is there.
+            let mark = self.mark();
+            let claimed = self.claim(&dir.join(&name));
+            if let Err(error) = claimed.and_then(|()| match has_meta {
+                true => self.claim(&dir.join(file_name(&meta))),
+                false => Ok(()),
+            }) {
+                self.back_to(mark);
+                return Err(error);
+            }
             self.push(MOVE, Op::Move { from: path, dir: dir.clone(), name });
             if has_meta {
                 self.push(MOVE, Op::Move { name: file_name(&meta), from: meta, dir: dir.clone() });

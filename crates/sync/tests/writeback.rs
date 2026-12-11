@@ -780,3 +780,42 @@ fn a_service_studio_cannot_copy_says_where_its_properties_go() {
     let declared: Vec<String> = lines(&done.declared);
     assert_eq!(declared, ["ReplicatedStorage: it is declared in default.project.json; change it there"]);
 }
+
+/// A project mapping ServerScriptService to `src`, with `files` (path, content) in it.
+fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel", "ServerScriptService": {"$path": "src"}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    for (path, content) in files {
+        let path = dir.path().join("src").join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn moving_same_named_instances_into_one_folder_never_overwrites_one() {
+    let dir = project(&[
+        ("A/Script.server.luau", "print('a')"),
+        ("B/Script.server.luau", "print('b')"),
+        ("C/Keep.luau", "return 1"),
+    ]);
+    let mut tree = open(dir.path());
+    let at = |path: &str| id(&tree, &format!("ServerScriptService/{path}"));
+    let (a, b, c) = (at("A/Script"), at("B/Script"), at("C"));
+    let script = model(InstanceBuilder::new("Script").with_name("Script"));
+    // Both dragged into C, and a new Script added there in the same batch.
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![
+            Change::Moved { id: a, parent: c.clone(), model: script.clone() },
+            Change::Moved { id: b, parent: c.clone(), model: script.clone() },
+            added(c, model(InstanceBuilder::new("Script").with_name("Script").with_property("Source", "print('c')"))),
+        ]
+    });
+    assert_eq!(text(dir.path(), "src/C/Script.server.luau"), "print('a')");
+    assert_eq!(text(dir.path(), "src/B/Script.server.luau"), "print('b')", "the second move is refused");
+    assert_eq!(done.unwritten, [1, 2], "{:?}", done.skipped);
+    assert!(done.skipped.iter().all(|s| s.reason.contains("already exists")), "{:?}", done.skipped);
+}
