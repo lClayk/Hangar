@@ -47,6 +47,9 @@ const OUTPUT_READ_MAX: u32 = 500;
 /// A bridge polls again as soon as its poll is answered; one silent this long, with no poll held and
 /// no command running, has unloaded with its Studio.
 pub const BRIDGE_TTL: Duration = Duration::from_secs(15);
+/// BRIDGE_TTL for a bridge last handed a hydrate or a patch it has not said it applied: Studio
+/// freezes while it applies one, which takes a while for a large place, and polls once done.
+const APPLYING_TTL: Duration = Duration::from_secs(120);
 /// How long a bridge's poll waits for a command or a sync before the bridge reports again. Commands
 /// and syncs end a held poll at once, and so does the bridge when what it reports changes (POST
 /// /wake, WAKE_BRIDGE), so the hold only bounds how often an idle Studio and the host wake. Well
@@ -709,6 +712,12 @@ impl Bridge {
         studio.is_none() || self.studio.is_none() || self.studio == studio
     }
 
+    /// How long it may stay silent before it counts as gone (see `live`).
+    fn ttl(&self) -> Duration {
+        let unapplied = self.sync.sent.zip(self.sync.at).is_some_and(|(sent, at)| sent > at);
+        if self.sync.hydrating || unapplied { APPLYING_TTL } else { BRIDGE_TTL }
+    }
+
     /// What the host shows of it.
     #[allow(clippy::type_complexity)]
     fn shown(&self) -> (&Reported, Option<&TargetId>, &Applied, &[Divergence], &Option<String>, &Option<String>) {
@@ -1077,7 +1086,7 @@ impl Exit {
 
 /// A bridge polled recently, has a poll held, or is running a command it was handed.
 fn live(id: u64, bridge: &Bridge, link: &Link) -> bool {
-    bridge.seen.elapsed() < BRIDGE_TTL || link.busy(id) || link.holds(id)
+    bridge.seen.elapsed() < bridge.ttl() || link.busy(id) || link.holds(id)
 }
 
 /// The fix for a Studio whose bridge is too old. Studio reloads a plugin whose file changes.
@@ -3327,7 +3336,7 @@ impl Server {
     fn expire(&self, state: &mut State) -> Vec<Event> {
         let mut events = Vec::new();
         state.bridges.retain(|bridge, b| {
-            let keep = b.seen.elapsed() < BRIDGE_TTL || !self.link.let_go(*bridge);
+            let keep = b.seen.elapsed() < b.ttl() || !self.link.let_go(*bridge);
             if !keep {
                 events.extend(b.studio_event(false));
             }
@@ -3346,7 +3355,7 @@ impl Server {
             let events = self.expire(&mut state);
             let due = |(id, b): (&u64, &Bridge)| match self.link.busy(*id) || self.link.holds(*id) {
                 true => BRIDGE_TTL,
-                false => BRIDGE_TTL.saturating_sub(b.seen.elapsed()),
+                false => b.ttl().saturating_sub(b.seen.elapsed()),
             };
             (events, state.bridges.len() < before, state.bridges.iter().map(due).min())
         };

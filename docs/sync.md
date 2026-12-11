@@ -132,7 +132,8 @@ players in a playtest's server, Team Create collaborators, a rematch), the bridg
 bridge has one poll at a time: a newer one ends the one held before (answered `{}`), and a command
 whose answer never reached the bridge is handed again. A playtest's server takes `keepCursor` from
 its poll answers; older bridges ask `GET /keep-cursor` every 2 s. A bridge with no poll held, no
-command running and nothing heard for 15 s has gone.
+command running and nothing heard for 15 s has gone, or for 2 minutes after it was handed a hydrate
+or a patch it has not said it applied (Studio freezes while it applies one).
 Disconnect keeps that Studio out until it closes (`HangarOff` on CoreGui). A place file Hangar
 builds still carries a one-time token (`/activate`), which also names the port of the Hangar that
 opened it.

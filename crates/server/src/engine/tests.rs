@@ -1606,6 +1606,39 @@ fn pruning_waits_out_a_long_command_and_stops_with_the_server() {
 }
 
 #[test]
+fn a_studio_frozen_applying_a_large_hydrate_or_patch_is_not_taken_for_gone() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    let ago =
+        |server: &Arc<Server>, bridge: u64, by: Duration| server.lock().bridges.get_mut(&bridge).unwrap().seen -= by;
+    let hydrated = Some(Hydrated { matched: 2, missing: 0, extra: 0 });
+    server.report_bridge(1, synced(None), None);
+    server.report_bridge(2, synced(None), None);
+    assert_eq!(next(&server, 2).unwrap().0, "hydrate");
+    // Studio applies the hydrate without polling for longer than an idle bridge may stay silent.
+    ago(&server, 2, BRIDGE_TTL * 2);
+    server.prune();
+    assert!(server.lock().bridges.contains_key(&2), "still applying");
+    server.report_bridge(2, Poll { hydrated, ..synced(None) }, None);
+    assert_eq!(next(&server, 2), None, "matched once, not again");
+    // A large patch alike.
+    edit(&server, &lane, "print(2)");
+    assert_eq!(next(&server, 2).unwrap().0, "sync");
+    ago(&server, 2, BRIDGE_TTL * 2);
+    server.prune();
+    server.report_bridge(2, synced(Some(1)), None);
+    assert_eq!(next(&server, 2), None);
+    assert_eq!(aimed(Some(2), || server.synced(&lane)), Ok(true));
+    // One silent with nothing to apply has gone, and so has one silent far past any apply.
+    ago(&server, 2, BRIDGE_TTL * 2);
+    server.prune();
+    assert!(!server.lock().bridges.contains_key(&2));
+    assert_eq!(next(&server, 1).unwrap().0, "sync");
+    ago(&server, 1, APPLYING_TTL);
+    server.prune();
+    assert!(!server.lock().bridges.contains_key(&1));
+}
+
+#[test]
 fn a_large_studio_edit_logs_one_short_line() {
     let files: Vec<String> = (1..=300).map(|n| format!("wrote src/Module{n}.luau")).collect();
     assert_eq!(
