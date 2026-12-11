@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How many entries a journal keeps, besides older ones that hold a deleted file: a burst of edits
 /// must not push out the only copy of what was deleted, so those go by size alone.
-pub const JOURNAL_ENTRIES: usize = 200;
+pub(crate) const JOURNAL_ENTRIES: usize = 200;
 /// How many bytes a journal keeps, so rewrites of a big model file cannot fill the disk.
 pub const JOURNAL_BYTES: u64 = 1024 * 1024 * 1024;
 
