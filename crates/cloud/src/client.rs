@@ -13,7 +13,7 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use crate::ApiKey;
 
 /// Where Open Cloud lives.
-pub const ROBLOX_API: &str = "https://apis.roblox.com";
+const ROBLOX_API: &str = "https://apis.roblox.com";
 
 /// Attempts per request, counting the first. Only 429s and 5xx (not on POST) are retried.
 const MAX_ATTEMPTS: u32 = 4;

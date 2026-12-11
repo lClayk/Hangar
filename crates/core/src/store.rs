@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Account, Agent, AgentId, Event, Workspace, WorkspaceId, demo, skills};
+use crate::{Account, Agent, AgentId, Event, WorkspaceId, demo, skills};
 
 /// A data folder holding a saved account.
 pub struct Store {
@@ -84,11 +84,6 @@ impl Store {
                 let _ = fs::remove_file(entry.path());
             }
         }
-    }
-
-    /// Whether an account was saved here: false on a brand-new data folder, before its first launch.
-    pub fn has_account(&self) -> bool {
-        self.account_path().exists()
     }
 
     /// The saved account with its agents and skills, or None when nothing is saved yet.
@@ -215,11 +210,6 @@ impl Store {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         }
-    }
-
-    /// Deletes the files of a workspace's agents, before it leaves the account.
-    pub fn remove_workspace(&self, workspace: &Workspace) -> io::Result<()> {
-        workspace.agents.iter().try_for_each(|agent| self.remove_agent(agent.id))
     }
 }
 
