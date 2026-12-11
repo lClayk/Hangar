@@ -670,6 +670,9 @@ struct Bridge {
     /// The host opened its Studio on Hangar's build of the files (see `Route::opened`), so it has
     /// every property they set, those no sync reaches too (see `kept_note`).
     built: bool,
+    /// A new bridge of its Studio process and mode came (a reloaded plugin): that Studio is not
+    /// frozen applying, so it gets no longer than an idle bridge (see `ttl`).
+    outpaced: bool,
 }
 
 impl Bridge {
@@ -715,7 +718,7 @@ impl Bridge {
     /// How long it may stay silent before it counts as gone (see `live`).
     fn ttl(&self) -> Duration {
         let unapplied = self.sync.sent.zip(self.sync.at).is_some_and(|(sent, at)| sent > at);
-        if self.sync.hydrating || unapplied { APPLYING_TTL } else { BRIDGE_TTL }
+        if (self.sync.hydrating || unapplied) && !self.outpaced { APPLYING_TTL } else { BRIDGE_TTL }
     }
 
     /// What the host shows of it.
@@ -3289,6 +3292,7 @@ impl Server {
                 place_refused,
                 selection,
                 built: poll.context == Context::Edit && route.opened,
+                outpaced: false,
             };
             let before = state.bridges.get(&id);
             if before.map(Bridge::shown) != Some(bridge.shown()) {
@@ -3301,6 +3305,15 @@ impl Server {
             }
             let ended = poll.context == Context::Edit && was_playing && bridge.status.playtest.is_none();
             let studio = bridge.pid;
+            // A plugin loads only while its Studio runs Lua, so a bridge new to the server is not
+            // in a Studio frozen applying: the old bridge of its process and mode (a reloaded plugin's)
+            // is gone, not applying.
+            if before.is_none() && studio.is_some() {
+                let context = bridge.context;
+                for b in state.bridges.values_mut().filter(|b| b.pid == studio && b.context == context) {
+                    b.outpaced = true;
+                }
+            }
             let joined = state.bridges.insert(id, bridge).is_none();
             // The playtest its Edit Studio ran is over: its server's bridge goes now, so a playtest
             // started next never takes it for its own while it would still count as live. Another

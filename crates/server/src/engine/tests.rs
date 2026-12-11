@@ -1681,6 +1681,26 @@ fn a_studio_frozen_applying_a_large_hydrate_or_patch_is_not_taken_for_gone() {
 }
 
 #[test]
+fn a_reloaded_plugins_old_bridge_goes_at_the_idle_limit_mid_hydrate() {
+    let (_dir, server, host, _lane) = hangar_lane();
+    host.processes.lock().unwrap().extend([(1, (100, 100)), (2, (100, 100)), (3, (300, 300)), (9, (900, 900))]);
+    // The first Studio opened the place file Hangar built; the others match with a hydrate.
+    server.report_bridge(9, synced(None), None);
+    server.report_bridge(1, synced(None), None);
+    server.report_bridge(3, synced(None), None);
+    assert_eq!(next(&server, 1).unwrap().0, "hydrate");
+    assert_eq!(next(&server, 3).unwrap().0, "hydrate");
+    // Its Studio reloads the plugin mid-hydrate: the old bridge never polls again.
+    server.report_bridge(2, synced(None), None);
+    for bridge in [1, 3] {
+        server.lock().bridges.get_mut(&bridge).unwrap().seen -= BRIDGE_TTL * 2;
+    }
+    server.prune();
+    let bridges = server.lock().bridges.keys().copied().collect::<HashSet<_>>();
+    assert_eq!(bridges, HashSet::from([2, 3, 9]), "another Studio's applying bridge stays");
+}
+
+#[test]
 fn a_large_studio_edit_logs_one_short_line() {
     let files: Vec<String> = (1..=300).map(|n| format!("wrote src/Module{n}.luau")).collect();
     assert_eq!(
