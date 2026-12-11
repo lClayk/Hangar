@@ -1458,7 +1458,8 @@ impl<'a> Plan<'a> {
 fn own_content(root: &mut Node, file: &Path) {
     root.children.retain(|child| !child.declared);
     let read = |bytes: Vec<u8>| match file_name(file).ends_with(".rbxmx") {
-        true => rbx_xml::from_reader_default(bytes.as_slice()).map_err(|e| e.to_string()),
+        // As the loader reads it, keeping properties the reflection database does not know.
+        true => crate::snapshot::read_xml(&bytes),
         false => dom::read_binary(&bytes),
     };
     let own = std::fs::read(file).ok().and_then(|bytes| read(bytes).ok()).and_then(|dom| from_dom(&dom).ok());

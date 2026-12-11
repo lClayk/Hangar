@@ -845,3 +845,33 @@ fn an_xml_model_keeps_properties_newer_than_the_reflection_database() {
     let written = text(dir.path(), "src/Crate.rbxmx");
     assert!(written.contains("FutureProperty") && written.contains("keep me"), "{written}");
 }
+
+#[test]
+fn an_xml_model_a_project_sets_properties_of_keeps_its_own_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel", "Workspace": {
+        "Crate": {"$path": "Crate.rbxmx", "$properties": {"FutureProperty": {"String": "project"}}}}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    let crate_xml = r#"<roblox version="4">
+  <Item class="Model" referent="RBX0">
+    <Properties>
+      <string name="Name">Crate</string>
+      <string name="FutureProperty">file</string>
+    </Properties>
+    <Item class="Part" referent="RBX1">
+      <Properties>
+        <string name="Name">Lid</string>
+        <bool name="Anchored">false</bool>
+      </Properties>
+    </Item>
+  </Item>
+</roblox>"#;
+    std::fs::write(dir.path().join("Crate.rbxmx"), crate_xml).unwrap();
+    let mut tree = open(dir.path());
+    let lid = id(&tree, "Workspace/Crate/Lid");
+    let anchored = model(InstanceBuilder::new("Part").with_name("Lid").with_property("Anchored", true));
+    let done = write_back(dir.path(), &mut tree, |_| vec![Change::Properties { id: lid, model: Some(anchored) }]);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let written = text(dir.path(), "Crate.rbxmx");
+    assert!(written.contains(">file<") && !written.contains(">project<"), "{written}");
+}
