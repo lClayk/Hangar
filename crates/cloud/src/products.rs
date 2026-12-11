@@ -8,7 +8,7 @@
 use serde::Deserialize;
 use ureq::http::Method;
 
-use crate::client::{Auth, Error, Page, Part, enc, multipart, token};
+use crate::client::{Auth, Error, Page, Part, multipart, push_query, token};
 use crate::{ApiKey, Client};
 
 /// What an experience sells.
@@ -133,9 +133,7 @@ impl Client {
         page_token: Option<&str>,
     ) -> Result<Page<Item>, Error> {
         let mut path = format!("{}/creator?pageSize=50", kind.collection(universe_id));
-        if let Some(page_token) = page_token {
-            path.push_str(&format!("&pageToken={}", enc(page_token)));
-        }
+        push_query(&mut path, "&pageToken", page_token);
         let list: List = self.get(key, &path)?;
         let items = list.developer_products.into_iter().map(Item::from).collect();
         Ok(Page { items, next_page_token: token(list.next_page_token) })

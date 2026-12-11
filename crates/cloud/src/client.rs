@@ -319,6 +319,14 @@ pub struct Page<T> {
     pub next_page_token: Option<String>,
 }
 
+/// Appends `name` (with its `&` or `?`), `=` and the encoded `value` to `path`, when there is a
+/// value: a page token or cursor.
+pub(crate) fn push_query(path: &mut String, name: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        path.push_str(&format!("{name}={}", enc(value)));
+    }
+}
+
 /// Roblox sends an empty token, or none, on the last page.
 pub(crate) fn token(token: Option<String>) -> Option<String> {
     token.filter(|token| !token.is_empty())

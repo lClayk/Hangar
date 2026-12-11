@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ureq::http::Method;
 
-use crate::client::{Auth, Error, Page, Part, enc, multipart, token};
+use crate::client::{Auth, Error, Page, Part, enc, multipart, push_query, token};
 use crate::{ApiKey, Client};
 
 /// How long an upload may stay in processing before we stop polling.
@@ -237,9 +237,7 @@ impl Client {
         page_token: Option<&str>,
     ) -> Result<Page<Value>, Error> {
         let mut path = format!("/assets/v1/assets/{asset_id}/versions?maxPageSize=50");
-        if let Some(page_token) = page_token {
-            path.push_str(&format!("&pageToken={}", enc(page_token)));
-        }
+        push_query(&mut path, "&pageToken", page_token);
         let list: Versions = self.get(key, &path)?;
         Ok(Page { items: list.asset_versions, next_page_token: token(list.next_page_token) })
     }
