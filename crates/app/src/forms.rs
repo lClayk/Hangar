@@ -1212,7 +1212,6 @@ impl Hangar {
             last_used: None,
             experience_names: form.experience_names.clone(),
         };
-        // The host stores the secret in Credential Manager before it lists the key.
         // The host stores the secret first and says so if it cannot; the key listed is the answer.
         self.run(Command::SaveKey { key, secret: (!secret.is_empty()).then_some(Secret(secret)) });
         Ok(())
