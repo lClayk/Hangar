@@ -1695,9 +1695,9 @@ impl Server {
             // and asks again. The barrier waits for the poll that says how it went (`hydrating`).
             (b.sync.at, b.sync.sent, b.sync.hydrating, b.sync.ahead) = (Some(revision), None, true, None);
             b.sync.outdated |= !states;
-            answer.insert("hydrate".into(), tree.get("children").cloned().unwrap_or_else(|| json!([])));
+            answer.insert("hydrate".into(), tree.get_mut("children").map(Value::take).unwrap_or_else(|| json!([])));
             // What the nodes' states cover, empty for a bridge before STATE_BRIDGE.
-            answer.insert("hydrateKeys".into(), tree.get("keySets").cloned().unwrap_or_else(|| json!([])));
+            answer.insert("hydrateKeys".into(), tree.get_mut("keySets").map(Value::take).unwrap_or_else(|| json!([])));
         } else {
             answer.insert("owned".into(), tree);
         }
