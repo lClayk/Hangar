@@ -3321,13 +3321,16 @@ impl Server {
         }
     }
 
-    /// Drop the bridges that stopped reporting; answers their `Event::Studio`s.
+    /// Drop the bridges that stopped reporting; answers their `Event::Studio`s. Not busy, so no
+    /// one waits on them: the link lets go of what it kept for them too (the command a Studio that
+    /// closed mid-command was handed), where no host forgets their process (hangar-sync, Hangar MCP).
     fn expire(&self, state: &mut State) -> Vec<Event> {
         let mut events = Vec::new();
         state.bridges.retain(|bridge, b| {
             let keep = live(*bridge, b, &self.link);
             if !keep {
                 events.extend(b.studio_event(false));
+                self.link.abandon(*bridge, BRIDGE_LEFT);
             }
             keep
         });
