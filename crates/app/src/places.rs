@@ -680,7 +680,8 @@ fn selection(id: ElementId, folder: &Path, selected: &[hangar_core::Selected]) -
 fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &mut Context<Hangar>) -> Vec<AnyElement> {
     let workspace = &view.account.workspaces[w];
     let n = lane.lane as usize;
-    let key = (place_key(w, workspace.places.iter().position(|p| p.name == lane.place).unwrap_or(0)) * 100 + n) * 10;
+    let position = workspace.places.iter().position(|p| p.name == lane.place);
+    let key = (place_key(w, position.unwrap_or(0)) * 100 + n) * 10;
     let agents: Vec<(hangar_core::AgentId, String)> = workspace
         .agents
         .iter()
@@ -689,11 +690,7 @@ fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &m
         .collect();
     let studio = lane.studio;
     let (place, number, folder) = (lane.place.clone(), lane.lane, lane.folder.clone());
-    let close = workspace.places.iter().position(|p| p.name == lane.place).map(|place| crate::hidden::LaneRef {
-        workspace: workspace.id,
-        place,
-        lane: number,
-    });
+    let close = position.map(|place| crate::hidden::LaneRef { workspace: workspace.id, place, lane: number });
     let playtest = lane.playtest.map(|players| match players {
         0 => "Playtest · server".to_string(),
         1 => "Playtest · 1 player".to_string(),
