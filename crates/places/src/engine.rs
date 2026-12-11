@@ -333,6 +333,16 @@ fn missing(id: &TargetId) -> String {
     format!("No place or lane named {id}")
 }
 
+/// One of the engine's JSON files in the data folder; the default when it is missing or unreadable.
+fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    std::fs::read(path).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
+}
+
+/// Write one of the engine's JSON files in the data folder, whole or not at all.
+fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    serde_json::to_vec(value).map_err(std::io::Error::other).and_then(|data| hangar_core::write_atomic(path, &data))
+}
+
 /// The first port from `first` up that `taken` does not hold.
 pub(crate) fn pick_port(first: u16, taken: impl Fn(u16) -> bool) -> Option<u16> {
     (first..=u16::MAX).find(|port| !taken(*port))
@@ -773,10 +783,7 @@ impl Engine {
     pub fn new(data_dir: PathBuf, emit: impl Fn(Event) + Send + Sync + 'static) -> Arc<Engine> {
         #[cfg(windows)]
         crate::studio_sound::set_data_dir(&data_dir);
-        let saved: Vec<SavedStudio> = std::fs::read(data_dir.join("studios.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
+        let saved: Vec<SavedStudio> = read_json(&data_dir.join("studios.json"));
         let restored = saved
             .into_iter()
             .filter(|studio| procs::is_studio(studio.pid))
@@ -785,15 +792,8 @@ impl Engine {
                 (studio.target, Restored { opened, folder: studio.folder, mode: studio.mode })
             })
             .collect();
-        let syncing = std::fs::read(data_dir.join("syncing.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
-        let ports: Vec<(TargetId, u16)> = std::fs::read(data_dir.join("ports.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
-        let ports = ports.into_iter().collect();
+        let syncing = read_json(&data_dir.join("syncing.json"));
+        let ports = read_json::<Vec<(TargetId, u16)>>(&data_dir.join("ports.json")).into_iter().collect();
         Arc::new_cyclic(|engine| Engine {
             server: Server::new(data_dir.clone(), AppHost(engine.clone())),
             data_dir,
@@ -1474,10 +1474,7 @@ impl Engine {
             }
             state.syncing.iter().cloned().collect()
         };
-        let written = serde_json::to_vec(&saved)
-            .map_err(std::io::Error::other)
-            .and_then(|data| hangar_core::write_atomic(&self.data_dir.join("syncing.json"), &data));
-        if let Err(error) = written {
+        if let Err(error) = write_json(&self.data_dir.join("syncing.json"), &saved) {
             self.server.log(id, &format!("[syncing.json not saved: {error}]"));
         }
     }
@@ -2444,9 +2441,7 @@ impl Engine {
     fn save_ports(&self) {
         let _one = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         let list: Vec<(TargetId, u16)> = self.lock().ports.iter().map(|(id, port)| (id.clone(), *port)).collect();
-        let _ = serde_json::to_vec(&list)
-            .map_err(std::io::Error::other)
-            .and_then(|data| hangar_core::write_atomic(&self.data_dir.join("ports.json"), &data));
+        let _ = write_json(&self.data_dir.join("ports.json"), &list);
     }
 
     /// Write the Studios Hangar opened, so the next start can still close them. Serialized, so the
@@ -2469,9 +2464,7 @@ impl Engine {
         let path = self.data_dir.join("studios.json");
         let _ = match saved.is_empty() {
             true => std::fs::remove_file(path),
-            false => serde_json::to_vec(&saved)
-                .map_err(std::io::Error::other)
-                .and_then(|data| hangar_core::write_atomic(&path, &data)),
+            false => write_json(&path, &saved),
         };
     }
 
