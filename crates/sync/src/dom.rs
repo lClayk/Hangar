@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::Id;
 use crate::diff::child_ids;
-use crate::snapshot::{Node, attribute_text};
+use crate::snapshot::Node;
 
 /// The attribute that carries a node's id into Studio.
 pub const ID_ATTRIBUTE: &str = "HangarId";
@@ -292,12 +292,9 @@ impl<'a> DomBuilder<'a> {
                     }
                 }
             }
-            if let Some(Variant::Attributes(attributes)) = node.props.get("Attributes") {
-                for (key, value) in attributes.iter() {
-                    let Some(property) = key.strip_prefix("Rojo_Target_") else { continue };
-                    if let Some(Some(target)) = attribute_text(value).and_then(|id| self.by_rojo_id.get(id)) {
-                        refs.push((property.to_string(), *target));
-                    }
+            for (property, id) in crate::diff::targets(node) {
+                if let Some(Some(target)) = self.by_rojo_id.get(id) {
+                    refs.push((property.to_string(), *target));
                 }
             }
             if let Some(instance) = self.dom.get_by_ref_mut(referent) {

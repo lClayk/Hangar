@@ -164,7 +164,7 @@ fn shared_attributes(old: &Node, new: &Node, errors: &mut Vec<String>) -> Option
 
 /// A node's `Rojo_Target_<Property>` attributes, as (property, the `Rojo_Id` it points at). A model
 /// file's own refs are apart (`Node::refs`): they go by index in the file.
-fn targets(node: &Node) -> Vec<(&str, &str)> {
+pub(crate) fn targets(node: &Node) -> Vec<(&str, &str)> {
     let Some(Variant::Attributes(attributes)) = node.props.get("Attributes") else { return Vec::new() };
     attributes
         .iter()
