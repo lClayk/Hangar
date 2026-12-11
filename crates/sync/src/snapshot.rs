@@ -288,8 +288,8 @@ type ArgonRule = (&'static str, &'static str, Middleware, Option<&'static str>, 
 
 /// Whose rules turn files into instances. Hangar reads a project as Rojo does, unless Argon syncs
 /// the place. Argon has built-in rules of its own (`ARGON_RULES`), a project's `syncRules` replace
-/// them rather than coming first, and a nested project starts afresh rather than adding its rules,
-/// `ignoreGlobs` and `legacyScripts` to its parent's.
+/// them rather than coming first, and a nested project starts afresh rather than adding its rules
+/// and `ignoreGlobs` to its parent's. In both, a nested project's `emitLegacyScripts` is its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect {
     Rojo,
@@ -446,11 +446,8 @@ impl Ctx {
                 Arc::new(all)
             }
         };
-        let inherited = match self.dialect {
-            Dialect::Rojo => self.legacy,
-            Dialect::Argon => true,
-        };
-        let legacy = project.emit_legacy_scripts.unwrap_or(inherited);
+        // Each project starts at its own `emitLegacyScripts`, else true, in Rojo as in Argon.
+        let legacy = project.emit_legacy_scripts.unwrap_or(true);
         Ok((Ctx { rules: ctx_rules, ignores, legacy, dialect: self.dialect }, skipped))
     }
 

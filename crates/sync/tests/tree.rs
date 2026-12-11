@@ -320,6 +320,34 @@ fn a_nested_project_reloads_with_its_own_rules() {
 }
 
 #[test]
+fn a_nested_project_without_emit_legacy_scripts_takes_rojos_default_not_its_parents() {
+    // Rojo starts each project at its own `emitLegacyScripts`, else true: a package's
+    // `.client.luau` stays a LocalScript under a game that turns legacy scripts off.
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(
+        &project,
+        r#"{"name": "Game", "emitLegacyScripts": false, "tree": {"$className": "Folder",
+            "Own": {"$path": "own"}, "Package": {"$path": "package"}}}"#,
+    );
+    for folder in ["own", "package/src"] {
+        std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        write(&dir.path().join(folder).join("Input.client.luau"), "print(1)");
+    }
+    write(&dir.path().join("package/default.project.json"), r#"{"name": "Package", "tree": {"$path": "src"}}"#);
+    let tree = Tree::open(&project).unwrap();
+    let class = |path: &str| {
+        let mut node = tree.hydrate();
+        for name in path.split('/') {
+            node = node["children"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap().clone();
+        }
+        node["className"].clone()
+    };
+    assert_eq!(class("Own/Input"), "Script");
+    assert_eq!(class("Package/Input"), "LocalScript");
+}
+
+#[test]
 fn a_missing_optional_path_leaves_out_only_a_node_with_no_class_of_its_own() {
     // As Rojo: the node stays when its class comes from $className or its name (a service).
     let dir = tempfile::tempdir().unwrap();
