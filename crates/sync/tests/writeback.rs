@@ -971,3 +971,17 @@ fn a_rename_in_case_alone_never_overwrites_a_sibling_on_a_case_sensitive_disk() 
     assert_eq!(done.unwritten, [0]);
     assert!(done.skipped[0].reason.contains("already exists"), "{:?}", done.skipped);
 }
+
+#[test]
+fn a_text_file_holds_studios_value_as_it_is() {
+    // A .txt StringValue's Value is the file's text, line endings and all.
+    let dir = project(&[("Notes.txt", "one\r\ntwo")]);
+    let mut tree = open(dir.path());
+    let notes = id(&tree, "ServerScriptService/Notes");
+    let value = model(InstanceBuilder::new("StringValue").with_name("Notes").with_property("Value", "one\ntwo\nthree"));
+    let done =
+        write_back(dir.path(), &mut tree, |_| vec![Change::Properties { id: notes.clone(), model: Some(value) }]);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/Notes.txt"), "one\ntwo\nthree");
+    assert_eq!(property(&open(dir.path()), &notes, "Value"), Some(Variant::String("one\ntwo\nthree".into())));
+}

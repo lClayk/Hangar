@@ -1651,12 +1651,9 @@ fn content_hash(bytes: &[u8]) -> u64 {
 
 /// `bytes` for the text file at `path`, with the line endings its `old` content had: Studio and
 /// serde write LF, so a file checked out with CRLF keeps CRLF. Binary files and new files are
-/// written as they are.
+/// written as they are, and so is a `.txt` StringValue's text, which is its Value as it is.
 fn keep_line_endings(path: &Path, old: &[u8], bytes: Vec<u8>) -> Vec<u8> {
-    let text = matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("lua" | "luau" | "json" | "rbxmx" | "txt" | "csv" | "toml" | "md")
-    );
+    let text = matches!(path.extension().and_then(|e| e.to_str()), Some("lua" | "luau" | "json" | "rbxmx"));
     if !text || !old.windows(2).any(|w| w == b"\r\n") {
         return bytes;
     }
