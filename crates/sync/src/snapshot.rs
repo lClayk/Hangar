@@ -1,7 +1,7 @@
 //! Builds the instance tree from a Rojo project and the files it points at, following Rojo's rules
 //! for which file becomes which instance.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -502,6 +502,9 @@ pub(crate) struct Builder<'a> {
     pub roots: Vec<PathBuf>,
     /// The root project's `emitLegacyScripts`, for naming script files Studio adds.
     pub legacy: bool,
+    /// The `emitLegacyScripts` each project node's `$path` is read with: a nested project's is its
+    /// own, for naming the script files Studio adds there.
+    pub legacies: HashMap<PathBuf, bool>,
     /// The root project's place rules.
     pub places: PlaceRules,
     dialect: Dialect,
@@ -521,6 +524,7 @@ impl<'a> Builder<'a> {
             errors: Vec::new(),
             roots: Vec::new(),
             legacy: true,
+            legacies: HashMap::new(),
             places: PlaceRules::default(),
             dialect,
             loading: Vec::new(),
@@ -597,6 +601,8 @@ impl<'a> Builder<'a> {
                     missing = Some(full);
                 }
                 Some(_) => {
+                    // Before its files, so a nested project at the same path has the last word.
+                    self.legacies.insert(full.clone(), ctx.legacy);
                     self.class_hint = spec
                         .class_name
                         .clone()

@@ -1291,7 +1291,7 @@ impl<'a> Plan<'a> {
                 _ => String::new(),
             };
             let context = props.get("RunContext").and_then(|v| enum_name("RunContext", v));
-            let (suffix, implied) = script_suffix(class, context, self.tree.legacy);
+            let (suffix, implied) = script_suffix(class, context, self.tree.legacy_in(dir));
             if implied.is_some() && implied == context {
                 props.remove("RunContext");
             }
@@ -1410,7 +1410,23 @@ impl<'a> Plan<'a> {
         };
         let tree = self.tree;
         let old_parent = tree.parent_id(id).unwrap_or_default();
-        if let (Some(path), Where::Dir(dir)) = (whole, &to) {
+        // Into a project with another `emitLegacyScripts`, a `.server` or `.client` file would read
+        // back as another class. One alone is written new there; a folder holding some is left, as
+        // writing it new would drop the files in it that do not sync.
+        let crosses = match (&whole, &to) {
+            (Some(path), Where::Dir(dir)) => {
+                path.parent().is_some_and(|from| tree.legacy_in(from) != tree.legacy_in(dir)) && suffixed(node)
+            }
+            _ => false,
+        };
+        if crosses && !matches!(from, Where::File(_)) {
+            return Err("its .server and .client scripts would read back as other classes in a project with another \
+                        emitLegacyScripts; move them one at a time"
+                .into());
+        }
+        if let (Some(path), Where::Dir(dir)) = (whole, &to)
+            && !crosses
+        {
             let name = file_name(&path);
             let meta = meta_for(node, &path);
             let file = matches!(from, Where::File(_));
@@ -2392,6 +2408,16 @@ fn file_name(path: &Path) -> String {
 
 pub(crate) fn is_script(class: &str) -> bool {
     matches!(class, "Script" | "LocalScript" | "ModuleScript")
+}
+
+/// Whether `node` or what is in it comes from a `.server` or `.client` file, whose class
+/// `emitLegacyScripts` decides.
+fn suffixed(node: &Node) -> bool {
+    let ambiguous = |path: &PathBuf| {
+        let name = file_name(path);
+        [".server.luau", ".server.lua", ".client.luau", ".client.lua"].iter().any(|suffix| name.ends_with(suffix))
+    };
+    node.paths.iter().any(ambiguous) || node.children.iter().any(|c| suffixed(c))
 }
 
 fn is_lua(path: &Path) -> bool {
