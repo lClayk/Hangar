@@ -819,3 +819,29 @@ fn moving_same_named_instances_into_one_folder_never_overwrites_one() {
     assert_eq!(done.unwritten, [1, 2], "{:?}", done.skipped);
     assert!(done.skipped.iter().all(|s| s.reason.contains("already exists")), "{:?}", done.skipped);
 }
+
+#[test]
+fn an_xml_model_keeps_properties_newer_than_the_reflection_database() {
+    let crate_xml = r#"<roblox version="4">
+  <Item class="Model" referent="RBX0">
+    <Properties>
+      <string name="Name">Crate</string>
+      <string name="FutureProperty">keep me</string>
+    </Properties>
+    <Item class="Part" referent="RBX1">
+      <Properties>
+        <string name="Name">Lid</string>
+        <bool name="Anchored">false</bool>
+      </Properties>
+    </Item>
+  </Item>
+</roblox>"#;
+    let dir = project(&[("Crate.rbxmx", crate_xml)]);
+    let mut tree = open(dir.path());
+    let lid = id(&tree, "ServerScriptService/Crate/Lid");
+    let anchored = model(InstanceBuilder::new("Part").with_name("Lid").with_property("Anchored", true));
+    let done = write_back(dir.path(), &mut tree, |_| vec![Change::Properties { id: lid, model: Some(anchored) }]);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let written = text(dir.path(), "src/Crate.rbxmx");
+    assert!(written.contains("FutureProperty") && written.contains("keep me"), "{written}");
+}

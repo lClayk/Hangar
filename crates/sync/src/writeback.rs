@@ -1276,8 +1276,7 @@ impl<'a> Plan<'a> {
                 None if former == Some(Form::Xml) => {
                     let path = dir.join(file_for(name, ".rbxmx")?);
                     self.claim(&path)?;
-                    let mut bytes = Vec::new();
-                    rbx_xml::to_writer_default(&mut bytes, dom, &[r]).map_err(|e| format!("could not write: {e}"))?;
+                    let bytes = dom::write_xml(dom, &[r]).map_err(|e| format!("could not write: {e}"))?;
                     self.push(ADD, Op::Write { path, bytes });
                 }
                 Some(json) => {

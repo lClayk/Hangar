@@ -337,8 +337,15 @@ pub(crate) fn model_file(node: &Node, xml: bool) -> Result<Vec<u8>, String> {
     if !xml {
         return write(&dom, &[referent]);
     }
+    write_xml(&dom, &[referent]).map_err(|e| format!("could not write the model: {e}"))
+}
+
+/// An XML model of `refs`, with the properties the reflection database does not know as they are:
+/// `snapshot::read_xml` keeps them, and the file must not lose them when it is rewritten.
+pub(crate) fn write_xml(dom: &WeakDom, refs: &[Ref]) -> Result<Vec<u8>, String> {
+    let options = rbx_xml::EncodeOptions::new().property_behavior(rbx_xml::EncodePropertyBehavior::WriteUnknown);
     let mut out = Vec::new();
-    rbx_xml::to_writer_default(&mut out, &dom, &[referent]).map_err(|e| format!("could not write the model: {e}"))?;
+    rbx_xml::to_writer(&mut out, dom, refs, options).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
