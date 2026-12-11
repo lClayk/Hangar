@@ -587,7 +587,12 @@ impl<'a> Builder<'a> {
             let full = normalize(&dir.join(relative));
             self.roots.push(full.clone());
             match self.vfs.kind(&full) {
-                None if *optional => return None,
+                // As in Rojo, a node with a class of its own stays, from the project file alone.
+                None if *optional => {
+                    if spec.class_name.is_none() && !inferred_class(name, parent_class) {
+                        return None;
+                    }
+                }
                 None => {
                     self.error(file, format!("{name}: $path {relative} does not exist"));
                     missing = Some(full);
@@ -1039,6 +1044,7 @@ fn rich_escape(text: &str) -> String {
 }
 
 /// A `.csv` file as a LocalizationTable: columns Key, Source, Context and Example, then one per locale.
+/// As in Rojo, a column without a header and a row with neither a key nor a source are left out.
 fn localization_table(text: &str) -> Result<Node, String> {
     #[derive(serde::Serialize)]
     struct Entry<'a> {
@@ -1060,7 +1066,7 @@ fn localization_table(text: &str) -> Result<Node, String> {
         .map(|record| {
             let mut entry = Entry { key: None, context: None, example: None, source: None, values: BTreeMap::new() };
             for (header, value) in headers.iter().zip(record.iter()) {
-                if value.is_empty() {
+                if header.is_empty() || value.is_empty() {
                     continue;
                 }
                 match header {
@@ -1075,6 +1081,7 @@ fn localization_table(text: &str) -> Result<Node, String> {
             }
             entry
         })
+        .filter(|entry| entry.key.is_some() || entry.source.is_some())
         .collect();
     let mut node = Node::new("", "LocalizationTable");
     node.props.insert("Contents".into(), Variant::String(serde_json::to_string(&entries).map_err(|e| e.to_string())?));
@@ -1082,13 +1089,15 @@ fn localization_table(text: &str) -> Result<Node, String> {
 }
 
 /// A `.model.json` instance. Property errors fail the whole file, so it keeps its last good content.
+/// A child without a name is named after its class, as in Rojo.
 fn json_model(model: &JsonModel, root: bool) -> Result<Node, String> {
     let name = match (&model.name, root) {
         (_, true) => "",
         (Some(name), false) => name,
-        (None, false) => return Err("a child in the model has no \"name\"".into()),
+        (None, false) => &model.class_name,
     };
     let mut node = Node::new(name, &model.class_name);
+    node.rojo_id = model.id.clone().filter(|_| root);
     let (_, errors) = value::properties(&model.class_name, &model.properties, &mut node.props);
     if let Some((_, e)) = errors.into_iter().next() {
         return Err(e);

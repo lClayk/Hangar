@@ -507,11 +507,7 @@ impl Tree {
         let dom = builder.resolve_refs();
         match format {
             Format::Rbxl | Format::Rbxm => dom::write(&dom, &roots),
-            Format::Rbxlx | Format::Rbxmx => {
-                let mut out = Vec::new();
-                rbx_xml::to_writer_default(&mut out, &dom, &roots).map_err(|e| format!("could not write: {e}"))?;
-                Ok(out)
-            }
+            Format::Rbxlx | Format::Rbxmx => dom::write_xml(&dom, &roots).map_err(|e| format!("could not write: {e}")),
         }
     }
 

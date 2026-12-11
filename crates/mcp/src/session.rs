@@ -144,7 +144,13 @@ impl Session {
     pub fn file(&self, file: &str) -> Option<PathBuf> {
         let folder = self.folder();
         let path = folder.join(file);
-        [folder, self.cwd.clone(), std::env::temp_dir()].iter().find_map(|root| hangar_sync::inside(root, &path))
+        let mut roots = vec![folder, self.cwd.clone(), std::env::temp_dir()];
+        // The system's temp folder on macOS is $TMPDIR, under /var/folders, but agents keep scratch
+        // files in /tmp there as on Linux.
+        if cfg!(unix) {
+            roots.extend(["/tmp", "/private/tmp"].map(PathBuf::from));
+        }
+        roots.iter().find_map(|root| hangar_sync::inside(root, &path))
     }
 
     /// Records the MCP client and connects, without waiting for a Hangar app it has to start.
@@ -294,6 +300,7 @@ impl Session {
                         self.reconnect(id).err()
                     }
                     Err(ClientError::Unreachable(error)) => Some(error),
+                    Err(ClientError::TimedOut(_)) => Some("Hangar is running but not answering.".into()),
                     Ok(_) | Err(ClientError::Refused(_)) => None,
                 },
                 Err(error) => Some(error),
@@ -587,11 +594,17 @@ mod tests {
 
     #[test]
     fn a_named_file_is_in_the_working_directory_or_the_temp_folder() {
-        let session = Session::new(0, PathBuf::from("C:/MyGame"));
-        assert_eq!(session.file("out/profile.json"), Some(PathBuf::from("C:/MyGame/out/profile.json")));
+        // An absolute folder on any system: "C:/MyGame" is a relative path on macOS and Linux.
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let session = Session::new(0, Path::new(root).join("MyGame"));
+        assert_eq!(session.file("out/profile.json"), Some(Path::new(root).join("MyGame/out/profile.json")));
         let scratch = std::env::temp_dir().join("agent").join("profile.json");
         assert_eq!(session.file(&scratch.to_string_lossy()), Some(scratch));
         assert_eq!(session.file("../Elsewhere/profile.json"), None);
-        assert_eq!(session.file("C:/Elsewhere/profile.json"), None);
+        assert_eq!(session.file(&format!("{root}Elsewhere/profile.json")), None);
+        if cfg!(unix) {
+            assert_eq!(session.file("/tmp/agent/model.rbxm"), Some(PathBuf::from("/tmp/agent/model.rbxm")));
+            assert_eq!(session.file("/private/tmp/model.rbxm"), Some(PathBuf::from("/private/tmp/model.rbxm")));
+        }
     }
 }

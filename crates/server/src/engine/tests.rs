@@ -273,13 +273,44 @@ fn patches_queue_for_every_studio_until_each_applies_them() {
     // Its next change applies, which clears the error.
     edit(&server, &lane, "print(4)");
     assert_eq!(next(&server, 1).unwrap().0, "sync");
-    server.report_bridge(1, synced(Some(3)), None);
+    server.report_bridge(
+        1,
+        Poll { hydrated: Some(Hydrated { matched: 2, missing: 0, extra: 0 }), ..synced(Some(3)) },
+        None,
+    );
     for revision in [2, 3] {
         server.report_bridge(2, synced(Some(revision - 1).filter(|r| *r > 1)), None);
         assert_eq!(next(&server, 2).unwrap().1["revision"], revision, "it catches up one by one");
     }
     server.report_bridge(2, synced(Some(3)), None);
     assert_eq!(server.synced(&lane), Ok(true));
+}
+
+#[test]
+fn a_hydrate_whose_answer_never_arrived_is_sent_again() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    let now = |synced| writer(synced, HYDRATED_BRIDGE);
+    // A Studio Hangar did not open (a reloaded plugin) is handed a hydrate, but that answer is lost
+    // (Studio gave up on the poll), so its next poll says nothing of it. The Studio the host opened
+    // reports first.
+    server.report_bridge(1, synced(None), None);
+    server.report_bridge(2, now(None), None);
+    assert_eq!(next(&server, 2).unwrap().0, "hydrate");
+    server.report_bridge(2, now(None), None);
+    assert_eq!(aimed(Some(2), || server.synced(&lane)), Ok(false), "it never matched the files");
+    assert_eq!(next(&server, 2).unwrap().0, "hydrate", "so it is matched again");
+    // One that says how it went counts, a failed hydrate included (it is not retried).
+    server.report_bridge(2, Poll { hydrated: Some(Hydrated { matched: 2, missing: 0, extra: 0 }), ..now(None) }, None);
+    assert_eq!(aimed(Some(2), || server.synced(&lane)), Ok(true));
+    server.report_bridge(3, now(None), None);
+    assert_eq!(next(&server, 3).unwrap().0, "hydrate");
+    server.report_bridge(3, Poll { sync_error: Some("Hydrate failed: oops".into()), ..now(None) }, None);
+    assert_eq!(next(&server, 3), None);
+    // An older bridge may not say how a hydrate went: its next poll is not taken for a lost one.
+    server.report_bridge(4, synced(None), None);
+    assert_eq!(next(&server, 4).unwrap().0, "hydrate");
+    server.report_bridge(4, synced(None), None);
+    assert_eq!(next(&server, 4), None);
 }
 
 #[test]
@@ -342,7 +373,8 @@ fn an_older_bridge_never_gets_an_update_meant_for_one_the_files_share() {
         assert_eq!(next(&server, bridge).unwrap().1["added"].as_array().map(Vec::len), Some(1));
     }
     server.report_bridge(1, writer(Some(1), SHARED_BRIDGE - 1), None);
-    server.report_bridge(2, writer(Some(1), SHARED_BRIDGE), None);
+    let hydrated = Some(Hydrated { matched: 2, missing: 0, extra: 0 });
+    server.report_bridge(2, Poll { hydrated, ..writer(Some(1), SHARED_BRIDGE) }, None);
     set(true);
     assert_eq!(next(&server, 2).unwrap().1["updated"][0]["keys"], json!(["ResetOnSpawn"]));
     assert_eq!(next(&server, 1).unwrap().1["updated"], json!([]));
@@ -1131,6 +1163,48 @@ fn a_client_call_goes_to_the_playtest_server_naming_the_player() {
 }
 
 #[test]
+fn stopping_a_playtest_fails_what_waits_on_its_server_at_once() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    let edit = |playtest: Option<&str>| Poll {
+        status: Reported { bridge: Some(CLIENT_BRIDGE), playtest: playtest.map(str::to_string), ..Reported::default() },
+        ..poll(0, Some(FILE), Context::Edit)
+    };
+    server.report_bridge(1, edit(Some("play")), None);
+    let status = Reported { bridge: Some(CLIENT_BRIDGE), ..Reported::default() };
+    server.report_bridge(2, Poll { status, ..poll(0, Some(FILE), Context::Server) }, None);
+    let stopping = {
+        let (server, lane) = (Arc::clone(&server), lane.clone());
+        std::thread::spawn(move || server.stop_playtest(&lane))
+    };
+    let stop = server.link.poll(2, None, Duration::from_secs(5)).unwrap();
+    assert_eq!(stop.action, "stop");
+    // Another session's Luau for that server comes meanwhile, and is handed with stop's answer as
+    // the server ends.
+    let luau = {
+        let (server, lane) = (Arc::clone(&server), lane.clone());
+        let call = RunLuau {
+            code: "return 1".into(),
+            context: LuauContext::Server,
+            player: None,
+            game: false,
+            timeout: Some(60),
+        };
+        std::thread::spawn(move || (Instant::now(), server.run_luau(&lane, &call)))
+    };
+    // Queued behind stop: its 60 s come on top of stop's.
+    assert!(server.wait_until(Duration::from_secs(5), || server.link.backlog(2) > Duration::from_secs(60)));
+    let handed = server.link.poll(2, Some((stop.id, Ok(json!(null)))), Duration::ZERO).unwrap();
+    assert_eq!(handed.action, "luau");
+    // Stop lets go of the server before its Studio reports the playtest over.
+    assert!(server.wait_until(Duration::from_secs(5), || !server.lock().bridges.contains_key(&2)));
+    server.report_bridge(1, edit(None), None);
+    stopping.join().unwrap().unwrap();
+    let (started, ran) = luau.join().unwrap();
+    assert_eq!(ran.unwrap_err(), PLAYTEST_ENDED);
+    assert!(started.elapsed() < Duration::from_secs(10), "not after its whole wait");
+}
+
+#[test]
 fn in_team_create_a_studio_locked_out_does_not_sync() {
     let (_dir, server, _host, lane) = hangar_lane();
     let locked = Poll { locked_by: Some("Alex Rivera".into()), ..bridge6(0, Some(FILE), Context::Edit) };
@@ -1573,6 +1647,59 @@ fn pruning_waits_out_a_long_command_and_stops_with_the_server() {
     server.keep_pruning();
     server.shutdown();
     assert!(server.wait_until(Duration::from_secs(5), || Arc::strong_count(&server) == 1), "its thread ends");
+}
+
+#[test]
+fn a_studio_frozen_applying_a_large_hydrate_or_patch_is_not_taken_for_gone() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    let ago =
+        |server: &Arc<Server>, bridge: u64, by: Duration| server.lock().bridges.get_mut(&bridge).unwrap().seen -= by;
+    let hydrated = Some(Hydrated { matched: 2, missing: 0, extra: 0 });
+    server.report_bridge(1, synced(None), None);
+    server.report_bridge(2, synced(None), None);
+    assert_eq!(next(&server, 2).unwrap().0, "hydrate");
+    // Studio applies the hydrate without polling for longer than an idle bridge may stay silent.
+    ago(&server, 2, BRIDGE_TTL * 2);
+    server.prune();
+    assert!(server.lock().bridges.contains_key(&2), "still applying");
+    server.report_bridge(2, Poll { hydrated, ..synced(None) }, None);
+    assert_eq!(next(&server, 2), None, "matched once, not again");
+    // A large patch alike.
+    edit(&server, &lane, "print(2)");
+    assert_eq!(next(&server, 2).unwrap().0, "sync");
+    ago(&server, 2, BRIDGE_TTL * 2);
+    server.prune();
+    server.report_bridge(2, synced(Some(1)), None);
+    assert_eq!(next(&server, 2), None);
+    assert_eq!(aimed(Some(2), || server.synced(&lane)), Ok(true));
+    // One silent with nothing to apply has gone, and so has one silent far past any apply.
+    ago(&server, 2, BRIDGE_TTL * 2);
+    server.prune();
+    assert!(!server.lock().bridges.contains_key(&2));
+    assert_eq!(next(&server, 1).unwrap().0, "sync");
+    ago(&server, 1, APPLYING_TTL);
+    server.prune();
+    assert!(!server.lock().bridges.contains_key(&1));
+}
+
+#[test]
+fn a_reloaded_plugins_old_bridge_goes_at_the_idle_limit_mid_hydrate() {
+    let (_dir, server, host, _lane) = hangar_lane();
+    host.processes.lock().unwrap().extend([(1, (100, 100)), (2, (100, 100)), (3, (300, 300)), (9, (900, 900))]);
+    // The first Studio opened the place file Hangar built; the others match with a hydrate.
+    server.report_bridge(9, synced(None), None);
+    server.report_bridge(1, synced(None), None);
+    server.report_bridge(3, synced(None), None);
+    assert_eq!(next(&server, 1).unwrap().0, "hydrate");
+    assert_eq!(next(&server, 3).unwrap().0, "hydrate");
+    // Its Studio reloads the plugin mid-hydrate: the old bridge never polls again.
+    server.report_bridge(2, synced(None), None);
+    for bridge in [1, 3] {
+        server.lock().bridges.get_mut(&bridge).unwrap().seen -= BRIDGE_TTL * 2;
+    }
+    server.prune();
+    let bridges = server.lock().bridges.keys().copied().collect::<HashSet<_>>();
+    assert_eq!(bridges, HashSet::from([2, 3, 9]), "another Studio's applying bridge stays");
 }
 
 #[test]

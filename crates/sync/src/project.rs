@@ -300,6 +300,8 @@ impl Meta {
 pub(crate) struct JsonModel {
     pub name: Option<String>,
     pub class_name: String,
+    /// The id Rojo references resolve against; Rojo reads it on the file's root only.
+    pub id: Option<String>,
     pub properties: Map<String, Value>,
     pub attributes: Map<String, Value>,
     pub children: Vec<JsonModel>,
@@ -317,6 +319,7 @@ impl JsonModel {
         Ok(JsonModel {
             name: get("name", "Name").map(|v| string(v, "name")).transpose()?,
             class_name: string(get("className", "ClassName").ok_or("a model has no \"className\"")?, "className")?,
+            id: map.get("id").map(|v| string(v, "id")).transpose()?,
             properties: get("properties", "Properties")
                 .map(|v| object(v, "properties"))
                 .transpose()?

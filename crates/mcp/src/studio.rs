@@ -514,26 +514,32 @@ fn simulated(result: &Value) -> String {
 }
 
 /// A code result in a playtest run's answer: "<who> returned 3", what it printed, or why it failed.
+/// Cut as `luau` cuts a run's, so the rest of the answer (other results, the playtest's Output)
+/// stays within the reply.
 fn ran(out: &mut String, who: &str, ran: Result<LuauResult, String>) {
+    let cut = |text: String| crate::tools::capped(text, MAX_VALUE, "Return less, or a part at a time.");
     match ran {
         Ok(result) => {
-            match (result.ok, &result.value) {
-                (true, Value::Null) => _ = write!(out, "\n{who} returned nothing."),
-                (true, Value::String(text)) if text.contains('\n') => _ = write!(out, "\n{who} returned:\n{text}"),
-                (true, value) => _ = write!(out, "\n{who} returned {value}"),
-                (false, value) => {
-                    let _ = write!(out, "\n{who} failed: {}", value.as_str().map_or(value.to_string(), str::to_string));
-                }
-            }
+            let said = match (result.ok, &result.value) {
+                (true, Value::Null) => format!("{who} returned nothing."),
+                (true, Value::String(text)) if text.contains('\n') => format!("{who} returned:\n{text}"),
+                (true, value) => format!("{who} returned {value}"),
+                (false, value) => format!("{who} failed: {}", value.as_str().map_or(value.to_string(), str::to_string)),
+            };
+            let _ = write!(out, "\n{}", cut(said));
             // What the code printed comes back with its result, not in the playtest's Output.
             if !result.output.is_empty() {
+                let shown = &result.output[result.output.len().saturating_sub(OUTPUT_LINES as usize)..];
                 let _ = write!(out, "\n{who} printed:");
-                for line in &result.output {
+                if shown.len() < result.output.len() {
+                    let _ = write!(out, "\n(Only the last {} of {} printed lines.)", shown.len(), result.output.len());
+                }
+                for line in shown {
                     let _ = write!(out, "\n{}", line.text);
                 }
             }
         }
-        Err(error) => _ = write!(out, "\n{who} did not run: {error}"),
+        Err(error) => _ = write!(out, "\n{}", cut(format!("{who} did not run: {error}"))),
     }
 }
 
@@ -2002,6 +2008,37 @@ mod tests {
         assert!(text.contains("\n(Only the last 200 of 250 printed lines.)\nline 51\n"));
         assert!(text.ends_with("\nline 250") && !text.contains("\nline 50\n"));
         assert!(text.len() < MAX_VALUE + 4000);
+    }
+
+    #[test]
+    fn a_playtest_runs_code_results_are_cut_as_run_luau_cuts_them() {
+        let printed = |n: usize| OutputLine {
+            seq: n as u64,
+            level: Level::Output,
+            context: LuauContext::Server,
+            text: format!("line {n}"),
+            plugin: false,
+        };
+        let output = (1..=5000).map(printed).collect();
+        let result = LuauResult { ok: true, value: json!(1), output, wrote: None, unverified: None };
+        let mut out = String::new();
+        ran(&mut out, "Server code", Ok(result));
+        assert!(
+            out.starts_with("\nServer code returned 1\nServer code printed:\n(Only the last 200 of 5000"),
+            "{out:.200}"
+        );
+        assert!(out.ends_with("\nline 5000") && !out.contains("\nline 4800\n"));
+        // A failure carries everything the code printed; it is cut too.
+        let failed = LuauResult {
+            ok: false,
+            value: json!("x".repeat(200_000)),
+            output: Vec::new(),
+            wrote: None,
+            unverified: None,
+        };
+        let mut out = String::new();
+        ran(&mut out, "Player1's client", Ok(failed));
+        assert!(out.len() < MAX_VALUE + 200 && out.ends_with("Return less, or a part at a time.)"), "{}", out.len());
     }
 
     fn lines(start: usize, end: Option<usize>, text: &str) -> ScriptCall {

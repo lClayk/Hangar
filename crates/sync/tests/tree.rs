@@ -320,6 +320,32 @@ fn a_nested_project_reloads_with_its_own_rules() {
 }
 
 #[test]
+fn a_missing_optional_path_leaves_out_only_a_node_with_no_class_of_its_own() {
+    // As Rojo: the node stays when its class comes from $className or its name (a service).
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(
+        &project,
+        r#"{"name": "Game", "tree": {"$className": "DataModel",
+            "ServerStorage": {"$path": {"optional": "storage"}, "Config": {"$className": "Configuration"}},
+            "ReplicatedStorage": {"Assets": {"$className": "Folder", "$path": {"optional": "assets"}},
+                "Generated": {"$path": {"optional": "generated"}}}}}"#,
+    );
+    let mut tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    assert!(has(&tree, "ServerStorage/Config"));
+    assert!(has(&tree, "ReplicatedStorage/Assets"));
+    assert!(!has(&tree, "ReplicatedStorage/Generated"));
+
+    // Made later, it fills the node in.
+    std::fs::create_dir(dir.path().join("assets")).unwrap();
+    write(&dir.path().join("assets/Icon.txt"), "icon");
+    let patch = tree.refresh(&[dir.path().join("assets")]).unwrap();
+    assert_eq!(patch.added.len(), 1);
+    assert!(has(&tree, "ReplicatedStorage/Assets/Icon"));
+}
+
+#[test]
 fn a_bad_file_keeps_its_last_good_content() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());
@@ -854,6 +880,76 @@ fn model_file_references_reach_new_and_replaced_instances() {
         assert!(set.contains(&(at(referrer), property.into(), chassis.clone())), "{referrer}: {set:?}");
     }
     assert!(set.contains(&(at("Workspace/Car/Wheel/Weld"), "Part0".into(), chassis.clone())), "{set:?}");
+}
+
+#[test]
+fn a_model_file_child_without_a_name_is_named_after_its_class() {
+    // As Rojo names it; the file used to fail whole.
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(&project, r#"{"name": "Game", "tree": {"$className": "Folder", "Src": {"$path": "src"}}}"#);
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    let model =
+        r#"{"className": "Model", "children": [{"className": "Humanoid"}, {"name": "Head", "className": "Part"}]}"#;
+    write(&dir.path().join("src/Npc.model.json"), model);
+    let tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    assert!(has(&tree, "Src/Npc/Humanoid") && has(&tree, "Src/Npc/Head"));
+}
+
+#[test]
+fn a_model_files_id_is_what_rojo_references_point_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(
+        &project,
+        r#"{"name": "Game", "tree": {"$className": "Folder", "Src": {"$path": "src"},
+            "Link": {"$className": "ObjectValue", "$attributes": {"Rojo_Target_Value": "door"}}}}"#,
+    );
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    write(&dir.path().join("src/Door.model.json"), r#"{"className": "Part", "id": "door"}"#);
+    let tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let dom = common::read(&tree.build(Format::Rbxm).unwrap());
+    let door = dom.descendants().find(|i| i.name == "Door").unwrap().referent();
+    let link = dom.descendants().find(|i| i.name == "Link").unwrap();
+    assert_eq!(link.properties.get(&"Value".into()), Some(&Variant::Ref(door)));
+}
+
+#[test]
+fn a_csv_leaves_out_rows_without_a_key_or_source_and_unnamed_columns_as_rojo_does() {
+    // A spreadsheet's export often ends in rows of bare commas, or a trailing comma on each line.
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(&project, r#"{"name": "Game", "tree": {"$className": "Folder", "Src": {"$path": "src"}}}"#);
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    write(&dir.path().join("src/Strings.csv"), "Key,Source,Context,Example,de,\nHi,Hello,,,Hallo,x\n,,,,Nur,\n,,,,,\n");
+    let tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let dom = common::read(&tree.build(Format::Rbxm).unwrap());
+    let table = dom.descendants().find(|i| i.name == "Strings").unwrap();
+    let contents = match table.properties.get(&"Contents".into()) {
+        Some(Variant::String(contents)) => contents.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(contents, r#"[{"key":"Hi","source":"Hello","values":{"de":"Hallo"}}]"#);
+}
+
+#[test]
+fn an_xml_build_keeps_properties_newer_than_hangar() {
+    // An .rbxmx a newer Studio saved keeps properties Hangar's reflection database lacks: read in
+    // and written out again by an .rbxmx build, as a binary build does.
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(&project, r#"{"name": "Door", "tree": {"$path": "Door.rbxmx"}}"#);
+    let model = r#"<roblox version="4"><Item class="Part" referent="RBX0"><Properties>
+        <string name="Name">Door</string><string name="FutureHangarProperty">kept</string>
+        </Properties></Item></roblox>"#;
+    write(&dir.path().join("Door.rbxmx"), model);
+    let tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let xml = String::from_utf8(tree.build(Format::Rbxmx).unwrap()).unwrap();
+    assert!(xml.contains("FutureHangarProperty"), "{xml}");
 }
 
 #[test]

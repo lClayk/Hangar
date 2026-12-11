@@ -47,6 +47,9 @@ const OUTPUT_READ_MAX: u32 = 500;
 /// A bridge polls again as soon as its poll is answered; one silent this long, with no poll held and
 /// no command running, has unloaded with its Studio.
 pub const BRIDGE_TTL: Duration = Duration::from_secs(15);
+/// BRIDGE_TTL for a bridge last handed a hydrate or a patch it has not said it applied: Studio
+/// freezes while it applies one, which takes a while for a large place, and polls once done.
+const APPLYING_TTL: Duration = Duration::from_secs(120);
 /// How long a bridge's poll waits for a command or a sync before the bridge reports again. Commands
 /// and syncs end a held poll at once, and so does the bridge when what it reports changes (POST
 /// /wake, WAKE_BRIDGE), so the hold only bounds how often an idle Studio and the host wake. Well
@@ -83,6 +86,8 @@ pub const SYNC_BRIDGE: u32 = 4;
 pub const WRITEBACK_BRIDGE: u32 = 5;
 /// The first bridge version that passes on commands to HangarRojo, captures and restores.
 const ROJO_BRIDGE: u32 = 15;
+/// The first bridge version known to answer every hydrate with `hydrated` or `syncError`.
+const HYDRATED_BRIDGE: u32 = 15;
 /// How long Rojo may take to do what it was asked, such as its first sync.
 const ROJO_TIMEOUT: Duration = Duration::from_secs(45);
 /// The first bridge version that syncs into a playtest's server, imports, selects and renders.
@@ -667,6 +672,9 @@ struct Bridge {
     /// The host opened its Studio on Hangar's build of the files (see `Route::opened`), so it has
     /// every property they set, those no sync reaches too (see `kept_note`).
     built: bool,
+    /// A new bridge of its Studio process and mode came (a reloaded plugin): that Studio is not
+    /// frozen applying, so it gets no longer than an idle bridge (see `ttl`).
+    outpaced: bool,
 }
 
 impl Bridge {
@@ -707,6 +715,12 @@ impl Bridge {
     /// its target when either process is unknown.
     fn plays_in(&self, studio: Option<u32>) -> bool {
         studio.is_none() || self.studio.is_none() || self.studio == studio
+    }
+
+    /// How long it may stay silent before it counts as gone (see `live`).
+    fn ttl(&self) -> Duration {
+        let unapplied = self.sync.sent.zip(self.sync.at).is_some_and(|(sent, at)| sent > at);
+        if (self.sync.hydrating || unapplied) && !self.outpaced { APPLYING_TTL } else { BRIDGE_TTL }
     }
 
     /// What the host shows of it.
@@ -1077,7 +1091,7 @@ impl Exit {
 
 /// A bridge polled recently, has a poll held, or is running a command it was handed.
 fn live(id: u64, bridge: &Bridge, link: &Link) -> bool {
-    bridge.seen.elapsed() < BRIDGE_TTL || link.busy(id) || link.holds(id)
+    bridge.seen.elapsed() < bridge.ttl() || link.busy(id) || link.holds(id)
 }
 
 /// The fix for a Studio whose bridge is too old. Studio reloads a plugin whose file changes.
@@ -2490,8 +2504,11 @@ impl Server {
             }
         })?;
         self.link.run(server, "stop", json!({}), COMMAND_TIMEOUT + self.link.backlog(server))?;
-        // It is ending; a playtest started next must not find it while it still counts as live.
+        // It is ending; a playtest started next must not find it while it still counts as live. A
+        // command another call sent it never answers, so it fails now, as when the playtest ends
+        // in Studio (see `report_bridge`).
         self.lock().bridges.remove(&server);
+        self.link.abandon(server, PLAYTEST_ENDED);
         let stopped = self.wait_until(COMMAND_TIMEOUT, || self.lock().playtest(id, edit, &self.link).is_none());
         stopped.then_some(()).ok_or_else(|| format!("The playtest in {id}'s Studio did not stop"))
     }
@@ -3277,6 +3294,7 @@ impl Server {
                 place_refused,
                 selection,
                 built: poll.context == Context::Edit && route.opened,
+                outpaced: false,
             };
             let before = state.bridges.get(&id);
             if before.map(Bridge::shown) != Some(bridge.shown()) {
@@ -3289,6 +3307,15 @@ impl Server {
             }
             let ended = poll.context == Context::Edit && was_playing && bridge.status.playtest.is_none();
             let studio = bridge.pid;
+            // A plugin loads only while its Studio runs Lua, so a bridge new to the server is not
+            // in a Studio frozen applying: the old bridge of its process and mode (a reloaded plugin's)
+            // is gone, not applying.
+            if before.is_none() && studio.is_some() {
+                let context = bridge.context;
+                for b in state.bridges.values_mut().filter(|b| b.pid == studio && b.context == context) {
+                    b.outpaced = true;
+                }
+            }
             let joined = state.bridges.insert(id, bridge).is_none();
             // The playtest its Edit Studio ran is over: its server's bridge goes now, so a playtest
             // started next never takes it for its own while it would still count as live. Another
@@ -3327,7 +3354,7 @@ impl Server {
     fn expire(&self, state: &mut State) -> Vec<Event> {
         let mut events = Vec::new();
         state.bridges.retain(|bridge, b| {
-            let keep = b.seen.elapsed() < BRIDGE_TTL || !self.link.let_go(*bridge);
+            let keep = b.seen.elapsed() < b.ttl() || !self.link.let_go(*bridge);
             if !keep {
                 events.extend(b.studio_event(false));
             }
@@ -3346,7 +3373,7 @@ impl Server {
             let events = self.expire(&mut state);
             let due = |(id, b): (&u64, &Bridge)| match self.link.busy(*id) || self.link.holds(*id) {
                 true => BRIDGE_TTL,
-                false => BRIDGE_TTL.saturating_sub(b.seen.elapsed()),
+                false => b.ttl().saturating_sub(b.seen.elapsed()),
             };
             (events, state.bridges.len() < before, state.bridges.iter().map(due).min())
         };
@@ -3483,8 +3510,14 @@ impl Applied {
     /// one of the current tree's, so once its map is known), and an error, after which it matches
     /// the tree again. Lines for the target's log go to `logs`.
     fn report(mut self, poll: &Poll, revision: u64, logs: &mut Vec<String>) -> Applied {
-        // A bridge applies a hydrate before it polls again; a poll without `hydrated` lost it.
+        // A bridge applies a hydrate before it polls again and says how it went; a poll that says
+        // neither lost it (its answer never arrived), so it matches again.
+        let says = poll.status.bridge.is_some_and(|v| v >= HYDRATED_BRIDGE);
+        let lost = says && self.hydrating && poll.hydrated.is_none() && poll.sync_error.is_none();
         self.hydrating = false;
+        if lost {
+            self.at = None;
+        }
         if let Some(why) = &poll.rematch {
             logs.push(format!("Studio matches the files again: {why}"));
             self.at = None;

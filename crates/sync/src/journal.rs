@@ -6,7 +6,7 @@
 //! [`JOURNAL_BYTES`] in all (the newest always). Use files keeps a copy of what it replaces in
 //! Studio here too ([`keep_in_journal`]).
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How many entries a journal keeps, besides older ones that hold a deleted file: a burst of edits
@@ -49,8 +49,14 @@ impl Journal {
     pub fn save(&mut self, path: &Path) -> std::io::Result<()> {
         let relative = match path.strip_prefix(&self.base) {
             Ok(relative) => relative.to_path_buf(),
-            // Outside the project folder (a `$path` with `..`): kept under its file name.
-            Err(_) => PathBuf::from("outside").join(path.file_name().unwrap_or_default()),
+            // Outside the project folder (a `$path` with `..`): kept under `outside` at its path
+            // from the folder both are in, so two files of one name do not take one place.
+            Err(_) => {
+                let common = self.base.ancestors().find(|a| !a.as_os_str().is_empty() && path.starts_with(a));
+                let rest = common.and_then(|common| path.strip_prefix(common).ok()).unwrap_or(path);
+                let rest = rest.components().filter(|c| matches!(c, Component::Normal(_)));
+                PathBuf::from("outside").join(rest.collect::<PathBuf>())
+            }
         };
         let target = self.entry()?.join(relative);
         copy(path, &target)
@@ -171,6 +177,23 @@ mod tests {
         let at = UNIX_EPOCH + Duration::from_millis(1_764_512_701_123);
         assert_eq!(stamp(at), "20251130-142501-123");
         assert_eq!(stamp(UNIX_EPOCH), "19700101-000000-000");
+    }
+
+    #[test]
+    fn files_outside_the_project_folder_with_one_name_are_both_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        for lib in ["a", "b"] {
+            std::fs::create_dir_all(disk.path().join(lib)).unwrap();
+            std::fs::write(disk.path().join(lib).join("Util.luau"), lib).unwrap();
+        }
+        // `$path`s with `..` from the game's folder.
+        let mut journal = Journal::new(root.path(), &disk.path().join("game"));
+        journal.save(&disk.path().join("a/Util.luau")).unwrap();
+        journal.save(&disk.path().join("b/Util.luau")).unwrap();
+        let entry = journal.entry.clone().unwrap();
+        assert_eq!(std::fs::read_to_string(entry.join("outside/a/Util.luau")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(entry.join("outside/b/Util.luau")).unwrap(), "b");
     }
 
     #[test]

@@ -405,6 +405,7 @@ impl Link {
         inner.queued.remove(&bridge);
         inner.handed.remove(&bridge);
         inner.woken.remove(&bridge);
+        inner.nudged.remove(&bridge);
         inner.polled.remove(&bridge);
         true
     }
@@ -597,8 +598,10 @@ mod tests {
         let command = link.poll(7, None, Duration::from_secs(5)).unwrap();
         link.poll(7, Some((command.id, Ok(json!(1)))), Duration::ZERO);
         assert_eq!(caller.join().unwrap(), Ok(json!(1)));
+        link.nudge(7);
         assert!(link.let_go(7));
-        assert!(!link.lock().polled.contains_key(&7));
+        let inner = link.lock();
+        assert!(!inner.polled.contains_key(&7) && !inner.nudged.contains(&7));
     }
 
     #[test]

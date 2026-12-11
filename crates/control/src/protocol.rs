@@ -53,6 +53,27 @@ fn user_id_opt<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Opti
     id.map(|id| user_id(id).map_err(serde::de::Error::custom)).transpose()
 }
 
+/// A list from a newer host, without the entries this build cannot read (an action, guidance block
+/// or sync mode added since), so an older HangarMCP still registers after Hangar updates.
+fn known<'de, D: serde::Deserializer<'de>, T: DeserializeOwned>(deserializer: D) -> Result<Vec<T>, D::Error> {
+    let values = Vec::<Value>::deserialize(deserializer)?;
+    Ok(values.into_iter().filter_map(|value| serde_json::from_value(value).ok()).collect())
+}
+
+/// `known` for a map: the entries whose key this build can read.
+fn known_keys<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: DeserializeOwned + Ord,
+    V: DeserializeOwned,
+{
+    let entries = BTreeMap::<String, Value>::deserialize(deserializer)?;
+    let read = |(key, value): (String, Value)| {
+        Some((serde_json::from_value(Value::String(key)).ok()?, serde_json::from_value(value).ok()?))
+    };
+    Ok(entries.into_iter().filter_map(read).collect())
+}
+
 /// One request type and the reply it gets.
 pub trait Call: Serialize + DeserializeOwned {
     /// The call's name on the wire.
@@ -142,13 +163,13 @@ pub struct Registered {
     pub host: HostKind,
     /// The game's experiences and the rules on each, the default one (`Workspace::default_env`)
     /// first. Empty from hosts without Open Cloud.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known")]
     pub sides: Vec<Side>,
     /// The game's places, as `places` lists them. Empty from hosts without places.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known")]
     pub places: Vec<PlaceInfo>,
     /// The guidance blocks the user rewrote; the rest read Hangar's text (`Block::default_text`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_keys")]
     pub guidance: BTreeMap<Block, String>,
     /// The session's folder is in no game: no places, tasks or Open Cloud, only the Studio tools on
     /// the Studios connected to the app (`ListStudios`). `workspace` is empty then, or names the
@@ -166,13 +187,14 @@ pub struct Registered {
 pub struct Side {
     pub env: Env,
     /// The rule for each action, in `Action::ALL` order.
+    #[serde(deserialize_with = "known")]
     pub rules: Vec<(Action, Rule)>,
     /// Whether a key reaches it; without one every cloud call there fails.
     #[serde(default)]
     pub key: bool,
     /// Actions its rules let agents try that no key reaching it has the scope for
     /// (`Workspace::gaps`), in `Action::ALL` order.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known")]
     pub missing: Vec<Action>,
 }
 
@@ -1937,6 +1959,34 @@ mod tests {
         assert_eq!(serde_json::to_value(&line).unwrap()["level"], "output");
         assert_eq!(serde_json::to_value(line).unwrap()["context"], "server");
         assert_eq!(serde_json::to_value(Studio::Hidden).unwrap(), "hidden");
+    }
+
+    #[test]
+    fn a_registration_from_a_newer_host_skips_what_this_build_does_not_know() {
+        // An action, a rule, a guidance block and a sync mode added after this build, as an older
+        // HangarMCP still running after Hangar updated reads them when it registers again.
+        let place = |mode: Value| json!({"name": "Lobby", "ids": {"live": 1}, "folder": "C:/MyGame", "mode": mode, "sync": "off", "lanes": 0});
+        let wire = json!({
+            "session": 3, "workspace": "MyGame", "skills": [], "host": "app",
+            "sides": [
+                {"env": "test", "key": true, "rules": [["read_datastore", "allow"], ["delete_universe", "allow"],
+                    ["publish", "sometimes"]], "missing": ["delete_universe", "publish"]},
+                {"env": "staging", "rules": []},
+            ],
+            "places": [place(json!("hangar")), place(json!("lune"))],
+            "guidance": {"studio": "Mine.", "new_block": "Theirs."},
+        });
+        let registered: Registered = serde_json::from_value(wire).unwrap();
+        assert_eq!(registered.session, SessionId(3));
+        let [side] = registered.sides.as_slice() else { panic!("{:?}", registered.sides) };
+        assert_eq!((side.env, side.key), (Env::Test, true));
+        assert_eq!(side.rules, [(Action::ReadData, Rule::Allow)]);
+        assert_eq!(side.missing, [Action::Publish]);
+        assert_eq!(registered.places.len(), 1);
+        assert_eq!(registered.guidance, BTreeMap::from([(Block::Studio, "Mine.".to_string())]));
+        // What this build writes reads back whole.
+        let back: Registered = serde_json::from_value(serde_json::to_value(&registered).unwrap()).unwrap();
+        assert_eq!(back, registered);
     }
 
     #[test]

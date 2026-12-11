@@ -367,6 +367,14 @@ impl Tree {
     }
 }
 
+/// The ids of `node` (the instance `id`) and everything in it.
+fn replaced(node: &Node, id: &str, out: &mut HashSet<Id>) {
+    out.insert(id.to_string());
+    for (child, child_id) in node.children.iter().zip(child_ids(id, &node.children)) {
+        replaced(child, &child_id, out);
+    }
+}
+
 /// Pairs the ids of an instance before and after a rename or move, children matched by name and
 /// class in order.
 fn match_nodes(old: &Node, old_id: &str, new: &Node, new_id: &str, out: &mut Vec<(Id, Id)>) {
@@ -481,10 +489,11 @@ enum Op {
     Delete {
         path: PathBuf,
     },
-    /// Move `from` to `dir/name`, both seen through the moves done before it.
+    /// Move `from` to `dir/name`, both seen through the moves done before it; without `dir`, a
+    /// rename in the folder `from` is in by then, which a move of this batch may have changed.
     Move {
         from: PathBuf,
-        dir: PathBuf,
+        dir: Option<PathBuf>,
         name: String,
     },
 }
@@ -501,7 +510,9 @@ struct ModelEdit {
     sources: HashMap<Id, String>,
     names: HashMap<Id, String>,
     removed: HashSet<Id>,
-    added: HashMap<Id, Vec<Node>>,
+    /// New children by parent, each with the id it had when it moved here from elsewhere in the
+    /// file: the batch's edits to it and what is in it name those ids.
+    added: HashMap<Id, Vec<(Node, Option<Id>)>>,
     /// The first file index no instance of the file has, once one was handed out.
     next: Option<u32>,
 }
@@ -524,6 +535,10 @@ enum Follow {
 /// Why nothing is written to roblox-ts output (`Tree::is_compiled`), shown beside its folder.
 const COMPILED: &str = "roblox-ts compiles this folder from the .ts sources, and rbxtsc overwrites what is written \
                         there; edit the .ts sources instead";
+
+/// Why a reference of an instance written new where it moved is not written.
+const REPLACED: &str = "it moved where its files are written new from Studio's copy, which keeps no references to \
+                        other instances; set them again";
 
 /// Why a `Left` change is not written.
 const LEFT: &str = "it moved where the files do not own new instances (under $ignoreUnknownInstances, or under an \
@@ -554,6 +569,11 @@ struct Plan<'a> {
     in_project: Vec<Skipped>,
     /// How what this batch deletes was laid out (see `Former`).
     forgotten: Vec<Former>,
+    /// Instances written new from Studio's copy where they moved, and what is in them.
+    replaced: HashSet<Id>,
+    /// Meta files moved with their instance's file. Whether one is there to move is known only
+    /// once the batch is planned: a later change may write it new, or delete it.
+    metas: HashSet<PathBuf>,
     /// The `Rojo_Id`s this batch gives instances, by id.
     new_ids: HashMap<Id, String>,
     /// Each parent's child ids in the tree as it is (see `Plan::child_set`).
@@ -594,6 +614,8 @@ impl<'a> Plan<'a> {
             skipped: Vec::new(),
             in_project: Vec::new(),
             forgotten: Vec::new(),
+            metas: HashSet::new(),
+            replaced: HashSet::new(),
             new_ids: HashMap::new(),
             child_sets: HashMap::new(),
             inserted: Vec::new(),
@@ -669,6 +691,13 @@ impl<'a> Plan<'a> {
     fn change(&mut self, index: usize, change: &Change) -> bool {
         let refusals = self.skipped.len() + self.in_project.len();
         let result = match change {
+            // Written new from Studio's copy where it moved, which holds these as Studio has them.
+            Change::Source { id, .. } | Change::Name { id, .. } | Change::Properties { id, .. }
+                if self.replaced.contains(id) =>
+            {
+                Ok(())
+            }
+            Change::Refs { id, .. } if self.replaced.contains(id) => Err(REPLACED.into()),
             Change::Source { id, source } => self.source(id, source),
             Change::Name { id, name } => self.name(id, name),
             Change::Properties { id, model } => self.properties(id, model.as_deref()),
@@ -860,9 +889,7 @@ impl<'a> Plan<'a> {
                 *properties = json!({});
             }
             let properties = properties.as_object_mut().expect("just made an object");
-            for legacy in legacy_keys(class, &key) {
-                properties.remove(legacy);
-            }
+            properties.retain(|other, _| !holds_as(class, other, &key));
             match value.as_ref().map(|v| (v, json_value(class, &key, v))) {
                 None => drop(properties.remove(&key)),
                 Some((_, Some(json))) => drop(properties.insert(key, json)),
@@ -955,13 +982,14 @@ impl<'a> Plan<'a> {
                 if file_for(&node.name, suffix).is_ok() {
                     file_for(new, suffix)?;
                 }
-                let renamed = format!("{new}{suffix}");
-                self.rename(id, &file, renamed)?;
                 let meta = meta_for(node, &file);
+                let ending = meta.file_name().and_then(|n| n.to_str()?.strip_prefix(node.name.as_str()));
+                let meta_name = format!("{new}{}", ending.unwrap_or(".meta.json"));
                 if meta.is_file() {
-                    let ending = meta.file_name().and_then(|n| n.to_str()?.strip_prefix(node.name.as_str()));
-                    self.rename(id, &meta, format!("{new}{}", ending.unwrap_or(".meta.json")))?;
+                    self.free(&meta, &meta_name)?;
                 }
+                self.rename(id, &file, format!("{new}{suffix}"))?;
+                self.rename_meta(id, meta, meta_name);
             }
             Where::Dir(dir) => self.rename(id, &dir, new.to_string())?,
             Where::Project => return Err(self.declared()),
@@ -973,18 +1001,44 @@ impl<'a> Plan<'a> {
     }
 
     fn rename(&mut self, id: &str, from: &Path, name: String) -> Result<(), String> {
-        let to = from.with_file_name(&name);
-        if to.exists() && !file_name(from).eq_ignore_ascii_case(&name) {
-            return Err(format!("{} already exists", self.shown(&to)));
-        }
-        let dir = from.parent().unwrap_or(Path::new("")).to_path_buf();
-        self.renames.push((self.tree.depth(id), Op::Move { from: from.to_path_buf(), dir, name }));
+        self.free(from, &name)?;
+        self.renames.push((self.tree.depth(id), Op::Move { from: from.to_path_buf(), dir: None, name }));
         Ok(())
     }
 
+    /// Whether `from` can be renamed `name`: nothing else is there.
+    fn free(&self, from: &Path, name: &str) -> Result<(), String> {
+        let to = from.with_file_name(name);
+        match taken(from, &to) {
+            true => Err(format!("{} already exists", self.shown(&to))),
+            false => Ok(()),
+        }
+    }
+
+    /// Rename the meta file of an instance renamed in this batch, if the batch leaves one there
+    /// (see `metas`): a change after the rename may write it first.
+    fn rename_meta(&mut self, id: &str, meta: PathBuf, name: String) {
+        self.metas.insert(meta.clone());
+        self.renames.push((self.tree.depth(id), Op::Move { from: meta, dir: None, name }));
+    }
+
+    /// Look for the instance `id` under `parent` named `name` once written. Moved and renamed in
+    /// one batch, it is looked for where it went, by its new name.
     fn follow_move(&mut self, id: &str, node: &Node, parent: Id, name: &str) {
         let Some(old) = self.tree.shared(id) else { return };
         let before = self.child_set(&parent);
+        let moved = self.tree.parent_id(id) != Some(parent.as_str());
+        for follow in &mut self.follows {
+            if let Follow::Moved { old_id, parent: to, name: called, before: was, .. } = follow
+                && old_id == id
+            {
+                match moved {
+                    true => (*to, *was) = (parent, before),
+                    false => *called = name.to_string(),
+                }
+                return;
+            }
+        }
         let depth = self.tree.depth(id);
         let (old_id, class, name) = (id.to_string(), node.class.clone(), name.to_string());
         self.follows.push(Follow::Moved { old, old_id, parent, name, class, before, depth });
@@ -1045,7 +1099,7 @@ impl<'a> Plan<'a> {
                     let first = self.next_index(&file, &model_root, count);
                     reindex(&mut node, &file, first);
                 }
-                self.model(&file, &model_root).added.entry(parent.into()).or_default().push(node);
+                self.model(&file, &model_root).added.entry(parent.into()).or_default().push((node, None));
                 Ok(())
             }
             Where::Project => Err(format!("its parent is declared in {}", self.shown(&self.tree.project_file))),
@@ -1195,11 +1249,12 @@ impl<'a> Plan<'a> {
         if dir.exists() {
             return Err(format!("{} already exists", self.shown(&dir)));
         }
-        self.push(ADD, Op::Move { from: file.to_path_buf(), dir: dir.clone(), name: format!("init{suffix}") });
+        let to = Some(dir.clone());
+        self.push(ADD, Op::Move { from: file.to_path_buf(), dir: to.clone(), name: format!("init{suffix}") });
+        // A change after this one may write it first (see `metas`).
         let meta = meta_for(node, file);
-        if meta.is_file() || self.written.contains(&meta) {
-            self.push(ADD, Op::Move { from: meta, dir: dir.clone(), name: "init.meta.json".into() });
-        }
+        self.metas.insert(meta.clone());
+        self.push(ADD, Op::Move { from: meta, dir: to, name: "init.meta.json".into() });
         self.converted.insert(id.into(), dir.clone());
         self.inserted.push(Inserted::Converted(id.into()));
         Ok(dir)
@@ -1276,8 +1331,7 @@ impl<'a> Plan<'a> {
                 None if former == Some(Form::Xml) => {
                     let path = dir.join(file_for(name, ".rbxmx")?);
                     self.claim(&path)?;
-                    let mut bytes = Vec::new();
-                    rbx_xml::to_writer_default(&mut bytes, dom, &[r]).map_err(|e| format!("could not write: {e}"))?;
+                    let bytes = dom::write_xml(dom, &[r]).map_err(|e| format!("could not write: {e}"))?;
                     self.push(ADD, Op::Write { path, bytes });
                 }
                 Some(json) => {
@@ -1358,14 +1412,24 @@ impl<'a> Plan<'a> {
         let old_parent = tree.parent_id(id).unwrap_or_default();
         if let (Some(path), Where::Dir(dir)) = (whole, &to) {
             let name = file_name(&path);
-            if dir.join(&name).exists() {
-                return Err(format!("{} already exists", self.shown(&dir.join(&name))));
-            }
             let meta = meta_for(node, &path);
-            let has_meta = matches!(from, Where::File(_)) && meta.is_file();
-            self.push(MOVE, Op::Move { from: path, dir: dir.clone(), name });
-            if has_meta {
-                self.push(MOVE, Op::Move { name: file_name(&meta), from: meta, dir: dir.clone() });
+            let file = matches!(from, Where::File(_));
+            // Claimed, so another move or a new instance of this batch cannot land on it: a move
+            // replaces what is there.
+            let mark = self.mark();
+            let claimed = self.claim(&dir.join(&name));
+            if let Err(error) = claimed.and_then(|()| match file && meta.is_file() {
+                true => self.claim(&dir.join(file_name(&meta))),
+                false => Ok(()),
+            }) {
+                self.back_to(mark);
+                return Err(error);
+            }
+            self.push(MOVE, Op::Move { from: path, dir: Some(dir.clone()), name });
+            if file {
+                // A change after the move may write it first (see `metas`).
+                self.metas.insert(meta.clone());
+                self.push(MOVE, Op::Move { name: file_name(&meta), from: meta, dir: Some(dir.clone()) });
             }
             self.shifts(old_parent, Some(id));
             self.shifts(parent, None);
@@ -1380,7 +1444,7 @@ impl<'a> Plan<'a> {
         {
             let edit = self.model(file, root);
             edit.removed.insert(id.into());
-            edit.added.entry(parent.into()).or_default().push(Node::clone(&shared));
+            edit.added.entry(parent.into()).or_default().push((Node::clone(&shared), Some(id.into())));
             self.shifts(old_parent, Some(id));
             self.shifts(parent, None);
             self.follow_move(id, node, parent.into(), &node.name.clone());
@@ -1392,7 +1456,12 @@ impl<'a> Plan<'a> {
         // Its files cannot simply move: write it new where it went, then remove it where it was,
         // so it is not removed when it cannot be written.
         self.added(index, parent, model, false)?;
-        self.removed(id)
+        self.removed(id)?;
+        // The batch's later edits to it and what is in it are in Studio's copy.
+        if let Some(node) = self.tree.shared(id) {
+            replaced(&node, id, &mut self.replaced);
+        }
+        Ok(())
     }
 
     /// Every operation in order, with model files rewritten last.
@@ -1435,12 +1504,24 @@ impl<'a> Plan<'a> {
             }
         }
         self.renames.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
-        let ops = std::mem::take(&mut self.phases)
-            .into_iter()
-            .flatten()
-            .chain(self.renames.drain(..).map(|(_, op)| op))
-            .chain(models)
+        let mut ops: Vec<Op> = std::mem::take(&mut self.phases).into_iter().flatten().collect();
+        ops.extend(self.renames.drain(..).map(|(_, op)| op));
+        // A meta file moves only if the batch leaves one: written, or there and not deleted.
+        let left: HashMap<PathBuf, bool> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Write { path, .. } if self.metas.contains(path) => Some((path.clone(), true)),
+                Op::Delete { path } if self.metas.contains(path) => Some((path.clone(), false)),
+                _ => None,
+            })
             .collect();
+        ops.retain(|op| match op {
+            Op::Move { from, .. } if self.metas.contains(from) => {
+                left.get(from).copied().unwrap_or_else(|| from.is_file())
+            }
+            _ => true,
+        });
+        ops.extend(models);
         (ops, self.follows, self.siblings, self.skipped)
     }
 }
@@ -1451,7 +1532,8 @@ impl<'a> Plan<'a> {
 fn own_content(root: &mut Node, file: &Path) {
     root.children.retain(|child| !child.declared);
     let read = |bytes: Vec<u8>| match file_name(file).ends_with(".rbxmx") {
-        true => rbx_xml::from_reader_default(bytes.as_slice()).map_err(|e| e.to_string()),
+        // As the loader reads it, keeping properties the reflection database does not know.
+        true => crate::snapshot::read_xml(&bytes),
         false => dom::read_binary(&bytes),
     };
     let own = std::fs::read(file).ok().and_then(|bytes| read(bytes).ok()).and_then(|dom| from_dom(&dom).ok());
@@ -1507,7 +1589,16 @@ fn apply(node: &mut Node, id: &str, edit: &ModelEdit) {
             node.children.push(child);
         }
     }
-    node.children.extend(edit.added.get(id).into_iter().flatten().cloned().map(Arc::new));
+    node.children.extend(edit.added.get(id).into_iter().flatten().map(|added| Arc::new(arrived(added, edit))));
+}
+
+/// A child added by a model file's edits, with the edits to it applied when it moved there.
+fn arrived((node, moved): &(Node, Option<Id>), edit: &ModelEdit) -> Node {
+    let mut node = node.clone();
+    if let Some(id) = moved {
+        apply(&mut node, id, edit);
+    }
+    node
 }
 
 fn children_of(json: &Value) -> Option<&Vec<Value>> {
@@ -1554,9 +1645,7 @@ fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &
         let properties_key = key(map, "properties", "Properties");
         let properties = map.entry(properties_key).or_insert_with(|| json!({}));
         let Some(properties) = properties.as_object_mut() else { continue };
-        for legacy in legacy_keys(&node.class, &property) {
-            properties.remove(legacy);
-        }
+        properties.retain(|other, _| !holds_as(&node.class, other, &property));
         match value.map(|v| json_value(&node.class, &property, &v)) {
             None => drop(properties.remove(&property)),
             Some(Some(json)) => drop(properties.insert(property, json)),
@@ -1585,7 +1674,7 @@ fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &
     if let Some(added) = edit.added.get(id).filter(|added| !added.is_empty()) {
         let children = map.entry(children_key).or_insert_with(|| json!([]));
         if let Some(children) = children.as_array_mut() {
-            children.extend(added.iter().map(|n| node_json(n, false, lost)));
+            children.extend(added.iter().map(|added| node_json(&arrived(added, edit), false, lost)));
         }
     }
 }
@@ -1614,12 +1703,9 @@ fn content_hash(bytes: &[u8]) -> u64 {
 
 /// `bytes` for the text file at `path`, with the line endings its `old` content had: Studio and
 /// serde write LF, so a file checked out with CRLF keeps CRLF. Binary files and new files are
-/// written as they are.
+/// written as they are, and so is a `.txt` StringValue's text, which is its Value as it is.
 fn keep_line_endings(path: &Path, old: &[u8], bytes: Vec<u8>) -> Vec<u8> {
-    let text = matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("lua" | "luau" | "json" | "rbxmx" | "txt" | "csv" | "toml" | "md")
-    );
+    let text = matches!(path.extension().and_then(|e| e.to_str()), Some("lua" | "luau" | "json" | "rbxmx"));
     if !text || !old.windows(2).any(|w| w == b"\r\n") {
         return bytes;
     }
@@ -1725,8 +1811,11 @@ impl Run<'_> {
             }
             Op::Move { from, dir, name } => {
                 let from = self.now(&from);
-                let to = self.now(&dir).join(&name);
-                if to.exists() && !file_name(&from).eq_ignore_ascii_case(&name) {
+                let to = match dir {
+                    Some(dir) => self.now(&dir).join(&name),
+                    None => from.with_file_name(&name),
+                };
+                if taken(&from, &to) {
                     return Err((to, "already exists".into()));
                 }
                 if let Some(parent) = to.parent() {
@@ -1782,23 +1871,11 @@ fn carried(class: &str, property: &str) -> bool {
             .is_some_and(|(_, d)| matches!(d.scriptability, Scriptability::ReadWrite | Scriptability::Read))
 }
 
-/// The keys a property had before the reflection database migrated it (`BrickColor` for `Color`),
-/// which a file must not keep beside it.
-fn legacy_keys(class: &str, property: &str) -> Vec<&'static str> {
-    let db = value::database();
-    let mut out = Vec::new();
-    let mut current = db.classes.get(class);
-    while let Some(descriptor) = current {
-        for (name, found) in &descriptor.properties {
-            if let PropertyKind::Canonical { serialization: PropertySerialization::Migrate(migration) } = &found.kind
-                && migration.new_property_names().contains(&property)
-            {
-                out.push(*name);
-            }
-        }
-        current = descriptor.superclass.and_then(|s| db.classes.get(s));
-    }
-    out
+/// Whether a file's key `other` is kept as `property`: a key the reflection database migrated
+/// (`BrickColor` for `Color`), an alias, or one place files never save (`Enabled` as `Disabled`,
+/// `Position` in `CFrame`). A file must not keep it beside `property`, or it reads back over it.
+fn holds_as(class: &str, other: &str, property: &str) -> bool {
+    other != property && value::saved_as(class, other).is_some_and(|(names, _)| names.iter().any(|n| n == property))
 }
 
 pub(crate) fn default(class: &str, property: &str) -> Option<&'static Variant> {
@@ -2292,6 +2369,21 @@ fn lines(value: &Value, depth: usize, out: &mut String) {
 
 fn shown(base: &Path, path: &Path) -> String {
     path.strip_prefix(base).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
+/// Whether moving `from` to `to` would replace another file or directory. Renaming in case alone
+/// finds the file itself there on a case-insensitive disk, but another one on a case-sensitive
+/// disk, which lists both names.
+fn taken(from: &Path, to: &Path) -> bool {
+    if !to.exists() {
+        return false;
+    }
+    let (old, new) = (file_name(from), file_name(to));
+    if from.parent() != to.parent() || old == new || old.to_lowercase() != new.to_lowercase() {
+        return true;
+    }
+    let mut listed = std::fs::read_dir(to.parent().unwrap_or(Path::new("."))).into_iter().flatten().flatten();
+    listed.any(|entry| entry.file_name().to_string_lossy() == new)
 }
 
 fn file_name(path: &Path) -> String {
