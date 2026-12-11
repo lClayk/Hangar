@@ -770,13 +770,13 @@ fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &m
     rows
 }
 
-/// "live 123456 · test 654321", leaving out an environment without one.
 /// The number a place's element ids end in, unique across games: hover glows are keyed by id, so
 /// two games' first places must not share one (Places with every game shown).
 fn place_key(w: usize, index: usize) -> usize {
     w * 1_000 + index
 }
 
+/// "live 123456 · test 654321", leaving out an environment without one.
 fn place_ids(place: &Place) -> String {
     let ids = hangar_core::Env::ALL
         .into_iter()
