@@ -109,7 +109,8 @@ impl Store {
             workspace.reload_skills();
         }
         // An agent whose workspace is gone, or whose header is unreadable, is left out. Tasks the
-        // user queued before agents named their own work never ran: their files go.
+        // user queued before agents named their own work never ran: their files go (one that
+        // cannot be removed now is left out the same way, never a reason not to load).
         for entry in fs::read_dir(self.sessions()).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.extension() != Some(std::ffi::OsStr::new("jsonl")) {
@@ -121,7 +122,9 @@ impl Store {
                         workspace.agents.push(*agent);
                     }
                 }
-                Some(Saved::Queued) => fs::remove_file(&path)?,
+                Some(Saved::Queued) => {
+                    let _ = fs::remove_file(&path);
+                }
                 None => unreadable(&path),
             }
         }
