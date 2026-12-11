@@ -114,6 +114,12 @@ impl State {
         self.lanes().filter(move |(s, _)| s.game() == Some(workspace)).map(|(_, lane)| lane)
     }
 
+    /// `workspace`'s place `name`, with its game.
+    fn place(&self, workspace: WorkspaceId, name: &str) -> Option<(&Workspace, &hangar_core::Place)> {
+        let w = self.account.workspaces.iter().find(|w| w.id == workspace)?;
+        Some((w, w.places.iter().find(|p| p.name == name)?))
+    }
+
     /// The targets of the lanes of `workspace`'s place `place`.
     fn place_lanes(&self, workspace: WorkspaceId, place: &str) -> Vec<TargetId> {
         self.game_lanes(workspace).filter(|l| l.place == place).map(|l| l.target.clone()).collect()
@@ -1202,16 +1208,14 @@ impl Hub {
     fn apply_flags(&self, workspace: WorkspaceId, name: &str) {
         let found = {
             let state = self.lock();
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            w.and_then(|w| {
-                let place = w.places.iter().find(|p| p.name == name)?;
+            state.place(workspace, name).map(|(w, place)| {
                 let lanes = state.place_lanes(workspace, name);
                 let playtest_sync = place.playtest_sync && state.settings.playtest_sync;
                 // Its test place's Studios are the place's too while it opens the live one, unless it
                 // is protected, which keeps files out of every Studio of the place.
                 let opens_live = w.published_env(place) == Some(Env::Live) && !w.protects(place);
                 let also = place.ids.get(Env::Test).filter(|_| opens_live && w.experience(Env::Test).is_some());
-                Some((place.two_way, w.protects(place), playtest_sync, lanes, also))
+                (place.two_way, w.protects(place), playtest_sync, lanes, also)
             })
         };
         let Some((two_way, protects, playtest_sync, lanes, also)) = found else { return };
@@ -1428,12 +1432,11 @@ impl Hub {
             }
             true => self.place_target(workspace, name).and_then(|id| self.engine.serve(&id).map(drop)),
         };
-        if on && result.is_ok() {
-            let state = self.lock();
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            if let Some(place) = w.and_then(|w| w.places.iter().find(|p| p.name == name)) {
-                track(Usage::SyncStarted { sync: (&place.mode).into() });
-            }
+        if on
+            && result.is_ok()
+            && let Some((_, place)) = self.lock().place(workspace, name)
+        {
+            track(Usage::SyncStarted { sync: (&place.mode).into() });
         }
         if result.is_ok() {
             (self.changed)();
@@ -1488,11 +1491,9 @@ impl Hub {
         }
         let found = {
             let state = self.lock();
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            w.and_then(|w| {
-                let place = w.places.iter().find(|p| p.name == name)?;
-                Some((place.folder.clone(), place.project.clone(), w.published(place), place.mode.clone()))
-            })
+            let found = state.place(workspace, name);
+            found
+                .map(|(w, place)| (place.folder.clone(), place.project.clone(), w.published(place), place.mode.clone()))
         };
         let found = found.ok_or_else(|| format!("{name} is not one of this game's places"))?;
         let (folder, project, published, mode) = found;
@@ -1509,8 +1510,7 @@ impl Hub {
         let syncing = self.engine.status(&id).is_some_and(|s| s.sync.state != hangar_core::SyncState::Off);
         let local = {
             let state = self.lock();
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            w.and_then(|w| w.places.iter().find(|p| p.name == name).map(|p| w.published(p).is_none()))
+            state.place(workspace, name).map(|(w, p)| w.published(p).is_none())
         };
         match Self::bridge_missing() {
             Some(missing) => {
@@ -1530,9 +1530,7 @@ impl Hub {
     fn link_experiences(&self, workspace: WorkspaceId, name: &str) {
         let missing: Vec<(Env, u64)> = {
             let state = self.lock();
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            let found = w.and_then(|w| Some((w, w.places.iter().find(|p| p.name == name)?)));
-            let missing = found.map(|(w, p)| {
+            let missing = state.place(workspace, name).map(|(w, p)| {
                 let free = Env::ALL.into_iter().filter(|env| w.experience(*env).is_none());
                 free.filter_map(|env| Some((env, p.ids.get(env)?))).collect()
             });
@@ -1566,11 +1564,8 @@ impl Hub {
     fn place_edited(&self, workspace: WorkspaceId, name: &str, before: PlaceTarget) {
         let found = {
             let state = self.lock();
-            let w = state.account.workspaces.iter().find(|w| w.id == workspace);
-            w.and_then(|w| {
-                let place = w.places.iter().find(|p| p.name == name)?;
-                Some((target_of(w, place), place.mode.clone(), state.place_lanes(workspace, name)))
-            })
+            let found = state.place(workspace, name);
+            found.map(|(w, place)| (target_of(w, place), place.mode.clone(), state.place_lanes(workspace, name)))
         };
         let Some((after, mode, lanes)) = found else { return };
         let (key, mut errors) = (place_key(workspace, name), Vec::new());
