@@ -289,26 +289,28 @@ fn patches_queue_for_every_studio_until_each_applies_them() {
 #[test]
 fn a_hydrate_whose_answer_never_arrived_is_sent_again() {
     let (_dir, server, _host, lane) = hangar_lane();
+    let now = |synced| writer(synced, HYDRATED_BRIDGE);
     // A Studio Hangar did not open (a reloaded plugin) is handed a hydrate, but that answer is lost
     // (Studio gave up on the poll), so its next poll says nothing of it. The Studio the host opened
     // reports first.
     server.report_bridge(1, synced(None), None);
-    server.report_bridge(2, synced(None), None);
+    server.report_bridge(2, now(None), None);
     assert_eq!(next(&server, 2).unwrap().0, "hydrate");
-    server.report_bridge(2, synced(None), None);
+    server.report_bridge(2, now(None), None);
     assert_eq!(aimed(Some(2), || server.synced(&lane)), Ok(false), "it never matched the files");
     assert_eq!(next(&server, 2).unwrap().0, "hydrate", "so it is matched again");
     // One that says how it went counts, a failed hydrate included (it is not retried).
-    server.report_bridge(
-        2,
-        Poll { hydrated: Some(Hydrated { matched: 2, missing: 0, extra: 0 }), ..synced(None) },
-        None,
-    );
+    server.report_bridge(2, Poll { hydrated: Some(Hydrated { matched: 2, missing: 0, extra: 0 }), ..now(None) }, None);
     assert_eq!(aimed(Some(2), || server.synced(&lane)), Ok(true));
-    server.report_bridge(3, synced(None), None);
+    server.report_bridge(3, now(None), None);
     assert_eq!(next(&server, 3).unwrap().0, "hydrate");
-    server.report_bridge(3, Poll { sync_error: Some("Hydrate failed: oops".into()), ..synced(None) }, None);
+    server.report_bridge(3, Poll { sync_error: Some("Hydrate failed: oops".into()), ..now(None) }, None);
     assert_eq!(next(&server, 3), None);
+    // An older bridge may not say how a hydrate went: its next poll is not taken for a lost one.
+    server.report_bridge(4, synced(None), None);
+    assert_eq!(next(&server, 4).unwrap().0, "hydrate");
+    server.report_bridge(4, synced(None), None);
+    assert_eq!(next(&server, 4), None);
 }
 
 #[test]

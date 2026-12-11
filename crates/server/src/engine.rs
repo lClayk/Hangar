@@ -86,6 +86,8 @@ pub const SYNC_BRIDGE: u32 = 4;
 pub const WRITEBACK_BRIDGE: u32 = 5;
 /// The first bridge version that passes on commands to HangarRojo, captures and restores.
 const ROJO_BRIDGE: u32 = 15;
+/// The first bridge version known to answer every hydrate with `hydrated` or `syncError`.
+const HYDRATED_BRIDGE: u32 = 15;
 /// How long Rojo may take to do what it was asked, such as its first sync.
 const ROJO_TIMEOUT: Duration = Duration::from_secs(45);
 /// The first bridge version that syncs into a playtest's server, imports, selects and renders.
@@ -3510,7 +3512,8 @@ impl Applied {
     fn report(mut self, poll: &Poll, revision: u64, logs: &mut Vec<String>) -> Applied {
         // A bridge applies a hydrate before it polls again and says how it went; a poll that says
         // neither lost it (its answer never arrived), so it matches again.
-        let lost = self.hydrating && poll.hydrated.is_none() && poll.sync_error.is_none();
+        let says = poll.status.bridge.is_some_and(|v| v >= HYDRATED_BRIDGE);
+        let lost = says && self.hydrating && poll.hydrated.is_none() && poll.sync_error.is_none();
         self.hydrating = false;
         if lost {
             self.at = None;
