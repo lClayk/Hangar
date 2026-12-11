@@ -668,22 +668,15 @@ pub(crate) fn main_window(pid: u32) -> Option<isize> {
     platform::main_window(pid).map(|window| window.0 as isize)
 }
 
-/// Whether this Studio's main window is hidden; None when it has none yet.
-pub fn hidden(pid: u32) -> Option<bool> {
-    platform::hidden(pid)
-}
-
-/// Keep the playtest Studios a hidden Studio starts hidden too, such as after Hangar restarts.
-/// Repeat calls do nothing.
-pub fn watch(pid: u32) {
-    platform::watch(pid)
-}
-
-/// The Studio whose window decides for this process: for a multiplayer playtest's server or client,
-/// the hidden Studio that started it; otherwise the process itself.
-pub fn root(pid: u32) -> u32 {
-    platform::root(pid)
-}
+/// `hidden`: whether this Studio's main window is hidden, None when it has none yet. `watch`: keep
+/// the playtest Studios a hidden Studio starts hidden too, such as after Hangar restarts; repeat
+/// calls do nothing. `root`: the Studio whose window decides for a process, for a multiplayer
+/// playtest's server or client the hidden Studio that started it, otherwise the process itself.
+/// `foreground`: whether the user is working in this Studio right now. `request_close`: ask this
+/// Studio to close as its own close button (or Quit, on macOS) does, so it asks to save what is
+/// unsaved first and may stay open; it exits on its own; whether it could be asked, as a Studio
+/// still loading has no window yet.
+pub use platform::{foreground, hidden, request_close, root, watch};
 
 /// Hide or show this Studio's windows, with the playtest Studios it started, and mute or unmute
 /// them where that is supported. Showing also brings back a dialog that waits for an answer, or
@@ -702,18 +695,6 @@ pub fn memory(pid: u32) -> Option<u64> {
         let _ = pid;
         None
     }
-}
-
-/// Whether the user is working in this Studio right now.
-pub fn foreground(pid: u32) -> bool {
-    platform::foreground(pid)
-}
-
-/// Ask this Studio to close as its own close button (or Quit, on macOS) does, so it asks to save
-/// what is unsaved first and may stay open; it exits on its own. Whether it could be asked: a
-/// Studio still loading has no window yet.
-pub fn request_close(pid: u32) -> bool {
-    platform::request_close(pid)
 }
 
 #[cfg(all(test, windows))]
