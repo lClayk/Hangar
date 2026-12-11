@@ -481,10 +481,11 @@ enum Op {
     Delete {
         path: PathBuf,
     },
-    /// Move `from` to `dir/name`, both seen through the moves done before it.
+    /// Move `from` to `dir/name`, both seen through the moves done before it; without `dir`, a
+    /// rename in the folder `from` is in by then, which a move of this batch may have changed.
     Move {
         from: PathBuf,
-        dir: PathBuf,
+        dir: Option<PathBuf>,
         name: String,
     },
 }
@@ -979,8 +980,7 @@ impl<'a> Plan<'a> {
 
     fn rename(&mut self, id: &str, from: &Path, name: String) -> Result<(), String> {
         self.free(from, &name)?;
-        let dir = from.parent().unwrap_or(Path::new("")).to_path_buf();
-        self.renames.push((self.tree.depth(id), Op::Move { from: from.to_path_buf(), dir, name }));
+        self.renames.push((self.tree.depth(id), Op::Move { from: from.to_path_buf(), dir: None, name }));
         Ok(())
     }
 
@@ -996,14 +996,27 @@ impl<'a> Plan<'a> {
     /// Rename the meta file of an instance renamed in this batch, if the batch leaves one there
     /// (see `metas`): a change after the rename may write it first.
     fn rename_meta(&mut self, id: &str, meta: PathBuf, name: String) {
-        let dir = meta.parent().unwrap_or(Path::new("")).to_path_buf();
         self.metas.insert(meta.clone());
-        self.renames.push((self.tree.depth(id), Op::Move { from: meta, dir, name }));
+        self.renames.push((self.tree.depth(id), Op::Move { from: meta, dir: None, name }));
     }
 
+    /// Look for the instance `id` under `parent` named `name` once written. Moved and renamed in
+    /// one batch, it is looked for where it went, by its new name.
     fn follow_move(&mut self, id: &str, node: &Node, parent: Id, name: &str) {
         let Some(old) = self.tree.shared(id) else { return };
         let before = self.child_set(&parent);
+        let moved = self.tree.parent_id(id) != Some(parent.as_str());
+        for follow in &mut self.follows {
+            if let Follow::Moved { old_id, parent: to, name: called, before: was, .. } = follow
+                && old_id == id
+            {
+                match moved {
+                    true => (*to, *was) = (parent, before),
+                    false => *called = name.to_string(),
+                }
+                return;
+            }
+        }
         let depth = self.tree.depth(id);
         let (old_id, class, name) = (id.to_string(), node.class.clone(), name.to_string());
         self.follows.push(Follow::Moved { old, old_id, parent, name, class, before, depth });
@@ -1214,11 +1227,12 @@ impl<'a> Plan<'a> {
         if dir.exists() {
             return Err(format!("{} already exists", self.shown(&dir)));
         }
-        self.push(ADD, Op::Move { from: file.to_path_buf(), dir: dir.clone(), name: format!("init{suffix}") });
+        let to = Some(dir.clone());
+        self.push(ADD, Op::Move { from: file.to_path_buf(), dir: to.clone(), name: format!("init{suffix}") });
         // A change after this one may write it first (see `metas`).
         let meta = meta_for(node, file);
         self.metas.insert(meta.clone());
-        self.push(ADD, Op::Move { from: meta, dir: dir.clone(), name: "init.meta.json".into() });
+        self.push(ADD, Op::Move { from: meta, dir: to, name: "init.meta.json".into() });
         self.converted.insert(id.into(), dir.clone());
         self.inserted.push(Inserted::Converted(id.into()));
         Ok(dir)
@@ -1389,11 +1403,11 @@ impl<'a> Plan<'a> {
                 self.back_to(mark);
                 return Err(error);
             }
-            self.push(MOVE, Op::Move { from: path, dir: dir.clone(), name });
+            self.push(MOVE, Op::Move { from: path, dir: Some(dir.clone()), name });
             if file {
                 // A change after the move may write it first (see `metas`).
                 self.metas.insert(meta.clone());
-                self.push(MOVE, Op::Move { name: file_name(&meta), from: meta, dir: dir.clone() });
+                self.push(MOVE, Op::Move { name: file_name(&meta), from: meta, dir: Some(dir.clone()) });
             }
             self.shifts(old_parent, Some(id));
             self.shifts(parent, None);
@@ -1770,7 +1784,10 @@ impl Run<'_> {
             }
             Op::Move { from, dir, name } => {
                 let from = self.now(&from);
-                let to = self.now(&dir).join(&name);
+                let to = match dir {
+                    Some(dir) => self.now(&dir).join(&name),
+                    None => from.with_file_name(&name),
+                };
                 if taken(&from, &to) {
                     return Err((to, "already exists".into()));
                 }

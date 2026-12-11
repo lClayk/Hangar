@@ -1027,3 +1027,19 @@ fn an_instance_moved_inside_a_model_file_keeps_the_edits_of_its_batch() {
     assert_eq!((&hatch["name"], &hatch["properties"]), (&json!("Hatch"), &json!({ "Anchored": true })));
     assert_eq!(hatch["children"][0]["properties"], json!({ "Transparency": 0.5 }));
 }
+
+#[test]
+fn an_instance_moved_and_renamed_in_one_batch_gets_its_new_id() {
+    let dir = project(&[("A/Tool.luau", "return 1"), ("B/Keep.luau", "return 2")]);
+    let mut tree = open(dir.path());
+    let (tool, b) = (id(&tree, "ServerScriptService/A/Tool"), id(&tree, "ServerScriptService/B"));
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![
+            Change::Moved { id: tool.clone(), parent: b, model: Vec::new() },
+            Change::Name { id: tool.clone(), name: "Hammer".into() },
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/B/Hammer.luau"), "return 1");
+    assert_eq!(done.remap, [(tool, id(&tree, "ServerScriptService/B/Hammer"))]);
+}
