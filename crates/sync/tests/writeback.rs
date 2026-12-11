@@ -1043,3 +1043,31 @@ fn an_instance_moved_and_renamed_in_one_batch_gets_its_new_id() {
     assert_eq!(text(dir.path(), "src/B/Hammer.luau"), "return 1");
     assert_eq!(done.remap, [(tool, id(&tree, "ServerScriptService/B/Hammer"))]);
 }
+
+#[test]
+fn an_instance_written_new_where_it_moved_takes_the_rest_of_its_batch_from_studio() {
+    let dir = project(&[("Util.luau", "return 1"), ("Helper.luau", "return 2")]);
+    let mut tree = open(dir.path());
+    let (util, helper) = (id(&tree, "ServerScriptService/Util"), id(&tree, "ServerScriptService/Helper"));
+    // Studio's copy as it is now: renamed, with an attribute.
+    let attributes = attributes(&[("Speed", Variant::Float64(5.0))]);
+    let copy = InstanceBuilder::new("ModuleScript").with_name("Aid").with_property("Source", "return 2");
+    let copy = model(copy.with_property("Attributes", attributes));
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![
+            // Into a script: its files cannot simply move, so it is written new from Studio's copy.
+            Change::Moved { id: helper.clone(), parent: util, model: copy.clone() },
+            Change::Name { id: helper.clone(), name: "Aid".into() },
+            Change::Properties { id: helper.clone(), model: Some(copy) },
+            // Its copy keeps no references to other instances: set again once it has its new id.
+            Change::Refs { id: helper, refs: vec![("Value".into(), RefTarget::Nil)] },
+        ]
+    });
+    assert_eq!(done.unwritten, [3], "{:?}", done.skipped);
+    assert!(done.skipped[0].reason.contains("set them again"), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/Util/Aid.luau"), "return 2");
+    assert_eq!(json(dir.path(), "src/Util/Aid.meta.json"), json!({ "attributes": { "Speed": 5 } }));
+    for gone in ["src/Helper.luau", "src/Helper.meta.json", "src/Aid.luau", "src/Aid.meta.json"] {
+        assert!(!dir.path().join(gone).exists(), "{gone}");
+    }
+}

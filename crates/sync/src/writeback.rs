@@ -367,6 +367,14 @@ impl Tree {
     }
 }
 
+/// The ids of `node` (the instance `id`) and everything in it.
+fn replaced(node: &Node, id: &str, out: &mut HashSet<Id>) {
+    out.insert(id.to_string());
+    for (child, child_id) in node.children.iter().zip(child_ids(id, &node.children)) {
+        replaced(child, &child_id, out);
+    }
+}
+
 /// Pairs the ids of an instance before and after a rename or move, children matched by name and
 /// class in order.
 fn match_nodes(old: &Node, old_id: &str, new: &Node, new_id: &str, out: &mut Vec<(Id, Id)>) {
@@ -528,6 +536,10 @@ enum Follow {
 const COMPILED: &str = "roblox-ts compiles this folder from the .ts sources, and rbxtsc overwrites what is written \
                         there; edit the .ts sources instead";
 
+/// Why a reference of an instance written new where it moved is not written.
+const REPLACED: &str = "it moved where its files are written new from Studio's copy, which keeps no references to \
+                        other instances; set them again";
+
 /// Why a `Left` change is not written.
 const LEFT: &str = "it moved where the files do not own new instances (under $ignoreUnknownInstances, or under an \
                     instance that is not synced), so it stays in Studio only, as in Rojo, and its files stay";
@@ -557,6 +569,8 @@ struct Plan<'a> {
     in_project: Vec<Skipped>,
     /// How what this batch deletes was laid out (see `Former`).
     forgotten: Vec<Former>,
+    /// Instances written new from Studio's copy where they moved, and what is in them.
+    replaced: HashSet<Id>,
     /// Meta files moved with their instance's file. Whether one is there to move is known only
     /// once the batch is planned: a later change may write it new, or delete it.
     metas: HashSet<PathBuf>,
@@ -601,6 +615,7 @@ impl<'a> Plan<'a> {
             in_project: Vec::new(),
             forgotten: Vec::new(),
             metas: HashSet::new(),
+            replaced: HashSet::new(),
             new_ids: HashMap::new(),
             child_sets: HashMap::new(),
             inserted: Vec::new(),
@@ -676,6 +691,13 @@ impl<'a> Plan<'a> {
     fn change(&mut self, index: usize, change: &Change) -> bool {
         let refusals = self.skipped.len() + self.in_project.len();
         let result = match change {
+            // Written new from Studio's copy where it moved, which holds these as Studio has them.
+            Change::Source { id, .. } | Change::Name { id, .. } | Change::Properties { id, .. }
+                if self.replaced.contains(id) =>
+            {
+                Ok(())
+            }
+            Change::Refs { id, .. } if self.replaced.contains(id) => Err(REPLACED.into()),
             Change::Source { id, source } => self.source(id, source),
             Change::Name { id, name } => self.name(id, name),
             Change::Properties { id, model } => self.properties(id, model.as_deref()),
@@ -1434,7 +1456,12 @@ impl<'a> Plan<'a> {
         // Its files cannot simply move: write it new where it went, then remove it where it was,
         // so it is not removed when it cannot be written.
         self.added(index, parent, model, false)?;
-        self.removed(id)
+        self.removed(id)?;
+        // The batch's later edits to it and what is in it are in Studio's copy.
+        if let Some(node) = self.tree.shared(id) {
+            replaced(&node, id, &mut self.replaced);
+        }
+        Ok(())
     }
 
     /// Every operation in order, with model files rewritten last.
