@@ -5,7 +5,8 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::protocol::{Call, SessionId};
 use crate::{ControlError, bridge_control_path, control_path};
@@ -82,17 +83,14 @@ impl Client {
         let (Some(port), Some(token)) = (port, info.get("token").and_then(Value::as_str)) else {
             return Err(ClientError::Unreachable("control.json has no port and token".into()));
         };
-        let mut body = json!({ "op": C::OP, "session": session, "args": call });
-        if let Some(owner) = crate::owner() {
-            body["owner"] = json!(owner);
-        }
-        let body = body.to_string();
+        let envelope = Envelope { op: C::OP, session, owner: crate::owner(), args: call };
+        let body = serde_json::to_vec(&envelope).map_err(|error| ClientError::Unreachable(error.to_string()))?;
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(|error| match error.kind() {
             io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut => ClientError::NotRunning,
             _ => ClientError::Unreachable(error.to_string()),
         })?;
-        let (status, reply) = post(stream, port, token, body.as_bytes(), call.timeout())
+        let (status, reply) = post(stream, port, token, &body, call.timeout())
             .map_err(|error| ClientError::Unreachable(error.to_string()))?;
         if (200..300).contains(&status) {
             return serde_json::from_slice(&reply).map_err(|error| ClientError::Unreachable(error.to_string()));
@@ -103,6 +101,17 @@ impl Client {
             .unwrap_or_else(|| format!("HTTP {status}"));
         Err(ClientError::Refused(ControlError::new(message, status)))
     }
+}
+
+/// A call as it goes on the wire (see `protocol`), serialized straight from the call, so a large one
+/// (a model file, long Luau) is not copied into a `Value` first.
+#[derive(Serialize)]
+struct Envelope<'a, C> {
+    op: &'static str,
+    session: Option<SessionId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
+    args: &'a C,
 }
 
 /// One `POST /call` on `stream`, connected to 127.0.0.1:`port`; the server closes the connection
@@ -126,5 +135,5 @@ fn post(stream: TcpStream, port: u16, token: &str, body: &[u8], timeout: Duratio
     let split = response.windows(4).position(|window| window == b"\r\n\r\n").ok_or_else(bad)?;
     let head = String::from_utf8_lossy(&response[..split]);
     let status = head.split(' ').nth(1).and_then(|code| code.parse().ok()).ok_or_else(bad)?;
-    Ok((status, response[split + 4..].to_vec()))
+    Ok((status, response.split_off(split + 4)))
 }
