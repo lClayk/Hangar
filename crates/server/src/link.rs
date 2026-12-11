@@ -229,16 +229,27 @@ impl Link {
         inner.lost.remove(&bridge);
         // Each Studio load picks a new bridge id: forget those long gone, so they never pile up.
         if inner.polled.len() > 64 {
-            let Inner { polled, held, handed, queued, .. } = &mut *inner;
+            let Inner { polled, held, handed, queued, lost, woken, nudged, .. } = &mut *inner;
             let long = self.stalled * 3;
+            // A queue emptied by handing out its commands is no reason to keep a bridge.
+            queued.retain(|_, queue| !queue.is_empty());
+            let mut gone = Vec::new();
             polled.retain(|bridge, at| {
-                at.elapsed() < long
+                let keep = at.elapsed() < long
                     || held.contains_key(bridge)
                     || handed.contains_key(bridge)
-                    || queued.contains_key(bridge)
+                    || queued.contains_key(bridge);
+                if !keep {
+                    gone.push(*bridge);
+                }
+                keep
             });
-            let Inner { polled, lost, .. } = &mut *inner;
             lost.retain(|bridge| polled.contains_key(bridge));
+            // One that polls again is new to the engine, whose answer to it does not wait.
+            for bridge in gone {
+                woken.remove(&bridge);
+                nudged.remove(&bridge);
+            }
         }
         let answered = result.as_ref().map(|(id, _)| *id);
         // Only the bridge a command was handed to answers it: anything local can post to the port.
@@ -549,6 +560,27 @@ mod tests {
         let started = Instant::now();
         assert!(link.run(8, "luau", json!({}), Duration::from_secs(1)).is_err());
         assert!(started.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn bridges_long_gone_are_forgotten_even_after_taking_commands() {
+        let link = Arc::new(quick());
+        // Each Studio load is a new bridge: these each took a command, answered it, then went.
+        for bridge in 1..=70 {
+            let caller = {
+                let link = Arc::clone(&link);
+                std::thread::spawn(move || link.run(bridge, "luau", json!({}), Duration::from_secs(5)))
+            };
+            let command = link.poll(bridge, None, Duration::from_secs(5)).unwrap();
+            link.poll(bridge, Some((command.id, Ok(json!(1)))), Duration::ZERO);
+            assert_eq!(caller.join().unwrap(), Ok(json!(1)));
+        }
+        link.nudge(5);
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(link.poll(99, None, Duration::ZERO), None);
+        let inner = link.lock();
+        assert_eq!(inner.polled.keys().collect::<Vec<_>>(), [&99]);
+        assert!(inner.queued.is_empty() && inner.nudged.is_empty());
     }
 
     #[test]
