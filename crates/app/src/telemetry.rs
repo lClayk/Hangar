@@ -650,14 +650,15 @@ fn header(line: &str) -> Option<(&str, &'static str, &str)> {
     if !shaped || !bytes[..4].iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let mut rest = line[24..].splitn(3, ' ');
+    // A line the log did not stamp (a panic message's own lines) may hold any text there.
+    let mut rest = line.get(24..)?.splitn(3, ' ');
     let process = match rest.next()? {
         "host" => "host",
         "window" => "window",
         _ => return None,
     };
     rest.next()?.parse::<u32>().ok()?;
-    Some((&line[..23], process, rest.next()?))
+    Some((line.get(..23)?, process, rest.next()?))
 }
 
 /// "file:line" or "file:line:col" into the file and line.
@@ -890,6 +891,8 @@ stack backtrace:
         let fault = &crashes[1];
         assert_eq!((fault.process, fault.kind, fault.code), ("host", CrashKind::Fault, Some(0xC000_0005)));
         assert_eq!((fault.message.as_str(), fault.offset), ("access violation", Some(0x1234)));
+        // Shaped like a stamp up to a character that straddles where the process name starts.
+        assert!(parse_crashes("2026-12-01 10:00:00.00x\u{e9} host 1 panic on thread main at a.rs:1: b\n").is_empty());
     }
 
     #[test]
