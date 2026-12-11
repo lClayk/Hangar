@@ -985,3 +985,45 @@ fn a_text_file_holds_studios_value_as_it_is() {
     assert_eq!(text(dir.path(), "src/Notes.txt"), "one\ntwo\nthree");
     assert_eq!(property(&open(dir.path()), &notes, "Value"), Some(Variant::String("one\ntwo\nthree".into())));
 }
+
+#[test]
+fn an_instance_moved_inside_a_model_file_keeps_the_edits_of_its_batch() {
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let car = dom.insert(root, InstanceBuilder::new("Model").with_name("Car"));
+    let body = dom.insert(car, InstanceBuilder::new("Folder").with_name("Body"));
+    dom.insert(body, InstanceBuilder::new("Part").with_name("Door").with_child(InstanceBuilder::new("Decal")));
+    let mut bytes = Vec::new();
+    rbx_binary::to_writer(&mut bytes, &dom, &[car]).unwrap();
+    let door = json!({ "name": "Door", "className": "Part", "children": [{ "name": "Decal", "className": "Decal" }] });
+    let van =
+        json!({ "className": "Model", "children": [{ "name": "Body", "className": "Folder", "children": [door] }] });
+    let dir = project(&[("Van.model.json", &van.to_string())]);
+    std::fs::write(dir.path().join("src/Car.rbxm"), bytes).unwrap();
+    let mut tree = open(dir.path());
+    let mut changes = Vec::new();
+    for vehicle in ["Car", "Van"] {
+        let at = |path: &str| id(&tree, &format!("ServerScriptService/{vehicle}{path}"));
+        let (top, door, decal) = (at(""), at("/Body/Door"), at("/Body/Door/Decal"));
+        let anchored = model(InstanceBuilder::new("Part").with_name("Door").with_property("Anchored", true));
+        let shiny = model(InstanceBuilder::new("Decal").with_name("Decal").with_property("Transparency", 0.5f32));
+        // As the bridge sends them: the move first, then each instance's edits by the ids it had.
+        changes.extend([
+            Change::Moved { id: door.clone(), parent: top, model: Vec::new() },
+            Change::Name { id: door.clone(), name: "Hatch".into() },
+            Change::Properties { id: door, model: Some(anchored) },
+            Change::Properties { id: decal, model: Some(shiny) },
+        ]);
+    }
+    let done = write_back(dir.path(), &mut tree, |_| changes);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let written = common::read(&std::fs::read(dir.path().join("src/Car.rbxm")).unwrap());
+    let hatch = written.descendants().find(|i| i.name == "Hatch").expect("renamed");
+    assert_eq!(hatch.properties.get(&"Anchored".into()), Some(&Variant::Bool(true)));
+    let decal = written.get_by_ref(hatch.children()[0]).unwrap();
+    assert_eq!(decal.properties.get(&"Transparency".into()), Some(&Variant::Float32(0.5)));
+    let van = json(dir.path(), "src/Van.model.json");
+    let hatch = &van["children"][1];
+    assert_eq!((&hatch["name"], &hatch["properties"]), (&json!("Hatch"), &json!({ "Anchored": true })));
+    assert_eq!(hatch["children"][0]["properties"], json!({ "Transparency": 0.5 }));
+}

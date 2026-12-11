@@ -501,7 +501,9 @@ struct ModelEdit {
     sources: HashMap<Id, String>,
     names: HashMap<Id, String>,
     removed: HashSet<Id>,
-    added: HashMap<Id, Vec<Node>>,
+    /// New children by parent, each with the id it had when it moved here from elsewhere in the
+    /// file: the batch's edits to it and what is in it name those ids.
+    added: HashMap<Id, Vec<(Node, Option<Id>)>>,
     /// The first file index no instance of the file has, once one was handed out.
     next: Option<u32>,
 }
@@ -1062,7 +1064,7 @@ impl<'a> Plan<'a> {
                     let first = self.next_index(&file, &model_root, count);
                     reindex(&mut node, &file, first);
                 }
-                self.model(&file, &model_root).added.entry(parent.into()).or_default().push(node);
+                self.model(&file, &model_root).added.entry(parent.into()).or_default().push((node, None));
                 Ok(())
             }
             Where::Project => Err(format!("its parent is declared in {}", self.shown(&self.tree.project_file))),
@@ -1406,7 +1408,7 @@ impl<'a> Plan<'a> {
         {
             let edit = self.model(file, root);
             edit.removed.insert(id.into());
-            edit.added.entry(parent.into()).or_default().push(Node::clone(&shared));
+            edit.added.entry(parent.into()).or_default().push((Node::clone(&shared), Some(id.into())));
             self.shifts(old_parent, Some(id));
             self.shifts(parent, None);
             self.follow_move(id, node, parent.into(), &node.name.clone());
@@ -1546,7 +1548,16 @@ fn apply(node: &mut Node, id: &str, edit: &ModelEdit) {
             node.children.push(child);
         }
     }
-    node.children.extend(edit.added.get(id).into_iter().flatten().cloned().map(Arc::new));
+    node.children.extend(edit.added.get(id).into_iter().flatten().map(|added| Arc::new(arrived(added, edit))));
+}
+
+/// A child added by a model file's edits, with the edits to it applied when it moved there.
+fn arrived((node, moved): &(Node, Option<Id>), edit: &ModelEdit) -> Node {
+    let mut node = node.clone();
+    if let Some(id) = moved {
+        apply(&mut node, id, edit);
+    }
+    node
 }
 
 fn children_of(json: &Value) -> Option<&Vec<Value>> {
@@ -1622,7 +1633,7 @@ fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &
     if let Some(added) = edit.added.get(id).filter(|added| !added.is_empty()) {
         let children = map.entry(children_key).or_insert_with(|| json!([]));
         if let Some(children) = children.as_array_mut() {
-            children.extend(added.iter().map(|n| node_json(n, false, lost)));
+            children.extend(added.iter().map(|added| node_json(&arrived(added, edit), false, lost)));
         }
     }
 }
