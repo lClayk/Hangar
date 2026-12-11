@@ -1714,18 +1714,6 @@ impl Run<'_> {
 pub(crate) const IGNORED: &[&str] =
     &["UniqueId", "HistoryId", "ScriptGuid", "SourceAssetId", "Capabilities", "DefinesCapabilities"];
 
-fn descriptor(class: &str, property: &str) -> Option<&'static rbx_reflection::PropertyDescriptor<'static>> {
-    let db = value::database();
-    let mut current = db.classes.get(class);
-    while let Some(descriptor) = current {
-        if let Some(found) = descriptor.properties.get(property) {
-            return Some(found);
-        }
-        current = descriptor.superclass.and_then(|s| db.classes.get(s));
-    }
-    None
-}
-
 /// Whether files hold the property: saved, and not unique to the instance. One the reflection
 /// database does not know (newer than Hangar's) counts only with `unknown`: a binary model writes
 /// it as it is.
@@ -1733,7 +1721,7 @@ fn written(class: &str, property: &str, unknown: bool) -> bool {
     if IGNORED.contains(&property) || property == "Name" {
         return false;
     }
-    match descriptor(class, property).map(|d| &d.kind) {
+    match value::descriptor(class, property).map(|(_, d)| &d.kind) {
         Some(PropertyKind::Canonical { serialization }) => {
             !matches!(serialization, PropertySerialization::DoesNotSerialize)
         }
@@ -1748,8 +1736,8 @@ fn written(class: &str, property: &str, unknown: bool) -> bool {
 /// to its default.
 fn carried(class: &str, property: &str) -> bool {
     matches!(property, "Attributes" | "Tags" | "WorldPivotData" | "Scale")
-        || descriptor(class, property)
-            .is_some_and(|d| matches!(d.scriptability, Scriptability::ReadWrite | Scriptability::Read))
+        || value::descriptor(class, property)
+            .is_some_and(|(_, d)| matches!(d.scriptability, Scriptability::ReadWrite | Scriptability::Read))
 }
 
 /// The keys a property had before the reflection database migrated it (`BrickColor` for `Color`),
@@ -1789,7 +1777,7 @@ const BRIDGE_MARKERS: [&str; 6] =
 
 /// Whether an attribute is a marker, not part of what files hold, as the bridge's `isMarker` has it:
 /// the bridge's own, and `__` names other tools set (robloxstudio-mcp's `__MCPTopologyMode`).
-fn is_marker(name: &str) -> bool {
+pub(crate) fn is_marker(name: &str) -> bool {
     BRIDGE_MARKERS.contains(&name) || name.starts_with("__")
 }
 
@@ -2268,7 +2256,7 @@ fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-fn is_script(class: &str) -> bool {
+pub(crate) fn is_script(class: &str) -> bool {
     matches!(class, "Script" | "LocalScript" | "ModuleScript")
 }
 

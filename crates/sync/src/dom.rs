@@ -345,16 +345,11 @@ pub(crate) fn model_file(node: &Node, xml: bool) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Which instances the sourcemap lists: scripts, and anything holding one, as Rojo does by default.
-fn is_script(class: &str) -> bool {
-    matches!(class, "Script" | "LocalScript" | "ModuleScript")
-}
-
 /// The tree in Rojo's sourcemap shape, with file paths relative to `base`: scripts and what holds
 /// them, or every instance with `all`. The root is always listed.
 pub(crate) fn sourcemap(node: &Node, base: &Path, root: bool, all: bool) -> Option<Value> {
     let children: Vec<Value> = node.children.iter().filter_map(|c| sourcemap(c, base, false, all)).collect();
-    if children.is_empty() && !is_script(&node.class) && !root && !all {
+    if children.is_empty() && !crate::writeback::is_script(&node.class) && !root && !all {
         return None;
     }
     let mut map = serde_json::Map::new();
@@ -511,12 +506,6 @@ fn hydrate_node(node: &Node, id: &str, sets: &mut KeySets, refs: &Refs) -> Value
 /// Properties the state never holds: the name, and what travels or is compared apart.
 const UNCOMPARED: [&str; 4] = ["Source", "Attributes", "Tags", "MaterialColors"];
 
-/// Attributes that are markers, never the files' (the bridge's `isMarker`).
-fn is_marker(name: &str) -> bool {
-    name.starts_with("__")
-        || ["HangarId", "HangarToken", "HangarActive", "HangarPort", "HangarPlace", "HangarBase"].contains(&name)
-}
-
 /// Rojo's reference attributes: `Rojo_Id` names an instance, `Rojo_Target_<Property>` points a
 /// reference at one. They stand for references, which writeback keeps in the files as they are
 /// (the Studio that made an edit never gets the ones writeback adds), so a hydrate leaves them out.
@@ -580,15 +569,8 @@ fn pivot(node: &Node) -> Option<CFrame> {
 /// Whether Luau can read `class.property`, looked up through its superclasses; `unknown` when the
 /// reflection database does not know it.
 fn readable(class: &str, property: &str, unknown: bool) -> bool {
-    let db = crate::value::database();
-    let mut current = db.classes.get(class);
-    while let Some(descriptor) = current {
-        if let Some(prop) = descriptor.properties.get(property) {
-            return matches!(prop.scriptability, Scriptability::ReadWrite | Scriptability::Read);
-        }
-        current = descriptor.superclass.and_then(|s| db.classes.get(s));
-    }
-    unknown
+    let found = crate::value::descriptor(class, property);
+    found.map_or(unknown, |(_, prop)| matches!(prop.scriptability, Scriptability::ReadWrite | Scriptability::Read))
 }
 
 /// A node's file-owned state for the hydrate to compare: a hash per key of `keys`, so the bridge
@@ -608,7 +590,7 @@ fn state(node: &Node, keys: &[String]) -> Vec<u32> {
         }
         let mut entries: Vec<String> = Vec::new();
         if let Some(Variant::Attributes(attributes)) = node.props.get("Attributes") {
-            let compared = |name: &str| !is_marker(name) && !is_reference_attribute(name);
+            let compared = |name: &str| !crate::writeback::is_marker(name) && !is_reference_attribute(name);
             for (name, value) in attributes.iter().filter(|(name, _)| compared(name)) {
                 entries.push(format!("a{name}={}", canonical(value).unwrap_or_else(|| "?".into())));
             }
