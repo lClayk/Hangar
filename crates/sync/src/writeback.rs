@@ -860,9 +860,7 @@ impl<'a> Plan<'a> {
                 *properties = json!({});
             }
             let properties = properties.as_object_mut().expect("just made an object");
-            for legacy in legacy_keys(class, &key) {
-                properties.remove(legacy);
-            }
+            properties.retain(|other, _| !holds_as(class, other, &key));
             match value.as_ref().map(|v| (v, json_value(class, &key, v))) {
                 None => drop(properties.remove(&key)),
                 Some((_, Some(json))) => drop(properties.insert(key, json)),
@@ -1562,9 +1560,7 @@ fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &
         let properties_key = key(map, "properties", "Properties");
         let properties = map.entry(properties_key).or_insert_with(|| json!({}));
         let Some(properties) = properties.as_object_mut() else { continue };
-        for legacy in legacy_keys(&node.class, &property) {
-            properties.remove(legacy);
-        }
+        properties.retain(|other, _| !holds_as(&node.class, other, &property));
         match value.map(|v| json_value(&node.class, &property, &v)) {
             None => drop(properties.remove(&property)),
             Some(Some(json)) => drop(properties.insert(property, json)),
@@ -1790,23 +1786,11 @@ fn carried(class: &str, property: &str) -> bool {
             .is_some_and(|(_, d)| matches!(d.scriptability, Scriptability::ReadWrite | Scriptability::Read))
 }
 
-/// The keys a property had before the reflection database migrated it (`BrickColor` for `Color`),
-/// which a file must not keep beside it.
-fn legacy_keys(class: &str, property: &str) -> Vec<&'static str> {
-    let db = value::database();
-    let mut out = Vec::new();
-    let mut current = db.classes.get(class);
-    while let Some(descriptor) = current {
-        for (name, found) in &descriptor.properties {
-            if let PropertyKind::Canonical { serialization: PropertySerialization::Migrate(migration) } = &found.kind
-                && migration.new_property_names().contains(&property)
-            {
-                out.push(*name);
-            }
-        }
-        current = descriptor.superclass.and_then(|s| db.classes.get(s));
-    }
-    out
+/// Whether a file's key `other` is kept as `property`: a key the reflection database migrated
+/// (`BrickColor` for `Color`), an alias, or one place files never save (`Enabled` as `Disabled`,
+/// `Position` in `CFrame`). A file must not keep it beside `property`, or it reads back over it.
+fn holds_as(class: &str, other: &str, property: &str) -> bool {
+    other != property && value::saved_as(class, other).is_some_and(|(names, _)| names.iter().any(|n| n == property))
 }
 
 pub(crate) fn default(class: &str, property: &str) -> Option<&'static Variant> {

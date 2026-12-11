@@ -875,3 +875,39 @@ fn an_xml_model_a_project_sets_properties_of_keeps_its_own_values() {
     let written = text(dir.path(), "Crate.rbxmx");
     assert!(written.contains(">file<") && !written.contains(">project<"), "{written}");
 }
+
+#[test]
+fn a_property_the_files_set_by_another_name_is_written_back_as_it_reads() {
+    // `Enabled` is saved as `Disabled`, a GuiObject's `Transparency` as `BackgroundTransparency`.
+    let frame = json!({ "className": "Frame", "properties": { "Transparency": 0.5 } });
+    let dir = project(&[
+        ("Main.server.luau", "print('main')"),
+        ("Main.meta.json", r#"{ "properties": { "Enabled": false } }"#),
+        ("Panel.model.json", &frame.to_string()),
+    ]);
+    let mut tree = open(dir.path());
+    let (main, panel) = (id(&tree, "ServerScriptService/Main"), id(&tree, "ServerScriptService/Panel"));
+    let enabled = model(InstanceBuilder::new("Script").with_name("Main").with_property("Disabled", false));
+    let clear = model(InstanceBuilder::new("Frame").with_name("Panel").with_property("BackgroundTransparency", 1.0f32));
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![
+            Change::Properties { id: main.clone(), model: Some(enabled) },
+            Change::Properties { id: panel.clone(), model: Some(clear) },
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    // What the files read back as is what Studio has.
+    let reread = open(dir.path());
+    assert!(matches!(property(&reread, &main, "Disabled"), None | Some(Variant::Bool(false))));
+    assert!(!dir.path().join("src/Main.meta.json").exists(), "nothing is left in it");
+    assert_eq!(property(&reread, &panel, "BackgroundTransparency"), Some(Variant::Float32(1.0)));
+}
+
+/// A property of the instance `id` as the files give it to Studio.
+fn property(tree: &Tree, id: &str, key: &str) -> Option<Variant> {
+    let [added] = &tree.subtree(id)[..] else { panic!("one subtree") };
+    let hangar_sync::Addition::Model(bytes) = &added.addition else { panic!("a model") };
+    let dom = common::read(bytes);
+    let instance = dom.get_by_ref(dom.root().children()[0]).unwrap();
+    instance.properties.get(&key.into()).cloned()
+}
