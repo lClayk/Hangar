@@ -92,12 +92,16 @@ fn text(value: &Value) -> &str {
 
 /// "Workspace/Door [Part]  src/Door.model.json", the class left out when it is the name.
 fn line(cwd: &Path, name: &str, item: &Value) -> String {
+    line_with(cwd, name, text(&item["class"]), item["file"].as_str())
+}
+
+/// `line` from an instance's class and file.
+fn line_with(cwd: &Path, name: &str, class: &str, file: Option<&str>) -> String {
     let mut out = name.to_string();
-    let class = text(&item["class"]);
     if !class.is_empty() && hangar_core::path_names(name).last().is_none_or(|last| class != last.as_str()) {
         let _ = write!(out, " [{class}]");
     }
-    if let Some(file) = item["file"].as_str() {
+    if let Some(file) = file {
         let _ = write!(out, "  {}", shown(cwd, file));
     }
     out
@@ -421,7 +425,7 @@ fn returned(session: &Session, out: &mut String) {
 
 /// "Players: Player1 (spawned), Player2 (joining)".
 fn players_line(players: &Value) -> String {
-    let players = players.as_array().cloned().unwrap_or_default();
+    let players = players.as_array().map(Vec::as_slice).unwrap_or_default();
     if players.is_empty() {
         return "No players.".into();
     }
@@ -442,7 +446,7 @@ fn players_line(players: &Value) -> String {
 /// The names of the playtest's players, as the server lists them.
 fn player_names(session: &Session) -> Result<Vec<String>, String> {
     let reply = call(session, StudioTool::Players, json!({}), LuauContext::Server)?;
-    let players = reply.result["players"].as_array().cloned().unwrap_or_default();
+    let players = reply.result["players"].as_array().map(Vec::as_slice).unwrap_or_default();
     Ok(players.iter().filter_map(|p| p["name"].as_str().map(str::to_string)).collect())
 }
 
@@ -1014,12 +1018,12 @@ pub fn asset(session: &Session, args: AssetArgs, mut raw: Value) -> Result<Reply
             let shown = tree(&session.folder(), &result)
                 .replace("Pass a deeper path, or a larger depth or limit,", "Pass a larger depth (at most 10)");
             let mut out = format!("{} instances:\n{shown}", result["total"]);
-            let scripts = result["scripts"].as_array().cloned().unwrap_or_default();
+            let scripts = result["scripts"].as_array().map(Vec::as_slice).unwrap_or_default();
             match scripts.is_empty() {
                 true => out.push_str("\nNo scripts."),
                 false => {
                     let _ = write!(out, "\n{} scripts (insert takes them out unless keep):", scripts.len());
-                    out.push_str(&script_lines(&scripts));
+                    out.push_str(&script_lines(scripts));
                 }
             }
             out
@@ -1028,7 +1032,7 @@ pub fn asset(session: &Session, args: AssetArgs, mut raw: Value) -> Result<Reply
             need()?;
             let reply = call(session, StudioTool::Insert, raw, args.context)?;
             let result = &reply.result;
-            let inserted = result["inserted"].as_array().cloned().unwrap_or_default();
+            let inserted = result["inserted"].as_array().map(Vec::as_slice).unwrap_or_default();
             let lines: Vec<String> =
                 inserted.iter().map(|item| line(&session.folder(), text(&item["path"]), item)).collect();
             let mut out = format!("Inserted {}", lines.join(", "));
@@ -1074,12 +1078,9 @@ pub fn tree(cwd: &Path, result: &Value) -> String {
             Some(nth) => format!("{base}[{nth}]"),
             None => base.to_string(),
         };
-        let mut entry = Value::Object(item.as_object().cloned().unwrap_or_default());
         // A file shows where it starts, not on everything inside it.
-        if item["file"].as_str().is_some_and(|file| Some(file) == parent) {
-            entry["file"] = Value::Null;
-        }
-        let _ = write!(out, "{}{}", "  ".repeat(depth), line(cwd, &name, &entry));
+        let shown = item["file"].as_str().filter(|file| Some(*file) != parent);
+        let _ = write!(out, "{}{}", "  ".repeat(depth), line_with(cwd, &name, text(&item["class"]), shown));
         if let Some(count) = item["count"].as_u64() {
             let _ = write!(out, "  x{count}");
             if let Some(named) = item["named"].as_u64() {
@@ -1116,7 +1117,7 @@ pub fn tree(cwd: &Path, result: &Value) -> String {
 }
 
 pub fn search(cwd: &Path, result: &Value) -> String {
-    let found = result["results"].as_array().cloned().unwrap_or_default();
+    let found = result["results"].as_array().map(Vec::as_slice).unwrap_or_default();
     let total = result["total"].as_u64().unwrap_or(found.len() as u64);
     if total == 0 {
         return "Nothing found.".into();
@@ -1126,10 +1127,10 @@ pub fn search(cwd: &Path, result: &Value) -> String {
         let _ = write!(out, ", the first {} shown (narrow with under, or raise limit)", found.len());
     }
     out.push(':');
-    for item in &found {
+    for item in found {
         let _ = write!(out, "\n{}", line(cwd, text(&item["path"]), item));
-        let lines = item["lines"].as_array().cloned().unwrap_or_default();
-        for hit in &lines {
+        let lines = item["lines"].as_array().map(Vec::as_slice).unwrap_or_default();
+        for hit in lines {
             let _ = write!(out, "\n  {}: {}", hit["line"], text(&hit["text"]).trim());
         }
         let hits = item["hits"].as_u64().unwrap_or(0);
@@ -1182,7 +1183,7 @@ pub fn inspect(cwd: &Path, result: &Value) -> String {
 }
 
 pub fn selection(cwd: &Path, result: &Value) -> String {
-    let selected = result["selected"].as_array().cloned().unwrap_or_default();
+    let selected = result["selected"].as_array().map(Vec::as_slice).unwrap_or_default();
     if selected.is_empty() {
         return "Nothing is selected.".into();
     }
@@ -1262,7 +1263,7 @@ pub fn instance(session: &Session, mut args: Value) -> Result<String, String> {
 /// `ops` with a save among them: each save on its own, and each run of other ops between them as
 /// one batch, in order. Stops at the first that fails, saying what was done before it.
 fn in_turn(session: &Session, args: &Value, ops: &[Op], context: LuauContext) -> Result<String, String> {
-    let raw = args["ops"].as_array().cloned().unwrap_or_default();
+    let raw = args["ops"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut done: Vec<String> = Vec::new();
     let mut start = 0;
     while start < ops.len() {
@@ -1321,12 +1322,12 @@ fn change_with(
     unset_nulls(&mut args);
     let reply = call(session, tool, args, context)?;
     let results = match tool {
-        StudioTool::Batch => reply.result["results"].as_array().cloned().unwrap_or_default(),
-        _ => vec![reply.result.clone()],
+        StudioTool::Batch => reply.result["results"].as_array().map(Vec::as_slice).unwrap_or_default(),
+        _ => std::slice::from_ref(&reply.result),
     };
     let cwd = &session.folder();
     let changes: Vec<String> =
-        actions.iter().zip(&results).map(|(action, result)| change(cwd, *action, result)).collect();
+        actions.iter().zip(results).map(|(action, result)| change(cwd, *action, result)).collect();
     let mut out = changes.join("\n");
     if context != LuauContext::Edit {
         out.push_str("\nIn the running playtest only; it ends with the playtest.");
@@ -1824,13 +1825,13 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
     let texts: Vec<String> = befores.iter().map(|before| before.replace("\r\n", "\n")).collect();
     let gsub = json!({ "texts": texts, "find": args.find, "replace": args.replace, "match": args.mode });
     let replaced = call(session, StudioTool::Gsub, gsub, LuauContext::Edit)?.result;
-    let results = replaced["results"].as_array().cloned().unwrap_or_default();
+    let results = replaced["results"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut lines = Vec::new();
     let mut count = 0;
     // Files first, all at once and only if none changed meanwhile; then Studio's scripts, each
     // refused by the bridge when its source changed.
     let (mut in_files, mut in_studio) = (Vec::new(), Vec::new());
-    for (((script, path), before), result) in scripts.iter().zip(&paths).zip(&befores).zip(&results) {
+    for (((script, path), before), result) in scripts.iter().zip(&paths).zip(&befores).zip(results) {
         let hits = result["count"].as_u64().unwrap_or(0);
         if hits == 0 {
             continue;

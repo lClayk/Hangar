@@ -123,13 +123,13 @@ fn page_of(page: Option<String>, limit: Option<u32>) -> (u32, Option<String>) {
 }
 
 fn search_text(found: &Value, size: u32) -> String {
-    let assets = found["creatorStoreAssets"].as_array().cloned().unwrap_or_default();
+    let assets = found["creatorStoreAssets"].as_array().map(Vec::as_slice).unwrap_or_default();
     if assets.is_empty() {
         return "Nothing found.".into();
     }
     let total = found["totalResults"].as_u64().unwrap_or(assets.len() as u64);
     let mut out = format!("{total} found, {} shown (id: name, by creator, votes):", assets.len());
-    for entry in &assets {
+    for entry in assets {
         let asset = &entry["asset"];
         let _ = write!(out, "\n{}: {}", asset["id"], text(&asset["name"]));
         if let Some(creator) = entry["creator"]["name"].as_str() {
