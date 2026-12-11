@@ -21,6 +21,8 @@ pub enum ClientError {
     NotRunning,
     /// control.json is unreadable, or the host broke off or sent something that is not a reply.
     Unreachable(String),
+    /// The host took the call but did not answer within its `Call::timeout`: it may still run.
+    TimedOut(Duration),
     /// The host refused the call.
     Refused(ControlError),
 }
@@ -32,6 +34,12 @@ impl std::fmt::Display for ClientError {
                 f.write_str("Hangar is not running. Ask the user to open Hangar, then try again.")
             }
             ClientError::Unreachable(message) => write!(f, "Could not reach Hangar: {message}"),
+            ClientError::TimedOut(limit) => write!(
+                f,
+                "Hangar did not answer within {} s. The call may still finish there, so check what it did before \
+                 trying it again.",
+                limit.as_secs()
+            ),
             ClientError::Refused(error) => f.write_str(&error.message),
         }
     }
@@ -90,8 +98,10 @@ impl Client {
             io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut => ClientError::NotRunning,
             _ => ClientError::Unreachable(error.to_string()),
         })?;
-        let (status, reply) = post(stream, port, token, &body, call.timeout())
-            .map_err(|error| ClientError::Unreachable(error.to_string()))?;
+        let (status, reply) = post(stream, port, token, &body, call.timeout()).map_err(|error| match error.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => ClientError::TimedOut(call.timeout()),
+            _ => ClientError::Unreachable(error.to_string()),
+        })?;
         if (200..300).contains(&status) {
             return serde_json::from_slice(&reply).map_err(|error| ClientError::Unreachable(error.to_string()));
         }
@@ -136,4 +146,38 @@ fn post(stream: TcpStream, port: u16, token: &str, body: &[u8], timeout: Duratio
     let head = String::from_utf8_lossy(&response[..split]);
     let status = head.split(' ').nth(1).and_then(|code| code.parse().ok()).ok_or_else(bad)?;
     Ok((status, response.split_off(split + 4)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use serde::Deserialize;
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    struct Slow;
+
+    impl Call for Slow {
+        const OP: &'static str = "slow";
+        const TIMEOUT: Duration = Duration::from_millis(200);
+        type Reply = Value;
+    }
+
+    #[test]
+    fn a_call_the_host_never_answers_times_out_saying_so() {
+        // A host that takes the call and never answers, as one stuck on Studio does.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = std::thread::spawn(move || listener.accept().map(|(stream, _)| stream));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.json");
+        std::fs::write(&path, json!({"port": port, "token": "t"}).to_string()).unwrap();
+        let error = Client::new(path).call(Some(SessionId(1)), &Slow).unwrap_err();
+        assert!(matches!(error, ClientError::TimedOut(limit) if limit == Slow::TIMEOUT), "{error}");
+        assert!(error.to_string().starts_with("Hangar did not answer within"), "{error}");
+        drop(held.join());
+    }
 }

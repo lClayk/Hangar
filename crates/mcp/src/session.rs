@@ -294,6 +294,7 @@ impl Session {
                         self.reconnect(id).err()
                     }
                     Err(ClientError::Unreachable(error)) => Some(error),
+                    Err(ClientError::TimedOut(_)) => Some("Hangar is running but not answering.".into()),
                     Ok(_) | Err(ClientError::Refused(_)) => None,
                 },
                 Err(error) => Some(error),
