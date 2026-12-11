@@ -1626,7 +1626,7 @@ impl Script {
 /// Where `script` may read and write files directly: the session's working directory and its
 /// game's place folders in its working copy.
 fn folders(session: &Session) -> Vec<PathBuf> {
-    let places = session.registered().map(|registered| registered.places).unwrap_or_default();
+    let places = session.with_registered(|registered| registered.places.clone()).unwrap_or_default();
     std::iter::once(session.folder()).chain(places.into_iter().map(|place| place.folder)).collect()
 }
 

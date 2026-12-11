@@ -983,7 +983,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             _ => {
                 // Outside every game, until a game comes to hold the folder or the session names one:
                 // the call that finds a game holds it registers the session there again.
-                let no_game = || session.registered().is_some_and(|r| r.no_game);
+                let no_game = || session.with_registered(|r| r.no_game).unwrap_or(false);
                 if no_game() {
                     let listed = session.call(&ListStudios)?;
                     if no_game() {
@@ -1081,7 +1081,7 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         "setup" => {
             let mut text = setup(&session.call(&parse::<Setup>(args)?)?);
             // Outside every game, which Studios the tools can reach.
-            if session.registered().is_some_and(|r| r.no_game) {
+            if session.with_registered(|r| r.no_game).unwrap_or(false) {
                 let _ = write!(text, "\n{}", studios(&session.call(&ListStudios)?));
             }
             Ok(text)
@@ -1424,7 +1424,7 @@ fn check(session: &Session, files: Vec<PathBuf>) -> Result<String, String> {
                 synced(lane)
             } else {
                 // No lane yet: the place in the working copy that holds the agent, or the only one.
-                let places = session.registered().map(|r| r.places).unwrap_or_default();
+                let places = session.with_registered(|r| r.places.clone()).unwrap_or_default();
                 let place = places.iter().find(|p| cwd.starts_with(&p.folder));
                 let place = place.or(match places.as_slice() {
                     [only] => Some(only),

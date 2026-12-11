@@ -138,7 +138,7 @@ impl Session {
     /// or the folder of the game it works in from outside every game folder (`Registered::folder`),
     /// since it works there as if from that folder.
     pub fn folder(&self) -> PathBuf {
-        self.registered().and_then(|registered| registered.folder).unwrap_or_else(|| self.cwd.clone())
+        self.with_registered(|registered| registered.folder.clone()).flatten().unwrap_or_else(|| self.cwd.clone())
     }
 
     /// A file the agent names for a tool to read or write itself (a model, a profile): relative to
@@ -161,7 +161,7 @@ impl Session {
     /// registered. The instructions carry it when it registered at initialize; else the first tool
     /// reply after it registers.
     pub fn take_briefing(&self) -> bool {
-        self.registered().is_some() && !self.briefed.swap(true, Ordering::Relaxed)
+        self.with_registered(|_| ()).is_some() && !self.briefed.swap(true, Ordering::Relaxed)
     }
 
     /// The host to call, the session's id with it, and its kind; connecting first if needed.
@@ -311,15 +311,20 @@ impl Session {
 
     /// What the host told us at registration, while live.
     pub fn registered(&self) -> Option<Registered> {
+        self.with_registered(Registered::clone)
+    }
+
+    /// `read` of what the host told us at registration, while live, without copying all of it.
+    pub fn with_registered<R>(&self, read: impl FnOnce(&Registered) -> R) -> Option<R> {
         match &self.state().phase {
-            Phase::Live(live) => Some(live.registered.clone()),
+            Phase::Live(live) => Some(read(&live.registered)),
             _ => None,
         }
     }
 
     /// The kind of host the session has; the app's until it has one, as that offers every tool.
     pub fn host(&self) -> HostKind {
-        self.registered().map_or(HostKind::App, |registered| registered.host)
+        self.with_registered(|registered| registered.host).unwrap_or(HostKind::App)
     }
 
     /// `host`, for the tools a client lists: once the session connects to a host with fewer, the
