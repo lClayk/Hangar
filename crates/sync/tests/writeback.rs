@@ -671,6 +671,26 @@ fn a_new_instance_is_written_whole_or_not_at_all() {
 }
 
 #[test]
+fn a_failed_addition_frees_the_files_it_would_have_taken() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let shared = id(&tree, "ReplicatedStorage/Shared");
+    let half = |bad: bool| {
+        let folder = InstanceBuilder::new("Folder")
+            .with_name("Half")
+            .with_child(InstanceBuilder::new("ModuleScript").with_name("Fine"));
+        match bad {
+            true => folder.with_child(InstanceBuilder::new("ModuleScript").with_name("Bad:Name")),
+            false => folder,
+        }
+    };
+    let changes = vec![added(shared.clone(), model(half(true))), added(shared, model(half(false)))];
+    let done = write_back(dir.path(), &mut tree, |_| changes);
+    assert_eq!(done.skipped.len(), 1, "{:?}", done.skipped);
+    assert!(dir.path().join("src/shared/Half/Fine.luau").is_file());
+}
+
+#[test]
 fn a_new_container_of_scripts_becomes_a_directory_its_scripts_are_files_in() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());

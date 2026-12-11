@@ -558,15 +558,22 @@ struct Plan<'a> {
     new_ids: HashMap<Id, String>,
     /// Each parent's child ids in the tree as it is (see `Plan::child_set`).
     child_sets: HashMap<Id, Rc<HashSet<Id>>>,
+    /// What went into `claimed`, `written` and `converted`, in order, so `back_to` can take an
+    /// addition's out without a copy of them for each.
+    inserted: Vec<Inserted>,
+}
+
+enum Inserted {
+    Claimed(String),
+    Written(PathBuf),
+    Converted(Id),
 }
 
 /// How far a [`Plan`] had got, to take back an addition that fails halfway: a change is written
 /// whole or not at all.
 struct Mark {
     phases: [usize; 4],
-    claimed: HashSet<String>,
-    written: HashSet<PathBuf>,
-    converted: HashMap<Id, PathBuf>,
+    inserted: usize,
     skipped: usize,
 }
 
@@ -589,15 +596,14 @@ impl<'a> Plan<'a> {
             forgotten: Vec::new(),
             new_ids: HashMap::new(),
             child_sets: HashMap::new(),
+            inserted: Vec::new(),
         }
     }
 
     fn mark(&self) -> Mark {
         Mark {
             phases: std::array::from_fn(|i| self.phases[i].len()),
-            claimed: self.claimed.clone(),
-            written: self.written.clone(),
-            converted: self.converted.clone(),
+            inserted: self.inserted.len(),
             skipped: self.skipped.len(),
         }
     }
@@ -606,7 +612,13 @@ impl<'a> Plan<'a> {
         for (phase, len) in self.phases.iter_mut().zip(mark.phases) {
             phase.truncate(len);
         }
-        (self.claimed, self.written, self.converted) = (mark.claimed, mark.written, mark.converted);
+        for inserted in self.inserted.drain(mark.inserted..) {
+            match inserted {
+                Inserted::Claimed(key) => drop(self.claimed.remove(&key)),
+                Inserted::Written(path) => drop(self.written.remove(&path)),
+                Inserted::Converted(id) => drop(self.converted.remove(&id)),
+            }
+        }
         self.skipped.truncate(mark.skipped);
     }
 
@@ -635,11 +647,18 @@ impl<'a> Plan<'a> {
 
     fn push(&mut self, phase: usize, op: Op) {
         match &op {
-            Op::Write { path, .. } => drop(self.written.insert(path.clone())),
+            Op::Write { path, .. } => self.wrote(path.clone()),
             Op::Delete { path } => drop(self.deleted.insert(path.clone())),
             _ => {}
         }
         self.phases[phase].push(op);
+    }
+
+    fn wrote(&mut self, path: PathBuf) {
+        if !self.written.contains(&path) {
+            self.written.insert(path.clone());
+            self.inserted.push(Inserted::Written(path));
+        }
     }
 
     fn skip(&mut self, instance: String, reason: String) {
@@ -893,7 +912,7 @@ impl<'a> Plan<'a> {
             Some(index) => {
                 match &op {
                     Op::Delete { .. } => drop(self.deleted.insert(path)),
-                    _ => drop(self.written.insert(path)),
+                    _ => self.wrote(path),
                 }
                 self.phases[CONTENT][index] = op;
             }
@@ -1182,15 +1201,17 @@ impl<'a> Plan<'a> {
             self.push(ADD, Op::Move { from: meta, dir: dir.clone(), name: "init.meta.json".into() });
         }
         self.converted.insert(id.into(), dir.clone());
+        self.inserted.push(Inserted::Converted(id.into()));
         Ok(dir)
     }
 
     fn claim(&mut self, path: &Path) -> Result<(), String> {
         let key = path.to_string_lossy().to_lowercase();
-        if path.exists() || !self.claimed.insert(key) {
+        if path.exists() || !self.claimed.insert(key.clone()) {
             let shown = self.shown(path);
             return Err(format!("{shown} already exists: two instances there would share it; rename one to write it"));
         }
+        self.inserted.push(Inserted::Claimed(key));
         Ok(())
     }
 
