@@ -936,6 +936,23 @@ fn a_csv_leaves_out_rows_without_a_key_or_source_and_unnamed_columns_as_rojo_doe
 }
 
 #[test]
+fn an_xml_build_keeps_properties_newer_than_hangar() {
+    // An .rbxmx a newer Studio saved keeps properties Hangar's reflection database lacks: read in
+    // and written out again by an .rbxmx build, as a binary build does.
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(&project, r#"{"name": "Door", "tree": {"$path": "Door.rbxmx"}}"#);
+    let model = r#"<roblox version="4"><Item class="Part" referent="RBX0"><Properties>
+        <string name="Name">Door</string><string name="FutureHangarProperty">kept</string>
+        </Properties></Item></roblox>"#;
+    write(&dir.path().join("Door.rbxmx"), model);
+    let tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    let xml = String::from_utf8(tree.build(Format::Rbxmx).unwrap()).unwrap();
+    assert!(xml.contains("FutureHangarProperty"), "{xml}");
+}
+
+#[test]
 fn rojo_jsonc_files_load_like_their_json_ones() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("default.project.json");
