@@ -857,6 +857,21 @@ fn model_file_references_reach_new_and_replaced_instances() {
 }
 
 #[test]
+fn a_model_file_child_without_a_name_is_named_after_its_class() {
+    // As Rojo names it; the file used to fail whole.
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    write(&project, r#"{"name": "Game", "tree": {"$className": "Folder", "Src": {"$path": "src"}}}"#);
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    let model =
+        r#"{"className": "Model", "children": [{"className": "Humanoid"}, {"name": "Head", "className": "Part"}]}"#;
+    write(&dir.path().join("src/Npc.model.json"), model);
+    let tree = Tree::open(&project).unwrap();
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    assert!(has(&tree, "Src/Npc/Humanoid") && has(&tree, "Src/Npc/Head"));
+}
+
+#[test]
 fn rojo_jsonc_files_load_like_their_json_ones() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("default.project.json");

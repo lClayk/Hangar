@@ -1082,11 +1082,12 @@ fn localization_table(text: &str) -> Result<Node, String> {
 }
 
 /// A `.model.json` instance. Property errors fail the whole file, so it keeps its last good content.
+/// A child without a name is named after its class, as in Rojo.
 fn json_model(model: &JsonModel, root: bool) -> Result<Node, String> {
     let name = match (&model.name, root) {
         (_, true) => "",
         (Some(name), false) => name,
-        (None, false) => return Err("a child in the model has no \"name\"".into()),
+        (None, false) => &model.class_name,
     };
     let mut node = Node::new(name, &model.class_name);
     let (_, errors) = value::properties(&model.class_name, &model.properties, &mut node.props);
