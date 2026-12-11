@@ -798,7 +798,7 @@ impl<'a> Builder<'a> {
             }
             Middleware::Text => {
                 let mut node = Node::new("", "StringValue");
-                node.props.insert("Value".into(), Variant::String(self.text(path)?));
+                node.props.insert("Value".into(), Variant::String(self.text(path)?.to_string()));
                 node
             }
             Middleware::RichText => {
@@ -852,9 +852,9 @@ impl<'a> Builder<'a> {
         metas.find(|meta| self.vfs.kind(meta) == Some(Kind::File))
     }
 
-    fn text(&mut self, path: &Path) -> Option<String> {
+    fn text(&mut self, path: &Path) -> Option<Arc<str>> {
         match &*self.vfs.load(path, |b| Ok(Parsed::Text(crate::vfs::shared_text(text(b)?))))? {
-            Parsed::Text(t) => Some(t.to_string()),
+            Parsed::Text(t) => Some(t.clone()),
             _ => None,
         }
     }
