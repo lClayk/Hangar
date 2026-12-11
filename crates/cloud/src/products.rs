@@ -8,7 +8,7 @@
 use serde::Deserialize;
 use ureq::http::Method;
 
-use crate::client::{Auth, Error, Page, Part, multipart, push_query, token};
+use crate::client::{Auth, Error, Page, Part, multipart, parse, push_query, token};
 use crate::{ApiKey, Client};
 
 /// What an experience sells.
@@ -155,9 +155,7 @@ impl Client {
         let (content_type, body) = fields.form();
         let path = kind.collection(universe_id);
         let created = self.send(key, Auth::Header, Method::POST, &path, Some((&content_type, &body)))?;
-        serde_json::from_slice::<ItemJson>(&created)
-            .map(Item::from)
-            .map_err(|error| Error::InvalidResponse(error.to_string()))
+        parse::<ItemJson>(&created).map(Item::from)
     }
 
     /// Changes the given fields of one developer product or game pass; the rest stay as they are.

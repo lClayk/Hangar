@@ -196,9 +196,7 @@ impl Client {
         if let Some(enabled) = enabled {
             body.insert("enabled".into(), json!(enabled));
         }
-        let body = serde_json::to_vec(&body).map_err(|error| Error::InvalidResponse(error.to_string()))?;
-        let path = format!("/legacy-badges/v1/badges/{badge_id}");
-        self.send(key, Auth::Header, Method::PATCH, &path, Some(("application/json", &body)))?;
+        self.send_body(key, Method::PATCH, &format!("/legacy-badges/v1/badges/{badge_id}"), &body)?;
         Ok(())
     }
 

@@ -9,7 +9,7 @@ use std::path::Path;
 use serde::Deserialize;
 use ureq::http::Method;
 
-use crate::client::{Auth, Error};
+use crate::client::{Auth, Error, parse};
 use crate::{ApiKey, Client};
 
 /// A place file's format, which sets the upload's content type.
@@ -92,8 +92,7 @@ impl Client {
         };
         let path = format!("/universes/v1/{universe_id}/places/{place_id}/versions?versionType={version_type}");
         let body = self.send(key, Auth::Header, Method::POST, &path, Some((format.content_type(), file)))?;
-        let created: Created =
-            serde_json::from_slice(&body).map_err(|error| Error::InvalidResponse(error.to_string()))?;
+        let created: Created = parse(&body)?;
         Ok(created.version_number)
     }
 

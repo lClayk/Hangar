@@ -169,8 +169,19 @@ impl Client {
         path: &str,
         body: &impl Serialize,
     ) -> Result<T, Error> {
+        parse(&self.send_body(key, method, path, body)?)
+    }
+
+    /// Send `body` as JSON. Returns the body of a 2xx answer.
+    pub(crate) fn send_body(
+        &self,
+        key: &ApiKey,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<Vec<u8>, Error> {
         let body = serde_json::to_vec(body).map_err(|error| Error::InvalidResponse(error.to_string()))?;
-        parse(&self.send(key, Auth::Header, method, path, Some(("application/json", &body)))?)
+        self.send(key, Auth::Header, method, path, Some(("application/json", &body)))
     }
 
     /// One request with retries. Returns the body of a 2xx answer.
@@ -260,7 +271,8 @@ impl Client {
     }
 }
 
-fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+/// A JSON answer as `T`.
+pub(crate) fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     serde_json::from_slice(bytes).map_err(|error| Error::InvalidResponse(error.to_string()))
 }
 
