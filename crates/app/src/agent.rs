@@ -1142,8 +1142,8 @@ pub fn agent(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElemen
                 })),
         )
         .child(div().mx(px(8.)).child(time(format!("{} / {}", position + 1, order.len()))))
-        .child(nav("prev-agent", "arrow-up", view.agent_after(-1).unwrap_or(here), "Previous agent", "["))
-        .child(nav("next-agent", "arrow-down", view.agent_after(1).unwrap_or(here), "Next agent", "]"));
+        .child(nav("prev-agent", "arrow-up", view.agent_after(&order, -1).unwrap_or(here), "Previous agent", "["))
+        .child(nav("next-agent", "arrow-down", view.agent_after(&order, 1).unwrap_or(here), "Next agent", "]"));
 
     // The page's document: its head, then the timeline, of which only the entries in view are
     // laid out (see `Hangar::prepare_timeline`). A list lays its rows out across its whole width,
