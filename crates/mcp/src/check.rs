@@ -39,22 +39,25 @@ pub fn luau_lsp() -> Option<PathBuf> {
 /// is the probe (about 80 ms). One still running after 2 s, such as Rokit fetching it, counts.
 pub fn runs_in(folder: &Path) -> bool {
     let Some(exe) = luau_lsp() else { return false };
-    let spawned = Command::new(exe)
-        .arg("--version")
-        .current_dir(folder)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let mut command = Command::new(exe);
+    command.arg("--version").current_dir(folder);
+    probe(command, Duration::from_secs(2))
+}
+
+/// Whether `command` succeeds, or still runs after `limit`. One still running is waited for on a
+/// thread of its own, so it never lingers as a zombie (every tools/list probes).
+fn probe(mut command: Command, limit: Duration) -> bool {
+    let spawned = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     let Ok(mut child) = spawned else { return false };
     let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_secs(2) {
+    while started.elapsed() < limit {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(_) => return false,
         }
     }
+    std::thread::spawn(move || child.wait());
     true
 }
 
@@ -232,5 +235,26 @@ mod tests {
         assert_eq!(found[2].kind, "SyntaxError");
         assert_eq!((found[3].file.as_str(), found[3].kind.as_str()), ("C:/Game/src/c.luau", "LocalUnused"));
         assert_eq!(relative(Path::new(r"c:\game"), &found[3].file), "src/c.luau");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_probe_that_outlives_its_limit_counts_and_is_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut slow = Command::new("sh");
+        slow.arg("-c").arg(format!("echo $$ > '{}'; sleep 0.3", pid_file.display()));
+        assert!(probe(slow, Duration::from_millis(100)), "still running at the limit counts");
+        let mut failing = Command::new("sh");
+        failing.arg("-c").arg("exit 1");
+        assert!(!probe(failing, Duration::from_secs(2)));
+        let pid = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        // Once it exits it is reaped: no zombie is left in the process table.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            let state = stat.rsplit_once(") ").map(|(_, rest)| rest.chars().next()).unwrap_or_default();
+            assert!(std::time::Instant::now() < deadline, "process {pid} left in state {state:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
