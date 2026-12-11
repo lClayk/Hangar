@@ -1161,6 +1161,48 @@ fn a_client_call_goes_to_the_playtest_server_naming_the_player() {
 }
 
 #[test]
+fn stopping_a_playtest_fails_what_waits_on_its_server_at_once() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    let edit = |playtest: Option<&str>| Poll {
+        status: Reported { bridge: Some(CLIENT_BRIDGE), playtest: playtest.map(str::to_string), ..Reported::default() },
+        ..poll(0, Some(FILE), Context::Edit)
+    };
+    server.report_bridge(1, edit(Some("play")), None);
+    let status = Reported { bridge: Some(CLIENT_BRIDGE), ..Reported::default() };
+    server.report_bridge(2, Poll { status, ..poll(0, Some(FILE), Context::Server) }, None);
+    let stopping = {
+        let (server, lane) = (Arc::clone(&server), lane.clone());
+        std::thread::spawn(move || server.stop_playtest(&lane))
+    };
+    let stop = server.link.poll(2, None, Duration::from_secs(5)).unwrap();
+    assert_eq!(stop.action, "stop");
+    // Another session's Luau for that server comes meanwhile, and is handed with stop's answer as
+    // the server ends.
+    let luau = {
+        let (server, lane) = (Arc::clone(&server), lane.clone());
+        let call = RunLuau {
+            code: "return 1".into(),
+            context: LuauContext::Server,
+            player: None,
+            game: false,
+            timeout: Some(60),
+        };
+        std::thread::spawn(move || (Instant::now(), server.run_luau(&lane, &call)))
+    };
+    // Queued behind stop: its 60 s come on top of stop's.
+    assert!(server.wait_until(Duration::from_secs(5), || server.link.backlog(2) > Duration::from_secs(60)));
+    let handed = server.link.poll(2, Some((stop.id, Ok(json!(null)))), Duration::ZERO).unwrap();
+    assert_eq!(handed.action, "luau");
+    // Stop lets go of the server before its Studio reports the playtest over.
+    assert!(server.wait_until(Duration::from_secs(5), || !server.lock().bridges.contains_key(&2)));
+    server.report_bridge(1, edit(None), None);
+    stopping.join().unwrap().unwrap();
+    let (started, ran) = luau.join().unwrap();
+    assert_eq!(ran.unwrap_err(), PLAYTEST_ENDED);
+    assert!(started.elapsed() < Duration::from_secs(10), "not after its whole wait");
+}
+
+#[test]
 fn in_team_create_a_studio_locked_out_does_not_sync() {
     let (_dir, server, _host, lane) = hangar_lane();
     let locked = Poll { locked_by: Some("Alex Rivera".into()), ..bridge6(0, Some(FILE), Context::Edit) };

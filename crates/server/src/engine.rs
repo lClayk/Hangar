@@ -2499,8 +2499,11 @@ impl Server {
             }
         })?;
         self.link.run(server, "stop", json!({}), COMMAND_TIMEOUT + self.link.backlog(server))?;
-        // It is ending; a playtest started next must not find it while it still counts as live.
+        // It is ending; a playtest started next must not find it while it still counts as live. A
+        // command another call sent it never answers, so it fails now, as when the playtest ends
+        // in Studio (see `report_bridge`).
         self.lock().bridges.remove(&server);
+        self.link.abandon(server, PLAYTEST_ENDED);
         let stopped = self.wait_until(COMMAND_TIMEOUT, || self.lock().playtest(id, edit, &self.link).is_none());
         stopped.then_some(()).ok_or_else(|| format!("The playtest in {id}'s Studio did not stop"))
     }
