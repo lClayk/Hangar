@@ -2362,7 +2362,7 @@ impl Hub {
         let events = &mut state.account.workspaces[w].agents[a].events;
         let changed = EventKind::Changed { files: diff.files, added: diff.added, removed: diff.removed };
         let last = events.iter().rev().find(|e| matches!(e.kind, EventKind::Changed { .. }));
-        let same = last.is_some_and(|e| same_change(&e.kind, &changed));
+        let same = last.is_some_and(|e| e.kind == changed);
         let nothing = matches!(&changed, EventKind::Changed { files, .. } if files.is_empty());
         if same || (last.is_none() && nothing) {
             return;
@@ -4478,16 +4478,6 @@ fn studio(state: StudioState) -> Studio {
         StudioState::Closed => Studio::Closed,
         StudioState::Shown => Studio::Shown,
         StudioState::Starting | StudioState::Hidden => Studio::Hidden,
-    }
-}
-
-fn same_change(a: &EventKind, b: &EventKind) -> bool {
-    match (a, b) {
-        (
-            EventKind::Changed { files: f1, added: a1, removed: r1 },
-            EventKind::Changed { files: f2, added: a2, removed: r2 },
-        ) => f1 == f2 && a1 == a2 && r1 == r2,
-        _ => false,
     }
 }
 
