@@ -911,3 +911,49 @@ fn property(tree: &Tree, id: &str, key: &str) -> Option<Variant> {
     let instance = dom.get_by_ref(dom.root().children()[0]).unwrap();
     instance.properties.get(&key.into()).cloned()
 }
+
+#[test]
+fn a_meta_file_a_batch_writes_follows_its_script_renamed_or_moved_in_that_batch() {
+    let dir = project(&[
+        ("Input.luau", "return 1"),
+        ("A/Tool.luau", "return 2"),
+        ("B/Keep.luau", "return 3"),
+        ("Util.luau", "return 4"),
+        ("Util.meta.json", r#"{ "attributes": { "Version": 3 } }"#),
+        ("Door.luau", "return 5"),
+    ]);
+    let mut tree = open(dir.path());
+    let at = |path: &str| id(&tree, &format!("ServerScriptService/{path}"));
+    let (input, tool, b, util, door) = (at("Input"), at("A/Tool"), at("B"), at("Util"), at("Door"));
+    let speed = |name: &str| {
+        let attributes = attributes(&[("Speed", Variant::Float64(5.0))]);
+        model(InstanceBuilder::new("ModuleScript").with_name(name).with_property("Attributes", attributes))
+    };
+    let plain =
+        model(InstanceBuilder::new("ModuleScript").with_name("Tools").with_property("Attributes", Attributes::new()));
+    // As the bridge sends them: moves first, then each instance's name, then its properties.
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![
+            Change::Moved { id: tool.clone(), parent: b, model: speed("Tool") },
+            Change::Name { id: input.clone(), name: "Controls".into() },
+            Change::Properties { id: input, model: Some(speed("Controls")) },
+            Change::Properties { id: tool, model: Some(speed("Tool")) },
+            // Its only attribute removed: the meta file goes, and the rename does not fail on it.
+            Change::Name { id: util.clone(), name: "Tools".into() },
+            Change::Properties { id: util, model: Some(plain) },
+            // A child turns the script into a directory: the meta file becomes its init.meta.json.
+            added(door.clone(), model(InstanceBuilder::new("ModuleScript").with_name("Hinge"))),
+            Change::Properties { id: door, model: Some(speed("Door")) },
+        ]
+    });
+    assert!(done.skipped.is_empty() && done.unwritten.is_empty(), "{:?}", done.skipped);
+    let speed = json!({ "attributes": { "Speed": 5 } });
+    assert_eq!(json(dir.path(), "src/Controls.meta.json"), speed);
+    assert_eq!(json(dir.path(), "src/B/Tool.meta.json"), speed);
+    assert_eq!(json(dir.path(), "src/Door/init.meta.json"), speed);
+    assert!(dir.path().join("src/Tools.luau").is_file());
+    let left = ["Input.meta.json", "A/Tool.meta.json", "Util.meta.json", "Tools.meta.json", "Door.meta.json"];
+    for gone in left.map(|file| format!("src/{file}")) {
+        assert!(!dir.path().join(&gone).exists(), "{gone}");
+    }
+}

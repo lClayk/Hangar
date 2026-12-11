@@ -554,6 +554,9 @@ struct Plan<'a> {
     in_project: Vec<Skipped>,
     /// How what this batch deletes was laid out (see `Former`).
     forgotten: Vec<Former>,
+    /// Meta files moved with their instance's file. Whether one is there to move is known only
+    /// once the batch is planned: a later change may write it new, or delete it.
+    metas: HashSet<PathBuf>,
     /// The `Rojo_Id`s this batch gives instances, by id.
     new_ids: HashMap<Id, String>,
     /// Each parent's child ids in the tree as it is (see `Plan::child_set`).
@@ -594,6 +597,7 @@ impl<'a> Plan<'a> {
             skipped: Vec::new(),
             in_project: Vec::new(),
             forgotten: Vec::new(),
+            metas: HashSet::new(),
             new_ids: HashMap::new(),
             child_sets: HashMap::new(),
             inserted: Vec::new(),
@@ -953,13 +957,14 @@ impl<'a> Plan<'a> {
                 if file_for(&node.name, suffix).is_ok() {
                     file_for(new, suffix)?;
                 }
-                let renamed = format!("{new}{suffix}");
-                self.rename(id, &file, renamed)?;
                 let meta = meta_for(node, &file);
+                let ending = meta.file_name().and_then(|n| n.to_str()?.strip_prefix(node.name.as_str()));
+                let meta_name = format!("{new}{}", ending.unwrap_or(".meta.json"));
                 if meta.is_file() {
-                    let ending = meta.file_name().and_then(|n| n.to_str()?.strip_prefix(node.name.as_str()));
-                    self.rename(id, &meta, format!("{new}{}", ending.unwrap_or(".meta.json")))?;
+                    self.free(&meta, &meta_name)?;
                 }
+                self.rename(id, &file, format!("{new}{suffix}"))?;
+                self.rename_meta(id, meta, meta_name);
             }
             Where::Dir(dir) => self.rename(id, &dir, new.to_string())?,
             Where::Project => return Err(self.declared()),
@@ -971,13 +976,27 @@ impl<'a> Plan<'a> {
     }
 
     fn rename(&mut self, id: &str, from: &Path, name: String) -> Result<(), String> {
-        let to = from.with_file_name(&name);
-        if to.exists() && !file_name(from).eq_ignore_ascii_case(&name) {
-            return Err(format!("{} already exists", self.shown(&to)));
-        }
+        self.free(from, &name)?;
         let dir = from.parent().unwrap_or(Path::new("")).to_path_buf();
         self.renames.push((self.tree.depth(id), Op::Move { from: from.to_path_buf(), dir, name }));
         Ok(())
+    }
+
+    /// Whether `from` can be renamed `name`: nothing else is there.
+    fn free(&self, from: &Path, name: &str) -> Result<(), String> {
+        let to = from.with_file_name(name);
+        match to.exists() && !file_name(from).eq_ignore_ascii_case(name) {
+            true => Err(format!("{} already exists", self.shown(&to))),
+            false => Ok(()),
+        }
+    }
+
+    /// Rename the meta file of an instance renamed in this batch, if the batch leaves one there
+    /// (see `metas`): a change after the rename may write it first.
+    fn rename_meta(&mut self, id: &str, meta: PathBuf, name: String) {
+        let dir = meta.parent().unwrap_or(Path::new("")).to_path_buf();
+        self.metas.insert(meta.clone());
+        self.renames.push((self.tree.depth(id), Op::Move { from: meta, dir, name }));
     }
 
     fn follow_move(&mut self, id: &str, node: &Node, parent: Id, name: &str) {
@@ -1194,10 +1213,10 @@ impl<'a> Plan<'a> {
             return Err(format!("{} already exists", self.shown(&dir)));
         }
         self.push(ADD, Op::Move { from: file.to_path_buf(), dir: dir.clone(), name: format!("init{suffix}") });
+        // A change after this one may write it first (see `metas`).
         let meta = meta_for(node, file);
-        if meta.is_file() || self.written.contains(&meta) {
-            self.push(ADD, Op::Move { from: meta, dir: dir.clone(), name: "init.meta.json".into() });
-        }
+        self.metas.insert(meta.clone());
+        self.push(ADD, Op::Move { from: meta, dir: dir.clone(), name: "init.meta.json".into() });
         self.converted.insert(id.into(), dir.clone());
         self.inserted.push(Inserted::Converted(id.into()));
         Ok(dir)
@@ -1356,12 +1375,12 @@ impl<'a> Plan<'a> {
         if let (Some(path), Where::Dir(dir)) = (whole, &to) {
             let name = file_name(&path);
             let meta = meta_for(node, &path);
-            let has_meta = matches!(from, Where::File(_)) && meta.is_file();
+            let file = matches!(from, Where::File(_));
             // Claimed, so another move or a new instance of this batch cannot land on it: a move
             // replaces what is there.
             let mark = self.mark();
             let claimed = self.claim(&dir.join(&name));
-            if let Err(error) = claimed.and_then(|()| match has_meta {
+            if let Err(error) = claimed.and_then(|()| match file && meta.is_file() {
                 true => self.claim(&dir.join(file_name(&meta))),
                 false => Ok(()),
             }) {
@@ -1369,7 +1388,9 @@ impl<'a> Plan<'a> {
                 return Err(error);
             }
             self.push(MOVE, Op::Move { from: path, dir: dir.clone(), name });
-            if has_meta {
+            if file {
+                // A change after the move may write it first (see `metas`).
+                self.metas.insert(meta.clone());
                 self.push(MOVE, Op::Move { name: file_name(&meta), from: meta, dir: dir.clone() });
             }
             self.shifts(old_parent, Some(id));
@@ -1440,12 +1461,24 @@ impl<'a> Plan<'a> {
             }
         }
         self.renames.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
-        let ops = std::mem::take(&mut self.phases)
-            .into_iter()
-            .flatten()
-            .chain(self.renames.drain(..).map(|(_, op)| op))
-            .chain(models)
+        let mut ops: Vec<Op> = std::mem::take(&mut self.phases).into_iter().flatten().collect();
+        ops.extend(self.renames.drain(..).map(|(_, op)| op));
+        // A meta file moves only if the batch leaves one: written, or there and not deleted.
+        let left: HashMap<PathBuf, bool> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Write { path, .. } if self.metas.contains(path) => Some((path.clone(), true)),
+                Op::Delete { path } if self.metas.contains(path) => Some((path.clone(), false)),
+                _ => None,
+            })
             .collect();
+        ops.retain(|op| match op {
+            Op::Move { from, .. } if self.metas.contains(from) => {
+                left.get(from).copied().unwrap_or_else(|| from.is_file())
+            }
+            _ => true,
+        });
+        ops.extend(models);
         (ops, self.follows, self.siblings, self.skipped)
     }
 }
