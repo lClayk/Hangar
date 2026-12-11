@@ -33,7 +33,6 @@ icons![
     "chevron-down",
     "arrow-up",
     "arrow-down",
-    "compose",
     "search",
     "home",
     "inbox",
