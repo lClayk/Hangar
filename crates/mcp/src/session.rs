@@ -587,11 +587,13 @@ mod tests {
 
     #[test]
     fn a_named_file_is_in_the_working_directory_or_the_temp_folder() {
-        let session = Session::new(0, PathBuf::from("C:/MyGame"));
-        assert_eq!(session.file("out/profile.json"), Some(PathBuf::from("C:/MyGame/out/profile.json")));
+        // An absolute folder on any system: "C:/MyGame" is a relative path on macOS and Linux.
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let session = Session::new(0, Path::new(root).join("MyGame"));
+        assert_eq!(session.file("out/profile.json"), Some(Path::new(root).join("MyGame/out/profile.json")));
         let scratch = std::env::temp_dir().join("agent").join("profile.json");
         assert_eq!(session.file(&scratch.to_string_lossy()), Some(scratch));
         assert_eq!(session.file("../Elsewhere/profile.json"), None);
-        assert_eq!(session.file("C:/Elsewhere/profile.json"), None);
+        assert_eq!(session.file(&format!("{root}Elsewhere/profile.json")), None);
     }
 }
