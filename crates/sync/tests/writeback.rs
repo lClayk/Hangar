@@ -4,24 +4,11 @@ mod common;
 
 use std::path::Path;
 
+use common::{UTIL, id, open, open_fixture};
 use hangar_sync::{Change, FileAction, PIVOT_ATTRIBUTE, RefTarget, Tree, WriteBack};
 use rbx_dom_weak::types::{Attributes, CFrame, Color3, Enum, Matrix3, Ref, Tags, UDim, UDim2, Variant, Vector3};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use serde_json::{Value, json};
-
-fn id(tree: &Tree, path: &str) -> String {
-    let mut node = tree.hydrate();
-    for name in path.split('/') {
-        node = node["children"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["name"] == name)
-            .unwrap_or_else(|| panic!("no {name} in {path}"))
-            .clone();
-    }
-    node["id"].as_str().unwrap().to_string()
-}
 
 /// An rbxm of one instance (with its children), as the bridge sends it.
 fn model(instance: InstanceBuilder) -> Vec<u8> {
@@ -60,10 +47,6 @@ fn write_back(dir: &Path, tree: &mut Tree, changes: impl FnOnce(&Tree) -> Vec<Ch
     tree.write_back(&changes, Some(&dir.join("journal")), &|_| {})
 }
 
-fn open(dir: &Path) -> Tree {
-    Tree::open(&dir.join("default.project.json")).unwrap()
-}
-
 fn journal_entries(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut entries: Vec<_> =
         std::fs::read_dir(dir.join("journal")).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
@@ -71,14 +54,11 @@ fn journal_entries(dir: &Path) -> Vec<std::path::PathBuf> {
     entries
 }
 
-const UTIL: &str = "ReplicatedStorage/Shared/Util";
-
 #[cfg(windows)]
 #[test]
 fn a_file_that_allows_writes_but_denies_reads_is_left_alone() {
     use std::os::windows::fs::OpenOptionsExt;
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let path = dir.path().join("src/shared/Util.luau");
     let original = std::fs::read(&path).unwrap();
     // Let another writer in while refusing the read needed to back up the original.
@@ -94,8 +74,7 @@ fn a_file_that_allows_writes_but_denies_reads_is_left_alone() {
 
 #[test]
 fn a_save_still_in_the_watch_queue_wins_over_stale_studio_source() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let util = id(&tree, UTIL);
     let path = dir.path().join("src/shared/Util.luau");
     let saved = "return 99\r\n";
@@ -111,8 +90,7 @@ fn a_save_still_in_the_watch_queue_wins_over_stale_studio_source() {
 
 #[test]
 fn a_script_edit_rewrites_its_file_and_journals_the_old_one() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let util = id(&tree, UTIL);
     let done =
         write_back(dir.path(), &mut tree, |_| vec![Change::Source { id: util.clone(), source: "return 42\n".into() }]);
@@ -171,8 +149,7 @@ fn files_keep_their_line_endings() {
 
 #[test]
 fn properties_go_to_the_meta_file_and_keep_its_other_keys() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     // Version 3 -> 4 and a new tag; markers (HangarId, other tools' `__` names) never reach a file.
     let marked = [("Version", Variant::Float64(4.0)), ("HangarId", "x".into()), ("__MCPTopologyMode", "x".into())];
     let copy = InstanceBuilder::new("ModuleScript")
@@ -253,8 +230,7 @@ fn properties_go_to_the_meta_file_the_tree_read() {
 
 #[test]
 fn edits_inside_a_model_json_rewrite_it_in_place() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let root = InstanceBuilder::new("Part")
         .with_name("Root")
         .with_property("Anchored", true)
@@ -288,8 +264,7 @@ fn edits_inside_a_model_json_rewrite_it_in_place() {
 
 #[test]
 fn new_instances_become_files() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let shared = id(&tree, "ReplicatedStorage/Shared");
     let module = InstanceBuilder::new("ModuleScript").with_name("Signal").with_property("Source", "return 1\n");
     let ui = InstanceBuilder::new("Folder")
@@ -333,8 +308,7 @@ fn new_instances_become_files() {
 
 #[test]
 fn a_child_added_to_a_script_file_turns_it_into_a_folder() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let child = InstanceBuilder::new("ModuleScript").with_name("Inner").with_property("Source", "return 2");
     let done = write_back(dir.path(), &mut tree, |t| vec![added(id(t, UTIL), model(child))]);
     assert!(done.skipped.is_empty(), "{:?}", done.skipped);
@@ -347,8 +321,7 @@ fn a_child_added_to_a_script_file_turns_it_into_a_folder() {
 
 #[test]
 fn removals_delete_what_owned_the_instance() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let done = write_back(dir.path(), &mut tree, |t| {
         vec![Change::Removed { id: id(t, UTIL) }, Change::Removed { id: id(t, "ReplicatedStorage/Shared/Module") }]
     });
@@ -384,8 +357,7 @@ fn an_instance_added_back_takes_the_form_its_deleted_files_had() {
 
 #[test]
 fn renames_and_moves_move_files_and_remap_ids() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let (util, module, child) = (
         id(&tree, UTIL),
         id(&tree, "ReplicatedStorage/Shared/Module"),
@@ -432,8 +404,7 @@ fn renames_and_moves_move_files_and_remap_ids() {
 
 #[test]
 fn declared_and_generated_instances_are_not_written() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let project = text(dir.path(), "default.project.json");
     let part = InstanceBuilder::new("Part").with_name("Baseplate").with_property("Anchored", false);
     let done = write_back(dir.path(), &mut tree, |t| {
@@ -484,8 +455,7 @@ fn a_project_override_does_not_block_another_property_in_the_same_copy() {
 
 #[test]
 fn a_failed_file_write_keeps_the_whole_batch_retryable() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let before = text(dir.path(), "src/shared/Util.luau");
     std::fs::write(dir.path().join("journal"), "not a directory").unwrap();
     let done = write_back(dir.path(), &mut tree, |t| {
@@ -562,8 +532,7 @@ fn refs_outside_a_binary_model_go_as_rojo_attributes_naming_a_rojo_id() {
 
 #[test]
 fn reserved_names_and_moves_into_oneself_are_refused_with_a_reason() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let module = |t: &Tree| id(t, "ReplicatedStorage/Shared/Module");
     let done = write_back(dir.path(), &mut tree, |t| {
         let mut changes: Vec<Change> = ["CONIN$", "CONOUT$", "COM¹", "lpt³"]
@@ -618,8 +587,7 @@ fn roblox_ts_output_is_never_written() {
 
 #[test]
 fn unsynced_refs_and_instances_leaving_sync_are_reported_as_not_written() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let done = write_back(dir.path(), &mut tree, |t| {
         let refs = json!({ "kind": "refs", "id": id(t, UTIL), "refs": [{ "name": "Value", "unsynced": true }] });
         let left = json!({ "kind": "left", "id": id(t, "ReplicatedStorage/Shared/Module") });
@@ -805,8 +773,7 @@ fn a_binary_model_is_rewritten_as_it_was_and_keeps_refs_between_its_instances() 
 
 #[test]
 fn a_new_instance_is_written_whole_or_not_at_all() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let shared = id(&tree, "ReplicatedStorage/Shared");
     let tree_model = || InstanceBuilder::new("Model").with_name("Tree");
     let trees = InstanceBuilder::new("Folder").with_name("Trees").with_child(tree_model()).with_child(tree_model());
@@ -832,8 +799,7 @@ fn a_new_instance_is_written_whole_or_not_at_all() {
 
 #[test]
 fn a_failed_addition_frees_the_files_it_would_have_taken() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let shared = id(&tree, "ReplicatedStorage/Shared");
     let half = |bad: bool| {
         let folder = InstanceBuilder::new("Folder")
@@ -852,8 +818,7 @@ fn a_failed_addition_frees_the_files_it_would_have_taken() {
 
 #[test]
 fn a_new_container_of_scripts_becomes_a_directory_its_scripts_are_files_in() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let shared = id(&tree, "ReplicatedStorage/Shared");
     let sword = InstanceBuilder::new("Tool")
         .with_name("Sword")
@@ -875,8 +840,7 @@ fn a_new_container_of_scripts_becomes_a_directory_its_scripts_are_files_in() {
 
 #[test]
 fn a_rename_that_would_read_back_as_another_class_is_not_written() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let util = id(&tree, UTIL);
     let done = write_back(dir.path(), &mut tree, |_| vec![Change::Name { id: util, name: "Main.server".into() }]);
     assert!(done.files.is_empty(), "{:?}", done.files);
@@ -885,8 +849,7 @@ fn a_rename_that_would_read_back_as_another_class_is_not_written() {
 
 #[test]
 fn a_service_folder_meta_file_names_its_class() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     // ServerScriptService comes from src/server; Rojo reads its init.meta.json as a Folder's
     // unless the file names the class.
     let service = InstanceBuilder::new("ServerScriptService")
@@ -922,8 +885,7 @@ fn a_missing_path_folder_is_named_as_missing() {
 
 #[test]
 fn a_service_studio_cannot_copy_says_where_its_properties_go() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let done = write_back(dir.path(), &mut tree, |t| {
         vec![
             Change::Properties { id: id(t, "ReplicatedStorage"), model: None },
