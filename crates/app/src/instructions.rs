@@ -4,14 +4,14 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::*;
 use hangar_core::instructions::{self, Instructions, Listed};
 
 use crate::agent::prop_row;
 use crate::forms::SETTLE;
 use crate::overview::link;
-use crate::pages::{bar, bar_title, crumb, crumb_sep, page, save_state};
+use crate::pages::{document_bar, document_header, document_page, document_panel, page, save_state};
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::tips::Tipped;
@@ -155,25 +155,11 @@ pub fn render(view: &Hangar, file: Instructions, cx: &mut Context<Hangar>) -> An
         Some(path) => open(Tone::Secondary).on_click(move |_, _, cx| cx.open_with_system(&path)),
         None => open(Tone::Off).tip(tip("The file is written once it has text")),
     };
-    let top = bar()
-        .child(icon("book", 16., c().muted))
-        .child(crumb("crumb-skills", "Skills").on_click(cx.listener(|this, _, _, cx| this.go(Page::Skills, cx))))
-        .child(crumb_sep())
-        .child(bar_title(file.file()))
-        .child(div().flex_1())
-        .child(open);
+    let top = document_bar(Page::Skills, file.file(), open, cx);
     let Some(editor) = &view.instructions_editor else {
         return page(top, div());
     };
-    let doc = div()
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .flex()
-        .flex_col()
-        .pr(px(48.))
-        .pt(px(28.))
-        .pb(px(24.))
+    let doc = document_header()
         .child(
             div()
                 .h(px(36.))
@@ -183,18 +169,7 @@ pub fn render(view: &Hangar, file: Instructions, cx: &mut Context<Hangar>) -> An
                 .text_color(rgb(c().title))
                 .child(file.file()),
         )
-        .child(div().text_size(px(14.)).line_height(px(22.)).text_color(rgb(c().muted)).child(file.readers()))
-        .child(div().h(px(1.)).my(px(16.)).bg(rgb(c().divider)))
-        .child(
-            div().flex_1().min_h_0().mx(px(-10.)).child(
-                Textarea::new(&editor.area)
-                    .appearance(false)
-                    .h(relative(1.))
-                    .text_size(px(14.))
-                    .line_height(px(24.))
-                    .text_color(rgb(c().text)),
-            ),
-        );
+        .child(div().text_size(px(14.)).line_height(px(22.)).text_color(rgb(c().muted)).child(file.readers()));
     let size = editor.text.len().div_ceil(4);
     let file_link = match path.filter(|_| written) {
         Some(path) => link("instructions-file", file.file())
@@ -207,37 +182,12 @@ pub fn render(view: &Hangar, file: Instructions, cx: &mut Context<Hangar>) -> An
             .into_any_element(),
         None => meta("Written once it has text").text_color(rgb(c().faint)).into_any_element(),
     };
-    let panel = div()
-        .w(px(300.))
-        .flex_shrink_0()
-        .h_full()
-        .flex()
-        .flex_col()
-        .border_l_1()
-        .border_color(rgb(c().border))
-        .pl(px(24.))
-        .pr(px(16.))
-        .pt(px(24.))
-        .pb(px(16.))
+    let panel = document_panel()
         .child(prop_row("File", file_link))
         .child(prop_row(
             "Size",
             meta(format!("~{size} tokens")).text_color(rgb(c().text)).font_weight(FontWeight::NORMAL),
         ))
         .child(prop_row("Changes", save_state(view, !written)));
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .child(top)
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .justify_center()
-                .pl(px(48.))
-                .child(div().flex().w_full().max_w(px(720. + 48. + 300.)).h_full().child(doc).child(panel)),
-        )
-        .into_any_element()
+    document_page(top, doc, &editor.area, panel)
 }

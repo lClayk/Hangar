@@ -22,6 +22,27 @@ use crate::theme::rgb;
 use crate::theme::*;
 use crate::tips::{Tip, Tipped};
 
+pub fn column_stack() -> Div {
+    div().flex().flex_col()
+}
+
+pub fn centered_row() -> Div {
+    div().flex().items_center()
+}
+
+pub fn row_with_gap(gap: f32) -> Div {
+    centered_row().gap(px(gap))
+}
+
+pub fn column_with_gap(gap: f32) -> Div {
+    column_stack().gap(px(gap))
+}
+
+/// A child that takes the remaining width and can shrink below its content size.
+pub fn flex_cell() -> Div {
+    div().flex_1().min_w_0()
+}
+
 /// A short eased-out transition, as Linear uses for things appearing. It plays once when its
 /// element first renders under a new id, then nothing repaints.
 pub fn ease(ms: u64) -> Animation {
@@ -187,13 +208,13 @@ pub fn tip_command(label: &'static str, command: impl Into<SharedString>) -> Tip
     let command: SharedString = command.into();
     Tip::new(move || {
         let line = div().font_family(MONO).text_size(px(11.)).text_color(rgb(c().muted)).child(command.clone());
-        div().flex().flex_col().gap(px(2.)).max_w(px(420.)).py(px(2.)).child(label).child(line)
+        column_with_gap(2.).max_w(px(420.)).py(px(2.)).child(label).child(line)
     })
 }
 
 /// A tooltip with its shortcut as keycaps after the label: `.tip(tip_keys("Search", "Ctrl K"))`.
 pub fn tip_keys(label: &'static str, combo: &'static str) -> Tip {
-    Tip::new(move || div().flex().items_center().gap(px(8.)).whitespace_nowrap().child(label).child(keycaps(combo)))
+    Tip::new(move || row_with_gap(8.).whitespace_nowrap().child(label).child(keycaps(combo)))
 }
 
 /// One key as a keycap, 18 tall with radius 4: "Esc", "K".
@@ -220,12 +241,7 @@ pub fn kbd(key: impl Into<SharedString>) -> Div {
 
 /// A shortcut as keycaps, one per space-separated key: `keycaps("Ctrl Shift A")`, `keycaps("G O")`.
 pub fn keycaps(combo: &str) -> Div {
-    div()
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .gap(px(3.))
-        .children(combo.split_whitespace().map(|key| kbd(key.to_string())))
+    row_with_gap(3.).flex_shrink_0().children(combo.split_whitespace().map(|key| kbd(key.to_string())))
 }
 
 /// An icon from assets/icons, drawn in `color`: 14 in buttons and rows, 16 in the sidebar and top
@@ -376,9 +392,7 @@ pub fn setting(label: impl Into<SharedString>, hint: Option<&str>, control: impl
         .py(px(12.))
         .min_h(px(56.))
         .child(
-            div()
-                .flex()
-                .flex_col()
+            column_stack()
                 .flex_1()
                 .min_w(px(220.))
                 .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().text)).child(label.into()))
@@ -412,7 +426,7 @@ pub fn sync_dot(sync: SyncState) -> Div {
         SyncState::Connected => dot.bg(rgb(c().green)),
         SyncState::Error => dot.bg(rgb(c().red)),
     };
-    div().size(px(16.)).flex_shrink_0().flex().items_center().justify_center().child(dot)
+    centered_row().size(px(16.)).flex_shrink_0().justify_center().child(dot)
 }
 
 /// A sync's state in a few words, for its place's mode.
@@ -588,11 +602,9 @@ pub fn tool_button(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div
 
 /// A checkbox square for picking several rows.
 pub fn check(on: bool) -> Div {
-    div()
+    centered_row()
         .size(px(16.))
         .flex_shrink_0()
-        .flex()
-        .items_center()
         .justify_center()
         .rounded(px(4.))
         .border(px(1.5))
@@ -630,9 +642,7 @@ pub fn form_field(label: impl Into<SharedString>, control: impl IntoElement, not
             })
             .into_any_element(),
     };
-    div()
-        .flex()
-        .flex_col()
+    column_stack()
         .min_w_0()
         .pb(px(4.))
         .child(meta(label.into()).font_weight(FontWeight::MEDIUM).mb(px(6.)))
@@ -678,12 +688,12 @@ pub fn card(rows: impl IntoIterator<Item = AnyElement>) -> Div {
 }
 
 fn card_shell() -> Div {
-    div().flex().flex_col().rounded(px(8.)).bg(rgb(c().card)).shadow(lit())
+    column_stack().rounded(px(8.)).bg(rgb(c().card)).shadow(lit())
 }
 
 /// A card row: content laid out left to right with 16px sides.
 pub fn card_row() -> Div {
-    div().flex().items_center().gap(px(10.)).px(px(16.)).py(px(10.)).min_h(px(44.))
+    row_with_gap(10.).px(px(16.)).py(px(10.)).min_h(px(44.))
 }
 
 /// A card of rows without hairlines: each row (a `list_row`) is inset 4px from the card's edge and
@@ -770,11 +780,8 @@ pub fn mono(text: impl Into<SharedString>) -> Div {
 /// A small chip, 20 tall with radius 4 and 11px text, such as a place's sync mode: a wash with no
 /// border. Status shows as a dot or text color inside it, never as a fill.
 pub fn tag(text: impl Into<SharedString>) -> Div {
-    div()
-        .flex()
+    row_with_gap(4.)
         .flex_shrink_0()
-        .items_center()
-        .gap(px(4.))
         .h(px(20.))
         .px(px(6.))
         .rounded(px(4.))
@@ -788,7 +795,7 @@ pub fn tag(text: impl Into<SharedString>) -> Div {
 /// An empty list's stand-in: one muted line, and the page's one primary action under it when
 /// there is one. `empty("No places yet.", Some(button("add", "Add place", Tone::Primary, None)))`.
 pub fn empty(line: impl Into<SharedString>, action: Option<Stateful<Div>>) -> Div {
-    div().flex().flex_col().items_start().gap(px(12.)).py(px(4.)).child(muted(line)).children(action)
+    column_stack().items_start().gap(px(12.)).py(px(4.)).child(muted(line)).children(action)
 }
 
 /// The toast `Hangar::toast` shows: a short success note floating bottom center, `bottom` px up

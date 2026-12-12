@@ -65,6 +65,17 @@ enum Offered {
 }
 
 impl Offered {
+    fn tool(self, name: &str, description: &str, required: &[&str], properties: Value) -> (Self, Value) {
+        let mut spec = json!({"name": name, "description": description, "inputSchema": {"type": "object"}});
+        let schema = &mut spec["inputSchema"];
+        if !required.is_empty() {
+            schema["required"] = json!(required);
+        }
+        schema["additionalProperties"] = Value::Bool(false);
+        schema["properties"] = properties;
+        (self, spec)
+    }
+
     fn by(self, host: HostKind) -> bool {
         match self {
             Offered::All => true,
@@ -86,524 +97,496 @@ fn all() -> Vec<(Offered, Value)> {
     let context = json!({"type": "string", "enum": ["edit", "server", "client"], "description": CONTEXT});
     let player = json!({"type": "string", "description": "For client: whose; default the first"});
     vec![
-        (
-            Offered::App,
+        Offered::App.tool(
+            "task",
+            "Your current task, which the user sees in Hangar. title starts or renames it, with \
+                goal saying what done looks like; outcome finishes it, with a summary. With neither: the tasks \
+                running in the game.",
+            &[],
             json!({
-                "name": "task",
-                "description": "Your current task, which the user sees in Hangar. title starts or renames it, with \
-                    goal saying what done looks like; outcome finishes it, with a summary. With neither: the tasks \
-                    running in the game.",
-                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "title": {"type": "string", "description": "A few words"},
-                    "goal": {"type": "string", "description": "One sentence"},
-                    "outcome": {"type": "string", "enum": ["done", "failed"]},
-                    "summary": {"type": "string", "description": "With outcome: what you did, or why it failed"}}},
+                "title": {"type": "string", "description": "A few words"},
+                "goal": {"type": "string", "description": "One sentence"},
+                "outcome": {"type": "string", "enum": ["done", "failed"]},
+                "summary": {"type": "string", "description": "With outcome: what you did, or why it failed"}
             }),
         ),
-        (
-            Offered::App,
+        Offered::App.tool(
+            "places",
+            "The game's places: IDs, folder, sync state and lanes. Outside a game folder: the \
+                games, and the Studios connected to Hangar. open: show the user a place in Studio (one of the \
+                game's by name, any place_id, or a saved version). For repeated edits, use lane open on a \
+                project for live sync. file and baseplate open standalone snapshots. Reuse one per task. \
+                Pick the returned Studio number with lane open. Before replacing it, use lane close and \
+                verify the window closed. Disconnect leaves it open. Use the same owner throughout. add: add a \
+                place to the game. link: give a place the IDs it lacks. add and link may wait for the user to \
+                approve.",
+            &[],
             json!({
-                "name": "places",
-                "description": "The game's places: IDs, folder, sync state and lanes. Outside a game folder: the \
-                    games, and the Studios connected to Hangar. open: show the user a place in Studio (one of the \
-                    game's by name, any place_id, or a saved version). For repeated edits, use lane open on a \
-                    project for live sync. file and baseplate open standalone snapshots. Reuse one per task. \
-                    Pick the returned Studio number with lane open. Before replacing it, use lane close and \
-                    verify the window closed. Disconnect leaves it open. Use the same owner throughout. add: add a \
-                    place to the game. link: give a place the IDs it lacks. add and link may wait for the user to \
-                    approve.",
-                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["list", "open", "add", "link"], "description": "Omit to list"},
-                    "place": {"type": "string", "description": "For open and link: one of the game's places"},
-                    "place_id": {"type": "integer", "minimum": 1, "description": "For open: any published place. \
-                        For add and link: its ID in env's experience"},
-                    "env": {"type": "string", "enum": ["live", "test"], "description": "For add and link"},
-                    "name": {"type": "string", "description": "For add: unique in the game"},
-                    "folder": {"type": "string", "description": "For add: its project folder; default the game \
-                        folder"},
-                    "live_universe": {"type": "integer", "minimum": 1, "description": "For add and link: the live \
-                        experience, when the game has none"},
-                    "test_universe": {"type": "integer", "minimum": 1, "description": "For add and link: the test \
-                        experience, when the game has none"},
-                    "version": {"type": "integer", "minimum": 1, "description": "For open: a saved version's number"},
-                    "baseplate": {"type": "boolean", "description": "For open: a new temporary baseplate"},
-                    "file": {"type": "string", "description": "For open: an .rbxl or .rbxlx in your folder"}}},
+                "action": {"type": "string", "enum": ["list", "open", "add", "link"], "description": "Omit to list"},
+                "place": {"type": "string", "description": "For open and link: one of the game's places"},
+                "place_id": {"type": "integer", "minimum": 1, "description": "For open: any published place. \
+                    For add and link: its ID in env's experience"},
+                "env": {"type": "string", "enum": ["live", "test"], "description": "For add and link"},
+                "name": {"type": "string", "description": "For add: unique in the game"},
+                "folder": {"type": "string", "description": "For add: its project folder; default the game \
+                    folder"},
+                "live_universe": {"type": "integer", "minimum": 1, "description": "For add and link: the live \
+                    experience, when the game has none"},
+                "test_universe": {"type": "integer", "minimum": 1, "description": "For add and link: the test \
+                    experience, when the game has none"},
+                "version": {"type": "integer", "minimum": 1, "description": "For open: a saved version's number"},
+                "baseplate": {"type": "boolean", "description": "For open: a new temporary baseplate"},
+                "file": {"type": "string", "description": "For open: an .rbxl or .rbxlx in your folder"}
             }),
         ),
-        (
-            Offered::App,
+        Offered::App.tool(
+            "lane",
+            "Get a Studio to work in. open: your lane for place, a Studio synced from your \
+                folder (in the game folder itself, the place's own Studio); edit files in the folder the reply \
+                names. studio picks another open Studio by its number instead. Call open again to change \
+                hidden or keep_cursor. close: close your own unshared lane or preview. Check the reply. \
+                Detaching leaves the window open. Never close another caller's or the user's Studio. \
+                A project lane saves instances no file holds to \
+                .hangar/unsaved, and stays open, naming the edit, while a change lives only in Studio: make it \
+                in the files (a service's property or attribute goes in the project file). save: File > Save \
+                for the place in your Studio; never publishes. A lane is rebuilt from the files on every open, \
+                so it has nothing to save.",
+            &["action"],
             json!({
-                "name": "lane",
-                "description": "Get a Studio to work in. open: your lane for place, a Studio synced from your \
-                    folder (in the game folder itself, the place's own Studio); edit files in the folder the reply \
-                    names. studio picks another open Studio by its number instead. Call open again to change \
-                    hidden or keep_cursor. close: close your own unshared lane or preview. Check the reply. \
-                    Detaching leaves the window open. Never close another caller's or the user's Studio. \
-                    A project lane saves instances no file holds to \
-                    .hangar/unsaved, and stays open, naming the edit, while a change lives only in Studio: make it \
-                    in the files (a service's property or attribute goes in the project file). save: File > Save \
-                    for the place in your Studio; never publishes. A lane is rebuilt from the files on every open, \
-                    so it has nothing to save.",
-                "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["open", "close", "save"]},
-                    "place": {"type": "string", "description": "For open: one of the game's places, optional when it \
-                        has one. Outside a game: a connected Studio's place name or ID"},
-                    "separate": {"type": "boolean", "description": "For open: a Studio of your own that other \
-                        sessions do not share"},
-                    "studio": {"type": "integer", "minimum": 1, "description": "For open: an open Studio's number, \
-                        such as a baseplate's"},
-                    "hidden": {"type": "boolean", "description": "For open: no window. The user's setting can \
-                        overrule it"},
-                    "keep_cursor": {"type": "boolean", "description": "For open: playtests never take the user's \
-                        mouse, even in a shown Studio (a hidden one never does). The user's setting can overrule it"},
-                    "discard": {"type": "boolean", "description": "For project lanes only: discard unsaved Studio \
-                        edits on purpose. Cannot bypass a preview's save prompt."},
-                    "notes": {"type": "string", "description": "For save: a version title, only when the user asked \
-                        for one"}}},
+                "action": {"type": "string", "enum": ["open", "close", "save"]},
+                "place": {"type": "string", "description": "For open: one of the game's places, optional when it \
+                    has one. Outside a game: a connected Studio's place name or ID"},
+                "separate": {"type": "boolean", "description": "For open: a Studio of your own that other \
+                    sessions do not share"},
+                "studio": {"type": "integer", "minimum": 1, "description": "For open: an open Studio's number, \
+                    such as a baseplate's"},
+                "hidden": {"type": "boolean", "description": "For open: no window. The user's setting can \
+                    overrule it"},
+                "keep_cursor": {"type": "boolean", "description": "For open: playtests never take the user's \
+                    mouse, even in a shown Studio (a hidden one never does). The user's setting can overrule it"},
+                "discard": {"type": "boolean", "description": "For project lanes only: discard unsaved Studio \
+                    edits on purpose. Cannot bypass a preview's save prompt."},
+                "notes": {"type": "string", "description": "For save: a version title, only when the user asked \
+                    for one"}
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "run_luau",
+            "Run Luau in Studio with plugin permissions. Returns what the code returns \
+                (instances as paths) and prints. Code that never yields freezes Studio while it runs: start \
+                long work with task.spawn and check on it in later calls. With two-way sync, edits to synced \
+                instances are written to their files. In a playtest, game true runs it among the game's own \
+                scripts, so require returns their live modules.",
+            &["code"],
             json!({
-                "name": "run_luau",
-                "description": "Run Luau in Studio with plugin permissions. Returns what the code returns \
-                    (instances as paths) and prints. Code that never yields freezes Studio while it runs: start \
-                    long work with task.spawn and check on it in later calls. With two-way sync, edits to synced \
-                    instances are written to their files. In a playtest, game true runs it among the game's own \
-                    scripts, so require returns their live modules.",
-                "inputSchema": {"type": "object", "required": ["code"], "additionalProperties": false, "properties": {
-                    "code": {"type": "string"},
-                    "context": context,
-                    "player": player,
-                    "game": {"type": "boolean", "description": "In a playtest: run among the game's scripts"},
-                    "timeout": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Seconds before it \
-                        is stopped; default 60"}}},
+                "code": {"type": "string"},
+                "context": context,
+                "player": player,
+                "game": {"type": "boolean", "description": "In a playtest: run among the game's scripts"},
+                "timeout": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Seconds before it \
+                    is stopped; default 60"}
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "tree",
+            "Instances as a tree, with the file each synced one comes from. Repeated siblings \
+                show once with a count. Without path: the main services.",
+            &[],
             json!({
-                "name": "tree",
-                "description": "Instances as a tree, with the file each synced one comes from. Repeated siblings \
-                    show once with a count. Without path: the main services.",
-                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "path": {"type": "string", "description": "Workspace/Map"},
-                    "depth": {"type": "integer", "minimum": 1, "maximum": 10, "description": "Default 2"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Default 200"},
-                    "context": context,
-                    "player": player}},
+                "path": {"type": "string", "description": "Workspace/Map"},
+                "depth": {"type": "integer", "minimum": 1, "maximum": 10, "description": "Default 2"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Default 200"},
+                "context": context,
+                "player": player
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "search",
+            "Find instances by name (part of it, any case), class (IsA), tag, attribute name, or \
+                script source (shows the matching lines), anywhere or under a path.",
+            &[],
             json!({
-                "name": "search",
-                "description": "Find instances by name (part of it, any case), class (IsA), tag, attribute name, or \
-                    script source (shows the matching lines), anywhere or under a path.",
-                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "name": {"type": "string"},
-                    "class": {"type": "string", "description": "BasePart finds every part"},
-                    "tag": {"type": "string"},
-                    "attribute": {"type": "string"},
-                    "source": {"type": "string"},
-                    "match": {"type": "string", "enum": ["exact", "any_case", "pattern"], "description": "How source \
-                        matches; default exact. pattern: a Lua pattern"},
-                    "under": {"type": "string"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 50"},
-                    "context": context,
-                    "player": player}},
+                "name": {"type": "string"},
+                "class": {"type": "string", "description": "BasePart finds every part"},
+                "tag": {"type": "string"},
+                "attribute": {"type": "string"},
+                "source": {"type": "string"},
+                "match": {"type": "string", "enum": ["exact", "any_case", "pattern"], "description": "How source \
+                    matches; default exact. pattern: a Lua pattern"},
+                "under": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 50"},
+                "context": context,
+                "player": player
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "inspect",
+            "One instance: its properties that differ from a new one's (or the ones named), \
+                attributes, tags, children and file. Values come in the form instance set takes. path game: \
+                the place's IDs, version and main settings.",
+            &["path"],
             json!({
-                "name": "inspect",
-                "description": "One instance: its properties that differ from a new one's (or the ones named), \
-                    attributes, tags, children and file. Values come in the form instance set takes. path game: \
-                    the place's IDs, version and main settings.",
-                "inputSchema": {"type": "object", "required": ["path"], "additionalProperties": false, "properties": {
-                    "path": {"type": "string"},
-                    "properties": {"type": "array", "items": {"type": "string"}},
-                    "context": context,
-                    "player": player}},
+                "path": {"type": "string"},
+                "properties": {"type": "array", "items": {"type": "string"}},
+                "context": context,
+                "player": player
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "instance",
+            "Change instances in Studio; each call is one undo step. set: properties, \
+                attributes (null removes one) and tags (the whole list) on path or paths. create: class under \
+                parent, with name, properties, attributes, tags, source and children (each the same shape). \
+                delete: path or paths. move: path or paths into parent. clone: path into parent (default its \
+                own). save: path or paths to a .rbxm or .rbxmx file, up to about 22 MB. load: a file's \
+                instances under parent. ops: several of these as {action, ...}, in order, all or nothing. With \
+                two-way sync, changes to synced instances are written to their files; under \
+                $ignoreUnknownInstances they stay in Studio only, and with Rojo or Argon until the file syncs \
+                again.",
+            &[],
             json!({
-                "name": "instance",
-                "description": "Change instances in Studio; each call is one undo step. set: properties, \
-                    attributes (null removes one) and tags (the whole list) on path or paths. create: class under \
-                    parent, with name, properties, attributes, tags, source and children (each the same shape). \
-                    delete: path or paths. move: path or paths into parent. clone: path into parent (default its \
-                    own). save: path or paths to a .rbxm or .rbxmx file, up to about 22 MB. load: a file's \
-                    instances under parent. ops: several of these as {action, ...}, in order, all or nothing. With \
-                    two-way sync, changes to synced instances are written to their files; under \
-                    $ignoreUnknownInstances they stay in Studio only, and with Rojo or Argon until the file syncs \
-                    again.",
-                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["set", "create", "delete", "clone", "move", "save", "load"]},
-                    "path": {"type": "string"},
-                    "paths": {"type": "array", "items": {"type": "string"}},
-                    "parent": {"type": "string"},
-                    "class": {"type": "string"},
-                    "name": {"type": "string"},
-                    "properties": {"type": "object", "description": "{\"Anchored\": true, \"Color\": \"#FF8800\", \
-                        \"Size\": [4, 1, 2], \"Material\": \"Neon\", \"PrimaryPart\": \"Workspace/Car/Base\"}. A \
-                        UDim2 is [xScale, xOffset, yScale, yOffset]; null clears a reference; inspect shows other \
-                        types' forms"},
-                    "attributes": {"type": "object"},
-                    "tags": {"type": "array", "items": {"type": "string"}},
-                    "source": {"type": "string"},
-                    "children": {"type": "array", "items": {"type": "object"}},
-                    "ops": {"type": "array", "items": {"type": "object"}},
-                    "file": {"type": "string", "description": "For save and load: a .rbxm or .rbxmx, relative to \
-                        your folder"},
-                    "context": context,
-                    "player": player}},
+                "action": {"type": "string", "enum": ["set", "create", "delete", "clone", "move", "save", "load"]},
+                "path": {"type": "string"},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "parent": {"type": "string"},
+                "class": {"type": "string"},
+                "name": {"type": "string"},
+                "properties": {"type": "object", "description": "{\"Anchored\": true, \"Color\": \"#FF8800\", \
+                    \"Size\": [4, 1, 2], \"Material\": \"Neon\", \"PrimaryPart\": \"Workspace/Car/Base\"}. A \
+                    UDim2 is [xScale, xOffset, yScale, yOffset]; null clears a reference; inspect shows other \
+                    types' forms"},
+                "attributes": {"type": "object"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "source": {"type": "string"},
+                "children": {"type": "array", "items": {"type": "object"}},
+                "ops": {"type": "array", "items": {"type": "object"}},
+                "file": {"type": "string", "description": "For save and load: a .rbxm or .rbxmx, relative to \
+                    your folder"},
+                "context": context,
+                "player": player
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "script",
+            "Read or edit a script. One synced from a file is edited in that file. read: \
+                numbered lines (from, to) and the script's version. write: the whole source. replace: old with \
+                new (old must match once, or pass all). lines: lines start to end become text. insert: text \
+                before line (one past the end appends). delete: lines start to end. find_replace: find in every \
+                script, narrowed by under, class and match as in search, and put replace there (%1 is a \
+                pattern's capture); preview lists the changes first. Pass the version read gave to refuse an \
+                edit when the script changed since.",
+            &["action"],
             json!({
-                "name": "script",
-                "description": "Read or edit a script. One synced from a file is edited in that file. read: \
-                    numbered lines (from, to) and the script's version. write: the whole source. replace: old with \
-                    new (old must match once, or pass all). lines: lines start to end become text. insert: text \
-                    before line (one past the end appends). delete: lines start to end. find_replace: find in every \
-                    script, narrowed by under, class and match as in search, and put replace there (%1 is a \
-                    pattern's capture); preview lists the changes first. Pass the version read gave to refuse an \
-                    edit when the script changed since.",
-                "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false,
-                    "properties": {
-                        "action": {"type": "string", "enum":
-                            ["read", "write", "replace", "lines", "insert", "delete", "find_replace"]},
-                        "path": {"type": "string"},
-                        "from": {"type": "integer", "minimum": 1},
-                        "to": {"type": "integer", "minimum": 1},
-                        "source": {"type": "string"},
-                        "old": {"type": "string"},
-                        "new": {"type": "string"},
-                        "all": {"type": "boolean"},
-                        "start": {"type": "integer", "minimum": 1},
-                        "end": {"type": "integer", "minimum": 1},
-                        "line": {"type": "integer", "minimum": 1},
-                        "text": {"type": "string"},
-                        "find": {"type": "string"},
-                        "replace": {"type": "string"},
-                        "match": {"type": "string", "enum": ["exact", "any_case", "pattern"]},
-                        "under": {"type": "string"},
-                        "class": {"type": "string", "description": "For find_replace: Script, LocalScript or \
-                            ModuleScript"},
-                        "preview": {"type": "boolean"},
-                        "version": {"type": "string"}}},
+                "action": {"type": "string", "enum":
+                    ["read", "write", "replace", "lines", "insert", "delete", "find_replace"]},
+                "path": {"type": "string"},
+                "from": {"type": "integer", "minimum": 1},
+                "to": {"type": "integer", "minimum": 1},
+                "source": {"type": "string"},
+                "old": {"type": "string"},
+                "new": {"type": "string"},
+                "all": {"type": "boolean"},
+                "start": {"type": "integer", "minimum": 1},
+                "end": {"type": "integer", "minimum": 1},
+                "line": {"type": "integer", "minimum": 1},
+                "text": {"type": "string"},
+                "find": {"type": "string"},
+                "replace": {"type": "string"},
+                "match": {"type": "string", "enum": ["exact", "any_case", "pattern"]},
+                "under": {"type": "string"},
+                "class": {"type": "string", "description": "For find_replace: Script, LocalScript or \
+                    ModuleScript"},
+                "preview": {"type": "boolean"},
+                "version": {"type": "string"}
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "selection",
+            "What is selected in Studio, with each synced instance's file. set: select paths, or \
+                the instances a file makes (file, in your folder).",
+            &[],
             json!({
-                "name": "selection",
-                "description": "What is selected in Studio, with each synced instance's file. set: select paths, or \
-                    the instances a file makes (file, in your folder).",
-                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["get", "set"], "default": "get"},
-                    "paths": {"type": "array", "items": {"type": "string"}},
-                    "file": {"type": "string"}}},
+                "action": {"type": "string", "enum": ["get", "set"], "default": "get"},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "file": {"type": "string"}
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "render",
+            "A picture of Studio's viewport, also saved as a file. In Edit mode it frames \
+                instance, or shows what the camera sees, with StarterGui on top. context client: what a \
+                playtest's player sees; input takes positions in this picture. BillboardGuis and SurfaceGuis \
+                are left out. devices: one picture per simulated device. seconds: motion (an animation, a \
+                cutscene) as one storyboard picture. video (Windows): an MP4 of the viewport for seconds \
+                (default 5); a hidden Studio cannot be recorded.",
+            &[],
             json!({
-                "name": "render",
-                "description": "A picture of Studio's viewport, also saved as a file. In Edit mode it frames \
-                    instance, or shows what the camera sees, with StarterGui on top. context client: what a \
-                    playtest's player sees; input takes positions in this picture. BillboardGuis and SurfaceGuis \
-                    are left out. devices: one picture per simulated device. seconds: motion (an animation, a \
-                    cutscene) as one storyboard picture. video (Windows): an MP4 of the viewport for seconds \
-                    (default 5); a hidden Studio cannot be recorded.",
-                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "instance": {"type": "string"},
-                    "width": {"type": "integer", "minimum": 16, "maximum": 1600, "description": "Default 768; a \
-                        storyboard's 1200"},
-                    "context": {"type": "string", "enum": ["edit", "client"], "description": "Default edit"},
-                    "player": player,
-                    "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Default png"},
-                    "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG; default 90"},
-                    "devices": {"type": "array", "maxItems": 6, "items": {}, "description": "Device ids (phone, \
-                        tablet, desktop and console pick a common one), or {id, orientation, resolution: [w, h], \
-                        density, scaling, label}"},
-                    "seconds": {"type": "number", "minimum": 0.1, "maximum": 30, "description": "A storyboard's or \
-                        video's length"},
-                    "frames": {"type": "integer", "minimum": 2, "maximum": 16, "description": "For seconds and \
-                        video; default 9"},
-                    "video": {"type": "boolean", "description": "Record an MP4 (Windows)"}}},
+                "instance": {"type": "string"},
+                "width": {"type": "integer", "minimum": 16, "maximum": 1600, "description": "Default 768; a \
+                    storyboard's 1200"},
+                "context": {"type": "string", "enum": ["edit", "client"], "description": "Default edit"},
+                "player": player,
+                "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Default png"},
+                "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG; default 90"},
+                "devices": {"type": "array", "maxItems": 6, "items": {}, "description": "Device ids (phone, \
+                    tablet, desktop and console pick a common one), or {id, orientation, resolution: [w, h], \
+                    density, scaling, label}"},
+                "seconds": {"type": "number", "minimum": 0.1, "maximum": 30, "description": "A storyboard's or \
+                    video's length"},
+                "frames": {"type": "integer", "minimum": 2, "maximum": 16, "description": "For seconds and \
+                    video; default 9"},
+                "video": {"type": "boolean", "description": "Record an MP4 (Windows)"}
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "playtest",
+            "Play the game in Studio. run: start a playtest, wait for its players to spawn, run \
+                code in the server and client_code in each client, stop, and return their results with the \
+                Output. start: start one and leave it running until stop; meanwhile the Studio tools take \
+                context server or client. players: 0 runs only a server, 1 is solo (default), 2 to 8 a server \
+                and that many clients. status: who is playing, in the user's playtest too. add: more players. \
+                leave: a player's client leaves. simulate: a device or network conditions.",
+            &["action"],
             json!({
-                "name": "playtest",
-                "description": "Play the game in Studio. run: start a playtest, wait for its players to spawn, run \
-                    code in the server and client_code in each client, stop, and return their results with the \
-                    Output. start: start one and leave it running until stop; meanwhile the Studio tools take \
-                    context server or client. players: 0 runs only a server, 1 is solo (default), 2 to 8 a server \
-                    and that many clients. status: who is playing, in the user's playtest too. add: more players. \
-                    leave: a player's client leaves. simulate: a device or network conditions.",
-                "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["run", "start", "stop", "status", "add", "leave", "simulate"]},
-                    "players": {"type": "integer", "minimum": 0, "maximum": 8, "description": "For run, start and \
-                        add"},
-                    "seconds": {"type": "integer", "minimum": 0, "maximum": 60, "description": "For run: more \
-                        seconds after the players spawn; default 0"},
-                    "code": {"type": "string", "description": "For run: Luau for the server"},
-                    "client_code": {"type": "string", "description": "For run: Luau for each client"},
-                    "game": {"type": "boolean", "description": "For run: run among the game's scripts, as run_luau \
-                        game does"},
-                    "timeout": {"type": "integer", "minimum": 1, "maximum": 600, "description": "For run: seconds \
-                        each code may run; default 60"},
-                    "args": {"description": "For run and start: what scripts read with \
-                        StudioTestService:GetTestArgs()"},
-                    "value": {"description": "For run and stop: what the playtest returns"},
-                    "player": {"type": "string", "description": "For leave and simulate: whose client; all for \
-                        every client (simulate)"},
-                    "context": {"type": "string", "enum": ["edit", "client"], "description": "For simulate; \
-                        default client"},
-                    "device": {"description": "For simulate: a device id (phone, tablet, desktop, console), off, or \
-                        {id, orientation, resolution: [w, h], density, scaling}"},
-                    "network": {"description": "For simulate: great, good, poor or off, or \
-                        {InboundNetworkMinDelayMs, OutboundNetworkMinDelayMs, InboundNetworkJitterMs, \
-                        OutboundNetworkJitterMs, InboundNetworkLossPercent, OutboundNetworkLossPercent}"}}},
+                "action": {"type": "string", "enum": ["run", "start", "stop", "status", "add", "leave", "simulate"]},
+                "players": {"type": "integer", "minimum": 0, "maximum": 8, "description": "For run, start and \
+                    add"},
+                "seconds": {"type": "integer", "minimum": 0, "maximum": 60, "description": "For run: more \
+                    seconds after the players spawn; default 0"},
+                "code": {"type": "string", "description": "For run: Luau for the server"},
+                "client_code": {"type": "string", "description": "For run: Luau for each client"},
+                "game": {"type": "boolean", "description": "For run: run among the game's scripts, as run_luau \
+                    game does"},
+                "timeout": {"type": "integer", "minimum": 1, "maximum": 600, "description": "For run: seconds \
+                    each code may run; default 60"},
+                "args": {"description": "For run and start: what scripts read with \
+                    StudioTestService:GetTestArgs()"},
+                "value": {"description": "For run and stop: what the playtest returns"},
+                "player": {"type": "string", "description": "For leave and simulate: whose client; all for \
+                    every client (simulate)"},
+                "context": {"type": "string", "enum": ["edit", "client"], "description": "For simulate; \
+                    default client"},
+                "device": {"description": "For simulate: a device id (phone, tablet, desktop, console), off, or \
+                    {id, orientation, resolution: [w, h], density, scaling}"},
+                "network": {"description": "For simulate: great, good, poor or off, or \
+                    {InboundNetworkMinDelayMs, OutboundNetworkMinDelayMs, InboundNetworkJitterMs, \
+                    OutboundNetworkJitterMs, InboundNetworkLossPercent, OutboundNetworkLossPercent}"}
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "input",
+            "Keyboard and mouse in a playtest's client; the user's cursor never moves. key: tap \
+                key (hold: how long). key_down, key_up. text: type into the focused TextBox. click, mouse_down, \
+                mouse_up, move and scroll: at x, y, pixels in this client's last render. walk: the character \
+                to [x, y, z], or along direction [x, z] for seconds, as a player walks. Roblox keeps Escape, \
+                and the number keys while its default hotbar is on.",
+            &["action"],
             json!({
-                "name": "input",
-                "description": "Keyboard and mouse in a playtest's client; the user's cursor never moves. key: tap \
-                    key (hold: how long). key_down, key_up. text: type into the focused TextBox. click, mouse_down, \
-                    mouse_up, move and scroll: at x, y, pixels in this client's last render. walk: the character \
-                    to [x, y, z], or along direction [x, z] for seconds, as a player walks. Roblox keeps Escape, \
-                    and the number keys while its default hotbar is on.",
-                "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum":
-                        ["key", "key_down", "key_up", "text", "click", "mouse_down", "mouse_up", "move", "scroll", "walk"]},
-                    "key": {"type": "string", "description": "A KeyCode name: W, Space, E, LeftShift, Return"},
-                    "hold": {"type": "number", "minimum": 0, "maximum": 10, "description": "Seconds; default 0.1"},
-                    "text": {"type": "string"},
-                    "x": {"type": "number"},
-                    "y": {"type": "number"},
-                    "button": {"type": "string", "enum": ["left", "right", "middle"]},
-                    "wheel": {"type": "number", "description": "Notches"},
-                    "to": {"type": "array", "items": {"type": "number"}},
-                    "direction": {"type": "array", "items": {"type": "number"}},
-                    "seconds": {"type": "number", "minimum": 0, "maximum": 30},
-                    "player": player}},
+                "action": {"type": "string", "enum":
+                    ["key", "key_down", "key_up", "text", "click", "mouse_down", "mouse_up", "move", "scroll", "walk"]},
+                "key": {"type": "string", "description": "A KeyCode name: W, Space, E, LeftShift, Return"},
+                "hold": {"type": "number", "minimum": 0, "maximum": 10, "description": "Seconds; default 0.1"},
+                "text": {"type": "string"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                "wheel": {"type": "number", "description": "Notches"},
+                "to": {"type": "array", "items": {"type": "number"}},
+                "direction": {"type": "array", "items": {"type": "number"}},
+                "seconds": {"type": "number", "minimum": 0, "maximum": 30},
+                "player": player
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "profile",
+            "Measure performance. script: sample Luau for seconds and list the functions taking \
+                the most time. memory: MB by memory tag. scene: what the scene costs (a Studio beta). \
+                microprofiler: record the engine's CPU timings for seconds (at most 10) and list frame times \
+                and the costliest scopes; dump reads a saved capture again.",
+            &["action"],
             json!({
-                "name": "profile",
-                "description": "Measure performance. script: sample Luau for seconds and list the functions taking \
-                    the most time. memory: MB by memory tag. scene: what the scene costs (a Studio beta). \
-                    microprofiler: record the engine's CPU timings for seconds (at most 10) and list frame times \
-                    and the costliest scopes; dump reads a saved capture again.",
-                "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["script", "memory", "scene", "microprofiler"]},
-                    "context": context,
-                    "player": player,
-                    "seconds": {"type": "number", "minimum": 0.1, "maximum": 15, "description": "Default 1"},
-                    "frequency": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Samples per \
-                        second; default 1000"},
-                    "filter": {"type": "string", "description": "Only functions (microprofiler: scopes) whose name \
-                        holds it"},
-                    "top": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20; scene 10"},
-                    "native": {"type": "boolean", "description": "Include native frames"},
-                    "plugin": {"type": "boolean", "description": "Include plugins' and Roblox's core scripts' frames"},
-                    "file": {"type": "string", "description": "For script: save the raw profile JSON here, relative \
-                        to your folder"},
-                    "dump": {"type": "string", "description": "For microprofiler: a capture to read instead (a \
-                        .gprx, or one Hangar saved)"},
-                    "tags": {"type": "array", "items": {"type": "string"}, "description": "For memory"},
-                    "mode": {"type": "string", "enum":
-                        ["all", "instances", "scripts", "unparented", "triangles", "animations", "audio"]}}},
+                "action": {"type": "string", "enum": ["script", "memory", "scene", "microprofiler"]},
+                "context": context,
+                "player": player,
+                "seconds": {"type": "number", "minimum": 0.1, "maximum": 15, "description": "Default 1"},
+                "frequency": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Samples per \
+                    second; default 1000"},
+                "filter": {"type": "string", "description": "Only functions (microprofiler: scopes) whose name \
+                    holds it"},
+                "top": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20; scene 10"},
+                "native": {"type": "boolean", "description": "Include native frames"},
+                "plugin": {"type": "boolean", "description": "Include plugins' and Roblox's core scripts' frames"},
+                "file": {"type": "string", "description": "For script: save the raw profile JSON here, relative \
+                    to your folder"},
+                "dump": {"type": "string", "description": "For microprofiler: a capture to read instead (a \
+                    .gprx, or one Hangar saved)"},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "For memory"},
+                "mode": {"type": "string", "enum":
+                    ["all", "instances", "scripts", "unparented", "triangles", "animations", "audio"]}
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "breakpoint",
+            "Breakpoints and logpoints in Studio's debugger (a Studio beta). set: at path's \
+                line, with an optional condition; log makes it a logpoint that prints its expressions. pause \
+                true holds the playtest until someone resumes it in Studio, so never pause in a hidden Studio. \
+                remove: path and line. clear and list: the ones you set in that context (clear all: every one).",
+            &["action"],
             json!({
-                "name": "breakpoint",
-                "description": "Breakpoints and logpoints in Studio's debugger (a Studio beta). set: at path's \
-                    line, with an optional condition; log makes it a logpoint that prints its expressions. pause \
-                    true holds the playtest until someone resumes it in Studio, so never pause in a hidden Studio. \
-                    remove: path and line. clear and list: the ones you set in that context (clear all: every one).",
-                "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["set", "remove", "clear", "list"]},
-                    "path": {"type": "string"},
-                    "line": {"type": "integer", "minimum": 1},
-                    "condition": {"type": "string"},
-                    "log": {"type": "string"},
-                    "pause": {"type": "boolean"},
-                    "all": {"type": "boolean"},
-                    "context": context,
-                    "player": player}},
+                "action": {"type": "string", "enum": ["set", "remove", "clear", "list"]},
+                "path": {"type": "string"},
+                "line": {"type": "integer", "minimum": 1},
+                "condition": {"type": "string"},
+                "log": {"type": "string"},
+                "pause": {"type": "boolean"},
+                "all": {"type": "boolean"},
+                "context": context,
+                "player": player
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "asset",
+            "The Creator Store. search: by query, type and sort (roblox: only Roblox's own). \
+                details and thumbnail: one asset. preview: its tree and scripts, without inserting it. insert: \
+                under parent (default Workspace) at position; its scripts are removed unless keep. generate: a \
+                model from a prompt or an image, made by Roblox's AI.",
+            &["action"],
             json!({
-                "name": "asset",
-                "description": "The Creator Store. search: by query, type and sort (roblox: only Roblox's own). \
-                    details and thumbnail: one asset. preview: its tree and scripts, without inserting it. insert: \
-                    under parent (default Workspace) at position; its scripts are removed unless keep. generate: a \
-                    model from a prompt or an image, made by Roblox's AI.",
-                "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum": ["search", "details", "thumbnail", "preview", "insert", "generate"]},
-                    "query": {"type": "string"},
-                    "type": {"type": "string", "enum":
-                        ["model", "audio", "decal", "image", "meshpart", "video", "fontfamily", "plugin"],
-                        "description": "For search; default model"},
-                    "sort": {"type": "string", "enum":
-                        ["relevance", "trending", "top", "audio_duration", "created", "updated", "ratings"]},
-                    "roblox": {"type": "boolean"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20"},
-                    "page": {"type": "string", "description": "For search: the next page a search named"},
-                    "asset": {"type": "integer"},
-                    "size": {"type": "string", "enum": ["150x150", "420x420", "768x432"], "description": "For \
-                        thumbnail; default 420x420"},
-                    "depth": {"type": "integer", "minimum": 1, "maximum": 10, "description": "For preview; default 4"},
-                    "parent": {"type": "string"},
-                    "position": {"type": "array", "items": {"type": "number"}},
-                    "keep": {"type": "boolean", "description": "For insert: keep its scripts"},
-                    "prompt": {"type": "string"},
-                    "image": {"type": "integer", "description": "For generate: an image asset id"},
-                    "name": {"type": "string"},
-                    "schema": {"type": "string", "enum": ["Body1", "Car5"]},
-                    "studs": {"type": "array", "items": {"type": "number"}, "description": "For generate: size [x, y, z]"},
-                    "triangles": {"type": "integer", "minimum": 1},
-                    "textures": {"type": "boolean"},
-                    "context": context}},
+                "action": {"type": "string", "enum": ["search", "details", "thumbnail", "preview", "insert", "generate"]},
+                "query": {"type": "string"},
+                "type": {"type": "string", "enum":
+                    ["model", "audio", "decal", "image", "meshpart", "video", "fontfamily", "plugin"],
+                    "description": "For search; default model"},
+                "sort": {"type": "string", "enum":
+                    ["relevance", "trending", "top", "audio_duration", "created", "updated", "ratings"]},
+                "roblox": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20"},
+                "page": {"type": "string", "description": "For search: the next page a search named"},
+                "asset": {"type": "integer"},
+                "size": {"type": "string", "enum": ["150x150", "420x420", "768x432"], "description": "For \
+                    thumbnail; default 420x420"},
+                "depth": {"type": "integer", "minimum": 1, "maximum": 10, "description": "For preview; default 4"},
+                "parent": {"type": "string"},
+                "position": {"type": "array", "items": {"type": "number"}},
+                "keep": {"type": "boolean", "description": "For insert: keep its scripts"},
+                "prompt": {"type": "string"},
+                "image": {"type": "integer", "description": "For generate: an image asset id"},
+                "name": {"type": "string"},
+                "schema": {"type": "string", "enum": ["Body1", "Car5"]},
+                "studs": {"type": "array", "items": {"type": "number"}, "description": "For generate: size [x, y, z]"},
+                "triangles": {"type": "integer", "minimum": 1},
+                "textures": {"type": "boolean"},
+                "context": context
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "studio_output",
+            "Studio's Output since your last read, oldest first, from Edit mode and any \
+                playtest. Warnings and errors are kept longest, so level error still finds the first ones after \
+                a game printed a lot. Lines from other plugins are left out unless plugins is true.",
+            &[],
             json!({
-                "name": "studio_output",
-                "description": "Studio's Output since your last read, oldest first, from Edit mode and any \
-                    playtest. Warnings and errors are kept longest, so level error still finds the first ones after \
-                    a game printed a lot. Lines from other plugins are left out unless plugins is true.",
-                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "all": {"type": "boolean", "description": "Everything kept, not just new lines"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Default 200, the newest"},
-                    "level": {"type": "string", "enum": ["output", "info", "warning", "error"], "description": "Only \
-                        lines at least this severe; default every line"},
-                    "plugins": {"type": "boolean"}}},
+                "all": {"type": "boolean", "description": "Everything kept, not just new lines"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Default 200, the newest"},
+                "level": {"type": "string", "enum": ["output", "info", "warning", "error"], "description": "Only \
+                    lines at least this severe; default every line"},
+                "plugins": {"type": "boolean"}
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "sync",
+            "Sync between your files and Studio. status: each place's sync (revisions, files \
+                that failed to load, divergences) and the Studios import can read. resolve: settle divergences \
+                by key (no keys: all), keeping files or studio. build: a .rbxl of the project at path. import: \
+                a new project in path (an empty folder) from a Studio in status. rojo: a Rojo lane's session; \
+                Studio edits reach its files only with pull. log: a sync's whole log, with a Rojo, Argon or \
+                custom server's output. start and stop: a place's own sync.",
+            &["action"],
             json!({
-                "name": "sync",
-                "description": "Sync between your files and Studio. status: each place's sync (revisions, files \
-                    that failed to load, divergences) and the Studios import can read. resolve: settle divergences \
-                    by key (no keys: all), keeping files or studio. build: a .rbxl of the project at path. import: \
-                    a new project in path (an empty folder) from a Studio in status. rojo: a Rojo lane's session; \
-                    Studio edits reach its files only with pull. log: a sync's whole log, with a Rojo, Argon or \
-                    custom server's output. start and stop: a place's own sync.",
-                "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {
-                    "action": {"type": "string", "enum":
-                        ["status", "resolve", "build", "import", "rojo", "log", "start", "stop"]},
-                    "rojo": {"type": "string", "enum":
-                        ["connect", "disconnect", "accept", "abort", "pull", "restore"],
-                        "description": "For rojo. accept or abort answers Rojo's first sync. pull writes Studio's \
-                            version to the files, so preview first. restore brings back what Rojo removed from \
-                            Studio"},
-                    "preview": {"type": "boolean", "description": "For pull: only list the files"},
-                    "backup": {"type": "string", "description": "For restore: an id from status; default the newest"},
-                    "path": {"type": "string", "description": "Relative to your folder"},
-                    "place": {"type": "string", "description": "For build, log, start and stop; default your lane's"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000,
-                        "description": "For log: the newest lines; default 200"},
-                    "keys": {"type": "array", "items": {"type": "string"}},
-                    "keep": {"type": "string", "enum": ["files", "studio"]},
-                    "studio": {"type": "integer", "description": "For import: a Studio's number from status"},
-                    "name": {"type": "string", "description": "For import; default the folder's"}}},
+                "action": {"type": "string", "enum":
+                    ["status", "resolve", "build", "import", "rojo", "log", "start", "stop"]},
+                "rojo": {"type": "string", "enum":
+                    ["connect", "disconnect", "accept", "abort", "pull", "restore"],
+                    "description": "For rojo. accept or abort answers Rojo's first sync. pull writes Studio's \
+                        version to the files, so preview first. restore brings back what Rojo removed from \
+                        Studio"},
+                "preview": {"type": "boolean", "description": "For pull: only list the files"},
+                "backup": {"type": "string", "description": "For restore: an id from status; default the newest"},
+                "path": {"type": "string", "description": "Relative to your folder"},
+                "place": {"type": "string", "description": "For build, log, start and stop; default your lane's"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 2000,
+                    "description": "For log: the newest lines; default 200"},
+                "keys": {"type": "array", "items": {"type": "string"}},
+                "keep": {"type": "string", "enum": ["files", "studio"]},
+                "studio": {"type": "integer", "description": "For import: a Studio's number from status"},
+                "name": {"type": "string", "description": "For import; default the folder's"}
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "check",
+            "Type check the project with luau-lsp, its sourcemap and Roblox's API types. Returns \
+                file:line:column kind: message. Listed only while luau-lsp runs in the project folder.",
+            &[],
             json!({
-                "name": "check",
-                "description": "Type check the project with luau-lsp, its sourcemap and Roblox's API types. Returns \
-                    file:line:column kind: message. Listed only while luau-lsp runs in the project folder.",
-                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "files": {"type": "array", "items": {"type": "string"},
-                        "description": "Relative to the project folder; omit for all"}}},
+                "files": {"type": "array", "items": {"type": "string"},
+                    "description": "Relative to the project folder; omit for all"}
             }),
         ),
-        (
-            Offered::All,
+        Offered::All.tool(
+            "docs",
+            "Roblox's engine reference: a class, datatype, enum, library or global (Part, \
+                Vector3, Enum.Material, math), one member (Part.Anchored, Vector3.Lerp, print), or one section \
+                of a page. Any case; inherited members are found. Long pages are cut and list their sections. \
+                cloud: how each of the cloud tool's actions works (cloud.publish: one).",
+            &["name"],
             json!({
-                "name": "docs",
-                "description": "Roblox's engine reference: a class, datatype, enum, library or global (Part, \
-                    Vector3, Enum.Material, math), one member (Part.Anchored, Vector3.Lerp, print), or one section \
-                    of a page. Any case; inherited members are found. Long pages are cut and list their sections. \
-                    cloud: how each of the cloud tool's actions works (cloud.publish: one).",
-                "inputSchema": {"type": "object", "required": ["name"], "additionalProperties": false, "properties": {
-                    "name": {"type": "string"},
-                    "section": {"type": "string", "description": "Description, Properties, Methods, Events, Code \
-                        Samples, Items..."}}},
+                "name": {"type": "string"},
+                "section": {"type": "string", "description": "Description, Properties, Methods, Events, Code \
+                    Samples, Items..."}
             }),
         ),
-        (
-            Offered::App,
+        Offered::App.tool(
+            "setup",
+            "What Hangar needs on this computer: its Studio plugin and version, its Rojo plugin, \
+                and Roblox Studio. install installs or updates the Studio plugin. Use it when Studio cannot \
+                reach Hangar.",
+            &[],
             json!({
-                "name": "setup",
-                "description": "What Hangar needs on this computer: its Studio plugin and version, its Rojo plugin, \
-                    and Roblox Studio. install installs or updates the Studio plugin. Use it when Studio cannot \
-                    reach Hangar.",
-                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "install": {"type": "boolean"}}},
+                "install": {"type": "boolean"}
             }),
         ),
-        (
-            Offered::App,
+        Offered::App.tool(
+            "cloud",
+            "Open Cloud on the game's experiences: datastores, memory stores, publishing, \
+                servers, assets, products and passes, badges, settings, secrets, bans and messaging. Read docs \
+                cloud for what each action does and takes. The game's rules allow each action, deny it, or ask \
+                the user, so a call may wait: then call wait with its approval, never cloud again, which would \
+                run it twice. publish replaces the whole place with what your files hold.",
+            &["action"],
             json!({
-                "name": "cloud",
-                "description": "Open Cloud on the game's experiences: datastores, memory stores, publishing, \
-                    servers, assets, products and passes, badges, settings, secrets, bans and messaging. Read docs \
-                    cloud for what each action does and takes. The game's rules allow each action, deny it, or ask \
-                    the user, so a call may wait: then call wait with its approval, never cloud again, which would \
-                    run it twice. publish replaces the whole place with what your files hold.",
-                "inputSchema": {"type": "object", "required": ["action"],
-                    "additionalProperties": false,
-                    "properties": {
-                        "action": {"type": "string", "enum": cloud_actions()},
-                        "env": {"type": "string", "enum": ["live", "test"], "description": "Default the test \
-                            experience, or the only one"},
-                        "params": cloud_params()}},
+                "action": {"type": "string", "enum": cloud_actions()},
+                "env": {"type": "string", "enum": ["live", "test"], "description": "Default the test \
+                    experience, or the only one"},
+                "params": cloud_params()
             }),
         ),
-        (
-            Offered::App,
+        Offered::App.tool(
+            "wait",
+            "Keep waiting for a cloud action or place change that replied waiting or running. \
+                Without approval: wait for Hangar itself to come back, such as after the user quit it.",
+            &[],
             json!({
-                "name": "wait",
-                "description": "Keep waiting for a cloud action or place change that replied waiting or running. \
-                    Without approval: wait for Hangar itself to come back, such as after the user quit it.",
-                "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                    "approval": {"type": "integer"},
-                    "seconds": {"type": "integer", "minimum": 1, "maximum": 600,
-                        "description": "Without approval: how long; default 45"}}},
+                "approval": {"type": "integer"},
+                "seconds": {"type": "integer", "minimum": 1, "maximum": 600,
+                    "description": "Without approval: how long; default 45"}
             }),
         ),
-        (
-            Offered::All,
-            json!({
-                "name": "skill",
-                "description": "Read a skill by name. Without name: the game's skills, then those of Roblox's \
-                    Studio Assistant (rbx-...).",
-                "inputSchema": {"type": "object", "additionalProperties": false,
-                    "properties": {"name": {"type": "string"}}},
+        Offered::All.tool(
+            "skill",
+            "Read a skill by name. Without name: the game's skills, then those of Roblox's \
+                Studio Assistant (rbx-...).",
+            &[],
+            json!({"name": {"type": "string"}
             }),
         ),
     ]
@@ -835,21 +818,14 @@ struct ContextArgs {
 #[serde(tag = "action", rename_all = "snake_case")]
 enum SelectionCall {
     Get,
-    Set {
-        #[serde(default)]
-        paths: Option<Vec<String>>,
-        #[serde(default)]
-        file: Option<PathBuf>,
-    },
+    Set { paths: Option<Vec<String>>, file: Option<PathBuf> },
 }
 
 #[derive(Deserialize)]
 struct OutputArgs {
     #[serde(default)]
     all: bool,
-    #[serde(default)]
     limit: Option<u32>,
-    #[serde(default)]
     level: Option<Level>,
     #[serde(default)]
     plugins: bool,
@@ -857,16 +833,13 @@ struct OutputArgs {
 
 #[derive(Deserialize)]
 struct WaitArgs {
-    #[serde(default)]
     approval: Option<ApprovalId>,
-    #[serde(default)]
     seconds: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct DocsArgs {
     name: String,
-    #[serde(default)]
     section: Option<String>,
 }
 

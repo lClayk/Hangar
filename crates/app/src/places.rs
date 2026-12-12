@@ -110,7 +110,7 @@ pub fn render(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
             Some(div().id("empty-actions").flex().gap(px(8.)).child(add).children(rojo_manager)),
         ))
     } else {
-        list.child(div().flex().flex_col().gap(px(16.)).children(
+        list.child(column_with_gap(16.).children(
             workspace.places.iter().enumerate().map(|(index, place)| place_card(view, view.current, index, place, cx)),
         ))
     };
@@ -197,10 +197,7 @@ pub fn render_all(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     for (i, w) in scope.into_iter().enumerate() {
         let game = &games[w];
         let syncing = game.places.iter().filter(|p| p.sync.state != SyncState::Off).count();
-        let head = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
+        let head = row_with_gap(8.)
             .child(game_mark(&game.name, game.icon.as_deref(), 16.))
             .child(
                 link(eid("all-places-game", w), game.name.clone())
@@ -213,11 +210,8 @@ pub fn render_all(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         let cards: Vec<AnyElement> =
             game.places.iter().enumerate().map(|(index, place)| place_card(view, w, index, place, cx)).collect();
         // The cards' buttons and menus act on the current game, so a press in them makes it this one.
-        let section = div()
+        let section = column_with_gap(10.)
             .id(eid("all-places", w))
-            .flex()
-            .flex_col()
-            .gap(px(10.))
             .when(i > 0, |d| d.mt(px(28.)))
             .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
                 if this.current != w {
@@ -277,17 +271,11 @@ fn place_card(view: &Hangar, w: usize, index: usize, place: &Place, cx: &mut Con
             )
             .child(view.sync_dot_in(workspace.id, &place.name, 0, dot))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
+                column_with_gap(2.)
                     .flex_1()
                     .min_w_0()
-                    .gap(px(2.))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
+                        row_with_gap(8.)
                             .child(row_title(place.name.clone()).min_w_0().truncate().text_color(rgb(c().title)))
                             .child(tag(place.mode.label()))
                             .when(protects, |d| {
@@ -352,11 +340,8 @@ fn place_card(view: &Hangar, w: usize, index: usize, place: &Place, cx: &mut Con
 
 /// A tag led by an icon, for a state that matters: protected, synced by someone else.
 fn badge(glyph: &'static str, text: impl Into<SharedString>) -> Div {
-    div()
-        .flex()
+    row_with_gap(4.)
         .flex_shrink_0()
-        .items_center()
-        .gap(px(4.))
         .h(px(20.))
         .pl(px(5.))
         .pr(px(6.))
@@ -468,10 +453,7 @@ fn health(view: &Hangar, w: usize, index: usize, place: &Place, old_bridge: bool
             .tip(tip(agent.title.clone()))
             .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(id), cx)))
     });
-    div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
+    row_with_gap(10.)
         .min_w_0()
         .text_size(TEXT_SM)
         .child(word)
@@ -623,11 +605,8 @@ fn divergences(
                 .pl(px(40.))
                 .child(meta(kind).w(px(96.)).flex_shrink_0())
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
+                    column_with_gap(2.)
                         .min_w_0()
-                        .gap(px(2.))
                         .child(div().truncate().text_color(rgb(c().text)).child(d.instance.clone()))
                         .children(d.detail.clone().map(|detail| {
                             meta(detail.clone()).truncate().id(eid("conflict-detail", scope + i)).tip(tip(detail))
@@ -835,10 +814,7 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
     div()
         .pb(px(20.))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
+            row_with_gap(8.)
                 .pl(px(20.))
                 .pr(px(12.))
                 .pt(px(14.))
@@ -855,13 +831,13 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
             d.child(section("Studios".into())).child(if studios.is_empty() {
                 div().px(px(20.)).text_color(rgb(c().faint)).child("No Studio syncs it right now.").into_any_element()
             } else {
-                div().flex().flex_col().children(studios).into_any_element()
+                column_stack().children(studios).into_any_element()
             })
         })
         .when(!sync.errors.is_empty(), |d| {
             // Many errors scroll, so the log under them stays in the window.
             d.child(section(format!("File errors {}", sync.errors.len()))).child(
-                div().id("sync-errors").flex().flex_col().gap(px(2.)).max_h(px(160.)).overflow_y_scroll().children(
+                column_with_gap(2.).id("sync-errors").max_h(px(160.)).overflow_y_scroll().children(
                     sync.errors.iter().map(|e| mono(e.clone()).flex_shrink_0().px(px(20.)).text_color(rgb(c().red))),
                 ),
             )
@@ -926,7 +902,7 @@ pub fn output_text(
         )
     };
     let actionable = unfolded && line.level >= Level::Warning;
-    div().flex().flex_col().flex_1().min_w_0().gap(px(4.)).child(text).when(actionable, |d| {
+    column_with_gap(4.).flex_1().min_w_0().child(text).when(actionable, |d| {
         let id = agent.id;
         d.child(
             // The log is monospace; its buttons are not.

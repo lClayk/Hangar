@@ -4,36 +4,11 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
+use common::{UTIL, has, id, open, open_fixture};
 use hangar_sync::{Addition, Dialect, Format, ID_ATTRIBUTE, Patch, SetRef, Tree};
 use rbx_dom_weak::WeakDom;
 use rbx_dom_weak::types::Variant;
 use serde_json::Value;
-
-/// The id of the node at `path` ("ReplicatedStorage/Shared/Util"), from the hydrate tree.
-fn id(tree: &Tree, path: &str) -> String {
-    let mut node = tree.hydrate();
-    for name in path.split('/') {
-        node = node["children"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["name"] == name)
-            .unwrap_or_else(|| panic!("no {name} in {path}"))
-            .clone();
-    }
-    node["id"].as_str().unwrap().to_string()
-}
-
-fn has(tree: &Tree, path: &str) -> bool {
-    let mut node = tree.hydrate();
-    for name in path.split('/') {
-        match node["children"].as_array().unwrap().iter().find(|c| c["name"] == name) {
-            Some(child) => node = child.clone(),
-            None => return false,
-        }
-    }
-    true
-}
 
 fn write(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
@@ -49,12 +24,6 @@ fn attribute(dom: &WeakDom, r: rbx_dom_weak::types::Ref, key: &str) -> Option<Va
         _ => None,
     }
 }
-
-fn open(dir: &Path) -> Tree {
-    Tree::open(&dir.join("default.project.json")).unwrap()
-}
-
-const UTIL: &str = "ReplicatedStorage/Shared/Util";
 
 #[test]
 fn wide_name_lookups_reject_duplicates_and_follow_layout_changes() {
@@ -83,8 +52,7 @@ fn wide_name_lookups_reject_duplicates_and_follow_layout_changes() {
 
 #[test]
 fn editing_a_script_sends_its_source() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let util = dir.path().join("src/shared/Util.luau");
     let layout = tree.layout_revision();
     let [before] = &tree.made_from(&util)[..] else { panic!("one script") };
@@ -105,8 +73,7 @@ fn editing_a_script_sends_its_source() {
 
 #[test]
 fn a_new_file_arrives_as_a_stamped_subtree() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let shared = id(&tree, "ReplicatedStorage/Shared");
     std::fs::create_dir(dir.path().join("src/shared/Tools")).unwrap();
     write(&dir.path().join("src/shared/Tools/Hammer.luau"), "return 'hammer'\n");
@@ -130,8 +97,7 @@ fn a_new_file_arrives_as_a_stamped_subtree() {
 
 #[test]
 fn ids_are_stable_across_runs_and_a_rename_is_a_new_instance() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let before = id(&tree, "ReplicatedStorage/Shared/Greeting");
     assert_eq!(id(&open(dir.path()), "ReplicatedStorage/Shared/Greeting"), before);
     let (old, new) = (dir.path().join("src/shared/Greeting.txt"), dir.path().join("src/shared/Welcome.txt"));
@@ -144,8 +110,7 @@ fn ids_are_stable_across_runs_and_a_rename_is_a_new_instance() {
 
 #[test]
 fn deleting_a_directory_removes_only_its_root() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let module = id(&tree, "ReplicatedStorage/Shared/Module");
     let child = id(&tree, "ReplicatedStorage/Shared/Module/Child");
     std::fs::remove_dir_all(dir.path().join("src/shared/Module")).unwrap();
@@ -156,8 +121,7 @@ fn deleting_a_directory_removes_only_its_root() {
 
 #[test]
 fn editing_a_meta_file_sends_the_instance_model() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let meta = dir.path().join("src/shared/Util.meta.json");
     write(&meta, r#"{ "attributes": { "Version": 4 }, "properties": { "Tags": ["Core"] } }"#);
     let patch = tree.refresh(&[meta]).unwrap();
@@ -192,8 +156,7 @@ fn a_directory_an_edit_leaves_alone_keeps_its_errors_and_follows_the_project() {
 
 #[test]
 fn editing_the_project_file_reloads_it() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let project = dir.path().join("default.project.json");
     let text = std::fs::read_to_string(&project).unwrap();
     let text = text
@@ -218,8 +181,7 @@ fn editing_the_project_file_reloads_it() {
 
 #[test]
 fn a_service_new_to_the_project_is_taken_and_its_children_added() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let project = dir.path().join("default.project.json");
     let text = std::fs::read_to_string(&project).unwrap().replace(
         r#""ServerScriptService": { "$path": "src/server" },"#,
@@ -241,8 +203,7 @@ fn a_service_new_to_the_project_is_taken_and_its_children_added() {
 
 #[test]
 fn a_services_attributes_and_tags_travel_on_a_folder() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let project = dir.path().join("default.project.json");
     let text = std::fs::read_to_string(&project).unwrap().replace(
         r#""Shared": { "$path": "src/shared" },"#,
@@ -333,8 +294,7 @@ fn a_shared_models_pivot_travels_on_its_model_without_keys() {
 
 #[test]
 fn a_nested_project_reloads_with_its_own_rules() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let helper = id(&tree, "ReplicatedStorage/Lib/Helper");
     let nested = dir.path().join("lib/default.project.json");
     write(&nested, r#"{ "name": "Lib", "globIgnorePaths": ["src/Helper.luau"], "tree": { "$path": "src" } }"#);
@@ -456,8 +416,7 @@ fn a_missing_optional_path_leaves_out_only_a_node_with_no_class_of_its_own() {
 
 #[test]
 fn a_bad_file_keeps_its_last_good_content() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let data = dir.path().join("src/shared/Data.json");
     let good = std::fs::read_to_string(&data).unwrap();
     write(&data, "{ not json");
@@ -523,8 +482,7 @@ fn links_are_followed_but_never_back_into_a_folder_that_holds_them() {
 
 #[test]
 fn a_broken_project_file_keeps_the_tree() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let project = dir.path().join("default.project.json");
     write(&project, "{");
     assert_eq!(tree.refresh(std::slice::from_ref(&project)), None);
@@ -534,8 +492,7 @@ fn a_broken_project_file_keeps_the_tree() {
 
 #[test]
 fn a_project_file_gone_and_back_takes_every_change_made_meanwhile() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let project = dir.path().join("default.project.json");
     let text = std::fs::read_to_string(&project).unwrap();
     std::fs::remove_file(&project).unwrap();
@@ -564,8 +521,7 @@ fn a_project_file_gone_and_back_takes_every_change_made_meanwhile() {
 
 #[test]
 fn unrelated_changes_are_skipped() {
-    let dir = common::scratch("place");
-    let mut tree = open(dir.path());
+    let (dir, mut tree) = open_fixture("place");
     let elsewhere = dir.path().join("notes.md");
     write(&elsewhere, "hi");
     assert_eq!(tree.refresh(&[elsewhere]), None);
@@ -905,8 +861,7 @@ fn terrain_material_colors_come_from_the_project_file() {
 
 #[test]
 fn a_file_names_the_instances_it_makes() {
-    let dir = common::scratch("place");
-    let tree = open(dir.path());
+    let (dir, tree) = open_fixture("place");
     assert_eq!(tree.made_from(&dir.path().join("src/shared/Util.luau")), vec![id(&tree, UTIL)]);
     assert_eq!(tree.made_from(&dir.path().join("src/shared")), vec![id(&tree, "ReplicatedStorage/Shared")]);
     assert!(tree.made_from(&dir.path().join("src/missing.luau")).is_empty());

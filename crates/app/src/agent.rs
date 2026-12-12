@@ -154,9 +154,7 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
     // While any row has Revert or Reverted, every row keeps that column, so the times line up.
     let actions = live || changes.iter().any(|(.., c)| c.reverted);
 
-    let head = div()
-        .flex()
-        .items_center()
+    let head = centered_row()
         .mt(px(32.))
         .mb(px(4.))
         .child(h2_count("Studio changes", changes.len()).mt_0().mb_0())
@@ -203,9 +201,7 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_unfolded(id, event, cx)))
             .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
+                flex_cell()
                     .truncate()
                     .text_color(rgb(if change.reverted { c().faint } else { c().text }))
                     .child(change_summary([change])),
@@ -214,7 +210,7 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
             .when(actions, |d| d.child(div().flex_shrink_0().min_w(px(64.)).flex().justify_end().child(action)));
         rows.push(head.into_any_element());
         if open {
-            let mut ops = div().flex().flex_col().gap(px(4.)).px(px(16.)).pt(px(2.)).pb(px(10.)).pl(px(40.));
+            let mut ops = column_with_gap(4.).px(px(16.)).pt(px(2.)).pb(px(10.)).pl(px(40.));
             for op in &change.ops {
                 ops = ops.child(op_line(op));
             }
@@ -249,9 +245,7 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
         notes.push(format!("It also ran Luau {times}; Hangar can't see what Luau changes, so they aren't listed."));
     }
     Some(
-        div()
-            .flex()
-            .flex_col()
+        column_stack()
             .child(head)
             .child(meta(line).mb(px(12.)))
             .child(card(rows))
@@ -352,7 +346,7 @@ impl Hangar {
     fn timeline_item(&mut self, index: usize, item: usize, cx: &mut Context<Hangar>) -> AnyElement {
         let now = SystemTime::now();
         let Some(row) = item.checked_sub(1) else {
-            return div().flex().flex_col().max_w(px(620.)).child(doc_head(self, index, now, cx)).into_any_element();
+            return column_stack().max_w(px(620.)).child(doc_head(self, index, now, cx)).into_any_element();
         };
         // The rows on the rail: "Show earlier" while entries are left out, then the entries.
         let rows = &self.timeline_rows;
@@ -428,7 +422,7 @@ fn timeline_entry(
         .child(rich(&[(what.to_string(), true), (format!(" {count} times"), false)]))
         .when(!tools.is_empty(), |d| d.child(meta(tools.join(", ")).text_color(rgb(c().faint)).min_w_0().truncate()))
         .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint).mt(px(3.)));
-    let run = div().flex().flex_col().child(event_row(line.icon, line.color, head, Some(ago(last.at, now))));
+    let run = column_stack().child(event_row(line.icon, line.color, head, Some(ago(last.at, now))));
     match open {
         true => run.children(range.map(|event| entry(view, index, event, top, now, cx))).into_any_element(),
         false => run.into_any_element(),
@@ -521,7 +515,7 @@ fn entry(
 
 /// A property row of the side panel: a 72px muted label, then the value.
 pub fn prop_row(label: &'static str, value: impl IntoElement) -> Div {
-    div().flex().items_center().gap(px(8.)).min_h(px(30.)).child(meta(label).w(px(72.)).flex_shrink_0()).child(
+    row_with_gap(8.).min_h(px(30.)).child(meta(label).w(px(72.)).flex_shrink_0()).child(
         div()
             .flex()
             .flex_1()
@@ -552,13 +546,8 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     };
     let sync = sync.zip(place.map(|p| &p.mode));
 
-    let mut props = div()
-        .flex()
-        .flex_col()
-        .child(prop_row(
-            "Status",
-            div().flex().items_center().gap(px(6.)).child(view.glyph(index, status, 14.)).child(status_label(status)),
-        ))
+    let mut props = column_stack()
+        .child(prop_row("Status", row_with_gap(6.).child(view.glyph(index, status, 14.)).child(status_label(status))))
         .child(prop_row("Agent", div().min_w_0().truncate().child(agent.client.clone())))
         .child(prop_row(
             "Place",
@@ -578,10 +567,7 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         let label = if sync.state == SyncState::Off { "Sync off".to_string() } else { sync_label(sync, mode) };
         props = props.child(prop_row(
             "Sync",
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
+            row_with_gap(4.)
                 .min_w_0()
                 .child(view.sync_dot(&agent.place, agent.lane, sync.state))
                 .child(div().min_w_0().truncate().child(label)),
@@ -654,23 +640,14 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     // What the user allowed for the rest of the session, each pair revocable.
     let id = agent.id;
     let allows = ((live || connected) && !agent.session_allows.is_empty()).then(|| {
-        div()
-            .flex()
-            .flex_col()
+        column_stack()
             .mt(px(16.))
             .child(meta("Allowed for this session").font_weight(FontWeight::MEDIUM).mb(px(4.)))
             .children(agent.session_allows.iter().enumerate().map(|(i, &(action, env))| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
+                row_with_gap(8.)
                     .min_h(px(30.))
                     .child(icon("shield", 14., c().green))
-                    .child(div().flex_1().min_w_0().child(format!(
-                        "{} · {}",
-                        action.label(),
-                        env.label().to_lowercase()
-                    )))
+                    .child(flex_cell().child(format!("{} · {}", action.label(), env.label().to_lowercase())))
                     .child(icon_button(eid("revoke-allow", i), "x", "Revoke").on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.run(Command::RevokeAllow { workspace: this.workspace_id(), agent: id, action, env });
@@ -703,12 +680,10 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
             this.run(Command::SettleAgent { workspace: this.workspace_id(), agent: id, settled: !settled });
             cx.notify();
         }));
-    div()
+    column_stack()
         .w(px(300.))
         .flex_shrink_0()
         .h_full()
-        .flex()
-        .flex_col()
         .border_l_1()
         .border_color(rgb(c().border))
         .pl(px(24.))
@@ -875,11 +850,8 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         }));
     }
     let (_, hint) = view.output_copy(index);
-    let header = div()
+    let header = row_with_gap(8.)
         .id("output-head")
-        .flex()
-        .items_center()
-        .gap(px(8.))
         .h(px(32.))
         .cursor_pointer()
         .on_click(cx.listener(|this, _, _, cx| {
@@ -898,8 +870,7 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
             this.copy_output(index, cx);
         })))
         .child(icon(if open { "chevron-down" } else { "chevron-up" }, 14., c().muted));
-    let drawer =
-        div().flex().flex_col().mt(px(16.)).pt(px(8.)).border_t_1().border_color(rgb(c().divider)).child(header);
+    let drawer = column_stack().mt(px(16.)).pt(px(8.)).border_t_1().border_color(rgb(c().divider)).child(header);
     if !open {
         return drawer;
     }
@@ -926,9 +897,7 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     // Only the lines in view are laid out (see `Hangar::prepare_output`). The list's own text
     // style does not reach its rows, so the box around it sets theirs. A list lays its rows out
     // across its whole width, so the box's right padding keeps them clear of the scrollbar.
-    let log = div()
-        .flex()
-        .flex_col()
+    let log = column_stack()
         .flex_1()
         .min_h_0()
         .mt(px(8.))
@@ -1082,9 +1051,7 @@ impl Hangar {
 /// The agent page's head: its title, goal, summary and Studio changes, then the timeline's heading.
 fn doc_head(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hangar>) -> Div {
     let agent = &view.workspace().agents[index];
-    div()
-        .flex()
-        .flex_col()
+    column_stack()
         // Agents name their tasks, so a long title wraps under its status icon's line.
         .child(
             div()
@@ -1092,7 +1059,7 @@ fn doc_head(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context<Hanga
                 .items_start()
                 .gap(px(12.))
                 .child(view.glyph(index, agent.status(), 32.))
-                .child(div().flex_1().min_w_0().child(h1(agent.title.clone()))),
+                .child(flex_cell().child(h1(agent.title.clone()))),
         )
         .when(!agent.goal.is_empty(), |d| {
             d.child(
@@ -1157,9 +1124,7 @@ pub fn agent(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElemen
         .pr(px(48.))
         .child(list(view.timeline_list.clone(), item).size_full().pt(px(32.)).pb(px(64.)))
         .vertical_scrollbar(&view.timeline_list);
-    div()
-        .flex()
-        .flex_col()
+    column_stack()
         .size_full()
         .child(top)
         .child(div().flex().flex_1().min_h_0().justify_center().pl(px(48.)).child(
@@ -1171,7 +1136,7 @@ pub fn agent(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElemen
 /// A unified diff's lines from its first `@@`, added ones green and removed ones red on a card
 /// shade, in monospace. Git's header lines say what the sheet's header already does.
 pub fn diff_lines(diff: &str) -> Div {
-    let mut lines = div().flex().flex_col().py(px(8.)).font_family(MONO).text_size(TEXT_SM).line_height(px(19.));
+    let mut lines = column_stack().py(px(8.)).font_family(MONO).text_size(TEXT_SM).line_height(px(19.));
     for line in diff.lines().skip_while(|l| !l.starts_with("@@")) {
         let (color, bg) = match line.as_bytes().first() {
             Some(b'+') => (c().green, Some(c().card)),
@@ -1201,12 +1166,10 @@ pub fn diff_sheet(sheet: &DiffSheet, height: f32, cx: &mut Context<Hangar>) -> D
         let tabs = div().id("diff-files").flex().flex_wrap().gap(px(4.)).max_h(px(64.)).overflow_y_scroll();
         tabs.px(px(16.)).pb(px(12.)).children(sheet.files.iter().enumerate().map(|(i, name)| {
             let on = i == sheet.selected;
-            let tab = div()
+            let tab = centered_row()
                 .id(eid("diff-file", i))
                 .h(px(24.))
                 .px(px(8.))
-                .flex()
-                .items_center()
                 .rounded(px(6.))
                 .font_family(MONO)
                 .text_size(TEXT_SM)
@@ -1236,18 +1199,13 @@ pub fn diff_sheet(sheet: &DiffSheet, height: f32, cx: &mut Context<Hangar>) -> D
     };
     div()
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
+            row_with_gap(8.)
                 .h(px(56.))
                 .pl(px(20.))
                 .pr(px(12.))
                 .child(icon("file", 16., c().muted))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
+                    flex_cell()
                         .truncate()
                         .font_family(MONO)
                         .font_weight(FontWeight::MEDIUM)
