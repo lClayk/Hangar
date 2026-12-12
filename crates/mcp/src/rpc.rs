@@ -4,7 +4,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufWriter, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -38,11 +38,13 @@ pub fn cancelled() -> bool {
 /// call finds a different kind of host than before, the client hears `tools/list_changed`. A tool
 /// call the client cancels gets no reply, as MCP asks.
 pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, closed: impl FnOnce()) {
-    let output = Mutex::new(output);
+    // A JSON response can contain thousands of tiny writes, or several large images.
+    // Coalesce the former without allocating another copy of the latter.
+    let output = Mutex::new(BufWriter::with_capacity(64 * 1024, output));
     let write = |response: &Value| {
         let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);
         // When stdout is gone there is no one left to tell.
-        let _ = writeln!(output, "{response}").and_then(|()| output.flush());
+        let _ = write_response(&mut *output, response);
     };
     let write = &write;
     let reply = |message: Map<String, Value>| {
@@ -107,6 +109,12 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, 
     let _ = session.end();
 }
 
+fn write_response(output: &mut BufWriter<impl Write>, response: &Value) -> std::io::Result<()> {
+    serde_json::to_writer(&mut *output, response)?;
+    output.write_all(b"\n")?;
+    output.flush()
+}
+
 /// Response for one JSON-RPC request, or None for notifications.
 fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
     let id = message.get("id")?;
@@ -153,11 +161,15 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
                     true
                 }
             };
-            json!({"content": out, "isError": failed})
+            let mut result = json!({"isError": failed});
+            result["content"] = Value::Array(out);
+            result
         }
         _ => return Some(error(id.clone(), -32601, &format!("Method not found: {method}"))),
     };
-    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    let mut response = json!({"jsonrpc": "2.0", "id": id});
+    response["result"] = result;
+    Some(response)
 }
 
 /// The guide for the session's host, then what it gave at registration: the game and the skills
@@ -328,12 +340,16 @@ fn and_list(items: &[String]) -> String {
 /// A tool's reply as MCP content: its text, then each of its images whose file can be read.
 fn content(reply: tools::Reply) -> Vec<Value> {
     use base64::Engine as _;
-    let mut content = vec![json!({"type": "text", "text": reply.text})];
+    let mut text = json!({"type": "text"});
+    text["text"] = Value::String(reply.text);
+    let mut content = vec![text];
     for path in reply.images {
         let Ok(data) = std::fs::read(&path) else { continue };
         let jpeg = path.extension().is_some_and(|ext| ext == "jpg");
         let data = base64::engine::general_purpose::STANDARD.encode(data);
-        content.push(json!({"type": "image", "data": data, "mimeType": if jpeg { "image/jpeg" } else { "image/png" }}));
+        let mut image = json!({"type": "image", "mimeType": if jpeg { "image/jpeg" } else { "image/png" }});
+        image["data"] = Value::String(data);
+        content.push(image);
     }
     content
 }
@@ -361,6 +377,33 @@ mod tests {
     use hangar_control::{ActionReply, ApprovalId, Client, ControlServer, Notifier};
 
     use super::*;
+
+    #[test]
+    fn response_writes() {
+        #[derive(Default)]
+        struct Sink {
+            writes: usize,
+            bytes: Vec<u8>,
+        }
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.bytes.write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let response = json!({"jsonrpc":"2.0","id":1,"result":(0..4096).collect::<Vec<_>>()});
+        let mut before = Sink::default();
+        writeln!(before, "{response}").unwrap();
+        let mut after = BufWriter::with_capacity(64 * 1024, Sink::default());
+        write_response(&mut after, &response).unwrap();
+        let after = after.get_ref();
+        assert_eq!(before.bytes, after.bytes);
+        assert_eq!(after.writes, 1);
+        eprintln!("{} bytes, Write calls: {} -> {}", after.bytes.len(), before.writes, after.writes);
+    }
 
     /// Serves `messages` to a session in `cwd` against `fake`, and returns the replies by id.
     fn exchange(fake: Arc<Fake>, cwd: &Path, messages: &[Value]) -> HashMap<String, Value> {
