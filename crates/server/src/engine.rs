@@ -535,6 +535,10 @@ struct Target {
     /// load.
     revision: u64,
     patches: VecDeque<Queued>,
+    patch_bytes: usize,
+    /// If the last evicted patches all came from one Studio, that Studio and the first
+    /// revision of its uninterrupted run. A protected Studio never gets its own patches back.
+    evicted_writes: Option<(u64, u64)>,
     file_errors: Vec<String>,
     /// The tree's place rules, as of its last refresh: which Studios may sync it.
     places: hangar_sync::PlaceRules,
@@ -566,6 +570,8 @@ impl Target {
             hangar: None,
             revision: 0,
             patches: VecDeque::new(),
+            patch_bytes: 0,
+            evicted_writes: None,
             file_errors: Vec::new(),
             places: hangar_sync::PlaceRules::default(),
             unscriptable: Vec::new(),
@@ -582,11 +588,28 @@ impl Target {
 
     /// Keep a patch for Studios catching up, dropping the oldest past PATCHES_KEPT or PATCH_BYTES.
     fn queue(&mut self, queued: Queued) {
+        self.patch_bytes += queued.size;
         self.patches.push_back(queued);
-        let mut size: usize = self.patches.iter().map(|q| q.size).sum();
-        while self.patches.len() > PATCHES_KEPT || (size > PATCH_BYTES && self.patches.len() > 1) {
-            size -= self.patches.pop_front().map_or(0, |q| q.size);
+        while self.patches.len() > PATCHES_KEPT || (self.patch_bytes > PATCH_BYTES && self.patches.len() > 1) {
+            let old = self.patches.pop_front().expect("over budget");
+            self.patch_bytes -= old.size;
+            if old.origin != self.evicted_writes.map(|(writer, _)| writer) {
+                self.evicted_writes = old.origin.map(|writer| (writer, old.revision));
+            }
         }
+    }
+
+    fn clear_patches(&mut self) {
+        self.patches.clear();
+        self.patch_bytes = 0;
+        self.evicted_writes = None;
+    }
+
+    /// Can we still check every change since `at` that this Studio didn't make itself?
+    fn covers(&self, bridge: u64, at: u64) -> bool {
+        let next = at.saturating_add(1);
+        self.patches.front().is_none_or(|first| first.revision <= next)
+            || self.evicted_writes.is_some_and(|(writer, first)| writer == bridge && first <= next)
     }
 }
 
@@ -1452,7 +1475,7 @@ impl Server {
             }
             target.hangar = Some(Arc::clone(&sync));
             (target.revision, target.fresh) = (0, None);
-            target.patches.clear();
+            target.clear_patches();
             (target.file_errors, target.places, target.unscriptable) = (errors.clone(), places, unscriptable);
             // Studios that synced an earlier tree match this one first.
             for bridge in state.bridges.values_mut().filter(|b| b.target.as_ref() == Some(id)) {
@@ -1508,7 +1531,7 @@ impl Server {
             let mut state = self.lock();
             let Some(target) = state.targets.get_mut(id) else { return };
             target.generation = Arc::new(());
-            target.patches.clear();
+            target.clear_patches();
             target.fresh = None;
             target.hangar.take()
         };
@@ -1809,9 +1832,7 @@ impl Server {
                         let protected = t.protected;
                         // What this Studio has not applied yet: there the files win.
                         let at = body.synced.or(b.sync.at);
-                        if at.is_some_and(|at| at > t.revision)
-                            || t.patches.front().is_some_and(|first| first.revision.saturating_sub(1) > at.unwrap_or(0))
-                        {
+                        if at.is_some_and(|at| at > t.revision) || !t.covers(bridge, at.unwrap_or(0)) {
                             return refused("Studio's revision is outside the saved patch history. Match the files again before writing.".into());
                         }
                         let pending: HashSet<String> = t

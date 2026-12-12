@@ -571,9 +571,12 @@ fn a_stale_studio_cannot_overwrite_an_edit_after_its_patch_was_evicted() {
     {
         // Only a later, unrelated patch remains in the queue.
         let mut state = server.lock();
-        let patches = &mut state.targets.get_mut(&lane).unwrap().patches;
-        patches.pop_front();
-        patches.back_mut().unwrap().touched.clear();
+        let target = state.targets.get_mut(&lane).unwrap();
+        let mut latest = target.patches.pop_back().unwrap();
+        target.patch_bytes -= latest.size;
+        latest.touched.clear();
+        latest.size = PATCH_BYTES;
+        target.queue(latest);
     }
     let reply = server.studio_changes(1, source_change(&main, "print('stale')", Some(0)));
     assert!(reply["skipped"][0].as_str().unwrap().contains("patch history"));
@@ -1910,4 +1913,20 @@ fn kept_patches_stay_under_their_byte_budget() {
     // One patch bigger than the whole budget is still kept, alone.
     target.queue(queued(21, PATCH_BYTES * 2));
     assert_eq!(target.patches.iter().map(|q| q.revision).collect::<Vec<_>>(), vec![21]);
+    assert_eq!(target.patch_bytes, PATCH_BYTES * 2);
+
+    // A protected Studio keeps writing from the revision it matched. Evicting its own
+    // changes is safe, but it cannot write across an evicted edit by someone else.
+    target.clear_patches();
+    for revision in 1..=4 {
+        target.queue(Queued { origin: Some(7), ..queued(revision, PATCH_BYTES) });
+    }
+    assert!(target.covers(7, 0));
+    assert!(!target.covers(8, 0));
+    target.queue(queued(5, PATCH_BYTES));
+    for revision in 6..=8 {
+        target.queue(Queued { origin: Some(7), ..queued(revision, PATCH_BYTES) });
+    }
+    assert!(!target.covers(7, 4));
+    assert!(target.covers(7, 5));
 }
