@@ -69,7 +69,6 @@ pub struct BridgeBuild {
     #[serde(default)]
     pub size: u64,
     /// Its BRIDGE_BUILD, in hex; missing in records from before builds were recorded.
-    #[serde(default)]
     pub build: Option<String>,
 }
 

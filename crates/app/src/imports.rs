@@ -496,10 +496,8 @@ struct RmProject {
     path: PathBuf,
     #[serde(default)]
     project_file: String,
-    #[serde(default)]
     place: Option<RmPlace>,
     /// Set on a lane, a temporary copy for one agent; lanes are not imported.
-    #[serde(default)]
     lane: Option<serde_json::Value>,
 }
 

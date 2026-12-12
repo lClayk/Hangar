@@ -74,41 +74,30 @@ pub use hangar_core::Level;
 #[serde(rename_all = "camelCase")]
 pub struct Poll {
     pub place_id: u64,
-    #[serde(default)]
     pub place_name: Option<String>,
     #[serde(default)]
     pub context: Context,
     /// Bridges before 4 call it `rojo`.
     #[serde(default, alias = "rojo", deserialize_with = "Reported::effective")]
     pub status: Reported,
-    #[serde(default)]
     pub result: Option<CommandResult>,
-    #[serde(default)]
     pub idle: Option<u64>,
     /// The last revision it applied since its last hydrate.
-    #[serde(default)]
     pub synced: Option<u64>,
     /// Why the last sync or hydrate it was handed failed; that sync was undone.
-    #[serde(default)]
     pub sync_error: Option<String>,
     /// Why its map can no longer be trusted, so it must match the tree again: Hangar's answer to
     /// its edits was lost, or an undo took back a Hangar sync step (bridge 20).
-    #[serde(default)]
     pub rematch: Option<String>,
     /// How the last hydrate matched.
-    #[serde(default)]
     pub hydrated: Option<Hydrated>,
     /// Where the last hydrate found Studio and files apart (bridge 5).
-    #[serde(default)]
     pub diverged: Option<Diverged>,
     /// Its GameId: the universe of a published place (bridge 6).
-    #[serde(default)]
     pub game_id: Option<u64>,
     /// Team Create: the user whose Studio holds the sync lock, when it is not this one (bridge 6).
-    #[serde(default)]
     pub locked_by: Option<String>,
     /// Edit mode: the keepCursor of the last answer it took (bridge 16).
-    #[serde(default)]
     pub keep_cursor: Option<bool>,
 }
 
@@ -161,7 +150,6 @@ pub struct Extra {
 /// `hangar_sync::Change::from_json`), checked one by one.
 #[derive(Debug, Deserialize)]
 pub(crate) struct Changes {
-    #[serde(default)]
     pub synced: Option<u64>,
     pub changes: Vec<Value>,
 }
@@ -171,29 +159,22 @@ pub(crate) struct Changes {
 #[serde(rename_all = "camelCase")]
 pub struct Reported {
     /// Its version, as `effective_version` counts it once read from a poll.
-    #[serde(default)]
     pub bridge: Option<u32>,
     /// Its build id (bridge 21; see BRIDGE_BUILD).
-    #[serde(default)]
     pub build: Option<String>,
     /// It said BRIDGE_VERSION but is another build of it, so `bridge` counts it as one older.
     #[serde(skip)]
     pub older_build: bool,
     /// The playtest an Edit bridge started, "play", "run" or "multi", or "studio" for one the user
     /// started in Studio (bridge 20).
-    #[serde(default)]
     pub playtest: Option<String>,
     /// That playtest's players; a playtest server's bridge reports how many are in it now (bridge 20).
-    #[serde(default)]
     pub players: Option<u64>,
     /// Why the playtest an Edit bridge was last asked to start did not start (bridge 20).
-    #[serde(default)]
     pub playtest_error: Option<String>,
     /// Where Rojo stands in its Studio, when its plugin has HangarRojo (bridge 13).
-    #[serde(default)]
     pub rojo: Option<RojoLink>,
     /// Another tool that wrote to its Studio in the last minutes (bridge 13).
-    #[serde(default)]
     pub other_sync: Option<SyncTool>,
 }
 
@@ -239,9 +220,7 @@ pub use hangar_core::RojoState;
 pub struct RojoLink {
     pub state: RojoState,
     /// The server its session is with.
-    #[serde(default)]
     pub port: Option<u16>,
-    #[serde(default)]
     pub error: Option<String>,
     /// What accepting its first sync would do, while it waits for that (HangarRojo 3).
     #[serde(default, deserialize_with = "hangar_core::RojoPending::lenient")]
@@ -256,9 +235,7 @@ pub struct Removed {
     #[serde(default)]
     pub skipped: Vec<String>,
     /// The copies, as a base64 binary model; or why there are none.
-    #[serde(default)]
     pub data: Option<String>,
-    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -312,7 +289,6 @@ pub struct CommandResult {
 #[serde(rename_all = "camelCase")]
 pub struct OutputBatch {
     pub place_id: u64,
-    #[serde(default)]
     pub place_name: Option<String>,
     pub context: Context,
     pub lines: Vec<ReportedLine>,

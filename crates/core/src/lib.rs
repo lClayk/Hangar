@@ -128,7 +128,6 @@ pub struct Workspace {
     pub experiences: Vec<Experience>,
     /// The game's repo root. Places' project folders are usually inside it, skills live in its
     /// `.agents/skills`, and agent sessions working in it belong to this workspace.
-    #[serde(default)]
     pub folder: Option<PathBuf>,
     /// The picture shown in place of the game's letter: a file name in the data folder (see
     /// `custom_background`).
@@ -633,9 +632,7 @@ pub enum PlaceFlag {
 /// A place's ID in the game's live and test experience; either may be unset.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct PlaceIds {
-    #[serde(default)]
     pub live: Option<u64>,
-    #[serde(default)]
     pub test: Option<u64>,
 }
 
@@ -716,10 +713,8 @@ pub struct SyncStatus {
     #[serde(default)]
     pub diverged: Vec<Divergence>,
     /// Hangar sync: the folder holding copies of the files two-way sync overwrote or deleted.
-    #[serde(default)]
     pub journal: Option<PathBuf>,
     /// Team Create: the user whose Studio holds the sync lock, when it is not this one.
-    #[serde(default)]
     pub locked_by: Option<String>,
     /// What is selected in its Studio: each synced instance and the file it comes from.
     #[serde(default)]
@@ -729,7 +724,6 @@ pub struct SyncStatus {
     pub studios: Vec<StudioSync>,
     /// The Hangar bridge version its syncing Studio loaded: None with no such Studio, 0 for a
     /// bridge too old to report one.
-    #[serde(default)]
     pub bridge: Option<u32>,
     /// That bridge said this Hangar's version but is another build of it, so `bridge` counts it as
     /// one older, and the window names it as an older build of this version.
@@ -737,10 +731,8 @@ pub struct SyncStatus {
     pub older_build: bool,
     /// What the user should know or do, in a sentence: Rojo waits for an answer in Studio, or a
     /// second tool writes to it.
-    #[serde(default)]
     pub warning: Option<String>,
     /// Rojo mode: where Rojo stands, and its backups.
-    #[serde(default)]
     pub rojo: Option<RojoSync>,
 }
 
@@ -1053,7 +1045,6 @@ pub struct Key {
     pub owner: String,
     /// The Roblox user whose key it is, from introspection. Uploads without a group go to them,
     /// unless the key is a group's. Keys saved before it was kept have none.
-    #[serde(default)]
     pub user: Option<u64>,
     /// The group that owns the key, from introspection: uploads without a group go to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1345,7 +1336,6 @@ pub enum EventKind {
         action: Action,
         env: Env,
         target: String,
-        #[serde(default)]
         error: Option<String>,
     },
     /// A Studio tool call, by its tool name, with what it changed in Studio when it did.
@@ -1357,7 +1347,6 @@ pub enum EventKind {
     /// Luau the agent ran in its lane's Studio; `error` when it failed.
     RanLuau {
         code: String,
-        #[serde(default)]
         error: Option<String>,
     },
     /// Two-way sync wrote edits made in the agent's lane Studio to its files: one line per file
@@ -1382,7 +1371,6 @@ pub enum EventKind {
     /// The agent finished its task, or its MCP client went away.
     Finished {
         finish: Finish,
-        #[serde(default)]
         summary: Option<String>,
     },
 }
@@ -1403,7 +1391,6 @@ pub struct Approval {
     pub env: Env,
     pub target: String,
     /// The whole call when `target` leaves something out: the Luau, the value written, the file.
-    #[serde(default)]
     pub detail: Option<String>,
     /// The key Hangar picked, empty when none reaches the experience.
     pub key: String,

@@ -49,9 +49,7 @@ const FIRST: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, Deserialize)]
 struct Release {
     tag_name: String,
-    #[serde(default)]
     body: Option<String>,
-    #[serde(default)]
     published_at: Option<String>,
     #[serde(default)]
     prerelease: bool,
@@ -67,7 +65,6 @@ struct Asset {
     #[serde(default)]
     browser_download_url: String,
     /// "sha256:<hex>", when GitHub computed it.
-    #[serde(default)]
     digest: Option<String>,
 }
 

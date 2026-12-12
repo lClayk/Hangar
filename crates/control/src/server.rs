@@ -141,10 +141,8 @@ impl ControlServer {
 #[derive(Deserialize)]
 struct Envelope {
     op: String,
-    #[serde(default)]
     session: Option<SessionId>,
     /// Who in the session calls (see `protocol::owner`).
-    #[serde(default)]
     owner: Option<String>,
     #[serde(default)]
     args: Value,

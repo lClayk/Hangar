@@ -409,7 +409,6 @@ pub struct KeyCheck {
     /// it. None when Roblox said neither.
     pub owner: Option<String>,
     /// The group that owns it, for a group's key.
-    #[serde(default)]
     pub group: Option<u64>,
     /// The names of the experiences it reaches that Roblox named.
     pub experience_names: BTreeMap<u64, String>,

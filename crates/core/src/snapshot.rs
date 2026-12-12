@@ -203,7 +203,6 @@ pub struct LaneStudio {
     /// The lane's own sync.
     pub sync: SyncStatus,
     /// The players of a playtest running in its Studio (0 for a server-only Run).
-    #[serde(default)]
     pub playtest: Option<u8>,
 }
 
