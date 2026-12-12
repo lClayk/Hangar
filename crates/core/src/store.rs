@@ -192,13 +192,13 @@ impl Store {
 
     /// Rewrites an agent's file: its header, then all its events.
     pub fn save_agent(&self, workspace: WorkspaceId, agent: &Agent) -> io::Result<()> {
-        let mut text = serde_json::to_string(&Header { workspace, agent })?;
-        text.push('\n');
-        for event in &agent.events {
-            text.push_str(&serde_json::to_string(event)?);
-            text.push('\n');
+        let mut text = serde_json::to_vec(&Header { workspace, agent })?;
+        text.push(b'\n');
+        for event in agent.events.iter() {
+            serde_json::to_writer(&mut text, event)?;
+            text.push(b'\n');
         }
-        write_atomic(&self.session(agent.id), text.as_bytes())
+        write_atomic(&self.session(agent.id), &text)
     }
 
     /// Appends one event to an agent's file, which `save_agent` wrote first. A last line a crash
@@ -237,13 +237,19 @@ enum Saved {
 /// An agent file: the header, then events. A line that does not parse (a write cut short, or an
 /// event kind no longer kept, such as the old `queued`) is skipped.
 fn read_session(path: &Path) -> Option<Saved> {
-    let mut lines = BufReader::new(fs::File::open(path).ok()?).lines().map_while(Result::ok);
-    let header: serde_json::Value = serde_json::from_str(&lines.next()?).ok()?;
+    // A crash can split a UTF-8 character. Skip that record, not all later events. A real I/O
+    // error, however, must not load a partial history which the next save would write back.
+    let mut lines = BufReader::new(fs::File::open(path).ok()?).split(b'\n');
+    let header: serde_json::Value = serde_json::from_slice(&lines.next()?.ok()?).ok()?;
     if header["phase"] == "queued" {
         return Some(Saved::Queued);
     }
     let SavedHeader { workspace, mut agent } = serde_json::from_value(header).ok()?;
-    agent.events = lines.filter_map(|line| serde_json::from_str(&line).ok()).collect();
+    for line in lines {
+        if let Ok(event) = serde_json::from_slice(&line.ok()?) {
+            agent.events.push(event);
+        }
+    }
     Some(Saved::Agent(workspace, Box::new(agent)))
 }
 
@@ -427,7 +433,7 @@ mod tests {
         agent.title = "Renamed".into();
         store.save_agent(reloaded.workspaces[0].id, &reloaded.workspaces[0].agents[0]).unwrap();
         // A torn last line, as a crash mid-append leaves, is skipped, and the next event still lands.
-        OpenOptions::new().append(true).open(store.session(id)).unwrap().write_all(b"{\"at\":").unwrap();
+        OpenOptions::new().append(true).open(store.session(id)).unwrap().write_all(b"{\"text\":\"\xe2\x82").unwrap();
         store.append_event(id, &Event { at: now, kind: EventKind::Ended }).unwrap();
         let again = store.load().unwrap().unwrap();
         let agent = &again.workspaces[0].agents[0];

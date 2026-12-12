@@ -28,10 +28,12 @@ pub use settings::{
     Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, NewStudios, Notify, Settings, Switcher,
     SyncTool, Theme, Unanswered, custom_background, data_dir,
 };
-pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, PlaceStudio, RojoPlugin, RojoPluginState, Sent, Snapshot};
+pub use snapshot::{
+    BridgeStatus, Events, LaneStudio, OpenStudio, PlaceStudio, RojoPlugin, RojoPluginState, Sent, Snapshot,
+};
 pub use store::{SetAside, Store, write_atomic};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1197,7 +1199,7 @@ pub struct Agent {
     pub skills: Vec<String>,
     pub phase: Phase,
     #[serde(skip)]
-    pub events: Vec<Event>,
+    pub events: Events,
     /// Actions the user allowed for the rest of this session, per environment.
     #[serde(default)]
     pub session_allows: Vec<(Action, Env)>,
@@ -1208,7 +1210,7 @@ pub struct Agent {
     /// Studio's Output from the agent's lane, oldest first. Runtime only, never saved. Lines are
     /// added with `print`.
     #[serde(skip)]
-    pub output: Vec<OutputLine>,
+    pub output: VecDeque<OutputLine>,
     /// How many lines `output` ever took, the ones it let go included, so a snapshot sends the
     /// window only the lines printed since its last one. Runtime only.
     #[serde(skip)]
@@ -1507,13 +1509,13 @@ impl Agent {
             studio: Studio::Closed,
             skills,
             phase: Phase::Running,
-            events: vec![Event { at: now, kind: EventKind::Started }],
+            events: vec![Event { at: now, kind: EventKind::Started }].into(),
             session_allows: Vec::new(),
             settled: false,
             started: false,
             session: Some(id),
             cwd: Some(cwd),
-            output: Vec::new(),
+            output: VecDeque::new(),
             printed: 0,
             connected: false,
         }
@@ -1521,7 +1523,7 @@ impl Agent {
 
     /// Adds a line of its lane's Studio Output, keeping the newest `kept`.
     pub fn print(&mut self, line: OutputLine, kept: usize) {
-        self.output.push(line);
+        self.output.push_back(line);
         if self.output.len() > kept {
             self.output.drain(..self.output.len() - kept);
         }
@@ -1796,13 +1798,13 @@ mod tests {
                 studio: Studio::Hidden,
                 skills: vec![],
                 phase: Phase::Running,
-                events: vec![],
+                events: Events::default(),
                 session_allows: vec![],
                 settled: false,
                 started: true,
                 session: None,
                 cwd: None,
-                output: vec![],
+                output: VecDeque::new(),
                 printed: 0,
                 connected: false,
             }],

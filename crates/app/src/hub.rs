@@ -623,13 +623,14 @@ impl Hub {
     pub fn snapshot(&self, sent: &mut hangar_core::Sent) -> String {
         let mut state = self.lock();
         let state = &mut *state;
+        let connected: HashSet<_> = state.sessions.values().flat_map(|s| s.agents.iter().copied()).collect();
         for workspace in &mut state.account.workspaces {
             let id = workspace.id;
             for place in &mut workspace.places {
                 place.sync = sync_status(self.engine.status(&TargetId::place(&place_key(id, &place.name))));
             }
             for agent in &mut workspace.agents {
-                agent.connected = state.sessions.values().any(|s| s.agents.contains(&agent.id));
+                agent.connected = connected.contains(&agent.id);
             }
         }
         let mut studios: Vec<LaneStudio> = Vec::new();
@@ -1004,9 +1005,13 @@ impl Hub {
         {
             let mut state = self.lock();
             if let Some((w, a)) = find(&state.account, workspace, agent) {
-                for event in &mut state.account.workspaces[w].agents[a].events {
-                    if let EventKind::StudioTool { change: Some(change), .. } = &mut event.kind
-                        && ids.contains(&change.id)
+                let events = &mut state.account.workspaces[w].agents[a].events;
+                let ids: HashSet<_> = ids.iter().map(String::as_str).collect();
+                for index in 0..events.len() {
+                    if let EventKind::StudioTool { change: Some(change), .. } = &events[index].kind
+                        && ids.contains(change.id.as_str())
+                        && let Some(Event { kind: EventKind::StudioTool { change: Some(change), .. }, .. }) =
+                            events.get_mut(index)
                     {
                         change.reverted = true;
                         untracked |= change
@@ -2392,15 +2397,14 @@ impl Hub {
             return;
         }
         let event = Event { at: SystemTime::now(), kind: changed };
-        match events.last_mut() {
-            Some(previous) if matches!(previous.kind, EventKind::Changed { .. }) => {
-                *previous = event;
-                self.save_agent(&state, workspace, agent);
-            }
-            _ => {
-                events.push(event);
-                self.append_last(&state, workspace, agent);
-            }
+        if events.last().is_some_and(|e| matches!(e.kind, EventKind::Changed { .. }))
+            && let Some(previous) = events.get_mut(events.len() - 1)
+        {
+            *previous = event;
+            self.save_agent(&state, workspace, agent);
+        } else {
+            events.push(event);
+            self.append_last(&state, workspace, agent);
         }
         drop(state);
         (self.changed)();

@@ -3,12 +3,81 @@
 //! lane Studios the places engine runs, and the last problem to show. Skills are not in it: they
 //! are files in each game's repo, which the window reads itself.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{Account, Agent, AgentId, Event, OutputLine, Studio, SyncStatus, WorkspaceId};
+
+/// An agent's append-only history, with occasional corrections (an approval, a revert or a diff).
+/// Each window needs only a cursor, even for an agent with years of events. All mutable access
+/// records the first event it could change. Appending needs no record, just the new length.
+pub struct Events {
+    items: Vec<Event>,
+    /// A replacement history can have the same agent id, length and edit count.
+    id: u64,
+    /// (revision, index) in increasing order. An earlier correction supersedes later indexes:
+    /// a window receiving that suffix gets them too. At most one entry per edited event.
+    edits: Vec<(usize, usize)>,
+}
+
+impl From<Vec<Event>> for Events {
+    fn from(items: Vec<Event>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { items, id: NEXT.fetch_add(1, Ordering::Relaxed), edits: Vec::new() }
+    }
+}
+
+impl Default for Events {
+    fn default() -> Self {
+        Vec::new().into()
+    }
+}
+
+impl std::ops::Deref for Events {
+    type Target = [Event];
+
+    fn deref(&self) -> &[Event] {
+        &self.items
+    }
+}
+
+impl Events {
+    pub fn push(&mut self, event: Event) {
+        self.items.push(event);
+    }
+
+    fn revision(&self) -> usize {
+        self.edits.last().map_or(0, |&(rev, _)| rev)
+    }
+
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut Event> {
+        let next = self.revision() + 1;
+        let event = self.items.get_mut(index)?;
+        while self.edits.last().is_some_and(|&(_, at)| at >= index) {
+            self.edits.pop();
+        }
+        self.edits.push((next, index));
+        Some(event)
+    }
+
+    /// The common prefix of this history and what this particular window has.
+    fn advance(&self, had: &mut Had) -> usize {
+        if self.id != had.history {
+            *had = Had { history: self.id, ..Had::default() };
+        }
+        let mut from = had.len;
+        if had.revision != self.revision() {
+            let first = self.edits.partition_point(|&(rev, _)| rev <= had.revision);
+            from = from.min(self.edits[first].1);
+        }
+        had.revision = self.revision();
+        had.len = self.len();
+        from
+    }
+}
 
 /// What the window already has of each agent, as the snapshots sent so far left it. Each snapshot
 /// sends an agent's events only from the first one that differs, and only the Output lines printed
@@ -21,7 +90,9 @@ pub struct Sent(HashMap<AgentId, Had>);
 /// What the window has of one agent.
 #[derive(Default)]
 struct Had {
-    events: Vec<Event>,
+    history: u64,
+    revision: usize,
+    len: usize,
     /// `Agent::printed` as the window last heard it; None before its Output was sent.
     printed: Option<u64>,
 }
@@ -164,8 +235,17 @@ struct AgentOut<'a> {
     /// How many of the window's newest Output lines stay before `output`; none replaces them all.
     #[serde(skip_serializing_if = "is_zero")]
     output_kept: usize,
-    output: &'a [OutputLine],
+    output: OutputSince<'a>,
     connected: bool,
+}
+
+/// A suffix of the ring buffer, including when it wraps, in the same JSON array as before.
+struct OutputSince<'a>(&'a VecDeque<OutputLine>, usize);
+
+impl Serialize for OutputSince<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.range(self.1..))
+    }
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -200,7 +280,7 @@ struct AgentIn {
     events: Vec<Event>,
     #[serde(default)]
     output_kept: usize,
-    output: Vec<OutputLine>,
+    output: VecDeque<OutputLine>,
     #[serde(default)]
     connected: bool,
 }
@@ -225,9 +305,7 @@ impl Snapshot {
             for agent in w.agents.iter().filter(|agent| agent.started) {
                 agents_in.insert(agent.id);
                 let had = sent.0.entry(agent.id).or_default();
-                let from = had.events.iter().zip(&agent.events).take_while(|(a, b)| a == b).count();
-                had.events.truncate(from);
-                had.events.extend_from_slice(&agent.events[from..]);
+                let from = agent.events.advance(had);
                 // The lines printed since, when the window still has the ones before them.
                 let printed = had.printed.and_then(|printed| agent.printed.checked_sub(printed));
                 let new = printed.and_then(|new| usize::try_from(new).ok()).filter(|new| *new <= agent.output.len());
@@ -238,7 +316,7 @@ impl Snapshot {
                     events_from: from,
                     events: &agent.events[from..],
                     output_kept,
-                    output: &agent.output[output_kept..],
+                    output: OutputSince(&agent.output, output_kept),
                     connected: agent.connected,
                 });
             }
@@ -265,7 +343,7 @@ impl Snapshot {
                     if output_kept > 0 {
                         kept.insert(agent.id, output_kept);
                     }
-                    (agent.events, agent.output, agent.connected) = (events, output, connected);
+                    (agent.events, agent.output, agent.connected) = (events.into(), output, connected);
                     agent
                 })
                 .collect();
@@ -293,10 +371,10 @@ impl Snapshot {
         for agent in self.account.workspaces.iter_mut().flat_map(|w| &mut w.agents) {
             let Some(old) = old.get_mut(&agent.id) else { continue };
             if let Some(&from) = self.from.get(&agent.id) {
-                let mut events = std::mem::take(&mut old.events);
+                let mut events = std::mem::take(&mut old.events.items);
                 events.truncate(from);
-                events.append(&mut agent.events);
-                agent.events = events;
+                events.append(&mut agent.events.items);
+                agent.events.items = events;
             }
             if let Some(&kept) = self.kept.get(&agent.id) {
                 let mut output = std::mem::take(&mut old.output);
@@ -382,12 +460,36 @@ mod tests {
     }
 
     #[test]
+    fn cursors_follow_corrections_independently_and_reset_on_replacement() {
+        let event = Event { at: SystemTime::UNIX_EPOCH, kind: EventKind::Started };
+        let mut history = Events::from(vec![event.clone(); 10]);
+        let (mut a, mut b) = (Had::default(), Had::default());
+        assert_eq!(history.advance(&mut a), 0);
+        assert_eq!(history.advance(&mut b), 0);
+        history.get_mut(7).unwrap().kind = EventKind::Ended;
+        history.get_mut(3).unwrap().kind = EventKind::Reconnected;
+        assert_eq!(history.advance(&mut a), 3);
+        history.get_mut(6).unwrap().kind = EventKind::Ended;
+        history.push(event.clone());
+        assert_eq!(history.advance(&mut a), 6);
+        assert_eq!(history.advance(&mut b), 3);
+        for _ in 0..100 {
+            history.get_mut(6).unwrap().kind = EventKind::Reconnected;
+        }
+        assert_eq!(history.edits.len(), 2);
+        assert_eq!(history.advance(&mut a), 6);
+        history.push(event.clone());
+        assert_eq!(history.advance(&mut a), 11);
+        assert_eq!(Events::from(vec![event; 12]).advance(&mut a), 0);
+    }
+
+    #[test]
     fn events_and_output_cross_once_and_changed_events_again() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let mut account = crate::demo::account(now, &std::env::temp_dir().join("HangarSnapshotTest"));
         let (mut sent, mut had) = (Sent::default(), Account::default());
         send(&account, &mut sent, &mut had);
-        let events = |account: &Account| account.workspaces[0].agents[0].events.clone();
+        let events = |account: &Account| account.workspaces[0].agents[0].events.to_vec();
         let sent_events = |value: &serde_json::Value| value["live"][0]["agents"][0]["events"].as_array().unwrap().len();
 
         let (value, merged) = send(&account, &mut sent, &mut had);

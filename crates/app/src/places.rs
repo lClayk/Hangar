@@ -960,8 +960,9 @@ pub fn fix_prompt(agent: &Agent, index: usize) -> String {
     let mut out =
         format!("Studio printed this {what} in place {}, lane {}:\n\n{}\n", agent.place, agent.lane, line.text);
     // Studio prints a stack as info lines: Stack Begin, a Script line per frame, Stack End.
-    let stack: Vec<&OutputLine> = agent.output[index + 1..]
-        .iter()
+    let stack: Vec<&OutputLine> = agent
+        .output
+        .range(index + 1..)
         .take_while(|l| l.level == Level::Info && (l.text.starts_with("Stack ") || l.text.starts_with("Script '")))
         .filter(|l| l.text.starts_with("Script '"))
         .collect();

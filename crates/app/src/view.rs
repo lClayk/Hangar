@@ -938,6 +938,14 @@ impl Hangar {
     fn apply_snapshot(&mut self, mut snapshot: Snapshot, animate: bool, cx: &mut Context<Self>) {
         let current: Option<WorkspaceId> = self.account.workspaces.get(self.current).map(|w| w.id);
         let before = Before::of(&self.account, &self.studios);
+        // Merging a delta moves the retained lines out of the old account.
+        let (len, last) = match self.page {
+            Page::Agent(id) => {
+                self.workspace().agents.iter().find(|a| a.id == id).map(|a| (a.output.len(), a.output.back().cloned()))
+            }
+            _ => None,
+        }
+        .unwrap_or_default();
         if !snapshot.merge(&mut self.account) {
             self.link.send(&ToHost::Resync);
             return;
@@ -954,14 +962,6 @@ impl Hangar {
             }
         }
         self.motion.add(diff(&before, &account, &snapshot.studios), animate);
-        // The agent page's Output length and newest line, to tell new lines from old.
-        let (len, last) = match self.page {
-            Page::Agent(id) => {
-                self.workspace().agents.iter().find(|a| a.id == id).map(|a| (a.output.len(), a.output.last().cloned()))
-            }
-            _ => None,
-        }
-        .unwrap_or_default();
         self.account = account;
         // A place stays starting or stopping until its sync is on or off.
         let account = &self.account;
