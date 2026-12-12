@@ -622,7 +622,17 @@ fn divergences(
                 .py(px(6.))
                 .pl(px(40.))
                 .child(meta(kind).w(px(96.)).flex_shrink_0())
-                .child(div().min_w_0().truncate().text_color(rgb(c().text)).child(d.instance.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(div().truncate().text_color(rgb(c().text)).child(d.instance.clone()))
+                        .children(d.detail.clone().map(|detail| {
+                            meta(detail.clone()).truncate().id(eid("conflict-detail", scope + i)).tip(tip(detail))
+                        })),
+                )
                 .children(d.file.clone().map(|f| mono(f).min_w_0().truncate().text_color(rgb(c().faint))))
                 .child(div().flex_1())
                 .when(!protects, |r| {

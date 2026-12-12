@@ -254,12 +254,23 @@ impl Vfs {
     pub fn invalidate(&mut self, paths: &[PathBuf]) -> Reach {
         let project = paths.iter().any(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(crate::is_project_file));
         if !project && !paths.is_empty() && paths.iter().all(|p| self.files.contains_key(p) && p.is_file()) {
+            let mut beside: HashSet<&Path> = HashSet::new();
             for path in paths {
                 self.kinds.remove(path);
                 if let Some(entry) = self.files.get_mut(path) {
                     entry.fresh = false;
                 }
-                self.forget_subtrees(path);
+                if self.subtrees.remove(path).is_none() {
+                    // A meta file has no subtree of its own. Invalidate its siblings in one
+                    // pass for the whole batch, even when hundreds of meta files changed.
+                    beside.extend(path.parent());
+                }
+                for holder in path.ancestors().skip(1) {
+                    self.subtrees.remove(holder);
+                }
+            }
+            if !beside.is_empty() {
+                self.subtrees.retain(|p, s| !s.file || p.parent().is_none_or(|dir| !beside.contains(dir)));
             }
             return Reach::Files;
         }
@@ -296,21 +307,11 @@ impl Vfs {
         if relevant { Reach::More } else { Reach::Nothing }
     }
 
-    /// Forgets the subtrees an edit to the file `path` changes: its own, the directories holding
-    /// it, and when no node came from it (a meta file), the files beside it.
-    fn forget_subtrees(&mut self, path: &Path) {
-        if self.subtrees.remove(path).is_none() {
-            let dir = path.parent();
-            self.subtrees.retain(|p, s| !(s.file && p.parent() == dir));
-        }
-        for holder in path.ancestors().skip(1) {
-            self.subtrees.remove(holder);
-        }
-    }
-
     /// Starts a build: files it does not load are dropped by [`Vfs::prune`] after it.
-    pub fn begin(&mut self) {
-        self.files.values_mut().for_each(|e| e.used = false);
+    pub fn begin(&mut self, reach: Reach) {
+        if reach != Reach::Files {
+            self.files.values_mut().for_each(|e| e.used = false);
+        }
         self.reused.clear();
     }
 

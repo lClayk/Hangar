@@ -61,10 +61,15 @@ fn editing_a_script_sends_its_source() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());
     let util = dir.path().join("src/shared/Util.luau");
+    let layout = tree.layout_revision();
+    let [before] = &tree.made_from(&util)[..] else { panic!("one script") };
+    assert!(tree.source(before).is_some());
     write(&util, "return 42\n");
     let patch = tree.refresh(std::slice::from_ref(&util)).unwrap();
     assert_eq!(patch.revision, 1);
     assert_eq!(tree.revision(), 1);
+    assert_eq!(tree.layout_revision(), layout);
+    assert_eq!(tree.source(before), Some("return 42\n"));
     assert!(patch.removed.is_empty() && patch.added.is_empty());
     assert_eq!(patch.updated.len(), 1);
     let update = &patch.updated[0];
@@ -820,6 +825,48 @@ fn a_file_names_the_instances_it_makes() {
     assert_eq!(tree.made_from(&dir.path().join("src/shared/Util.luau")), vec![id(&tree, UTIL)]);
     assert_eq!(tree.made_from(&dir.path().join("src/shared")), vec![id(&tree, "ReplicatedStorage/Shared")]);
     assert!(tree.made_from(&dir.path().join("src/missing.luau")).is_empty());
+}
+
+#[test]
+fn file_lookups_follow_both_mounts_and_only_the_outermost_instance_of_a_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    let file = dir.path().join("Map.model.json");
+    write(&file, r#"{"className":"Model","children":[{"name":"Part","className":"Part"}]}"#);
+    let text = r#"{"name":"Game","tree":{"$className":"DataModel","Workspace":{
+        "A":{"$path":"Map.model.json"},"B":{"$path":"Map.model.json"}}}}"#;
+    write(&project, text);
+    let mut tree = open(dir.path());
+    let a = id(&tree, "Workspace/A");
+    let b = id(&tree, "Workspace/B");
+    assert_eq!(tree.made_from(&file), [a.as_str(), b.as_str()]);
+    assert_eq!(tree.instance_path(&b).as_deref(), Some("Workspace/B"));
+    let other = dir.path().join("Copy.model.json");
+    std::fs::copy(&file, &other).unwrap();
+    write(&project, &text.replacen("Map.model.json", "Copy.model.json", 1));
+    assert!(tree.refresh(&[project, other.clone()]).is_none());
+    assert_eq!(tree.made_from(&file), [b]);
+    assert_eq!(tree.made_from(&other), [a]);
+}
+
+#[test]
+fn duplicate_ids_survive_content_edits_and_clear_when_the_id_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    let script = dir.path().join("Main.luau");
+    let text = r#"{"name":"Game","tree":{"$className":"Folder","A":{"$className":"Folder","$id":"same"},
+        "B":{"$path":"Main.luau","$id":"same"}}}"#;
+    write(&project, text);
+    write(&script, "return 1");
+    let mut tree = open(dir.path());
+    let errors = tree.errors();
+    assert_eq!(errors.len(), 2);
+    write(&script, "return 2");
+    tree.refresh(&[script]).unwrap();
+    assert_eq!(tree.errors(), errors);
+    write(&project, &text.replacen("same", "other", 1));
+    tree.refresh(&[project]);
+    assert!(tree.errors().is_empty());
 }
 
 #[test]

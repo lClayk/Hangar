@@ -110,6 +110,74 @@ fn synced(revision: Option<u64>) -> Poll {
 }
 
 #[test]
+fn a_change_of_source_path_without_a_studio_patch_updates_the_sourcemap() {
+    let (dir, server, _host, lane) = hangar_lane();
+    let folder = dir.path().join("game");
+    let project = folder.join("default.project.json");
+    let map = folder.join("sourcemap.json");
+    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+    let moved = folder.join("src/other.server.luau");
+    std::fs::copy(folder.join("src/main.server.luau"), &moved).unwrap();
+    let text = std::fs::read_to_string(&project).unwrap().replace("main.server", "other.server");
+    std::fs::write(&project, text).unwrap();
+    server.on_files(&lane, &sync, vec![project, moved]);
+    assert_eq!(sync.tree().revision(), 0);
+    let text = std::fs::read_to_string(map).unwrap();
+    assert!(text.contains("src/other.server.luau"), "{text}");
+    assert!(!text.contains("src/main.server.luau"));
+}
+
+/// Time the server's work for an editor save and the next Studio lookup, without debounce or IPC.
+/// Run with cargo test -p hangar-server --release edit_large_place -- --ignored --nocapture
+#[test]
+#[ignore = "benchmark"]
+fn edit_large_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = std::path::absolute(dir.path()).unwrap().join("game");
+    let scripts = folder.join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    for i in 0..300 {
+        std::fs::write(scripts.join(format!("Module{i}.luau")), "return {}").unwrap();
+    }
+    let children: Vec<_> = (0..20_000).map(|i| json!({"Name":format!("Part{i}"),"ClassName":"Part"})).collect();
+    let model = json!({"ClassName":"Model","Children":children});
+    std::fs::write(folder.join("Map.model.json"), model.to_string()).unwrap();
+    let project = r#"{"name":"Game","tree":{"$className":"DataModel",
+        "Workspace":{"Map":{"$path":"Map.model.json"}},"ReplicatedStorage":{"$path":"scripts"}}}"#;
+    std::fs::write(folder.join("default.project.json"), project).unwrap();
+    let server = Server::new(dir.path().join("data"), Arc::new(TestHost::default()));
+    let lane = TargetId::lane("Lobby", "a1");
+    server.add_target(&lane, &folder, Some("default.project.json".into()));
+    server.start(&lane).unwrap();
+    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+    let script = scripts.join("Module42.luau");
+    let id = sync.tree().made_from(&script).pop().unwrap();
+    let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+    for i in 0..31 {
+        let source = format!("return {i}");
+        sync.watcher.get().unwrap().ignore_next_write(&script);
+        std::fs::write(&script, &source).unwrap();
+        let start = Instant::now();
+        server.on_files(&lane, &sync, vec![script.clone()]);
+        let refreshed = Instant::now();
+        let tree = sync.tree();
+        assert_eq!(tree.source(&id), Some(source.as_str()));
+        let inspected = Instant::now();
+        assert_eq!(tree.made_from(&script), [id.as_str()]);
+        let selected = Instant::now();
+        if i > 0 {
+            samples[0].push(refreshed - start);
+            samples[1].push(inspected - refreshed);
+            samples[2].push(selected - inspected);
+        }
+    }
+    for (name, mut times) in ["refresh", "source by id", "ids by file"].into_iter().zip(samples) {
+        times.sort();
+        println!("{name}: p50 {:?}, p90 {:?}", times[15], times[27]);
+    }
+}
+
+#[test]
 fn output_and_playtests_reach_the_target_of_their_studio() {
     let (_dir, server, _host, lane) = hangar_lane();
     let batch = |lines: &[(&str, Level)]| OutputBatch {
@@ -523,6 +591,7 @@ fn diverged_hydrate(server: &Arc<Server>, lane: &TargetId, bridge: u32) -> Poll 
         hydrated: Some(Hydrated { matched: 2, missing: 0, extra: 1 }),
         diverged: Some(Diverged {
             differs: vec![main_id(server, lane)],
+            details: Vec::new(),
             missing: Vec::new(),
             extra: vec![Extra { key: "x1".into(), parent, name: "Spare".into(), class_name: "Script".into() }],
             capped: false,
@@ -558,12 +627,14 @@ fn a_divergence_is_listed_and_holds_back_studio_edits_there() {
                 kind: DivergenceKind::Differs,
                 instance: "ServerScriptService/Main".into(),
                 file: Some("src/main.server.luau".into()),
+                detail: None,
             },
             Divergence {
                 key: "1:x1".into(),
                 kind: DivergenceKind::StudioOnly,
                 instance: "ServerScriptService/Spare".into(),
                 file: None,
+                detail: None,
             },
         ]
     );
@@ -790,6 +861,73 @@ fn a_studio_with_the_widget_holds_sync_until_a_side_is_picked() {
     assert_eq!(server.writeback_for(1), Some(true));
     server.link.poll(1, Some((command.id, Ok(json!(null)))), Duration::ZERO);
     assert!(resolving.join().unwrap().is_ok());
+}
+
+#[test]
+fn large_keep_studio_batches_send_each_key_once_with_time_for_serialization() {
+    assert_eq!(keep_studio_timeout(108, Duration::from_secs(60)), Some(Duration::from_secs(45)));
+    assert_eq!(keep_studio_timeout(108, Duration::from_secs(100)), None);
+    let (_dir, server, _host, lane) = hangar_lane();
+    server.report_bridge(1, writer(None, STATE_BRIDGE), None);
+    let mut hydrate = diverged_hydrate(&server, &lane, STATE_BRIDGE);
+    let found = hydrate.diverged.as_mut().unwrap();
+    let main = found.differs[0].clone();
+    found.differs.push(main.clone());
+    found.details.push(crate::bridge::Difference {
+        id: main,
+        property: "Source".into(),
+        studio: Some("s8:print(2)".into()),
+    });
+    let extra = found.extra[0].clone();
+    found.extra.extend((1..=107).map(|i| Extra { key: format!("x{i}"), ..extra.clone() }));
+    server.report_bridge(1, hydrate, None);
+    let status = server.status(&lane).unwrap().sync;
+    assert_eq!(status.diverged.len(), 108);
+    assert_eq!(status.diverged[0].detail.as_deref(), Some("Source"));
+    let mut keys: Vec<_> = status.diverged.into_iter().map(|d| d.key).collect();
+    keys.extend_from_within(..);
+    let resolving = {
+        let (server, lane) = (Arc::clone(&server), lane.clone());
+        std::thread::spawn(move || server.resolve(&lane, &keys, Keep::Studio))
+    };
+    let command = resolve_command(&server);
+    assert_eq!(command.args["send"].as_array().unwrap().len(), 1);
+    assert_eq!(command.args["extra"].as_array().unwrap().len(), 107);
+    assert!(command.seconds >= 60 && command.seconds < 120);
+    server.link.poll(1, Some((command.id, Err("Studio timed out".into()))), Duration::ZERO);
+    assert!(resolving.join().unwrap().is_err());
+    assert_eq!(server.status(&lane).unwrap().sync.diverged.len(), 108);
+}
+
+#[test]
+fn keeping_a_project_service_in_studio_marks_the_refusal_and_ends_the_choice() {
+    let (_dir, server, _host, lane) = hangar_lane();
+    server.report_bridge(1, writer(None, STATE_BRIDGE), None);
+    server.sync_answer(1);
+    let mut hydrate = diverged_hydrate(&server, &lane, STATE_BRIDGE);
+    let found = hydrate.diverged.as_mut().unwrap();
+    let service = found.extra.pop().unwrap().parent;
+    found.differs = vec![service.clone()];
+    server.report_bridge(1, hydrate, None);
+    assert_eq!(server.writeback_for(1), Some(false));
+    let resolving = {
+        let (server, lane) = (Arc::clone(&server), lane.clone());
+        std::thread::spawn(move || server.resolve(&lane, &[], Keep::Studio))
+    };
+    let command = resolve_command(&server);
+    assert_eq!(command.args["send"], json!([service]));
+    // Positions refer to the original batch, including anything filtered before writeback.
+    // A repeat may suppress a log line, but must carry the same ownership information.
+    for _ in 0..2 {
+        let changes = vec![json!({"kind": "unknown"}), json!({"kind": "properties", "id": service})];
+        let reply = server.studio_changes(1, Changes { synced: Some(0), changes });
+        assert_eq!(reply["studioOnly"], json!([2]));
+        assert!(reply["unwritten"].as_array().unwrap().contains(&json!(2)));
+    }
+    server.link.poll(1, Some((command.id, Ok(json!({ "kept": "studio" })))), Duration::ZERO);
+    resolving.join().unwrap().unwrap();
+    assert!(server.status(&lane).unwrap().sync.diverged.is_empty());
+    assert_eq!(server.writeback_for(1), Some(true));
 }
 
 #[test]

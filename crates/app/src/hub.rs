@@ -31,7 +31,7 @@ use hangar_core::{
     discover, pick_key, pick_key_for, skills,
 };
 use hangar_places::{
-    Barrier, Engine, Event as EngineEvent, LANE_GRACE, StudioPlace, StudioState, TargetId, install, lanes,
+    Barrier, Engine, Event as EngineEvent, FilePreview, LANE_GRACE, StudioPlace, StudioState, TargetId, install, lanes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -178,6 +178,8 @@ struct Session {
     agents: Vec<AgentId>,
     /// Its lanes: the session's own, and one for each owner that opened one (see `Caller`).
     lanes: BTreeMap<Caller, SessionLane>,
+    /// Only the caller that launched a standalone preview may ask its window to close.
+    previews: BTreeMap<Caller, Preview>,
     /// The experience a cloud call that names none reaches, fixed when the session registered
     /// (`Workspace::default_env`), so a game changed in Hangar never sends such a call elsewhere.
     default_env: Option<Env>,
@@ -251,6 +253,28 @@ impl Session {
 /// `hangar_control::owner`), so agents sharing one MCP connection, such as subagents, can each have
 /// a lane of their own.
 type Caller = Option<String>;
+
+/// Reserve a preview under the hub lock, then release the lock while Studio opens or closes.
+enum Preview {
+    Opening(String),
+    Open(FilePreview),
+    Closing(u64),
+}
+
+impl Preview {
+    fn pending(&self) -> Option<String> {
+        match self {
+            Self::Open(file) if file.is_open() => Some(format!(
+                "Your file preview is still open. If sync status still lists Studio {0}, use lane open with \
+                 studio {0}, then lane close before reopening a rebuild. If the bridge reloaded and the number \
+                 changed, close the original preview in Studio. Hangar cannot verify a replacement window.",
+                file.bridge()
+            )),
+            Self::Open(_) => None,
+            Self::Opening(_) | Self::Closing(_) => Some("Your file preview is already opening or closing.".into()),
+        }
+    }
+}
 
 /// The owner the control call this thread runs names (see `hangar_control::owner`), in lower case:
 /// it names a lane's Studio of its own too (`separate_name`), which Windows compares in any case.
@@ -1728,6 +1752,9 @@ impl Hub {
         std::thread::spawn(move || {
             let Some(hub) = hub else { return };
             for lane in unused {
+                if hub.lock().sessions.values().any(|s| s.works_in(&lane)) {
+                    continue;
+                }
                 match &lane.lane {
                     Some(name) => match hub.engine.remove_lane(&lane.place, name) {
                         Ok(Some(said)) => hub.notice(format!("{}: {said}", lane_label(&lane))),
@@ -2042,13 +2069,9 @@ impl Hub {
 
     /// Takes live session `session` out to register again in `game`, which it named (see
     /// `Session::named`): its entries in the game it had leave, as at the end of a session, and it
-    /// keeps its lanes. A lane in another game refuses, so no Studio closes under an agent.
-    fn leave_for(
-        &self,
-        state: &mut State,
-        session: SessionId,
-        game: WorkspaceId,
-    ) -> Result<BTreeMap<Caller, SessionLane>, ControlError> {
+    /// keeps its lanes and preview ownership. A lane in another game refuses, so no Studio closes
+    /// under an agent.
+    fn leave_for(&self, state: &mut State, session: SessionId, game: WorkspaceId) -> Result<Session, ControlError> {
         let s = Self::session(state, session)?;
         let name = |id: WorkspaceId| state.account.workspaces.iter().find(|w| w.id == id).map(|w| w.name.clone());
         if s.workspace == Some(game) {
@@ -2064,11 +2087,11 @@ impl Hub {
                 lane.place, lane.number
             )));
         }
-        let Some(s) = state.sessions.remove(&session) else { return Ok(BTreeMap::new()) };
+        let s = state.sessions.remove(&session).expect("checked above");
         if let Some(left) = s.game() {
             self.leave_entries(state, left, &s.agents);
         }
-        Ok(s.lanes)
+        Ok(s)
     }
 
     /// The entries `agents` of a session in `workspace` leave, as when the session ends
@@ -2650,7 +2673,7 @@ impl Handler for Hub {
         // (see `told`): it keeps its id and lanes, and hears that game. Once a game holds its folder,
         // it goes, and registers there as a new session (see `moved`). One that names a game (see
         // `Session::named`) leaves for it with its lanes and registers as if from that game's folder.
-        let (named, mut kept) = {
+        let (named, kept) = {
             let mut state = self.lock();
             let named = Self::named_game(&state, &call)?;
             let mut kept = None;
@@ -2753,6 +2776,7 @@ impl Handler for Hub {
             let (workspace, default_env) = (w.id, w.default_env());
             self.save(&state);
             self.save_agent(&state, workspace, agent);
+            let (lanes, previews) = kept.map(|s| (s.lanes, s.previews)).unwrap_or_default();
             let session_state = Session {
                 id: session,
                 workspace: Some(workspace),
@@ -2765,7 +2789,8 @@ impl Handler for Hub {
                 client: call.client,
                 agents,
                 // The lanes a session that named this game kept (see `leave_for`) win over one from before.
-                lanes: own.map(|lane| (None, lane)).into_iter().chain(kept.take().unwrap_or_default()).collect(),
+                lanes: own.map(|lane| (None, lane)).into_iter().chain(lanes).collect(),
+                previews,
                 diffing: Diffing::Idle,
                 diff_started: None,
                 diffed: None,
@@ -3437,8 +3462,10 @@ impl Handler for Hub {
                     });
                     (s.lane(&caller()).cloned(), places)
                 };
-                // The session's lane, and the places that sync.
-                let lane = lane.and_then(|l| {
+                // Lane zero is the place itself. Query it once so even a concurrent change
+                // cannot list the same Studio with two different sets of conflicts.
+                let places = places.into_iter().filter(|(_, id)| lane.as_ref().is_none_or(|l| &l.target != id));
+                let current = lane.as_ref().and_then(|l| {
                     let name = match l.number {
                         0 => l.place.clone(),
                         n => format!("{} lane {n}", l.place),
@@ -3446,7 +3473,6 @@ impl Handler for Hub {
                     self.engine.status(&l.target).map(|s| target_sync(name, s))
                 });
                 let places = places
-                    .into_iter()
                     .filter_map(|(name, id)| self.engine.status(&id).map(|status| target_sync(name, status)))
                     .filter(|t| t.state != hangar_core::SyncState::Off);
                 let studios = {
@@ -3455,7 +3481,7 @@ impl Handler for Hub {
                     open.map(|s| OpenStudio { syncs: s.syncs.as_deref().and_then(|t| target_label(&state, t)), ..s })
                         .collect()
                 };
-                Ok(SyncReply::Status { targets: lane.into_iter().chain(places).collect(), studios })
+                Ok(SyncReply::Status { targets: current.into_iter().chain(places).collect(), studios })
             }
             SyncCall::Build { path, place } => {
                 let (folder, mode, cwd) = {
@@ -3696,6 +3722,7 @@ impl Hub {
                 client: call.client.clone(),
                 agents: Vec::new(),
                 lanes: BTreeMap::new(),
+                previews: BTreeMap::new(),
                 diffing: Diffing::Idle,
                 diff_started: None,
                 diffed: None,
@@ -3900,7 +3927,7 @@ impl Hub {
     /// lane stays, with its Studio, unless `discard`. A session from outside every game leaves the
     /// game it joined with its last lane there (see `settle_game`).
     fn close_lane(&self, session: SessionId, owner: &Caller, discard: bool) -> Result<Option<Lane>, ControlError> {
-        let (lane, last) = {
+        let (lane, last, preview) = {
             let mut state = self.lock();
             let s = Self::session(&state, session)?;
             if owner.is_some() && !s.lanes.contains_key(owner) && s.lanes.contains_key(&None) {
@@ -3909,15 +3936,31 @@ impl Hub {
                      Close that one without owner.",
                 ));
             }
-            let lane = state.sessions.get_mut(&session).and_then(|s| s.set_lane(owner, None));
-            let last = lane.as_ref().is_some_and(|lane| !state.sessions.values().any(|s| s.works_in(&lane.target)));
-            (lane, last)
+            let Some(lane) = state.sessions.get_mut(&session).and_then(|s| s.set_lane(owner, None)) else {
+                if let Some(message) = state.sessions[&session].previews.get(owner).and_then(Preview::pending) {
+                    return Err(ControlError::bad(message));
+                }
+                return Ok(None);
+            };
+            let last = !state.sessions.values().any(|s| s.works_in(&lane.target));
+            let s = state.sessions.get_mut(&session).expect("checked above");
+            let preview = if last
+                && lane.target.place.starts_with(STUDIO_KEY)
+                && let Some(bridge) = lane.bridge
+                && let Some(Preview::Open(file)) = s.previews.get(owner)
+                && file.bridge() == bridge
+            {
+                s.previews.insert(owner.clone(), Preview::Closing(bridge))
+            } else {
+                None
+            };
+            (lane, last, preview)
         };
-        let Some(lane) = lane else { return Ok(None) };
-        // Only a lane's Studio closes; a place's own stays open.
+        // A picked window belongs to the user unless this caller opened that exact file
+        // preview. A shared Studio stays open until the last caller leaves.
         let closes = last && lane.target.lane.is_some() && self.engine.opened_by_hangar(&lane.target);
-        let saved = match closes {
-            true => match self.engine.close_studio(&lane.target, discard) {
+        let saved = match (closes, preview) {
+            (true, _) => match self.engine.close_studio(&lane.target, discard) {
                 Ok(saved) => match (saved, self.engine.kept_journal(&lane.target)) {
                     (Some(saved), Some(kept)) => Some(format!("{saved} {kept}")),
                     (saved, kept) => saved.or(kept),
@@ -3932,7 +3975,24 @@ impl Hub {
                     return Err(ControlError::bad(error));
                 }
             },
-            false => None,
+            _ if !last => Some("Detached. Another agent still uses this Studio, so the window stays open.".into()),
+            (_, Some(Preview::Open(preview))) => {
+                let result = self.engine.close_preview(&preview, &lane.target);
+                if let Some(s) = self.lock().sessions.get_mut(&session) {
+                    if result.is_err() {
+                        s.previews.insert(owner.clone(), Preview::Open(preview));
+                        s.lanes.entry(owner.clone()).or_insert(lane.clone());
+                    } else {
+                        s.previews.remove(owner);
+                    }
+                }
+                Some(result.map_err(ControlError::bad)?)
+            }
+            _ if lane.target.place.starts_with(STUDIO_KEY) => {
+                Some("Detached. This window is not your file preview, so it stays open.".into())
+            }
+            _ if lane.target.lane.is_none() => Some("Detached. The place's own Studio stays open.".into()),
+            _ => None,
         };
         let (place, number) = (lane.place.clone(), lane.number);
         self.record(session, EventKind::Lane { place: place.clone(), lane: number, open: false, saved: saved.clone() });
@@ -4037,6 +4097,14 @@ impl Hub {
         let owner = caller();
         let (before, held) = {
             let mut state = self.lock();
+            if state
+                .sessions
+                .values()
+                .flat_map(|s| s.previews.values())
+                .any(|p| matches!(p, Preview::Closing(bridge) if Some(*bridge) == lane.bridge))
+            {
+                return Err(ControlError::bad("This preview is closing. Check sync status before selecting it again."));
+            }
             // A session outside every game records in the one game it joined, so its lanes stay in
             // one game (see `settle_game`). Checked and taken under one lock, so two owners entering
             // Studios of different games at once cannot both pass. A Studio target made for this one
@@ -4119,9 +4187,40 @@ impl Hub {
                     let ext = path.extension().unwrap_or_default();
                     (ext.eq_ignore_ascii_case("rbxl") || ext.eq_ignore_ascii_case("rbxlx")) && path.is_file()
                 };
-                inside(&cwd, file).filter(place).ok_or_else(|| {
+                let path = inside(&cwd, file).filter(place).ok_or_else(|| {
                     ControlError::bad("file must be an .rbxl or .rbxlx file inside your working directory.")
-                })?
+                })?;
+                let owner = caller();
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                {
+                    let mut state = self.lock();
+                    let s = Self::session(&state, session)?;
+                    if let Some(message) = s.previews.get(&owner).and_then(Preview::pending) {
+                        return Err(ControlError::bad(message));
+                    }
+                    if state
+                        .sessions
+                        .values()
+                        .flat_map(|s| s.previews.values())
+                        .any(|p| matches!(p, Preview::Opening(other) if other.eq_ignore_ascii_case(&name)))
+                    {
+                        return Err(ControlError::bad("A preview with that file name is already opening."));
+                    }
+                    let s = state.sessions.get_mut(&session).expect("checked above");
+                    s.previews.insert(owner.clone(), Preview::Opening(name.into_owned()));
+                }
+                let opened = self.engine.open_preview(&path);
+                let mut state = self.lock();
+                let s = state.sessions.get_mut(&session).ok_or_else(|| ControlError::bad("The session ended."))?;
+                s.previews.remove(&owner);
+                let file = opened.map_err(ControlError::bad)?;
+                let bridge = file.bridge();
+                s.previews.insert(owner, Preview::Open(file));
+                return Ok(format!(
+                    "Opened {} in Studio {bridge}. Use lane open with studio {bridge}. This is a snapshot. \
+                     After rebuilding, use lane close, then places open file again. Studio can ask to save edits.",
+                    path.display()
+                ));
             }
             None => {
                 let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
@@ -6324,6 +6423,11 @@ mod tests {
         assert_eq!(restarted.register(resume).unwrap().session, old);
         let lane = restarted.lock().sessions[&old].lane(&None).map(|l| (l.number, l.target.clone()));
         assert_eq!(lane, Some((0, own.clone())), "back in the place's own Studio");
+        let SyncReply::Status { targets, .. } = Handler::sync(restarted.as_ref(), old, SyncCall::Status).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(targets.iter().filter(|t| t.target == place).count(), 1, "lane zero is also the synced place");
         restarted.engine.stop(&own);
         let state = restarted.lock();
         let back = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == old.0).unwrap();
@@ -6564,6 +6668,56 @@ mod tests {
         assert_eq!(recorded(), before, "the baseplate is in no game");
         hangar_control::with_owner(Some("Scout".into()), || hub.record(outside, ran("print(2)")));
         assert_eq!(recorded(), before + 1, "the owner's Studio is the game's");
+    }
+
+    #[test]
+    fn naming_a_game_keeps_each_callers_preview_with_its_lane() {
+        let (dir, hub) = hub();
+        let session = register(&hub, dir.path()).unwrap().session;
+        let owner = Some("scout".to_string());
+        let lane = SessionLane {
+            place: "Lobby.rbxl".into(),
+            number: 0,
+            folder: dir.path().into(),
+            target: TargetId::place("studio:Lobby.rbxl"),
+            bridge: Some(7),
+        };
+        {
+            let mut state = hub.lock();
+            let s = state.sessions.get_mut(&session).unwrap();
+            s.lanes.insert(owner.clone(), lane.clone());
+            // Exercise the same per-owner map without opening or claiming a real Studio.
+            s.previews.insert(owner.clone(), Preview::Opening("Lobby.rbxl".into()));
+        }
+        let named = register_as(&hub, dir.path(), session, Some("MyGame")).unwrap();
+        let state = hub.lock();
+        let s = &state.sessions[&named.session];
+        assert!(s.has_lane(&owner, &lane));
+        assert!(matches!(s.previews.get(&owner), Some(Preview::Opening(file)) if file == "Lobby.rbxl"));
+        assert!(!s.previews.contains_key(&None));
+    }
+
+    #[test]
+    fn closing_a_shared_or_manually_picked_studio_reports_that_it_stays_open() {
+        let (dir, hub) = hub();
+        let session = register(&hub, dir.path()).unwrap().session;
+        let lane = SessionLane {
+            place: "Lobby.rbxl".into(),
+            number: 0,
+            folder: dir.path().into(),
+            target: TargetId::place("studio:Lobby.rbxl"),
+            bridge: Some(7),
+        };
+        let other = Some("scout".into());
+        {
+            let mut state = hub.lock();
+            let s = state.sessions.get_mut(&session).unwrap();
+            s.lanes.insert(None, lane.clone());
+            s.lanes.insert(other.clone(), lane);
+        }
+        let close = |owner| hub.close_lane(session, owner, true).unwrap().unwrap().saved.unwrap();
+        assert!(close(&None).contains("Another agent"));
+        assert!(close(&other).contains("stays open"));
     }
 
     #[test]

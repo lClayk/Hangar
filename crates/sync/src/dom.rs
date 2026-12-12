@@ -388,7 +388,11 @@ fn relative(path: &Path, base: &Path) -> String {
 /// A script Source's hash for telling a Studio's copy apart from the file's: djb2 over its UTF-8
 /// bytes, modulo 2^32, which the bridge computes the same way in Luau.
 pub fn source_hash(source: &str) -> u32 {
-    source.bytes().fold(5381u32, |hash, byte| hash.wrapping_mul(33).wrapping_add(u32::from(byte)))
+    hash_bytes(source.as_bytes())
+}
+
+fn hash_bytes(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(5381u32, |hash, &byte| hash.wrapping_mul(33).wrapping_add(u32::from(byte)))
 }
 
 /// `{ id, name, className, children }`, with `ignoreUnknownInstances` where it is set, `hash` (see
@@ -485,6 +489,19 @@ fn hydrate_node(node: &Node, id: &str, sets: &mut KeySets, refs: &Refs) -> Value
     let keys = compared(node);
     if !keys.is_empty() {
         let hashes = state(node, &keys);
+        // A legacy token can still read as itself. Keep its exact hash for pairing siblings
+        // first, then accept the migrated default on the matched instance.
+        let mut also = serde_json::Map::new();
+        for key in ["FormFactor", "BorderStrokePosition", "StrokeSizingMode"] {
+            if node.legacy_default(key)
+                && let Some(hash) = default_hash(&node.class, key)
+            {
+                also.insert(key.to_string(), json!(hash));
+            }
+        }
+        if !also.is_empty() {
+            map.insert("also".into(), Value::Object(also));
+        }
         let (index, defaults) = sets.of(&node.class, keys);
         map.insert("state".into(), json!(runs(&hashes, defaults)));
         map.insert("keys".into(), json!(index));
@@ -531,8 +548,7 @@ const STUDIO_SET: [&str; 5] = ["Velocity", "RotVelocity", "CollisionGroupId", "T
 /// (see [`pivot`]), then "@" for its attributes and tags. A shared instance's (see `Node::shared`)
 /// count only where the files set them.
 fn compared(node: &Node) -> Vec<String> {
-    let extension = node.owner.as_deref().and_then(Path::extension).and_then(|ext| ext.to_str());
-    let model = extension.is_some_and(|ext| ext.eq_ignore_ascii_case("rbxm") || ext.eq_ignore_ascii_case("rbxmx"));
+    let model = node.is_model_file();
     let class = node.class.as_str();
     let studio_set =
         |key: &str| STUDIO_SET.contains(&key) || crate::writeback::IGNORED.contains(&key) || class == "PackageLink";
@@ -592,19 +608,29 @@ fn state(node: &Node, keys: &[String]) -> Vec<u32> {
             hashes.push(source_hash(&format!("p{key}={value}")));
             continue;
         }
-        let mut entries: Vec<String> = Vec::new();
+        let mut entries: Vec<Vec<u8>> = Vec::new();
         if let Some(Variant::Attributes(attributes)) = node.props.get("Attributes") {
             let compared = |name: &str| !crate::writeback::is_marker(name) && !is_reference_attribute(name);
             for (name, value) in attributes.iter().filter(|(name, _)| compared(name)) {
-                entries.push(format!("a{name}={}", canonical(value).unwrap_or_else(|| "?".into())));
+                // rbx-dom reads string attributes back as BinaryString. Luau hashes the
+                // original bytes, including embedded NULs and non-UTF-8 data.
+                let mut entry = format!("a{name}=").into_bytes();
+                if let Variant::BinaryString(bytes) = value {
+                    let bytes: &[u8] = bytes.as_ref();
+                    entry.extend_from_slice(format!("s{}:", bytes.len()).as_bytes());
+                    entry.extend_from_slice(bytes);
+                } else {
+                    entry.extend_from_slice(canonical(value).as_deref().unwrap_or("?").as_bytes());
+                }
+                entries.push(entry);
             }
         }
         if let Some(Variant::Tags(tags)) = node.props.get("Tags") {
             let unique: std::collections::BTreeSet<&str> = tags.iter().collect();
-            entries.extend(unique.into_iter().map(|tag| format!("t{tag}")));
+            entries.extend(unique.into_iter().map(|tag| format!("t{tag}").into_bytes()));
         }
         entries.sort();
-        hashes.push(if entries.is_empty() { 0 } else { source_hash(&entries.join("\n")) });
+        hashes.push(if entries.is_empty() { 0 } else { hash_bytes(&entries.join(&b'\n')) });
     }
     hashes
 }
@@ -669,8 +695,8 @@ fn canonical(value: &Variant) -> Option<String> {
             ContentType::Uri(uri) => format!("s{}:{uri}", uri.len()),
             _ => return None,
         },
-        Variant::Enum(e) => format!("e{}", e.to_u32()),
-        Variant::EnumItem(e) => format!("e{}", e.value),
+        Variant::Enum(e) => format!("e{}", e.to_u32() as i32),
+        Variant::EnumItem(e) => format!("e{}", e.value as i32),
         Variant::BrickColor(b) => format!("b{}", *b as u16),
         Variant::Vector2(v) => format!("v{}", n(&[v.x.into(), v.y.into()])),
         Variant::Vector2int16(v) => format!("v{}", n(&[v.x.into(), v.y.into()])),
@@ -726,7 +752,58 @@ pub struct StudioState {
     pub hashes: HashMap<String, u32>,
 }
 
+/// Render numeric readings in the bridge's canonical format. Never echo arbitrary text,
+/// script content, URIs or attributes from either side into a status response.
+fn reading(value: &str) -> Option<String> {
+    if value.len() > 120 || !value.is_ascii() {
+        return None;
+    }
+    if matches!(value, "t" | "f") {
+        return Some((value == "t").to_string());
+    }
+    let (kind, body) = value.split_at_checked(1)?;
+    match kind {
+        "e" | "b" => Some(body.parse::<i32>().ok()?.to_string()),
+        "c" => {
+            let channels = body.split(',').map(str::parse::<u8>).collect::<Result<Vec<_>, _>>().ok()?;
+            let [r, g, b] = channels.as_slice() else { return None };
+            Some(format!("RGB({r}, {g}, {b})"))
+        }
+        "n" | "v" | "u" | "r" | "f" | "q" => {
+            let mut points = Vec::new();
+            for point in body.split('/') {
+                let mut numbers = Vec::new();
+                for n in point.split(',') {
+                    numbers.push((n.parse::<f64>().ok()? / 1000.0).to_string());
+                }
+                points.push(numbers.join(", "));
+            }
+            Some(points.join(" / "))
+        }
+        _ => None,
+    }
+}
+
 impl crate::Tree {
+    /// One reason a Studio found this instance different on initial sync. The bridge
+    /// supplies a property name and, for numeric values, its reading of the property.
+    pub fn difference(&self, id: &str, key: &str, studio: Option<&str>) -> Option<String> {
+        let node = self.node(id)?;
+        if key == "@" {
+            return Some("Attributes or tags".into());
+        }
+        if key.is_empty() || key.len() > 96 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        if key != "Source"
+            && let Some(studio) = studio.and_then(reading)
+            && let Some(file) = written(node, key).as_deref().and_then(reading)
+        {
+            return Some(format!("{key} (file {file}, Studio {studio})"));
+        }
+        Some(key.into())
+    }
+
     /// Whether the files hold what `studio` has of the node `id` for the edit `key`, as the bridge
     /// keys an unwritten edit: a property by name, attributes as "@" and tags as "#" and the name,
     /// "Name", "Source" and "Parent". A property counts by what the files keep it in (`Position`
@@ -766,7 +843,10 @@ impl crate::Tree {
                     }
                 };
                 saved.iter().all(|saved| match studio.hashes.get(saved.as_str()) {
-                    Some(hash) => hash_of(saved, files(saved)) == Some(*hash),
+                    Some(hash) => {
+                        hash_of(saved, files(saved)) == Some(*hash)
+                            || (node.legacy_default(saved) && default_hash(&node.class, saved) == Some(*hash))
+                    }
                     // Kept under a name Luau cannot read (Health_XML): the same value as Studio's own.
                     None => same && studio.hashes.get(key).is_some_and(|h| hash_of(key, files(saved)) == Some(*h)),
                 })
@@ -936,6 +1016,19 @@ mod tests {
         // Only the file changed where it points: the hydrate says so, and the bridge finds Studio apart.
         let nodes = build(&named("Link", "ObjectValue", "Rojo_Target_Value", "gate"));
         assert_eq!(nodes[2]["refs"], json!({ "Value": nodes[1]["id"] }));
+    }
+
+    #[test]
+    fn binary_string_attributes_match_luau_bytes_and_detect_real_changes() {
+        let mut label = Node::new("Title", "TextLabel");
+        let keys = ["@".to_string()];
+        let mut hash = |bytes: &[u8]| {
+            label.attributes_mut().insert("Label".into(), Variant::BinaryString(bytes.to_vec().into()));
+            state(&label, &keys)[0]
+        };
+        assert_eq!(hash("hé".as_bytes()), source_hash("aLabel=s3:hé"));
+        assert_eq!(hash(b"\0\xff"), hash_bytes(b"aLabel=s2:\0\xff"));
+        assert_ne!(hash(b"Lobby"), hash(b"Store"));
     }
 
     #[test]

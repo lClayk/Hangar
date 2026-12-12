@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use globset::{Glob, GlobMatcher};
 use markdown::mdast::Node as Md;
@@ -69,6 +69,26 @@ impl Node {
         self.props.contains_key("Attributes") || self.props.contains_key("Tags")
     }
 
+    pub fn is_model_file(&self) -> bool {
+        self.owner
+            .as_deref()
+            .and_then(Path::extension)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rbxm") || ext.eq_ignore_ascii_case("rbxmx"))
+    }
+
+    /// Old model exports can load as today's class default. Accept that reading in
+    /// addition to the original token, without normalizing the stored model or explicit overrides.
+    pub fn legacy_default(&self, key: &str) -> bool {
+        let token = match (self.class.as_str(), key) {
+            ("UIStroke", "BorderStrokePosition" | "StrokeSizingMode") => u32::MAX,
+            ("Part", "FormFactor") => 0,
+            _ => return false,
+        };
+        matches!(self.props.get(key), Some(Variant::Enum(e)) if e.to_u32() == token)
+            && self.is_model_file()
+            && !self.project_props.iter().any(|name| name == key)
+    }
+
     pub fn attributes_mut(&mut self) -> &mut Attributes {
         let slot = self.props.get_or_insert_with("Attributes", || Variant::Attributes(Attributes::new()));
         if !matches!(slot, Variant::Attributes(_)) {
@@ -86,6 +106,19 @@ impl Node {
             Some(Variant::Attributes(a)) => attribute_text(a.get("Rojo_Id")?),
             _ => None,
         })
+    }
+
+    /// Everything used by the sourcemap, file and id lookups, and duplicate-id diagnostics.
+    /// Compare siblings in order: a reorder can change positions without producing a patch.
+    pub fn same_layout(&self, other: &Node) -> bool {
+        self.name == other.name
+            && self.class == other.class
+            && self.paths == other.paths
+            && self.owner == other.owner
+            && self.init == other.init
+            && self.reference_id() == other.reference_id()
+            && self.children.len() == other.children.len()
+            && self.children.iter().zip(&other.children).all(|(a, b)| Arc::ptr_eq(a, b) || a.same_layout(b))
     }
 
     /// Sets the owner of a freshly parsed subtree (its children are not shared yet).
@@ -184,6 +217,7 @@ impl Middleware {
 
 /// Maps file paths to a middleware. User rules match the path relative to their project's folder;
 /// the built-in ones match the file name.
+#[derive(Clone)]
 struct Rule {
     /// None for an Argon rule with only a `childPattern`.
     glob: Option<GlobMatcher>,
@@ -347,10 +381,13 @@ fn argon_rules() -> Vec<Rule> {
     rules.collect()
 }
 
-impl Ctx {
-    fn root(dialect: Dialect) -> Ctx {
-        let rules = match dialect {
-            Dialect::Rojo => DEFAULT_RULES
+/// The built-in globs are identical for every project and refresh. Only project rules need
+/// compiling as part of a build.
+fn built_ins(dialect: Dialect) -> Arc<Vec<Rule>> {
+    static ARGON: LazyLock<Arc<Vec<Rule>>> = LazyLock::new(|| Arc::new(argon_rules()));
+    static ROJO: LazyLock<Arc<Vec<Rule>>> = LazyLock::new(|| {
+        Arc::new(
+            DEFAULT_RULES
                 .iter()
                 .map(|(pattern, middleware, suffix)| Rule {
                     glob: Some(built_in_glob(pattern)),
@@ -361,10 +398,19 @@ impl Ctx {
                     base: None,
                 })
                 .collect(),
-            Dialect::Argon => argon_rules(),
-        };
+        )
+    });
+    match dialect {
+        Dialect::Rojo => ROJO.clone(),
+        Dialect::Argon => ARGON.clone(),
+    }
+}
+
+impl Ctx {
+    fn root(dialect: Dialect) -> Ctx {
+        let rules = built_ins(dialect);
         // Rojo 7 (and Argon) emit Script/LocalScript unless a project says otherwise.
-        Ctx { rules: Arc::new(rules), ignores: Arc::new(Vec::new()), legacy: true, dialect }
+        Ctx { rules, ignores: Arc::new(Vec::new()), legacy: true, dialect }
     }
 
     /// The context inside `project`, whose folder is `dir`, and why each sync rule it skips is
@@ -408,19 +454,12 @@ impl Ctx {
         }
         let ctx_rules = match self.dialect {
             // Argon: the project's rules alone, even when Hangar skips them all, else its built-ins.
-            Dialect::Argon if project.sync_rules.is_empty() => Arc::new(argon_rules()),
+            Dialect::Argon if project.sync_rules.is_empty() => built_ins(self.dialect),
             Dialect::Argon => Arc::new(rules),
             // Rojo: the project's rules, then the built-ins (no base); not its parent's.
-            Dialect::Rojo if rules.is_empty() && self.rules.iter().all(|r| r.base.is_none()) => self.rules.clone(),
+            Dialect::Rojo if rules.is_empty() => built_ins(self.dialect),
             Dialect::Rojo => {
-                rules.extend(self.rules.iter().filter(|r| r.base.is_none()).map(|r| Rule {
-                    glob: r.glob.clone(),
-                    child: r.child.clone(),
-                    exclude: r.exclude.clone(),
-                    middleware: r.middleware,
-                    suffix: r.suffix.clone(),
-                    base: r.base.clone(),
-                }));
+                rules.extend(built_ins(self.dialect).iter().cloned());
                 Arc::new(rules)
             }
         };

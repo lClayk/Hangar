@@ -107,7 +107,9 @@ fn all() -> Vec<(Offered, Value)> {
                 "description": "The game's places: IDs, folder, sync state and lanes. Outside a game folder: the \
                     games, and the Studios connected to Hangar. open: show the user a place in Studio (one of the \
                     game's by name, any place_id, or a saved version), or open a temporary baseplate or a place \
-                    file; nothing syncs into the last ones. For your own work use lane open instead. add: add a \
+                    file. A file preview is a snapshot. Pick its Studio with lane open, then lane close before \
+                    reopening a rebuild. Use the same owner for all three calls. For live sync use lane open on a \
+                    project. add: add a \
                     place to the game. link: give a place the IDs it lacks. add and link may wait for the user to \
                     approve.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
@@ -135,7 +137,8 @@ fn all() -> Vec<(Offered, Value)> {
                 "description": "Get a Studio to work in. open: your lane for place, a Studio synced from your \
                     folder (in the game folder itself, the place's own Studio); edit files in the folder the reply \
                     names. studio picks another open Studio by its number instead. Call open again to change \
-                    hidden or keep_cursor. close: close your lane's Studio. It saves instances no file holds to \
+                    hidden or keep_cursor. close: close your own lane or file preview when unshared. Picking a \
+                    user's Studio only attaches to it, so close leaves its window open. A project lane saves instances no file holds to \
                     .hangar/unsaved, and stays open, naming the edit, while a change lives only in Studio: make it \
                     in the files (a service's property or attribute goes in the project file). save: File > Save \
                     for the place in your Studio; never publishes. A lane is rebuilt from the files on every open, \
@@ -740,7 +743,8 @@ fn sync_actions(host: HostKind) -> &'static [&'static str] {
 
 /// The tools that work in the session's lane, which take `owner` from the app (see
 /// `hangar_control::owner`).
-const OWNED: [&str; 16] = [
+const OWNED: [&str; 17] = [
+    "places",
     "lane",
     "run_luau",
     "tree",
@@ -893,7 +897,7 @@ fn run_whole(session: &Session, name: &str, args: &Args) -> Result<Reply, String
     let mut args = args.clone();
     let owner = match args.remove("owner") {
         // Subagents pass theirs on every call; a tool that works in no lane has no use for it.
-        _ if !OWNED.contains(&name) => None,
+        _ if !OWNED.contains(&name) || (name == "places" && !args.contains_key("file")) => None,
         None => None,
         Some(Value::String(owner)) if hangar_control::valid_owner(&owner) => Some(owner),
         Some(_) => return Err(format!("owner takes 1 to {} letters, digits, - and _.", hangar_control::MAX_OWNER)),
@@ -924,7 +928,7 @@ fn run_whole(session: &Session, name: &str, args: &Args) -> Result<Reply, String
             _ => {}
         },
         // A call that forgets its owner works in the connection's own lane, maybe another Studio.
-        None if name != "lane" && OWNED.contains(&name) && !owners.is_empty() => {
+        None if !matches!(name, "lane" | "places") && OWNED.contains(&name) && !owners.is_empty() => {
             let held = owners.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
             let _ = write!(
                 reply.text,
@@ -1131,14 +1135,18 @@ fn lane(cwd: &Path, lane: Option<Lane>) -> String {
     if lane.studio == Studio::Closed
         && let Some(saved) = &lane.saved
     {
-        return format!("{closed} {saved}");
+        return format!("Your lane is closed. {saved}");
     }
     let folder = studio::shown(cwd, &lane.folder.to_string_lossy());
     let mut text = if lane.picked {
         match lane.syncs {
             true => format!("You work in the open Studio of {}; file edits sync into it as before.", lane.place),
             false => {
-                format!("You work in the open Studio of {}, where nothing syncs: use the Studio tools.", lane.place)
+                format!(
+                    "You work in the open Studio of {}. File edits do not sync here. Use the Studio tools. \
+                    Before reopening a rebuilt file, use lane close and check that the preview window closed.",
+                    lane.place
+                )
             }
         }
     } else if lane.lane == 0 {
@@ -1298,7 +1306,9 @@ fn sync_status(cwd: &Path, targets: &[TargetSync], studios: &[OpenStudio]) -> St
             (SyncMode::None, _) => "no sync".to_string(),
             (_, SyncState::Off) => "sync off".to_string(),
             (SyncMode::Hangar, _) if t.studios.is_empty() => format!("revision {}, no Studio connected", t.revision),
-            (SyncMode::Hangar, _) if !behind => format!("revision {}, every Studio has it", t.revision),
+            (SyncMode::Hangar, _) if !behind && t.diverged.is_empty() => {
+                format!("revision {}, every Studio has it", t.revision)
+            }
             (SyncMode::Hangar, _) => format!("revision {}", t.revision),
             (mode, state) => {
                 let tool = match mode {
@@ -1315,6 +1325,13 @@ fn sync_status(cwd: &Path, targets: &[TargetSync], studios: &[OpenStudio]) -> St
             }
         };
         let _ = write!(head, ": {state}");
+        match t.diverged.len() {
+            0 => {}
+            1 => head.push_str(", 1 unresolved difference"),
+            n => {
+                let _ = write!(head, ", {n} unresolved differences");
+            }
+        }
         let locked = t.locked_by.as_ref().map(|user| format!("Team Create: {user} syncs it"));
         let flags = [
             (hangar && !t.writeback).then(|| "two-way off".to_string()),
@@ -1353,7 +1370,8 @@ fn sync_status(cwd: &Path, targets: &[TargetSync], studios: &[OpenStudio]) -> St
                     DivergenceKind::StudioOnly => "studioOnly",
                 };
                 let file = d.file.as_ref().map(|f| format!("  {f}")).unwrap_or_default();
-                lines.push(format!("    {} {kind} {}{file}", d.key, d.instance));
+                let detail = d.detail.as_ref().map(|s| format!("  {s}")).unwrap_or_default();
+                lines.push(format!("    {} {kind} {}{file}{detail}", d.key, d.instance));
             }
         }
         // The newest log line explains a target that is not caught up; a tool server's whole output
@@ -1564,6 +1582,24 @@ mod tests {
     }
 
     #[test]
+    fn applied_revision_with_pending_conflicts_shows_the_count_and_reason() {
+        let mut t = target(7, &[Some(7)]);
+        t.diverged = (0..102)
+            .map(|i| Divergence {
+                key: format!("3:{i}"),
+                kind: DivergenceKind::Differs,
+                instance: format!("StarterGui/Label{i}"),
+                file: Some("assets/Hud.rbxm".into()),
+                detail: Some("Visible (file true, Studio false)".into()),
+            })
+            .collect();
+        let status = sync_status(Path::new("/work"), &[t], &[]);
+        assert!(status.contains("revision 7, 102 unresolved differences"));
+        assert!(!status.contains("every Studio has it"));
+        assert!(status.contains("3:0 differs StarterGui/Label0  assets/Hud.rbxm  Visible (file true, Studio false)"));
+    }
+
+    #[test]
     fn sync_status_names_what_is_behind_and_the_keys_resolve_takes() {
         let mut t = target(8, &[Some(7)]);
         t.state = SyncState::Serving;
@@ -1574,13 +1610,14 @@ mod tests {
             kind: DivergenceKind::StudioOnly,
             instance: "ReplicatedStorage/Spare".into(),
             file: None,
+            detail: None,
         }];
         let open = OpenStudio { bridge: 3, place_id: 0, universe_id: 0, name: "Lobby.rbxl".into(), syncs: None };
         // Hangar connects every Studio, synced or not.
         let arena = OpenStudio { bridge: 4, name: "Arena".into(), syncs: Some("Arena".into()), ..open.clone() };
         assert_eq!(
             sync_status(Path::new("/work/places/Lobby"), &[t], &[open, arena]),
-            "Lobby lane 1: revision 8, two-way off\n  \
+            "Lobby lane 1: revision 8, 1 unresolved difference, two-way off\n  \
              Studio at revision 7\n  \
              Error: src/gui/init.meta.json: unknown property Folder.Nope\n  \
              Differs from Studio, edits there held until resolved (key, kind, instance, file):\n    \

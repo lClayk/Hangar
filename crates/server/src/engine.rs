@@ -12,7 +12,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use hangar_control::{FilesSynced, LuauContext, ReadOutput, Render, Rendered, RunLuau};
@@ -20,8 +20,7 @@ pub use hangar_core::discover::project_file;
 pub use hangar_core::{Divergence, DivergenceKind, Keep, StudioWrite};
 use hangar_core::{OpenStudio, Selected, StudioSync, SyncMode, SyncState, SyncStatus};
 use hangar_sync::{
-    Added, Change, Dialect, FileAction, FileError, Format, ImportRoot, Patch, SetRef, StudioState, Tree, Watcher,
-    WriteBack,
+    Added, Change, Dialect, FileAction, Format, ImportRoot, Patch, SetRef, StudioState, Tree, Watcher, WriteBack,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -32,6 +31,7 @@ use crate::bridge::{
 };
 use crate::link::{Held, Link};
 use crate::noise;
+use crate::sourcemap::WatchedTree;
 
 /// Log lines kept per target, and shown in its status.
 const LOG_CAP: usize = 2000;
@@ -64,6 +64,13 @@ const LUAU_TIMEOUT: Duration = Duration::from_secs(hangar_control::LUAU_SECONDS)
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 /// How much longer Use files may take for each MB of models it hands Studio.
 const RESOLVE_PER_MEGABYTE: Duration = Duration::from_secs(2);
+/// Keep Studio serializes instances one at a time. All Studios in a control call share
+/// its two minutes. Leave room for the reply and never start a command too late to finish.
+fn keep_studio_timeout(count: usize, elapsed: Duration) -> Option<Duration> {
+    let remaining = Duration::from_secs(105).saturating_sub(elapsed);
+    let wanted = COMMAND_TIMEOUT + Duration::from_secs(count.div_ceil(2) as u64);
+    (remaining >= COMMAND_TIMEOUT).then(|| remaining.min(wanted))
+}
 /// How long a new playtest's server has to report; a multiplayer one starts a Studio of its own.
 const PLAYTEST_TIMEOUT: Duration = Duration::from_secs(75);
 /// The longest unpublished place name kept from a bridge; Hangar's place files are much shorter.
@@ -143,10 +150,9 @@ pub const LOAD_OPS_BRIDGE: u32 = 20;
 /// (see `tool_bridge`), and whose resolve sets references and fails when Studio's side was not
 /// written. Bridges 20 shipped before and after the hydrate changed, so one cannot tell them apart.
 pub const STATE_BRIDGE: u32 = 21;
-/// The first bridge that ends its held poll when what it reports changes (POST /wake), and whose
-/// playtest server takes keepCursor from its poll answers instead of asking every few seconds; its
-/// polls are held for BRIDGE_HOLD.
-const WAKE_BRIDGE: u32 = 21;
+/// Every build of this version can end its own held poll (POST /wake). Only late builds
+/// of 21 could, so keep the shorter hold for 21 after updating the bundled bridge.
+const WAKE_BRIDGE: u32 = 22;
 /// How long generating a model may take; Roblox takes up to two minutes.
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(170);
 
@@ -506,22 +512,7 @@ pub trait Host: Send + Sync + 'static {
     fn bridges_changed(&self) {}
 }
 
-/// Hangar sync for one target: its tree and the watcher that refreshes it. The tree has a lock of
-/// its own, so a refresh or a place file build never holds up the server. Never take it while
-/// holding the server's lock: the watcher's thread takes the server's lock after the tree's.
-struct HangarSync {
-    tree: Mutex<Tree>,
-    /// Set right after the tree is in place; changes before that still refresh the tree.
-    watcher: OnceLock<Watcher>,
-    /// sourcemap.json beside the project file, and what was last written there.
-    sourcemap: (PathBuf, Mutex<String>),
-}
-
-impl HangarSync {
-    fn tree(&self) -> MutexGuard<'_, Tree> {
-        self.tree.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
+impl WatchedTree {
     /// Let a file written right before now reach the tree: the OS reports it within SETTLE, and
     /// the watcher's flush returns once the tree took what it held. Never with the server's lock.
     fn settle(&self) {
@@ -530,21 +521,6 @@ impl HangarSync {
             watcher.flush();
         }
     }
-
-    /// Write the sourcemap when it changed. Its own write never reaches the tree.
-    fn write_sourcemap(&self, map: &Value) -> Result<(), String> {
-        let text = map.to_string();
-        let mut last = self.sourcemap.1.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *last == text {
-            return Ok(());
-        }
-        if let Some(watcher) = self.watcher.get() {
-            watcher.ignore_next_write(&self.sourcemap.0);
-        }
-        std::fs::write(&self.sourcemap.0, &text).map_err(|e| format!("Could not write sourcemap.json: {e}"))?;
-        *last = text;
-        Ok(())
-    }
 }
 
 struct Target {
@@ -552,7 +528,7 @@ struct Target {
     /// None: a Studio-only target, which never syncs.
     project_file: Option<String>,
     /// While it syncs.
-    hangar: Option<Arc<HangarSync>>,
+    hangar: Option<Arc<WatchedTree>>,
     /// The tree's revision, the patches that led to it (newest last), and the files it could not
     /// load.
     revision: u64,
@@ -1103,7 +1079,7 @@ const UPDATE_BRIDGE: &str = "Update the bridge in Hangar Settings > Agents, or w
 /// classes and sources, without states or references, so it never matches them another way.
 fn stateless(node: &mut Value) {
     let Some(map) = node.as_object_mut() else { return };
-    for key in ["state", "keys", "refs", "keySets"] {
+    for key in ["state", "keys", "refs", "keySets", "also"] {
         map.remove(key);
     }
     if let Some(Value::Array(children)) = map.get_mut("children") {
@@ -1205,7 +1181,7 @@ impl Server {
         let (syncs, port) = {
             let mut state = self.lock();
             state.closing = true;
-            let syncs: Vec<Arc<HangarSync>> = state.targets.values_mut().filter_map(|t| t.hangar.take()).collect();
+            let syncs: Vec<Arc<WatchedTree>> = state.targets.values_mut().filter_map(|t| t.hangar.take()).collect();
             (syncs, state.bridge_port.take())
         };
         drop((port, syncs));
@@ -1441,15 +1417,9 @@ impl Server {
         let tree = Tree::open(&folder.join(&project))
             .map_err(|error| format!("Sync could not start: {error}"))
             .inspect_err(|error| self.log(id, error))?;
-        let (roots, errors, map) = (tree.watched_roots(), tree.errors(), tree.sourcemap(true));
+        let (roots, errors) = (tree.watched_roots(), tree.errors());
         let (places, unscriptable) = (tree.places().clone(), tree.unscriptable());
-        let sourcemap = folder.join("sourcemap.json");
-        let written = std::fs::read_to_string(&sourcemap).unwrap_or_default();
-        let sync = Arc::new(HangarSync {
-            tree: Mutex::new(tree),
-            watcher: OnceLock::new(),
-            sourcemap: (sourcemap, Mutex::new(written)),
-        });
+        let sync = Arc::new(WatchedTree::new(tree, Some(folder.join("sourcemap.json"))));
         let errors: Vec<String> = errors.iter().map(|e| file_error(&folder, &e.path, &e.message)).collect();
         {
             let mut guard = self.lock();
@@ -1492,7 +1462,7 @@ impl Server {
                 return Err(error);
             }
         }
-        if let Err(error) = sync.write_sourcemap(&map) {
+        if let Err(error) = sync.update_files() {
             self.log(id, &error);
         }
         self.log(id, &format!("Hangar sync: watching {project}"));
@@ -1552,36 +1522,28 @@ impl Server {
 
     /// The watcher's batch of changed paths: refresh the tree, queue the patch for every Studio of
     /// the target, and log what changed.
-    fn on_files(&self, id: &TargetId, sync: &Arc<HangarSync>, paths: Vec<PathBuf>) {
-        let (patch, errors) = {
-            let mut tree = sync.tree();
-            let patch = tree.refresh(&paths);
-            (patch, tree.errors())
-        };
-        self.after_refresh(id, sync, patch, errors, None);
+    fn on_files(&self, id: &TargetId, sync: &Arc<WatchedTree>, paths: Vec<PathBuf>) {
+        let mut tree = sync.tree();
+        let patch = tree.refresh(&paths);
+        self.after_refresh(id, sync, tree, patch.as_ref(), None);
     }
 
-    /// Take in a refresh of the target's tree: queue the patch for its Studios (`origin`, the
-    /// Studio whose edit it was, already has it) and wake them, then watch its roots, write its
-    /// sourcemap when the tree changed, and log what changed. Both walk the whole tree, so they
-    /// come after Studio has the patch. Roots can change without a patch (a `$path` folder made
-    /// empty, a meta file that only fails), so they always go to the watcher, which only touches
-    /// what differs.
+    /// Keep the tree locked through publication so a watcher batch and a Studio write cannot
+    /// queue their revisions in reverse order. Release it before waking Studios, updating the
+    /// sourcemap or calling the host. The Studio that made an edit already has it.
     fn after_refresh(
         &self,
         id: &TargetId,
-        sync: &Arc<HangarSync>,
-        patch: Option<Patch>,
-        errors: Vec<FileError>,
+        sync: &Arc<WatchedTree>,
+        tree: MutexGuard<'_, Tree>,
+        patch: Option<&Patch>,
         origin: Option<u64>,
     ) {
         let mut lines = Vec::new();
-        let rebuilt = patch.is_some();
-        // An edit to the project file may change them; each bridge's next poll goes by them.
-        let (places, unscriptable) = {
-            let tree = sync.tree();
-            (tree.places().clone(), tree.unscriptable())
-        };
+        let errors = tree.errors();
+        let (places, unscriptable) = (tree.places().clone(), tree.unscriptable());
+        // Encoding a large patch must not stall other targets behind the server lock.
+        let queued = patch.map(|patch| Queued::new(patch, origin));
         let (bridges, changed) = {
             let mut guard = self.lock();
             let state = &mut *guard;
@@ -1591,11 +1553,12 @@ impl Server {
                 return; // stopped meanwhile
             };
             let errors: Vec<String> = errors.iter().map(|e| file_error(&target.folder, &e.path, &e.message)).collect();
-            let fresh: Vec<String> = errors.iter().filter(|e| !target.file_errors.contains(e)).cloned().collect();
+            let previous: HashSet<_> = target.file_errors.iter().collect();
+            let fresh: Vec<String> = errors.iter().filter(|e| !previous.contains(e)).cloned().collect();
             let cleared = errors.is_empty() && !target.file_errors.is_empty();
             let changed = patch.is_some() || errors != target.file_errors;
             (target.file_errors, target.places, target.unscriptable) = (errors, places, unscriptable);
-            if let Some(patch) = &patch {
+            if let (Some(patch), Some(queued)) = (patch, queued) {
                 lines.push(format!(
                     "Revision {}: {} removed, {} added, {} updated",
                     patch.revision,
@@ -1604,7 +1567,7 @@ impl Server {
                     patch.updated.len()
                 ));
                 target.revision = patch.revision;
-                target.queue(Queued::new(patch, origin));
+                target.queue(queued);
             }
             lines.extend(fresh.into_iter().map(|error| format!("Error: {error}")));
             if cleared {
@@ -1612,16 +1575,9 @@ impl Server {
             }
             (state.syncing_bridges(id, &self.link), changed)
         };
+        drop(tree);
         bridges.into_iter().for_each(|bridge| self.link.nudge(bridge));
-        let (roots, map) = {
-            let tree = sync.tree();
-            (tree.watched_roots(), rebuilt.then(|| tree.sourcemap(true)))
-        };
-        let watching = sync.watcher.get().map_or(Ok(()), |watcher| watcher.set_roots(roots));
-        lines.extend(watching.err());
-        if let Some(map) = map {
-            lines.extend(sync.write_sourcemap(&map).err());
-        }
+        lines.extend(sync.update_files().err());
         for line in lines {
             self.log(id, &line);
         }
@@ -1851,7 +1807,8 @@ impl Server {
             }
         }
         let mut done = self.write_changes(&id, &sync, &changes, Some(bridge), skipped.clone());
-        for change in done.adopted.iter_mut().map(|(change, _)| change).chain(&mut done.unwritten) {
+        let adopted = done.adopted.iter_mut().map(|(change, _)| change);
+        for change in adopted.chain(&mut done.unwritten).chain(&mut done.studio_only) {
             *change = positions.get(*change).copied().unwrap_or(*change);
         }
         let mut reply = done.reply();
@@ -1870,7 +1827,7 @@ impl Server {
     fn write_changes(
         &self,
         id: &TargetId,
-        sync: &Arc<HangarSync>,
+        sync: &Arc<WatchedTree>,
         changes: &[Change],
         origin: Option<u64>,
         skipped: Vec<String>,
@@ -1879,16 +1836,13 @@ impl Server {
         else {
             return WriteBack::default();
         };
-        let (mut done, errors) = {
-            let mut tree = sync.tree();
-            let watcher = sync.watcher.get();
-            let done = tree.write_back(changes, Some(&journal), &|path| {
-                if let Some(watcher) = watcher {
-                    watcher.ignore_next_write(path);
-                }
-            });
-            (done, tree.errors())
-        };
+        let mut tree = sync.tree();
+        let mut done = tree.write_back(changes, Some(&journal), &|path| {
+            if let Some(watcher) = sync.watcher.get() {
+                watcher.ignore_next_write(path);
+            }
+        });
+        self.after_refresh(id, sync, tree, done.patch.as_ref(), origin);
         // What a project file declares, or roblox-ts output, is refused on every edit there: the log
         // and the Studio hear it once per Studio session, a call collecting its edits' writes every
         // time, so an agent never takes a refused edit for written.
@@ -1906,7 +1860,6 @@ impl Server {
             }
         }
         done.skipped.extend(declared);
-        self.after_refresh(id, sync, done.patch.clone(), errors, origin);
         let shown = |path: &Path| relative_to(&folder, path);
         let files: Vec<String> = done
             .files
@@ -1963,6 +1916,7 @@ impl Server {
 
     /// `resolve`, with `all` when the keys stand for every divergence (see there).
     fn resolve_keys(&self, id: &TargetId, keys: &[String], keep: Keep, all: bool) -> Result<String, String> {
+        let started = Instant::now();
         let (sync, mut by_bridge) = {
             let state = self.lock();
             let target = state.targets.get(id).ok_or_else(|| missing(id))?;
@@ -1992,7 +1946,11 @@ impl Server {
                 }
             }
             let mut by_bridge: BTreeMap<u64, Vec<Divergence>> = BTreeMap::new();
+            let mut seen = HashSet::new();
             for key in &keys {
+                if !seen.insert(key) {
+                    continue;
+                }
                 let (bridge, divergence) =
                     listed.get(key.as_str()).ok_or_else(|| format!("{id} has no divergence {key}"))?;
                 by_bridge.entry(*bridge).or_default().push((*divergence).clone());
@@ -2061,12 +2019,17 @@ impl Server {
                     let choosing = self.settle(bridge, &items);
                     let send: Vec<String> = of(DivergenceKind::Differs).collect();
                     let extra: Vec<String> = of(DivergenceKind::StudioOnly).collect();
-                    let sent = match send.is_empty() && extra.is_empty() {
-                        true => Ok(()),
-                        false => {
-                            let args = json!({ "keep": "studio", "send": send, "extra": extra });
-                            self.link.run(bridge, "resolve", args, COMMAND_TIMEOUT).map(drop)
-                        }
+                    let count = send.len() + extra.len();
+                    let sent = if count == 0 {
+                        Ok(())
+                    } else if let Some(timeout) = keep_studio_timeout(count, started.elapsed()) {
+                        let args = json!({ "keep": "studio", "send": send, "extra": extra });
+                        self.link.run(bridge, "resolve", args, timeout).map(drop)
+                    } else {
+                        Err(format!(
+                            "Kept Studio for {resolved} differences. Check sync status and resolve the remaining \
+                             Studios separately to stay within the time limit."
+                        ))
                     };
                     match sent {
                         // Files Studio lacks go only once Studio has kept its side.
@@ -2111,7 +2074,7 @@ impl Server {
         &self,
         id: &TargetId,
         bridge: u64,
-        sync: &Arc<HangarSync>,
+        sync: &Arc<WatchedTree>,
         items: &[Divergence],
     ) -> Result<Option<PathBuf>, String> {
         use base64::Engine as _;
@@ -2817,7 +2780,7 @@ impl Server {
         &self,
         bridge: u64,
         reply: &Value,
-        sync: Option<&Arc<HangarSync>>,
+        sync: Option<&Arc<WatchedTree>>,
         read: Option<&Tree>,
     ) -> Option<(String, NotWritten)> {
         const MAX_INSTANCES: usize = 100_000;
@@ -2829,7 +2792,7 @@ impl Server {
         }
         // The first edit of `entries`, each with its instance as Studio has it, the files do not hold.
         let unheld = |entries: Vec<(&Value, StudioState)>| {
-            // Taken once the server's lock is let go (see HangarSync), and never across a command.
+            // Taken once the server's lock is let go (see WatchedTree), and never across a command.
             let synced = sync.map(|sync| sync.tree());
             let tree = synced.as_deref().or(read);
             entries.into_iter().find_map(|(entry, studio)| {
@@ -3148,7 +3111,8 @@ impl Server {
         // running does, for a playtest's server that takes it from its answers.
         let keep = || match context {
             Context::Edit => Some(self.host.bridge_keeps_cursor(id)),
-            Context::Server if wakes => Some(self.host.keep_cursor(connection)),
+            // Late builds of 21 already take keepCursor from the reply and report it back.
+            Context::Server if wakes || told.is_some() => Some(self.host.keep_cursor(connection)),
             _ => None,
         };
         loop {
@@ -3575,11 +3539,14 @@ fn studio_state(entry: &Value) -> StudioState {
 /// Ids the tree no longer has are left out.
 fn divergences(tree: &Tree, folder: &Path, bridge: u64, diverged: &Diverged) -> Vec<Divergence> {
     let file = |id: &str| tree.owner(id).map(|path| relative_to(folder, path));
+    let details: HashMap<_, _> = diverged.details.iter().map(|d| (d.id.as_str(), d)).collect();
     let known = |kind: DivergenceKind, ids: &[String]| {
         ids.iter()
             .filter_map(|id| {
                 let instance = tree.instance_path(id)?;
-                Some(Divergence { key: format!("{bridge}:{id}"), kind, instance, file: file(id) })
+                let detail =
+                    details.get(id.as_str()).and_then(|d| tree.difference(id, &d.property, d.studio.as_deref()));
+                Some(Divergence { key: format!("{bridge}:{id}"), kind, instance, file: file(id), detail })
             })
             .collect::<Vec<_>>()
     };
@@ -3592,8 +3559,11 @@ fn divergences(tree: &Tree, folder: &Path, bridge: u64, diverged: &Diverged) -> 
             kind: DivergenceKind::StudioOnly,
             instance: if parent.is_empty() { extra.name.clone() } else { format!("{parent}/{}", extra.name) },
             file: None,
+            detail: None,
         })
     }));
+    let mut seen = HashSet::new();
+    out.retain(|d| seen.insert(d.key.clone()));
     out
 }
 

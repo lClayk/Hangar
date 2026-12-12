@@ -302,18 +302,23 @@ fn sourcemap(args: Args) -> Result<(), String> {
         return Ok(());
     }
     let roots = tree.watched_roots();
-    let state = Mutex::new((tree, first));
+    let written = tree.layout_revision();
+    let state = Mutex::new((tree, first, written));
     let (moved, roots_changed) = mpsc::channel();
     let watcher = Watcher::new(roots.clone(), move |paths| {
         let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
-        let (tree, last) = &mut *state;
+        let (tree, last, written) = &mut *state;
         tree.refresh(&paths);
-        let map = tree.sourcemap(all);
-        if map != *last {
-            if let Err(error) = write(&map) {
+        if *written != tree.layout_revision() {
+            let map = tree.sourcemap(all);
+            if map == *last {
+                *written = tree.layout_revision();
+            } else if let Err(error) = write(&map) {
                 eprintln!("hangar-sync: {error}");
+            } else {
+                *last = map;
+                *written = tree.layout_revision();
             }
-            *last = map;
         }
         let _ = moved.send(tree.watched_roots());
     })?;

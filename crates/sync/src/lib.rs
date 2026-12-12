@@ -37,7 +37,7 @@ mod vfs;
 mod watch;
 mod writeback;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -265,6 +265,9 @@ pub struct Tree {
     vfs: Vfs,
     root: Node,
     revision: u64,
+    layout_revision: u64,
+    /// Only ids with multiple owners. Reused across content edits.
+    duplicate_ids: HashMap<String, Vec<PathBuf>>,
     build_errors: Vec<FileError>,
     roots: Vec<PathBuf>,
     /// The root project's `emitLegacyScripts`.
@@ -278,6 +281,8 @@ pub struct Tree {
     compiled: Option<PathBuf>,
     /// Each id's position (child indexes from the root) and its parent, built when first asked for.
     index: OnceLock<Index>,
+    /// Outermost instances for each file or directory, built only for selection by file.
+    by_file: OnceLock<HashMap<PathBuf, Vec<Id>>>,
     /// Big files writeback wrote last, by a hash of what it wrote: one rewritten again is not
     /// journaled again, so the journal keeps it as it was before writeback first wrote it.
     rewritten: HashMap<PathBuf, u64>,
@@ -304,6 +309,8 @@ impl Tree {
             vfs: Vfs::default(),
             root: Node::default(),
             revision: 0,
+            layout_revision: 0,
+            duplicate_ids: HashMap::new(),
             build_errors: Vec::new(),
             roots: Vec::new(),
             legacy: true,
@@ -311,6 +318,7 @@ impl Tree {
             places: PlaceRules::default(),
             compiled: None,
             index: OnceLock::new(),
+            by_file: OnceLock::new(),
             rewritten: HashMap::new(),
             formers: VecDeque::new(),
             failed: None,
@@ -337,25 +345,26 @@ impl Tree {
 
     /// Builds the tree over the cache, after an invalidation of `reach` (see `Reach`).
     fn snapshot(&mut self, reach: Reach) -> Option<Node> {
-        self.vfs.begin();
+        self.vfs.begin(reach);
         let mut builder = Builder::new(&mut self.vfs, self.dialect);
         let root = builder.build(&self.project_file);
         let (errors, roots) = (std::mem::take(&mut builder.errors), std::mem::take(&mut builder.roots));
         let (legacy, places) = (builder.legacy, std::mem::take(&mut builder.places));
         let legacies = std::mem::take(&mut builder.legacies);
         // A failed root project loads nothing, so pruning would drop its own error too.
-        if root.is_some() {
+        if let Some(new) = &root {
             (self.legacy, self.places, self.legacies) = (legacy, places, legacies);
             self.compiled = self.project_file.parent().and_then(project::roblox_ts_out);
             self.vfs.prune(reach);
             self.build_errors = errors.into_iter().map(|(path, message)| FileError { path, message }).collect();
             self.roots = roots;
-            let mut ids: HashMap<String, Vec<PathBuf>> = HashMap::new();
-            collect_reference_ids(root.as_ref()?, &mut ids);
-            for (id, owners) in ids.into_iter().filter(|(_, owners)| owners.len() > 1) {
-                for path in owners {
-                    self.build_errors.push(FileError { path, message: format!("the id {id} is used more than once") });
-                }
+            if !self.root.same_layout(new) {
+                self.layout_revision += 1;
+                self.index.take();
+                self.by_file.take();
+                let mut ids = HashMap::new();
+                collect_reference_ids(new, &mut ids);
+                self.duplicate_ids = ids.into_iter().filter(|(_, owners)| owners.len() > 1).collect();
             }
         }
         self.failed = root.is_none().then(|| FileError {
@@ -415,6 +424,12 @@ impl Tree {
         self.revision
     }
 
+    /// Changes when the instance layout, file mappings or reference ids change, even if Studio
+    /// needs no patch. A source or property edit alone leaves the sourcemap and indexes valid.
+    pub fn layout_revision(&self) -> u64 {
+        self.layout_revision
+    }
+
     /// Reloads what the changed paths affect (files, directories, the project file or a nested one),
     /// and returns the change, or `None` when the tree did not change.
     pub fn refresh(&mut self, changed: &[PathBuf]) -> Option<Patch> {
@@ -433,7 +448,6 @@ impl Tree {
         self.build_errors
             .extend(errors.into_iter().map(|message| FileError { path: self.project_file.clone(), message }));
         self.root = new;
-        self.index = OnceLock::new();
         if patch.is_empty() {
             return None;
         }
@@ -554,6 +568,11 @@ impl Tree {
             .chain(self.build_errors.iter().cloned())
             .chain(self.failed.clone())
             .collect();
+        for (id, owners) in &self.duplicate_ids {
+            for path in owners {
+                errors.push(FileError { path: path.clone(), message: format!("the id {id} is used more than once") });
+            }
+        }
         errors.sort();
         errors.dedup();
         errors
@@ -595,35 +614,47 @@ impl Tree {
     /// model file's root, not everything inside it. A directory with an init file counts as that
     /// file's.
     pub fn made_from(&self, path: &Path) -> Vec<Id> {
-        fn walk(node: &Node, id: &str, path: &Path, out: &mut Vec<Id>) {
-            let owner = node.owner.as_deref();
-            let init_of = owner.filter(|_| node.init);
-            if owner == Some(path) || init_of.and_then(Path::parent) == Some(path) {
-                out.push(id.to_string());
-                return;
+        fn walk<'a>(node: &'a Node, id: &str, ancestors: &mut HashSet<&'a Path>, out: &mut HashMap<PathBuf, Vec<Id>>) {
+            let file = node.owner.as_deref();
+            let dir = file.filter(|_| node.init).and_then(Path::parent);
+            let here = [file, dir].map(|path| path.filter(|p| ancestors.insert(p)));
+            for path in here.into_iter().flatten() {
+                out.entry(path.to_path_buf()).or_default().push(id.to_string());
             }
             for (child, child_id) in node.children.iter().zip(diff::child_ids(id, &node.children)) {
-                walk(child, &child_id, path, out);
+                walk(child, &child_id, ancestors, out);
+            }
+            for path in here.into_iter().flatten() {
+                ancestors.remove(path);
             }
         }
-        let mut out = Vec::new();
-        walk(&self.root, diff::ROOT_ID, &normalize(path), &mut out);
-        out
+        let files = self.by_file.get_or_init(|| {
+            let mut files = HashMap::new();
+            walk(&self.root, diff::ROOT_ID, &mut HashSet::new(), &mut files);
+            files
+        });
+        files.get(&normalize(path)).cloned().unwrap_or_default()
     }
 
     /// A node's path in the place, names joined by `/` from below the root:
     /// "ReplicatedStorage/Shared/Util". A "/" or "\" in a name is escaped by "\", as the Studio
     /// tools write paths (hangar_core::path_name).
     pub fn instance_path(&self, id: &str) -> Option<String> {
-        self.entry(id)?;
-        let mut names = Vec::new();
-        let mut current = id;
-        while let Some(parent) = self.parent_id(current) {
-            names.push(self.node(current)?.name.replace('\\', "\\\\").replace('/', "\\/"));
-            current = parent;
+        let mut node = &self.root;
+        let mut path = String::new();
+        for (depth, &index) in self.entry(id)?.0.iter().enumerate() {
+            node = node.children.get(index as usize)?;
+            if depth != 0 {
+                path.push('/');
+            }
+            for ch in node.name.chars() {
+                if matches!(ch, '/' | '\\') {
+                    path.push('\\');
+                }
+                path.push(ch);
+            }
         }
-        names.reverse();
-        Some(names.join("/"))
+        Some(path)
     }
 
     /// A script's Source as the files have it.

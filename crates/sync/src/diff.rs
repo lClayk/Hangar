@@ -470,6 +470,19 @@ fn diff_node<'a>(
     errors: &mut Vec<String>,
     refs: &mut Refs<'a>,
 ) {
+    // A project can mount an rbxm directly. Its root is rebuilt even when its parsed children
+    // are shared. Avoid indexing both copies of the entire model for an edit elsewhere.
+    let same = |(a, b): (&Arc<Node>, &Arc<Node>)| Arc::ptr_eq(a, b);
+    let same_children = old.children.len() == new.children.len() && old.children.iter().zip(&new.children).all(same);
+    if same_children
+        && new.file_index == Some(0)
+        && old.file_index == Some(0)
+        && old.owner == new.owner
+        && old.refs == new.refs
+        && old.props == new.props
+    {
+        return;
+    }
     refs.enter(old, new, id);
     let source = match new.props.get("Source") {
         Some(Variant::String(s)) if old.props.get("Source") != new.props.get("Source") => Some(s.clone()),
@@ -501,10 +514,7 @@ fn diff_node<'a>(
         patch.updated.push(update);
     }
 
-    // A model file's children come from its cached parse, so an unchanged model hands the same
-    // children to every build; skip working out ids for (often thousands of) them.
-    let same = |(a, b): (&Arc<Node>, &Arc<Node>)| Arc::ptr_eq(a, b);
-    if old.children.len() == new.children.len() && old.children.iter().zip(&new.children).all(same) {
+    if same_children {
         return;
     }
     // An edit keeps every sibling's name and class in place, so the ids line up and only the few

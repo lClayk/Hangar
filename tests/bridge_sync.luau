@@ -34,6 +34,7 @@ local function signal()
 end
 
 local IS_A = {
+	ModuleScript = { LuaSourceContainer = true },
 	Part = { Part = true, BasePart = true, PVInstance = true },
 	Workspace = { Workspace = true, Model = true, PVInstance = true },
 }
@@ -212,6 +213,12 @@ end
 local warnings = {}
 local env = {
 	game = game,
+	typeof = function(value)
+		return if getmetatable(value) == Instance then "Instance" else typeof(value)
+	end,
+	Instance = { new = function(className)
+		return new(className, className)
+	end },
 	shared = {},
 	task = task,
 	Enum = {
@@ -403,6 +410,21 @@ check(string.find(after, "Workspace.Door (Color) unanswered", 1, true) ~= nil, `
 check(string.find(after, "Workspace.Lamp3 (Color) unanswered", 1, true) ~= nil, `a queued edit stays, got {after}`)
 check(Sync.takeRematch() ~= nil, "this Studio matches the files again")
 
+-- A command deadline can cancel the coroutine after the edits left the queue.
+local waitingForReply = false
+Sync.watch(function()
+	waitingForReply = true
+	coroutine.yield()
+end)
+a.Transparency = 0.75
+local interrupted = coroutine.create(function()
+	Sync.resolve({ keep = "studio", send = { "1" } })
+end)
+check(coroutine.resume(interrupted) and waitingForReply, "the write is waiting")
+coroutine.close(interrupted)
+Sync.cancelBatch(interrupted)
+check(string.find(unwritten(), "Workspace.Door (Transparency) unanswered", 1, true) ~= nil,
+	"closing still checks edits from the cancelled batch")
 Sync.unwatch()
 check(#warnings == 0, `no warnings: {table.concat(warnings, "; ")}`)
 print("Sync bookkeeping: ok")
@@ -531,3 +553,162 @@ local edit = other.studioOnly({ "Workspace" }, digestOf, files).services[1]
 check(edit.attribute == "Mood" and edit.id == "w", "the service's edit, with its id")
 check(edit.hashes["@"] == hash("aMood=s4:calm"), "and its attributes hashed as the files' state is")
 print("Another tool's Studio: ok")
+
+-- A migrated enum on a model is not a reason to rewrite it. Another property on the
+-- same instance can still differ, and a failed Keep Studio must send that property again.
+local stroke = new("UIStroke", "Outline", { StrokeSizingMode = roblox.Enum.StrokeSizingMode.FixedSize, Thickness = 1 })
+stroke.Parent = workspace
+local outline = {
+	id = "outline",
+	name = "Outline",
+	className = "UIStroke",
+	keys = 0,
+	state = { hash("pStrokeSizingMode=e-1"), hash("pThickness=n1000") },
+	also = { StrokeSizingMode = hash("pStrokeSizingMode=e0") },
+}
+local function match(children)
+	local root = { id = "w", name = "Workspace", className = "Workspace", ignoreUnknownInstances = true, children = children or { outline } }
+	local _, found = other.hydrate({ root }, { { "StrokeSizingMode", "Thickness" } })
+	return found
+end
+check(#match().differs == 0, "an old UIStroke token reads as the default")
+-- Edit mode can reconnect after play with same-named children in a different order.
+local thick = new("UIStroke", "Outline", { StrokeSizingMode = roblox.Enum.StrokeSizingMode.FixedSize, Thickness = 3 })
+thick.Parent = workspace
+local second = table.clone(outline)
+second.id = "thick"
+second.state = { outline.state[1], hash("pThickness=n3000") }
+check(#match({ second, outline }).differs == 0, "migrated siblings match by the remaining properties on reconnect")
+thick.Parent = nil
+stroke.Thickness = 2
+local apart = match()
+check(#apart.differs == 1 and apart.details[1].property == "Thickness" and apart.details[1].studio == "n2000",
+	"the real difference names the property and its reading")
+local function keep()
+	other.resolve({ keep = "studio", send = { "outline" } })
+end
+-- The command deadline can interrupt a yielding send. It must release the batch
+-- so the next attempt can run, even though the cancelled worker never returns.
+other.watch(function()
+	coroutine.yield()
+end)
+local worker = coroutine.create(keep)
+check(coroutine.resume(worker) and coroutine.status(worker) == "suspended", "waiting for the write")
+coroutine.close(worker)
+other.cancelBatch(worker)
+check(other.takeRematch() ~= nil and not other.isWatching(), "a timed-out batch matches again")
+match()
+local batchesSent = 0
+local function write(changes)
+	check(#changes == 1 and changes[1].id == "outline" and changes[1].model == "model", "sent the changed properties")
+	batchesSent += 1
+	return { unwritten = if batchesSent == 1 then { 1 } else {} }
+end
+other.watch(write)
+check(not pcall(keep) and other.takeRematch() ~= nil, "a refused write needs a fresh comparison")
+match()
+other.watch(write)
+keep()
+check(batchesSent == 2, "the retry includes the property model")
+other.unwatch()
+
+-- A service edit has a copy for its attributes and a separate marker for its properties.
+-- The marker is deliberately unwritable. A project override stays in Studio too.
+workspace.Gravity = 150
+local service = {
+	id = "w", name = "Workspace", className = "Workspace", ignoreUnknownInstances = true,
+	keys = 1, state = { hash("pGravity=n196200") }, children = { outline },
+}
+local _, pending = other.hydrate({ service }, { { "StrokeSizingMode", "Thickness" }, { "Gravity" } })
+check(#pending.differs == 2, "the service and a project property differ")
+other.watch(function(changes)
+	local unwritten, studioOnly = {}, {}
+	for index, change in changes do
+		if change.id == "outline" then
+			table.insert(unwritten, index)
+			table.insert(studioOnly, index)
+		elseif change.id == "w" and change.model == nil then
+			table.insert(unwritten, index)
+		end
+	end
+	check(#unwritten == 2 and #studioOnly == 1, "both permanent refusals were sent")
+	return { unwritten = unwritten, studioOnly = studioOnly }
+end)
+other.resolve({ keep = "studio", send = { "w", "outline" } })
+check(other.isWatching() and other.takeRematch() == nil, "permanent refusals do not restart the choice")
+other.unwatch()
+
+-- A JSON module's Source and an addition in compiler output have no writable
+-- counterpart. The addition will never get an id, but an unexplained missing id must retry.
+local output = new("Folder", "Output")
+output.Parent = workspace
+new("ModuleScript", "Data", { Source = "return 2" }).Parent = output
+new("ModuleScript", "Old", { Source = "return true" }).Parent = output
+local folder = { id = "output", name = "Output", className = "Folder", children = {
+	{ id = "data", name = "Data", className = "ModuleScript", hash = hash("return 1") },
+} }
+local differences = match({ folder })
+check(differences.differs[1] == "data" and #differences.extra == 1, "the module and extra are both listed")
+local function keepOutput()
+	other.resolve({ keep = "studio", send = { "data" }, extra = { differences.extra[1].key } })
+end
+other.watch(function(changes)
+	for index, change in changes do
+		if change.kind == "source" then
+			-- No ids and no refusal for the addition.
+			return { unwritten = { index }, studioOnly = { index } }
+		end
+	end
+end)
+check(not pcall(keepOutput) and other.takeRematch() ~= nil, "an unexplained missing id still rematches")
+differences = match({ folder })
+other.watch(function(changes)
+	local studioOnly = {}
+	for index, change in changes do
+		if (change.kind == "source" and change.id == "data") or (change.kind == "added" and change.parent == "output") then
+			table.insert(studioOnly, index)
+		end
+	end
+	check(#studioOnly == 2, "sent the generated module and the addition")
+	return { unwritten = studioOnly, studioOnly = studioOnly }
+end)
+keepOutput()
+check(other.isWatching() and other.takeRematch() == nil, "a generated module and a refused addition stay in Studio")
+other.unwatch()
+
+-- A target outside sync stays in Studio. One added by the same batch can now be written.
+local vehicle = new("Model", "Vehicle")
+vehicle.Parent = workspace
+local wheel = new("Part", "Wheel")
+local vehicleNode = { id = "vehicle", name = "Vehicle", className = "Model", refs = { PrimaryPart = "" } }
+vehicle.PrimaryPart = wheel
+local function keepVehicle()
+	local found = match({ vehicleNode })
+	check(found.differs[1] == "vehicle", "the reference differs from files")
+	other.watch(function(changes)
+		local reply = { adopted = {}, unwritten = {}, studioOnly = {} }
+		for i, change in changes do
+			if change.kind == "added" then
+				table.insert(reply.adopted, { change = i, ids = { "wheel" } })
+			elseif change.kind == "refs" and change.refs[1].unsynced then
+				table.insert(reply.unwritten, i)
+				table.insert(reply.studioOnly, i)
+			elseif change.kind == "refs" then
+				check(change.refs[1].target == "wheel", "the reference names the adopted target")
+				vehicleNode.refs.PrimaryPart = "wheel"
+			end
+		end
+		return reply
+	end)
+	other.resolve({ keep = "studio", send = { "vehicle" }, extra = if found.extra[1] then { found.extra[1].key } else {} })
+end
+keepVehicle()
+check(other.isWatching() and other.takeRematch() == nil, "a target outside sync does not restart the choice")
+other.unwatch()
+wheel.Parent = vehicle
+check(not pcall(keepVehicle) and other.takeRematch() ~= nil, "a newly adopted target makes the reference retryable")
+vehicleNode.children = { { id = "wheel", name = "Wheel", className = "Part" } }
+keepVehicle()
+check(vehicleNode.refs.PrimaryPart == "wheel", "the next write saved the reference")
+other.unwatch()
+print("Initial comparison and Keep Studio: ok")

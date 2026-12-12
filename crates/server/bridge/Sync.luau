@@ -65,7 +65,14 @@ local MAX_LISTED = 1000
 
 export type Counts = { matched: number, missing: number, extra: number }
 -- `capped`: a list stopped at MAX_LISTED, so more divergences remain than it names.
-export type Diverged = { differs: { string }, missing: { string }, extra: { any }, capped: boolean? }
+type Difference = { id: string, property: string, studio: string? }
+export type Diverged = {
+	differs: { string },
+	details: { Difference }?,
+	missing: { string },
+	extra: { any },
+	capped: boolean?,
+}
 
 local Sync = {}
 
@@ -76,9 +83,9 @@ local idOf: { [Instance]: string } = {}
 local owned: { [string]: boolean }? = nil
 -- Studio-only instances the last hydrate found where files own the children, by key, until resolved.
 local extras: { [string]: Instance } = {}
--- Ids whose properties, attributes or tags the last hydrate found apart from the files', until
--- resolved: Keep Studio sends them back.
-local statesDiffer: { [string]: boolean } = {}
+-- First property that differed, or "@" when only attributes or tags differed.
+-- Keep Studio sends the copy and only reports a service property if one really differed.
+local statesDiffer: { [string]: string } = {}
 -- A service's own properties and attributes ("@" and its name), by name (see stateOf).
 type ServiceState = { [string]: any }
 -- What this Studio opened Hangar's build with (bridge 21, Sync.studioOnly), taken once per place by
@@ -569,8 +576,10 @@ local added: { [Instance]: boolean } = {}
 -- move sends them again.
 local refused: { [Instance]: boolean } = {}
 local scheduled = false
--- While a batch waits for Hangar's answer: the next goes after it, with the ids it gives.
-local sending = false
+-- Serialization yields too. Only the thread building this batch can send it and take its answer.
+local sending: thread? = nil
+-- The command can be cancelled even after edits have left the queue, before a reply.
+local keepSending: (() -> ())? = nil
 -- What Hangar wrote from the files while a batch waited for its answer, by id (see noteWrites).
 local writtenMeanwhile: { [string]: { [string]: boolean } } = {}
 -- When the batch waiting to go saw its first edit, and its last.
@@ -581,7 +590,7 @@ local edits = 0
 local historyConnections: { RBXScriptConnection } = {}
 -- Why this Studio's map can no longer be trusted, for the bridge's next poll (Sync.takeRematch).
 local rematchWhy: string? = nil
-local flush: () -> boolean
+local flush: (resolving: { [Instance]: boolean }?) -> boolean
 
 local function isOwned(instance: Instance): boolean
 	local id = idOf[instance]
@@ -1450,6 +1459,17 @@ local function noteWrites(reply: any, changes: { any }, sent: { [number]: Sent }
 	end
 end
 
+local function keepDirty(instance: Instance, what: Dirty, why: Why)
+	if what.name then
+		keepUnwritten(instance, { Name = true }, "name", why)
+	end
+	if what.source then
+		keepUnwritten(instance, { Source = true }, "source", why)
+	end
+	keepUnwritten(instance, what.props or {}, "properties", why)
+	keepUnwritten(instance, what.refs or {}, "refs", why)
+end
+
 -- What changed of synced instances and waits to be sent is noted in the close record as not
 -- written, for `why`, and leaves the queue, so closing never loses it: "unsent" with two-way sync
 -- off (Sync.watch without a sender), "unanswered" when a batch before it went unanswered and
@@ -1457,14 +1477,7 @@ end
 -- synced nor in the place it opened (see Sync.studioOnly).
 local function keepQueued(why: Why)
 	for instance, what in dirty do
-		if what.name then
-			keepUnwritten(instance, { Name = true }, "name", why)
-		end
-		if what.source then
-			keepUnwritten(instance, { Source = true }, "source", why)
-		end
-		keepUnwritten(instance, what.props or {}, "properties", why)
-		keepUnwritten(instance, what.refs or {}, "refs", why)
+		keepDirty(instance, what, why)
 	end
 	for instance in relocated do
 		if instance.Parent ~= parentAt[instance] then
@@ -1534,22 +1547,30 @@ local function waiting(): boolean
 	return false
 end
 
--- Send what changed since the last batch, unless one is on its way: then this goes after it. With
--- two-way sync off, only note it (see keepQueued). Answers false when Hangar did not answer the
--- batch it sent (this Studio then matches again).
-flush = function(): boolean
-	scheduled = false
-	local sender = send
-	if not watching or sending then
-		return true
-	elseif not sender then
-		keepQueued("unsent")
-		return true
-	end
+local function sendBatch(sender: (changes: { any }) -> any?, resolving: { [Instance]: boolean }?): boolean
 	local changes = {}
 	local instancesOf: { [number]: { Instance } } = {}
 	local additions: { [number]: boolean } = {}
 	local sent: { [number]: Sent } = {}
+	local unsynced: { { change: number, target: Instance } } = {}
+	local preparing: Instance? = nil
+	local edit: Dirty? = nil
+	local function keepSent()
+		-- Serialization can yield with one move or edit between the queue and `sent`.
+		if preparing then
+			if edit then
+				keepDirty(preparing, edit, "unanswered")
+			else
+				keepUnwritten(preparing, { Parent = true }, "moved", "unanswered")
+			end
+		end
+		local all = {}
+		for index in sent do
+			table.insert(all, index)
+		end
+		noteWrites({ unwritten = all }, changes, sent, "unanswered")
+	end
+	keepSending = keepSent
 	-- Refused new instances that were renamed or moved go again.
 	for instance in refused do
 		local what = dirty[instance]
@@ -1577,6 +1598,7 @@ flush = function(): boolean
 		end
 		relocated[instance] = nil
 		if id and parent ~= parentAt[instance] then
+			preparing = instance
 			local parentId = if parent then idOf[parent] else nil
 			local model = if parentId
 					and connections[parent :: Instance]
@@ -1597,6 +1619,7 @@ flush = function(): boolean
 				sent[#changes] = { instance = instance, keys = { Parent = true }, writes = { ["!"] = true } }
 				forget(instance)
 			end
+			preparing = nil
 		end
 	end
 	for instance in added do
@@ -1624,6 +1647,7 @@ flush = function(): boolean
 	for instance, what in dirty do
 		local id = idOf[instance]
 		if id then
+			preparing, edit = instance, what
 			dirty[instance] = nil
 			if what.name then
 				table.insert(changes, { kind = "name", id = id, name = instance.Name })
@@ -1653,6 +1677,9 @@ flush = function(): boolean
 						table.insert(refs, { name = name })
 					elseif ok and typeof(value) == "Instance" then
 						local target = idOf[value]
+						if not target and resolving and resolving[instance] then
+							table.insert(unsynced, { change = #changes + 1, target = value })
+						end
 						table.insert(refs, { name = name, target = target, unsynced = if target then nil else true })
 					end
 				end
@@ -1665,23 +1692,17 @@ flush = function(): boolean
 					sent[#changes] = { instance = instance, keys = names }
 				end
 			end
+			preparing, edit = nil, nil
 		end
 	end
 	if #changes == 0 then
 		return true
 	end
-	sending = true
-	table.clear(writtenMeanwhile)
 	local answered, reply = pcall(sender, changes)
-	sending = false
 	if not answered or type(reply) ~= "table" then
 		-- Hangar may have written them and given ids this Studio never heard. Whether it did, closing
 		-- has it check against the files (see Sync.studioOnly); until then each counts as not written.
-		local all = {}
-		for index in sent do
-			table.insert(all, index)
-		end
-		noteWrites({ unwritten = all }, changes, sent, "unanswered")
+		keepSent()
 		-- Edits made while it waited, and those held for its ids, never went: noted the same way
 		-- before rematch drops the queue.
 		keepQueued("unanswered")
@@ -1690,11 +1711,77 @@ flush = function(): boolean
 	end
 	adopt(reply, instancesOf, additions)
 	noteWrites(reply, changes, sent, "refused")
+	if resolving then
+		-- Keep permanent refusals in the close record. Retrying them cannot help.
+		local studioOnly: { [number]: boolean } = {}
+		for _, index in if type(reply.studioOnly) == "table" then reply.studioOnly else {} do
+			studioOnly[index] = true
+		end
+		-- An addition in this batch may just have given a reference target its first id.
+		-- Rematch so the retry can send that id instead of leaving the old reference in files.
+		for _, ref in unsynced do
+			if idOf[ref.target] then
+				studioOnly[ref.change] = nil
+			end
+		end
+		for _, index in if type(reply.unwritten) == "table" then reply.unwritten else {} do
+			local entry, list = sent[index], instancesOf[index]
+			if studioOnly[index] then
+				if list and resolving[list[1]] then
+					resolving[list[1]] = false -- This addition cannot get a file id.
+				end
+			elseif (entry and resolving[entry.instance] and next(entry.keys) ~= nil) or (list and resolving[list[1]]) then
+				-- Other changes in this same batch may have succeeded. Recheck before retrying.
+				keepQueued("unanswered")
+				rematch("Hangar could not write all the selected Studio edits")
+				return false
+			end
+		end
+	end
 	-- What waited on an id it now has, or on this batch, goes in the next one.
 	if waiting() then
 		schedule()
 	end
 	return true
+end
+
+local function finishBatch(interrupted: boolean)
+	local keep = keepSending
+	sending, keepSending = nil, nil
+	if interrupted and keep then
+		keep()
+	end
+end
+
+-- A scheduled flush cannot take half a Keep Studio batch while Studio serializes the rest.
+flush = function(resolving: { [Instance]: boolean }?): boolean
+	scheduled = false
+	local sender = send
+	if not watching or sending then
+		return true
+	elseif not sender then
+		keepQueued("unsent")
+		return true
+	end
+	sending = coroutine.running()
+	table.clear(writtenMeanwhile)
+	local ok, wrote = pcall(sendBatch, sender, resolving)
+	finishBatch(not ok)
+	if not ok then
+		keepQueued("unanswered")
+		rematch("Studio failed to prepare its edits")
+		error(wrote, 0)
+	end
+	return wrote
+end
+
+-- A cancelled thread cannot release its batch. Its request may already have reached Hangar.
+function Sync.cancelBatch(worker: thread)
+	if sending == worker then
+		finishBatch(true)
+		keepQueued("unanswered")
+		rematch("Studio timed out sending its edits")
+	end
 end
 
 local function watchTag(tag: string)
@@ -2075,9 +2162,23 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 	local found: { [string]: Instance } = {}
 	local ownedFound: { [string]: boolean } = {}
 	local counts = { matched = 0, missing = 0, extra = 0 }
-	local diverged: Diverged = { differs = {}, missing = {}, extra = {} }
+	local details: { Difference } = {}
+	local diverged: Diverged = { differs = {}, details = details, missing = {}, extra = {} }
+	-- Give one example per listed instance. Never copy text, asset URLs, script contents
+	-- or attributes to the poll. Numeric readings use the same units as the hash.
+	local function example(id: string, hit: Instance, property: string)
+		local entry: Difference = { id = id, property = property }
+		if property ~= "Source" and property ~= "@" then
+			local ok, value = read(hit, property)
+			local text = if ok then canonical(value) else "?"
+			if #text <= 120 and string.match(text, "^[tfnebcvurq][%d,/-]*$") then
+				entry.studio = text
+			end
+		end
+		table.insert(details, entry)
+	end
 	local foundExtras: { [string]: Instance } = {}
-	local statesFound: { [string]: boolean } = {}
+	local statesFound: { [string]: string } = {}
 	local refsFound: { [string]: { [string]: boolean } } = {}
 	-- Matched nodes with references (bridge 21), compared once every id is matched.
 	local referrers: { { node: any, instance: Instance } } = {}
@@ -2195,6 +2296,25 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 			end
 			planned[index] = { kind = kind, state = state, hit = hit }
 		end
+		-- Studio can migrate legacy enum tokens on load. Match that state through the same
+		-- index before falling back to child order, without taking any exact match away.
+		for index, node in ipairs(nodes) do
+			local plan = planned[index]
+			if not plan.hit and plan.kind and plan.state and type(node.also) == "table" then
+				local cursor = byKind[plan.kind]
+				if cursor and #cursor.list > 1 then
+					local migrated = table.clone(plan.state)
+					for i, key in sets[node.keys].keys do
+						migrated[i] = node.also[key] or migrated[i]
+					end
+					local hit = exact(plan.kind, node, migrated)
+					if hit then
+						claimed[hit] = true
+						plan.hit = hit
+					end
+				end
+			end
+		end
 		for index, node in ipairs(nodes) do
 			local plan = planned[index]
 			local hit = plan.hit
@@ -2211,10 +2331,12 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 				if node.ignoreUnknownInstances == true then
 					ownedFound[node.id] = true
 				end
-				local differs = false
+				local difference: string? = nil
 				if type(node.hash) == "number" and hit:IsA("LuaSourceContainer") then
 					local ok, source = read(hit, "Source")
-					differs = ok and type(source) == "string" and sourceHash(source) ~= node.hash
+					if ok and type(source) == "string" and sourceHash(source) ~= node.hash then
+						difference = "Source"
+					end
 				end
 				local keys, state = keysOf(node), plan.state
 				if keys and state then
@@ -2224,14 +2346,25 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 						local ok, got = pcall(hashesOf, hit, keys)
 						hashes = if ok then got else nil
 					end
-					local mask = if hashes then comparable(hashes, state) else {}
-					if not agrees(mask, state, mask) then
-						differs = true
-						statesFound[node.id] = true
+					if hashes then
+						-- Exact matches already got first choice of same-named siblings.
+						-- Some old model tokens also load as the class default.
+						local also = if type(node.also) == "table" then node.also else nil
+						for index, key in keys do
+							local hash = hashes[index]
+							if hash and state[index] and hash ~= state[index] and not (also and hash == also[key]) then
+								difference = difference or key
+								statesFound[node.id] = key
+								break
+							end
+						end
 					end
 				end
-				if differs then
+				if difference then
 					listedDiffers[node.id] = listed(diverged.differs, node.id)
+					if listedDiffers[node.id] then
+						example(node.id, hit, difference)
+					end
 				end
 				-- A reference the files set once but no longer do is nil in them: Studio still has the
 				-- Rojo_Target_ attribute their build or patch gave it, and they name none there.
@@ -2290,6 +2423,9 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 					refsFound[node.id] = apart
 					if not listedDiffers[node.id] then
 						listedDiffers[node.id] = listed(diverged.differs, node.id)
+						if listedDiffers[node.id] then
+							example(node.id, instance, property)
+						end
 					end
 				end
 			end
@@ -2757,22 +2893,29 @@ function Sync.resolve(args: any): any
 		end)
 		return { kept = "files" }
 	elseif args.keep == "studio" then
+		while sending do
+			task.wait()
+		end
 		if not watching or not send then
 			error("Two-way sync is not running in this Studio", 0)
 		end
-		for _, id in ipairs(if type(args.send) == "table" then args.send else {}) do
+		local resolving: { [Instance]: boolean } = {}
+		local changed = if type(args.send) == "table" then args.send else {}
+		local extra = if type(args.extra) == "table" then args.extra else {}
+		for _, id in ipairs(changed) do
 			local instance = if type(id) == "string" then ids[id] else nil
 			if instance then
+				resolving[instance] = true
 				local entry: Dirty = dirty[instance] or {}
 				local differs = statesDiffer[id]
-				entry.source = true
+				entry.source = instance:IsA("LuaSourceContainer")
 				if differs then
 					local keys = entry.props or {}
 					keys["*"] = true
 					entry.props = keys
 				end
 				-- A service's own properties are named as not written, so the user hears it.
-				entry.service = (differs and instance.Parent == game) or entry.service
+				entry.service = (differs ~= nil and differs ~= "@" and instance.Parent == game) or entry.service
 				if refsDiffer[id] then
 					local refs = entry.refs or {}
 					for name in refsDiffer[id] do
@@ -2780,26 +2923,36 @@ function Sync.resolve(args: any): any
 					end
 					entry.refs = refs
 				end
-				statesDiffer[id] = nil
-				refsDiffer[id] = nil
 				dirty[instance] = entry
 			end
 		end
-		for _, key in ipairs(if type(args.extra) == "table" then args.extra else {}) do
+		for _, key in ipairs(extra) do
 			local instance = if type(key) == "string" then extras[key] else nil
 			if instance and instance.Parent then
-				extras[key] = nil
+				resolving[instance] = true
 				added[instance] = true
 				for _, each in preorder(instance) do
 					watchOne(each)
 				end
 			end
 		end
-		while sending do
-			task.wait()
+		if not flush(resolving) then
+			error("Hangar could not confirm all the selected Studio edits. Check sync status and the sync log.", 0)
 		end
-		if not flush() then
-			error("Hangar did not answer this Studio's edits, so Studio's side was not written", 0)
+		for _, key in ipairs(extra) do
+			local instance = extras[key]
+			if instance and instance.Parent and resolving[instance] and not idOf[instance] then
+				keepQueued("unanswered")
+				rematch("Studio could not send a selected addition")
+				error("A selected addition did not reach the files. Check sync status and the sync log.", 0)
+			end
+		end
+		for _, id in ipairs(changed) do
+			statesDiffer[id] = nil
+			refsDiffer[id] = nil
+		end
+		for _, key in ipairs(extra) do
+			extras[key] = nil
 		end
 		return { kept = "studio" }
 	end

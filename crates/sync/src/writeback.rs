@@ -200,6 +200,8 @@ pub struct WriteBack {
     /// roblox-ts output, which come back with every edit there (a lighting plugin, a script's
     /// loop): the host logs each once per Studio session, but tells an agent's call every time.
     pub declared: Vec<Skipped>,
+    /// Unwritten changes that can only stay in Studio. Retrying them cannot help.
+    pub studio_only: Vec<usize>,
     /// The changes (by index) not written whole: refused, or with something left out. A file that
     /// failed belongs to no one change, so then every change counts. Studio keeps such an edit
     /// until its files write that instance (see `opened` in Sync.luau), so closing never loses it.
@@ -208,7 +210,7 @@ pub struct WriteBack {
 
 impl WriteBack {
     /// The answer to the bridge that sent the changes: `{ revision, remap, adopted, skipped,
-    /// unwritten }`, changes counted from 1.
+    /// unwritten, studioOnly }`, changes counted from 1.
     pub fn reply(&self) -> Value {
         let skipped = self.skipped.iter().chain(&self.declared);
         json!({
@@ -217,6 +219,7 @@ impl WriteBack {
             "adopted": self.adopted.iter().map(|(change, ids)| json!({ "change": change + 1, "ids": ids })).collect::<Vec<_>>(),
             "skipped": skipped.map(|s| format!("{}: {}", s.instance, s.reason)).collect::<Vec<_>>(),
             "unwritten": self.unwritten.iter().map(|change| change + 1).collect::<Vec<_>>(),
+            "studioOnly": self.studio_only.iter().map(|change| change + 1).collect::<Vec<_>>(),
         })
     }
 }
@@ -233,14 +236,22 @@ impl Tree {
     ) -> WriteBack {
         let mut plan = Plan::new(self);
         let mut unwritten = Vec::new();
+        let mut studio_only = Vec::new();
         for (index, change) in changes.iter().enumerate() {
-            if !plan.change(index, change) {
+            let before = plan.skipped.len() + plan.in_project.len();
+            plan.retry = false;
+            plan.change(index, change);
+            if plan.skipped.len() + plan.in_project.len() > before {
                 unwritten.push(index);
+                if !plan.retry {
+                    studio_only.push(index);
+                }
             }
         }
-        let (declared, forgotten) = (std::mem::take(&mut plan.in_project), std::mem::take(&mut plan.forgotten));
         let refused = plan.skipped.len();
-        let (ops, follows, siblings, mut skipped) = plan.finish();
+        plan.retry = false;
+        let ops = plan.finish();
+        let Plan { follows, siblings, mut skipped, in_project: declared, forgotten, mut retry, .. } = plan;
         let base = self.project_file.parent().unwrap_or(Path::new("")).to_path_buf();
         let mut run = Run {
             journal: journal.map(|root| Journal::new(root, &base)),
@@ -253,10 +264,19 @@ impl Tree {
         };
         for op in ops {
             if let Err((path, error)) = run.run(op) {
+                retry = true;
                 skipped.push(Skipped { instance: shown(&run.base, &path), reason: error });
             }
         }
         if skipped.len() > refused {
+            // Model serialization and disk errors have no single change index. A format
+            // omission alone cannot make a retryable change succeed, or the reverse.
+            if retry {
+                studio_only.clear();
+            } else {
+                studio_only.extend((0..changes.len()).filter(|i| unwritten.binary_search(i).is_err()));
+                studio_only.sort_unstable();
+            }
             unwritten = (0..changes.len()).collect();
         }
         let Run { journal, files, touched, rewritten, .. } = run;
@@ -269,7 +289,7 @@ impl Tree {
         }
         let patch = if touched.is_empty() { None } else { self.refresh(&touched) };
         let (remap, adopted) = self.follow(follows, siblings);
-        WriteBack { patch, remap, adopted, files, skipped, declared, unwritten }
+        WriteBack { patch, remap, adopted, files, skipped, declared, studio_only, unwritten }
     }
 
     /// Find where renamed, moved and added instances ended up in the refreshed tree, and where the
@@ -288,13 +308,17 @@ impl Tree {
         // New ids of what arrived under a parent, which no sibling there had before.
         let mut arrived: HashSet<Id> = HashSet::new();
         let translate = |remap: &HashMap<Id, Id>, id: &Id| remap.get(id).cloned().unwrap_or_else(|| id.clone());
-        // Each parent's child ids, worked out once: a paste of many instances follows each.
-        let mut ids_of: HashMap<Id, Vec<Id>> = HashMap::new();
+        // Consume each arrival once, even when several siblings have the same name and class.
+        let mut arrivals = HashMap::new();
+        let mut take_new = |parent: Id, name: &str, class: &str, before: &HashSet<Id>| {
+            let node = self.node(&parent)?;
+            let children = arrivals.entry(parent).or_insert_with_key(|id| Children::new(node, id, before));
+            children.take(name, class)
+        };
         for follow in moved {
             let Follow::Moved { old, old_id, parent, name, class, before, .. } = follow else { continue };
             let parent = translate(&remap, &parent);
-            let Some(new_id) = self.new_child(&parent, &name, &class, &before, &mut ids_of) else { continue };
-            let Some(new) = self.node(&new_id) else { continue };
+            let Some((new, new_id)) = take_new(parent, &name, &class, &before) else { continue };
             arrived.insert(new_id.clone());
             let mut found = Vec::new();
             match_nodes(&old, &old_id, new, &new_id, &mut found);
@@ -307,35 +331,27 @@ impl Tree {
         for follow in added {
             let Follow::Added { change, parent, shape, before } = follow else { continue };
             let parent = translate(&remap, &parent);
-            let found = self.new_child(&parent, &shape.name, &shape.class, &before, &mut ids_of);
-            arrived.extend(found.clone());
+            let found = take_new(parent, &shape.name, &shape.class, &before);
+            arrived.extend(found.as_ref().map(|(_, id)| id.clone()));
             let mut ids = Vec::new();
-            adopt(&shape, found.as_deref().and_then(|id| Some((self.node(id)?, id))), &mut ids);
+            adopt(&shape, found, &mut ids);
             adopted.push((change, ids));
         }
         for (parent, Siblings { old, gone }) in siblings {
             let now = translate(&remap, &parent);
             let Some(new) = self.node(&now) else { continue };
-            let new_ids = child_ids(&now, &new.children);
-            // The children that stayed, in order by name and class on both sides.
-            let mut stayed: HashMap<(&str, &str), VecDeque<usize>> = HashMap::new();
-            for (i, (child, id)) in new.children.iter().zip(&new_ids).enumerate() {
-                if !arrived.contains(id) {
-                    stayed.entry((child.name.as_str(), child.class.as_str())).or_default().push_back(i);
-                }
-            }
+            let mut stayed = Children::new(new, &now, &arrived);
             for (child, id) in old.children.iter().zip(child_ids(&parent, &old.children)) {
                 if gone.contains(&id) || remap.contains_key(&id) {
                     continue;
                 }
-                let kind = (child.name.as_str(), child.class.as_str());
-                let Some(i) = stayed.get_mut(&kind).and_then(VecDeque::pop_front) else { continue };
+                let Some((after, new_id)) = stayed.take(&child.name, &child.class) else { continue };
                 // The same id: its subtree's ids did not change either.
-                if id == new_ids[i] {
+                if id == new_id {
                     continue;
                 }
                 let mut found = Vec::new();
-                match_nodes(child, &id, &new.children[i], &new_ids[i], &mut found);
+                match_nodes(child, &id, after, &new_id, &mut found);
                 for (old, new) in found {
                     if !remap.contains_key(&old) {
                         remap.insert(old.clone(), new.clone());
@@ -346,24 +362,30 @@ impl Tree {
         }
         (pairs, adopted)
     }
+}
 
-    /// The child of `parent` named `name` of `class` that was not among `before`. `ids_of` keeps
-    /// each parent's child ids once worked out.
-    fn new_child(
-        &self,
-        parent: &str,
-        name: &str,
-        class: &str,
-        before: &HashSet<Id>,
-        ids_of: &mut HashMap<Id, Vec<Id>>,
-    ) -> Option<Id> {
-        let node = self.node(parent)?;
-        let ids = ids_of.entry(parent.to_string()).or_insert_with(|| child_ids(parent, &node.children));
-        node.children
-            .iter()
-            .zip(ids.iter())
-            .find(|(child, id)| child.name == name && child.class == class && !before.contains(*id))
-            .map(|(_, id)| id.clone())
+type ByName<'a> = HashMap<&'a str, VecDeque<(&'a Node, Id)>>;
+
+/// Match siblings in file order without rescanning a whole model for each child.
+#[derive(Default)]
+struct Children<'a> {
+    by_class: HashMap<&'a str, ByName<'a>>,
+}
+
+impl<'a> Children<'a> {
+    fn new(node: &'a Node, id: &str, skip: &HashSet<Id>) -> Self {
+        let mut children = Self::default();
+        for (child, id) in node.children.iter().zip(child_ids(id, &node.children)) {
+            if !skip.contains(&id) {
+                let names = children.by_class.entry(&child.class).or_default();
+                names.entry(&child.name).or_default().push_back((child, id));
+            }
+        }
+        children
+    }
+
+    fn take(&mut self, name: &str, class: &str) -> Option<(&'a Node, Id)> {
+        self.by_class.get_mut(class)?.get_mut(name)?.pop_front()
     }
 }
 
@@ -381,17 +403,10 @@ fn match_nodes(old: &Node, old_id: &str, new: &Node, new_id: &str, out: &mut Vec
     if old_id != new_id {
         out.push((old_id.to_string(), new_id.to_string()));
     }
-    let new_ids = child_ids(new_id, &new.children);
-    let mut claimed = vec![false; new.children.len()];
+    let mut children = Children::new(new, new_id, &HashSet::new());
     for (child, child_id) in old.children.iter().zip(child_ids(old_id, &old.children)) {
-        let hit = new
-            .children
-            .iter()
-            .enumerate()
-            .find(|(i, c)| !claimed[*i] && c.name == child.name && c.class == child.class);
-        if let Some((i, new_child)) = hit {
-            claimed[i] = true;
-            match_nodes(child, &child_id, new_child, &new_ids[i], out);
+        if let Some((new_child, id)) = children.take(&child.name, &child.class) {
+            match_nodes(child, &child_id, new_child, &id, out);
         }
     }
 }
@@ -413,21 +428,11 @@ fn shape(dom: &WeakDom, r: Ref) -> Shape {
 }
 
 /// The ids of a shape's instances, depth first, matched to the node children by name and class.
-fn adopt(shape: &Shape, found: Option<(&Node, &str)>, out: &mut Vec<Option<Id>>) {
-    out.push(found.map(|(_, id)| id.to_string()));
-    let ids = found.map(|(node, id)| child_ids(id, &node.children)).unwrap_or_default();
-    let mut claimed = vec![false; ids.len()];
+fn adopt(shape: &Shape, found: Option<(&Node, Id)>, out: &mut Vec<Option<Id>>) {
+    let mut children = found.as_ref().map(|(node, id)| Children::new(node, id, &HashSet::new())).unwrap_or_default();
+    out.push(found.map(|(_, id)| id));
     for child in &shape.children {
-        let hit = found.and_then(|(node, _)| {
-            let (i, c) = node
-                .children
-                .iter()
-                .enumerate()
-                .find(|(i, c)| !claimed[*i] && c.name == child.name && c.class == child.class)?;
-            claimed[i] = true;
-            Some((c.as_ref(), ids[i].as_str()))
-        });
-        adopt(child, hit, out);
+        adopt(child, children.take(&child.name, &child.class), out);
     }
 }
 
@@ -549,6 +554,36 @@ const ADD: usize = 1;
 const MOVE: usize = 2;
 const REMOVE: usize = 3;
 
+/// Keep Studio must retry a failed write, but can finish when the file format or
+/// project cannot represent an edit. Keep that distinction independent of the warning.
+enum Refusal {
+    Retry(String),
+    StudioOnly(String),
+    Declared(String),
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self::Retry(reason)
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        Self::Retry(reason.into())
+    }
+}
+
+impl Refusal {
+    fn context(self, prefix: String) -> Self {
+        match self {
+            Self::Retry(reason) => Self::Retry(prefix + &reason),
+            Self::StudioOnly(reason) => Self::StudioOnly(prefix + &reason),
+            Self::Declared(reason) => Self::Declared(prefix + &reason),
+        }
+    }
+}
+
 struct Plan<'a> {
     tree: &'a Tree,
     base: PathBuf,
@@ -564,6 +599,8 @@ struct Plan<'a> {
     follows: Vec<Follow>,
     siblings: BTreeMap<Id, Siblings>,
     skipped: Vec<Skipped>,
+    /// At least one part of the current change failed for a reason a retry could fix.
+    retry: bool,
     /// Refusals that come back with every edit there (see `WriteBack::declared`): a project file
     /// declares it, or it is roblox-ts output.
     in_project: Vec<Skipped>,
@@ -612,6 +649,7 @@ impl<'a> Plan<'a> {
             follows: Vec::new(),
             siblings: BTreeMap::new(),
             skipped: Vec::new(),
+            retry: false,
             in_project: Vec::new(),
             forgotten: Vec::new(),
             metas: HashSet::new(),
@@ -687,9 +725,24 @@ impl<'a> Plan<'a> {
         self.skipped.push(Skipped { instance, reason });
     }
 
-    /// Plan one change. Answers whether it is written whole: nothing of it refused or left out.
-    fn change(&mut self, index: usize, change: &Change) -> bool {
-        let refusals = self.skipped.len() + self.in_project.len();
+    fn refuse(&mut self, instance: String, refusal: Refusal) {
+        match refusal {
+            Refusal::Retry(reason) => {
+                self.retry = true;
+                self.skip(instance, reason);
+            }
+            Refusal::StudioOnly(reason) => self.skip(instance, reason),
+            Refusal::Declared(reason) => {
+                // One line for the compiled folder, however many instances an edit touches.
+                let out = self.tree.compiled.as_deref().filter(|_| reason == COMPILED);
+                let instance = out.map_or(instance, |out| self.shown(out));
+                self.in_project.push(Skipped { instance, reason });
+            }
+        }
+    }
+
+    /// Plan one change, recording refusals in `skipped` or `in_project`.
+    fn change(&mut self, index: usize, change: &Change) {
         let result = match change {
             // Written new from Studio's copy where it moved, which holds these as Studio has them.
             Change::Source { id, .. } | Change::Name { id, .. } | Change::Properties { id, .. }
@@ -705,7 +758,7 @@ impl<'a> Plan<'a> {
             Change::Removed { id } => self.removed(id),
             Change::Moved { id, parent, model } => self.moved(index, id, parent, model),
             Change::Refs { id, refs } => self.refs(id, refs),
-            Change::Left { .. } => Err(LEFT.into()),
+            Change::Left { .. } => Err(Refusal::StudioOnly(LEFT.into())),
         };
         if let Err(reason) = result {
             let at = match self.tree.instance_path(change.id()) {
@@ -721,38 +774,31 @@ impl<'a> Plan<'a> {
                 },
                 _ => at,
             };
-            // roblox-ts output is named once, as its folder, however many instances an edit touches.
-            let compiled = self.tree.compiled.as_deref().filter(|_| reason == COMPILED);
-            let instance = compiled.map_or(instance, |out| self.shown(out));
-            match compiled.is_some() || reason == self.declared() || reason.ends_with(&self.set_there()) {
-                true => self.in_project.push(Skipped { instance, reason }),
-                false => self.skip(instance, reason),
-            }
+            self.refuse(instance, reason);
         }
-        self.skipped.len() + self.in_project.len() == refusals
     }
 
     /// The node and where its content lives.
-    fn locate(&self, id: &str) -> Result<(&'a Node, Where), String> {
+    fn locate(&self, id: &str) -> Result<(&'a Node, Where), Refusal> {
         let tree = self.tree;
         let node = tree.node(id).ok_or("Hangar no longer has this instance")?;
         let owner = node.owner.clone().ok_or("it comes from no file")?;
         if tree.is_compiled(&owner) {
-            return Err(COMPILED.into());
+            return Err(Refusal::Declared(COMPILED.into()));
         }
         let name = file_name(&owner);
         let place = if crate::is_project_file(&name) {
             Where::Project
         } else if !owner.exists() {
             let shown = self.shown(&owner);
-            return Err(match node.declared {
+            return Err(Refusal::Retry(match node.declared {
                 true => format!(
                     "the folder {shown} does not exist; create it ({} maps {} there)",
                     self.shown(&tree.project_file),
                     node.name
                 ),
                 false => format!("{shown} no longer exists"),
-            });
+            }));
         } else if owner.is_dir() {
             Where::Dir(owner)
         } else if node.init {
@@ -777,16 +823,15 @@ impl<'a> Plan<'a> {
             .or_insert_with(|| ModelEdit { root: root.to_string(), ..Default::default() })
     }
 
-    fn declared(&self) -> String {
-        format!("it is declared in {}; change it there", self.shown(&self.tree.project_file))
+    fn declared(&self) -> Refusal {
+        Refusal::Declared(format!("it is declared in {}; change it there", self.shown(&self.tree.project_file)))
     }
 
-    /// How a refusal for a property the project file sets ends.
-    fn set_there(&self) -> String {
-        format!(" is set in {}; change it there", self.shown(&self.tree.project_file))
+    fn set_there(&self, key: &str) -> Refusal {
+        Refusal::Declared(format!("its {key} is set in {}; change it there", self.shown(&self.tree.project_file)))
     }
 
-    fn source(&mut self, id: &str, source: &str) -> Result<(), String> {
+    fn source(&mut self, id: &str, source: &str) -> Result<(), Refusal> {
         let (node, place) = self.locate(id)?;
         if !is_script(&node.class) {
             return Err("it is not a script".into());
@@ -797,7 +842,10 @@ impl<'a> Plan<'a> {
             Where::File(_) | Where::Dir(_) => {
                 let file = node.owner.clone().expect("located");
                 if !is_lua(&file) {
-                    return Err(format!("its source is made from {}, which is not a script file", self.shown(&file)));
+                    return Err(Refusal::StudioOnly(format!(
+                        "its source is made from {}, which is not a script file",
+                        self.shown(&file)
+                    )));
                 }
                 self.push(CONTENT, Op::Write { path: file, bytes: source.as_bytes().to_vec() });
             }
@@ -805,16 +853,16 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    fn properties(&mut self, id: &str, model: Option<&[u8]>) -> Result<(), String> {
+    fn properties(&mut self, id: &str, model: Option<&[u8]>) -> Result<(), Refusal> {
         let (node, place) = self.locate(id)?;
         // A service's own properties come without a copy: Studio cannot make one.
         let Some(model) = model else {
             return Err(match &place {
                 Where::Project => self.declared(),
-                Where::Dir(dir) if value::is_service(&node.class) => format!(
+                Where::Dir(dir) if value::is_service(&node.class) => Refusal::StudioOnly(format!(
                     "Studio cannot copy a service's properties; set them in {}",
                     self.shown(&dir_meta(node, dir))
-                ),
+                )),
                 _ => "Studio could not copy its properties".into(),
             });
         };
@@ -823,17 +871,21 @@ impl<'a> Plan<'a> {
         // A service's attributes and tags come on a stand-in Folder: Studio cannot copy a service.
         let stand_in = value::is_service(&node.class) && copy.class == "Folder";
         if copy.class != node.class.as_str() && !stand_in {
-            return Err(format!("it is a {} in Studio but a {} in files", copy.class, node.class));
+            return Err(Refusal::Retry(format!("it is a {} in Studio but a {} in files", copy.class, node.class)));
         }
         let props = copy.properties.iter().map(|(k, v)| (k.as_str(), v));
-        let changes = changed(node, props.filter(|(k, _)| !stand_in || matches!(*k, "Attributes" | "Tags")));
+        let mut changes = changed(node, props.filter(|(k, _)| !stand_in || matches!(*k, "Attributes" | "Tags")));
+        // A project override must not prevent the same copy's other properties reaching its $path.
+        if let Some((key, _)) = changes.iter().find(|(key, _)| node.project_props.contains(key)) {
+            let refusal = self.set_there(key);
+            changes.retain(|(key, _)| !node.project_props.contains(key));
+            if changes.is_empty() || matches!(place, Where::Project) {
+                return Err(refusal);
+            }
+            self.refuse(self.tree.instance_path(id).unwrap_or_else(|| node.name.clone()), refusal);
+        }
         if changes.is_empty() {
             return Ok(());
-        }
-        // A project node with a `$path` keeps its properties in that path's meta file, except
-        // what the project node sets itself.
-        if let Some((key, _)) = changes.iter().find(|(key, _)| node.project_props.contains(key)) {
-            return Err(format!("its {key}{}", self.set_there()));
         }
         match place {
             Where::Model { file, root } => drop(self.model(&file, &root).props.insert(id.into(), changes)),
@@ -959,7 +1011,7 @@ impl<'a> Plan<'a> {
         out
     }
 
-    fn name(&mut self, id: &str, new: &str) -> Result<(), String> {
+    fn name(&mut self, id: &str, new: &str) -> Result<(), Refusal> {
         let (node, place) = self.locate(id)?;
         if node.declared {
             return Err(self.declared());
@@ -1044,7 +1096,7 @@ impl<'a> Plan<'a> {
         self.follows.push(Follow::Moved { old, old_id, parent, name, class, before, depth });
     }
 
-    fn removed(&mut self, id: &str) -> Result<(), String> {
+    fn removed(&mut self, id: &str) -> Result<(), Refusal> {
         let (node, place) = self.locate(id)?;
         if node.declared {
             return Err(self.declared());
@@ -1078,7 +1130,7 @@ impl<'a> Plan<'a> {
         found.map(|former| former.form)
     }
 
-    fn added(&mut self, index: usize, parent: &str, model: &[u8], holds: bool) -> Result<(), String> {
+    fn added(&mut self, index: usize, parent: &str, model: &[u8], holds: bool) -> Result<(), Refusal> {
         let mut dom = read_model(model)?;
         strip_markers(&mut dom);
         let root = dom.root().children()[0];
@@ -1087,7 +1139,8 @@ impl<'a> Plan<'a> {
         let made = match place {
             Where::Dir(dir) => self.create(&dir, &dom, root, holds),
             Where::File(file) if is_lua(&file) && is_script(&parent_node.class) => {
-                self.convert(parent, parent_node, &file).and_then(|dir| self.create(&dir, &dom, root, holds))
+                let dir = self.convert(parent, parent_node, &file)?;
+                self.create(&dir, &dom, root, holds)
             }
             Where::Model { file, root: model_root } => {
                 let binary = !file_name(&file).ends_with(".model.json");
@@ -1102,12 +1155,22 @@ impl<'a> Plan<'a> {
                 self.model(&file, &model_root).added.entry(parent.into()).or_default().push((node, None));
                 Ok(())
             }
-            Where::Project => Err(format!("its parent is declared in {}", self.shown(&self.tree.project_file))),
-            Where::File(file) => Err(format!("its parent comes from {}, which holds no children", self.shown(&file))),
+            Where::Project => {
+                return Err(Refusal::StudioOnly(format!(
+                    "its parent is declared in {}",
+                    self.shown(&self.tree.project_file)
+                )));
+            }
+            Where::File(file) => {
+                return Err(Refusal::StudioOnly(format!(
+                    "its parent comes from {}, which holds no children",
+                    self.shown(&file)
+                )));
+            }
         };
         if let Err(error) = made {
             self.back_to(mark);
-            return Err(error);
+            return Err(error.into());
         }
         self.shifts(parent, None);
         let before = self.child_set(parent);
@@ -1128,7 +1191,7 @@ impl<'a> Plan<'a> {
     /// Rojo keeps references: between instances of one binary model file, the file's own; any
     /// other as a `Rojo_Target_<Property>` attribute naming the target's id (see `rojo_id`). What
     /// cannot be written is skipped with why.
-    fn refs(&mut self, id: &str, refs: &[(String, RefTarget)]) -> Result<(), String> {
+    fn refs(&mut self, id: &str, refs: &[(String, RefTarget)]) -> Result<(), Refusal> {
         let (node, place) = self.locate(id)?;
         let at = self.tree.instance_path(id).unwrap_or_else(|| id.to_string());
         let binary = match place {
@@ -1137,7 +1200,7 @@ impl<'a> Plan<'a> {
         };
         for (name, target) in refs {
             if let Err(reason) = self.reference(id, node, binary.as_ref(), name, target) {
-                self.skip(at.clone(), reason);
+                self.refuse(at.clone(), reason);
             }
         }
         Ok(())
@@ -1151,9 +1214,11 @@ impl<'a> Plan<'a> {
         binary: Option<&(PathBuf, Id)>,
         name: &str,
         target: &RefTarget,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refusal> {
         let target = match target {
-            RefTarget::Unsynced => return Err(format!("{name} points at an instance that is not synced")),
+            RefTarget::Unsynced => {
+                return Err(Refusal::StudioOnly(format!("{name} points at an instance that is not synced")));
+            }
             RefTarget::Nil => None,
             RefTarget::Synced(target) => Some(target.as_str()),
         };
@@ -1179,7 +1244,7 @@ impl<'a> Plan<'a> {
         let value = match target {
             Some(target) => {
                 let shown = self.tree.instance_path(target).unwrap_or_else(|| target.to_string());
-                Some(self.rojo_id(target).map_err(|why| format!("{name} points at {shown}, {why}"))?)
+                Some(self.rojo_id(target).map_err(|why| why.context(format!("{name} points at {shown}, ")))?)
             }
             None => None,
         };
@@ -1196,31 +1261,31 @@ impl<'a> Plan<'a> {
     /// The id a reference to the node `target` names, as Rojo resolves it: its own (`$id`, a meta
     /// `id` or a `Rojo_Id` attribute), else a new `Rojo_Id` written to its files, made as Rojo's
     /// syncback makes one. The error ends a sentence naming the target.
-    fn rojo_id(&mut self, target: &str) -> Result<String, String> {
+    fn rojo_id(&mut self, target: &str) -> Result<String, Refusal> {
         if let Some(id) = self.new_ids.get(target) {
             return Ok(id.clone());
         }
         let tree = self.tree;
         let node = tree.node(target).ok_or("which Hangar no longer has")?;
         if let Some(reference) = node.reference_id() {
-            return match uses(&tree.root, reference) {
-                1 => Ok(reference.to_string()),
-                _ => Err(format!("whose id {reference} other instances have too")),
-            };
+            if tree.duplicate_ids.contains_key(reference) {
+                return Err(Refusal::Retry(format!("whose id {reference} other instances have too")));
+            }
+            return Ok(reference.to_string());
         }
         let id = UniqueId::now().map_err(|e| format!("which could not get an id: {e}"))?.to_string();
         self.set_attributes(target, vec![("Rojo_Id".into(), Some(id.clone()))])
-            .map_err(|why| format!("which cannot take a Rojo_Id: {why}"))?;
+            .map_err(|why| why.context("which cannot take a Rojo_Id: ".into()))?;
         self.new_ids.insert(target.into(), id.clone());
         Ok(id)
     }
 
     /// Set (or with None remove) Rojo's reference attributes in the files of the instance `id`: its
     /// model file, or its meta file.
-    fn set_attributes(&mut self, id: &str, edits: Vec<(String, Option<String>)>) -> Result<(), String> {
+    fn set_attributes(&mut self, id: &str, edits: Vec<(String, Option<String>)>) -> Result<(), Refusal> {
         let (node, place) = self.locate(id)?;
         if node.project_props.iter().any(|key| key == "Attributes") {
-            return Err(format!("its $attributes{}", self.set_there()));
+            return Err(self.set_there("$attributes"));
         }
         let meta = match place {
             Where::Model { file, root } => {
@@ -1239,15 +1304,15 @@ impl<'a> Plan<'a> {
 
     /// Turn a script file into a directory with an init file, so it can hold children:
     /// `Door.server.luau` becomes `Door/init.server.luau` (its meta file `Door/init.meta.json`).
-    fn convert(&mut self, id: &str, node: &Node, file: &Path) -> Result<PathBuf, String> {
+    fn convert(&mut self, id: &str, node: &Node, file: &Path) -> Result<PathBuf, Refusal> {
         if let Some(dir) = self.converted.get(id) {
             return Ok(dir.clone());
         }
         let dir = file.with_file_name(&node.name);
         let suffix = file_name(file).strip_prefix(node.name.as_str()).map(str::to_string);
-        let suffix = suffix.ok_or("its file name does not start with its name")?;
+        let suffix = suffix.ok_or_else(|| Refusal::StudioOnly("its file name does not start with its name".into()))?;
         if dir.exists() {
-            return Err(format!("{} already exists", self.shown(&dir)));
+            return Err(Refusal::Retry(format!("{} already exists", self.shown(&dir))));
         }
         let to = Some(dir.clone());
         self.push(ADD, Op::Move { from: file.to_path_buf(), dir: to.clone(), name: format!("init{suffix}") });
@@ -1388,7 +1453,7 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    fn moved(&mut self, index: usize, id: &str, parent: &str, model: &[u8]) -> Result<(), String> {
+    fn moved(&mut self, index: usize, id: &str, parent: &str, model: &[u8]) -> Result<(), Refusal> {
         let (node, from) = self.locate(id)?;
         if node.declared {
             return Err(self.declared());
@@ -1439,7 +1504,7 @@ impl<'a> Plan<'a> {
                 false => Ok(()),
             }) {
                 self.back_to(mark);
-                return Err(error);
+                return Err(error.into());
             }
             self.push(MOVE, Op::Move { from: path, dir: Some(dir.clone()), name });
             if file {
@@ -1481,7 +1546,7 @@ impl<'a> Plan<'a> {
     }
 
     /// Every operation in order, with model files rewritten last.
-    fn finish(mut self) -> (Vec<Op>, Vec<Follow>, BTreeMap<Id, Siblings>, Vec<Skipped>) {
+    fn finish(&mut self) -> Vec<Op> {
         let mut models = Vec::new();
         for (file, edit) in std::mem::take(&mut self.models) {
             if self.deleted.contains(&file) {
@@ -1516,7 +1581,7 @@ impl<'a> Plan<'a> {
             };
             match bytes {
                 Ok(bytes) => models.push(Op::Write { path: file, bytes }),
-                Err(error) => self.skip(self.shown(&file), error),
+                Err(error) => self.refuse(self.shown(&file), Refusal::Retry(error)),
             }
         }
         self.renames.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
@@ -1538,7 +1603,7 @@ impl<'a> Plan<'a> {
             _ => true,
         });
         ops.extend(models);
-        (ops, self.follows, self.siblings, self.skipped)
+        ops
     }
 }
 
@@ -1782,7 +1847,10 @@ impl Run<'_> {
                         }
                         FileAction::Wrote
                     }
-                    Err(_) => FileAction::Created,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => FileAction::Created,
+                    // A locked or unreadable file may still be writable. Never overwrite it
+                    // without first reading and journaling its old contents.
+                    Err(error) => return Err(failed(&path)(error)),
                 };
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent).map_err(failed(&path))?;
@@ -2002,12 +2070,6 @@ fn attribute_of<'n>(node: &'n Node, key: &str) -> Option<&'n str> {
     }
 }
 
-/// How many nodes under `node` (it included) have the reference id `reference`.
-fn uses(node: &Node, reference: &str) -> usize {
-    let own = usize::from(node.reference_id() == Some(reference));
-    own + node.children.iter().map(|child| uses(child, reference)).sum::<usize>()
-}
-
 /// A string read back from a binary file as a BinaryString, as text.
 fn text(value: &Variant) -> Variant {
     match value {
@@ -2070,7 +2132,7 @@ fn changed<'v>(node: &Node, copy: impl Iterator<Item = (&'v str, &'v Variant)>) 
         }
         // RunContext may come from a script's file name, so it is written even when default.
         let back = fallback.is_some_and(|d| same(&studio, d)) && key != "RunContext";
-        if back && !carried(class, key) {
+        if back && (!carried(class, key) || node.legacy_default(key)) {
             continue;
         }
         out.push((key.to_string(), (!back).then_some(studio)));

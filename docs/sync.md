@@ -31,8 +31,10 @@ connects.
   watcher per syncing target, builds a target's place file in process (`build_for_studio`, with
   `HangarToken` and `HangarPort` for Studios the app opens, and `HangarBase` for a lane built over
   the published place), sends patches to the target's Studios
-  through the bridge poll, tracks the revision each Studio applied, and writes `sourcemap.json` beside
-  the project file whenever the tree changes. With two-way sync on (per target, on by default) it
+  through the bridge poll, tracks the revision each Studio applied, and keeps `sourcemap.json` beside
+  the project file. The tree tracks its layout separately from Studio's patch revision. Editing
+  script source reuses the map and lookup indexes. Changing which file supplies an instance
+  refreshes them even when Studio already has the right content. With two-way sync on (per target, on by default) it
   writes Studio's edits to files and lists where a Studio and the files disagree. It also runs the
   Studio tools (Luau, playtests, Output, import, select, render) and answers the control API for one
   target (`Attach`). A `Host` (name, label, events, which target a poll belongs to, token activation)
@@ -248,10 +250,13 @@ Bridge 5 adds:
 
   The reply is `{ "revision": 8, "remap": [["old", "new"]], "adopted": [{ "change": 3, "ids":
   ["id", ...] }], "skipped": ["Workspace/Baseplate: it is declared in default.project.json; change
-  it there"], "unwritten": [1] }`. `remap` gives renamed and moved instances their new ids; `adopted`
+  it there"], "unwritten": [1], "studioOnly": [1] }`. `remap` gives renamed and moved instances their new ids; `adopted`
   gives the instances of an `added` change (1-based) their ids, root first, depth first. `unwritten`
   lists the changes (1-based) not written whole: refused, partly left out, or every change when a
-  file failed. Skipped changes stay in Studio; the bridge warns in Output, and in a lane keeps each
+  file failed. `studioOnly` lists the subset the project or file format cannot accept, including
+  generated sources, references outside sync and additions under compiled output.
+  Keep Studio can finish with those edits and service properties still in Studio. A failed
+  write instead causes a fresh comparison. The bridge warns in Output, and in a lane keeps each
   such edit to a synced instance until the files write that instance (see Unsaved).
 
 ## Sync barrier
@@ -386,12 +391,26 @@ files set them. `hydrateKeys` lists each key set, per class: each key as
 `[key, hash]` with the hash it has at the class default, or alone when it has none. A `state` holds
 a hash per key, a run of keys at their default as minus the run's length, and leaves out a run at
 the end, since most of a model file's properties sit at their defaults.
+
+String attributes stored as binary strings hash as Luau strings, with the original byte count and
+bytes. Enum tokens use their signed Luau values. Bridge 22 first pairs same-named siblings by exact
+state, then accepts a second hash in a model node's `also` for two legacy encodings that Studio
+loads as defaults. These are Part.FormFactor 0 read as 1, and UIStroke.BorderStrokePosition or
+UIStroke.StrokeSizingMode -1 read as 0. Keep Studio preserves these original tokens. Other enum
+values and explicit project settings still compare normally.
+
+Bridge 22 includes one example per listed difference in `details`. Each entry names the node
+and property (`@` for attributes or tags), with a short numeric Studio reading when available.
+The host pairs that with the file reading. Text, script sources and attribute contents stay out
+of these diagnostics.
+
 Each list holds 1000 at most, so the poll stays small; the rest are only counted, and the poll says
 `capped`. Once a capped Studio's listed divergences are resolved (files-only ones aside), Hangar
 matches it again, which lists the rest. A poll Hangar refuses as too large (413) is sent again with
 100 of each kind, capped, or without its command result, and the Output says so once. Use files
-waits 2 s longer per MB it sends. The server lists
-them in `Status::diverged` (`Divergence { key, kind, instance, file }`, kind `Differs`, `FilesOnly`
+waits 2 s longer per MB it sends. Keep Studio allows another second per pair of instances to
+serialize, up to 105 s across all Studios, including each bridge's 3 s margin for the reply. The server lists
+them in `Status::diverged` (`Divergence { key, kind, instance, file, detail }`, kind `Differs`, `FilesOnly`
 or `StudioOnly`, key `<bridge>:<id or extra key>`), and holds back Studio's edits to those
 instances until they are resolved. `Server::resolve(target, keys, Keep::Files | Keep::Studio)`
 sends Studio the files' version (each differing instance whole, as a patch's update with its
@@ -402,8 +421,9 @@ does not answer Studio's edits: the resolve fails). Keeping Studio for every
 item leaves files-only items listed, so their files are deleted only when resolved by key. Keeping
 the files first saves Studio's differing scripts (bridge 15 or newer) as `studio-scripts.rbxm` in
 the journal, and changes nothing if it cannot. Keeping Studio is refused
-while two-way sync is off. A Studio that fails keeps its divergences and its choice, and no file
-changes. The list clears on the bridge's next hydrate or when it goes away.
+while two-way sync is off. On failure the host restores the list and the choice. A cancelled or
+partially refused batch may already have written some files. The bridge matches again to find
+what still differs before retrying. The next hydrate replaces the list, as does disconnecting.
 
 ### Two-way switch
 
