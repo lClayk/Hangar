@@ -124,7 +124,7 @@ function FileBlock({ name, children }: { name: string; children: ReactNode }) {
         <Icon name="file" className="size-3" />
         {name}
       </div>
-      <pre className="overflow-hidden font-mono text-[12.5px] leading-[1.75] text-text">{children}</pre>
+      <pre className="overflow-x-auto font-mono text-[clamp(10px,2.7vw,12.5px)] leading-[1.75] text-text">{children}</pre>
     </div>
   );
 }
@@ -136,10 +136,10 @@ function Glow({ on }: { on: boolean }) {
 
 function Line({ n, lit = false, children }: { n: number; lit?: boolean; children: ReactNode }) {
   return (
-    <div className="relative px-4">
+    <div className="relative px-1 sm:px-4">
       <span aria-hidden className="mv absolute inset-0 border-l-2 border-green bg-green/[0.08]" style={{ opacity: lit ? 1 : 0 }} />
-      <span className="relative mr-4 inline-block w-3 select-none text-right text-[#4a4a4a]">{n}</span>
-      <span className="relative whitespace-pre">{children}</span>
+      <span className="relative mr-1 sm:mr-4 inline-block w-3 select-none text-right text-[#4a4a4a]">{n}</span>
+      <span className="relative whitespace-pre-wrap">{children}</span>
     </div>
   );
 }

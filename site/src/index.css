@@ -44,6 +44,8 @@
   }
   body {
     background: #000;
+  }
+  #root {
     overflow-x: clip;
   }
   ::selection {
@@ -54,90 +56,6 @@
     outline-offset: 3px;
     border-radius: 4px;
   }
-}
-
-/* The header's hairline fades in once the page scrolls, on the compositor where supported. */
-@supports (animation-timeline: scroll()) {
-  .header-line {
-    animation: header-line linear both;
-    animation-timeline: scroll();
-    animation-range: 0 96px;
-  }
-  @keyframes header-line {
-    from {
-      opacity: 0;
-    }
-    to {
-      opacity: 1;
-    }
-  }
-}
-
-/* The one load moment: the hero copy settles in once, then its window lights up. */
-@keyframes rise {
-  from {
-    opacity: 0;
-    transform: translateY(12px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-@keyframes light-up {
-  from {
-    opacity: 0.15;
-    transform: translateY(24px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-.rise {
-  animation: rise 800ms var(--ease-arrive) both;
-}
-.rise-2 {
-  animation: rise 800ms 90ms var(--ease-arrive) both;
-}
-.rise-3 {
-  animation: rise 800ms 180ms var(--ease-arrive) both;
-}
-.light-up {
-  animation: light-up 1300ms 280ms var(--ease-arrive) both;
-}
-
-/* A staged product picture lights up the first time it scrolls into view (see useInView). */
-.stage {
-  opacity: 0.15;
-  transform: translateY(32px);
-  transition:
-    opacity 1100ms var(--ease-arrive),
-    transform 1100ms var(--ease-arrive);
-}
-.stage[data-in] {
-  opacity: 1;
-  transform: none;
-}
-.stage-late {
-  opacity: 0;
-  transform: translateY(36px);
-  transition:
-    opacity 1000ms 240ms var(--ease-arrive),
-    transform 1000ms 240ms var(--ease-arrive);
-}
-[data-in] .stage-late {
-  opacity: 1;
-  transform: none;
-}
-
-/* Fades a staged picture into the page at its foot, or at its foot and right edge. */
-@utility fade-foot {
-  mask-image: linear-gradient(to bottom, #000 66%, transparent);
-}
-@utility fade-corner {
-  mask-image: linear-gradient(to bottom, #000 62%, transparent), linear-gradient(to right, #000 80%, transparent);
-  mask-composite: intersect;
 }
 
 /* Everything that moves inside a story transitions transform and opacity only. */
@@ -151,11 +69,6 @@
     opacity 160ms var(--ease-quick),
     transform 160ms var(--ease-quick);
 }
-.mv-cursor {
-  transition:
-    opacity 300ms var(--ease-quick),
-    transform 900ms cubic-bezier(0.65, 0, 0.35, 1);
-}
 
 @media (prefers-reduced-motion: reduce) {
   html {
@@ -167,38 +80,31 @@
     animation: none !important;
     transition: none !important;
   }
-  .stage,
-  .stage-late {
-    opacity: 1;
-    transform: none;
-  }
 }
 
 /* The text pages (docs and privacy policy): Markdown rendered as plain, readable prose. */
 .policy {
-  font-size: 15px;
-  line-height: 1.65;
-  color: var(--color-text);
+  overflow-wrap: anywhere;
+  line-height: 1.7;
+  color: #bcbcbc;
 }
 .policy h1 {
-  font-size: 32px;
+  font-size: clamp(36px, 5vw, 52px);
   line-height: 1.15;
   font-weight: 600;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.035em;
   color: var(--color-title);
 }
 .policy h1 + p {
-  margin-top: 0.5rem;
-  color: var(--color-faint);
-  font-size: 13.5px;
+  margin-top: 1.25rem;
 }
 .policy h2 {
   margin-top: 3rem;
   padding-top: 1.5rem;
   border-top: 1px solid var(--color-divider);
-  font-size: 20px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-size: 27px;
+  font-weight: 560;
+  letter-spacing: -0.025em;
   color: var(--color-title);
   scroll-margin-top: 1rem;
 }
@@ -209,7 +115,7 @@
 }
 .policy h3 {
   margin-top: 1.75rem;
-  font-size: 15px;
+  font-size: 18px;
   font-weight: 600;
   color: var(--color-title);
 }
@@ -236,7 +142,7 @@
 }
 .policy strong {
   color: var(--color-title);
-  font-weight: 600;
+  font-weight: 560;
 }
 .policy code {
   font-family: var(--font-mono);
@@ -279,6 +185,7 @@
   }
 }
 .policy a {
+  color: var(--color-text);
   text-decoration: underline;
   text-decoration-color: var(--color-border-2);
   text-underline-offset: 2px;

@@ -9,6 +9,7 @@ import guide from "../../docs/guide.md?raw";
 import development from "../../docs/development.md?raw";
 import privacy from "../../PRIVACY.md?raw";
 import { Logo } from "./components/Logo";
+import { useInitialAnchor } from "./motion";
 import { href, pages, type Page } from "./pages";
 
 const base = import.meta.env.BASE_URL;
@@ -45,17 +46,18 @@ function render(page: Page): { html: string; sections: { id: string; title: stri
 }
 
 function Doc({ page }: { page: Page }) {
+  useInitialAnchor();
   const { html, sections } = render(page);
   const keys = Object.keys(pages) as Page[];
   return (
-    <div className="mx-auto max-w-[68rem] px-4 sm:px-6">
-      <header className="flex h-16 items-center gap-6 border-b border-divider text-[13.5px] text-faint">
+    <div className="mx-auto max-w-[74rem] px-5 sm:px-8">
+      <header className="flex flex-wrap items-center gap-x-8 gap-y-4 border-b border-border py-5 text-sm text-nav">
         <a href={base} aria-label="Hangar home">
-          <Logo className="text-[15px]" />
+          <Logo />
         </a>
-        <nav aria-label="Docs" className="flex gap-5 lg:hidden">
+        <nav aria-label="Docs" className="flex gap-6 max-sm:order-last max-sm:w-full lg:hidden">
           {keys.map((key) => (
-            <a key={key} href={base + pages[key].path} className={key === page ? "text-title" : "hover:text-text"}>
+            <a key={key} href={base + pages[key].path} aria-current={key === page ? "page" : undefined} className={key === page ? "font-medium text-title" : "hover:text-text"}>
               {pages[key].title}
             </a>
           ))}
@@ -64,22 +66,22 @@ function Doc({ page }: { page: Page }) {
           Markdown
         </a>
       </header>
-      <div className="lg:grid lg:grid-cols-[13rem_minmax(0,1fr)] lg:gap-12">
+      <div className="lg:grid lg:grid-cols-[14rem_minmax(0,1fr)] lg:gap-16">
         <aside className="hidden lg:block">
-          <nav aria-label="Docs" className="sticky top-0 max-h-screen overflow-y-auto py-10 text-[13.5px]">
+          <nav aria-label="Docs" className="sticky top-0 max-h-screen overflow-y-auto py-12 text-sm">
             {keys.map((key) => (
               <div key={key} className="mb-1">
                 <a
                   href={base + pages[key].path}
                   aria-current={key === page ? "page" : undefined}
-                  className={`block py-1 ${key === page ? "font-medium text-title" : "text-faint hover:text-text"}`}
+                  className={`block py-1 ${key === page ? "font-medium text-title" : "text-muted hover:text-text"}`}
                 >
                   {pages[key].title}
                 </a>
                 {key === page && (
                   <div className="mb-3 mt-1 border-l border-border-2">
                     {sections.map((s) => (
-                      <a key={s.id} href={`#${s.id}`} className="block py-[3px] pl-3 text-faint hover:text-text">
+                      <a key={s.id} href={`#${s.id}`} className="block py-1 pl-4 text-muted hover:text-text">
                         {s.title}
                       </a>
                     ))}
@@ -89,7 +91,7 @@ function Doc({ page }: { page: Page }) {
             ))}
           </nav>
         </aside>
-        <article className="policy min-w-0 max-w-[44rem] py-10 pb-24" dangerouslySetInnerHTML={{ __html: html }} />
+        <main className="policy min-w-0 max-w-[45rem] py-10 pb-24 lg:pt-12" dangerouslySetInnerHTML={{ __html: html }} />
       </div>
     </div>
   );

@@ -2,24 +2,17 @@ import { useEffect, useRef, useState } from "react";
 
 const reducedMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-// Marks an element with `data-in` the first time a good part of it is on screen, so CSS can light it up once.
-export function useInView<T extends HTMLElement>(threshold = 0.25) {
-  const ref = useRef<T>(null);
+// On a direct link the browser can look for the section before React has rendered it.
+export function useInitialAnchor() {
   useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const io = new IntersectionObserver(
-      ([entry]) => {
-        if (!entry.isIntersecting) return;
-        el.dataset.in = "";
-        io.disconnect();
-      },
-      { threshold },
-    );
-    io.observe(el);
-    return () => io.disconnect();
-  }, [threshold]);
-  return ref;
+    const hash = location.hash;
+    if (!hash) return;
+    void document.fonts.ready.then(() => {
+      if (location.hash === hash) {
+        document.getElementById(hash.slice(1))?.scrollIntoView({ behavior: "instant" });
+      }
+    });
+  }, []);
 }
 
 // Plays a short story while its element is on screen: `step` counts up from 0, waiting `beats[i]` ms before step i + 1,

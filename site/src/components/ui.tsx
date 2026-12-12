@@ -3,6 +3,12 @@ import type { ReactNode } from "react";
 // Small pieces the staged product pictures share. They draw Hangar's own UI with made-up data only.
 
 const paths = {
+  sync: "M3 9a9 9 0 0 1 15-3l3 3m0-6v6h-6m6 6a9 9 0 0 1-15 3l-3-3m0 6v-6h6",
+  branch: "M6 3v12m3 3a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm9-9a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm0 0c0 6-4 9-9 9",
+  download: "M12 3v12m-5-5 5 5 5-5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4",
+  arrowUpRight: "M5 19 19 5M6 5h13v13",
+  close: "m5 5 14 14m0-14L5 19",
+  reset: "M3 10a9 9 0 1 1 2 9M3 4v6h6",
   home: "M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z",
   inbox: "M3 13h5l1.5 3h5L16 13h5M5 5h14l2 8v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-6z",
   activity: "M3 12h4l3 8 4-16 3 8h4",
@@ -105,25 +111,6 @@ export function Dot({ tone }: { tone: "off" | "yellow" | "green" }) {
       {(Object.keys(tones) as (keyof typeof tones)[]).map((t) => (
         <span key={t} className={`mv absolute inset-0 rounded-full ${tones[t]}`} style={{ opacity: t === tone ? 1 : 0 }} />
       ))}
-    </span>
-  );
-}
-
-// The pointer the stories use to show where a person acts. Placed with a transform in its stage's pixels.
-export function Cursor({ x, y, shown, pressed }: { x: number; y: number; shown: boolean; pressed: boolean }) {
-  return (
-    <span
-      aria-hidden
-      className="mv-cursor pointer-events-none absolute left-0 top-0 z-20"
-      style={{ opacity: shown ? 1 : 0, transform: `translate(${x}px, ${y}px)` }}
-    >
-      <svg
-        viewBox="0 0 20 22"
-        className="mv-quick block h-[22px] w-[20px] drop-shadow-[0_2px_6px_rgba(0,0,0,0.6)]"
-        style={{ transform: pressed ? "scale(0.88)" : "none", transformOrigin: "3px 2px" }}
-      >
-        <path d="M3 2v15.5l4.2-3.9 2.7 6.1 2.6-1.1-2.7-6h5.8z" fill="#fff" stroke="#000" strokeWidth="1.2" strokeLinejoin="round" />
-      </svg>
     </span>
   );
 }
